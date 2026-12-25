@@ -19,7 +19,7 @@ use crate::automation::presence::WaitNote;
 #[cfg(not(target_os = "linux"))]
 use crate::daemon::transport::local_tcp_ports_owned_by_pid;
 use crate::daemon::transport::normalize_loopback_host;
-use crate::daemon::transport::pid_for_local_tcp_port;
+use crate::daemon::transport::pid_for_tcp_connection;
 use crate::snapshot::export::{parse_bridge_chunk, validate_bridge_chunk, validate_bridge_info};
 use crate::studio::target::{place_filter, place_matches};
 use crate::system::net::SharedTcpStream;
@@ -2230,10 +2230,6 @@ impl BridgeServer {
                                     let device_runtime = (reconcile_device_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
-                                    let performance_peer = (socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| socket.peer.clone());
-                                    let auto_recovery_peer = (socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| socket.peer.clone());
                                     let update_target = (check_updates_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
@@ -2338,7 +2334,6 @@ impl BridgeServer {
                                         }
                                     }
                                     let registered_runtime = socket.bridge_info.runtime_id.clone();
-                                    let registered_peer = socket.peer.clone();
                                     drop(socket);
                                     #[cfg(target_os = "linux")]
                                     if role == BRIDGE_ROLE_EDIT
@@ -2347,7 +2342,7 @@ impl BridgeServer {
                                         Self::reconnect_early_tests(pid, &all_channels);
                                     }
                                     if role == BRIDGE_ROLE_EDIT
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&registered_peer)
+                                        && let Some(pid) = connection.studio_pid
                                     {
                                         let own_ports = all_channels
                                             .lock_recover()
@@ -2367,9 +2362,9 @@ impl BridgeServer {
                                     if let Some(preparation) = native_preparation {
                                         preparation.run(&connection, &alive);
                                     }
-                                    if let (Some(manager), Some(peer)) =
-                                        (&performance_manager, performance_peer)
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&peer)
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let (Some(manager), Some(pid)) =
+                                            (&performance_manager, connection.studio_pid)
                                     {
                                         let manager = Arc::clone(manager);
                                         thread::spawn(move || {
@@ -2380,8 +2375,8 @@ impl BridgeServer {
                                             }
                                         });
                                     }
-                                    if let Some(peer) = auto_recovery_peer
-                                        && let Ok(pid) = Self::studio_pid_for_peer(&peer)
+                                    if role == BRIDGE_ROLE_EDIT
+                                        && let Some(pid) = connection.studio_pid
                                     {
                                         input_inject::watch_auto_recovery_dialog_for_pid(pid);
                                     }
@@ -2514,14 +2509,7 @@ impl BridgeServer {
                     return Ok(());
                 }
                 (|| -> Result<()> {
-                    let port = peer
-                        .rsplit(':')
-                        .next()
-                        .and_then(|value| value.parse::<u16>().ok())
-                        .with_context(|| format!("Could not parse peer port from '{peer}'"))?;
-                    let pid = pid_for_local_tcp_port(port).with_context(|| {
-                        format!("Could not map bridge connection {peer} to Studio")
-                    })?;
+                    let pid = Self::studio_pid_for_peer(&peer, channel.port)?;
                     input_inject::close_device_emulator_toolbar_when_visible(pid)?;
                     Ok(())
                 })()
@@ -2557,7 +2545,7 @@ impl BridgeServer {
             for channel in &self.channels {
                 for snapshot in Self::cached_channel_snapshots(channel) {
                     if Self::role_matches_target(&snapshot.role_key, BridgeTarget::Main)
-                        && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer)
+                        && let Ok(pid) = Self::studio_pid_for_peer(&snapshot.peer, snapshot.port)
                     {
                         found.insert(pid);
                     }
@@ -2798,7 +2786,7 @@ impl BridgeServer {
             .with_context(|| format!("readiness getBridgeInfo failed on {bind_host}:{port}"))?;
         bridge_socket.role = normalize_bridge_role(&bridge_info.bridge_role).to_string();
         bridge_socket.bridge_info = bridge_info;
-        bridge_socket.studio_pid = Self::studio_pid_for_peer(&bridge_socket.peer).ok();
+        bridge_socket.studio_pid = Self::studio_pid_for_peer(&bridge_socket.peer, port).ok();
 
         let _ = bridge_socket
             .socket
@@ -3388,11 +3376,11 @@ impl BridgeServer {
         self.wait_for_target_channels(wait_seconds, target, self.expected_channel_count())
     }
 
-    pub(crate) fn peer_for_selector(
+    pub(crate) fn studio_pid_for_selector(
         &self,
         target: BridgeTarget,
         player: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<u32> {
         let runtime_pin = self.runtime_pin_for_selector(target, player)?;
         for channel in &self.channels {
             let guard = match channel.sockets.try_lock() {
@@ -3403,7 +3391,9 @@ impl BridgeServer {
             if let Some(role) = self.select_role(&guard, target, Some(&runtime_pin))
                 && let Some(socket) = guard.get(&role)
             {
-                return Ok(socket.peer.clone());
+                return socket
+                    .studio_pid
+                    .map_or_else(|| Self::studio_pid_for_peer(&socket.peer, socket.port), Ok);
             }
         }
         let stop_note = studio_watchdog_stop_note().unwrap_or_default();
@@ -4150,7 +4140,7 @@ impl BridgeServer {
 
     fn cached_snapshot_is_live(snapshot: &BridgeSocketSnapshot) -> bool {
         snapshot.studio_pid.map_or_else(
-            || Self::studio_pid_for_peer(&snapshot.peer).is_ok(),
+            || Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).is_ok(),
             crate::daemon::is_process_alive,
         )
     }
@@ -4482,24 +4472,6 @@ impl BridgeServer {
         ))
     }
 
-    pub(crate) fn studio_pid_for_selector(
-        &self,
-        target: BridgeTarget,
-        player: Option<&str>,
-    ) -> Result<u32> {
-        let peer = self.peer_for_selector(target, player)?;
-        for channel in &self.channels {
-            if let Some(pid) = Self::cached_channel_snapshots(channel)
-                .into_iter()
-                .find(|snapshot| snapshot.peer == peer)
-                .and_then(|snapshot| snapshot.studio_pid)
-            {
-                return Ok(pid);
-            }
-        }
-        Self::studio_pid_for_peer(&peer)
-    }
-
     pub(crate) fn studio_pid_for_runtime(
         &self,
         target: BridgeTarget,
@@ -4511,7 +4483,7 @@ impl BridgeServer {
                     && snapshot.bridge_info.runtime_id == runtime_id
                     && let Some(pid) = snapshot
                         .studio_pid
-                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer).ok())
+                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).ok())
                 {
                     return Ok(pid);
                 }
@@ -4531,7 +4503,7 @@ impl BridgeServer {
                 if Self::role_matches_target(&snapshot.role_key, target)
                     && snapshot
                         .studio_pid
-                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer).ok())
+                        .or_else(|| Self::studio_pid_for_peer(&snapshot.peer, snapshot.port).ok())
                         == Some(pid)
                 {
                     matches.insert(snapshot.bridge_info.runtime_id);
@@ -4545,13 +4517,13 @@ impl BridgeServer {
         }
     }
 
-    fn studio_pid_for_peer(peer: &str) -> Result<u32> {
+    fn studio_pid_for_peer(peer: &str, bridge_port: u16) -> Result<u32> {
         let port = peer
             .rsplit(':')
             .next()
             .and_then(|value| value.parse::<u16>().ok())
             .with_context(|| format!("Could not parse peer port from '{peer}'"))?;
-        pid_for_local_tcp_port(port)
+        pid_for_tcp_connection(port, bridge_port)
             .with_context(|| format!("Could not map bridge connection {peer} to Studio"))
     }
 
