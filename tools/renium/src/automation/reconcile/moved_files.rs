@@ -86,6 +86,26 @@ impl<'a> Folders<'a> {
         Some(names.chain([spec.instance_stem]).collect())
     }
 
+    /// The folders gone from the disk below those the project maps, where the
+    /// last sync had files, each after the one it is in.
+    fn gone_since(&self, synced: &SyncedFiles) -> BTreeSet<PathBuf> {
+        let mapped = self.named.iter();
+        let mapped = mapped.filter(|(name, folder)| **name == path_key(folder) && folder.is_dir());
+        let mapped = mapped.map(|(_, folder)| folder).collect::<Vec<_>>();
+        if mapped.is_empty() {
+            return BTreeSet::new();
+        }
+        let held = synced.hashes.keys().filter_map(|path| path.parent());
+        (held.collect::<BTreeSet<_>>().into_iter())
+            .map(|folder| self.root.join(folder))
+            .filter(|folder| mapped.iter().any(|mapped| folder.starts_with(mapped)))
+            .flat_map(|folder| {
+                let gone = folder.ancestors().take_while(|folder| !folder.exists());
+                gone.map(Path::to_path_buf).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     fn list(&self) -> Vec<String> {
         self.named.keys().cloned().collect()
     }
@@ -368,7 +388,8 @@ fn follow_moves(
     }
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
-    let any = moved || reach != Reach::Moves && (some_gone || some_new);
+    let gone_folders = folders.gone_since(synced);
+    let any = moved || !gone_folders.is_empty() || reach != Reach::Moves && (some_gone || some_new);
     if synced.hashes.is_empty() || !any && edited.is_empty() {
         return Ok(Vec::new());
     }
@@ -380,7 +401,7 @@ fn follow_moves(
         _ => None,
     };
     if let Some(loaded) = &loaded {
-        if !moved {
+        if !moved && gone_folders.is_empty() {
             return Ok(Vec::new());
         }
         // The build takes on what other tools added and removed.
@@ -416,6 +437,9 @@ fn follow_moves(
     }
     let mut tried = HashSet::new();
     while !moves.is_empty() && stores.follow(&mut moves, &mut tried)? {}
+    if stores.staged {
+        stores.remove_folders(&gone_folders)?;
+    }
     if whole {
         stores.add_and_remove(&left, &gone)?;
         let files = stores.folders.script_files();
@@ -837,6 +861,15 @@ impl Store {
 
     fn id(&self, row: usize) -> &str {
         &self.document.instances[row].settings_id
+    }
+
+    /// The file name of the instance at `row`.
+    fn stem(&self, row: usize) -> Option<String> {
+        let siblings = &self.children[self.document.instances[row].parent_index?];
+        let stems = editor_child_stems(&self.document, siblings);
+        stems
+            .into_iter()
+            .find_map(|(sibling, stem, _)| (sibling == row).then_some(stem))
     }
 
     fn is_script(&self, row: usize) -> bool {
@@ -1370,6 +1403,47 @@ impl Stores<'_> {
         Ok(())
     }
 
+    /// Removes the folders `gone` from the disk that hold no more than folders
+    /// and scripts: the build takes a folder of a store for one made in Studio.
+    fn remove_folders(&mut self, gone: &BTreeSet<PathBuf>) -> Result<()> {
+        let mut ops = Vec::new();
+        let mut settled = Vec::<&PathBuf>::new();
+        for folder in gone {
+            if settled.iter().any(|above| folder.starts_with(above)) {
+                continue;
+            }
+            let Some((mapped, name)) = self.folders.above(folder) else {
+                continue;
+            };
+            let place = [vec![name.clone()], names_of(folder.strip_prefix(mapped)?)].concat();
+            let store = self.store(&place[0])?;
+            let Some(top) = store.at(&place) else {
+                continue;
+            };
+            // One renamed in upper and lower case alone is found by both names.
+            if store.stem(top).as_deref() != place.last().map(String::as_str) {
+                settled.push(folder);
+                continue;
+            }
+            let is_folder = |row: usize| store.document.instances[row].class_name == "Folder";
+            let mut below = vec![top];
+            let mut holds_more = !is_folder(top);
+            while let Some(row) = below.pop() {
+                holds_more |= !is_folder(row) && !store.is_script(row);
+                below.extend(&store.children[row]);
+            }
+            if !holds_more {
+                ops.push(json!({ "op": "remove", "service": place[0], "path": store.id(top) }));
+                settled.push(folder);
+            }
+        }
+        if !ops.is_empty() {
+            self.batch(&json!(ops))?;
+            self.read.clear();
+        }
+        Ok(())
+    }
+
     /// Notes which of the `changed` stores took instances of another.
     fn follow_across(&mut self, changed: &BTreeSet<String>) -> Result<()> {
         for service in changed {
@@ -1669,7 +1743,8 @@ mod tests {
     }
 
     /// A store of a folder the project maps holds what no file says: not each
-    /// script, and also what a file of another kind makes.
+    /// script, and also what a file of another kind makes. A folder deleted on
+    /// disk goes from there, but not with a part or where Studio made it.
     #[test]
     fn a_script_moved_in_mapped_folders_keeps_its_instance() -> Result<()> {
         let root = project_dir("moves-in-mapped-folders");
@@ -1686,7 +1761,8 @@ mod tests {
         )?;
         config::try_load_project(None, Some(&root))?;
         let [shared, server] = ["src/shared", "src/server"].map(|path| root.join(path));
-        let rows: [(&Path, &[(&str, &str, usize)]); 2] = [
+        type Rows<'a> = &'a [(&'a str, &'a str, usize)];
+        let rows: [(&Path, Rows); 2] = [
             (
                 &shared,
                 &[
@@ -1694,6 +1770,13 @@ mod tests {
                     ("Data", "ModuleScript", 0),
                     ("Box", "Folder", 0),
                     ("Deep", "ModuleScript", 3),
+                    ("Texts", "Folder", 0),
+                    ("De", "Folder", 5),
+                    ("Mixed", "Folder", 0),
+                    ("Part", "Part", 7),
+                    ("Mine", "Folder", 0),
+                    ("Old", "Folder", 0),
+                    ("One", "ModuleScript", 10),
                 ],
             ),
             (&server, &[]),
@@ -1714,6 +1797,7 @@ mod tests {
             ("Util", "src/shared/Util2.luau"),
             ("Box/Deep", "src/server/new/Deep2.luau"),
             ("Plain", "src/shared/Plain2.luau"),
+            ("Old/One", "src/shared/old/One.luau"),
         ];
         let mut hashes = BTreeMap::new();
         for (stood, now) in files {
@@ -1721,6 +1805,10 @@ mod tests {
             write(now, &text)?;
             let stood = PathBuf::from(format!("src/shared/{stood}.luau"));
             hashes.insert(stood, sha256_hex(text.as_bytes()));
+        }
+        for gone in ["Texts/De/Shop.json", "Mixed/Shop.json"] {
+            let gone = Path::new("src/shared").join(gone);
+            hashes.insert(gone, sha256_hex(b"[2]"));
         }
         write("src/shared/Util.spec.luau", "return 'Util'")?;
         let synced = SyncedFiles {
@@ -1733,6 +1821,7 @@ mod tests {
             .map(|script| (script.from.join("/"), script.to.join("/")));
         let went = went.collect::<Vec<_>>();
         let expected = [
+            ("src/shared/Old/One", "src/shared/Old/One"),
             ("src/shared/Box/Deep", "src/server/new/Deep2"),
             ("src/shared/Util", "src/shared/Util2"),
         ];
@@ -1745,7 +1834,8 @@ mod tests {
                 .skip(1)
                 .collect())
         };
-        assert_eq!(held(&shared)?, ["Util Util2", "Data Data", "Box Box"]);
+        let left = "Util Util2, Data Data, Mixed Mixed, Part Part, Mine Mine, Old old, One One";
+        assert_eq!(held(&shared)?.join(", "), left);
         let server = held(&server)?;
         assert!(
             server.len() == 2 && server[0].ends_with(" new"),
