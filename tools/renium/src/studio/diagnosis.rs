@@ -776,6 +776,7 @@ struct Observation<'a> {
     open_failures: &'a [(u32, String)],
     startup_hangs: &'a [(u32, StartupHang)],
     signed_out: &'a [u32],
+    suspended: &'a [u32],
     starting: &'a [(u32, u64)],
     prompts: &'a PermissionPrompts,
     prompt_held: &'a [u32],
@@ -1013,6 +1014,11 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
             "Studio is not running; open the place with `rbx so FILE`, `rbx so [UNIVERSE_ID:]PLACE_ID`, or `rbx --place <ID> ro`. A saved place file needs no Studio: `rbx pi FILE` imports it into the files."
                 .to_string(),
         );
+    }
+    if let Some(pid) = observation.suspended.first() {
+        return Some(format!(
+            "Studio (pid {pid}) is suspended and connects only once `kill -CONT {pid}` lets it go on. `rbx sx --terminate --pid {pid}` closes it without saving."
+        ));
     }
     if let Some((pid, reason)) = observation.open_failures.first() {
         return Some(format!(
@@ -1332,10 +1338,16 @@ fn diagnose_windows(
         .filter(|process| studio_signed_out(process.pid, process.started_unix))
         .map(|process| process.pid)
         .collect::<Vec<_>>();
+    let suspended = silent
+        .iter()
+        .map(|process| process.pid)
+        .filter(|pid| crate::daemon::is_suspended(*pid))
+        .collect::<Vec<_>>();
     let mut unconnected = silent;
     unconnected.retain(|process| {
         !open_failures.iter().any(|(pid, _)| *pid == process.pid)
             && !signed_out.contains(&process.pid)
+            && !suspended.contains(&process.pid)
     });
     let prompts = if unconnected.is_empty() && !processes.is_empty() {
         PermissionPrompts::default()
@@ -1409,6 +1421,7 @@ fn diagnose_windows(
         open_failures: &open_failures,
         startup_hangs: &startup_hangs,
         signed_out: &signed_out,
+        suspended: &suspended,
         starting: &starting,
         prompts: &prompts,
         prompt_held: &prompt_held,
@@ -1454,6 +1467,7 @@ fn diagnose_windows(
         "openFailures": open_failures.iter().map(|(pid, reason)| json!({"pid": pid, "reason": reason})).collect::<Vec<_>>(),
         "startupHangs": startup_hangs.iter().map(|(pid, hang)| json!({"pid": pid, "instancesAtLaunch": hang.instances_at_launch, "signedIn": hang.signed_in, "crashed": hang.crashed})).collect::<Vec<_>>(),
         "signedOut": signed_out,
+        "suspended": suspended,
         "permissionPrompts": prompts.named,
         "heldByPrompt": prompt_held,
         "starting": starting.iter().map(|(pid, elapsed)| json!({"pid": pid, "elapsedSeconds": elapsed})).collect::<Vec<_>>(),
@@ -1489,12 +1503,15 @@ pub(crate) fn awaited(diagnosis: &Value, seconds: f64) -> String {
     format!("Waiting up to {seconds:.0} s for {what} to connect")
 }
 
-/// Whether a diagnosis reports a Studio at the Roblox sign-in dialog: waiting
-/// for it to connect is pointless until the user signs in.
-pub(crate) fn is_signed_out(diagnosis: &Value) -> bool {
-    diagnosis["signedOut"]
-        .as_array()
-        .is_some_and(|pids| !pids.is_empty())
+/// Whether a diagnosis reports a Studio at the Roblox sign-in dialog or one
+/// that is suspended: waiting for it to connect is pointless until the user
+/// signs in or lets it go on.
+pub(crate) fn needs_the_user(diagnosis: &Value) -> bool {
+    ["signedOut", "suspended"].iter().any(|key| {
+        diagnosis[key]
+            .as_array()
+            .is_some_and(|pids| !pids.is_empty())
+    })
 }
 
 /// Whether a diagnosis of one Studio reports that it crashed at launch.
@@ -1521,11 +1538,11 @@ pub(crate) fn held_by_prompt_verdict(diagnosis: &Value, pid: u32) -> Option<Stri
     is_held_by_prompt(diagnosis, pid).then(|| held_verdict(pid, question))
 }
 
-/// Whether a `status` wait may still end with a connected Studio: none is at
-/// the sign-in dialog, and one is still opening its place or, for a project
+/// Whether a `status` wait may still end with a connected Studio: none needs
+/// the user, and one is still opening its place or, for a project
 /// that has matched no runtime yet (`unmatched`), may still connect.
 pub(crate) fn worth_waiting(diagnosis: &Value, clients: &[Value], unmatched: bool) -> bool {
-    !is_signed_out(diagnosis)
+    !needs_the_user(diagnosis)
         && (is_starting(diagnosis) || unmatched && may_still_connect(diagnosis, clients))
 }
 
@@ -1575,7 +1592,7 @@ pub(crate) fn may_still_connect(diagnosis: &Value, clients: &[Value]) -> bool {
     unconnected
         && !non_empty("openFailures")
         && !non_empty("startupHangs")
-        && !non_empty("signedOut")
+        && !needs_the_user(diagnosis)
 }
 
 #[cfg(test)]
@@ -1642,33 +1659,36 @@ mod tests {
             "2026-11-02T09:56:58.340Z,1.3,b63c,6 [FLog::StudioTimingLog] Authenticated : NO
 "
         ));
-        let verdict = verdict_text(&Observation {
-            studio_running: true,
-            plugin: None,
-            earliest_start: None,
-            clients_connected: false,
-            open_places: &[],
-            closed: None,
-            tests_left: false,
-            place_is_known: false,
-            missing_file: None,
-            open_failures: &[],
-            startup_hangs: &[],
-            signed_out: &[4711],
-            starting: &[(4711, 3)],
-            prompts: &NO_PROMPTS,
-            prompt_held: &[],
-            panel: None,
-            without_plugin: &[],
-        });
-        assert!(
-            verdict.contains("4711") && verdict.contains("signed out"),
-            "{verdict}"
-        );
-        let diagnosis =
-            serde_json::json!({"signedOut": [4711], "studioProcesses": [{"pid": 4711}]});
-        assert!(super::is_signed_out(&diagnosis));
-        assert!(!super::may_still_connect(&diagnosis, &[]));
+        for (key, said) in [
+            ("signedOut", "(pid 4711) is signed out"),
+            ("suspended", "`kill -CONT 4711` lets it go on"),
+        ] {
+            let only = |of: &str| if of == key { &[4711][..] } else { &[] };
+            let verdict = verdict_text(&Observation {
+                studio_running: true,
+                plugin: None,
+                earliest_start: None,
+                clients_connected: false,
+                open_places: &[],
+                closed: None,
+                tests_left: false,
+                place_is_known: false,
+                missing_file: None,
+                open_failures: &[],
+                startup_hangs: &[],
+                signed_out: only("signedOut"),
+                suspended: only("suspended"),
+                starting: &[(4711, 3)],
+                prompts: &NO_PROMPTS,
+                prompt_held: &[],
+                panel: None,
+                without_plugin: &[],
+            });
+            assert!(verdict.contains(said), "{verdict}");
+            let diagnosis = serde_json::json!({key: [4711], "studioProcesses": [{"pid": 4711}]});
+            assert!(super::needs_the_user(&diagnosis));
+            assert!(!super::may_still_connect(&diagnosis, &[]));
+        }
 
         // A place no Studio has open is said before anything about others.
         let closed = verdict_text(&Observation {
@@ -1684,6 +1704,7 @@ mod tests {
             open_failures: &[],
             startup_hangs: &[],
             signed_out: &[],
+            suspended: &[],
             starting: &[],
             prompts: &NO_PROMPTS,
             prompt_held: &[],
@@ -1882,6 +1903,7 @@ mod tests {
                 open_failures: &[],
                 startup_hangs: &[],
                 signed_out: &[],
+                suspended: &[],
                 starting: &[],
                 prompts: &NO_PROMPTS,
                 prompt_held: &[],

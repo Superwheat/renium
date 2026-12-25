@@ -233,6 +233,23 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     ] {
         assert!(told.to_string().contains("`rbx ro`"), "{told:#}");
     }
+    #[cfg(unix)]
+    {
+        let mut suspended = std::process::Command::new("sleep")
+            .arg("9")
+            .spawn()
+            .unwrap();
+        let pid = suspended.id();
+        // SAFETY: the signal goes to the process started above.
+        unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        while !crate::daemon::is_suspended(pid) {
+            std::thread::yield_now();
+        }
+        let told = silent_text(BRIDGE_ROLE_EDIT, Some(pid), Duration::from_secs(1));
+        assert!(told.contains(&format!("`kill -CONT {pid}`")), "{told}");
+        suspended.kill().unwrap();
+        suspended.wait().unwrap();
+    }
     let client = silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9));
     assert!(client.starts_with("The Play client has not answered for 9 s. "));
     assert!(client.contains("`rbx play -r`"), "{client}");

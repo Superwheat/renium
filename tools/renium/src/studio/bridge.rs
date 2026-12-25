@@ -5230,6 +5230,10 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
     let stopped = (who == "Studio").then(studio_watchdog_stop_note).flatten();
     let next = if let Some(stopped) = stopped {
         stopped
+    } else if let Some(pid) = pid.filter(|pid| crate::daemon::is_suspended(*pid)) {
+        format!(
+            "It is suspended: `kill -CONT {pid}` lets it go on with what was sent to it. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
+        )
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
     } else if let Some(stands) = pid.and_then(crate::studio::native::serializer::wine_stands) {
