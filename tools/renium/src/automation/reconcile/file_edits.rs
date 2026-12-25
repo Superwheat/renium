@@ -160,10 +160,20 @@ pub(super) fn last_sync_of(
     lost.retain(|path| within(path));
     for path in differences {
         let (file, held) = (project.entries.get(path), studio.entries.get(path));
-        let studio_holds_it = held_at_last_sync(files, path, held) || left.stood(files, path);
+        let stood = left.stood(files, path);
+        let studio_holds_it = held_at_last_sync(files, path, held) || stood;
         studio_unchanged &= studio_holds_it;
         let entry = if studio_holds_it {
-            held.cloned()
+            // The scripts of the last sync are named as its files had them.
+            let named = match (held, left.files.get(path)) {
+                (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(was))))
+                    if stood && is_store_path(path) =>
+                {
+                    studio_order::named_as(was, held)?
+                }
+                _ => None,
+            };
+            named.map(SnapshotEntry::File).or_else(|| held.cloned())
         } else if held_at_last_sync(files, path, file) {
             continue;
         } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {

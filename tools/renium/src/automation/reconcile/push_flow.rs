@@ -2685,28 +2685,39 @@ fn push_compared_project(
     }
     super::open_place::learn_studio(context, bridge, &studio, &project)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
-    let left = (left.filter(|_| left_counts).zip(moved))
-        .map(|(left, moved)| left.since(&moved, &mut studio))
-        .transpose()?
-        .flatten();
-    let (left, compared) = still_left(context, (&project, &studio), left)?;
-    let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
-    log_reconcile_timing("full push capture", phase);
-    let phase = Instant::now();
-    let mut prepared_settings = HashMap::new();
-    let mut bulk_patches = HashMap::new();
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
         (captured_whole.as_ref()).is_none_or(|services| {
             service.is_some_and(|service| services.iter().any(|captured| captured == service))
         })
     };
+    let read_anew = moved.iter().flatten().filter(|(path, _)| captured(path));
+    let held_names = read_anew
+        .chain(left.iter().flat_map(|left| &left.files))
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, was)| match was {
+            Some(SnapshotEntry::File(was)) => Some((path.clone(), was.clone())),
+            _ => None,
+        })
+        .collect::<studio_order::HeldNames>();
+    let left = (left.filter(|_| left_counts).zip(moved))
+        .map(|(left, moved)| left.since(&moved, &mut studio))
+        .transpose()?
+        .flatten();
+    let (mut left, compared) = still_left(context, (&project, &studio), left)?;
+    let (compared, told) =
+        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
+    log_reconcile_timing("full push capture", phase);
+    let phase = Instant::now();
+    let mut prepared_settings = HashMap::new();
+    let mut bulk_patches = HashMap::new();
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
-    let aligned =
-        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
+    let named = (&captured, &held_names);
+    let (aligned, moved) =
+        studio_order::aligned_as_the_files(&compared, &mut studio, synced, named, &beside)?;
+    left.files.retain(|path, _| !moved.contains(path));
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,

@@ -4301,6 +4301,25 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
 /// The files of same-named scripts count by place, in Studio in another order.
 #[test]
 fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Result<()> {
+    for (synced, edited, sent) in [
+        (&[1, 2, 3][..], &[1, 3][..], &[[1, 3]][..]),
+        (&[1, 2, 3], &[1, 2], &[[1, 2]]),
+        (&[1, 3, 2], &[1, 2, 3], &[]),
+    ] {
+        // What is held of Studio names them as the files had them, and what is
+        // captured as Studio has them.
+        let [captured, held] =
+            [false, true].map(|held| tells_scripts_apart(held, [synced, edited], sent));
+        assert_eq!(held?, captured?, "{synced:?} {edited:?}");
+    }
+    Ok(())
+}
+
+fn tells_scripts_apart(
+    held: bool,
+    [synced, edited]: [&[usize]; 2],
+    sent: &[[usize; 2]],
+) -> Result<Vec<PathBuf>> {
     let fixture = Fixture::new()?;
     let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
     let root = Path::new(&context.root);
@@ -4336,14 +4355,14 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
     fixture.tracker.lock().unwrap().edits = (sync_services().into_iter())
         .map(|service| (service, json!(0)))
         .collect();
-    apply_snapshot_paths(root, &every, &side(&[1, 2, 3])?)?;
+    apply_snapshot_paths(root, &every, &side(synced)?)?;
     let files = capture_snapshot(root, &scopes)?;
     remember_pushed(context, bridge, &scopes, &files)?;
     let mut studio = files;
     studio.entries.extend(side(&[1, 3, 2])?.entries);
     let mut args = fixture.push_args();
     args.replace_studio = false;
-    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let push = || {
         replace_capture(studio.clone());
         let seen = Arc::clone(&deleted);
@@ -4352,23 +4371,33 @@ fn a_push_tells_same_named_scripts_apart_where_studio_has_another_order() -> Res
                 let deletes = input.plan.instance_deletes.iter();
                 let places = (deletes.flat_map(|change| &change.instances))
                     .map(|instance| instance.path_ordinals.clone());
-                seen.lock().unwrap().extend(places);
+                let mut changed = input.plan.changed_paths.clone();
+                changed.sort();
+                *seen.lock().unwrap() = (places.collect(), changed);
                 Ok(StagedPushResult {
                     generated: ProjectSnapshot::default(),
                     summary: summary(true),
                 })
             }));
         });
-        let services = std::slice::from_ref(&fixture.service);
-        push_project_replacement(context, bridge, services, args.clone())
+        let services = match held {
+            true => sync_services(),
+            false => vec![fixture.service.clone()],
+        };
+        push_project_replacement(context, bridge, &services, args.clone())
     };
     assert_eq!(Value::Object(push()?), json!({ "ok": true }));
+    let captures = capture_requests();
     // The last sync's copy of it is a link.
     fs::remove_file(root.join(store))?;
-    apply_snapshot_paths(root, &every, &side(&[1, 3])?)?;
-    let removed = push()?;
-    assert_eq!(*deleted.lock().unwrap(), [[1, 3]], "{removed:?}");
-    Ok(())
+    apply_snapshot_paths(root, &every, &side(edited)?)?;
+    let answer = push()?;
+    let case = format!("held {held} {synced:?} {edited:?}: {answer:?}");
+    let (places, changed) = std::mem::take(&mut *deleted.lock().unwrap());
+    assert_eq!(places, sent, "{case}");
+    assert_eq!(answer.get("note"), None, "{case}");
+    assert_eq!(capture_requests() == captures, held, "{case}");
+    Ok(changed)
 }
 
 /// A push that names other files than the one of a conflict leaves only that
