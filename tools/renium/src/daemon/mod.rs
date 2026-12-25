@@ -32,8 +32,8 @@ use crate::bytecode::explorer::watch_parent_and_exit;
 use crate::cli::BridgeDaemonArgs;
 use crate::cli::args::CursorPollArgs;
 use crate::daemon::transport::{
-    DAEMON_CONTROL_IDLE_TIMEOUT, DAEMON_DISCOVERY_MAX_FUTURE_SKEW_MS, DEFAULT_DAEMON_CONTROL_PORT,
-    MAX_DAEMON_CONTROL_CONNECTIONS, host_port, is_loopback_endpoint, normalize_loopback_host,
+    DAEMON_CONTROL_IDLE_TIMEOUT, DEFAULT_DAEMON_CONTROL_PORT, MAX_DAEMON_CONTROL_CONNECTIONS,
+    host_port, is_loopback_endpoint, normalize_loopback_host,
 };
 use crate::project::config;
 use crate::snapshot::export::parse_bridge_ports;
@@ -804,15 +804,9 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
         }
     }
 
-    for path in daemon_discovery_paths() {
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(value) = serde_json::from_str::<Value>(&text)
-            && let Some(endpoint) = daemon_discovery_endpoint(&value)
-        {
-            let key = endpoint.to_string();
-            if seen.insert(key) {
-                out.push(endpoint);
-            }
+    for endpoint in recorded_daemon_endpoints() {
+        if seen.insert(endpoint.to_string()) {
+            out.push(endpoint);
         }
     }
 
@@ -825,6 +819,13 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
         );
     }
     out
+}
+
+/// The endpoints of recorded daemons whose processes still exist.
+fn recorded_daemon_endpoints() -> impl Iterator<Item = std::net::SocketAddr> {
+    daemon_discovery_paths().into_iter().filter_map(|path| {
+        daemon_discovery_endpoint(&serde_json::from_slice(&fs::read(path).ok()?).ok()?)
+    })
 }
 
 pub(crate) fn is_default_daemon() -> bool {
@@ -890,11 +891,8 @@ fn daemon_discovery_endpoint(value: &Value) -> Option<std::net::SocketAddr> {
         .and_then(|value| u32::try_from(value).ok())?;
     let process_start_identity = value.get("processStartIdentity")?.as_str()?;
     // The record is written once, when the daemon starts, and holds for as
-    // long as that process runs, so its age says nothing about it.
-    let updated_ms = value.get("updatedUnixMs").and_then(Value::as_u64)? as u128;
-    if updated_ms > current_millis().saturating_add(DAEMON_DISCOVERY_MAX_FUTURE_SKEW_MS)
-        || !is_recorded_process(pid, process_start_identity)
-    {
+    // long as that process runs, whatever the clock says of its time.
+    if !is_recorded_process(pid, process_start_identity) {
         return None;
     }
     host_port(&host, port)
@@ -1134,6 +1132,15 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
+    // A killed daemon holds its ports until the system has taken it down. One
+    // that starts on others meanwhile is not found by the Studios of the old.
+    let deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
+    while recorded_daemon_endpoints().next().is_some() && Instant::now() < deadline {
+        if shared_daemon_available() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let explicit_control_port = std::env::var("RENIUM_DAEMON_CONTROL_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())

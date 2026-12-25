@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::automation::reconcile::UnkeptValues;
 use crate::bytecode::apply_file_mutations;
 use crate::bytecode::edit::validate_settings_model_internal_references;
+use crate::editor::document::EditorDocumentIndex;
 use crate::editor::paths::{
     infer_editor_source_path_spec_in_service, infer_source_script,
     merge_editor_source_files_into_document, run_context_name,
@@ -38,9 +39,9 @@ use super::adapter_format::{
 use super::projection::{
     copy_directory_tree, filter_allows_candidate_pair, find_document_target,
     find_document_target_optional, find_document_target_optional_with_ordinals,
-    folder_projects_below, fresh_projection_stage, owned_filter_candidate, projection_field_owners,
-    projection_source_owner_paths, refresh_stage_service_settings, stage_adapter, stage_mount,
-    stage_project, target_segments,
+    folder_projects_below, fresh_projection_stage, owned_filter_candidate, path_is_ignored,
+    projection_field_owners, projection_source_owner_paths, refresh_stage_service_settings,
+    stage_adapter, stage_mount, stage_project, target_segments,
 };
 use super::projection_references::canonicalize_projection_references;
 use super::validation::{validate_nested_project, validate_project};
@@ -643,11 +644,35 @@ fn settle_owners(
     Ok(elsewhere)
 }
 
+/// The files that only keep a folder in git or that a file browser leaves.
+const EMPTY_FOLDER_FILES: [&str; 4] = [".gitkeep", ".keep", ".DS_Store", "Thumbs.db"];
+
+fn marks_empty_folder(file: &Path) -> bool {
+    (file.file_name()).is_some_and(|name| EMPTY_FOLDER_FILES.iter().any(|empty| name == *empty))
+}
+
+/// Removes `folder` unless it holds anything but `EMPTY_FOLDER_FILES`.
+fn remove_empty_folder(folder: &Path) -> std::io::Result<()> {
+    let held = fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if !held.iter().all(|file| marks_empty_folder(file)) {
+        return Ok(());
+    }
+    held.iter().try_for_each(fs::remove_file)?;
+    match fs::remove_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        removed => removed,
+    }
+}
+
 /// The files a changed staged copy gives the project.
 #[derive(Default)]
 struct ReversePlan {
     writes: BTreeMap<PathBuf, Vec<u8>>,
     removals: BTreeSet<PathBuf>,
+    /// The folders Studio has no instance for, the deepest first.
+    folders: Vec<PathBuf>,
     /// What the files cannot hold, which stays as they have it.
     unheld: Vec<Unheld>,
 }
@@ -667,10 +692,55 @@ impl ReversePlan {
     fn apply(mut self) -> Result<()> {
         self.removals.retain(|path| !self.writes.contains_key(path));
         (self.writes).retain(|path, bytes| fs::read(path).map_or(true, |held| held != *bytes));
-        if self.writes.is_empty() && self.removals.is_empty() {
-            return Ok(());
+        if !self.writes.is_empty() || !self.removals.is_empty() {
+            let removals = self.removals.into_iter().collect::<Vec<_>>();
+            apply_file_mutations(&self.writes, &removals)?;
         }
-        apply_file_mutations(&self.writes, &self.removals.into_iter().collect::<Vec<_>>())
+        for folder in self.folders {
+            remove_empty_folder(&folder)
+                .with_context(|| format!("Failed to remove {}", folder.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Plans to remove those of the `folders` in `place` that no instance of
+    /// `document` stands for and that hold nothing, `EMPTY_FOLDER_FILES`
+    /// aside, once the plan is applied.
+    fn drop_folders(
+        &mut self,
+        loaded: &LoadedProject,
+        place: &ProjectPlace,
+        document: &SettingsBytecode,
+        found: &Found,
+    ) -> Result<()> {
+        let stays = |file: &&PathBuf| !marks_empty_folder(file) && !self.removals.contains(*file);
+        let mapped = projection_source_owner_paths(loaded);
+        let mut filled = HashSet::new();
+        for path in (found.files.iter().filter(stays))
+            .chain(self.writes.keys())
+            .chain(&mapped)
+        {
+            let _ = path
+                .ancestors()
+                .try_for_each(|path| filled.insert(path).then_some(()));
+        }
+        let index = OnceCell::new();
+        let mut folders = Vec::new();
+        for folder in found.folders.iter().rev() {
+            if filled.contains(folder.as_path()) || path_is_ignored(loaded, folder)? {
+                continue;
+            }
+            let index = index.get_or_init(|| EditorDocumentIndex::new(document));
+            let mut names = folder.strip_prefix(&place.folder)?.iter();
+            let instance = names.try_fold(0, |parent, name| {
+                index.child_by_stem(document, parent, name.to_str()?)
+            });
+            if instance.is_none() {
+                folders.push(folder.clone());
+            }
+        }
+        self.folders.extend(folders);
+        Ok(())
     }
 }
 
@@ -700,38 +770,58 @@ impl ProjectPlace {
         }
     }
 
-    /// The script files the project has there, without those it ignores or
-    /// maps to another place.
-    fn scripts(&self, loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
+    /// What the project has there, unless it maps the folder to another place.
+    fn found(&self, loaded: &LoadedProject) -> Result<Found> {
         if self.of_source_root
             && projection_source_owner_paths(loaded).contains(&absolute_path(&self.folder))
         {
-            return Ok(Vec::new());
+            return Ok(Found::default());
         }
-        let files = script_files(&self.folder, &project_script_naming(&loaded.project))?
-            .into_iter()
-            .map(|path| (path, ()))
-            .collect();
-        Ok(scripts_of_folder(loaded, &self.folder, files)?
+        Found::in_folder(&self.folder)
+    }
+
+    /// The script files of those `found` there, without those the project
+    /// ignores or maps to another place.
+    fn scripts(&self, loaded: &LoadedProject, found: &Found) -> Result<Vec<PathBuf>> {
+        let naming = project_script_naming(&loaded.project);
+        let files = found.scripts(&naming).map(|path| (path.clone(), ()));
+        Ok(scripts_of_folder(loaded, &self.folder, files.collect())?
             .into_iter()
             .map(|(path, ())| path)
             .collect())
     }
 }
 
-fn script_files(folder: &Path, naming: &ProjectScriptNaming) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    if folder.is_dir() {
-        for entry in walkdir::WalkDir::new(folder) {
-            let entry = entry.with_context(|| format!("Failed to scan {}", folder.display()))?;
-            if entry.file_type().is_file()
-                && infer_source_script(&entry.file_name().to_string_lossy(), naming).is_some()
-            {
-                files.push(entry.into_path());
+/// The files and folders in a folder, each folder before what it holds.
+#[derive(Default)]
+struct Found {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+impl Found {
+    fn in_folder(folder: &Path) -> Result<Self> {
+        let mut found = Self::default();
+        if folder.is_dir() {
+            for entry in walkdir::WalkDir::new(folder).min_depth(1) {
+                let entry =
+                    entry.with_context(|| format!("Failed to scan {}", folder.display()))?;
+                if entry.file_type().is_dir() {
+                    found.folders.push(entry.into_path());
+                } else {
+                    found.files.push(entry.into_path());
+                }
             }
         }
+        Ok(found)
     }
-    Ok(files)
+
+    fn scripts(&self, naming: &ProjectScriptNaming) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            infer_source_script(&name, naming).is_some()
+        })
+    }
 }
 
 /// The place of a staged service that is the copy of one folder and one
@@ -790,10 +880,10 @@ pub(crate) fn syncback_project_projection(
             documents.insert(service.to_string(), SettingsBytecode::read_file(&settings)?);
             continue;
         };
-        plan.removals.extend(place.scripts(loaded)?);
-        for path in script_files(&folder, &naming)? {
+        (plan.removals).extend(place.scripts(loaded, &place.found(loaded)?)?);
+        for path in Found::in_folder(&folder)?.scripts(&naming) {
             let bytes =
-                fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+                fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
             plan.write(place.folder.join(path.strip_prefix(&folder)?), bytes)?;
         }
         plan.write(place.store, fs::read(&settings)?)?;
@@ -2422,8 +2512,9 @@ fn plan_reverse_owner(
     for (path, source) in reverse_script_plan(destination, document, projected_sources, &naming)? {
         plan.write(path, source.into_bytes())?;
     }
-    plan.removals.extend(place.scripts(loaded)?);
-    Ok(())
+    let found = place.found(loaded)?;
+    plan.removals.extend(place.scripts(loaded, &found)?);
+    plan.drop_folders(loaded, place, document, &found)
 }
 
 pub(super) fn reverse_model_bytes(
@@ -2881,7 +2972,7 @@ pub(super) fn reversible_bytes(
                 .get("Contents")
                 .and_then(Value::as_str)
                 .context("LocalizationTable adapter target is missing string Contents")?;
-            localization_json_to_csv(contents)
+            localization_json_to_csv(contents, "")
         }
         AdapterFormat::ModelJson => {
             let hierarchical = match model_json_hierarchical {

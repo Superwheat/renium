@@ -32,7 +32,7 @@ use crate::system::files::{
 use crate::system::tools::{fetched_program, run_checked_external_tool};
 
 use super::{
-    LinkLock, LinkTargetRef, LinkTargetStorage, RENIUM_DIR_GITIGNORE,
+    LinkFilePair, LinkLock, LinkTargetRef, LinkTargetStorage, RENIUM_DIR_GITIGNORE,
     apply_preserved_subtree_identity, collect_project_settings_files, ensure_editor_container_path,
     ensure_settings_document, link_lock_path, link_manifest_path, link_project_naming,
     link_target_document_selector_parts, link_target_file_pairs_at, link_target_ordinals,
@@ -372,6 +372,27 @@ struct WallyRealmOutcome {
     removals: Vec<PathBuf>,
 }
 
+/// The scripts of the packages and where each goes. A manifest without
+/// packages leaves the folder empty.
+fn package_files(
+    realm: &WallyRealm,
+    target: &LinkTargetRef,
+    storage: &LinkTargetStorage,
+) -> Result<Vec<LinkFilePair>> {
+    if (realm.packages_dir.read_dir()).map_or(true, |mut entries| entries.next().is_none()) {
+        return Ok(Vec::new());
+    }
+    link_target_file_pairs_at(
+        target,
+        &realm.packages_dir,
+        true,
+        &storage.naming,
+        &storage.target_path,
+        &storage.source_root,
+        storage.source_is_file,
+    )
+}
+
 fn import_wally_realm(
     document: &mut SettingsBytecode,
     realm: &WallyRealm,
@@ -391,19 +412,7 @@ fn import_wally_realm(
     )?;
     let service_dir = storage.source_root.clone();
     let target_name = realm.target_name.clone();
-    let pairs = if realm.packages_dir.is_dir() {
-        link_target_file_pairs_at(
-            &target,
-            &realm.packages_dir,
-            true,
-            &storage.naming,
-            &storage.target_path,
-            &service_dir,
-            storage.source_is_file,
-        )?
-    } else {
-        Vec::new()
-    };
+    let pairs = package_files(realm, &target, storage)?;
     let target_prefix = std::iter::once(service.clone())
         .chain(target_segments.iter().cloned())
         .collect::<Vec<_>>();
@@ -646,20 +655,8 @@ fn wally_realm_is_fresh(
         storage,
         document,
     )?;
-    let pairs = link_target_file_pairs_at(
-        &target,
-        &realm.packages_dir,
-        true,
-        &storage.naming,
-        &storage.target_path,
-        &storage.source_root,
-        storage.source_is_file,
-    )?;
+    let pairs = package_files(realm, &target, storage)?;
     let target_dir = storage.target_path.clone();
-    if !target_dir.is_dir() {
-        return Ok(false);
-    }
-
     let mut expected_files = BTreeMap::new();
     for pair in pairs {
         expected_files.insert(
@@ -669,7 +666,8 @@ fn wally_realm_is_fresh(
         );
     }
     let mut actual_files = BTreeMap::new();
-    for entry in WalkDir::new(&target_dir).follow_links(false) {
+    let packages = (target_dir.is_dir()).then(|| WalkDir::new(&target_dir).follow_links(false));
+    for entry in packages.into_iter().flatten() {
         let entry = entry?;
         if entry.file_type().is_symlink() {
             return Ok(false);
@@ -1402,6 +1400,24 @@ mod tests {
             "{refused}"
         );
         fs::remove_file(service_dir.join("Packages/Own.luau")).unwrap();
+        let without_packages = WallyRealm {
+            packages_dir: temp_dir("wally-no-packages"),
+            service: realm.service.clone(),
+            target_name: realm.target_name.clone(),
+            ..realm
+        };
+        fs::create_dir_all(&without_packages.packages_dir).unwrap();
+        let outcome = import_wally_realm(
+            &mut document.clone(),
+            &without_packages,
+            &storage,
+            false,
+            &HashSet::new(),
+        );
+        assert!(outcome.unwrap().writes.is_empty());
+        let mut document = document.clone();
+        assert!(!wally_realm_is_fresh(&document, &without_packages, &storage).unwrap());
+        fs::remove_dir_all(without_packages.packages_dir).unwrap();
         let outcome = import(&mut document).unwrap();
         let writes = outcome.writes.into_keys().collect::<Vec<_>>();
         assert_eq!(
