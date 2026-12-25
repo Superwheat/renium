@@ -1495,6 +1495,46 @@ fn laid_out(context: &BoundContext, project: &ProjectSnapshot) -> Result<Project
     Ok(ProjectSnapshot { entries })
 }
 
+/// How often `cmp studio` took Studio from the held pull.
+static COMPARED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds the folder `cmp studio` reads in place of the open place to what
+/// Studio holds: the services it answers stand there as Studio has them, the
+/// files hold the others as it does, and the pull stays held.
+fn compared_beside_files(
+    fixture: &Fixture,
+    paths: &[PathBuf],
+    studio: &ProjectSnapshot,
+) -> Result<()> {
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let folder = Path::new(&context.root).join(".renium").join("beside");
+    let Some(services) = studio_beside_files(context, bridge, &folder, Vec::new())? else {
+        return Ok(());
+    };
+    COMPARED_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut read = capture_snapshot(Path::new(&context.root), paths)?;
+    let scopes = service_scopes(context)?;
+    let scope = ScopeSet::new(services.iter().flat_map(|service| &scopes[service]));
+    read.entries.retain(|path, _| !scope.contains(path));
+    let beside = capture_snapshot(&folder, paths)?;
+    (read.entries).extend(
+        beside
+            .entries
+            .into_iter()
+            .filter(|(path, _)| scope.contains(path)),
+    );
+    if let Some(why) = super::sim::unsettled(&read, studio)? {
+        bail!("cmp studio reads {services:?} otherwise than Studio holds them: {why}");
+    }
+    fs::remove_dir_all(folder)?;
+    let kept = bridge.verified_full_pushes.lock_recover();
+    anyhow::ensure!(
+        kept.contains_key("push-fixture"),
+        "cmp studio let the pull go"
+    );
+    Ok(())
+}
+
 /// One Live Sync start of the model's start `drawn`, with the pull's
 /// baseline held or Studio captured. Studio is the model's: a capture
 /// stages what it holds over the files, an export writes the services it is
@@ -1560,11 +1600,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
     }
     fixture.tracker.lock().unwrap().answer = Some(drawn.scope.clone());
     let studio = std::rc::Rc::new(RefCell::new(studio));
-    let requested = capture_requests();
     CAPTURES.with(|slot| {
         let mut captures = slot.borrow_mut();
         captures.clear();
-        for _ in 0..8 {
+        for _ in 0..9 {
             let (studio, root, paths) = (studio.clone(), root.to_path_buf(), paths.clone());
             captures.push_back(Box::new(move |_| {
                 let (_, stage) = last_requested();
@@ -1578,6 +1617,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: bool) -> 
             }));
         }
     });
+    if hold {
+        compared_beside_files(&fixture, &paths, &studio.borrow())?;
+    }
+    let requested = capture_requests();
     let exports = std::rc::Rc::new(std::cell::Cell::new(0));
     let (exported, held, by_service) = (exports.clone(), studio.clone(), scopes.clone());
     crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
@@ -1829,6 +1872,10 @@ fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
         return;
     }
+    assert!(
+        COMPARED_HELD.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "no comparison read the held pull"
+    );
     for (count, what) in DRAWN_COUNTS.iter().zip(DRAWN_OUTCOMES) {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,
