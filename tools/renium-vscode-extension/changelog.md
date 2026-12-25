@@ -173,6 +173,8 @@
 - Renaming a script or folder only in upper and lower case renames its instance on Linux too and keeps its attributes and children. Two names that differ in nothing else are refused.
 - Saving a script in an editor that still has its old file open, after it became a folder with an `init` file, goes into the new file. It used to count as a second script.
 - Editing or deleting one of several instances with the same name reaches the right one, also when Studio lists them in another order.
+- `rbx rn`, `mv`, `cp` and `rm` take the `.meta.json` of a script or folder along. They refused such an instance, and `rbx ba --batch` left the file behind, so its values were lost.
+- A script with a `.meta.json` can be duplicated in Studio. A second instance of its name stopped Live Sync and every command of the project.
 - `rbx pi` over an existing project stops and lists the files changed since the last import or sync instead of overwriting them.
 - `rbx rev --path FILE` puts a single script back as it was before a sync. It used to print it only.
 - `git revert` and `git merge` no longer mix up a removed instance with one added later, and merges no longer report conflicts where one side only spells out a default value. A service that both branches stored for the first time merges into one.

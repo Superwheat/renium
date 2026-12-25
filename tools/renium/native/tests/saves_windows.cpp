@@ -1,4 +1,5 @@
 #include "../renium_saves_windows.cpp"
+#include <TlHelp32.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -123,7 +124,7 @@ int main(int count, char**) {
     if (count > 1) return 7;
     const auto code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     std::memcpy(code, kPrologue, sizeof(kPrologue));
-    const auto jump = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&Record));
+    const auto jump = Jump(reinterpret_cast<std::uintptr_t>(&Record));
     std::memcpy(code + sizeof(kPrologue), jump.data(), jump.size());
     std::memcpy(code + 256, kCheck, sizeof(kCheck));
     DWORD previous = 0;
@@ -214,7 +215,7 @@ int main(int count, char**) {
     CHECK(std::memcmp(code, kPrologue, sizeof(kPrologue)) == 0 && std::memcmp(code + 256, kCheck, sizeof(kCheck)) == 0);
     CHECK(Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "https://gamepersistence.roblox.com/v2/x");
 
-    auto other = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
+    auto other = Jump(reinterpret_cast<std::uintptr_t>(&RecordOther));
     Write(code, other);
     ReniumSavesStart(&input);
     CHECK(input.status == 1 && Sent(setopt, "https://gamepersistence.roblox.com/v2/x") == "seen by the other");
@@ -225,7 +226,7 @@ int main(int count, char**) {
     ReniumSavesStart(&input);
     CHECK(input.status == 0 && std::string_view(input.error).find("something else") != std::string_view::npos);
 
-    const auto twice = renium_code::Jump(reinterpret_cast<std::uintptr_t>(&Twice));
+    const auto twice = Jump(reinterpret_cast<std::uintptr_t>(&Twice));
     std::vector<unsigned char> own(reinterpret_cast<const unsigned char*>(kPrologue), reinterpret_cast<const unsigned char*>(kPrologue + std::size(kPrologue)));
     own.insert(own.end(), twice.begin(), twice.end());
     for (const auto& function : {own, twice}) {
