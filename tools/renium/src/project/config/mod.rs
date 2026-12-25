@@ -2687,10 +2687,6 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                     }),
                 });
             }
-            anyhow::ensure!(
-                cfg!(not(target_os = "macos")) || setting.key != "studioFpsMode",
-                crate::studio::fps::NOT_ON_MACOS
-            );
             let scope = scope_of(args.scope, setting.key);
             ensure_writable_scope(scope)?;
             let path = writable_config_scope_path(scope, &args.root)?;
@@ -3435,10 +3431,7 @@ pub(crate) fn set_user_studio_fps_mode(mode: Value) -> Result<()> {
 }
 
 fn apply_user_fps_change(scope: ConfigScope, key: Option<&str>) -> Result<()> {
-    if !cfg!(target_os = "macos")
-        && scope == ConfigScope::User
-        && key.is_none_or(|key| key == "studioFpsMode")
-    {
+    if scope == ConfigScope::User && key.is_none_or(|key| key == "studioFpsMode") {
         if crate::studio::fps::helpers_disabled()
             && (key.is_none() || user_studio_fps_mode().ok() == Some(json!("default")))
         {

@@ -3408,7 +3408,7 @@ pub(crate) fn new_store_document(settings_file: &Path, service: &str) -> Result<
             (true, false) => (container_class(above, &name).to_string(), Map::new()),
             (true, true) => {
                 let naming = crate::project::config::cached_script_naming(&folder);
-                crate::rbx::model::source_directory_instance(&folder, above, &naming, false)?
+                crate::rbx::model::source_directory_instance(&folder, above, &naming)?
             }
         };
         let mut root = SettingsBytecodeInstance::new("editor:0".to_string(), name, class, None);

@@ -132,6 +132,17 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		end
 		return { ok = true, settings = current, before = before, changed = changedNames, maximum = maximum }
 	end
+
+	-- Gives back what `guard` raised for a view in a size of its own, once before
+	-- Studio's simulator ends, which keeps for good a level it finds raised, and
+	-- once after, since that puts back what it noted itself.
+	function api.putBack(guard)
+		guard.elsewhere = true
+		if guard.given then
+			guard.settings = read(getSettings())
+		end
+		guard.given = #api.handle({ action = "restore", guard = guard }).restored > 0
+	end
 	api.maximum = maximum
 	return api
 end

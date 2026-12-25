@@ -45,6 +45,7 @@ pub(super) fn probe_operation(
         | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
+        | NativeOperation::FpsUnlock
         | NativeOperation::PackageNotices => {
             let resolved = match title {
                 "" => super::target_name(pid, title).unwrap_or_default(),
@@ -74,6 +75,7 @@ pub(super) fn probe_operation(
         NativeOperation::StudioActions => {
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
+        NativeOperation::Recording => film::probe(pid),
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
@@ -94,6 +96,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Err(Unjudged::RunningOnly("whether its sound can be muted").into())
         }
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
+        NativeOperation::Recording => Err(Unjudged::RunningOnly("what it draws with").into()),
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
         }
@@ -113,6 +116,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::AttributeObservation
         | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
+        | NativeOperation::FpsUnlock
         | NativeOperation::PackageNotices => {
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
@@ -185,13 +189,11 @@ fn studio_symbols(path: &Path) -> Result<serde_json::Value> {
 
 fn unsupported(operation: NativeOperation) -> Unjudged {
     Unjudged::Unsupported(match operation {
-        NativeOperation::FpsUnlock => "Studio FPS unlock is supported on Windows",
         NativeOperation::SeparateSaves => "Play with separate saves is supported on Windows",
         NativeOperation::Input => {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
         NativeOperation::Gamepad => "Virtual gamepad input is only supported on Windows",
-        NativeOperation::Recording => "A recording copies the window on macOS",
         NativeOperation::PublishAs => "Studio native Publish As is only supported on Windows",
         NativeOperation::ServiceReader => {
             "Native service deserialization is not implemented on macOS; use plugin binary import"
@@ -208,6 +210,8 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
 
 #[path = "macos_film.rs"]
 mod film;
+#[path = "macos_fps.rs"]
+mod fps;
 #[path = "macos_image.rs"]
 mod image;
 #[path = "macos_lookup.rs"]
@@ -217,6 +221,7 @@ mod properties;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use film::FilmHook;
+pub(crate) use fps::FpsControl;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
@@ -279,6 +284,19 @@ pub(crate) fn suppress_package_notices(pid: u32) -> Result<()> {
 /// Changes one byte of Studio's own data. `change` holds the new value below
 /// the one it replaces; 0 stands for a flag that is raised.
 fn set_byte(pid: u32, build: &lookup::Build, address: u64, change: u32) -> Result<()> {
+    let numbers = [0, address - build.image.base];
+    let uuid = &build.image.uuid;
+    ask_helper(pid, SET_BYTE_REQUEST, change, numbers, uuid, &[]).map(drop)
+}
+
+fn ask_helper(
+    pid: u32,
+    command: u32,
+    detail: u32,
+    numbers: [u64; 2],
+    uuid: &[u8; 16],
+    payload: &[u8],
+) -> Result<[u64; 2]> {
     let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
     let mut socket = UnixStream::connect(&socket_path).with_context(|| {
         format!(
@@ -287,20 +305,22 @@ fn set_byte(pid: u32, build: &lookup::Build, address: u64, change: u32) -> Resul
     })?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut request = Vec::with_capacity(48);
+    let mut request = Vec::with_capacity(56 + payload.len());
     for value in [
         REQUEST_MAGIC,
         REQUEST_VERSION,
-        SET_BYTE_REQUEST,
+        command,
+        payload.len() as u32,
         0,
-        0,
-        change,
+        detail,
     ] {
         request.extend_from_slice(&value.to_le_bytes());
     }
-    request.extend_from_slice(&0u64.to_le_bytes());
-    request.extend_from_slice(&(address - build.image.base).to_le_bytes());
-    request.extend_from_slice(&build.image.uuid);
+    for number in numbers {
+        request.extend_from_slice(&number.to_le_bytes());
+    }
+    request.extend_from_slice(uuid);
+    request.extend_from_slice(payload);
     socket
         .write_all(&request)
         .context("Could not send Studio's native helper a request")?;
@@ -322,7 +342,7 @@ fn set_byte(pid: u32, build: &lookup::Build, address: u64, change: u32) -> Resul
             native_helper_error(&String::from_utf8_lossy(&text_bytes[..end]))
         );
     }
-    Ok(())
+    Ok([8, 16].map(|at| read_u64(&response, at).unwrap_or(0)))
 }
 
 #[link(name = "proc")]

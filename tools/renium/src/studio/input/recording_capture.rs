@@ -20,6 +20,7 @@ use super::view::{Pixels, Place};
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> i32;
 }
 
@@ -260,8 +261,13 @@ fn standing(target: HWND) -> Option<Place> {
         view: target as i64,
         window: root as i64,
         size: (right - left, bottom - top),
+        scale: scale(target),
         shown: (inside_x, inside_y, width, height),
     })
+}
+
+pub(super) fn scale(window: HWND) -> f64 {
+    f64::from(unsafe { GetDpiForWindow(window) }) / 96.0
 }
 
 /// The same as `place_of`, in the window that the desktop around Wine
@@ -290,6 +296,7 @@ pub(crate) fn on_desktop(pid: u32, view: i64) -> Result<Option<Place>> {
         view,
         window: known_as as i64,
         size: (right - left, bottom - top),
+        scale: scale(target),
         shown: (
             left - x + region.left,
             top - y + region.top,
