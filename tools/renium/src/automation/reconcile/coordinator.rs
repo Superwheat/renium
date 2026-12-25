@@ -70,6 +70,9 @@ struct ReconcileCapture {
     /// Studio's side; empty where the start knows it to be the files.
     studio: ProjectSnapshot,
     editor: ProjectSnapshot,
+    /// Studio's stores whose same-named siblings it has in another order than
+    /// the files, with the files as they stand in Studio.
+    apart: Option<(ProjectSnapshot, ProjectSnapshot)>,
     loaded_baseline: Option<ProjectSnapshot>,
     link_enforcement: Option<crate::project::package_links::LinkEnforcement>,
     publish_paths: Vec<PathBuf>,
@@ -82,9 +85,22 @@ impl ReconcileCapture {
             stage,
             studio,
             editor,
+            apart: None,
             loaded_baseline: None,
             link_enforcement: None,
         }
+    }
+
+    /// The files that stand otherwise in Studio.
+    fn placed_otherwise(&self) -> Vec<PathBuf> {
+        let Some((_, standing)) = &self.apart else {
+            return Vec::new();
+        };
+        let (files, standing) = (&self.editor.entries, &standing.entries);
+        (files.keys().chain(standing.keys()))
+            .filter(|path| files.get(*path) != standing.get(*path))
+            .cloned()
+            .collect()
     }
 }
 
@@ -147,6 +163,7 @@ fn capture_for_reconcile(
         stage,
         studio,
         editor,
+        apart: None,
         loaded_baseline,
         link_enforcement,
         publish_paths,
@@ -571,21 +588,46 @@ fn compared_capture(
     let root = Path::new(&context.root);
     unkept::stand_in(root, &setup.key, &capture.editor, &mut capture.studio)?;
     (capture.stage).settle_unheld(&mut capture.studio, Some(&capture.editor))?;
+    capture.apart = in_another_order(root, &setup.key, (&capture.editor, &mut capture.studio))?;
+    let files = (capture.apart.as_ref()).map_or(&capture.editor, |(_, files)| files);
     let phase = Instant::now();
     // The files against Studio's capture, as a push compares them: a
     // store by the instances that differ where that says as much.
     let mut side_prepared = HashMap::new();
-    let side_differences = super::replacement::snapshot_differences_prepared(
-        &capture.editor,
+    let mut side_differences = super::replacement::snapshot_differences_prepared(
+        files,
         &capture.studio,
         Some(&mut side_prepared),
         true,
     )?;
+    side_differences.extend(capture.placed_otherwise());
     // The merge reads a much changed store itself, and its push goes as one
     // patch: only a few changed instances are worth holding until then.
     side_prepared.retain(|_, change| !reads_more_than(&change.previous, SENT_ONE_BY_ONE));
     log_reconcile_timing("side comparison", phase);
     Ok((capture, side_differences, side_prepared))
+}
+
+/// Studio's stores whose same-named siblings it has in another order than the
+/// `files`, by the order kept beside the last sync, with the files as they
+/// stand in Studio.
+fn in_another_order(
+    root: &Path,
+    key: &str,
+    (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
+) -> Result<Option<(ProjectSnapshot, ProjectSnapshot)>> {
+    let kept = kept_order(&super::types::pull_state_path(root, key))?;
+    let Some(synced) = (kept.values().any(|apart| apart.namesakes))
+        .then(|| saved_synced_files(root, key))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let apart = studio_order::stores_in_kept_order(files, studio, &synced)?;
+    let mut standing = files.clone();
+    studio_order::stand_as_studio(&mut standing, files, &apart)?;
+    Ok((standing != *files).then_some((apart, standing)))
 }
 
 /// Where Studio moved since the proof of `held` as `scope` says, or why every
@@ -1756,29 +1798,30 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let (
-            ReconcileCapture {
-                stage,
-                studio,
-                editor,
-                loaded_baseline,
-                link_enforcement,
-                publish_paths,
-            },
-            side_differences,
-            mut side_prepared,
-        ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        let (capture, side_differences, mut side_prepared) =
+            compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
+        let placed_otherwise = capture.placed_otherwise();
+        let ReconcileCapture {
+            stage,
+            studio,
+            editor,
+            apart,
+            loaded_baseline,
+            link_enforcement,
+            publish_paths,
+        } = capture;
+        let standing = apart.as_ref().map_or(&editor, |(_, files)| files);
         setup.unheld = stage.unheld_note();
         record.studio_differs = setup.unheld.is_some();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
             &record,
-            [&editor, &studio],
+            [standing, &studio],
             &side_differences,
             || {
                 let phase = Instant::now();
-                let baseline = match loaded_baseline {
+                let mut baseline = match loaded_baseline {
                     Some(baseline) => Some(baseline),
                     None => synced_before(
                         (context, bridge),
@@ -1787,6 +1830,9 @@ impl Coordinator {
                         &side_differences,
                     )?,
                 };
+                if let (Some(baseline), Some((there, _))) = (&mut baseline, &apart) {
+                    studio_order::stand_as_studio(baseline, &editor, there)?;
+                }
                 log_reconcile_timing("baseline load", phase);
                 Ok(baseline)
             },
@@ -1824,6 +1870,7 @@ impl Coordinator {
         if verify_mode_holds(context, setup, &mut record, &changes)? {
             return Ok(());
         }
+        changes.editor.extend(placed_otherwise);
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
         let compared = Some((&publish_paths[..], &changes));
@@ -1844,7 +1891,7 @@ impl Coordinator {
         )?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
-            (&editor, [&studio; 2], &merged),
+            (standing, [&studio; 2], &merged),
             &mut changes,
             (link_enforcement.as_ref(), bulk_eligible),
             &mut side_prepared,

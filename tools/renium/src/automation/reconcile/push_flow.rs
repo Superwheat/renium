@@ -2694,8 +2694,15 @@ fn push_compared_project(
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
-    let aligned =
-        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, captured)?;
+    let aligned = studio_order::aligned_as_the_files(
+        &compared,
+        &mut studio,
+        |path| kept_ids.get(path).cloned(),
+        synced,
+        captured,
+        &beside,
+    )?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
