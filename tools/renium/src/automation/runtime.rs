@@ -4418,17 +4418,10 @@ fn keep_sourcemap(bridge: &BridgeServer, bound: &Value) {
     let (Some(project), Some(root), true) = (project, root, bound["initialized"] == true) else {
         return;
     };
-    #[cfg(any(windows, target_os = "macos"))]
-    let rewritten = {
-        let held = Arc::clone(&bridge.verified_full_pushes);
-        move |root: &Path| reconcile::sourcemap_rewritten(&held, root)
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let rewritten = {
-        let _ = bridge;
-        |_: &Path| Ok(())
-    };
-    crate::project::sourcemap::keep_project_sourcemap(project, root, rewritten);
+    let held = Arc::clone(&bridge.verified_full_pushes);
+    crate::project::sourcemap::keep_project_sourcemap(project, root, move |root| {
+        automation::reconcile::sourcemap_rewritten(&held, root)
+    });
 }
 
 fn collab_operation(

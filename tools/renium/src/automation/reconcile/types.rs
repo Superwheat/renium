@@ -830,7 +830,6 @@ pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Res
 
 /// Has the baselines over the files of `root` take the sourcemap that was made
 /// anew from these files for the one their pull left.
-#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sourcemap_rewritten(held: &VerifiedFullPushCache, root: &Path) -> Result<()> {
     let left = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
     for held in held.lock_recover().values_mut() {

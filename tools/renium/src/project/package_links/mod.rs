@@ -4433,17 +4433,15 @@ pub(crate) fn link_cache_fingerprint(
         ..LinkResolveOptions::default()
     };
     let mut inputs = BTreeMap::<String, Option<String>>::new();
+    let lock = link_lock_path(project_root);
     for target in resolve_link_targets(project_root, &src_root, &manifest, &options) {
         if target.broken || !target.read_only {
             continue;
         }
-        if !target.resolved {
-            return Ok(json!({ "manifest": manifest_hash, "unresolved": target.link_id }));
-        }
-        for path in target
-            .package_source
-            .iter()
+        // The lock tells what a link has whose source cannot be reached.
+        for path in (target.package_source.iter())
             .chain(target.files.iter().map(|pair| &pair.canonical))
+            .chain((!target.resolved).then_some(&lock))
         {
             inputs.entry(link_path_key(path)).or_insert_with(|| {
                 fs::read(path)
