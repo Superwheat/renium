@@ -214,15 +214,27 @@ fn captured(
     Ok((captured, staged))
 }
 
+/// The names from the service of `document` down to the instance at `row`.
+fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let mut path = std::iter::successors(Some(row), above)
+        .map(|row| document.instances[row].name.clone())
+        .collect::<Vec<_>>();
+    path.reverse();
+    path
+}
+
 /// `project` where a reference to an instance no store holds names none, as
 /// Studio has it once that is gone.
 fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSnapshot> {
     let mut stores = Vec::new();
     let mut held = HashSet::new();
+    let mut paths = HashSet::new();
     for (path, entry) in &project.entries {
         if crate::snapshot::export::is_store_path(path) {
             let document = settings_document(Some(entry))?;
             held.extend(document.instances.iter().map(|row| row.settings_id.clone()));
+            paths.extend((0..document.instances.len()).map(|row| names_down_to(&document, row)));
             stores.push((path.clone(), document));
         }
     }
@@ -231,7 +243,13 @@ fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSn
         for row in &mut document.instances {
             row.properties.retain(|_, value| {
                 let id = value.get("settingsId").and_then(Value::as_str);
-                let stays = id.is_none_or(|id| held.contains(id));
+                let path = value.get("pathSegments").and_then(Value::as_array);
+                let path = path.map(|path| path.iter().filter_map(text).map(str::to_string));
+                let stays = match (id, path) {
+                    (Some(id), _) => held.contains(id),
+                    (None, Some(path)) => paths.contains(&path.collect::<Vec<_>>()),
+                    (None, None) => true,
+                };
                 dangling |= !stays;
                 stays
             });
@@ -385,11 +403,7 @@ fn take_push(
                 .map(|parent| &document.instances[parent].settings_id)
                 .map(|parent| held_in(studio, service, parent).unwrap_or_else(|| parent.clone()));
             if node.source.is_some() {
-                let above = |row: &usize| document.instances[*row].parent_index;
-                let mut path = std::iter::successors(Some(row), above)
-                    .map(|row| document.instances[row].name.clone())
-                    .collect::<Vec<_>>();
-                path.reverse();
+                let path = names_down_to(&document, row);
                 let held = held_in(&before, service, id);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
@@ -401,8 +415,13 @@ fn take_push(
             let known = held_in(studio, service, id).or_else(|| {
                 held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
             });
+            // What a push makes has the UniqueId of no row that moved here.
             let id = known.unwrap_or_else(|| {
-                let taken = studio.nodes.contains_key(id);
+                let own = super::super::sim::unique_id(id);
+                let taken = studio.nodes.contains_key(id)
+                    || (document.instances.iter().enumerate()).any(|(at, other)| {
+                        at != row && other.properties.get("UniqueId") == Some(&own)
+                    });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
             studio.nodes.insert(id, node);
