@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -575,12 +576,12 @@ fn editor_mutation_package_targets(
     changes: &EditorChangeSet,
     binary_import: Option<&EditorBinaryImport>,
 ) -> Vec<Value> {
-    let native_services = binary_import
-        .into_iter()
-        .flat_map(|import| import.groups.iter().map(|group| group.service.as_str()))
-        .collect::<BTreeSet<_>>();
     let mut keys = BTreeSet::new();
     let mut targets = Vec::new();
+    // The import brings what is below its roots, and none is below a package.
+    let is_imported = |service: &str, path: &[String], ordinals: &[usize]| {
+        binary_import.is_some_and(|import| import.imports_path(service, path, ordinals))
+    };
     let mut add = |(service, class, id): (&str, &str, Option<&str>),
                    path: &[String],
                    ordinals: &[usize],
@@ -622,7 +623,12 @@ fn editor_mutation_package_targets(
         }
     };
     for change in &changes.source_changes {
-        if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
+        if change.class_name != "PackageLink"
+            && !is_imported(
+                &change.service,
+                &change.path_segments,
+                &change.path_ordinals,
+            )
         {
             add(
                 (
@@ -638,7 +644,12 @@ fn editor_mutation_package_targets(
         }
     }
     for change in &changes.property_changes {
-        if change.class_name != "PackageLink" && !native_services.contains(change.service.as_str())
+        if change.class_name != "PackageLink"
+            && !is_imported(
+                &change.service,
+                &change.path_segments,
+                &change.path_ordinals,
+            )
         {
             add(
                 (
@@ -654,11 +665,15 @@ fn editor_mutation_package_targets(
         }
     }
     for change in &changes.instance_changes {
-        if native_services.contains(change.service.as_str()) {
-            continue;
-        }
         for instance in &change.instances {
-            if instance.anchor_only || instance.class_name == "PackageLink" {
+            if instance.anchor_only
+                || instance.class_name == "PackageLink"
+                || is_imported(
+                    &change.service,
+                    &instance.path_segments,
+                    &instance.path_ordinals,
+                )
+            {
                 continue;
             }
             add(
@@ -700,7 +715,7 @@ fn editor_mutation_package_targets(
         }
     }
     for patch in &changes.bulk_property_patches {
-        if native_services.contains(patch.service.as_str()) {
+        if binary_import.is_some_and(|import| import.imports_service(&patch.service)) {
             continue;
         }
         for package_root in &patch.package_targets {
@@ -4929,7 +4944,7 @@ fn push_with_reader_platform(
     };
     log_timing("native editor unchanged source filter", phase_started);
     let phase_started = Instant::now();
-    let mut missing = HashSet::new();
+    let (mut missing, mut packages) = (HashSet::new(), Vec::new());
     let ownership_targets = if args.edited_values.is_empty() {
         editor_mutation_package_targets(&changes, None)
     } else {
@@ -4949,6 +4964,7 @@ fn push_with_reader_platform(
                 Ok((path.path_segments, path.path_ordinals))
             })
             .collect::<Result<_>>()?;
+        packages = found.packages;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
@@ -5010,7 +5026,17 @@ fn push_with_reader_platform(
         return Ok(summary);
     }
     let mut selection = if prepared_binary_import.is_none() {
-        select_editor_binary_import(&args, &changes, bridge)?
+        // What goes into a package first takes it out of its sync.
+        let mut importable = Cow::Borrowed(&missing);
+        if !packages.is_empty() {
+            importable.to_mut().retain(|(segments, ordinals)| {
+                !packages.iter().any(|package| {
+                    segments.starts_with(&package.path_segments)
+                        && ordinals.starts_with(&package.path_ordinals)
+                })
+            });
+        }
+        select_editor_binary_import(&args, &changes, &importable, bridge)?
     } else {
         None
     };
@@ -5029,11 +5055,7 @@ fn push_with_reader_platform(
         return Ok(summary);
     }
     if prepared_binary_import.is_none() && reviews_shown.get() != selected_after_review {
-        crate::studio::native::import::refresh_import_after_review(
-            &mut selection,
-            &changes,
-            bridge,
-        )?;
+        crate::studio::native::import::refresh_import_after_review(&mut selection, bridge)?;
     }
     let mut binary_import = if prepared_binary_import.is_some() {
         prepared_binary_import
@@ -5456,8 +5478,9 @@ fn can_inline_bulk_commit(
 
 /// The native setter finds its target by path from the service root, and an
 /// import's incoming roots join the service only at commit. Engine-set fields
-/// of imported instances (a texture pack, a mesh id the reader dropped) are
-/// held back here and written by `apply_deferred_native_rows` afterwards.
+/// of imported instances that the binary does not bring (a texture pack, a
+/// mesh id the reader dropped) are held back here and written by
+/// `apply_deferred_native_rows` afterwards.
 fn defer_imported_native_root_rows(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
@@ -5483,10 +5506,12 @@ fn defer_imported_native_root_rows(
         {
             return true;
         }
+        let is_left_out = import.left_out(change);
         let names = change
             .properties
             .keys()
             .filter(|name| super::native_roots::is_property(&change.class_name, name))
+            .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -9130,6 +9155,8 @@ mod sync_tests {
                 additive: false,
                 service: "ReplicatedStorage".to_string(),
                 target_path: vec!["ReplicatedStorage".to_string()],
+                target_ordinals: Vec::new(),
+                target_settings_id: None,
                 count: 1,
                 payload_root_name: "payload".to_string(),
                 expected_structure: None,
@@ -9143,10 +9170,14 @@ mod sync_tests {
                 change_generation: None,
             }],
             instance_count: 0,
-            post_apply_properties_by_class: HashMap::new(),
+            post_apply_properties_by_class: crate::editor::types::import_property_omissions(
+                HashMap::new(),
+                false,
+            ),
             post_apply_properties_by_path: HashMap::new(),
             external_references_post_applied: false,
             viewport_references_post_applied: false,
+            imported: std::sync::OnceLock::new(),
         }
     }
 
@@ -10311,6 +10342,8 @@ mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
+        (import.post_apply_properties_by_class)
+            .insert("MeshPart".into(), HashSet::from(["MeshId".into()]));
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10346,7 +10379,10 @@ mod sync_tests {
                 row(
                     &["ReplicatedStorage", "Car", "Body", "Mesh"],
                     "MeshPart",
-                    &[("MeshId", json!("rbxassetid://2"))],
+                    &[
+                        ("MeshId", json!("rbxassetid://2")),
+                        ("SourceAssetId", json!(7)),
+                    ],
                 ),
             ],
             ..EditorChangeSet::default()
@@ -10357,12 +10393,14 @@ mod sync_tests {
             individual_import_write_count(&changes.deferred_native_rows),
             2
         );
-        assert_eq!(changes.property_changes.len(), 2);
-        assert!(
-            changes.property_changes[0]
-                .properties
-                .contains_key("SourceAssetId")
-        );
+        assert_eq!(changes.property_changes.len(), 3);
+        for row in [&changes.property_changes[0], &changes.property_changes[2]] {
+            assert_eq!(
+                row.properties.keys().collect::<Vec<_>>(),
+                ["SourceAssetId"],
+                "the import brings it"
+            );
+        }
         assert_eq!(
             changes.property_changes[1]
                 .properties

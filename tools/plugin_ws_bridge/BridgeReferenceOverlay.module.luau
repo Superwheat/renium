@@ -298,20 +298,23 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		return count
 	end
 
-	local function pathExtendsTarget(pathSegments: { string }, targetPath: { string }): boolean
-		if #pathSegments <= #targetPath then
+	local function pathOrdinal(pathOrdinals: { number }?, index: number): number
+		return if pathOrdinals ~= nil then pathOrdinals[index] or 1 else 1
+	end
+
+	local function pathExtendsTarget(pathSegments: { string }, pathOrdinals: { number }?, group: any): boolean
+		if #pathSegments <= #group.targetPath then
 			return false
 		end
-		for index, segment in ipairs(targetPath) do
-			if pathSegments[index] ~= segment then
+		for index, segment in ipairs(group.targetPath) do
+			if
+				pathSegments[index] ~= segment
+				or group.targetOrdinals ~= nil and pathOrdinal(pathOrdinals, index) ~= group.targetOrdinals[index]
+			then
 				return false
 			end
 		end
 		return true
-	end
-
-	local function pathOrdinal(pathOrdinals: { number }?, index: number): number
-		return if pathOrdinals ~= nil then pathOrdinals[index] or 1 else 1
 	end
 
 	local function incomingRootKey(
@@ -338,7 +341,7 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		local selectedGroup = nil
 		local targetLength = 0
 		for _, group in ipairs(prepared) do
-			if #group.targetPath > targetLength and pathExtendsTarget(pathSegments, group.targetPath) then
+			if #group.targetPath > targetLength and pathExtendsTarget(pathSegments, pathOrdinals, group) then
 				selectedGroup = group
 				targetLength = #group.targetPath
 			end

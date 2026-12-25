@@ -7,7 +7,7 @@ use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
 use tungstenite::{Message, WebSocket, protocol::Role};
 
 #[test]
-fn additive_existence_errors_do_not_take_the_older_plugin_route() {
+fn additive_existence_errors_do_not_take_the_ordinary_route() {
     for failed in [false, true] {
         let args = PushEditorChangesArgs::new(
             ProjectSourceArgs {
@@ -43,14 +43,35 @@ fn additive_existence_errors_do_not_take_the_older_plugin_route() {
             assert_eq!(request["method"], "getEditorServiceChangeGenerations");
             socket.send(Message::Text(json!({"id":request["id"],"ok":!failed,"error":"existence timed out","result":{"generations":{"Workspace":7}}}).to_string().into())).unwrap();
         });
-        let result = select_editor_binary_import(&args, &changes, &bridge);
-        if failed {
-            assert!(result.err().unwrap().to_string().contains("retry the sync"));
-        } else {
-            assert!(result.unwrap().is_none(), "old plugin cannot prove absence");
-        }
+        let result = select_editor_binary_import(&args, &changes, &missing_of(&changes), &bridge);
+        assert!(result.err().unwrap().to_string().contains("retry the sync"));
         drop(bridge);
         peer.join().unwrap();
+    }
+}
+
+/// As if Studio had none of the instances a push sends.
+fn missing_of(changes: &EditorChangeSet) -> MissingPlaces {
+    (changes.instance_changes.iter())
+        .filter(|change| change.mode == "upsertInstances")
+        .flat_map(|change| &change.instances)
+        .map(|row| (row.path_segments.clone(), row.path_ordinals.clone()))
+        .collect()
+}
+
+/// The new roots of these names and ids below `path`.
+fn new_roots(path: &[&str], ordinals: &[usize], roots: &[(&str, &str)]) -> NewRoots {
+    let mut names = BTreeMap::<_, Vec<_>>::new();
+    for (name, id) in roots {
+        let ids = names.entry((*name).to_string()).or_default();
+        ids.push((*id).to_string());
+    }
+    NewRoots {
+        service: path[0].into(),
+        path_segments: path.iter().map(ToString::to_string).collect(),
+        path_ordinals: ordinals.to_vec(),
+        settings_id: None,
+        roots: names,
     }
 }
 
@@ -92,7 +113,7 @@ fn preflight_peer(
                             )
                         })
                         .collect::<Map<_, _>>();
-                    json!({"generations":generations,"hasPackageLinks":packages,"absentRoots":{(service):["Clouds","Terrain"]}})
+                    json!({"generations":generations,"hasPackageLinks":packages,"absentRoots":[["Clouds","Terrain"]]})
                 }
                 "beginEditorBinaryExport" => {
                     json!({"groups":[{"service":service,"targetPath":[service],"count":1,"instanceCount":3,"classNames":["Folder","PackageLink"],"identityCarrierClass":"Folder","identityCarrierPrefix":"Identity","identityCarrierSlots":["A","B"],"identityCarrierCount":1}],"propertySchemaByClass":{"Folder":[["Archivable",1]]}})
@@ -224,8 +245,7 @@ fn package_preflight_scopes_and_validates_snapshot_services() -> Result<()> {
             &services,
             required.as_ref(),
             case == "full",
-            None,
-            None,
+            &[],
             PackagePreflightAttempt::default(),
         ) {
             Err(error) => assert!(
@@ -356,7 +376,9 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
             .insert(service.into(), std::sync::Arc::new(desired.clone()));
         let bridge = fixture();
         let peer = preflight_peer(&bridge, service, package)?;
-        let mut selected = select_editor_binary_import(&args, &changes, &bridge)?.unwrap();
+        let missing = missing_of(&changes);
+        let mut selected =
+            select_editor_binary_import(&args, &changes, &missing, &bridge)?.unwrap();
         if failed {
             selected.fallback_reason = Some(ServiceReaderFallback::DiscoveryFailed(
                 "missing reader".into(),
@@ -372,8 +394,12 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
                 changes.instance_changes.insert(0, removed);
             }
             assert_eq!(
-                additive_root_ids(&changes, &selected.additive_roots)[service]["Clouds"],
-                ["twin", "new"]
+                selected.additive_roots,
+                [new_roots(
+                    &[service],
+                    &[1],
+                    &[("Clouds", "twin"), ("Clouds", "new"), ("Terrain", "folder")]
+                )]
             );
             let check_uncertain = |duplicate, whole_service| -> Result<()> {
                 let mut uncertain_document = document.clone();
@@ -416,7 +442,8 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
                         RbxPlaceDocument::Borrowed(&replacement),
                     );
                 }
-                let selection = select_editor_binary_import(&args, &uncertain, &bridge)?.unwrap();
+                let selection =
+                    select_editor_binary_import(&args, &uncertain, &missing, &bridge)?.unwrap();
                 let import = build_editor_binary_import_with_documents(
                     &args, &uncertain, &bridge, selection, inputs,
                 )?;
@@ -542,7 +569,7 @@ fn failed_unread_preparation_stops_before_snapshot_export() -> Result<()> {
         &bridge,
         BinaryImportSelection {
             services: HashSet::from([service.into()]),
-            additive_roots: HashMap::new(),
+            additive_roots: Vec::new(),
             fallback_reason: Some(ServiceReaderFallback::Disabled),
             first_generation: None,
         },
@@ -579,6 +606,35 @@ fn additive_external_reference_keeps_the_complete_import_index() -> Result<()> {
 #[test]
 fn additive_invalid_reference_is_not_retried_as_a_store_decode() -> Result<()> {
     FORMATS.iter().try_for_each(check_invalid_reference)
+}
+
+#[test]
+fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
+    let row = |id: &str, name: &str, parent| {
+        SettingsBytecodeInstance::new(id.into(), name.into(), "Folder".into(), parent)
+    };
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![
+            SettingsBytecodeInstance::new(
+                "service".into(),
+                "Workspace".into(),
+                "Workspace".into(),
+                None,
+            ),
+            row("first", "Map", Some(0)),
+            row("held", "Row", Some(1)),
+            row("other", "Lamps", Some(0)),
+            row("second", "Map", Some(0)),
+            row("beside", "Row", Some(4)),
+            row("new", "Row", Some(4)),
+            row("below", "Leaf", Some(6)),
+        ],
+    };
+    let above = new_roots(&["Workspace", "Map"], &[1, 2], &[("Row", "new")]);
+    let rows = additive_subtree(&document, "Workspace", &[&above]).unwrap();
+    assert_eq!(rows.selected, [0, 1, 4, 6, 7]);
+    assert_eq!(rows.anchors, HashSet::from([0, 1, 4]));
 }
 
 #[test]
@@ -633,9 +689,9 @@ fn check_additive_source_layout(
         ("Map.".into(), "Map ".into()),
         (format!("{long}1"), format!("{long}2")),
     ];
-    let mut roots = HashSet::new();
+    let mut roots = BTreeMap::new();
     for (pair, (old, new)) in pairs.into_iter().enumerate() {
-        roots.insert(new.clone());
+        roots.insert(new.clone(), vec![format!("new-{pair}")]);
         for (side, name) in [("old", old), ("new", new)] {
             let parent = document.instances.len();
             let id = format!("{side}-{pair}");
@@ -689,15 +745,17 @@ fn check_additive_source_layout(
     std::fs::write(&path, (format.encode)(&document)?)?;
     // Compare against the decoded store: the codec normalizes reference selectors.
     let document = SettingsBytecode::read_file(&path)?;
-    let selected = additive_subtree(&document, service, &roots).unwrap();
-    assert!(additive_references_stay_inside(
-        &document, service, &selected
-    )?);
+    let above = NewRoots {
+        roots,
+        ..new_roots(&[service], &[1], &[])
+    };
+    let rows = additive_subtree(&document, service, &[&above]).unwrap();
+    assert!(additive_references_stay_inside(&document, service, &rows)?);
     let mut expected = None;
     for input in [
         RbxPlaceDocument::from_file_bytes(path.clone(), std::fs::read(&path)?)?,
-        independent_additive_document(&document, service, &selected, &dir),
-        additive_document_from_file(path.clone(), service, &roots, &dir)?,
+        independent_additive_document(&document, service, &rows, &dir),
+        additive_document_from_file(path.clone(), service, &[&above], &dir)?,
     ] {
         let mut build = build_rbx_place_with_documents(
             &src,
@@ -759,9 +817,9 @@ fn check_additive_source_layout(
     }
     assert_eq!(
         ADDITIVE_STORE_READS.lock().unwrap().remove(&path).unwrap(),
-        (1, selected.len() - 1, false)
+        (1, rows.selected.len() - 1, false)
     );
-    check_additive_legacy_fallbacks(format, &document, service, &roots, &path, &dir)?;
+    check_additive_legacy_fallbacks(format, &document, service, &above, &path, &dir)?;
     Ok(())
 }
 
@@ -877,21 +935,21 @@ fn check_scoped_additive_route(
         while let Ok(Message::Text(text)) = socket.read() {
             let req: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(req["method"], "getEditorServiceChangeGenerations");
-            assert_eq!(req["params"]["rootNames"][service], json!(["Incoming"]));
             assert_eq!(
-                req["params"]["rootIds"][service]["Incoming"],
-                json!(["new"])
+                req["params"]["roots"],
+                json!([{"service":service,"pathSegments":[service],"pathOrdinals":[1],
+                    "roots":{"Incoming":["new"]}}])
             );
             requests += 1;
             let names = if absent { vec!["Incoming"] } else { Vec::new() };
             socket.send(Message::Text(json!({"id":req["id"],"ok":true,"result":{
-                "generations":{(service):7},"hasPackageLinks":{(service):false},"absentRoots":{(service):names}
+                "generations":{(service):7},"hasPackageLinks":{(service):false},"absentRoots":[names]
             }}).to_string().into())).unwrap();
         }
         assert_eq!(requests, 1, "existence was requested twice");
     });
     READER_PREFLIGHTS.set(0);
-    let selection = select_editor_binary_import(&args, &changes, &bridge)?;
+    let selection = select_editor_binary_import(&args, &changes, &missing_of(&changes), &bridge)?;
     assert_eq!(selection.is_some(), absent);
     if !absent {
         assert_eq!(READER_PREFLIGHTS.get(), 0);
@@ -977,10 +1035,14 @@ fn check_invalid_reference(format: &Format) -> Result<()> {
         json!([{"ref":{"_type":"Ref", "settingsId":""}}]),
     );
     std::fs::write(&path, (format.encode)(&document)?)?;
-    let error =
-        additive_document_from_file(path.clone(), service, &HashSet::from(["New".into()]), &dir)
-            .err()
-            .context("invalid reference accepted")?;
+    let error = additive_document_from_file(
+        path.clone(),
+        service,
+        &[&new_roots(&[service], &[1], &[("New", "new")])],
+        &dir,
+    )
+    .err()
+    .context("invalid reference accepted")?;
     let message = format!("{error:#}");
     assert!(
         message.contains("Ref settingsId must be a non-empty string"),
@@ -1003,7 +1065,7 @@ fn check_additive_legacy_fallbacks(
     format: &Format,
     document: &SettingsBytecode,
     service: &str,
-    roots: &HashSet<String>,
+    above: &NewRoots,
     path: &std::path::Path,
     dir: &std::path::Path,
 ) -> Result<()> {
@@ -1020,9 +1082,9 @@ fn check_additive_legacy_fallbacks(
         ambiguous.instances[5]
             .properties
             .insert("PrimaryPart".into(), reference);
-        let selected = additive_subtree(&ambiguous, service, roots).unwrap();
+        let rows = additive_subtree(&ambiguous, service, &[above]).unwrap();
         assert!(!additive_references_stay_inside(
-            &ambiguous, service, &selected
+            &ambiguous, service, &rows
         )?);
         if duplicate {
             // Duplicate IDs can reach a prepared document, but the store codec refuses them.
@@ -1035,7 +1097,7 @@ fn check_additive_legacy_fallbacks(
         } else {
             std::fs::write(path, (format.encode)(&ambiguous)?)?;
             assert!(matches!(
-                additive_document_from_file(path.to_path_buf(), service, roots, dir)?,
+                additive_document_from_file(path.to_path_buf(), service, &[above], dir)?,
                 RbxPlaceDocument::File { .. }
             ));
             assert_eq!(

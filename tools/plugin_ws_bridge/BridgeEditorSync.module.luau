@@ -7996,111 +7996,111 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			hasPackageLinks[serviceName] = game:GetService(serviceName):FindFirstChildWhichIsA("PackageLink", true)
 				~= nil
 		end
-		if params.rootNames ~= nil then
-			if type(params.rootNames) ~= "table" then
+		-- The new roots a push wants to import, by service.
+		if not denseArrayLength(params.roots or {}) then
+			error("Invalid native root existence request")
+		end
+		local rootsByService = {}
+		for index, above in ipairs(params.roots or {}) do
+			if type(above) ~= "table" or generations[above.service] == nil or type(above.roots) ~= "table" then
 				error("Invalid native root existence request")
 			end
-			for serviceName, names in pairs(params.rootNames) do
-				local namesAreArray = denseArrayLength(names)
-				if generations[serviceName] == nil or not namesAreArray then
-					error("Invalid native root existence request")
+			local absent, roots = {}, rootsByService[above.service] or {}
+			absentRoots[index], rootsByService[above.service] = absent, roots
+			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
+				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
+			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
+				if type(name) ~= "string" or type(ids) ~= "table" then
+					error("Invalid native root name")
 				end
-				local service = game:GetService(serviceName)
-				local rootIds = if type(params.rootIds) == "table" then params.rootIds[serviceName] else nil
-				local present, wanted = table.create(#names), {}
-				for index, name in ipairs(names) do
-					if type(name) ~= "string" then
-						error("Invalid native root name")
-					end
-					present[index] = service:FindFirstChild(name) ~= nil
-					-- A renamed root keeps its identity: it is present under its old name.
-					-- The live match map wins over the cached lookup: a settings id
-					-- is reused once its earlier instance was deleted.
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
-								present[index] = true
-								break
-							end
-						end
-						if not present[index] then
-							for _, settingsId in ipairs(rootIds[name]) do
-								wanted[tostring(settingsId)] = false
-							end
-						end
+				roots[#roots + 1] = {
+					name = name, ids = ids, parent = parent, absent = absent,
+					present = parent:FindFirstChild(name) ~= nil,
+				}
+			end
+		end
+		for serviceName, roots in pairs(rootsByService) do
+			local wanted = {}
+			for _, root in ipairs(roots) do
+				-- A renamed root keeps its identity: it is present under its old name.
+				-- The live match map wins over the cached lookup: a settings id
+				-- is reused once its earlier instance was deleted.
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					if matchedSettingsInstance(serviceName, settingsId, ctx) ~= nil then
+						root.present = true
+						break
 					end
 				end
-				-- Each id still wanted is present when settingsIdLookupForService
-				-- holds a live instance under it. A cached lookup answers as it is;
-				-- otherwise only the asked ids are looked for, by each way that
-				-- lookup lists an instance: its position, its state id, its live
-				-- debug id, or the match map. A debug id of an earlier Studio
-				-- session can be another instance's now, so what it finds is kept
-				-- and only counts in the root's place or under its name.
-				local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
-				if next(wanted) ~= nil and type(cached) == "table" then
-					for settingsId in pairs(wanted) do
-						local found = liveInstance(cached.lookup[settingsId])
-						wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					wanted[tostring(settingsId)] = false
+				end
+			end
+			-- Each id still wanted is present when settingsIdLookupForService
+			-- holds a live instance under it. A cached lookup answers as it is;
+			-- otherwise only the asked ids are looked for, by each way that
+			-- lookup lists an instance: its position, its state id, its live
+			-- debug id, or the match map. A debug id of an earlier Studio
+			-- session can be another instance's now, so what it finds is kept
+			-- and only counts in the root's place or under its name.
+			local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
+			if next(wanted) ~= nil and type(cached) == "table" then
+				for settingsId in pairs(wanted) do
+					local found = liveInstance(cached.lookup[settingsId])
+					wanted[settingsId] = if string.sub(settingsId, 1, 6) == "debug:" then found else found ~= nil
+				end
+			elseif next(wanted) ~= nil then
+				local state = getStateForService(serviceName, ctx)
+				local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
+				local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
+				local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
+					then ctx.matchedSettingsInstancesByService[serviceName] else nil
+				local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
+				for settingsId in pairs(wanted) do
+					local index = tonumber(settingsId, 16)
+					if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
+						index = nil
 					end
-				elseif next(wanted) ~= nil then
-					local state = getStateForService(serviceName, ctx)
-					local instances = if state ~= nil and type(state.instances) == "table" then state.instances else {}
-					local stateIds = if state ~= nil and type(state.instanceIdByInstance) == "table" then state.instanceIdByInstance else {}
-					local matches = if type(ctx.matchedSettingsInstancesByService) == "table"
-						then ctx.matchedSettingsInstancesByService[serviceName] else nil
-					local byPosition, byDebugId, debugIdsLeft = {}, {}, 0
-					for settingsId in pairs(wanted) do
-						local index = tonumber(settingsId, 16)
-						if index ~= nil and (index > 2 ^ 52 or string.format("%x", index) ~= settingsId) then
-							index = nil
-						end
-						if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil
-							or index ~= nil and liveInstance(instances[index]) ~= nil then
-							wanted[settingsId] = true
-						elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
-							byDebugId[string.sub(settingsId, 7)] = settingsId
-							debugIdsLeft += 1
-						elseif index ~= nil and index >= 1 then
-							byPosition[index] = settingsId
-						end
+					if type(matches) == "table" and liveInstance(matches[settingsId]) ~= nil
+						or index ~= nil and liveInstance(instances[index]) ~= nil then
+						wanted[settingsId] = true
+					elseif string.sub(settingsId, 1, 6) == "debug:" and #settingsId > 6 then
+						byDebugId[string.sub(settingsId, 7)] = settingsId
+						debugIdsLeft += 1
+					elseif index ~= nil and index >= 1 then
+						byPosition[index] = settingsId
 					end
-					for instance, stateId in pairs(stateIds) do
-						local settingsId = if type(stateId) == "number" and stateId >= 1 then byPosition[stateId]
-							elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
-						if settingsId ~= nil and liveInstance(instance) ~= nil
-							and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
-							wanted[settingsId] = true
-						end
+				end
+				for instance, stateId in pairs(stateIds) do
+					local settingsId = if type(stateId) == "number" and stateId >= 1 then byPosition[stateId]
+						elseif type(stateId) == "string" and wanted[stateId] == false then stateId else nil
+					if settingsId ~= nil and liveInstance(instance) ~= nil
+						and (instances[stateId] == instance or table.find(instances, instance) ~= nil) then
+						wanted[settingsId] = true
 					end
-					for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
-						local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
-						local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
-						if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
-							wanted[settingsId] = candidate
-							debugIdsLeft -= 1
-							if debugIdsLeft == 0 then
-								break
-							end
+				end
+				for _, candidate in ipairs(if debugIdsLeft > 0 then instances else {}) do
+					local debugId = if typeof(candidate) == "Instance" then ctx.identityModule.getDebugId(candidate) else nil
+					local settingsId = if debugId ~= nil then byDebugId[debugId] else nil
+					if settingsId ~= nil and not wanted[settingsId] and liveInstance(candidate) ~= nil then
+						wanted[settingsId] = candidate
+						debugIdsLeft -= 1
+						if debugIdsLeft == 0 then
+							break
 						end
 					end
 				end
-				local absent = {}
-				for index, name in ipairs(names) do
-					if not present[index] and type(rootIds) == "table" and type(rootIds[name]) == "table" then
-						for _, settingsId in ipairs(rootIds[name]) do
-							local found = wanted[tostring(settingsId)]
-							if found == true or found and (found.Parent == service or found.Name == name) then
-								present[index] = true
-								break
-							end
-						end
-					end
-					if not present[index] then
-						absent[#absent + 1] = name
+			end
+			for _, root in ipairs(roots) do
+				for _, settingsId in ipairs(if root.present then {} else root.ids) do
+					local found = wanted[tostring(settingsId)]
+					if found == true or found and (found.Parent == root.parent or found.Name == root.name) then
+						root.present = true
+						break
 					end
 				end
-				absentRoots[serviceName] = absent
+				if not root.present then
+					table.insert(root.absent, root.name)
+				end
 			end
 		end
 		return { generations = generations, hasPackageLinks = hasPackageLinks, absentRoots = absentRoots }
@@ -10039,18 +10039,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if
 			not targetPathIsArray
 			or targetPathLength < 1
-			or targetPathLength > 2
-			or type(targetPath[1]) ~= "string"
 			or targetPath[1] ~= serviceName
 		then
 			error("Invalid native import target path")
 		end
 		local target = service
-		if targetPathLength == 2 then
-			if type(targetPath[2]) ~= "string" or targetPath[2] == "" then
-				error("Invalid native import nested target")
-			end
-			target = service:FindFirstChild(targetPath[2])
+		if targetPathLength > 1 then
+			target = matchedSettingsInstance(serviceName, rawGroup.targetSettingsId, ctx)
+				or resolvePathSegments(targetPath, nil, rawGroup.targetOrdinals)
 			if target == nil then
 				error("Native import target was not found")
 			end
@@ -10247,10 +10243,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			expectedStructure = { strings = expectedStructure.strings, nodes = nodes }
 		end
-		if additive and (targetPathLength ~= 1 or count == 0 or viewportCamera ~= nil
-			or #retainedRoots > 0 or #packageRoots > 0)
-		then
-			error("Additive native import requires new service children without replacement roots")
+		if additive and (count == 0 or viewportCamera ~= nil or #retainedRoots > 0 or #packageRoots > 0) then
+			error("Additive native import requires new roots without replacement roots")
 		end
 		if
 			(additive or #retainedRoots > 0 or #packageRoots > 0)
@@ -10264,6 +10258,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			service = service,
 			target = target,
 			targetPath = table.clone(targetPath),
+			targetOrdinals = rawGroup.targetOrdinals,
 			count = count,
 			payloadRootName = payloadRootName,
 			rootPaths = rootPaths,
@@ -10353,7 +10348,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			additiveTargets[group.target] = group.additive
 			if group.additive then
 				for _, descriptor in ipairs(group.rootPaths) do
-					if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+					if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 						error("Native insertion target is no longer empty")
 					end
 				end
@@ -11040,7 +11035,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				local managedClasses = if group.target == group.service then ENGINE_MANAGED_CONTAINERS[group.serviceName] else nil
 				if group.additive then
 					for _, descriptor in ipairs(group.rootPaths) do
-						if group.target:FindFirstChild(descriptor.pathSegments[2]) ~= nil then
+						if group.target:FindFirstChild(descriptor.pathSegments[#descriptor.pathSegments]) ~= nil then
 							error(`New native root {table.concat(descriptor.pathSegments, ".")} already exists`)
 						end
 					end
@@ -11144,6 +11139,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					service = group.service,
 					target = group.target,
 					targetPath = group.targetPath,
+					targetOrdinals = group.targetOrdinals,
 					rootPaths = group.rootPaths,
 					rootSettingsIds = group.rootSettingsIds,
 					instanceIdentities = group.instanceIdentities,

@@ -440,6 +440,8 @@ pub(super) fn encode_services(
                 service: group.service,
                 additive: group.additive,
                 target_path: group.target_path,
+                target_ordinals: group.target_ordinals,
+                target_settings_id: group.target_settings_id,
                 count: group.roots.len(),
                 payload_root_name: String::new(),
                 expected_structure: None,

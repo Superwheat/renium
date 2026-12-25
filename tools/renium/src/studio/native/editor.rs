@@ -18,9 +18,8 @@ use rbx_dom_weak::types::{ContentType as RbxContentType, Ref as RbxRef, Variant 
 use rbx_reflection::ReflectionDatabase;
 use serde_json::{Map, Value, json};
 
-use crate::bytecode::edit::instance_path_parts_key;
 #[cfg(any(windows, target_os = "macos"))]
-use crate::bytecode::edit::{insert_unique_rbx_path, instance_path_key};
+use crate::bytecode::edit::{insert_unique_rbx_path, instance_path_key, instance_path_parts_key};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::cli::PushEditorChangesArgs;
 #[cfg(any(windows, target_os = "macos"))]
@@ -5242,23 +5241,8 @@ pub(crate) fn collect_post_import_property_changes(
             }
             continue;
         }
-        let class_names = binary_import.and_then(|import| {
-            import
-                .post_apply_properties_by_class
-                .get(&change.class_name)
-        });
-        let path_names = binary_import.and_then(|import| {
-            import
-                .post_apply_properties_by_path
-                .get(&instance_path_parts_key(
-                    &change.path_segments,
-                    &change.path_ordinals,
-                ))
-        });
-        let retained_name = |name: &str| {
-            class_names.is_some_and(|names| names.contains(name))
-                || path_names.is_some_and(|names| names.contains(name))
-        };
+        let is_left_out = binary_import.map(|import| import.left_out(change));
+        let retained_name = |name: &str| is_left_out.as_ref().is_some_and(|is| is(name));
         if payload_container {
             let mut remaining = change.clone();
             remaining.properties.retain(|name, _| {
@@ -5275,9 +5259,6 @@ pub(crate) fn collect_post_import_property_changes(
             {
                 property_changes.push(remaining);
             }
-            continue;
-        }
-        if class_names.is_none() && path_names.is_none() {
             continue;
         }
         let properties = change

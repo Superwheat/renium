@@ -30,6 +30,7 @@ end
 do
 	local generationApi = {}
 	local lookups = 0
+	local shelf = { FindFirstChild = function(_, name) return if name == "Held" then {} else nil end }
 	local service = {
 		FindFirstChildWhichIsA = function() return nil end,
 		FindFirstChild = function(_, name)
@@ -42,14 +43,31 @@ do
 		ctx = { allowedServices = { TestService = true }, studioChangeGeneration = function() return 7 end },
 		game = { GetService = function(_, name) assert(name == "TestService"); return service end },
 		denseArrayLength = extract("local function denseArrayLength(", "local PATH_SEPARATOR", {}, "denseArrayLength"),
+		matchedSettingsInstance = function() return nil end,
+		getStateForService = function() return nil end,
+		resolvePathSegments = function(segments)
+			return if segments[2] == nil then service elseif segments[2] == "Shelf" then shelf else nil
+		end,
 	}, "api.getServiceChangeGenerations")
 	local ordinary = generations({ services = { "TestService" } })
 	assert(ordinary.generations.TestService == 7 and lookups == 0)
-	local result = generations({ services = { "TestService" }, rootNames = { TestService = { "LuauLSP_Settings", "NewModel" } } })
+	local function asked(path, ...)
+		local roots = {}
+		for _, name in { ... } do roots[name] = { `id of {name}` } end
+		return { service = path[1], pathSegments = path, roots = roots }
+	end
+	local result = generations({ services = { "TestService" }, roots = {
+		asked({ "TestService" }, "LuauLSP_Settings", "NewModel"),
+		asked({ "TestService", "Shelf" }, "Held", "NewBook"),
+		asked({ "TestService", "Gone" }, "NewBook"),
+	} })
 	assert(result.hasPackageLinks.TestService == false and lookups == 2)
-	assert(#result.absentRoots.TestService == 1 and result.absentRoots.TestService[1] == "NewModel")
-	for _, roots in { false, { Workspace = { "x" } }, { TestService = { false } }, { TestService = { named = "x" } } } do
-		assert(not pcall(generations, { services = { "TestService" }, rootNames = roots }))
+	assert(#result.absentRoots == 3)
+	assert(#result.absentRoots[1] == 1 and result.absentRoots[1][1] == "NewModel")
+	assert(#result.absentRoots[2] == 1 and result.absentRoots[2][1] == "NewBook")
+	assert(#result.absentRoots[3] == 0, "Nothing goes below an instance Studio does not have")
+	for _, roots in { { asked({ "Workspace" }, "x") }, { { service = "TestService" } }, { named = asked({ "TestService" }, "x") } } do
+		assert(not pcall(generations, { services = { "TestService" }, roots = roots }))
 	end
 end
 -- A store that says nothing of an engine container leaves it in Studio with
@@ -126,6 +144,7 @@ do
 		environment.api, environment.ctx = {}, ctx
 		environment.game = { GetService = function() return service end }
 		environment.denseArrayLength = extract("local function denseArrayLength(", "local PATH_SEPARATOR", {}, "denseArrayLength")
+		environment.resolvePathSegments = function() return service end
 		return extract("\tfunction api.getServiceChangeGenerations(", "\tlocal function hasDirectPackageLink(", environment,
 			"api.getServiceChangeGenerations")
 	end
@@ -188,9 +207,11 @@ do
 			instances[#instances + 1] = { live = true, debugId = "Dlate" }
 			cachedCases += 1
 		end
-		local result = generationsFor(ctx)({ services = { "TestService" }, rootNames = { TestService = names },
-			rootIds = { TestService = rootIds } })
-		local absent = result.absentRoots.TestService
+		local result = generationsFor(ctx)({ services = { "TestService" },
+			roots = { { service = "TestService", pathSegments = { "TestService" }, roots = rootIds } } })
+		local absent = result.absentRoots[1]
+		local function byNumber(a, b) return tonumber(a:sub(5)) < tonumber(b:sub(5)) end
+		table.sort(absent, byNumber)
 		assert(#absent == #expected, `case {cases}: {#absent} absent roots, the lookup finds {#expected}`)
 		for index, name in ipairs(expected) do
 			assert(absent[index] == name, `case {cases}: {name} must be absent`)
