@@ -103,6 +103,16 @@ export function rejectedPush(summary: Record<string, unknown>, what: string): Er
   return new Error(Array.isArray(summary.conflicts) ? `${reason}. Start Live Sync to choose a side.` : reason);
 }
 
+/** What a pull left as it was, and the button that goes on from there. */
+export function pullNote(result: Record<string, unknown>): string {
+  const files = (list: string, total: string): number =>
+    Number(result[total] ?? (Array.isArray(result[list]) ? result[list].length : 0));
+  const conflicts = files("conflicts", "conflictCount");
+  const unsent = files("keptFiles", "keptFileCount") - conflicts;
+  return (unsent > 0 ? ` Files with changes Studio does not have were kept: ${unsent}. Push to Studio sends them.` : "")
+    + (conflicts > 0 ? ` Files changed on both sides were kept: ${conflicts}. Start Live Sync to choose a side.` : "");
+}
+
 export function parseEditorPushSummary(
   output: string,
   daemonResult?: unknown,

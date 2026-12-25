@@ -18,6 +18,7 @@ import {
 } from "./cliResolution";
 import {
   commandFailure,
+  pullNote,
   rejectedPush,
   conflictLines,
   conflictQuestion,
@@ -4509,12 +4510,12 @@ class RobloxSyncController {
       await executeCommandBestEffort("renium.fileExplorer.refreshServices", selectedServices);
     }
 
-    const next = recordValue(result.result)?.next;
-    if (typeof next === "string") {
-      this.output.appendLine(`[renium] ${next}`);
+    const pulled = recordValue(result.result) ?? {};
+    if (typeof pulled.next === "string") {
+      this.output.appendLine(`[renium] ${pulled.next}`);
     }
     if (options.notifyOnSuccess && options.reason) {
-      vscode.window.showInformationMessage(`${options.reason}.${typeof next === "string" ? ` ${next}` : ""}`);
+      vscode.window.showInformationMessage(`${options.reason}.${pullNote(pulled)}`);
     }
     return result;
   }

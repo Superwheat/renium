@@ -6,7 +6,7 @@ const loader = Module as unknown as { _load(request: string, parent: NodeModule 
 const original = loader._load;
 loader._load = (request, parent, isMain) => request === "vscode" ? {} : original.call(loader, request, parent, isMain);
 const { AutomationClient, NoStudioError } = require("../src/automationClient") as typeof import("../src/automationClient");
-const { commandFailure, conflictQuestion, rejectedPush, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
+const { commandFailure, conflictQuestion, pullNote, rejectedPush, studioChangeStateFromValue } = require("../src/studioSyncProtocol") as typeof import("../src/studioSyncProtocol");
 loader._load = original;
 
 test("unmatched connected Studios cannot cause a bind loop; a newly ready target can bind", async () => {
@@ -144,6 +144,12 @@ test("A push that was not applied gives the reason", () => {
   assert.equal(rejectedPush(unsent, "the property").message, "Nothing was sent: Studio changed the same thing. Start Live Sync to choose a side.");
   assert.equal(rejectedPush({ sourceVerifyErrors: ["A differs", "B differs"] }, "the project files").message, "A differs; B differs");
   assert.equal(rejectedPush({ ok: false }, "the property").message, "Studio did not apply the property");
+});
+
+test("A pull that kept files names the button that goes on", () => {
+  const kept = { keptFiles: ["a", "b"], keptFileCount: 20, conflicts: ["a"], next: "`rbx ps a` sends it" };
+  assert.equal(pullNote(kept), " Files with changes Studio does not have were kept: 19. Push to Studio sends them. Files changed on both sides were kept: 1. Start Live Sync to choose a side.");
+  assert.equal(pullNote({ ok: true }), "");
 });
 
 test("A sync that needs a side names what both sides changed", () => {
