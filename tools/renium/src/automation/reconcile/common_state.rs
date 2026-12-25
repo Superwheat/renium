@@ -1192,7 +1192,7 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
             let rows = rows.iter().copied().zip(after.values(&rows)?);
             let rows = rows.filter(|(_, now)| {
                 let held = held.get(&now.settings_id);
-                held.is_none_or(|held| !instance_values_equal(None, held, now))
+                held.is_none_or(|held| !gives_the_same(held, now))
             });
             let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
             if !rows.is_empty() || !unmade.is_empty() {
@@ -1335,6 +1335,13 @@ fn with_moved(
     Ok((store, went))
 }
 
+/// Whether both give the same values. One that a single of them gives counts,
+/// though it says nothing in a comparison of two copies of a place.
+fn gives_the_same(one: &SettingsBytecodeInstance, other: &SettingsBytecodeInstance) -> bool {
+    (&one.class_name, &one.properties, &one.attributes)
+        == (&other.class_name, &other.properties, &other.attributes)
+}
+
 /// Gives `values` what differs between `before` and `after`.
 fn take_changes(
     values: &mut Map<String, Value>,
@@ -1447,9 +1454,7 @@ fn with_change(
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
     is.retain(|id, instance| {
         let stands = then.place(id) == now.place(id)
-            && was
-                .get(id)
-                .is_some_and(|was| instance_values_equal(None, was, instance));
+            && (was.get(id)).is_some_and(|was| gives_the_same(was, instance));
         (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
     });
     if whole {

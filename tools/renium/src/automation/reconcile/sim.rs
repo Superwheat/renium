@@ -3384,15 +3384,6 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
 
     // Studio keeps the values of its own where the files change others.
     let path = PathBuf::from("instances/Workspace.renium");
-    let (own, clear) = (("CastShadow", json!(false)), ("Transparency", json!(0.0)));
-    let half = ("Transparency", json!(0.5));
-    let [was, now, held, both] = [
-        vec![clear.clone()],
-        vec![half.clone()],
-        vec![clear, own.clone()],
-        vec![half, own],
-    ]
-    .map(|values| SnapshotEntry::File(store("Part", &values)));
     let side = |entry: &SnapshotEntry| ProjectSnapshot {
         entries: [(path.clone(), entry.clone())].into(),
     };
@@ -3409,15 +3400,29 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         }
         _ => unreachable!(),
     };
-    let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
-    let files = (side(&now), changed(&was, &now));
-    let studio = left.follow(&side(&held), files).unwrap();
-    assert_eq!(values(&studio), values(&side(&both)));
-    assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
-    let same = &studio.entries[&path];
-    let files = (side(same), changed(&now, same));
-    left.follow(&studio, files).unwrap();
-    assert!(left.changed.is_empty() && left.files.is_empty());
+    let own = ("CastShadow", json!(false));
+    let [clear, half] = [0.0, 0.5].map(|value| ("Transparency", json!(value)));
+    let hull = json!({ "_type": "EnumItem", "name": "Hull" });
+    let given = vec![clear.clone(), ("CollisionFidelity", hull)];
+    for (class, was, now) in [
+        ("Part", vec![clear.clone()], vec![half]),
+        ("MeshPart", vec![clear.clone()], given.clone()),
+        ("MeshPart", given, vec![clear]),
+    ] {
+        let beside = |values: &[_]| [values, &[own.clone()]].concat();
+        let (held, both) = (beside(&was), beside(&now));
+        let [was, now, held, both] =
+            [was, now, held, both].map(|values| SnapshotEntry::File(store(class, &values)));
+        let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
+        let files = (side(&now), changed(&was, &now));
+        let studio = left.follow(&side(&held), files).unwrap();
+        assert_eq!(values(&studio), values(&side(&both)));
+        assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
+        let same = &studio.entries[&path];
+        let files = (side(same), changed(&now, same));
+        left.follow(&studio, files).unwrap();
+        assert!(left.changed.is_empty() && left.files.is_empty());
+    }
 }
 
 /// What a pull writes of Studio, as `studio` holds it, over the files
