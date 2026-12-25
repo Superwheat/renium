@@ -187,7 +187,7 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         fingerprint: String::new(),
     };
     let snapshot = capture_snapshot(&root, &[PathBuf::from("src")])?;
-    let record = PairRecord {
+    let mut record = PairRecord {
         version: RECORD_VERSION,
         identity: PairIdentity {
             experience: root.to_string_lossy().into_owned(),
@@ -214,11 +214,16 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
-    write_record(&context, "pair", &record)?;
-    let intact = load_record(&context, "pair")?.unwrap();
-    assert!(intact.baseline.is_some());
-    assert!(intact.studio_checkpoint.is_some());
+    // Studio that holds what no file can say does not hold the last sync.
+    for studio_differs in [true, false] {
+        record.studio_differs = studio_differs;
+        write_record(&context, "pair", &record)?;
+        let intact = load_record(&context, "pair")?.unwrap();
+        assert!(intact.baseline.is_some());
+        assert_eq!(intact.synced_checkpoint().is_none(), studio_differs);
+    }
     // A listed record may be gone when it is read: a sync settles beside this.
     #[cfg(unix)]
     for name in ["pair.pull.rmp", "gone.rmp"] {
@@ -301,6 +306,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         local_file_digest: None,
         studio_checkpoint: None,
         differences: Vec::new(),
+        studio_differs: false,
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
@@ -1261,6 +1267,7 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
     note_configuration_change(&mut record);
     assert!(record.baseline.as_ref().unwrap().matches(&snapshot));
@@ -3724,6 +3731,35 @@ fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()
                 path.display()
             );
         }
+    }
+    Ok(())
+}
+
+/// Studio gives a script with children the file `Main/init.luau`, whichever form
+/// the files have; one the files have in neither form has to be gone.
+#[test]
+fn a_pushed_script_is_verified_in_the_form_studio_gives_its_file() -> Result<()> {
+    let [single, init] = ["Main.luau", "Main/init.luau"];
+    let side = |files: &[(&str, &str)]| scripts_snapshot(&[], files);
+    let before = side(&[(init, "text")]);
+    let paths = [single, init].map(|name| PathBuf::from("src/ReplicatedStorage").join(name));
+    let cases = [
+        (vec![(single, "text")], vec![(init, "text")], None),
+        (vec![(single, "new")], vec![(init, "text")], Some(0)),
+        (vec![(single, "text")], vec![], Some(0)),
+        (vec![], vec![(init, "text")], Some(1)),
+        (vec![], vec![], None),
+    ];
+    for (files, studio, refused) in cases {
+        let (mismatches, _) = snapshot_intended_delta_mismatches(
+            &before,
+            &side(&files),
+            &side(&studio),
+            &paths.iter().cloned().collect(),
+            &mut HashMap::new(),
+        )?;
+        let refused = refused.map(|form: usize| paths[form].clone());
+        assert_eq!(mismatches, Vec::from_iter(refused), "{files:?} {studio:?}");
     }
     Ok(())
 }

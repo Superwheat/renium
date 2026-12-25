@@ -3478,19 +3478,38 @@ pub(crate) fn push_targeted(
     args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
+    let edited = args.edited_values.clone();
+    let found = Arc::default();
+    args.found = Some(Arc::clone(&found));
     let replaces = args.replace_studio;
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    if is_unchanged && instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
+    if is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH {
         leased = leased.and_then(LeasedBaseline::with_files);
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
+        let at = root.join(store);
+        let before = edit.as_ref().map(|edit| edit.before(root, &at));
+        let before = before.transpose()?.flatten();
+        let held = before
+            .as_ref()
+            .map_or_else(|| fs::read(&at), |held| Ok(held.clone()))?;
+        let own = (&*edited, &*found.lock_recover());
+        let own = common_state::own_values(&synced, store, &held, own)?;
+        match edit.as_ref().filter(|_| before.is_some()) {
+            Some(edit) if own != Default::default() => {
+                history::SyncHistory::note_own(root, &edit.entry, store, own)?;
+            }
+            _ => {}
+        }
+    }
     if !push_applied_nothing(&summary) {
         let source = Path::new(&context.source);
         let edit = edit.as_ref().map(|edit| edit.entry.as_str());
@@ -3684,6 +3703,9 @@ pub(super) fn edited_values_patch(
         BulkDiffOutcome::Patch(patch) => vec![patch],
         BulkDiffOutcome::Hybrid(_) | BulkDiffOutcome::Fallback => return Ok(None),
     };
+    if let Some(found) = &args.found {
+        found.lock_recover().store = Some(held.to_vec());
+    }
     Ok(Some((service, patches)))
 }
 
@@ -3795,11 +3817,14 @@ impl TakenFiles {
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
-    /// The tracking lease, by which Studio tells what Renium changes meanwhile
-    /// from every other change. None where Studio changed something itself
-    /// since the baseline.
-    lease: Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>,
+    pub(super) lease: Lease<'a>,
 }
+
+/// The tracking lease, by which Studio tells what Renium changes meanwhile
+/// from every other change, or where Studio changed something itself since the
+/// baseline.
+type Lease<'a> =
+    std::result::Result<(StudioChangeGuard, StudioTrackingGuardRelease<'a>), ProofScope>;
 
 impl<'a> LeasedBaseline<'a> {
     /// The one that a whole push of the project `args` reads would use. The
@@ -3823,7 +3848,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 
     pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
-        self.lease.as_ref().map(|(guard, _)| guard)
+        self.lease.as_ref().ok().map(|(guard, _)| guard)
     }
 
     /// Whether Studio changed something itself, or may have, in what `edit`
@@ -3831,23 +3856,16 @@ impl<'a> LeasedBaseline<'a> {
     pub(crate) fn studio_changed_what_goes(
         &self,
         context: &BoundContext,
-        bridge: &BridgeServer,
         edit: &SentEdit,
     ) -> Result<bool> {
-        let Some(runtime) = context
-            .runtime_id
-            .as_deref()
-            .filter(|_| self.lease.is_none())
-        else {
+        let Err(moved) = &self.lease else {
             return Ok(false);
         };
         let removed = edit.removed(Path::new(&context.root))?;
         if removed.is_empty() {
             return Ok(false);
         }
-        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
-        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
-        else {
+        let ProofScope::Services { touched, .. } = moved else {
             return Ok(true);
         };
         Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
@@ -3892,7 +3910,7 @@ impl<'a> LeasedBaseline<'a> {
         };
         let held = &mut followed.held;
         let before = held.proof.clone();
-        if let Some((guard, mut release)) = lease {
+        if let Ok((guard, mut release)) = lease {
             release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
             if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
                 return baseline_not_kept(&error);
@@ -3991,7 +4009,7 @@ fn baseline_lease<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
     held: &VerifiedFullPush,
-) -> Result<Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>> {
+) -> Result<Lease<'a>> {
     let runtime_id = context
         .runtime_id
         .as_deref()
@@ -4015,6 +4033,7 @@ fn baseline_lease<'a>(
             "verifyPushProof": held.proof,
             "pulledPushProof": held.pulled_proof(),
             "requirePushProof": true,
+            "scopePushProof": true,
         }),
         BridgeTarget::Edit,
         runtime_id,
@@ -4031,13 +4050,13 @@ fn baseline_lease<'a>(
                     .unwrap_or("Studio proof unavailable")
             ),
         );
-        return Ok(None);
+        return Ok(Err(ProofScope::parse(&state["pushProofScope"])));
     }
     let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
     release.continues = Some(held.proof.clone());
-    Ok(Some((guard, release)))
+    Ok(Ok((guard, release)))
 }
 
 fn committed_import_proof(

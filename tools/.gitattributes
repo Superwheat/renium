@@ -22,6 +22,8 @@
 *.ico binary
 *.mp3 binary
 *.ogg binary
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
 rbx text eol=lf
 build-macos-launcher.sh text eol=lf
 renium/package/install.sh text eol=lf

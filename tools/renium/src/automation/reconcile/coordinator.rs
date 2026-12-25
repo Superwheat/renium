@@ -96,7 +96,7 @@ fn capture_for_reconcile(
     studio_state: &Value,
 ) -> Result<ReconcileCapture> {
     let phase = Instant::now();
-    let selective_services = match (record.studio_checkpoint.as_ref(), record.baseline.as_ref()) {
+    let selective_services = match (record.synced_checkpoint(), record.baseline.as_ref()) {
         (Some(checkpoint), Some(_)) => {
             selective_studio_services(context, checkpoint, studio_state)?
         }
@@ -1400,6 +1400,7 @@ impl Coordinator {
             local_file_digest: None,
             studio_checkpoint: None,
             differences: Vec::new(),
+            studio_differs: false,
         });
         let runtime_replaced =
             record.last_runtime_id.is_some() && record.last_runtime_id != current_runtime_id;
@@ -1497,7 +1498,7 @@ impl Coordinator {
     ) -> Result<Option<bool>> {
         if !setup.requires_reconcile
             && let (Some(checkpoint), Some(baseline)) =
-                (record.studio_checkpoint.as_ref(), record.baseline.as_ref())
+                (record.synced_checkpoint(), record.baseline.as_ref())
             && checkpoint.matches_state(context, studio_state)
         {
             let phase = Instant::now();
@@ -1741,6 +1742,7 @@ impl Coordinator {
             mut side_prepared,
         ) = compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
         setup.unheld = stage.unheld_note();
+        record.studio_differs = setup.unheld.is_some();
         let phase = Instant::now();
         let comparison = compare_sides(
             setup,
@@ -2308,12 +2310,7 @@ impl Coordinator {
                     && !record.has_open_review()
                     && !record.resolution_required
             })
-            .and_then(|record| {
-                record
-                    .baseline
-                    .as_ref()
-                    .zip(record.studio_checkpoint.as_ref())
-            })
+            .and_then(|record| record.baseline.as_ref().zip(record.synced_checkpoint()))
         else {
             return Ok(());
         };
@@ -2365,7 +2362,7 @@ impl Coordinator {
         &self,
         context: &BoundContext,
         key: &str,
-        state: &Value,
+        (state, differs): (&Value, bool),
     ) -> Result<()> {
         let Some(checkpoint) = StudioCheckpoint::from_state(context, state) else {
             return Ok(());
@@ -2377,6 +2374,7 @@ impl Coordinator {
             return Ok(());
         }
         record.studio_checkpoint = Some(checkpoint);
+        record.studio_differs |= differs;
         write_record(context, key, &record)
     }
 
@@ -3400,6 +3398,7 @@ mod decision_tests {
             local_file_digest: None,
             studio_checkpoint: checkpoint,
             differences: Vec::new(),
+            studio_differs: false,
         }
     }
 

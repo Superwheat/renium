@@ -1329,10 +1329,19 @@ fn apply_reverted_paths(
     };
     let mut push = PushEditorChangesArgs::new(project, args.bridge);
     let edit = SentEdit::of(first, &[]).context(RETRY)?;
+    let lost = edit.lost_own_values(&push.project.project_root);
     push.sent_edit = Some(edit.merging());
     push.slow_import = args.slow_import;
     push.yes = true;
-    push_editor_changes_result(push).context(RETRY).map(Some)
+    let mut studio = push_editor_changes_result(push).context(RETRY)?;
+    if let Some(answer) = studio.as_object_mut().filter(|_| !lost.is_empty()) {
+        let names = Vec::from_iter(lost).join(", ");
+        let note = format!(
+            "Nothing tells whether Studio held other values than the files before the command under {names}; it has those of the files now."
+        );
+        crate::automation::reconcile::add_note(answer, note);
+    }
+    Ok(Some(studio))
 }
 
 const RETRY: &str =

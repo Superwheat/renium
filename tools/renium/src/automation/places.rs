@@ -10,7 +10,7 @@ use crate::project::config;
 use crate::project::package_links::{links_leaving_project, project_link_inputs};
 use crate::project::storage::service_directories;
 use crate::project::workflows;
-use crate::system::files::atomic_write_file;
+use crate::system::files::{atomic_write_file, retry_denied};
 
 const PLACE_PROJECT_PATHS: &[&str] = &[
     "renium.project.jsonc",
@@ -133,7 +133,7 @@ fn rollback_migration(moves: &[(PathBuf, PathBuf)], roots: &[PathBuf]) -> Result
             errors.push(format!("{} already exists", source.display()));
             continue;
         }
-        if let Err(error) = fs::rename(destination, source) {
+        if let Err(error) = retry_denied(|| fs::rename(destination, source)) {
             errors.push(format!(
                 "{} -> {}: {error}",
                 destination.display(),
@@ -244,7 +244,7 @@ fn run_migration(
                 fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create {}", parent.display()))?;
             }
-            fs::rename(source, destination)
+            retry_denied(|| fs::rename(source, destination))
                 .with_context(|| format!("Failed to move {}", source.display()))?;
             moved += 1;
         }
@@ -557,7 +557,7 @@ pub(super) fn rename(context: &BoundContext, parameters: &Value) -> Result<Value
         if destination.exists() {
             bail!("Place root {} already exists", destination.display());
         }
-        fs::rename(&source, &destination)
+        retry_denied(|| fs::rename(&source, &destination))
             .with_context(|| format!("Failed to rename {}", source.display()))?;
         place["root"] = Value::String(new_root);
         Some((source, destination))
@@ -581,7 +581,7 @@ pub(super) fn rename(context: &BoundContext, parameters: &Value) -> Result<Value
     }
     if let Err(error) = write(&path, &manifest) {
         if let Some((source, destination)) = renamed
-            && let Err(rollback) = fs::rename(&destination, &source)
+            && let Err(rollback) = retry_denied(|| fs::rename(&destination, &source))
         {
             return Err(error.context(format!(
                 "Failed to restore {} after the manifest write failed: {rollback}",

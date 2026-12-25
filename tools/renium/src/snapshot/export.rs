@@ -797,13 +797,23 @@ impl ExportProjectStage {
     pub(crate) fn unheld_note(&self) -> Option<String> {
         const NAMED: usize = 4;
         let unheld = self.unheld.lock_recover();
-        let mut notes = (unheld.iter().take(NAMED))
-            .map(|unheld| unheld.note.clone())
+        let mut notes = (unheld.iter())
+            .filter_map(|unheld| unheld.note.clone())
             .collect::<Vec<_>>();
-        if let Some(more @ 1..) = unheld.len().checked_sub(NAMED) {
+        if let Some(more @ 1..) = notes.len().checked_sub(NAMED) {
+            notes.truncate(NAMED);
             notes.push(format!("The same goes for {more} more files."));
         }
         (!notes.is_empty()).then(|| notes.join(" "))
+    }
+
+    /// The files that the project maps only since the last sync.
+    pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
+        let unheld = self.unheld.lock_recover();
+        (unheld.iter().filter(|unheld| unheld.note.is_none()))
+            .filter_map(|unheld| unheld.path.strip_prefix(&self.project_root).ok())
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     /// Gives a capture of this stage those of `files` for the files that
@@ -820,9 +830,11 @@ impl ExportProjectStage {
                 continue;
             };
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
-            if let Some(entry) = files.and_then(|files| files.entries.get(path)) {
-                (captured.entries).insert(path.to_path_buf(), entry.clone());
-            }
+            let files = files.filter(|_| unheld.note.is_some());
+            let held = files.map(|files| files.entries.range(path.to_path_buf()..));
+            let held =
+                (held.into_iter().flatten()).take_while(|(entry, _)| entry.starts_with(path));
+            (captured.entries).extend(held.map(|(path, entry)| (path.clone(), entry.clone())));
         }
         let Some(files) = files else {
             return Ok(());
@@ -2445,6 +2457,14 @@ impl SyncedFiles {
                 .then(|| NOTHING.get_or_init(|| sha256_hex(b"{}")))
         };
         (self.hashes.get(path).or_else(nothing)).map(String::as_str)
+    }
+
+    /// Whether both sides held `path` of the project at `root`, or something
+    /// in it.
+    pub(crate) fn held_below(&self, root: &Path, path: &Path) -> bool {
+        let path = path.strip_prefix(root).unwrap_or(path);
+        let mut held = self.hashes.range(path.to_path_buf()..);
+        held.next().is_some_and(|(held, _)| held.starts_with(path))
     }
 
     /// Where the pair keeps what Studio does not hold of the files.
@@ -4136,9 +4156,10 @@ pub(crate) fn finish_export_publication(
     }
     let published = if let Some(stage) = stage {
         let started = Instant::now();
-        let unheld = stage.unheld_note();
+        let (unheld, not_sent) = (stage.unheld_note(), stage.not_sent_yet());
         let mut published = stage.publish(project_root, repair_reference_paths)?;
         published.unheld = unheld;
+        published.preserved.extend(not_sent);
         log_global(
             5,
             format_args!(
@@ -6482,6 +6503,31 @@ mod publication_tests {
         }
     }
 
+    /// Whether the kit, which Studio does not have, counts as mapped since the
+    /// last sync, or as removed in Studio.
+    fn assert_kit_is(
+        stage: &ExportProjectStage,
+        root: &Path,
+        services: &[String],
+        new: bool,
+    ) -> Result<()> {
+        use crate::automation::reconcile::capture_snapshot;
+        let own = capture_snapshot(root, stage.publish_paths())?;
+        let mut held = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+        stage.settle_unheld(&mut held, Some(&own))?;
+        let kit = |path: &&PathBuf| path.starts_with("src/kit");
+        let kit = own.entries.keys().filter(kit).cloned().collect::<Vec<_>>();
+        assert_eq!(kit.iter().any(|path| held.entries.contains_key(path)), !new);
+        assert_eq!(kit.iter().all(|path| held.entries.contains_key(path)), !new);
+        assert_eq!(stage.unheld_note().is_none(), new);
+        let alone = stage.not_sent_yet();
+        assert_eq!(alone.contains(&PathBuf::from("src/kit")), new);
+        let given = config::composed_services(root, services, &alone)?;
+        let mut given = given[&services[0]].instances.iter();
+        assert_eq!(given.any(|instance| instance.name == "Kit"), !new);
+        Ok(())
+    }
+
     /// A pull of a project whose files describe instances, each row with what
     /// Studio changed and what the files did since the last sync.
     #[test]
@@ -6576,6 +6622,19 @@ mod publication_tests {
                     ("src/kit/init.meta.json", Some("\"Speed\": 1")),
                 ],
                 None,
+            ),
+            (
+                "the mapped folder removed in Studio",
+                |studio, folder| {
+                    fs::remove_dir_all(folder.join("Kit")).unwrap();
+                    let kept = ["ServerScriptService", "Rate"];
+                    (studio.instances).retain(|instance| kept.contains(&instance.name.as_str()));
+                },
+                &[],
+                &[("src/kit/Main.luau", Some("return 1"))],
+                Some(
+                    "Studio has no ServerScriptService.Kit, and renium.project.jsonc maps src/kit into it. Take it out of renium.project.jsonc, or put it back with `rbx ps src/kit`.",
+                ),
             ),
             (
                 "edited files, Studio unchanged",
@@ -6810,6 +6869,13 @@ mod publication_tests {
             }
             let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
             assert_eq!(stage.unheld_note().as_deref(), *note, "{case}");
+            if *case == "the mapped folder removed in Studio" {
+                let never = SyncedFiles::default();
+                for (last_sync, new) in [(&files, false), (&never, true)] {
+                    let stage = capture(Mutex::new(UnkeptValues::Changed), Some(last_sync))?;
+                    assert_kit_is(&stage, root, services, new)?;
+                }
+            }
             if *case == "edited files, Studio unchanged" {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");

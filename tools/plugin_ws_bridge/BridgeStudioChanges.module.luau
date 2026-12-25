@@ -6190,7 +6190,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			-- A native proof's observers outlive tracking; a local proof ends with it.
 			if params.requirePushProof == true and not (pushProofMatches
 				and (state.started or (nativeAttributeRelay ~= nil and nativeAttributeRelay.cached))) then
-				return { ok = true, pushProofMatches = false, pushProofMismatch = pushProofMismatch or "tracking stopped" }
+				return { ok = true, pushProofMatches = false, pushProofMismatch = pushProofMismatch or "tracking stopped",
+					pushProofScope = pushProofScope }
 			end
 			continuedPushProof = if pushProofMatches then verifiedPushProof else nil
 		end

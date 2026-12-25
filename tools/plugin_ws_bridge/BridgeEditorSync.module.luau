@@ -4722,6 +4722,26 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
+-- What `instance` holds under `names`, an attribute's with `@` before it, and
+-- those it holds nothing under. One that cannot be read is in neither.
+function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
+	local values, none = {}, {}
+	for _, name in ipairs(names) do
+		local okRead, value = true, nil
+		if string.sub(name, 1, 1) == "@" then
+			value = instance:GetAttribute(string.sub(name, 2))
+		else
+			okRead, value = readProperty(instance, name)
+		end
+		if okRead and (value == nil or type(value) == "table" and next(value) == nil) then
+			none[#none + 1] = name
+		elseif okRead then
+			values[name] = if type(value) == "table" then value else ctx.serializeValue(value)
+		end
+	end
+	return { values = if next(values) ~= nil then values else nil, none = none }
+end
+
 -- The instance each change names, or false where Studio holds none.
 function TransactionState.resolved(changes: { any }, ctx: { [string]: any }): { any }
 	local instances = table.create(#changes, false)
@@ -8141,9 +8161,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	end
 
 	-- The packages that hold the targets, the numbers of the targets that Studio
-	-- lacks and of those that several instances could be. A target to `lookUp` is
-	-- an instance row; without `includeSelf` it only leads to others.
-	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number }, { number })
+	-- lacks and of those that several instances could be, and what those that name
+	-- values as `held` hold there. A target to `lookUp` is an instance row; without
+	-- `includeSelf` it only leads to others.
+	local function mutationPackages(rawTargets: any, maxTargets: number): ({ any }, { number }, { number }, { any })
 		local targetsAreArray, targetCount = denseArrayLength(rawTargets)
 		if
 			not targetsAreArray
@@ -8151,7 +8172,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		then
 			error("Invalid editor mutation package request")
 		end
-		local packages, missing, unsure = {}, {}, {}
+		local packages, missing, unsure, held = {}, {}, {}, {}
 		local packageKeys, services = {}, {}
 		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
@@ -8189,6 +8210,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			else
 				instance = matchedSettingsInstance(serviceName, descriptor.settingsId, ctx, pathSegments, pathOrdinals)
 					or resolvePathSegments(pathSegments, nil, pathOrdinals, ctx.resolveChildIndex)
+			end
+			if instance ~= nil and descriptor.held ~= nil then
+				local values = TransactionState.heldValues(instance, descriptor.held, ctx)
+				values.number = index
+				held[#held + 1] = values
 			end
 			local exact = true
 			while instance == nil and #pathSegments > 1 do
@@ -8235,12 +8261,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			package.creator, package.owned = packageOwnership(package._link)
 			package._key, package._link = nil, nil
 		end
-		return packages, missing, unsure
+		return packages, missing, unsure, held
 	end
 
 	function api.getMutationPackages(params: { [string]: any }): { [string]: any }
-		local packages, missing, unsure = mutationPackages(params.targets, 5000)
-		return { packages = packages, missing = missing, unsure = unsure }
+		local packages, missing, unsure, held = mutationPackages(params.targets, 5000)
+		return { packages = packages, missing = missing, unsure = unsure, held = held }
 	end
 
 	-- How a chunk of Renium's own changes the place under a lease: as a push

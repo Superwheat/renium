@@ -52,7 +52,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Save open places without closing Studio.** `rbx save` saves an open local place to disk in the background, even during Play, while keeping Studio open and its undo history intact. `rbx status` now distinguishes `saved` from `unsaved`, including after your own Ctrl+S or publish.
 - **Update with a place open.** The new version saves, pulls, and pushes in a Studio still running the older plugin and prints the two commands to restart it. Updates and `rbx sx --save` never close an unpublished place over unsaved edits.
 - **See what changed between versions.** `rbx cmp studio` compares the open place with your files, and `rbx cmp Old.rbxl` or `rbx cmp main..feature` compares two versions—showing changed script lines, changed values, Terrain differences, and what moved, was added, or was removed. `rbx cmp HEAD Workspace.Map.Door --log` lists who changed one instance and when.
-- **Undo the last command.** `rbx rev --sync latest` reverts the newest command in full while keeping later edits, in Studio too. Every command that overwrites, moves, or deletes a script backs up its text first so `rbx rev --path FILE` can restore it.
+- **Undo the last command.** `rbx rev --sync latest` reverts the newest command in full while keeping later edits, in Studio too. Values someone had set in Studio before that command return there, and edits you had not pushed yet stay unpushed. Every command that overwrites, moves, or deletes a script backs up its text first so `rbx rev --path FILE` can restore it.
 - **One search language everywhere.** `rbx f`, `rbx q`, every `--where`, and the Explorer search accept queries such as `is:BasePart Size.Y>50 not tag:Keep` and `Text=*Buy*` across properties, attributes, and tags. Misspelled names fail with the nearest valid suggestion.
 - **Large worlds from one file.** `rbx terrain world.luau --push` builds terrain from a height function or PNG heightmap, adds water, caves, roads, and scattered props (skipping steep slopes that would bury them), draws a map, and flags holes, unreachable areas, and floating props.
 - **Default Baseplate starter.** `rbx init --with baseplate` initializes a new game in an empty folder with the floor, spawn, sky, lighting, modern chat, and settings of a new Studio Baseplate.
@@ -213,6 +213,8 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Deleting `X.luau` beside folder `X`.** Keeps child scripts inside `X` under a Folder.
 - **No leftover empty Folders.** Deleting a folder of scripts or moving it before a build no longer leaves an empty Folder in Studio or the built place (unless it has attributes, tags, or other instances).
 - **Deleted mapped folders.** Deleting a mapped folder removes it from Studio too, unless it holds something created in Studio.
+- **First push of a mapped folder.** A folder that `renium.project.jsonc` maps and that Studio never had now arrives with the next `rbx ps` or `rbx lon` instead of being refused.
+- **Mapped folders renamed or deleted in Studio.** `rbx lon`, `rbx pl`, and `rbx ps` go on instead of failing, keep what both sides hold, and name the entry of the project file to change.
 - **References in mapped folders.** No longer break the next build, pull, or push.
 - **`.meta.json` pushes and `Disabled`.** `rbx ps` sends every edited `.meta.json`, and `"Disabled": false` re-enables its script.
 - **Missing `rbx ps PATH` reported.** Passing a path that doesn't exist (and never did) now reports it instead of silently sending nothing.
@@ -254,6 +256,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **CLI and smaller fixes**
 
+- **Folder moves on Windows.** `rbx pn`, `rbx pa` and script moves no longer stop with "Access is denied" when a virus scanner holds a new folder for a moment.
 - **Strict target validation.** Unknown places, paths, and services are refused instead of falling back to a similar match.
 - **Accurate property validation.** `BrickColor` sets a part's color in project files, while ineffective fields (`Friction`, `Density`, `Mass`, and `Model.Scale`) are refused with the form that works.
 - **PowerShell piping and line endings.** Script text piped from Windows PowerShell keeps accents and emoji, and unchanged lines keep their line endings.

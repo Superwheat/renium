@@ -46,7 +46,7 @@ pub(super) fn unique_id(row: &[u8]) -> UniqueId {
 
 /// The UniqueId and the debug id of each of the native identity rows `rows`,
 /// `size` bytes each.
-#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64"), test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn identities(
     rows: &[u8],
     size: usize,
