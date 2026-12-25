@@ -1057,12 +1057,22 @@ impl<'a> Named<'a> {
         json!({"path":self.path(index), "className":class, "index":index + 1})
     }
 
-    /// Puts the path of the instance a value refers to in its place.
-    fn name_reference(&self, value: &mut Value) {
+    /// Puts the path of the instance a value refers to in its place. One of a
+    /// service that is not compared gets the numbers its namesakes are known
+    /// by, also those of `other`, the value of the other place.
+    fn name_reference(&self, value: &mut Value, other: Option<&Value>) {
         if value["_type"] == "ExternalRef" {
+            let other = other.filter(|other| other["path"] == value["path"]);
             let names = value["path"].as_array().into_iter().flatten();
-            let path = names.filter_map(Value::as_str).collect::<Vec<_>>();
-            *value = json!(path.join("."));
+            let names = names.filter_map(Value::as_str).enumerate();
+            let path = names.map(|(level, name)| {
+                let number = |value: &Value| value["ordinals"][level].as_u64().unwrap_or(1);
+                match number(value) {
+                    1 if other.is_none_or(|other| number(other) == 1) => name.to_string(),
+                    number => format!("{name}[{number}]"),
+                }
+            });
+            *value = json!(path.collect::<Vec<_>>().join("."));
             return;
         }
         if value["_type"] != "Ref" {
@@ -2981,7 +2991,7 @@ fn subtree_difference(
             return;
         }
         for value in properties.values_mut() {
-            place.name_reference(value);
+            place.name_reference(value, None);
         }
         entry["properties"] = Value::Object(properties);
     }
@@ -3197,9 +3207,17 @@ fn report(
             if differences.len() < limit {
                 if values {
                     for field in properties.iter_mut().filter_map(Value::as_object_mut) {
-                        for (side, names) in [("before", &one), ("after", &other)] {
+                        let outside = ["before", "after"].map(|side| {
+                            let value = field.get(side);
+                            value
+                                .filter(|value| value["_type"] == "ExternalRef")
+                                .cloned()
+                        });
+                        let [was, is] = outside.each_ref().map(Option::as_ref);
+                        for (side, names, beside) in [("before", &one, is), ("after", &other, was)]
+                        {
                             if let Some(value) = field.get_mut(side) {
-                                names.name_reference(value);
+                                names.name_reference(value, beside);
                             }
                         }
                     }
