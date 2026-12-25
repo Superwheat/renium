@@ -5213,27 +5213,6 @@ fn recover_client_viewport(
     Ok(viewport)
 }
 
-fn resolve_client_capture_window(
-    bridge: &BridgeServer,
-    player: Option<&str>,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-    #[cfg(not(target_os = "macos"))]
-    {
-        verified_window(bridge, pid, BridgeTarget::Client, player)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let edit_pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-        if pid == edit_pid {
-            return resolve_edit_window(bridge, BridgeTarget::Client);
-        }
-        let viewport = client_viewport_size(bridge, player);
-        let viewport = recover_client_viewport(bridge, player, pid, viewport)?;
-        input_inject::window_for_pid(pid, viewport)
-    }
-}
-
 /// Pointer input goes through the game's own virtual input: it moves the
 /// game's mouse, so hover, `Mouse.Target` and ClickDetector events follow,
 /// and the cursor and window focus stay untouched. RENIUM_INPUT_OS restores
@@ -5676,7 +5655,7 @@ fn studio_capture_status(bridge: &BridgeServer) -> Option<Value> {
     Some(result)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn set_capture_probe_phase(
     bridge: &BridgeServer,
     target: BridgeTarget,
@@ -5699,46 +5678,31 @@ fn set_capture_probe_phase(
     ensure_plugin_api_ok(&result)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn resolve_edit_window(
+/// The 3D view of `target` in the window that shows it: in `studio` that of
+/// Edit, which also shows a player of Play Solo, and else a player's own.
+fn capture_window(
     bridge: &BridgeServer,
-    probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    verified_window(bridge, pid, probe_target, None)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn verified_window(
-    bridge: &BridgeServer,
-    pid: u32,
-    probe_target: BridgeTarget,
+    studio: bool,
+    target: BridgeTarget,
     player: Option<&str>,
 ) -> Result<input_inject::StudioWindow> {
-    if let Some(view) = input_inject::windowless(pid, probe_target == BridgeTarget::Client) {
+    let (window, player) = match studio {
+        true => (BridgeTarget::Edit, None),
+        false => (BridgeTarget::Client, player),
+    };
+    let pid = bridge.studio_pid_for_selector(window, player)?;
+    if let Some(view) = input_inject::windowless(pid, target == BridgeTarget::Client) {
         return view;
     }
     #[cfg(windows)]
-    let known = &bridge
-        .runtime_pin_for_selector(probe_target, player)?
-        .runtime_id;
+    {
+        let runtime = bridge.runtime_pin_for_selector(target, player)?;
+        input_inject::verified_studio_window_for_pid(pid, &runtime.runtime_id, |phase, colors| {
+            set_capture_probe_phase(bridge, target, player, phase, colors)
+        })
+    }
     #[cfg(not(windows))]
-    let known = {
-        input_inject::bring_back(pid)?;
-        drawn_viewport_size(bridge, probe_target, player).context("Studio draws no 3D view now")?
-    };
-    input_inject::verified_studio_window_for_pid(pid, known, |phase, colors| {
-        set_capture_probe_phase(bridge, probe_target, player, phase, colors)
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_edit_window(
-    bridge: &BridgeServer,
-    _probe_target: BridgeTarget,
-) -> Result<input_inject::StudioWindow> {
-    let pid = bridge.studio_pid_for_selector(BridgeTarget::Edit, None)?;
-    input_inject::window_for_pid(pid, None)
+    input_inject::studio_window(pid)
 }
 
 /// Whether the selected Studio runs without a window.
@@ -6946,56 +6910,37 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     let in_studio = || use_studio || client_is_in_studio();
-    // On a Mac the window's picture has its frame around the view. On Linux
-    // only a player sees more in the window than in the view.
-    let mac = cfg!(target_os = "macos");
     let windowless = is_windowless(bridge);
-    let framed = mac && (args.like.is_some() || args.size.is_some());
-    let only_the_view = framed
-        || mac && (wanted.look_at.is_some() || before.is_some())
-        || cfg!(target_os = "linux") && !play_running && !windowless;
-    let window = || {
-        anyhow::ensure!(!framed, "--like and --size take the 3D view alone");
-        if !windowless {
-            input_inject::preflight_capture_access()?;
-        }
-        match use_studio {
-            true => resolve_edit_window(bridge, probe_target),
-            false => resolve_client_capture_window(bridge, player),
-        }
+    let access = match windowless {
+        true => Ok(()),
+        false => input_inject::preflight_capture_access(),
     };
     let shows_client = play_running || args.client || player.is_some();
     let mut lacks = None;
-    let source = if only_the_view && in_studio() {
-        #[cfg(target_os = "linux")]
-        let _ =
-            (bridge.studio_pid_for_selector(gui_target, player)).and_then(input_inject::bring_back);
-        gui_capture::Source::View
-    } else {
-        // Of the world alone: a player's screen and an interface have a size of
-        // their own.
-        let any_size = !play_running
-            && args.preview.is_none()
-            && args.like.is_none()
-            && args.crop.is_none()
-            && args.annotate.is_none();
-        match window() {
-            Ok(window) => gui_capture::Source::Window(match size.filter(|_| any_size) {
-                Some(size) => window.drawn_in(size),
-                None => window,
-            }),
-            Err(refused) if cfg!(windows) || windowless => return Err(refused),
-            Err(refused) if in_studio() => {
-                lacks = (shows_client && !args.view.no_ui).then(|| {
-                    let own = "Roblox's own menu, chat and player list";
-                    (100., format!("{own}: not in the picture, as {refused:#}"))
-                });
-                gui_capture::Source::View
-            }
-            Err(refused) => bail!(
-                "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
-            ),
+    // Of the world alone: a player's screen and an interface have a size of
+    // their own.
+    let any_size = !play_running
+        && args.preview.is_none()
+        && args.like.is_none()
+        && args.crop.is_none()
+        && args.annotate.is_none();
+    let window = access.and_then(|()| capture_window(bridge, use_studio, gui_target, player));
+    let source = match window {
+        Ok(window) => gui_capture::Source::Window(Box::new(match size.filter(|_| any_size) {
+            Some(size) => window.drawn_in(size),
+            None => window,
+        })),
+        Err(refused) if cfg!(windows) || windowless => return Err(refused),
+        Err(refused) if in_studio() => {
+            lacks = (shows_client && !args.view.no_ui).then(|| {
+                let own = "Roblox's own menu, chat and player list";
+                (100., format!("{own}: not in the picture, as {refused:#}"))
+            });
+            gui_capture::Source::View
         }
+        Err(refused) => bail!(
+            "{refused:#}. A test client in a window of its own needs that; in `rbx play -s`, which has one player in Studio's window, `rbx sc` works without it"
+        ),
     };
     let screen = (shows_client && !args.no_settle && args.preview.is_none())
         .then(|| read_screen(bridge, player, json!({ "settle": true })).ok())

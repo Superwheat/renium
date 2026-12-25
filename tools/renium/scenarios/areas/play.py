@@ -1434,7 +1434,7 @@ def camera_for_a_screenshot(ctx: Context):
 
 
 def recording_round_trip(ctx: Context):
-    """PLAY-102: rs records the Studio window, re stops it with frame counts, the MP4 and its review, rf
+    """PLAY-102: rs records the 3D view, re stops it with frame counts, the MP4 and its review, rf
     renders the overview; a client recording with --no-review has no review."""
     ctx.open_studio()
     started = ctx.rbx("rs", "--studio", "-o", str(ctx.root / "r.mp4"), "--max-seconds", "3", "--fps", "10", timeout=120)
