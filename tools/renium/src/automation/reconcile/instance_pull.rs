@@ -2,12 +2,13 @@
 //! captured and replaced in the held stores, and every doubt leaves the pull
 //! to the capture of their services.
 
+use super::structure_pull::restructured_stores;
 use super::*;
 
 /// The most stored instances a pull of chosen instances captures and compares
 /// under all the touched ones of a store; past it a capture of the service
 /// takes about as long.
-const INSTANCE_PULL_ROWS: usize = 4_096;
+pub(super) const INSTANCE_PULL_ROWS: usize = 4_096;
 
 /// What a store or a script file a pull of chosen instances does not write
 /// depends on: an instance's place, its file and whether it is exported.
@@ -23,7 +24,7 @@ const INSTANCE_PULL_REFUSED: [&str; 6] = [
 /// What `entry` names that a pull of instances does not take: a refused
 /// property, or anything of the session lock's folder, whose attribute
 /// decides whether it is exported.
-fn names_refused(entry: &TouchedInstance) -> Option<&str> {
+pub(super) fn names_refused(entry: &TouchedInstance) -> Option<&str> {
     if entry
         .path_segments
         .iter()
@@ -134,49 +135,9 @@ impl StoreInstancePull {
             crate::settings::bytecode::property_edit::decode_for_property_edit(bytes)
                 .map_err(|_| "the store does not decode")?;
         let count = document.instances.len();
-        let mut children = vec![Vec::new(); count];
-        for (row, instance) in document.instances.iter().enumerate() {
-            match instance.parent_index {
-                Some(parent) if parent < count => children[parent].push(row),
-                Some(_) => return Err("the store names a parent it does not hold".into()),
-                None => {}
-            }
-        }
-        let tops = (0..count)
-            .filter(|row| document.instances[*row].parent_index.is_none())
-            .collect::<Vec<_>>();
-        let rows_under = |names: &[String]| {
-            let mut rows = tops.clone();
-            for name in names {
-                rows.retain(|row| document.instances[*row].name == *name);
-                rows = rows
-                    .iter()
-                    .flat_map(|row| &children[*row])
-                    .copied()
-                    .collect();
-            }
-            rows
-        };
-        let leading_to = |path: &[String]| {
-            let (last, parents) = path.split_last()?;
-            Some(
-                (rows_under(parents).into_iter())
-                    .filter(|row| document.instances[*row].name == *last)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        // A pull keeps the stored viewport camera whatever Studio holds, and
-        // so does this one where the camera's names lead to it alone.
+        let children = children_of(&document)?;
         let viewport = crate::settings::equivalence::workspace_current_camera_index(&document);
-        let camera = viewport.and_then(|row| {
-            let mut path = vec![document.instances[row].name.clone()];
-            let mut above = document.instances[row].parent_index;
-            while let Some(parent) = above.filter(|_| path.len() <= count) {
-                path.insert(0, document.instances[parent].name.clone());
-                above = document.instances[parent].parent_index;
-            }
-            (leading_to(&path).as_deref() == Some(&[row][..])).then_some(path)
-        });
+        let camera = viewport.and_then(|row| camera_names(&document, &children, row));
         let mut touched = Vec::<(&TouchedInstance, Vec<usize>, TouchedFields)>::new();
         for entry in entries {
             let fields = entry
@@ -194,7 +155,7 @@ impl StoreInstancePull {
             if camera.as_ref() == Some(&entry.path_segments) {
                 continue;
             }
-            let rows = leading_to(&entry.path_segments).unwrap_or_default();
+            let rows = leading_to(&document, &children, &entry.path_segments);
             if rows.is_empty() {
                 return Err("a touched instance is none the store holds".into());
             }
@@ -206,13 +167,12 @@ impl StoreInstancePull {
             }
             touched.push((entry, rows, fields.clone()));
         }
-        let within = |inner: &TouchedInstance, outer: &TouchedInstance| {
-            outer.path_segments.len() < inner.path_segments.len()
-                && inner.path_segments.starts_with(&outer.path_segments)
-                && inner.path_ordinals.starts_with(&outer.path_ordinals)
-        };
         let roots = (touched.iter().enumerate())
-            .filter(|(_, (entry, ..))| !touched.iter().any(|(outer, ..)| within(entry, outer)))
+            .filter(|(_, (entry, ..))| {
+                !touched
+                    .iter()
+                    .any(|(outer, ..)| stands_within(entry, outer))
+            })
             .map(|(at, (entry, _, fields))| InstanceRoot {
                 segments: entry.path_segments.clone(),
                 ordinals: (entry.path_ordinals.iter())
@@ -257,9 +217,9 @@ impl StoreInstancePull {
             .map_err(|_| "the store's instances do not read")?;
         let root_of = (touched.iter().enumerate())
             .map(|(at, (entry, ..))| {
-                roots
-                    .iter()
-                    .position(|root| root.touched == at || within(entry, touched[root.touched].0))
+                roots.iter().position(|root| {
+                    root.touched == at || stands_within(entry, touched[root.touched].0)
+                })
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("a touched instance stands under no root")?;
@@ -444,8 +404,64 @@ impl StoreInstancePull {
     }
 }
 
+/// The rows right below each row.
+pub(super) fn children_of(
+    document: &SettingsBytecode,
+) -> std::result::Result<Vec<Vec<usize>>, String> {
+    let mut children = vec![Vec::new(); document.instances.len()];
+    for (row, instance) in document.instances.iter().enumerate() {
+        if let Some(parent) = instance.parent_index {
+            (children.get_mut(parent))
+                .ok_or("the store names a parent it does not hold")?
+                .push(row);
+        }
+    }
+    Ok(children)
+}
+
+/// The rows the names of `path` lead to.
+fn leading_to(document: &SettingsBytecode, children: &[Vec<usize>], path: &[String]) -> Vec<usize> {
+    let mut rows = (0..children.len())
+        .filter(|row| document.instances[*row].parent_index.is_none())
+        .collect::<Vec<_>>();
+    for (depth, name) in path.iter().enumerate() {
+        if depth > 0 {
+            rows = rows
+                .iter()
+                .flat_map(|row| &children[*row])
+                .copied()
+                .collect();
+        }
+        rows.retain(|row| document.instances[*row].name == *name);
+    }
+    rows
+}
+
+/// The names that lead to the viewport camera at `row` alone. A pull keeps
+/// the stored one whatever Studio holds.
+pub(super) fn camera_names(
+    document: &SettingsBytecode,
+    children: &[Vec<usize>],
+    row: usize,
+) -> Option<Vec<String>> {
+    let mut path = vec![document.instances[row].name.clone()];
+    let mut above = document.instances[row].parent_index;
+    while let Some(parent) = above.filter(|_| path.len() <= children.len()) {
+        path.insert(0, document.instances[parent].name.clone());
+        above = document.instances[parent].parent_index;
+    }
+    (leading_to(document, children, &path) == [row]).then_some(path)
+}
+
+/// Whether `inner` stands below `outer`, by where Studio says they stand.
+pub(super) fn stands_within(inner: &TouchedInstance, outer: &TouchedInstance) -> bool {
+    outer.path_segments.len() < inner.path_segments.len()
+        && inner.path_segments.starts_with(&outer.path_segments)
+        && inner.path_ordinals.starts_with(&outer.path_ordinals)
+}
+
 /// `top` and every row below it.
-fn subtree(children: &[Vec<usize>], top: usize) -> Vec<usize> {
+pub(super) fn subtree(children: &[Vec<usize>], top: usize) -> Vec<usize> {
     let mut rows = vec![top];
     let mut at = 0;
     while let Some(&row) = rows.get(at) {
@@ -620,7 +636,7 @@ impl ScopedPull {
         let taken = touched_stores(
             (bridge, runtime),
             &self.held.project,
-            Some(&self.proof),
+            (Some(&self.proof), true),
             (&self.services, &self.touched, true),
         )?;
         let Some((written, premise)) = taken else {
@@ -646,7 +662,7 @@ impl ScopedPull {
     }
 }
 
-fn not_taken<T>(reason: &str) -> Result<Option<T>> {
+pub(super) fn not_taken<T>(reason: &str) -> Result<Option<T>> {
     log_global(
         5,
         format_args!("[renium] baseline: instance pull not taken: {reason}"),
@@ -655,23 +671,35 @@ fn not_taken<T>(reason: &str) -> Result<Option<T>> {
 }
 
 /// What Studio touched in each service; `None` where it moved as a whole.
-type TouchedServices = BTreeMap<String, Option<Vec<TouchedInstance>>>;
+pub(super) type TouchedServices = BTreeMap<String, Option<Vec<TouchedInstance>>>;
 
-/// A store's path, what it held, and what it holds now.
-pub(crate) type TouchedStore<'h> = (PathBuf, &'h Vec<u8>, Vec<u8>);
+/// A store Studio moved.
+pub(crate) struct TouchedStore<'h> {
+    pub(crate) path: PathBuf,
+    pub(crate) held: &'h Vec<u8>,
+    pub(crate) now: Vec<u8>,
+    /// Its service and what `now` holds, where the files are to take it and
+    /// instances came, left or took another place or name.
+    pub(crate) restructured: Option<(String, SettingsBytecode)>,
+}
 
-/// The stores of `held` as Studio holds them now, where it changed only
-/// values it named of the instances `touched` names in `services`: captures
-/// those and the instances under them alone. Checks after it that Studio
+/// The stores of `held` as Studio holds them now, where it changed only the
+/// instances `touched` names in `services`: captures those and the instances
+/// under them alone. Checks after it that Studio
 /// moved nowhere else since `proof`, the one `touched` leads up to, and where
 /// it did captures that with the rest, if `once_more`; without a proof the
-/// caller's lease tells what moves. `None` where it cannot.
+/// caller's lease tells what moves. Only `for_files` do instances that came or
+/// moved take the rows a capture gives them. `None` where it cannot.
 pub(crate) fn touched_stores<'h>(
     (bridge, runtime): (&BridgeServer, &str),
     held: &'h ProjectSnapshot,
-    proof: Option<&Value>,
+    (proof, for_files): (Option<&Value>, bool),
     (services, touched, once_more): (&BTreeSet<String>, &TouchedServices, bool),
 ) -> Result<Option<(Vec<TouchedStore<'h>>, ScopedPremise)>> {
+    if (touched.values().flatten().flatten()).any(|entry| entry.kind != "values") {
+        let touched = (services, touched);
+        return restructured_stores((bridge, runtime), held, (proof, for_files), touched);
+    }
     let started = Instant::now();
     let stores = held_stores(held);
     let mut plans = Vec::new();
@@ -683,7 +711,7 @@ pub(crate) fn touched_stores<'h>(
             return not_taken("a service moved as a whole");
         };
         let unnamed = (entries.iter())
-            .filter(|entry| entry.kind != "values" || entry.fields.is_none())
+            .filter(|entry| entry.fields.is_none())
             .count();
         if unnamed > 0 {
             return not_taken(&format!(
@@ -756,7 +784,7 @@ pub(crate) fn touched_stores<'h>(
             return not_taken("Studio moved outside the captured instances during the capture");
         }
         let touched = (services, &with_the_rest, false);
-        return touched_stores((bridge, runtime), held, proof, touched);
+        return touched_stores((bridge, runtime), held, (proof, for_files), touched);
     }
     let schemas = (state.get("propertySchemaByClass"))
         .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)));
@@ -779,7 +807,12 @@ pub(crate) fn touched_stores<'h>(
             return not_taken("a captured instance does not convert");
         };
         match plan.apply(&captured) {
-            Ok(Some(bytes)) => written.push(((*store).clone(), *held, bytes)),
+            Ok(Some(now)) => written.push(TouchedStore {
+                path: (*store).clone(),
+                held,
+                now,
+                restructured: None,
+            }),
             Ok(None) => {}
             Err(reason) => return not_taken(&reason),
         }
@@ -796,13 +829,12 @@ pub(crate) fn touched_stores<'h>(
     Ok(Some((written, premise)))
 }
 
-/// Publishes the stores `written`, each with the bytes the pull read and
-/// those it writes, as a pull publishes: staged, with `check` before the
-/// files are written, its undo entry and its completion.
+/// Publishes the stores `written` as a pull publishes: staged, with `check`
+/// before the files are written, its undo entry and its completion.
 fn publish_instance_stores(
     args: &crate::cli::PullArgs,
     services: &BTreeSet<String>,
-    written: &[(PathBuf, &Vec<u8>, Vec<u8>)],
+    written: &[TouchedStore<'_>],
     check: impl FnOnce() -> Result<()>,
     bridge: &BridgeServer,
 ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
@@ -810,9 +842,18 @@ fn publish_instance_stores(
     let root = &args.project_root;
     let services = services.iter().cloned().collect::<Vec<_>>();
     let mut stage = ExportProjectStage::create_for_comparison(root, &args.src_dir, &services)?;
-    let paths = written
-        .iter()
-        .map(|(path, ..)| path.clone())
+    let services_restructured = (written.iter())
+        .filter_map(|store| store.restructured.as_ref())
+        .map(|(service, document)| (service.as_str(), document))
+        .collect::<Vec<_>>();
+    let mapped = !services_restructured.is_empty()
+        && crate::project::sourcemap::stage_restructured_services(
+            &services_restructured,
+            (root, &args.src_dir),
+            &stage.project_root,
+        )?;
+    let paths = (written.iter().map(|store| store.path.clone()))
+        .chain(mapped.then(|| PathBuf::from("sourcemap.json")))
         .collect::<HashSet<_>>();
     stage.restrict_publish_paths(&paths);
     anyhow::ensure!(
@@ -821,7 +862,10 @@ fn publish_instance_stores(
     );
     stage.capture_publish_baseline(root)?;
     let current = collect_publish_hashes(root, stage.publish_paths())?;
-    for (path, held, bytes) in written {
+    for TouchedStore {
+        path, held, now, ..
+    } in written
+    {
         anyhow::ensure!(
             current.get(path) == Some(&file_publish_state(held)),
             "A store changed since the pull read it"
@@ -830,7 +874,7 @@ fn publish_instance_stores(
         if let Some(parent) = staged.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&staged, bytes)?;
+        fs::write(&staged, now)?;
     }
     let (published, _) = crate::snapshot::export::finish_export_publication(
         Some(stage),
@@ -894,10 +938,6 @@ pub(crate) fn captured_subtrees(
         )
         .flat_property_filter(Arc::new(HashMap::new()))
         .deserialize_flat(std::io::Cursor::new(capture.bytes.as_slice()))?;
-    anyhow::ensure!(
-        flat.root_indices.len() == capture.identities.len(),
-        "The capture holds other roots than asked"
-    );
     let unique_id = |instance: &rbx_binary::FlatInstance| {
         instance
             .properties
@@ -915,8 +955,8 @@ pub(crate) fn captured_subtrees(
                 .push(index);
         }
     }
-    let orders = (capture.identities.into_iter())
-        .map(|id| {
+    let orders = (capture.identities.into_iter().take(flat.root_indices.len()))
+        .map(|(id, _)| {
             let mut found = (flat.root_indices.iter().copied())
                 .filter(|index| unique_id(&flat.instances[*index]) == Some(id));
             let (Some(top), None) = (found.next(), found.next()) else {

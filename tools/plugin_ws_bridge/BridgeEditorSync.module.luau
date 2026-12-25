@@ -6815,6 +6815,19 @@ function NativeSerialization.partition(instances: { Instance }): { any }?
 	return parts
 end
 
+-- The instances an export takes of a service in place of all it holds.
+function NativeSerialization.chosenRoots(chosen: { any }): { Instance }
+	local roots = table.create(#chosen)
+	for index, place in ipairs(chosen) do
+		local instance = resolvePathSegments(place.pathSegments, nil, place.pathOrdinals)
+		if instance == nil or instance:GetDebugId(32) ~= place.debugId then
+			error("A chosen instance is gone or stands elsewhere")
+		end
+		roots[index] = instance
+	end
+	return roots
+end
+
 function NativeSerialization.prepareRoots(
 	session: { [string]: any },
 	group: { [string]: any },
@@ -6822,7 +6835,7 @@ function NativeSerialization.prepareRoots(
 	state: { [string]: any },
 	pause: () -> boolean
 )
-	local pool = nativeSnapshotPools[group.service]
+	local pool = if session.chosen then { carriers = {} } else nativeSnapshotPools[group.service]
 	local parts = if session.partitioned and #state.instances > NativeSerialization.PART_LIMIT
 		then NativeSerialization.partition(state.instances)
 		else nil
@@ -9477,7 +9490,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			local service = game:GetService(serviceName)
 			local marker = NativeSerialization.snapshotMarker(serviceName, service)
 			markers[#markers + 1] = marker
-			local children = service:GetChildren()
+			local children = if params.chosen
+				then NativeSerialization.chosenRoots(params.chosen[serviceName])
+				else service:GetChildren()
 			local groupRoots = table.create(#children + 1)
 			groupRoots[1] = marker
 			for _, child in ipairs(children) do
@@ -9505,6 +9520,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			serviceNames = serviceNames,
 			nativeStates = {},
 			partitioned = partitioned,
+			chosen = params.chosen ~= nil,
 			status = "pending",
 			payloads = {},
 			payloadHashes = {},
@@ -9589,7 +9605,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				for serviceIndex, serviceName in ipairs(serviceNames) do
 					assertSessionOwnership(operationCancellation)
 					local serviceStarted = os.clock()
-					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance)
+					local state = ctx.prepareNativeState(serviceName, scriptSourcesByInstance,
+						if session.chosen then rootsByService[serviceName] else nil)
 					BridgeConnection.profileStep(`{serviceName}: enumerate native state`, serviceStarted, { instances = #state.instances })
 					serviceStarted = os.clock()
 					pause()

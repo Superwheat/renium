@@ -85,10 +85,68 @@ const NATIVE_SERIALIZATION_SERVICE_LIMIT: usize = 4_096;
 const NATIVE_SERIALIZATION_BATCH_LIMIT: usize = 8_192;
 
 #[derive(Clone, Copy, PartialEq)]
-enum BinaryExportMode {
+enum BinaryExportMode<'a> {
     Snapshot,
     NativeCapture,
     PluginSerialization,
+    /// The plugin's serialization of these instances alone.
+    Chosen(&'a ChosenInstances),
+}
+
+/// Instances to export with all below them, by their service.
+pub(crate) type ChosenInstances = std::collections::BTreeMap<String, Vec<ChosenInstance>>;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChosenInstance {
+    pub(crate) path_segments: Vec<String>,
+    pub(crate) path_ordinals: Vec<usize>,
+    pub(crate) debug_id: String,
+}
+
+/// The UniqueIds of the instances `chosen` names and of all below them by
+/// their debug ids: the plugin reads none.
+fn chosen_identities(
+    bridge: &BridgeServer,
+    chosen: &ChosenInstances,
+) -> Result<HashMap<String, rbx_dom_weak::types::UniqueId>> {
+    let pid = studio_pid_for_bridge(bridge)?;
+    let title = studio_title_for_bridge(bridge, pid)?;
+    let roots = (chosen.values().flatten())
+        .map(|instance| serializer::NativeCaptureRoot {
+            segments: &instance.path_segments,
+            ordinals: &instance.path_ordinals,
+            expected_debug_id: &instance.debug_id,
+        })
+        .collect::<Vec<_>>();
+    let capture = serializer::capture_live_instances(pid, &title, &roots, Duration::from_secs(5))?;
+    Ok((capture.identities.into_iter())
+        .map(|(unique_id, debug_id)| (debug_id, unique_id))
+        .collect())
+}
+
+/// What an export of their services holds of the instances `chosen` names
+/// and of all below them: each service, and these as if they stood right
+/// below it.
+pub(crate) fn export_chosen_instances(
+    bridge: &BridgeServer,
+    chosen: &ChosenInstances,
+) -> Result<HashMap<String, ExportedSnapshotParts>> {
+    let services = chosen.keys().cloned().collect::<Vec<_>>();
+    let mut exported = HashMap::new();
+    let (mut guard, _) = editor_binary_export_parts_once(
+        bridge,
+        &services,
+        Instant::now(),
+        &mut |output| {
+            exported.insert(output.span.service, output.parts);
+            Ok(())
+        },
+        &mut || Ok(()),
+        BinaryExportMode::Chosen(chosen),
+    )?;
+    guard.finish(false)?;
+    Ok(exported)
 }
 
 pub(crate) fn property_change_needs_post_native_apply(change: &EditorPropertyChange) -> bool {
@@ -136,7 +194,7 @@ fn begin_editor_binary_export_for_runtime(
     service_filter: Option<&[String]>,
     metadata_only: bool,
     runtime_id: Option<&str>,
-    mode: BinaryExportMode,
+    mode: BinaryExportMode<'_>,
 ) -> Result<EditorBinaryExport> {
     let export_id = format!("{}-{}", current_millis(), std::process::id());
     let request_native_capture = cfg!(not(target_os = "macos"))
@@ -184,6 +242,10 @@ fn begin_editor_binary_export_for_runtime(
         "metadataOnly": metadata_only,
         "nativeCapture": request_native_capture,
         "nativeAttributeGuard": native_attribute_guard,
+        "chosen": match mode {
+            BinaryExportMode::Chosen(chosen) => Some(chosen),
+            _ => None,
+        },
     });
     let begin = if let Some(runtime_id) = runtime_id {
         bridge.call_for_runtime_with_timeout(
@@ -3252,8 +3314,12 @@ fn editor_binary_export_parts_once<'a>(
     run_started: Instant,
     on_output: &mut (impl FnMut(ServiceExportOutput) -> Result<()> + Send),
     on_serialization_complete: &mut (impl FnMut() -> Result<()> + Send),
-    mode: BinaryExportMode,
+    mode: BinaryExportMode<'_>,
 ) -> Result<(EditorBinaryExportFinishGuard<'a>, Option<CaptureReport>)> {
+    let chosen = matches!(mode, BinaryExportMode::Chosen(_));
+    let runtime = bridge
+        .cached_bridge_info_for_target(crate::studio::bridge::BridgeTarget::Edit)?
+        .runtime_id;
     let export_started_ms = elapsed_ms(run_started);
     let begin_started = Instant::now();
     let export = begin_editor_binary_export_for_runtime(
@@ -3486,15 +3552,21 @@ fn editor_binary_export_parts_once<'a>(
         // binary/overlay workers. A verified-unavailable locator or a validated
         // capture with ambiguous UniqueIds, or a verified identity-read deadline,
         // permits a fresh plugin export with its fallback reason recorded.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let identity_worker = overlay_scope.spawn(move || {
-            if mode == BinaryExportMode::PluginSerialization {
-                return Ok(None);
-            }
-            let pid = studio_pid_for_bridge(bridge)?;
-            let title = studio_title_for_bridge(bridge, pid)?;
-            serializer::capture_identities(pid, &title, requested_services, Duration::from_secs(3))
+        let identity_worker = overlay_scope.spawn(move || match mode {
+            BinaryExportMode::Chosen(chosen) => chosen_identities(bridge, chosen).map(Some),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            BinaryExportMode::NativeCapture => {
+                let pid = studio_pid_for_bridge(bridge)?;
+                let title = studio_title_for_bridge(bridge, pid)?;
+                serializer::capture_identities(
+                    pid,
+                    &title,
+                    requested_services,
+                    Duration::from_secs(3),
+                )
                 .map_err(|error| capture_join_error(pid, 1, error))
+            }
+            _ => Ok(None),
         });
         let fetch_overlay = &fetch_overlay;
         let overlay_receivers = &overlay_receivers;
@@ -3541,7 +3613,7 @@ fn editor_binary_export_parts_once<'a>(
                         |reference_scope| -> Result<NativeServiceExportResult> {
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
-                            let root_capture = (!native_capture).then(|| {
+                            let root_capture = (!native_capture && !chosen).then(|| {
                                 reference_scope.spawn(move || -> Result<EditorBinaryExportGroup> {
                                     let mut captured = group.clone();
                                     capture_native_service_root_properties(
@@ -3814,7 +3886,6 @@ fn editor_binary_export_parts_once<'a>(
                 }
             },
             |receiver| -> Result<()> {
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 let persistent_identities = identity_worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("Native identity capture worker panicked"))??;
@@ -3824,11 +3895,13 @@ fn editor_binary_export_parts_once<'a>(
                         .context("Native service export worker closed")??;
                     merge_chunk_fetch_metrics(&mut metrics, result.metrics);
                     compact_expand_ms += result.compact_expand_ms;
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                     let result = {
                         let mut result = result;
                         if let Some(persistent_identities) = &persistent_identities {
-                            for instance in &mut result.output.parts.instances {
+                            // Beside chosen instances the service is none of them.
+                            for instance in
+                                (result.output.parts.instances.iter_mut()).skip(usize::from(chosen))
+                            {
                                 let id = instance
                                     .debug_id
                                     .as_deref()
@@ -3846,6 +3919,16 @@ fn editor_binary_export_parts_once<'a>(
                         }
                         result
                     };
+                    let told = super::identities::told(&result.output.parts);
+                    let (runtime, service) = (&runtime, result.output.span.service.clone());
+                    overlay_scope.spawn(move || {
+                        bridge.captured_identities.learn(
+                            (runtime, &service),
+                            told,
+                            !chosen,
+                            |other| !bridge.runtime_connection_signature(other).is_empty(),
+                        );
+                    });
                     on_output(result.output)?;
                     if !serialization_complete
                         && serialization_complete_signal.load(Ordering::Acquire)

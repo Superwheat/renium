@@ -791,6 +791,7 @@ pub(crate) struct BridgeServer {
     /// Since when a runtime has left what it was asked unanswered.
     silent_since: Mutex<HashMap<String, Instant>>,
     edited_since: Mutex<HashMap<String, Option<std::time::SystemTime>>>,
+    pub(crate) captured_identities: crate::studio::native::identities::CapturedIdentities,
 }
 
 pub(crate) struct BridgeRequestLease {
@@ -2087,6 +2088,7 @@ impl BridgeServer {
             published_versions: Mutex::new(HashMap::new()),
             silent_since: Mutex::new(HashMap::new()),
             edited_since: Mutex::new(HashMap::new()),
+            captured_identities: Default::default(),
         };
 
         let required_channels = server.channels.len();
@@ -3097,6 +3099,7 @@ impl BridgeServer {
         self.published_versions.lock_recover().remove(runtime_id);
         self.silent_since.lock_recover().remove(runtime_id);
         self.edited_since.lock_recover().remove(runtime_id);
+        self.captured_identities.forget(runtime_id);
         // Retire before best-effort cleanup: neither a busy channel nor an
         // in-flight handshake may resurrect this runtime.
         self.routing

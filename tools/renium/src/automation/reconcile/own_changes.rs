@@ -121,14 +121,19 @@ fn told_by(
     }
     let [before, after] = instances_apart(files, entry)?;
     let mut before = (before.into_iter())
-        .map(|instance| (instance.settings_id.clone(), instance))
+        .map(|(instance, parent)| (instance.settings_id.clone(), (instance, parent)))
         .collect::<HashMap<_, _>>();
     let mut changes = Vec::new();
-    for instance in after {
-        let old = before.remove(&instance.settings_id);
-        if old.as_ref().is_some_and(|old| {
-            old.name == instance.name && instance_values_equal(None, old, &instance)
-        }) {
+    for (instance, parent) in after {
+        let (old, place) = before.remove(&instance.settings_id).unzip();
+        let moved_to = (place.flatten().zip(parent))
+            .filter(|([was, _], [now, _])| was != now)
+            .map(|(_, [_, name])| name);
+        if moved_to.is_none()
+            && old.as_ref().is_some_and(|old| {
+                old.name == instance.name && instance_values_equal(None, old, &instance)
+            })
+        {
             continue;
         }
         let fields = |instance: &SettingsBytecodeInstance| {
@@ -157,10 +162,10 @@ fn told_by(
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
         let (name, class) = (&instance.name, &instance.class_name);
-        changes.push(json!([name, class, differs(0), differs(1)]).to_string());
+        changes.push(json!([name, class, differs(0), differs(1), moved_to]).to_string());
     }
     let gone = before.into_values();
-    changes.extend(gone.map(|gone| json!([gone.name, gone.class_name]).to_string()));
+    changes.extend(gone.map(|(gone, _)| json!([gone.name, gone.class_name]).to_string()));
     changes.sort_unstable();
     Ok((!changes.is_empty()).then(|| sha256_hex(changes.join("\n").as_bytes())))
 }
@@ -269,6 +274,28 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         let path = Path::new("instances/Workspace.renium");
         let told = told_by(path, [Some(&sides[0]), Some(&sides[1])], |_| false).unwrap();
         assert_eq!(told.is_some(), differs, "{class}: {files} and {studio}");
+    }
+    let under = |parent: usize| {
+        let row = |id: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), id.into(), "Folder".into(), parent)
+        };
+        let instances = vec![
+            row("Workspace", None),
+            row("A", Some(0)),
+            row("B", Some(0)),
+            row("Held", Some(parent)),
+        ];
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances,
+        };
+        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+    };
+    let sides = [1, 2].map(under);
+    for (studio, differs) in [(0, false), (1, true)] {
+        let path = Path::new("instances/Workspace.renium");
+        let told = told_by(path, [Some(&sides[0]), Some(&sides[studio])], |_| false).unwrap();
+        assert_eq!(told.is_some(), differs);
     }
     let script = store("ModuleScript", json!({}));
     for has_file in [true, false] {

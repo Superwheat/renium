@@ -445,6 +445,29 @@ pub(crate) fn build_service_sourcemap_from_settings_with_files(
     ))
 }
 
+/// Stages the project's sourcemap with the nodes of `services`, whose stores
+/// hold other instances than it names; `false` where the project has none.
+pub(crate) fn stage_restructured_services(
+    services: &[(&str, &SettingsBytecode)],
+    (project_root, src_dir): (&Path, &Path),
+    staged_root: &Path,
+) -> Result<bool> {
+    let Some(mut root) = load_existing_sourcemap_root(project_root)? else {
+        return Ok(false);
+    };
+    for (service, document) in services {
+        let service_dir = project_root.join(src_dir).join(service);
+        let node =
+            build_service_sourcemap_from_settings(document, service, project_root, &service_dir)?;
+        root.children.retain(|held| held.name != *service);
+        root.children.push(node);
+    }
+    sort_sourcemap_root_children(&mut root);
+    write_staged_json_streaming(&staged_root.join("sourcemap.json"), &root)
+        .context("Failed to serialize staged sourcemap")?;
+    Ok(true)
+}
+
 fn build_service_sourcemap_from_settings(
     document: &SettingsBytecode,
     service: &str,

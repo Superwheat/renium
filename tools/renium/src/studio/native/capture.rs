@@ -44,6 +44,26 @@ pub(super) fn unique_id(row: &[u8]) -> UniqueId {
     UniqueId::new(word(12), word(8), random as i64)
 }
 
+/// The UniqueId and the debug id of each of the native identity rows `rows`,
+/// `size` bytes each.
+pub(super) fn identities(
+    rows: &[u8],
+    size: usize,
+) -> impl Iterator<Item = Result<(UniqueId, String)>> {
+    rows.chunks(size).map(move |row| {
+        anyhow::ensure!(row.len() == size, "Invalid native identity rows");
+        let text = &row[16..64];
+        let end =
+            (text.iter().position(|byte| *byte == 0)).context("Unterminated native debug ID")?;
+        anyhow::ensure!(
+            end > 0 && text[end..].iter().all(|byte| *byte == 0),
+            "Native identity capture contains an invalid identity"
+        );
+        let debug_id = std::str::from_utf8(&text[..end])?;
+        Ok((unique_id(row), debug_id.to_string()))
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct AmbiguousCaptureUniqueIds {
     pub(crate) nil: usize,

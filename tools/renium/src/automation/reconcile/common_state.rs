@@ -1659,7 +1659,7 @@ fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let with = |sides: [&Store; 2]| {
         let entries = sides.map(|side| SnapshotEntry::File(side.bytes.clone()));
         let apart = instances_apart(Some(&entries[0]), &entries[1])?.into_iter();
-        let apart = apart.flatten().map(|instance| instance.settings_id);
+        let apart = apart.flatten().map(|(instance, _)| instance.settings_id);
         with_change(&base, sides, apart.collect(), none)
     };
     let with_own = with([&studio, &files])?;

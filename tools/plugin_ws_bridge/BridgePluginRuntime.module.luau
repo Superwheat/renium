@@ -3,6 +3,7 @@ type ServiceState = {
 	nativeExportOnly: boolean,
 	nativeSnapshotRoot: boolean?,
 	nativeLiveSnapshot: boolean?,
+	chosen: boolean?,
 	exportedInstances: { [Instance]: boolean }?,
 	isExportedInstance: ((Instance, string) -> boolean)?,
 	nonArchivableInstance: Instance?,
@@ -1132,7 +1133,22 @@ function BridgePluginRuntime.start(context)
 		getState = function(serviceName: string)
 			return getState(serviceName)
 		end,
-		prepareNativeState = function(serviceName: string, scriptSourcesByInstance)
+		prepareNativeState = function(serviceName: string, scriptSourcesByInstance, chosenRoots: { Instance }?)
+			if chosenRoots ~= nil then
+				-- The first root is the snapshot's marker of the service.
+				local instances: { Instance } = { game:GetService(serviceName) }
+				for index = 2, #chosenRoots do
+					instances[#instances + 1] = chosenRoots[index]
+					for _, descendant in ipairs(chosenRoots[index]:GetDescendants()) do
+						if includeExportInstance(serviceName, descendant) then
+							instances[#instances + 1] = descendant
+						end
+					end
+				end
+				local _, state = prepareService(serviceName, true, nil, scriptSourcesByInstance, instances)
+				state.chosen = true
+				return state
+			end
 			local structureGeneration = nativeStructureGenerationByService[serviceName] or 0
 			local archivableGeneration = nativeArchivableGenerationByService[serviceName] or 0
 			local contentGeneration = nativeExportGeneration(serviceName)
@@ -2973,6 +2989,7 @@ function BridgePluginRuntime.start(context)
 					and typeof(value) == "Instance"
 					and value ~= state.instances[1]
 					and value:IsDescendantOf(state.instances[1])
+					and (not state.chosen or state.instanceIdByInstance[value] ~= nil)
 				then
 					hasValue = false
 				end

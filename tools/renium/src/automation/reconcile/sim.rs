@@ -10,6 +10,7 @@
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
+use super::structure_pull::{CapturedRows, StructurePull, StructureRoot};
 use super::*;
 use crate::tests::support::{SimRng as Rng, run_seeds};
 
@@ -1732,10 +1733,27 @@ fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+const STRUCTURE_OUTCOMES: [&str; 6] = [
+    "a pull of what came, left or moved wrote",
+    "a pull of what came, left or moved wrote in several services",
+    "a pull wrote instances that came",
+    "a pull wrote what is left of instances that left",
+    "a pull wrote instances that moved within their service",
+    "a pull of what came, left or moved met a change outside its capture",
+];
+
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 6] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+
+fn structure_outcome(index: usize) {
+    STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What the plugin lays one change to: each service it touched with how
-/// (`values`, `children`, `subtree`, or `whole`) and, for values it names,
-/// the instance and what of it changed; or `None` where no service answers
-/// for it.
+/// (`values`, `children`, `subtree`, `left` where nothing told the old place,
+/// or `whole`) and, for values it names, the instance and what of it changed,
+/// and for a subtree the instance and whether it `arrived` or was `renamed`;
+/// or `None` where no service answers for it.
 type Laid = Option<Vec<(String, &'static str, Option<(String, &'static str)>)>>;
 
 /// What Studio touched since a proof in each service it moved in.
@@ -1749,7 +1767,8 @@ type Removed = Vec<(u64, Vec<(String, Node)>)>;
 /// to, by the version the change made.
 struct ScopedStudio {
     tree: Tree,
-    changes: Vec<Laid>,
+    /// Each change with the tree before it.
+    changes: Vec<(Tree, Laid)>,
     removed: Removed,
     /// When Studio took its latest proof; the plugin lays an instance that
     /// arrives in a service by it.
@@ -1763,6 +1782,16 @@ fn created(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The debug id Studio gives an instance of the model.
+fn debug_id(id: &str) -> String {
+    let number = match id {
+        "terrain" => 1,
+        root if root.starts_with("root") => created(root),
+        _ => 10 + created(id),
+    };
+    format!("0_{number}")
+}
+
 impl ScopedStudio {
     fn version(&self) -> u64 {
         self.changes.len() as u64
@@ -1774,12 +1803,21 @@ impl ScopedStudio {
     fn answer_since(&self, proof: u64) -> Value {
         let mut kinds = BTreeMap::<String, Vec<&str>>::new();
         let mut named = BTreeMap::<(String, String), BTreeSet<&str>>::new();
-        for change in &self.changes[proof as usize..] {
+        let mut standing = BTreeMap::<(String, String), Option<usize>>::new();
+        let mut arrived = 0;
+        for (_, change) in &self.changes[proof as usize..] {
             let Some(touched) = change else {
                 return json!({"unknown": "no service answers for a change"});
             };
             for (service, kind, instance) in touched {
                 match instance {
+                    Some((id, how)) if *kind == "subtree" => {
+                        let at = (standing.entry((service.clone(), id.clone()))).or_default();
+                        if *how == "arrived" {
+                            arrived += 1;
+                            *at = Some(arrived);
+                        }
+                    }
                     Some((id, field)) => {
                         named
                             .entry((service.clone(), id.clone()))
@@ -1791,16 +1829,55 @@ impl ScopedStudio {
             }
         }
         let services = (kinds.keys())
-            .chain(named.keys().map(|(service, _)| service))
+            .chain(
+                named
+                    .keys()
+                    .chain(standing.keys())
+                    .map(|(service, _)| service),
+            )
             .cloned()
             .collect::<BTreeSet<_>>();
         let touched = services
             .iter()
             .map(|service| {
                 let unnamed = kinds.get(service).map(Vec::as_slice).unwrap_or_default();
-                let mut entries = (unnamed.iter())
-                    .map(|kind| json!({"pathSegments": [service], "pathOrdinals": [1], "kind": kind}))
+                let of_service = |kind: &str| json!({"pathSegments": [service], "pathOrdinals": [1], "kind": kind});
+                let mut entries = (unnamed.iter().filter(|kind| **kind != "left"))
+                    .map(|kind| of_service(kind))
                     .collect::<Vec<_>>();
+                let was = self.changes.get(proof as usize).map_or(&self.tree, |(was, _)| was);
+                let only_in = |tree: &Tree, other: &Tree| {
+                    (tree.nodes.keys())
+                        .filter(|id| {
+                            tree.service_of(id) == Some(service)
+                                && other.service_of(id) != Some(service)
+                        })
+                        .map(|id| debug_id(id))
+                        .collect::<Vec<_>>()
+                };
+                let left = unnamed.contains(&"left");
+                for (kind, ids, told) in [
+                    ("came", only_in(&self.tree, was), false),
+                    (if left { "left" } else { "gone" }, only_in(was, &self.tree), left),
+                ] {
+                    if told || !ids.is_empty() {
+                        let mut entry = of_service(kind);
+                        entry["debugIds"] = json!(ids);
+                        entries.push(entry);
+                    }
+                }
+                for ((at, id), arrived) in &standing {
+                    if at != service || self.tree.service_of(id) != Some(service.as_str()) {
+                        continue;
+                    }
+                    let segments = self.tree.name_path(id);
+                    let parent = self.tree.nodes[id].parent.as_deref().unwrap_or_default();
+                    entries.push(json!({
+                        "pathSegments": segments, "pathOrdinals": vec![1; segments.len()],
+                        "kind": "subtree", "debugId": debug_id(id),
+                        "parentDebugId": debug_id(parent), "arrived": arrived,
+                    }));
+                }
                 for ((at, id), fields) in &named {
                     if at != service || self.tree.service_of(id) != Some(service.as_str()) {
                         continue;
@@ -1808,7 +1885,7 @@ impl ScopedStudio {
                     let segments = self.tree.name_path(id);
                     entries.push(json!({
                         "pathSegments": segments, "pathOrdinals": vec![1; segments.len()],
-                        "kind": "values", "debugId": id,
+                        "kind": "values", "debugId": debug_id(id),
                         "properties": fields.iter().filter(|field| !field.starts_with('@')).collect::<Vec<_>>(),
                         "attributes": fields.contains("@attributes"), "tags": fields.contains("@tags"),
                     }));
@@ -1825,9 +1902,10 @@ impl ScopedStudio {
     }
 
     fn edit(&mut self, rng: &mut Rng, counter: &mut u64, log: &mut Vec<String>) {
+        let was = self.tree.clone();
         if rng.below(12) == 0 {
             log.push("Studio: the observation ended".into());
-            self.changes.push(None);
+            self.changes.push((was, None));
             return;
         }
         let (what, touched) = scoped_edit(
@@ -1837,7 +1915,7 @@ impl ScopedStudio {
             counter,
         );
         log.push(format!("Studio: {what}, laid to {touched:?}"));
-        self.changes.push(touched);
+        self.changes.push((was, touched));
     }
 
     fn take_proof(&mut self, counter: u64) -> u64 {
@@ -1924,6 +2002,13 @@ fn try_scoped_edit(
     let laid = |tree: &Tree, id: &str, kind: &'static str| {
         Some(vec![(tree.service_of(id)?.to_string(), kind, None)])
     };
+    let arrived = |tree: &Tree, id: String| {
+        let service = tree.service_of(&id)?.to_string();
+        Some(vec![
+            (service.clone(), "children", None),
+            (service, "subtree", Some((id, "arrived"))),
+        ])
+    };
     // Values the plugin names: of the instance, or, as a model of a change
     // it misses, of the instance's parent. A capture holds no reference, so
     // a pull of instances counts on Studio naming each.
@@ -1978,8 +2063,12 @@ fn try_scoped_edit(
                 }
                 (2, _) => {
                     node.name = format!("R{fresh}");
-                    let touched = laid(tree, &id, "children");
-                    return Some((format!("rename of {id}"), touched));
+                    let service = tree.service_of(&id)?.to_string();
+                    let touched = vec![
+                        (service.clone(), "children", None),
+                        (service, "subtree", Some((id.clone(), "renamed"))),
+                    ];
+                    return Some((format!("rename of {id}"), Some(touched)));
                 }
                 (3, _) => {
                     let key = format!("A{}", rng.below(2));
@@ -1987,6 +2076,15 @@ fn try_scoped_edit(
                         node.attributes.remove(&key);
                     } else {
                         node.attributes.insert(key, format!("a{fresh}"));
+                    }
+                    let above = node.parent.clone().filter(|_| rng.below(4) == 0);
+                    if let Some(above) = above.filter(|above| movable.contains(above)) {
+                        let attributes = &mut tree.nodes.get_mut(&above)?.attributes;
+                        attributes.insert("A0".into(), format!("a{fresh}"));
+                        let touched = [&id, &above]
+                            .map(|id| named(tree, id, "@attributes", false).unwrap_or_default());
+                        let what = format!("attribute of {id} and of {above}");
+                        return Some((what, Some(touched.concat())));
                     }
                     ("attribute", Some("@attributes"))
                 }
@@ -2027,7 +2125,8 @@ fn try_scoped_edit(
             )
         }
         6 | 7 => {
-            // A move within a service has no old parent to name.
+            // A move within a service has no old parent to name, nor has one
+            // to another where Studio tells of it once it stands there.
             let id = rng.pick(&movable)?;
             let parent = rng.pick(&all)?;
             if parent == "terrain" || tree.subtree(&id).contains(&parent) {
@@ -2036,16 +2135,22 @@ fn try_scoped_edit(
             let from = tree.service_of(&id)?.to_string();
             Op::Move(id.clone(), parent.clone()).apply(tree);
             let to = tree.service_of(&id)?.to_string();
-            let touched = if from == to {
-                vec![(to, "whole", None)]
-            } else {
-                vec![(from, "children", None), (to, "subtree", None)]
+            let left = match rng.below(4) {
+                0 if from != to => "children",
+                1 => "whole",
+                _ => "left",
             };
+            let touched = vec![
+                (from, left, None),
+                (to.clone(), "children", None),
+                (to, "subtree", Some((id.clone(), "arrived"))),
+            ];
             (format!("move of {id} into {parent}"), Some(touched))
         }
         8 => {
             let id = rng.pick(&movable)?;
-            let touched = laid(tree, &id, "children");
+            let left = ["children", "left"][rng.below(2)];
+            let touched = laid(tree, &id, left);
             removed.push((
                 fresh,
                 tree.subtree(&id)
@@ -2066,12 +2171,9 @@ fn try_scoped_edit(
             }
             let class = ["Folder", "StringValue", "ModuleScript", "ObjectValue"][rng.below(4)];
             let node = new_node(class, parent.clone(), fresh, rng.pick(&all));
-            tree.nodes.insert(format!("s{fresh}"), node);
-            let touched = if fresh > proof {
-                laid(tree, &parent, "subtree")
-            } else {
-                None
-            };
+            let id = format!("s{fresh}");
+            tree.nodes.insert(id.clone(), node);
+            let touched = (fresh > proof).then(|| arrived(tree, id)).flatten();
             (format!("new {class} in {parent}"), touched)
         }
         _ => {
@@ -2089,15 +2191,11 @@ fn try_scoped_edit(
                 return None;
             }
             let (left, subtree) = removed.remove(index);
-            let what = format!("undo of the removal of {}", subtree[0].0);
+            let id = subtree[0].0.clone();
+            let what = format!("undo of the removal of {id}");
             let placed = left > proof || subtree.iter().all(|(id, _)| created(id) > proof);
             tree.nodes.extend(subtree);
-            let touched = if placed {
-                laid(tree, &parent, "subtree")
-            } else {
-                None
-            };
-            (what, touched)
+            (what, placed.then(|| arrived(tree, id)).flatten())
         }
     };
     Some(edit)
@@ -2232,13 +2330,19 @@ fn scoped_pull_step(
     }
     // An attribute of an instance Studio named, changed after the capture.
     let named = (touched.values().flatten().flatten())
-        .filter_map(|entry| Some(entry.fields.as_ref()?.debug_id.clone()))
+        .filter_map(|entry| Some(entry.fields.as_ref()?.debug_id.as_str()))
+        .filter_map(|debug| {
+            (studio.tree.nodes.keys())
+                .find(|id| debug_id(id) == debug)
+                .cloned()
+        })
         .collect::<Vec<_>>();
     if let Some(id) = rng.pick(&named).filter(|_| rng.below(3) == 0)
         && let Some(service) = studio.tree.service_of(&id).map(str::to_string)
     {
         *counter += 1;
         let value = format!("a{counter}");
+        let was = studio.tree.clone();
         studio
             .tree
             .nodes
@@ -2247,7 +2351,8 @@ fn scoped_pull_step(
             .attributes
             .insert("A0".into(), value);
         log.push(format!("  after the capture: attribute of {id}"));
-        (studio.changes).push(Some(vec![(service, "values", Some((id, "@attributes")))]));
+        let touched = vec![(service, "values", Some((id, "@attributes")))];
+        studio.changes.push((was, Some(touched)));
     }
     let premise = if studio.version() == proof {
         ScopedPremise::Held
@@ -2293,6 +2398,38 @@ fn scoped_pull_step(
             ] {
                 if reason.contains(cause) {
                     instance_outcome(index);
+                }
+            }
+        }
+    }
+    let identified = (with_unique_ids(&aligned)?, with_unique_ids(&whole)?);
+    for for_files in [true, false] {
+        let studio = (&studio.changes[..], &studio.tree);
+        match structure_pull(
+            &identified.0,
+            (&scope, &touched, &stores),
+            (studio, &identified.1),
+            since.as_ref(),
+            for_files,
+        ) {
+            Ok((project, reached)) => {
+                let difference = Tree::read(&project)?.difference(&Tree::read(&whole)?);
+                if difference.is_some() {
+                    return Err(format!(
+                        "a pull of what came, left or moved, for the files: {for_files}, wrote other files than a whole pull: {difference:?}"
+                    ));
+                }
+                log.push(format!(
+                    "  pull of what came, left or moved, for the files: {for_files}, reached {reached:?}"
+                ));
+                reached.into_iter().for_each(structure_outcome);
+            }
+            Err(reason) => {
+                log.push(format!(
+                    "  pull of what came, left or moved not taken: {reason}"
+                ));
+                if reason.contains("Studio moved outside") {
+                    structure_outcome(5);
                 }
             }
         }
@@ -2397,6 +2534,157 @@ fn instance_pull(
     Ok((project, roots, nested))
 }
 
+/// Each store of `project` with the UniqueId Studio gives each instance.
+fn with_unique_ids(project: &ProjectSnapshot) -> Result<ProjectSnapshot, String> {
+    let mut project = project.clone();
+    for (path, entry) in &mut project.entries {
+        let store = (path.file_name().and_then(|name| name.to_str()))
+            .is_some_and(is_service_settings_file_name);
+        let SnapshotEntry::File(bytes) = entry else {
+            continue;
+        };
+        if store {
+            let mut document =
+                decode_settings_bytecode(bytes).map_err(|error| format!("{error:#}"))?;
+            for instance in &mut document.instances {
+                let id = unique_id_of(&debug_id(&instance.settings_id));
+                let id = json!({"_type": "UniqueId", "value": id});
+                instance.properties.insert("UniqueId".into(), id);
+            }
+            *bytes = encode_settings_bytecode(&document).unwrap();
+        }
+    }
+    Ok(project)
+}
+
+fn unique_id_of(debug_id: &str) -> String {
+    let number = crate::studio::native::identities::debug_number(debug_id).unwrap();
+    format!("{:032x}", number + 1)
+}
+
+/// The files a pull of what came to, left or moved in `scope` leaves over
+/// `held`, by the code a pull runs, and what it reached; or why it falls back.
+/// Studio is as `whole` holds it at the capture, both with the UniqueIds, its
+/// captures told that of every instance the model ever held, and `since` says
+/// where it moved since the proof.
+#[allow(clippy::type_complexity)]
+fn structure_pull(
+    held: &ProjectSnapshot,
+    (scope, touched, stores): (&BTreeSet<String>, &Touched, &BTreeMap<String, PathBuf>),
+    ((changes, tree), whole): ((&[(Tree, Laid)], &Tree), &ProjectSnapshot),
+    since: Option<&ProofScope>,
+    for_files: bool,
+) -> Result<(ProjectSnapshot, Vec<usize>), String> {
+    let known = |numbers: &[u64]| {
+        let of = |number: &u64| {
+            (changes.iter().map(|(tree, _)| tree).chain([tree]))
+                .flat_map(|tree| tree.nodes.keys())
+                .map(|id| debug_id(id))
+                .find(|id| crate::studio::native::identities::debug_number(id) == Some(*number))
+                .map(|id| unique_id_of(&id))
+        };
+        numbers.iter().map(of).collect::<Vec<_>>()
+    };
+    let mut plans = Vec::new();
+    for (service, entries) in touched {
+        let Some(entries) = entries.as_ref().filter(|_| scope.contains(service)) else {
+            return Err("a service moved as a whole".into());
+        };
+        let Some(SnapshotEntry::File(bytes)) = held.entries.get(&stores[service]) else {
+            return Err("the baseline holds no store of a service".into());
+        };
+        plans.push(StructurePull::plan(service, bytes, entries, &known)?);
+    }
+    if since.is_some_and(|since| !StructurePull::all_hold(&plans, since)) {
+        return Err("Studio moved outside the captured instances".into());
+    }
+    let mut project = held.clone();
+    let mut reached = BTreeSet::new();
+    for plan in &mut plans {
+        let service = plan.service.to_string();
+        let captured = captured_rows(whole, &stores[&service], &plan.roots)?;
+        let references = plan.references().map_err(|error| format!("{error:#}"))?;
+        let Some((bytes, changes)) = plan.apply(captured, &known, (&references, for_files))? else {
+            continue;
+        };
+        let changes = StructuralChanges::from([(service.clone(), changes)]);
+        if !(referring_services_for_changes(held, &changes))
+            .map_err(|error| format!("{error:#}"))?
+            .is_empty()
+        {
+            return Err("another store refers to an instance that moved".into());
+        }
+        let store = SnapshotEntry::File(bytes);
+        project.entries.insert(stores[&service].clone(), store);
+        let entries = touched[&service].iter().flatten();
+        for entry in entries.filter(|entry| !entry.debug_ids.is_empty() || entry.kind == "left") {
+            match entry.kind.as_str() {
+                "came" => reached.insert(2),
+                "left" if entry.debug_ids.is_empty() => reached.insert(4),
+                _ => reached.insert(3),
+            };
+        }
+        reached.insert(0);
+    }
+    if plans.len() > 1 && reached.contains(&0) {
+        reached.insert(1);
+    }
+    Ok((project, reached.into_iter().collect()))
+}
+
+/// What the plugin exports of `roots` where Studio is as `whole` holds it.
+fn captured_rows(
+    whole: &ProjectSnapshot,
+    store: &Path,
+    roots: &[StructureRoot<'_>],
+) -> Result<CapturedRows, String> {
+    let Some(SnapshotEntry::File(bytes)) = whole.entries.get(store) else {
+        return Err("a touched instance is gone".into());
+    };
+    let document = decode_settings_bytecode(bytes).map_err(|error| format!("{error:#}"))?;
+    let held = &document.instances;
+    let number = |row: usize| {
+        crate::studio::native::identities::debug_number(&debug_id(&held[row].settings_id)).unwrap()
+    };
+    let mut taken = Vec::new();
+    for root in roots {
+        let top = (0..held.len())
+            .find(|row| debug_id(&held[*row].settings_id) == root.debug_id)
+            .ok_or("a touched instance is gone")?;
+        let mut pending = vec![(top, None)];
+        while let Some((row, parent)) = pending.pop() {
+            let at = taken.len();
+            taken.push((row, parent));
+            let below = (0..held.len()).filter(|child| held[*child].parent_index == Some(row));
+            pending.extend(below.rev().map(|child| (child, Some(at))));
+        }
+    }
+    let mut places = vec![None; held.len()];
+    places[0] = Some(0);
+    for (at, (row, _)) in taken.iter().enumerate() {
+        places[*row] = Some(at + 1);
+    }
+    let others = (0..held.len())
+        .filter(|row| places[*row].is_none())
+        .collect::<Vec<_>>();
+    for (at, row) in others.iter().enumerate() {
+        places[*row] = Some(taken.len() + 1 + at);
+    }
+    let rows = (taken.iter())
+        .map(|(row, parent)| {
+            let mut instance = held[*row].clone();
+            for value in instance.properties.values_mut() {
+                crate::settings::instance::remap_ref_indices_in_value(value, &places);
+            }
+            (number(*row), *parent, instance)
+        })
+        .collect();
+    Ok(CapturedRows {
+        rows,
+        outside: others.into_iter().map(number).collect(),
+    })
+}
+
 /// The held files as a pull that aligned the stores of `scope` may leave
 /// them: some values in the typed form an older store kept, which a pull
 /// counts as the value itself; and whether any is.
@@ -2498,7 +2786,9 @@ fn captured_from(
     let mut captured = Vec::new();
     for root in roots {
         let top = (0..rows.len())
-            .find(|row| rows[*row].settings_id == root.debug_id && names(*row) == root.segments)
+            .find(|row| {
+                debug_id(&rows[*row].settings_id) == root.debug_id && names(*row) == root.segments
+            })
             .ok_or("a touched instance is gone or stands elsewhere")?;
         let mut order = vec![(top, None)];
         let mut at = 0;
@@ -2566,8 +2856,8 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
             }
             4 => {
                 log.push("full push".into());
-                studio.tree = files.clone();
-                studio.changes.push(None);
+                let was = std::mem::replace(&mut studio.tree, files.clone());
+                studio.changes.push((was, None));
                 from_scope = false;
                 held = Some(Held {
                     project: files.snapshot(None),
@@ -2604,6 +2894,7 @@ fn run_scoped_pull_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> 
 /// writes, with edits in three services: values, attributes, tags, sources,
 /// renames, removals and their undo, moves between services, references
 /// across them and Terrain, some made before or after the pull's capture.
+/// So does a pull of the instances that came, left or moved, where it writes.
 /// So does a pull of the instances Studio named values of, where it writes:
 /// some changes are laid to the instance's parent, as Studio missing one.
 #[test]
@@ -2618,6 +2909,7 @@ fn seeded_baselines_answer_as_captures_do() {
     run_seeds(160, run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
+        .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))
     {
         assert!(
             count.load(std::sync::atomic::Ordering::Relaxed) > 0,
@@ -2744,8 +3036,8 @@ fn run_live_start_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                 // A push keeps a baseline of what it sent, which a start
                 // does not begin from.
                 log.push("full push".into());
-                studio.tree = files.clone();
-                studio.changes.push(None);
+                let was = std::mem::replace(&mut studio.tree, files.clone());
+                studio.changes.push((was, None));
                 studio.take_proof(counter);
                 held = None;
             }
@@ -2827,7 +3119,7 @@ fn a_change_a_store_outside_the_scope_refers_to_falsifies_the_premise() {
                 path_ordinals: vec![1; path_segments.len()],
                 path_segments,
                 kind: kind.into(),
-                fields: None,
+                ..Default::default()
             }]
         });
         let now = ProofScope::Services {
@@ -3170,7 +3462,7 @@ fn studio_package_edit(
         return;
     };
     log.push(format!("Studio: {op:?}, laid to {service}"));
-    studio.changes.push(Some(vec![(service, "whole", None)]));
+    (studio.changes).push((before, Some(vec![(service, "whole", None)])));
 }
 
 /// A Live Sync start the coordinator's simulation draws: what a pull wrote,

@@ -256,10 +256,10 @@ pub(crate) struct NativeCaptureRoot<'a> {
 }
 
 /// The file Studio wrote of captured instances and what they hold, and the
-/// UniqueId of each of them.
+/// UniqueId and debug id of each of them and then of what they hold.
 pub(crate) struct NativeInstances {
     pub bytes: Vec<u8>,
-    pub identities: Vec<rbx_dom_weak::types::UniqueId>,
+    pub identities: Vec<(rbx_dom_weak::types::UniqueId, String)>,
 }
 
 // Windows binds native work to a document window; macOS discovers the DataModel
