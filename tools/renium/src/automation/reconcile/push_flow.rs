@@ -3396,10 +3396,10 @@ pub(crate) fn push_targeted(
     let send = || push_chosen(context, bridge, args);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
-    // An edit has its own entry, which its command wrote.
-    if edit.is_none() && !push_applied_nothing(&summary) {
+    if !push_applied_nothing(&summary) {
         let source = Path::new(&context.source);
-        if let Some(id) = history::keep_pushed(root, source, &replaced.lock_recover())? {
+        let edit = edit.as_ref().map(|edit| edit.entry.as_str());
+        if let Some(id) = history::keep_pushed(root, source, edit, &replaced.lock_recover())? {
             summary.insert("historyId".into(), json!(id));
         }
     }
@@ -3419,8 +3419,11 @@ pub(crate) fn push_targeted(
         && summary.get("verified") != Some(&Value::Bool(false))
     {
         let synced = synced_files(context, bridge)?;
-        synced.wrote(root, &written.lock_recover(), &mut settled.files);
-        let told = !settled.untold && !replaces && stamps(root, &paths)? == stamped;
+        let written = written.lock_recover();
+        let told = synced.wrote(root, &written, &mut settled.files)
+            && !settled.untold
+            && !replaces
+            && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
@@ -3443,6 +3446,39 @@ pub(crate) fn push_targeted(
         }
     }
     Ok(summary)
+}
+
+/// Whether the files at `paths` hold what a push `sent`, which had these
+/// stamps, or what it wrote over that itself.
+pub(super) fn hold_what_was_sent(
+    (root, paths): (&Path, &[PathBuf]),
+    (stamped, sent): (
+        &[Option<LocalFileStamp>],
+        &BTreeMap<PathBuf, PublishEntryState>,
+    ),
+    written: &[crate::editor::types::StoreWrite],
+) -> Result<bool> {
+    let now = stamps(root, paths)?;
+    let touched = (paths.iter().zip(now.iter().zip(stamped)))
+        .filter(|(_, (now, was))| now != was)
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    if touched.is_empty() {
+        return Ok(true);
+    }
+    let now = crate::snapshot::export::collect_publish_hashes(root, &touched)?;
+    let digest = |files: &BTreeMap<_, _>, path| publish_digest(files.get(path)).map(str::to_owned);
+    Ok(touched.iter().all(|path| {
+        let at = root.join(path);
+        let writes = written.iter().filter(|write| write.path == at);
+        let writes = writes.map(|write| write.digests()).collect::<Vec<_>>();
+        writes
+            .first()
+            .zip(writes.last())
+            .is_some_and(|(first, last)| {
+                first[0] == digest(sent, path) && last[1] == digest(&now, path)
+            })
+    }))
 }
 
 /// What those of `paths` that describe instances gave or made at the last
