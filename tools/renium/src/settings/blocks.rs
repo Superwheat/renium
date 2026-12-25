@@ -248,6 +248,8 @@ impl<K: Eq + std::hash::Hash, V: Copy> ShardedMap<K, V> {
 
 #[derive(Clone, Copy)]
 struct DigestBlockOpts<'a> {
+    /// The store's, as the thread that digests the block draws from it.
+    budget: &'a DecodeBudget,
     whole: bool,
     /// Of each row its UniqueId alone, which is not given with the digests.
     unique_ids_alone: bool,
@@ -2941,6 +2943,7 @@ impl<'a> BlockStore<'a> {
                     block,
                     rows,
                     DigestBlockOpts {
+                        budget: &self.budget.drawing(),
                         whole,
                         unique_ids_alone: false,
                         kept,
@@ -3039,6 +3042,7 @@ impl<'a> BlockStore<'a> {
     ) -> Result<Vec<StreamedRowDigest>> {
         let block = &self.blocks[index];
         let opts = DigestBlockOpts {
+            budget: &self.budget.drawing(),
             whole: true,
             unique_ids_alone,
             kept: None,
@@ -3094,7 +3098,7 @@ impl<'a> BlockStore<'a> {
             table_bytes = table_bytes.saturating_add(text.len());
             prop_names.push(text);
         }
-        self.budget.take(table_bytes)?;
+        opts.budget.take(table_bytes)?;
 
         let (specs, mut attr_groups, mut prop_order) = parse_block_group_specs(open, &prop_names)?;
         if opts.unique_ids_alone {
@@ -3287,10 +3291,10 @@ impl<'a> BlockStore<'a> {
                 })
                 .collect();
             let marked_refs: Vec<&str> = marked_table.iter().map(Cow::as_ref).collect();
-            let scope = ValueScope::from_borrowed(&marked_refs, self.rows, &self.budget, None);
+            let scope = ValueScope::from_borrowed(&marked_refs, self.rows, opts.budget, None);
             'marked: for &group_idx in attr_groups {
                 let (name, kind, value_count, body) = specs[group_idx];
-                self.budget.property_group(value_count, name, kind)?;
+                opts.budget.property_group(value_count, name, kind)?;
                 let mut reader = BytecodeReader::new(body);
                 let _ = decode_cframe_group_header(kind, &mut reader)?;
                 let mut prev_row = 0_usize;
@@ -3325,10 +3329,10 @@ impl<'a> BlockStore<'a> {
             return Ok(());
         }
         let str_refs = get_resolved_refs()?;
-        let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+        let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
         for &group_idx in attr_groups {
             let (name, kind, value_count, body) = specs[group_idx];
-            self.budget.property_group(value_count, name, kind)?;
+            opts.budget.property_group(value_count, name, kind)?;
             let mut reader = BytecodeReader::new(body);
             let _ = decode_cframe_group_header(kind, &mut reader)?;
             let mut prev_row = 0_usize;
@@ -3373,7 +3377,7 @@ impl<'a> BlockStore<'a> {
         use super::captured::value_digest;
 
         let count = rows.len();
-        self.budget.property_group(value_count, name, kind)?;
+        opts.budget.property_group(value_count, name, kind)?;
         let mut reader = BytecodeReader::new(body);
         let cframe = decode_cframe_group_header(kind, &mut reader)?;
         let mut prev_row = 0_usize;
@@ -3395,7 +3399,7 @@ impl<'a> BlockStore<'a> {
                 kept_local == Some(row) || opts.whole && is_unique_id && !opts.unique_ids_alone;
             let val_digest = if keep_value {
                 let str_refs = get_resolved_refs()?;
-                let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+                let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
                 let entry = decode_property_group_entry(
                     &mut reader,
                     name,
@@ -3442,7 +3446,7 @@ impl<'a> BlockStore<'a> {
                 );
             }
         }
-        self.budget.take(charged)?;
+        opts.budget.take(charged)?;
         reader.finish()?;
         Ok(())
     }
@@ -3591,7 +3595,7 @@ impl<'a> BlockStore<'a> {
     ) -> Result<[u8; 16]> {
         use super::captured::value_digest;
         let str_refs = get_resolved_refs()?;
-        let scope = ValueScope::from_borrowed(str_refs, self.rows, &self.budget, None);
+        let scope = ValueScope::from_borrowed(str_refs, self.rows, opts.budget, None);
         let value = decode_raw_value_payload(reader, kind, scope, 0)?;
         if opts.whole && names_an_instance_by_id(&value) {
             state.named_flags[row] = true;
@@ -4047,7 +4051,8 @@ impl<'a> BlockStore<'a> {
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
         let specs = read_settings_property_groups(&mut reader, &properties)?;
         reader.finish()?;
-        let scope = ValueScope::from_borrowed(&table, self.rows, &self.budget, None);
+        let budget = self.budget.drawing();
+        let scope = ValueScope::from_borrowed(&table, self.rows, &budget, None);
         let mut row_props: Vec<Vec<(&str, RawBlockValue<'_>)>> =
             (0..block.count).map(|_| Vec::new()).collect();
         let mut row_attrs: Vec<Option<Map<String, Value>>> =
