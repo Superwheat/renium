@@ -190,31 +190,45 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
     }
 }
 
+/// The sockets a process holds, by their number.
+#[cfg(target_os = "linux")]
+fn sockets_of(process: &std::path::Path) -> std::collections::HashSet<String> {
+    let files = std::fs::read_dir(process.join("fd")).into_iter().flatten();
+    let targets = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+    targets
+        .filter_map(|target| {
+            let socket = target.to_str()?.strip_prefix("socket:[")?;
+            socket.strip_suffix(']').map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Who holds the other end of a connection this process has with `port`.
+/// Connections to somewhere else can start at the same port.
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
     use std::collections::HashSet;
 
-    let expected_port = format!("{port:04X}");
-    let mut inodes = HashSet::new();
+    let mut connections = Vec::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(table) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in table.lines().skip(1) {
-            let mut columns = line.split_ascii_whitespace();
-            let _ = columns.next();
-            let local = columns.next();
-            let _ = columns.next();
-            let state = columns.next();
-            let inode = columns.nth(5);
-            if state == Some("01")
-                && local.and_then(|value| value.rsplit(':').next()) == Some(&expected_port)
-                && let Some(inode) = inode
-            {
-                inodes.insert(inode.to_string());
-            }
-        }
+        let table = std::fs::read_to_string(path).unwrap_or_default();
+        connections.extend(table.lines().skip(1).filter_map(|line| {
+            let mut columns = line.split_ascii_whitespace().skip(1);
+            let mut port = || u16::from_str_radix(columns.next()?.rsplit(':').next()?, 16).ok();
+            let ends = (port()?, port()?);
+            (columns.next() == Some("01")).then_some(())?;
+            Some((ends, columns.nth(5)?.to_owned()))
+        }));
     }
+    let own = sockets_of(std::path::Path::new("/proc/self"));
+    let here = (connections.iter())
+        .filter(|((_, far), socket)| *far == port && own.contains(socket))
+        .map(|((near, _), _)| *near)
+        .collect::<HashSet<_>>();
+    let inodes = (connections.iter())
+        .filter(|((near, far), _)| *near == port && here.contains(far))
+        .map(|(_, socket)| socket)
+        .collect::<HashSet<_>>();
     if inodes.is_empty() {
         bail!("No TCP connection with local port {port} found");
     }
@@ -231,20 +245,8 @@ pub(crate) fn pid_for_local_tcp_port(port: u16) -> Result<u32> {
         else {
             continue;
         };
-        let Ok(files) = std::fs::read_dir(process.path().join("fd")) else {
-            continue;
-        };
-        let owns_socket = files.filter_map(|file| file.ok()).any(|file| {
-            let Ok(target) = std::fs::read_link(file.path()) else {
-                return false;
-            };
-            target
-                .to_str()
-                .and_then(|value| value.strip_prefix("socket:["))
-                .and_then(|value| value.strip_suffix(']'))
-                .is_some_and(|inode| inodes.contains(inode))
-        });
-        if owns_socket {
+        let sockets = sockets_of(&process.path());
+        if inodes.iter().any(|socket| sockets.contains(*socket)) {
             pids.push(pid);
         }
     }
@@ -348,9 +350,14 @@ mod linux_tests {
         let alone = pid_for_local_tcp_port(port);
         let mut others = ["wineserver", "another"].map(|name| waiter_sharing(&socket, name));
         let shared = pid_for_local_tcp_port(port);
+        let namesake = TcpListener::bind(("127.0.0.2", port)).unwrap();
+        let elsewhere = TcpStream::connect(namesake.local_addr().unwrap()).unwrap();
+        let _same_port = namesake.accept().unwrap();
+        let mut far = waiter_sharing(&elsewhere, "far");
+        drop(elsewhere);
         drop(socket);
         let left = pid_for_local_tcp_port(port);
-        for child in &mut others {
+        for child in others.iter_mut().chain([&mut far]) {
             child.kill().unwrap();
             child.wait().unwrap();
         }
