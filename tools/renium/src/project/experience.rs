@@ -354,6 +354,13 @@ impl ExperiencePlace {
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(selector))
     }
+
+    /// Whether the selector is the place file that was opened for this place.
+    fn has_open(&self, selector: &str) -> bool {
+        crate::studio::target::names_place_file(selector)
+            && crate::automation::studio_target_for_root(&self.root)
+                .is_some_and(|open| crate::studio::target::names(selector, &open))
+    }
 }
 
 /// The command that sets up the place a selector names.
@@ -405,7 +412,8 @@ pub(crate) fn resolve_experience_place(
             .places
             .iter()
             .enumerate()
-            .filter_map(|(index, place)| place.matches_selector(selector).then_some(index))
+            .filter(|(_, place)| place.matches_selector(selector) || place.has_open(selector))
+            .map(|(index, _)| index)
             .collect::<Vec<_>>();
         return match matches.len() {
             1 => Ok(Some(layout.places.swap_remove(matches[0]))),
@@ -498,5 +506,35 @@ mod tests {
             "{\n  \"k\": 1\n}"
         );
         assert!(set_top_level_member("[1]", "k", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn the_file_opened_for_a_place_names_it() {
+        let root = crate::tests::support::temp_dir("experience-place-file");
+        let mut places = json!({});
+        for (alias, file) in [("work", "hub.rbxlx"), ("arena", "arena.rbxlx")] {
+            let own = root.join("places").join(alias);
+            std::fs::create_dir_all(own.join(".renium")).unwrap();
+            let open = json!({ "file": root.join(file) }).to_string();
+            std::fs::write(own.join(".renium/studio-target.json"), open).unwrap();
+            places[alias] = json!({ "root": format!("places/{alias}"), "placeId": 0 });
+        }
+        let manifest = json!({ "places": places }).to_string();
+        std::fs::write(root.join(super::EXPERIENCE_FILE), manifest).unwrap();
+        let named = |selector: &str| {
+            let place = super::resolve_experience_place(&root, Some(selector));
+            place.ok().flatten().map(|place| place.alias)
+        };
+        let path = root.join("hub.rbxlx").display().to_string();
+        let found = ["hub.rbxlx", &path, "arena.rbxlx", "work", "other.rbxlx"].map(named);
+        std::fs::remove_dir_all(&root).unwrap();
+        let expected = [
+            Some("work"),
+            Some("work"),
+            Some("arena"),
+            Some("work"),
+            None,
+        ];
+        assert_eq!(found, expected.map(|alias| alias.map(str::to_string)));
     }
 }
