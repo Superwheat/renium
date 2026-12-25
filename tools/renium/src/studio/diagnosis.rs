@@ -495,7 +495,7 @@ fn startup_hang_in_log(text: &str) -> Option<StartupHang> {
                 signed_in,
             });
         } else if line.contains("[telemetryLog] State: OpenPlaceSuccess") {
-            hang = None;
+            return None;
         }
     }
     hang
@@ -2062,8 +2062,11 @@ mod tests {
                 signed_in: true
             })
         );
-        let stall_while_loading = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\nx [telemetryLog] State: OpenPlaceSuccess\n";
-        assert_eq!(startup_hang_in_log(stall_while_loading), None);
+        let stall = "x,Warning [FLog::StudioHangMonitor] Hang Detected. HangId: 3\n";
+        let opened = "x [telemetryLog] State: OpenPlaceSuccess\n";
+        for (first, then) in [(stall, opened), (opened, stall)] {
+            assert_eq!(startup_hang_in_log(&format!("{first}{then}")), None);
+        }
         assert_eq!(
             startup_hang_in_log(
                 "x,Warning [FLog::StudioHangMonitor] Hang In Progress. HangId: 4\n"
