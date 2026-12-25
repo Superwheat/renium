@@ -57,6 +57,7 @@ struct Day<'a> {
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
+    tracker: Arc<Mutex<super::Tracker>>,
     /// What Git took away of a service.
     away: BTreeMap<String, Away>,
     identity: PairIdentity,
@@ -213,15 +214,27 @@ fn captured(
     Ok((captured, staged))
 }
 
+/// The names from the service of `document` down to the instance at `row`.
+fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let mut path = std::iter::successors(Some(row), above)
+        .map(|row| document.instances[row].name.clone())
+        .collect::<Vec<_>>();
+    path.reverse();
+    path
+}
+
 /// `project` where a reference to an instance no store holds names none, as
 /// Studio has it once that is gone.
 fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSnapshot> {
     let mut stores = Vec::new();
     let mut held = HashSet::new();
+    let mut paths = HashSet::new();
     for (path, entry) in &project.entries {
         if crate::snapshot::export::is_store_path(path) {
             let document = settings_document(Some(entry))?;
             held.extend(document.instances.iter().map(|row| row.settings_id.clone()));
+            paths.extend((0..document.instances.len()).map(|row| names_down_to(&document, row)));
             stores.push((path.clone(), document));
         }
     }
@@ -230,7 +243,13 @@ fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSn
         for row in &mut document.instances {
             row.properties.retain(|_, value| {
                 let id = value.get("settingsId").and_then(Value::as_str);
-                let stays = id.is_none_or(|id| held.contains(id));
+                let path = value.get("pathSegments").and_then(Value::as_array);
+                let path = path.map(|path| path.iter().filter_map(text).map(str::to_string));
+                let stays = match (id, path) {
+                    (Some(id), _) => held.contains(id),
+                    (None, Some(path)) => paths.contains(&path.collect::<Vec<_>>()),
+                    (None, None) => true,
+                };
                 dangling |= !stays;
                 stays
             });
@@ -384,11 +403,7 @@ fn take_push(
                 .map(|parent| &document.instances[parent].settings_id)
                 .map(|parent| held_in(studio, service, parent).unwrap_or_else(|| parent.clone()));
             if node.source.is_some() {
-                let above = |row: &usize| document.instances[*row].parent_index;
-                let mut path = std::iter::successors(Some(row), above)
-                    .map(|row| document.instances[row].name.clone())
-                    .collect::<Vec<_>>();
-                path.reverse();
+                let path = names_down_to(&document, row);
                 let held = held_in(&before, service, id);
                 let sent = sources.get(&(service.clone(), id.clone()));
                 node.source = (sent.map(|(source, _)| source.clone()))
@@ -400,8 +415,13 @@ fn take_push(
             let known = held_in(studio, service, id).or_else(|| {
                 held_in(&before, service, id).filter(|id| !studio.nodes.contains_key(id))
             });
+            // What a push makes has the UniqueId of no row that moved here.
             let id = known.unwrap_or_else(|| {
-                let taken = studio.nodes.contains_key(id);
+                let own = super::super::sim::unique_id(id);
+                let taken = studio.nodes.contains_key(id)
+                    || (document.instances.iter().enumerate()).any(|(at, other)| {
+                        at != row && other.properties.get("UniqueId") == Some(&own)
+                    });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
             studio.nodes.insert(id, node);
@@ -513,7 +533,9 @@ impl<'a> Day<'a> {
             revived: BTreeSet::new(),
             moved: Vec::new(),
             sent: Rc::default(),
+            tracker: fixture.tracker.clone(),
         };
+        day.bridge.remember_team_create("push-fixture", false);
         fs::remove_file(day.root.join("instances/ReplicatedStorage.renium"))?;
         day.save()?;
         day.open()?;
@@ -547,7 +569,10 @@ impl<'a> Day<'a> {
             pid: 7,
             started: self.clock,
         };
-        follow_studio(self.context, &self.identity, Some(studio)).map(drop)
+        // The first request to a Studio that opened has no project selected yet.
+        let (context, identity) = (self.context, &self.identity);
+        let follow = || follow_studio(context, identity, Some(studio)).map(drop);
+        std::thread::scope(|scope| scope.spawn(follow).join().expect("it panicked"))
     }
 
     /// Studio opens its place again: what came after the save is gone there,
@@ -721,6 +746,8 @@ impl<'a> Day<'a> {
     }
 
     fn arm(&self) {
+        let unsaved = *self.studio.borrow() != self.saved;
+        self.tracker.lock_recover().changed_at = Some(unsaved.into());
         let (scopes, studio) = (self.scopes.clone(), self.studio.clone());
         CAPTURES.with(|slot| {
             let mut captures = slot.borrow_mut();
@@ -1734,12 +1761,28 @@ impl<'a> Day<'a> {
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
         self.dropped[0].extend(self.leaving.iter().cloned());
+        // What Studio gave up to the files, or was without in a sync or a pull of
+        // all, stays gone when it opens its place.
+        let pulled = answer.text.contains("\"services\":")
+            && !answer.text.contains("\"conflicts\":")
+            && answer.one.is_none();
+        let gone = self.saved_own.iter().filter(|mark| {
+            on(&after, mark) == [false; 2]
+                && (live && !answer.held
+                    || pulled
+                    || answer.yields[1] && before[1].contains_key(*mark))
+        });
+        for mark in gone.cloned().collect::<Vec<_>>() {
+            self.saved_own.remove(&mark);
+            self.dropped[0].insert(mark);
+        }
         for mark in after[0]
             .keys()
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
         {
             self.synced.insert(mark.clone());
             self.saved_own.remove(mark);
+            self.saved_alone.remove(mark);
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
             }
@@ -1858,21 +1901,62 @@ fn no_record(identity: &PairIdentity) -> PairRecord {
     }
 }
 
-/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
-fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+fn day_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
-    let mut day = Day::begin(&fixture, seed)?;
+    Ok(fixture)
+}
+
+#[test]
+fn a_script_edited_after_its_save_is_missed_when_the_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = Day::begin(&fixture, 1)?;
+    let edit = |day: &Day, text: &str| {
+        let shop = Node {
+            name: "Shop".into(),
+            class: "ModuleScript".into(),
+            parent: Some("root".into()),
+            source: Some(text.into()),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        day.studio.borrow_mut().nodes.insert("shop".into(), shop);
+    };
+    edit(&day, "return 'saved'\n");
+    day.save()?;
+    edit(&day, "return 'pulled'\n");
     day.arm();
+    crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge, false)?;
+    day.reopen()?;
+    let shop = PathBuf::from("src/ReplicatedStorage/Shop.luau");
+    let held = &synced_files(day.context, day.bridge)?.hashes;
+    let saved = crate::system::files::sha256_hex(b"return 'saved'\n");
+    assert_eq!(held.get(&shop), Some(&saved));
+    let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
+    assert!(
+        lost.as_synced && lost.paths.contains(&shop),
+        "{:?}",
+        lost.paths
+    );
+    Ok(())
+}
+
+/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
+fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = Day::begin(&fixture, seed)?;
     for _ in 0..if ahead { 6 } else { 0 } {
         let what = day.edit_studio()?;
         log.push(format!("before the first pull: {what}"));
     }
+    day.arm();
     crate::automation::runtime::pull_into_files(day.context, &json!({}), day.bridge, false)?;
     let start = day.marks()?;
     anyhow::ensure!(start[0] == start[1], "the first pull: {start:?}");
     day.synced = start[0].keys().cloned().collect();
+    // That pull took the place whole, what Studio had dropped with it.
+    day.saved_alone.clear();
     let edited = |mark: &String| day.dropped[1].contains(mark);
     (day.saved_own).retain(|mark| !day.synced.contains(mark) && !edited(mark));
     for (id, node) in &day.studio.borrow().nodes {

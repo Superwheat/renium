@@ -2665,7 +2665,8 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    super::open_place::learn_studio(context, bridge, &studio, &project)?;
+    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
+        .keep(context, bridge)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let left = (left.filter(|_| left_counts).zip(moved))
         .map(|(left, moved)| left.since(&moved, &mut studio))

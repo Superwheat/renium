@@ -162,7 +162,7 @@
 - Edits made in Studio, in your files and by several agents at the same time are all kept, also while a push or pull runs. `rbx pl` keeps every local file you haven't pushed yet, and `rbx ps` leaves changes made in Studio alone.
 - A file you save or delete just as Live Sync or `rbx pl` writes Studio's changes, or while `rbx ps` runs beside Live Sync, reaches Studio. Your edit could stay unsent with nothing pending, and the next change from Studio overwrote it.
 - A push of single files, instances or values (`-s`, `-i`, `--target-property`) no longer counts the rest as sent, which the next pull then overwrote. Values that a filter keeps out of Studio are no longer deleted or reset there.
-- Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
+- Work that was synced but not saved before Studio crashed or closed comes back when a command opens the place again, and what had been deleted, moved or renamed by then stays so. New work used to be taken for your own deletion, and deleted things came back.
 - Live Sync goes on by itself once there is room again on a full disk.
 - With several scripts or folders of one name side by side, such as `Main.luau`, `Main_2.luau` and `Main_3.luau`, deleting or renaming one of the files while Live Sync ran sent later edits of the others to the wrong script, and deleting two at once could delete the wrong one.
 - A ModuleScript named like `Shop.server` or `Shop.client` keeps a file of its own, now `Shop.server_2.luau`. It had the file of a Script named `Shop`, so an edit made that Script in Studio and never reached the module.
