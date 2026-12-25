@@ -892,7 +892,10 @@ pub(crate) fn pull_into_files(
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
     }
-    args.pair_state = Some(synced.path.clone());
+    args.pair_state = Some(crate::automation::reconcile::LastSync::with(
+        synced.path.clone(),
+        bridge,
+    ));
     args.last_sync = Some(synced.clone());
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
