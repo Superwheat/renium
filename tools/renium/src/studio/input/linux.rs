@@ -80,10 +80,8 @@ where
             view
         }
     };
-    Ok(StudioWindow {
-        label: format!("Studio PID {pid}"),
-        handle: WindowHandle(Box::new(Shown { x, window, view })),
-    })
+    let handle = WindowHandle(Box::new(Shown { x, window, view }));
+    Ok((format!("Studio PID {pid}"), handle).into())
 }
 
 /// Without a compositor the X server has no pixels of what other windows cover,

@@ -571,7 +571,7 @@ fn request_notice_sink(
 /// the connection reader looks at; the operation's own parameters stay free of
 /// transport fields, since a review stores them and runs them later on the
 /// apply request's connection.
-fn request_with_notices(mut parameters: Value) -> Value {
+pub(crate) fn request_with_notices(mut parameters: Value) -> Value {
     if let Some(object) = parameters.as_object_mut() {
         object.insert("notices".to_string(), json!(this_caller()));
     }
@@ -1121,7 +1121,7 @@ pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
 }
 
 #[cfg(unix)]
-fn detach_daemon(command: &mut Command) {
+pub(crate) fn detach(command: &mut Command) {
     use std::os::unix::process::CommandExt;
 
     unsafe {
@@ -1145,7 +1145,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach_daemon(&mut command);
+    detach(&mut command);
     command.spawn().map(|_| ())
 }
 
@@ -1156,6 +1156,7 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
+    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

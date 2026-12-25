@@ -264,6 +264,13 @@ fn studio_candidates(
                 if let Some(title) = titles.get(&pid) {
                     return Ok(Some(String::clone(title)));
                 }
+                // One without a window that another home folder's Renium opened.
+                #[cfg(windows)]
+                if crate::studio::input::process_executable_path(pid).is_ok_and(|program| {
+                    crate::studio::headless::is_foreign(&program.to_string_lossy(), pid)
+                }) {
+                    return Ok(None);
+                }
                 let title = studio_window_title_with_retries(pid, || bridge.check_answers(runtime));
                 // The process can exit during the accessibility query too.
                 if title.is_err() && !crate::daemon::is_process_alive(pid) {
