@@ -5317,7 +5317,8 @@ fn automation_execute_request_inner(
                 Path::new(&context.project)
                     .file_name()
                     .is_some_and(|name| name == "renium.experience.json")
-            }) {
+            }) && !studio_pid_request(request, state)
+            {
                 return Err(automation::Failure::new(
                     "no_project",
                     "Select a place for this operation with --place <alias|placeId>",
@@ -5377,6 +5378,7 @@ fn automation_execute_request_inner(
             }
             if !context.initialized
                 && !matches!(operation.id, op::PROJECT_INIT | op::PROJECT_VALIDATE)
+                && !studio_pid_request(request, state)
             {
                 return Err(automation::Failure::new(
                     "no_project",
@@ -8187,9 +8189,10 @@ mod tests {
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
         let pid = json!({"pid": 35716});
         for operation in [op::STUDIO_CLOSE, op::STUDIO_SAVE] {
+            let scope = crate::daemon::bind_scope(operation, &pid);
             assert_eq!(
-                crate::daemon::bind_scope(operation, &pid)["projectOnly"],
-                true
+                (&scope["projectOnly"], &scope["experienceOnly"]),
+                (&json!(true), &json!(true))
             );
             assert!(!automation_requires_runtime(operation, &pid));
             assert!(automation_requires_runtime(operation, &json!({})));
