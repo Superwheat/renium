@@ -3564,7 +3564,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
     };
     #[cfg(target_os = "linux")]
-    crate::project::workflows::sign_in_turn::start_players(count, ask)?;
+    crate::project::workflows::sign_in_turn::start_players(count, wait, ask)?;
     #[cfg(not(target_os = "linux"))]
     ask(count)?;
     let started = Instant::now();
@@ -4893,21 +4893,37 @@ fn start_timeout_error(
     )
 }
 
+/// What a test with a server of its own holds until that server runs. Studio
+/// without a window saves the place to a file of its own.
+fn server_turns(
+    bridge: &BridgeServer,
+    edit_runtime_id: &str,
+    wait: PollWait<'_>,
+) -> Result<Vec<std::fs::File>> {
+    use crate::project::workflows;
+    let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    let mut turns = Vec::new();
+    if crate::studio::headless::of(edit).is_none() {
+        turns.push(workflows::test_server_turn(wait)?);
+    }
+    #[cfg(target_os = "linux")]
+    turns.extend(workflows::sign_in_turn::take_for_test(wait)?);
+    Ok(turns)
+}
+
 fn launch_play_session(
     bridge: &BridgeServer,
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
-    let asked = Instant::now();
-    #[cfg(target_os = "linux")]
-    let mut turn = match plan.players() {
-        Some(_) => crate::project::workflows::sign_in_turn::take_for_test()?,
-        None => None,
-    };
-    let waited = asked.elapsed().as_secs();
-    let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     let own_windows = plan.players().is_some();
+    let mut turns = if own_windows {
+        server_turns(bridge, &launch.edit_runtime_id, wait)?
+    } else {
+        Vec::new()
+    };
+    let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
     let start_result = bridge.call_for_runtime_with_timeout(
@@ -4933,12 +4949,7 @@ fn launch_play_session(
             .filter(|entry| entry["role"] == BRIDGE_ROLE_PLAY_CLIENT)
             .count();
         if server_ready && client_count >= plan.clients_needed() {
-            let mut result = started_result(bridge, launch, plan, clients);
-            if waited > 1 {
-                result["startNote"] = json!(format!(
-                    "Waited {waited} s for the server to renew Studio's sign-in first: players who renew it together sign the user out"
-                ));
-            }
+            let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
         let status =
@@ -4972,9 +4983,8 @@ fn launch_play_session(
                 plan.sign_timeout().as_secs()
             )));
         }
-        #[cfg(target_os = "linux")]
         if server_ready {
-            drop(turn.take());
+            turns.clear();
         }
         if (server_ready, client_count) != last_seen {
             last_seen = (server_ready, client_count);
