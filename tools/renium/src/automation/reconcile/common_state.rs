@@ -99,7 +99,10 @@ impl SentEdit {
                 let before = before.as_ref().filter(|_| after.is_some())?;
                 let now = fs::read(&path).ok().filter(|_| is_store_path(&path))?;
                 let before = Store::of(pieces.whole(before, Some(now.as_slice()))?);
-                Some([before.clone(), Store::beside(now, Some(&before))])
+                Some([
+                    before.clone(),
+                    Store::beside(now, std::slice::from_ref(&before)),
+                ])
             });
             match held {
                 Some(held) => stores.push((path, relative, held)),
@@ -115,8 +118,8 @@ impl SentEdit {
             };
             for ((_, path, [before, after]), files) in stores.iter().zip(&mut scripts) {
                 *files = [
-                    before.scripts(root, path, stood)?,
-                    after.scripts(root, path, there)?,
+                    paths_as_held(before.scripts(path)?, stood),
+                    paths_as_held(after.scripts(path)?, there),
                 ];
             }
             let known = scripts.iter().flatten().flat_map(HashMap::values);
@@ -804,16 +807,15 @@ pub(super) type StoreSides = HashMap<PathBuf, [Arc<Store>; 2]>;
 
 pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
     let was = Store::of(was.to_vec());
-    let now = Store::beside(now.to_vec(), Some(&was));
+    let now = Store::beside(now.to_vec(), std::slice::from_ref(&was));
     [was, now]
 }
 
 /// The store `held`, which Studio had for the files' `was`, with what made
 /// `now` of that.
 pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> Result<Vec<u8>> {
-    let held = Store::beside(held.to_vec(), Some(was));
-    let edited = edited_between([was, now])?;
-    let after = with_change(&held, [was, now], edited, (None, &AHashSet::new()))?;
+    let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
+    let after = with_change(&held, [was, now], (None, &AHashSet::new()))?;
     Ok(after.bytes.clone())
 }
 
@@ -953,27 +955,6 @@ impl Store {
         let values = self.values(&self.rows()?.at_ids(ids))?;
         let values = values.into_iter();
         Ok(values.map(|row| (row.settings_id.clone(), row)).collect())
-    }
-
-    /// The files of its scripts by their ids, where it is the one at `path` of
-    /// the project at `root`, whose files `holds` tells.
-    fn scripts(
-        &self,
-        root: &Path,
-        path: &Path,
-        holds: impl Fn(&Path) -> bool,
-    ) -> Result<HashMap<String, PathBuf>> {
-        let document = scripts_document(Some(&SnapshotEntry::File(self.bytes.clone())))?;
-        let store = root.join(path);
-        let service = bytecode_service_name(&document, &store, "");
-        let folder = storage::source_directory(&store);
-        let files = build_editor_source_paths_by_index(&document, &service, &folder);
-        let files = document.instances.iter().zip(files);
-        let files = files.filter_map(|(instance, file)| {
-            let file = file?.strip_prefix(root).ok()?.to_path_buf();
-            Some((instance.settings_id.clone(), file))
-        });
-        Ok(paths_as_held(files.collect(), holds))
     }
 
     /// This store as `change` makes it, which has the values of the instances
