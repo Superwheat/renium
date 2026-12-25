@@ -1296,6 +1296,12 @@ struct NewRoots {
     roots: BTreeMap<String, Vec<String>>,
 }
 
+impl NewRoots {
+    fn is_service(&self) -> bool {
+        self.path_segments.len() == 1
+    }
+}
+
 struct EditorServiceChangeGenerations {
     generations: HashMap<String, u64>,
     has_package_links: Option<HashMap<String, bool>>,
@@ -1308,9 +1314,20 @@ fn editor_service_change_generations(
     roots: &[NewRoots],
 ) -> Result<EditorServiceChangeGenerations> {
     let started = Instant::now();
+    // The plugin of an older Renium reads the names and ids below a service.
+    let below_services = || roots.iter().filter(|above| above.is_service());
     let result = bridge.call(
         "getEditorServiceChangeGenerations",
-        json!({ "services": services, "roots": roots }),
+        json!({
+            "services": services,
+            "roots": roots,
+            "rootNames": (below_services())
+                .map(|above| (&above.service, above.roots.keys().collect::<Vec<_>>()))
+                .collect::<HashMap<_, _>>(),
+            "rootIds": (below_services())
+                .map(|above| (&above.service, &above.roots))
+                .collect::<HashMap<_, _>>(),
+        }),
     )?;
     log_timing("package preflight generation read", started);
     let values = result
@@ -1350,17 +1367,25 @@ fn editor_service_change_generations(
     })
 }
 
-/// Those of the `asked` new roots that Studio's `response` says it does not have.
+/// Those of the `asked` new roots that Studio's `response` says it does not
+/// have. The plugin of an older Renium answers by service, for the roots right
+/// below one alone.
 fn confirmed_absent_roots(response: &Value, asked: &[NewRoots]) -> Result<Vec<NewRoots>> {
     if asked.is_empty() {
         return Ok(Vec::new());
     }
-    let reported = (response.get("absentRoots").and_then(Value::as_array))
-        .filter(|reported| reported.len() == asked.len())
-        .context("Studio omitted native root existence")?;
+    let reported = &response["absentRoots"];
+    let by_service = reported.as_array().is_none_or(Vec::is_empty);
     let mut absent = Vec::new();
-    for (above, names) in asked.iter().zip(reported) {
-        let names = names
+    for (index, above) in asked.iter().enumerate() {
+        if by_service && !above.is_service() {
+            continue;
+        }
+        let names = match by_service {
+            true => reported.get(&above.service),
+            false => reported.get(index),
+        };
+        let names = (names.context("Studio omitted native root existence")?)
             .as_array()
             .context("Studio returned invalid native root names")?;
         let roots = names
@@ -2176,18 +2201,20 @@ impl BinaryImportSelection {
     /// The instances below a service that the import adds to, for a look at
     /// the packages around them.
     pub(crate) fn holders(&self) -> Vec<Value> {
-        let below = |above: &&NewRoots| above.path_segments.len() > 1;
-        (self.additive_roots.iter().filter(below))
-            .map(|above| {
-                json!({
-                    "service": above.service,
-                    "pathSegments": above.path_segments,
-                    "pathOrdinals": above.path_ordinals,
-                    "settingsId": above.settings_id,
-                    "includeSelf": true,
-                })
+        (self
+            .additive_roots
+            .iter()
+            .filter(|above| !above.is_service()))
+        .map(|above| {
+            json!({
+                "service": above.service,
+                "pathSegments": above.path_segments,
+                "pathOrdinals": above.path_ordinals,
+                "settingsId": above.settings_id,
+                "includeSelf": true,
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -2302,9 +2329,8 @@ pub(crate) fn select_editor_binary_import(
     let mut services = native_import_services(changes, missing);
     let mut additive_roots = additive_native_roots(changes, &services, missing);
     let only_additive = services.is_empty();
-    let is_nested = |above: &NewRoots| above.path_segments.len() > 1;
     if !only_additive {
-        additive_roots.retain(|above| !is_nested(above));
+        additive_roots.retain(NewRoots::is_service);
     }
     services.extend(additive_roots.iter().map(|above| above.service.clone()));
     if services.is_empty() {
@@ -2328,7 +2354,7 @@ pub(crate) fn select_editor_binary_import(
         None
     };
     let disabled = service_reader_disabled(args);
-    let nested = additive_roots.iter().any(is_nested);
+    let nested = !additive_roots.iter().all(NewRoots::is_service);
     let nested = nested.then_some(ServiceReaderFallback::NestedRoots);
     let reader = || {
         reader_fallback(cfg!(not(target_os = "macos")), disabled, || {

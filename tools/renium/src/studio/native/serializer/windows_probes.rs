@@ -320,6 +320,7 @@ fn action_probe(
             "Qt5Widgets.dll",
             &[
                 "?find@QWidget@@SAPEAV1@_K@Z",
+                "?winId@QWidget@@QEBA_KXZ",
                 "?activate@QAction@@QEAAXW4ActionEvent@1@@Z",
                 "?isEnabled@QAction@@QEBA_NXZ",
             ],

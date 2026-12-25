@@ -6,7 +6,7 @@ const PICTURE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// What a picture is taken from: Studio's window, or the 3D view the plugin
 /// reads where the system lets no process copy a window.
 pub(super) enum Source {
-    Window(input_inject::StudioWindow),
+    Window(Box<input_inject::StudioWindow>),
     View,
 }
 
@@ -16,10 +16,6 @@ impl Source {
             Self::Window(window) => &window.label,
             Self::View => "3D view",
         }
-    }
-
-    fn is_the_view_alone(&self) -> bool {
-        cfg!(not(target_os = "macos")) || matches!(self, Self::View)
     }
 
     pub(super) fn pixels(
@@ -115,19 +111,6 @@ pub(super) fn capture(
         && args.like.is_none()
         && args.size.is_none()
     {
-        #[cfg(target_os = "macos")]
-        if let (Source::Window(window), None) = (source, view) {
-            let (width, height) = input_inject::capture_window_png(window, output)?;
-            return Ok(Picture {
-                width,
-                height,
-                gui: None,
-                shows_the_screen: false,
-                wrong: looks::lines(&see(None), None),
-                likeness: None,
-                languages: None,
-            });
-        }
         let (width, height, pixels) = pixels(&Value::Null)?;
         let (written, seen) = thread::scope(|scope| {
             let writing =
@@ -176,12 +159,11 @@ pub(super) fn capture(
         ensure_plugin_api_ok(&restored)?;
     }
     let (width, height, mut pixels) = pixels?;
-    let alone = source.is_the_view_alone();
     let (wrong, languages) = match languages {
         Some((wrong, languages)) => (wrong, Some(languages)),
         None => {
-            let picture = alone.then_some((width, height, &pixels[..]));
-            (looks::lines(&seen, picture), None)
+            let picture = (width, height, &pixels[..]);
+            (looks::lines(&seen, Some(picture)), None)
         }
     };
     let drawn = (args.like.as_ref())
@@ -195,8 +177,7 @@ pub(super) fn capture(
         crop(&info, width, height, &mut design)?;
         (pixels, (w, h)) = likeness::together((w, h, &pixels), &design);
     }
-    let shows_the_screen = alone
-        && args.crop.is_none()
+    let shows_the_screen = args.crop.is_none()
         && size.is_none()
         && w == width
         && has_its_shape(&info, (width, height));

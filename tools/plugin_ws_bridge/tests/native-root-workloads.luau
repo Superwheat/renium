@@ -729,6 +729,28 @@ do
 		"A claimed identity falls back to the previous path")
 end
 do
+	local function known(debugId) return { GetDebugId = function() return debugId end } end
+	local atPath, elsewhere, pushed = known("1_7"), known("1_8"), known("1_9")
+	local listed = 0
+	local captured = extract("local function capturedIdentityInstance(", "local function describeUnresolvedPrevious(", {
+		strongSettingsId = function(settingsId) return string.sub(settingsId, 1, 6) == "debug:" end,
+		liveInstance = function(instance) return instance end,
+		matchedSettingsInstance = function(_, settingsId) return if settingsId == "6c71" then pushed else nil end,
+		resolveInstanceBySettingsId = function() return elsewhere end,
+		game = { GetService = function()
+			return { GetDescendants = function() listed += 1; return { atPath, elsewhere, pushed } end }
+		end },
+	}, "capturedIdentityInstance")
+	local ctx = {}
+	assert(captured("Workspace", "70f2", atPath, ctx) == nil,
+		"An id of the files that no push matched is no position in the plugin's list of the service")
+	assert(captured("Workspace", "6c71", atPath, ctx) == pushed)
+	assert(captured("Workspace", "debug:1_7", atPath, ctx) == atPath and listed == 0,
+		"The instance at the path is known by its own debug id, without a list of the service")
+	assert(captured("Workspace", "debug:1_8", atPath, ctx) == elsewhere and listed == 1)
+	assert(captured("Workspace", "debug:1_9", nil, ctx) == pushed and listed == 1)
+end
+do
 	local tokens = {}
 	local root, child = {}, {}
 	root.GetDescendants = function() return { child } end

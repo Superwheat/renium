@@ -306,7 +306,8 @@ fn read(args: Vec<OsString>) -> Result<(PathBuf, Registration, Manifest, clap::A
         return Err(crate::cli::jobs::unknown(&[name.to_string()]));
     }
     let (registration, manifest) = installed(&home, name)?;
-    let (matches, _) = crate::cli::respell::parse(&mut manifest::command(&manifest), args)?;
+    let (matches, _) =
+        crate::cli::respell::parse(|_| Box::new(manifest::command(&manifest)), args)?;
     Ok((home, registration, manifest, matches))
 }
 

@@ -16,9 +16,10 @@ use crate::bytecode::assign::{
     Assigned, Edits, assign, carriers, is_class, place_in_world, places, split_sign, world_place,
 };
 use crate::bytecode::edit::{
-    LUAU_AT, NewInstanceValues, bytecode_service_name, change_in_studio, clone_store_subtree,
-    is_unseated_joint, luau_target, new_script_source, prepare_new_instance_values,
-    reject_package_link_subtree_mutation, studio_paths, taken_in_script,
+    LUAU_AT, NewInstanceValues, StudioChunk, bytecode_service_name, change_in_studio,
+    clone_store_subtree, given_target, is_unseated_joint, new_script_source,
+    prepare_new_instance_values, reject_package_link_subtree_mutation, studio_paths,
+    taken_in_script,
 };
 use crate::bytecode::explorer::compact_path_string;
 use crate::bytecode::missing::{
@@ -528,7 +529,7 @@ pub(crate) fn run_batch(
 
 /// How long Studio keeps what a batch removed, for a push that fails. The slow
 /// ones, of thousands of meshes, take minutes.
-const LONGEST_PUSH_SECONDS: u32 = 600;
+pub(super) const LONGEST_PUSH_SECONDS: u32 = 600;
 
 /// The `error` of a push, once Studio has again what was `removed` for it: the
 /// next push then sends the whole edit, and a pull does not take the removal
@@ -538,7 +539,7 @@ fn put_back(error: anyhow::Error, removed: &[(String, usize)]) -> anyhow::Error 
     if slots.is_empty() {
         return error;
     }
-    match change_in_studio(&StudioPrep::luau_putting_back(&slots), None, None) {
+    match change_in_studio(StudioPrep::luau_putting_back(&slots), None, None) {
         Ok(_) => error,
         Err(second) => error.context(format!(
             "Studio lacks what the edit removed ({second:#}); a pull would take it out of the files"
@@ -3106,12 +3107,12 @@ impl StudioPrep {
     }
 
     /// The chunk that gives the instances that `luau` removed their parents back.
-    pub(crate) fn luau_putting_back(slots: &[usize]) -> String {
-        let slots = slots.iter().map(|slot| (slot + 1).to_string());
-        let slots = slots.collect::<Vec<_>>().join(", ");
-        format!(
-            "for _, slot in {{{slots}}} do local was = _G.reniumRemoved[slot] if was then ownEdit.move(was[1], was[2]) end end"
-        )
+    pub(crate) fn luau_putting_back(slots: &[usize]) -> StudioChunk {
+        let slots = slots.iter().map(|slot| slot + 1).collect::<Vec<_>>();
+        StudioChunk {
+            code: "for _, slot in (...) do local was = _G.reniumRemoved[slot] if was then ownEdit.move(was[1], was[2]) end end".into(),
+            given: json!([slots]),
+        }
     }
 
     /// One Luau chunk for the Edit window: every instance is found or created
@@ -3121,57 +3122,48 @@ impl StudioPrep {
     /// costs Studio nothing for what stands below it; only where that would
     /// form a cycle, as in a swap of parent and child, does the rest of the
     /// moved ones leave the place first.
-    pub(crate) fn luau(&self) -> String {
-        let join = |items: Vec<String>| items.join(", ");
-        let paths = join(self.paths.iter().map(luau_target).collect());
-        let creates = join(
-            self.creates
-                .iter()
-                .map(|(slot, class)| format!("[{}] = {class:?}", slot + 1))
-                .collect(),
-        );
-        let renames = join(
-            self.renames
-                .iter()
-                .map(|(slot, name)| format!("{{ {}, {name:?} }}", slot + 1))
-                .collect(),
-        );
-        let moves = join(
-            self.moves
-                .iter()
-                .map(|(slot, parent)| format!("{{ {}, {} }}", slot + 1, parent + 1))
-                .collect(),
-        );
-        let destroys = join(
-            self.destroys
-                .iter()
-                .map(|slot| (slot + 1).to_string())
-                .collect(),
-        );
-        format!(
-            "{LUAU_AT}local found, absent, missing, creates = {{}}, {{}}, {{}}, {{{creates}}} \
-             for i, target in {{{paths}}} do \
+    pub(crate) fn luau(&self) -> StudioChunk {
+        let named = |rows: &[(usize, String)]| {
+            let rows = rows.iter().map(|(slot, name)| json!([slot + 1, name]));
+            rows.collect::<Vec<_>>()
+        };
+        let moves = self.moves.iter();
+        let moves = moves.map(|(slot, parent)| [slot + 1, parent + 1]);
+        let destroys = self.destroys.iter().map(|slot| slot + 1);
+        let given = json!([
+            self.paths.iter().map(given_target).collect::<Vec<_>>(),
+            named(&self.creates),
+            named(&self.renames),
+            moves.collect::<Vec<_>>(),
+            destroys.collect::<Vec<_>>(),
+        ]);
+        let code = format!(
+            "{LUAU_AT}local paths, new, renames, moves, destroys = ... \
+             local found, absent, missing, creates = {{}}, {{}}, {{}}, {{}} \
+             for _, one in new do creates[one[1]] = one[2] end \
+             for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
              inst.Name = target[1][#target[1]] found[i] = inst \
              else found[i] = at(target) if not found[i] then absent[i] = label(target) table.insert(missing, absent[i]) end end end \
-             local moves, moving = {{{moves}}}, false \
+             local moving = false \
              for _, edit in moves do if found[edit[1]] then \
              if absent[edit[2]] then return {{ refused = 'Studio does not have ' .. absent[edit[2]] .. ', so push it first' }} end \
              moving = moving or not creates[edit[1]] end end \
              if not moving then moves = {{}} end \
              local created, renamed, moved, destroyed = 0, 0, 0, 0 \
-             for _, edit in {{{renames}}} do local inst = found[edit[1]] if inst then ownEdit.rename(inst, edit[2]) renamed += 1 end end \
+             for _, edit in renames do local inst = found[edit[1]] if inst then ownEdit.rename(inst, edit[2]) renamed += 1 end end \
              for at, edit in moves do local inst, parent = found[edit[1]], found[edit[2]] if inst then \
              if parent == inst or parent:IsDescendantOf(inst) then \
              for rest = at, #moves do local other = found[moves[rest][1]] if other then ownEdit.move(other, nil) end end end \
              ownEdit.move(inst, parent) \
              if creates[edit[1]] then created += 1 else moved += 1 end end end \
              local removed = {{}} _G.reniumRemoved = removed \
-             for _, slot in {{{destroys}}} do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} ownEdit.move(inst, nil) destroyed += 1 end end \
+             for _, slot in destroys do local inst = found[slot] if inst then removed[slot] = {{ inst, inst.Parent }} ownEdit.move(inst, nil) destroyed += 1 end end \
              task.delay({LONGEST_PUSH_SECONDS}, function() if _G.reniumRemoved == removed then _G.reniumRemoved = nil end end) \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
-        )
+        );
+        StudioChunk { code, given }
     }
 
     /// Writes the files of the edit and keeps what they held where Studio may
@@ -3205,7 +3197,7 @@ impl StudioPrep {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
         crate::project::workflows::map_meanwhile();
-        let applied = change_in_studio(&self.luau(), None, edit)
+        let applied = change_in_studio(self.luau(), None, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }
