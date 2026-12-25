@@ -2599,36 +2599,30 @@ pub(crate) struct PublishFiles {
 
 impl PublishFiles {
     pub(crate) fn find(root: &Path, publish_paths: &[PathBuf]) -> Result<Self> {
-        let mut candidates = Vec::new();
         let mut parts = config::ProjectParts::default();
         let mut states = BTreeMap::new();
+        let mut paths = Vec::new();
         for relative in publish_paths {
-            if let Some(part) = parts.read(root, relative)? {
-                states.insert(relative.clone(), file_publish_state(&part));
-                continue;
+            match parts.read(root, relative)? {
+                Some(part) => drop(states.insert(relative.clone(), file_publish_state(&part))),
+                None => paths.push(relative),
             }
+        }
+        let find = |relative: &&PathBuf| {
             let path = root.join(relative);
             let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
+                return Ok(Vec::new());
             };
-            if metadata.file_type().is_symlink() {
-                candidates.push((relative.clone(), path, PublishEntryKind::Symlink, None));
-                continue;
-            }
-            if metadata.is_file() {
-                candidates.push((
-                    relative.clone(),
-                    path,
-                    PublishEntryKind::File,
-                    file_stamp(&metadata),
-                ));
-                continue;
-            }
-            if !metadata.is_dir() {
-                continue;
-            }
-            candidates.extend(walk_publish_dir_parallel(root, &path)?);
-        }
+            let (kind, stamp) = match metadata.file_type() {
+                of if of.is_symlink() => (PublishEntryKind::Symlink, None),
+                of if of.is_file() => (PublishEntryKind::File, file_stamp(&metadata)),
+                of if of.is_dir() => return walk_publish_dir_parallel(root, &path),
+                _ => return Ok(Vec::new()),
+            };
+            Ok(vec![((*relative).clone(), path, kind, stamp)])
+        };
+        let found = paths.par_iter().map(find).collect::<Result<Vec<_>>>()?;
+        let candidates = found.into_iter().flatten().collect();
         Ok(Self { states, candidates })
     }
 
@@ -5612,13 +5606,13 @@ mod publication_tests {
                     &scopes,
                     &[],
                     &collect_publish_hashes(&fixture.root, &scopes)?,
-            let files = SyncedFiles::read(state)?.unwrap_or(none);
                     SettledFiles::new(),
                 )?;
             } else {
                 let torn = [0x81];
                 crate::system::files::atomic_write_file(&state, &torn)?;
             }
+            let files = SyncedFiles::read(state)?.unwrap_or(none);
             document(local).write_file(&fixture.root.join(&store))?;
             let mut stage = ExportProjectStage::create(
                 &fixture.root,

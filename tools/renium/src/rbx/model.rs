@@ -3226,6 +3226,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         }
         explorer_daemon_services(active_root, &[])?
     };
+    let finding = crate::app::profile::span("project files found");
     let scopes = crate::snapshot::export::service_publish_paths(
         &project_root,
         src_root.strip_prefix(&project_root).unwrap_or(&src_root),
@@ -3239,11 +3240,9 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let found = kept_in_project
         .then(|| PublishFiles::find(&project_root, &scopes))
         .transpose()?;
-    let (place, built_from) = rayon::join(
-        || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref()),
-        || found.map(PublishFiles::unchanged),
-    );
-    let mut place = place?;
+    drop(finding);
+    let mut place =
+        ProjectPlace::build(&project_root, active_root, services, args.base.as_deref())?;
     if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
         place.notes.insert(
             0,
@@ -3255,10 +3254,17 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         );
     }
     place.notes.extend(unbuilt);
-    let instances = {
-        let _span = crate::app::profile::span("place written");
-        place.write(&project_root, &args.output, format)?
-    };
+    let (instances, built_from) = rayon::join(
+        || {
+            let _span = crate::app::profile::span("place written");
+            place.write(&project_root, &args.output, format)
+        },
+        || {
+            let _span = crate::app::profile::span("project files read");
+            found.map(PublishFiles::unchanged).transpose()
+        },
+    );
+    let instances = instances?;
     let ProjectPlace {
         dom,
         services,
@@ -3267,7 +3273,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         roots,
     } = place;
     rayon::spawn(move || drop(dom));
-    if let Some(files) = built_from.transpose()? {
+    if let Some(files) = built_from? {
         let _span = crate::app::profile::span("place remembered");
         crate::automation::reconcile::remember_place(&project_root, &output, &scopes, &files)?;
     }
