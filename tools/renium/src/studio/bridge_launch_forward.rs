@@ -261,25 +261,43 @@ mod tests {
             }
         }
 
-        fn until_held(&self, held: bool) {
+        fn until_held(&self) {
             let started = Instant::now();
-            while TcpListener::bind(self.address).is_err() != held {
+            while TcpListener::bind(self.address).is_ok() {
                 assert!(
                     started.elapsed() < Duration::from_secs(10),
-                    "the stand-in {} its port",
-                    if held { "never took" } else { "kept" }
+                    "the stand-in never took its port"
                 );
                 thread::sleep(Duration::from_millis(10));
             }
         }
 
-        fn turns_away(&self, mut stranger: TcpStream) -> bool {
+        fn turns_away(&self, request: &[u8]) -> bool {
+            let mut stranger = TcpStream::connect(self.address).unwrap();
+            stranger.write_all(request).unwrap();
             stranger
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut answer = Vec::new();
             let _ = stranger.read_to_end(&mut answer);
             answer.is_empty()
+        }
+
+        /// When the stranger came for whom the port was let go. A busy machine
+        /// may look only after the pause: then another one comes.
+        fn lets_go_of_its_port_for(&self, request: &[u8]) -> Option<Instant> {
+            (0..10).find_map(|_| {
+                self.until_held();
+                let asked = Instant::now();
+                assert!(self.turns_away(request), "a stranger gets no handshake");
+                while asked.elapsed() < YIELD_PAUSE {
+                    if TcpListener::bind(self.address).is_ok() {
+                        return Some(asked);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                None
+            })
         }
 
         fn finish_when_the_tickets_are_taken(self) {
@@ -295,7 +313,7 @@ mod tests {
     #[test]
     fn a_stand_in_gives_its_port_to_a_starting_daemon() {
         let stand_in = StandIn::start();
-        stand_in.until_held(true);
+        stand_in.until_held();
         let listener = bind_bridge_port("127.0.0.1", stand_in.port).expect("the stand-in yields");
         stand_in.finish_when_the_tickets_are_taken();
         drop(listener);
@@ -308,16 +326,8 @@ mod tests {
             YIELD_REQUEST,
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
         ] {
-            stand_in.until_held(true);
-            let asked = Instant::now();
-            let mut stranger = TcpStream::connect(stand_in.address).unwrap();
-            stranger.write_all(request).unwrap();
-            assert!(
-                stand_in.turns_away(stranger),
-                "a stranger gets no handshake"
-            );
-            stand_in.until_held(false);
-            stand_in.until_held(true);
+            let asked = (stand_in.lets_go_of_its_port_for(request)).expect("it kept its port");
+            stand_in.until_held();
             assert!(
                 asked.elapsed() >= YIELD_PAUSE,
                 "the stand-in leaves the port alone for the pause"
