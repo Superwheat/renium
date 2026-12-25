@@ -256,6 +256,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 
 **CLI and smaller fixes**
 
+- **Folder moves on Windows.** `rbx pn`, `rbx pa` and script moves no longer stop with "Access is denied" when a virus scanner holds a new folder for a moment.
 - **Strict target validation.** Unknown places, paths, and services are refused instead of falling back to a similar match.
 - **Accurate property validation.** `BrickColor` sets a part's color in project files, while ineffective fields (`Friction`, `Density`, `Mass`, and `Model.Scale`) are refused with the form that works.
 - **PowerShell piping and line endings.** Script text piped from Windows PowerShell keeps accents and emoji, and unchanged lines keep their line endings.

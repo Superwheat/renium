@@ -5988,7 +5988,7 @@ fn write_file_mutations(
         for (index, (from, to, _)) in case_moves.iter().enumerate() {
             let renamed = from.file_name() != to.file_name();
             if renamed {
-                fs::rename(from, to).with_context(|| {
+                crate::system::files::retry_denied(|| fs::rename(from, to)).with_context(|| {
                     format!("Failed to move {} to {}", from.display(), to.display())
                 })?;
             }
