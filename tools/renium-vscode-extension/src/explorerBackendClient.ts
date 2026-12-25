@@ -432,7 +432,9 @@ export class ExplorerBackendClient implements vscode.Disposable {
       }
       if (!this.disposed) {
         const reason = failureReason(said);
-        this.failAll(new Error(`Explorer backend exited with code ${code ?? 130}${reason ? `: ${reason}` : "."}`));
+        this.failAll(new Error(code === 1 && reason
+          ? reason
+          : `Explorer backend exited with code ${code ?? 130}${reason ? `: ${reason}` : "."}`));
       }
     });
   }
