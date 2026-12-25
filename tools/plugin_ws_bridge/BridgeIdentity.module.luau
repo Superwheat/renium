@@ -266,6 +266,17 @@ function BridgeIdentity.getCachedRefPathParts(state, instance)
 	return segments, ordinals
 end
 
+-- Whether an instance and those above it have the names of a path.
+function BridgeIdentity.hasPathNames(instance: Instance?, pathSegments: { any }): boolean
+	for index = #pathSegments, 2, -1 do
+		if instance == nil or instance.Name ~= pathSegments[index] then
+			return false
+		end
+		instance = instance.Parent
+	end
+	return true
+end
+
 function BridgeIdentity.serializeRefValue(state, instance)
 	if state ~= nil then
 		local cachedInstanceId = state.instanceIdByInstance[instance]

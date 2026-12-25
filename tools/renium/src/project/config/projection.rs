@@ -853,7 +853,8 @@ fn stage_adapter_format(
     match format {
         AdapterFormat::Text => stage_text_value(stage, target, source),
         AdapterFormat::Csv => stage_localization_table(stage, target, source),
-        AdapterFormat::ModelJson => stage_model_json(stage, target, source),
+        AdapterFormat::ModelJson => stage_model_json(stage, target, source)
+            .with_context(|| format!("Invalid model JSON in {}", source.display())),
         AdapterFormat::Rbxm | AdapterFormat::Rbxmx => import_model_at_target(stage, target, source),
         AdapterFormat::NestedProject => {
             let nested = load_nested_project(source)?;
@@ -879,7 +880,9 @@ fn stage_text_value(stage: &Path, target: &[String], source: &Path) -> Result<()
 }
 
 fn stage_localization_table(stage: &Path, target: &[String], source: &Path) -> Result<()> {
-    let value = localization_csv_to_json(&fs::read_to_string(source)?)?;
+    let value = (fs::read_to_string(source).map_err(anyhow::Error::from))
+        .and_then(|text| localization_csv_to_json(&text))
+        .with_context(|| format!("Invalid CSV in {}", source.display()))?;
     let properties = Map::from_iter([("Contents".to_string(), Value::String(value))]);
     update_stage_instance(
         stage,
