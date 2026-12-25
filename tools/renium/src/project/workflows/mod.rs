@@ -4252,7 +4252,7 @@ pub(crate) fn resolve_studio_file(
 pub(crate) fn studio_executable() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        installed_studio()
+        newest_studio_executable(installed_versions())
     }
     #[cfg(target_os = "macos")]
     {
@@ -4270,17 +4270,25 @@ pub(crate) fn studio_executable() -> Result<PathBuf> {
     })
 }
 
-/// The Studio program itself, also where another one starts it.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn installed_studio() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let folders = ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
+#[cfg(windows)]
+fn installed_versions() -> impl Iterator<Item = PathBuf> {
+    ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
         .filter_map(env::var_os)
-        .map(|root| PathBuf::from(root).join("Roblox/Versions"));
-    #[cfg(target_os = "linux")]
-    let folders = vinegar::folders().map(|vinegar| vinegar.join("versions"));
-    newest_studio_executable(folders)
+        .map(|root| PathBuf::from(root).join("Roblox/Versions"))
+}
+
+#[cfg(target_os = "linux")]
+fn installed_versions() -> impl Iterator<Item = PathBuf> {
+    vinegar::folders().map(|vinegar| vinegar.join("versions"))
+}
+
+/// The files that Roblox Studio brings along, also where only Renium Studio
+/// has fetched it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn studio_content() -> Result<PathBuf> {
+    let versions = installed_versions().chain(crate::studio::renium::fetched_versions());
+    Ok(newest_studio_executable(versions)?.with_file_name("content"))
 }
 
 #[cfg(not(target_os = "macos"))]
