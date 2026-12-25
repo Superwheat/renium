@@ -2376,6 +2376,7 @@ fn pull_studio_changes(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let mut args = automation_pull_args(context, &parameters)?;
     args.guard = Some(guard.clone());
+    args.pair_state = Some(crate::automation::reconcile::pair_state(context, bridge)?);
     let published = export_snapshots_with_warm_bridge(
         args,
         bridge,

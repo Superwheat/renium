@@ -152,6 +152,19 @@ export class AutomationClient {
     return result;
   }
 
+  /** The daemon keeps the sourcemap.json of a project that is bound as its files are. */
+  public async keepSourcemap(command: string, config: AutomationClientConfig, root: string): Promise<void> {
+    await this.ensure(command, config);
+    await this.send(
+      config,
+      "bind",
+      AUTOMATION_OP.bind,
+      undefined,
+      { root, projectOnly: true },
+      { quietWait: true },
+    );
+  }
+
   public async runReviewedOperation(
     command: string,
     config: AutomationClientConfig,

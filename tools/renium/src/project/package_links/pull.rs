@@ -15,6 +15,8 @@ pub(crate) struct PullLinkRestore {
     pub(crate) services: Vec<String>,
     inputs: Vec<(PathBuf, Option<String>)>,
     policy: PullRestorePolicy,
+    /// What the lock has of the links whose source cannot be reached.
+    unreachable: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 pub(super) struct PullRestorePolicy {
@@ -93,32 +95,48 @@ impl PullLinkRestore {
         };
         let mut inputs = vec![(manifest_path, Some(sha256_hex(&manifest_bytes)))];
         let mut shared_links = HashSet::new();
+        let mut unreachable = BTreeMap::new();
         let mut packages = Vec::new();
-        for mut link in manifest.links {
-            let (source, is_dir, _) = resolve_link_source(project_root, &link.source, &options)?;
-            // File/directory mirrors have their own watcher enforcement. This
-            // restoration concerns serialized package subtrees.
-            if is_dir || !is_package_path(&source) {
-                continue;
-            }
-            if shared::experience_package_path(project_root, &source.to_string_lossy()).is_some() {
+        for link in manifest.links {
+            if let LinkSource::Local { path } = &link.source
+                && shared::experience_package_path(project_root, path).is_some()
+            {
                 shared_links.insert(link.id.clone());
             }
-            let bytes = fs::read(&source)?;
-            let destination = scratch
-                .join("pull-packages")
-                .join(format!("{}.renium", packages.len()));
-            fs::create_dir_all(
-                destination
-                    .parent()
-                    .context("Package snapshot has no parent")?,
-            )?;
-            fs::write(&destination, &bytes)?;
-            inputs.push((source, Some(sha256_hex(&bytes))));
-            link.source = LinkSource::Local {
-                path: destination.to_string_lossy().into_owned(),
+            let copies = match resolve_link_source(project_root, &link.source, &options) {
+                // File/directory mirrors have their own watcher enforcement. This
+                // restoration concerns serialized package subtrees.
+                Ok((source, is_dir, _)) if is_dir || !is_package_path(&source) => continue,
+                Ok((source, ..)) => {
+                    let bytes = fs::read(&source)?;
+                    inputs.push((source, Some(sha256_hex(&bytes))));
+                    vec![(link, bytes)]
+                }
+                Err(error) => {
+                    let locked = read_link_lock(project_root)?.entries.remove(&link.id);
+                    let locked = locked.unwrap_or_default().files;
+                    let copies = own_copies((project_root, src_dir), link, &locked, &error)?;
+                    if let Some((link, _)) = copies.first() {
+                        unreachable.insert(link.id.clone(), locked);
+                    }
+                    copies
+                }
             };
-            packages.push(link);
+            for (mut link, bytes) in copies {
+                let destination = scratch
+                    .join("pull-packages")
+                    .join(format!("{}.renium", packages.len()));
+                fs::create_dir_all(
+                    destination
+                        .parent()
+                        .context("Package snapshot has no parent")?,
+                )?;
+                fs::write(&destination, &bytes)?;
+                link.source = LinkSource::Local {
+                    path: destination.to_string_lossy().into_owned(),
+                };
+                packages.push(link);
+            }
         }
         if packages.is_empty() {
             return Ok(None);
@@ -148,6 +166,7 @@ impl PullLinkRestore {
                 services: services.to_vec(),
                 references: std::sync::OnceLock::new(),
             },
+            unreachable,
         }))
     }
 
@@ -193,6 +212,13 @@ impl PullLinkRestore {
         if warnings != 0 {
             bail!("Could not restore read-only links: {}", result["warnings"]);
         }
+        if !self.unreachable.is_empty() {
+            let mut lock = read_link_lock(staged_root)?;
+            for (id, files) in self.unreachable {
+                lock.entries.entry(id).or_default().files = files;
+            }
+            fs::write(link_lock_path(staged_root), serialize_link_lock(&lock)?)?;
+        }
         ensure_inputs_unchanged(&self.inputs)?;
         if let Some(Ok(references)) = self.policy.references.get() {
             ensure_inputs_unchanged(&references.inputs)?;
@@ -205,6 +231,36 @@ impl PullLinkRestore {
             .collect();
         Ok((restored, overrides))
     }
+}
+
+/// The packages of a link that cannot be reached, for its `error`: each copy
+/// as the project has it, which is as the `locked` last apply left it.
+fn own_copies(
+    (project_root, src_dir): (&Path, &Path),
+    link: LinkEntry,
+    locked: &BTreeMap<String, String>,
+    error: &anyhow::Error,
+) -> Result<Vec<(LinkEntry, Vec<u8>)>> {
+    let src_root = absolutize_under(project_root, src_dir);
+    let mut copies = Vec::new();
+    for target in &link.targets {
+        if !locked.contains_key(&format!("package:{}", link_target_ref_key(target))) {
+            continue;
+        }
+        let packed = shared::pack_target((project_root, &src_root), target, (false, false))
+            .with_context(|| {
+                let at = target_path(&target.service, &link_target_segments(target));
+                unreachable_link(project_root, &link.id, &[at], &error.to_string())
+            })?;
+        let copy = LinkEntry {
+            id: link.id.clone(),
+            read_only: link.read_only,
+            source: link.source.clone(),
+            targets: vec![target.clone()],
+        };
+        copies.push((copy, packed.bytes));
+    }
+    Ok(copies)
 }
 
 /// Read and guard the same bytes. Unpulled stores are not published, but their

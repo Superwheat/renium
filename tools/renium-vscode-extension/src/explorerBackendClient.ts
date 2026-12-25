@@ -6,6 +6,7 @@ import {
   terminateProcess,
 } from "./processSupervisor";
 import { failureReason } from "./studioSyncProtocol";
+import { followMovedFiles } from "./utils";
 
 type ExplorerBackendConfig = {
   projectRoot: string;
@@ -137,6 +138,7 @@ export type ExplorerBackendResponse = {
   matchCount?: number;
   rowIndex?: number;
   nodeId?: string;
+  moved?: [from: string, to: string][];
   scrollToSelected?: boolean;
   code?: string;
   message?: string;
@@ -259,8 +261,9 @@ export class ExplorerBackendClient implements vscode.Disposable {
     return this.request("searchMatch", { nodeId, delta });
   }
 
-  public reloadServices(services: string[]): Promise<ExplorerBackendResponse> {
-    return this.request("reloadServices", { services });
+  public async reloadServices(services: string[]): Promise<void> {
+    const { moved } = await this.request("reloadServices", { services });
+    await followMovedFiles(moved ?? []);
   }
 
   public revealNode(nodeId: string): Promise<ExplorerBackendResponse> {
