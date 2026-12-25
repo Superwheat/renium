@@ -660,12 +660,11 @@ pub(crate) fn follow_before_push(
 /// where the script holds instances and `Name.luau` where it holds none.
 pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
     let (file, folder) = (path.file_name()?.to_str()?, path.parent()?);
-    if let Some(kind) = file.strip_prefix("init.") {
-        let name = folder.file_name()?.to_str()?;
-        return (!holds).then(|| folder.with_file_name(format!("{name}.{kind}")));
-    }
     let naming = config::cached_script_naming(folder);
-    let name = crate::editor::paths::infer_source_script(file, &naming)?.1?;
+    let Some(name) = crate::editor::paths::infer_source_script(file, &naming)?.1 else {
+        let (name, kind) = (folder.file_name()?.to_str()?, file.strip_prefix("init")?);
+        return (!holds).then(|| folder.with_file_name(format!("{name}{kind}")));
+    };
     let kind = file.strip_prefix(&name)?;
     holds.then(|| folder.join(&name).join(format!("init{kind}")))
 }
@@ -2165,6 +2164,79 @@ mod tests {
         );
         assert_eq!(server[1], "Deep Deep2");
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn both_forms_of_a_script_file_stand_at_one_place() {
+        let root = project_dir("script-file-forms");
+        let folder = root.join("src/ReplicatedStorage/Kit");
+        for name in ["init", "Kit", "Kit.spec", "init.spec", "init.server_2"] {
+            for kind in ["luau", "lua", "server.luau", "client.luau", "plugin.luau"] {
+                let file = folder.join(format!("{name}.{kind}"));
+                let other = other_file_form(&file).unwrap();
+                let places = [&file, &other].map(|file| script_place(&root, file).unwrap());
+                assert_eq!(places[0], places[1], "{}", file.display());
+                assert_eq!(other_file_form(&other), Some(file));
+            }
+        }
+    }
+
+    /// `Kit/init.spec.luau` is the file of a script in Kit, not of Kit.
+    #[test]
+    fn a_script_whose_name_starts_with_init_keeps_its_file() -> Result<()> {
+        let scripts = [
+            ("Kit/init.luau", "Kit", "ModuleScript", 0),
+            ("Kit.spec.luau", "Kit.spec", "ModuleScript", 0),
+            ("Kit/init.spec.luau", "init.spec", "ModuleScript", 1),
+            ("Kit/init.story.server.luau", "init.story", "Script", 1),
+            ("Kit/init.test.client.luau", "init.test", "LocalScript", 1),
+            ("Kit/init.server_2.luau", "init.server_2", "ModuleScript", 1),
+        ];
+        for (reach, known, held) in [
+            (Reach::Replacing, 6, 6),
+            (Reach::Replacing, 2, 6),
+            (Reach::Whole, 2, 6),
+            (Reach::Moves, 2, 2),
+        ] {
+            let root = project_dir("scripts-named-init");
+            let source = root.join("src");
+            let store = service_settings_path(&source.join("ReplicatedStorage"));
+            write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            for (_, name, class, parent) in &scripts[..known] {
+                (document.instances).push(settings_instance(*name, *name, *class, Some(*parent)));
+            }
+            write_store(&store, &document)?;
+            let file = |name: &str| Path::new("src/ReplicatedStorage").join(name);
+            for (name, ..) in scripts {
+                crate::system::files::atomic_write_file(&root.join(file(name)), name.as_bytes())?;
+            }
+            let synced = scripts[..known].iter();
+            let synced = synced.map(|(name, ..)| (file(name), sha256_hex(name.as_bytes())));
+            let synced = SyncedFiles {
+                hashes: Arc::new(synced.collect()),
+                ..Default::default()
+            };
+            follow_moves((&root, &source), &synced, None, reach)?;
+            for (name, ..) in scripts {
+                assert_eq!(fs::read_to_string(root.join(file(name)))?, name);
+            }
+            let files = crate::automation::tools::script_files(&source);
+            assert_eq!(files.len(), scripts.len(), "{files:?}");
+            let document = SettingsBytecode::read_file(&store)?;
+            let mut names = document.instances[1..]
+                .iter()
+                .map(|row| (&*row.name, row.parent_index));
+            let mut wanted = scripts[..held]
+                .iter()
+                .map(|(_, name, _, parent)| (*name, Some(*parent)));
+            assert_eq!(
+                names.by_ref().collect::<BTreeSet<_>>(),
+                wanted.by_ref().collect()
+            );
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 
