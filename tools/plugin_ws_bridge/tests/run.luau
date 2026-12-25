@@ -505,7 +505,7 @@ equal(#uploadedTransactions, 1, "matching transaction chunk retry stays idempote
 equal(uploadedTransactions[1].sourceChanges[1].source, "original", "conflicting retry keeps original chunk")
 
 uploads.begin({
-	transactionId = "target-upload", totalChunks = 2, rowCount = 5,
+	transactionId = "target-upload", totalChunks = 2, rowCount = 4,
 	expectedRuntimeId = "edit-runtime", expectedStudioGenerations = { Workspace = 42 }, nativeHistorySuppress = true,
 }, "lease-a")
 local invalidKindOk = pcall(uploads.append, {
@@ -522,7 +522,6 @@ equal(incompleteOk, false, "package target upload cannot commit incomplete chunk
 uploads.append({ transactionId = "target-upload", index = 1, rows = {
 	{ kind = "source", change = { source = "return 1" } },
 	{ kind = "property", change = { properties = { Transparency = 0.5 } } },
-	{ kind = "mutationRoot", change = { pathSegments = { "Workspace", "Root" } } },
 } }, "lease-a")
 uploads.finish({ transactionId = "target-upload" }, "lease-a")
 local targetTransaction = uploadedTransactions[2]
@@ -531,7 +530,6 @@ equal(targetTransaction.expectedStudioGenerations.Workspace, 42, "upload preserv
 equal(targetTransaction.nativeHistorySuppress, true, "an uploaded transaction stays out of undo like any other")
 equal(targetTransaction.sourceChanges[1].source, "return 1", "upload retains source rows")
 equal(targetTransaction.propertyChanges[1].properties.Transparency, 0.5, "upload retains property rows")
-equal(targetTransaction.mutationRoots[1].pathSegments[2], "Root", "upload retains mutation roots")
 equal(targetTransaction.mutationPackageTargets[1].includeSelf, true, "upload retains package check scope")
 equal(targetTransaction.postCommitPropertyChanges[1].properties.WorldPivot, "pivot", "upload retains post-commit rows")
 
@@ -979,26 +977,6 @@ local failedSwapOk, failedSwapError = pcall(
 )
 equal(failedSwapOk, false, "class swap rollback failure surfaced")
 equal(string.find(failedSwapError, "rollback also failed", 1, true) ~= nil, true, "class swap rollback detail")
-
-local rollbackParent = FakeInstance.new("Folder")
-local rollbackOld = FakeInstance.new("Folder")
-rollbackOld.Parent = rollbackParent
-local rollbackIncoming = FakeInstance.new("Folder")
-local incomingWasAttached = false
-local removed = InstanceSwap.replaceChildren(
-	{ { target = rollbackParent, preserved = {} } },
-	{ { rollbackIncoming } },
-	function(instance, parent)
-		if instance == rollbackOld and parent == nil then
-			incomingWasAttached = rollbackIncoming.Parent == rollbackParent
-		end
-		instance.Parent = parent
-	end
-)
-equal(incomingWasAttached, true, "rollback replacement order")
-equal(rollbackIncoming.Parent, rollbackParent, "rollback incoming parent")
-equal(rollbackOld.Parent, nil, "rollback outgoing parent")
-equal(removed[1].instance, rollbackOld, "rollback outgoing record")
 
 local nativeGroups = {}
 do

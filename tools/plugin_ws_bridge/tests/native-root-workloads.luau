@@ -493,7 +493,6 @@ local undoContext = {
 	end,
 }
 local snapshot = {
-	groups = { {} },
 	metadata = { { instance = instance, attributes = { changed = "before", removed = "original" } } },
 	properties = { { instance = instance, name = "Quality", value = false } },
 }
@@ -539,7 +538,7 @@ for _, mutated in { true, false } do
 	terrain = "outside"
 	drained = false
 	table.clear(tokens)
-	rollback({ snapshot = snapshot, mutated = mutated, historyRecording = "recording" }, undoContext)
+	rollback({ snapshot = snapshot, placements = { order = { instance } }, mutated = mutated, historyRecording = "recording" }, undoContext)
 	assert(attributes.added == 29 and instance.Quality == not mutated)
 	assert(terrain == if mutated then "before" else "outside", "Untouched rollback must preserve unobservable outside edits")
 	for _, token in ipairs(tokens) do assert(not token.active) end
@@ -567,7 +566,7 @@ for _, retained in { false, true } do
 			committed = true
 		end,
 	}, "TransactionState.rollbackSession")
-	local pending = { snapshot = {}, mutated = true, historyRecording = "recording" }
+	local pending = { snapshot = {}, placements = { order = {} }, mutated = true, historyRecording = "recording" }
 	if retained then pending.nativeUndo = { explicitRollback = true, prepared = {} } end
 	simpleRollback(pending, { assertSessionOwnership = function() end })
 	assert(committed and pending.historyRecording == nil)
@@ -715,7 +714,7 @@ do
 		assert(#tokens == 2 and tokens[1].active and tokens[2].active)
 		if failed then error("destroy failed") end
 	end
-	local destroy = extract("function TransactionState.destroyOwned(", "function TransactionState.restoreSnapshot(", {
+	local destroy = extract("function TransactionState.destroyOwned(", "function TransactionState.putBack(", {
 		TransactionState = {},
 		cancelExpectedEvent = function(_, token) token.active = false end,
 	}, "TransactionState.destroyOwned")
@@ -779,7 +778,7 @@ local commit = extract("local function commitTransactionUnsafe(", "function api.
 }, "commitTransactionUnsafe")
 local function pending()
 	local value = {
-		historyRecording = "recording", snapshot = {}, instanceReplacements = {},
+		historyRecording = "recording", snapshot = {}, placements = { order = {} }, instanceReplacements = {},
 		nativeUndo = { replacements = {}, prepared = {} },
 		postCommitPropertyChanges = {}, heldAnchored = {}, serviceNames = { "Workspace" },
 		studioGenerations = { Workspace = 0 },
