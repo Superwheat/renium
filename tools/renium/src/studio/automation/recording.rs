@@ -130,6 +130,7 @@ fn capture_rate(requested_fps: f64, frames: usize, duration_ms: u64) -> (f64, bo
 struct FinishedRecording {
     frame_cap_warning: Option<String>,
     capture_fallback: Option<String>,
+    ended_early: Option<String>,
     width: u32,
     height: u32,
     frames: usize,
@@ -949,6 +950,7 @@ fn drive_recording(
     let mut frames = 1usize;
     let mut resized_frames = 0usize;
     let mut ended = None;
+    let mut ended_early = None;
     loop {
         if ended.is_none() && (stop.load(Ordering::Relaxed) || started.elapsed() >= limit) {
             ended = Some(started.elapsed().min(limit));
@@ -966,7 +968,11 @@ fn drive_recording(
             match capture(Take::Next) {
                 Ok(taken) => taken,
                 Err(_) if stop.load(Ordering::Relaxed) => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    ended = Some(started.elapsed());
+                    ended_early = Some(format!("{error:#}"));
+                    continue;
+                }
             }
         };
         let Some(((frame_width, frame_height, pixels), at)) = taken else {
@@ -1017,6 +1023,7 @@ fn drive_recording(
     Ok(FinishedRecording {
         frame_cap_warning: None,
         capture_fallback: None,
+        ended_early,
         width: width as u32,
         height: height as u32,
         frames,
@@ -1796,7 +1803,12 @@ fn video(active: &ActiveRecording, finished: FinishedRecording) -> Value {
             )
         });
     }
-    if let Some(reason) = finished.capture_fallback {
+    if let Some(reason) = finished.ended_early {
+        result["endedEarly"] = json!(format!(
+            "The recording ended after {} s: {reason}",
+            finished.duration_ms as f64 / 1000.0
+        ));
+    } else if let Some(reason) = finished.capture_fallback {
         result["captureFallback"] = json!(reason);
     }
     result
@@ -1885,6 +1897,30 @@ mod tests {
         assert_eq!(finished.capture_fallback, None);
         assert!(finished.frames >= 2);
         assert_eq!((finished.width, finished.height), (64, 32));
+        assert!(run.root.join("clip.mp4").is_file());
+    }
+
+    #[test]
+    fn a_recording_whose_window_goes_away_keeps_what_it_has() {
+        let run = Pipelined::new("recording-window-gone");
+        let finished = run
+            .record(
+                |frames, _| {
+                    for shade in 0..4 {
+                        let frame = picture(64, 32, |x, _| [x as u8, shade, 0, 255]);
+                        let _ = frames.send(Ok((frame, Instant::now())));
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = frames.send(Err(anyhow!("the window is gone")));
+                },
+                || bail!("the window is still gone"),
+            )
+            .unwrap();
+        assert!(finished.frames >= 2);
+        assert_eq!(
+            finished.ended_early.as_deref(),
+            Some("the window is still gone")
+        );
         assert!(run.root.join("clip.mp4").is_file());
     }
 
