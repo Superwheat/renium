@@ -19,6 +19,7 @@
 - **Many commands on Windows.** A command takes one local connection instead of three, and one that waits for Studio to start no longer asks for it 17 times a second. Before, many agents at once could use up the ports of Windows, so a command ended without an answer.
 - **Running daemon called stopped.** A command whose connection to the Renium daemon breaks no longer says that the daemon was stopped or crashed while it still runs.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
+- **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
 
 ## 0.7.7 - 2026-12-25
 
