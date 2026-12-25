@@ -255,6 +255,10 @@ fn a_find_goes_on_with_what_is_left_out() {
     for target in ["Lobby", "workspace/lobby", "src/Workspace/Lobby"] {
         assert_eq!(tree(&[target]).ok(), lobby, "{target}");
     }
+    let services = tree(&[]).ok();
+    let mut services = services.as_array().unwrap().iter();
+    let workspace = services.find(|service| service["path"] == "Workspace");
+    assert_eq!(workspace.unwrap()["nodes"], tree(&["Workspace"]).ok());
     let nowhere = json!({"path": "Loby", "error": "No service or instance is named Loby; nearest: Workspace.Lobby"});
     let several = tree(&["Lobby", "Loby"]);
     assert!(several.error.is_some());
