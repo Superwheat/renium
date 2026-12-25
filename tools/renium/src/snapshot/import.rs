@@ -1561,7 +1561,7 @@ fn import_service_tree_owned_with_store_gate(
         store_gate,
         virtual_scripts,
     );
-    par_drop_service_state(state);
+    rayon::spawn(move || par_drop_service_state(state));
     result
 }
 

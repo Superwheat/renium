@@ -2662,6 +2662,10 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
                     }),
                 });
             }
+            anyhow::ensure!(
+                cfg!(not(target_os = "macos")) || setting.key != "studioFpsMode",
+                crate::studio::fps::NOT_ON_MACOS
+            );
             ensure_writable_scope(args.scope)?;
             let path = writable_config_scope_path(args.scope, &args.root)?;
             let mut value = read_json_object_or_empty(&path)?;

@@ -23,7 +23,10 @@ pub(crate) fn settings_instance_path(document: &SettingsBytecode, index: usize) 
     parts.join("/")
 }
 
-pub(crate) fn stabilize_record_references(record: &mut Map<String, Value>, ids: &[String]) {
+pub(crate) fn stabilize_record_references(
+    record: &mut Map<String, Value>,
+    ids: &[impl AsRef<str>],
+) {
     rewrite_record_reference_ids(record, Some(ids), None, false, None);
 }
 
@@ -58,7 +61,7 @@ pub(crate) fn remap_record_reference_ids(
     ids: &HashMap<String, String>,
     service: Option<&str>,
 ) {
-    rewrite_record_reference_ids(record, None, Some(ids), false, service);
+    rewrite_record_reference_ids(record, None::<&[String]>, Some(ids), false, service);
 }
 
 /// `remap_record_reference_ids` for a record of the store of `service`.
@@ -90,7 +93,7 @@ pub(crate) fn remap_and_stabilize_record_references(
 
 fn rewrite_record_reference_ids(
     record: &mut Map<String, Value>,
-    indices: Option<&[String]>,
+    indices: Option<&[impl AsRef<str>]>,
     remap: Option<&HashMap<String, String>>,
     keep_instance_indices: bool,
     store_service: Option<&str>,
@@ -119,7 +122,10 @@ fn rewrite_record_reference_ids(
                     .and_then(|index| index.checked_sub(1))
                     .and_then(|index| ids.get(index))
             {
-                object.insert("settingsId".to_string(), Value::String(id.clone()));
+                object.insert(
+                    "settingsId".to_string(),
+                    Value::String(id.as_ref().to_string()),
+                );
             }
             if !keep_instance_indices {
                 object.remove("instanceIndex");

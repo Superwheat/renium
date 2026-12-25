@@ -1,14 +1,13 @@
 //! The three copies of a store a merge takes, the last sync's, the files'
 //! and Studio's, read by the instances one of them holds another way.
 
-use super::replacement::{instances_read, rows_read, sparse_document};
+use super::replacement::{instances_read, rows_as_whole, rows_read, sparse_document};
 use super::*;
-use crate::project::version_control::{RowsBeside, rows_beside};
+use crate::project::version_control::{RowsBeside, StoreSide, rows_apart, rows_beside};
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
     same_structure_frame,
 };
-use crate::settings::bytecode::property_edit::StoreRows;
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
     align_instance_values, canonicalize_instances, match_block_stores_compact,
@@ -26,9 +25,11 @@ const COMPARED_AT_ONCE: usize = 4_096;
 /// to.
 pub(super) struct CopyRead {
     store: Vec<u8>,
-    records: Vec<SettingsBytecodeInstance>,
+    structure: Arc<SettingsBytecode>,
     stands: Vec<usize>,
     read: Vec<usize>,
+    /// Which of those read all three hold the same.
+    alike: Vec<bool>,
 }
 
 pub(super) struct UnlikeRows {
@@ -42,10 +43,11 @@ pub(super) struct UnlikeRows {
 /// hold an id of the last sync for an instance of another class, or nothing
 /// pairs the instances of two copies. `paired` is the change a push found
 /// between the files and Studio, of all Studio holds or of what an import
-/// keeps of it.
+/// keeps of it, and `aligned` Studio's copy with the ids of the files'.
 pub(super) fn unlike_rows(
     [base, files, studio]: [Option<&SnapshotEntry>; 3],
     paired: Option<&PreparedEditorSettingsChange>,
+    aligned: Option<&SnapshotEntry>,
 ) -> Result<Option<([SettingsBytecode; 3], UnlikeRows)>> {
     let (
         Some(SnapshotEntry::File(base)),
@@ -56,7 +58,12 @@ pub(super) fn unlike_rows(
         return Ok(None);
     };
     let in_place = |copy: &[u8]| same_structure_frame(base, copy);
-    let (files_in_place, mut studio_in_place) = (in_place(files), in_place(studio));
+    let files_in_place = in_place(files);
+    let studio = match aligned {
+        Some(SnapshotEntry::File(aligned)) if files_in_place => aligned,
+        _ => studio,
+    };
+    let mut studio_in_place = in_place(studio);
     if ![base, files, studio]
         .iter()
         .all(|bytes| is_block_store(bytes))
@@ -98,32 +105,55 @@ pub(super) fn unlike_rows(
     leave_other_spellings(&mut rows, base, &studio)?;
     read_what_places_them(&mut rows);
     let (stands, read) = (rows_that_stand(&rows), rows.read());
+    // A row of a block all three hold is read of the first alone.
+    let shared = &rows.shared;
+    let is_shared = |row: &usize| shared.get(*row) == Some(&true);
+    let in_all = read[0]
+        .iter()
+        .copied()
+        .filter(is_shared)
+        .collect::<Vec<_>>();
+    let taken = |store: &[u8], side: &StoreSide, read: &[usize]| {
+        let held = &side.structure.instances;
+        rows_as_whole(held, decode_rows_with_structure(store, held, read)?, false)
+    };
+    let in_all = taken(base, &rows.sides[0], &in_all)?;
     let copies = (rows.sides.into_par_iter())
         .zip([base.clone(), studio, files])
-        .zip(stands.into_par_iter().zip(read))
-        .map(|((side, store), (stands, read))| {
-            let instances = decode_rows_with_structure(&store, &side.instances, &read)?;
-            let mut document = SettingsBytecode {
+        .zip(stands.into_par_iter().zip(read).zip(&rows.in_base))
+        .map(|((side, store), ((stands, read), in_base))| {
+            let own = read.iter().copied().filter(|row| !is_shared(row));
+            let own = taken(&store, &side, &own.collect::<Vec<_>>())?;
+            let (mut own, mut in_all) = (own.into_iter(), in_all.iter().cloned());
+            let values = read.iter().filter_map(|row| match is_shared(row) {
+                true => in_all.next(),
+                false => own.next(),
+            });
+            let alike = (read.iter())
+                .map(|row| in_base[*row].is_some_and(|row| rows.alike[row]))
+                .collect();
+            let structure = side.structure;
+            let held = &structure.instances;
+            let mut values = read.iter().zip(values).peekable();
+            let instances = (stands.iter())
+                .map(|row| {
+                    let read = values.next_if(|(read, _)| *read == row);
+                    let mut instance = read.map_or_else(|| held[*row].bare(), |(_, read)| read);
+                    instance.parent_index = (instance.parent_index)
+                        .and_then(|parent| stands.binary_search(&parent).ok());
+                    instance
+                })
+                .collect();
+            let document = SettingsBytecode {
                 version: SETTINGS_BINARY_VERSION,
-                instances: side.instances,
+                instances,
             };
-            document = rows_read(document, &read, instances, false)?;
-            let mut place = vec![None; document.instances.len()];
-            for (now, row) in stands.iter().enumerate() {
-                place[*row] = Some(now);
-            }
-            let mut records = std::mem::take(&mut document.instances);
-            for row in &stands {
-                let bare = records[*row].bare();
-                let mut instance = std::mem::replace(&mut records[*row], bare);
-                instance.parent_index = instance.parent_index.and_then(|parent| place[parent]);
-                document.instances.push(instance);
-            }
             let copy = CopyRead {
                 store,
-                records,
+                structure,
                 stands,
                 read,
+                alike,
             };
             Ok((document, copy))
         })
@@ -147,23 +177,24 @@ pub(super) fn unlike_rows(
 fn rows_that_stand(rows: &RowsBeside) -> [Vec<usize>; 3] {
     let mut stands = rows.same.iter().map(|same| !same).collect::<Vec<_>>();
     let above =
-        |side: &StoreRows, row: usize, seen: &mut Vec<bool>, stands: &mut dyn FnMut(usize)| {
+        |side: &StoreSide, row: usize, seen: &mut Vec<bool>, stands: &mut dyn FnMut(usize)| {
             let mut at = Some(row);
             while let Some(row) = at.filter(|row| !std::mem::replace(&mut seen[*row], true)) {
                 stands(row);
-                at = side.instances[row].parent_index;
+                at = side.structure.instances[row].parent_index;
             }
         };
-    for (side, in_base) in rows.sides.iter().zip(&rows.in_base) {
-        let count = side.instances.len();
+    for (side, in_base) in rows.unlike_trees() {
+        let instances = &side.structure.instances;
+        let count = instances.len();
         let mut holds_script = vec![false; count];
-        for (row, instance) in side.instances.iter().enumerate() {
+        for (row, instance) in instances.iter().enumerate() {
             if is_lua_source_class(&instance.class_name) {
                 above(side, row, &mut holds_script, &mut |_| {});
             }
         }
         let mut seen = vec![false; count];
-        for (row, instance) in side.instances.iter().enumerate() {
+        for (row, instance) in instances.iter().enumerate() {
             if instance
                 .parent_index
                 .is_some_and(|parent| holds_script[parent])
@@ -247,13 +278,14 @@ fn with_ids(copy: &[u8], ids: &[String]) -> Result<Vec<u8>> {
 fn leave_other_spellings(rows: &mut RowsBeside, base: &[u8], studio: &[u8]) -> Result<()> {
     let [base_rows, studio_rows, files_rows] = &rows.sides;
     let [in_studio, in_files] = &rows.of_base;
-    let mut named = vec![false; base_rows.instances.len()];
+    let base_instances = &base_rows.structure.instances;
+    let mut named = vec![false; base_instances.len()];
     for (side, in_base) in rows.sides.iter().zip(&rows.in_base) {
         for row in side.named.iter().filter_map(|row| in_base[*row]) {
             named[row] = true;
         }
     }
-    let pairs = (base_rows.instances.iter().enumerate())
+    let pairs = (base_instances.iter().enumerate())
         .filter(|(row, instance)| {
             !rows.same[*row]
                 && !named[*row]
@@ -268,7 +300,7 @@ fn leave_other_spellings(rows: &mut RowsBeside, base: &[u8], studio: &[u8]) -> R
                 .then_some((row, studio))
         })
         .collect::<Vec<_>>();
-    let service = (base_rows.instances.iter())
+    let service = (base_instances.iter())
         .find(|instance| instance.parent_index.is_none())
         .map(|instance| instance.name.as_str());
     let read = |bytes: &[u8], side: &[SettingsBytecodeInstance], rows: &[usize]| {
@@ -279,8 +311,8 @@ fn leave_other_spellings(rows: &mut RowsBeside, base: &[u8], studio: &[u8]) -> R
     for pairs in pairs.chunks(COMPARED_AT_ONCE) {
         let (in_base, in_studio) = pairs.iter().copied().unzip::<_, _, Vec<_>, Vec<_>>();
         let (of_base, of_studio) = rayon::join(
-            || read(base, &base_rows.instances, &in_base),
-            || read(studio, &studio_rows.instances, &in_studio),
+            || read(base, base_instances, &in_base),
+            || read(studio, &studio_rows.structure.instances, &in_studio),
         );
         let same = (of_base?.into_par_iter().zip(of_studio?))
             .map(|(base, mut studio)| {
@@ -305,29 +337,34 @@ fn leave_other_spellings(rows: &mut RowsBeside, base: &[u8], studio: &[u8]) -> R
 /// them by in each copy, and the ones that hold a UniqueId of theirs.
 fn read_what_places_them(rows: &mut RowsBeside) {
     let mut placing = Vec::new();
-    for ((side, in_base), unlike) in rows.sides.iter().zip(&rows.in_base).zip(rows.read()) {
-        let none = vec![false; side.instances.len()];
-        let mut differs = none.clone();
-        for row in unlike {
-            differs[row] = true;
-        }
-        let read = instances_read(&side.instances, (&differs, &none), (true, true));
+    let is_read = |same: &[bool], row: &Option<usize>| row.is_none_or(|row| !same[row]);
+    for (side, in_base) in rows.unlike_trees() {
+        let instances = &side.structure.instances;
+        let none = vec![false; instances.len()];
+        let differs = (in_base.iter())
+            .map(|row| is_read(&rows.same, row))
+            .collect::<Vec<_>>();
+        let read = instances_read(instances, (&differs, &none), (true, true));
         placing.extend(read.into_iter().filter_map(|row| in_base[row]));
     }
     for row in placing {
         rows.same[row] = false;
     }
-    let unique_ids = (rows.sides.iter().zip(rows.read()))
-        .flat_map(|(side, read)| read.into_iter().map(|row| side.unique_ids[row]))
-        .filter(|unique_id| *unique_id != [0; 16])
-        .collect::<HashSet<_>>();
-    for (side, in_base) in rows.sides.iter().zip(&rows.in_base) {
-        for (unique_id, row) in side.unique_ids.iter().zip(in_base) {
-            if unique_ids.contains(unique_id)
-                && let Some(row) = row
-            {
-                rows.same[*row] = false;
-            }
+    let ids_of = |(side, in_base): (&'_ StoreSide, &'_ [Option<usize>])| {
+        let ids = side.unique_ids.iter().copied().zip(in_base.iter().copied());
+        ids.filter(|(unique_id, _)| *unique_id != [0; 16])
+            .collect::<Vec<_>>()
+    };
+    let ids = rows.unlike_trees().flat_map(ids_of).collect::<Vec<_>>();
+    let read = (ids.iter())
+        .filter(|(_, row)| is_read(&rows.same, row))
+        .map(|(unique_id, _)| *unique_id)
+        .collect::<AHashSet<_>>();
+    for (unique_id, row) in ids {
+        if let Some(row) = row
+            && read.contains(&unique_id)
+        {
+            rows.same[row] = false;
         }
     }
 }
@@ -342,15 +379,32 @@ impl CopyRead {
     /// values this copy holds, and the rest where they stand.
     pub(super) fn encoded(
         &self,
-        merged: SettingsBytecode,
+        mut merged: SettingsBytecode,
         own: Option<&SettingsBytecode>,
     ) -> Result<Vec<u8>> {
+        // An instance all three hold the same, which was read to place others,
+        // stands as this copy holds it where the merge left it alone.
+        let mut read = self.read.clone();
+        let mut alike = self.alike.iter();
+        read.retain(|row| {
+            let at = self.stands.binary_search(row).unwrap_or_default();
+            let alike = alike.next() == Some(&true);
+            let left = merged
+                .instances
+                .get_mut(at)
+                .filter(|merged| alike && own.is_none_or(|own| own.instances[at] == **merged));
+            let changed = left.is_none();
+            if let Some(left) = left {
+                left.properties.clear();
+                left.attributes.clear();
+            }
+            changed
+        });
         let merged = match own {
             Some(own) => self.merged_with_the_rest(own, merged)?,
             None => self.with_the_rest(merged),
         };
-        let structure = SettingsBytecode::decode_structure(&self.store)?;
-        EditedStore::with_rows(&self.store, Arc::new(structure), &self.read)?
+        EditedStore::with_rows(&self.store, Arc::clone(&self.structure), &read)?
             .rewriting_moved_blocks()
             .encode_restructured(&merged)
     }
@@ -370,15 +424,13 @@ impl CopyRead {
     /// `document`, which holds this copy's instances that stand in the merge
     /// at their places, with the rest of them.
     fn with_the_rest(&self, document: SettingsBytecode) -> SettingsBytecode {
-        let mut instances = self.records.clone();
+        let mut whole = self.structure.bare();
+        whole.version = document.version;
         for (row, mut instance) in self.stands.iter().zip(document.instances) {
-            instance.parent_index = instances[*row].parent_index;
-            instances[*row] = instance;
+            instance.parent_index = whole.instances[*row].parent_index;
+            whole.instances[*row] = instance;
         }
-        SettingsBytecode {
-            version: document.version,
-            instances,
-        }
+        whole
     }
 
     /// What the merge made of this copy's document `own` with the rest of its
@@ -400,8 +452,9 @@ impl CopyRead {
                 .map(|(at, instance)| (instance.settings_id.as_str(), at))
                 .collect::<AHashMap<_, _>>();
             // Each instance of the result, of the rest or of the merge.
-            let mut placed = Vec::with_capacity(self.records.len());
-            let mut of_row = vec![None; self.records.len()];
+            let records = &self.structure.instances;
+            let mut placed = Vec::with_capacity(records.len());
+            let mut of_row = vec![None; records.len()];
             let mut of_merged = vec![None; merged.instances.len()];
             let mut own = self.stands.iter().zip(&own.instances).peekable();
             for (row, of_row) in of_row.iter_mut().enumerate() {
@@ -428,7 +481,7 @@ impl CopyRead {
             let mut order = Vec::new();
             for (at, taken) in placed.iter().enumerate() {
                 let parent = match taken {
-                    Err(row) => (self.records[*row].parent_index).map(|parent| of_row[parent]),
+                    Err(row) => (records[*row].parent_index).map(|parent| of_row[parent]),
                     Ok(at) => (merged.instances[*at].parent_index).map(|parent| of_merged[parent]),
                 };
                 match parent {
@@ -444,7 +497,7 @@ impl CopyRead {
                 let below = (children[at].iter().rev()).map(|at| (*at, Some(instances.len())));
                 order.extend(below);
                 let mut instance = match placed[at] {
-                    Err(row) => self.records[row].bare(),
+                    Err(row) => records[row].bare(),
                     Ok(at) => {
                         let bare = merged.instances[at].bare();
                         std::mem::replace(&mut merged.instances[at], bare)
@@ -487,6 +540,34 @@ fn reindex_references(document: &mut SettingsBytecode) {
     }
 }
 
+/// `studio`, each store of it with the ids of the files' where the two hold
+/// the same instances at the same places (`BlockStore::with_ids_of`).
+pub(super) fn with_the_files_ids(
+    files: &ProjectSnapshot,
+    studio: &ProjectSnapshot,
+) -> ProjectSnapshot {
+    let aligned = |(path, held): (&PathBuf, &SnapshotEntry)| {
+        let (SnapshotEntry::File(held), SnapshotEntry::File(files)) =
+            (held, files.entries.get(path)?)
+        else {
+            return None;
+        };
+        if held == files || !is_block_store(held) || !is_block_store(files) {
+            return None;
+        }
+        let (held, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        let differ = !held.holds_structure_of(&files);
+        differ.then(|| held.with_ids_of(&files).ok()?).flatten()
+    };
+    let entries = (studio.entries.par_iter())
+        .map(|(path, held)| {
+            let entry = aligned((path, held)).map_or_else(|| held.clone(), SnapshotEntry::File);
+            (path.clone(), entry)
+        })
+        .collect();
+    ProjectSnapshot { entries }
+}
+
 /// The instances of `store`, which holds `instances`, at `rows`.
 pub(super) fn instances_at(
     store: &[u8],
@@ -509,14 +590,12 @@ pub(super) fn instances_apart(
 ) -> Result<[Vec<SettingsBytecodeInstance>; 2]> {
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
         && [files, other].iter().all(|store| is_block_store(store))
-        && let Some(rows) = rows_beside(files, other, other)?
+        && let Some([of_files, of_other]) = rows_apart(files, other)?
     {
-        let [files_read, read, _] = rows.read();
-        let [files_side, side, _] = &rows.sides;
-        return Ok([
-            decode_rows_with_structure(files, &files_side.instances, &files_read)?,
-            decode_rows_with_structure(other, &side.instances, &read)?,
-        ]);
+        let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
+            decode_rows_with_structure(store, &structure.instances, &rows)
+        };
+        return Ok([read(files, of_files)?, read(other, of_other)?]);
     }
     Ok([
         settings_document(files)?.instances,
@@ -548,7 +627,7 @@ pub(super) fn store_changed(
         return encode_settings_bytecode(&document);
     }
     let held = decode_rows_with_structure(store, &structure.instances, rows)?;
-    let mut document = rows_read(SettingsBytecode::clone(structure), rows, held, false)?;
+    let mut document = rows_read(structure.bare(), rows, held, false)?;
     change(&mut document)?;
     EditedStore::with_rows(store, Arc::clone(structure), rows)?.encode_restructured(&document)
 }

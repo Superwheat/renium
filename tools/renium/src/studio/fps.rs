@@ -18,8 +18,7 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-#[cfg(target_os = "macos")]
-const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
+pub(crate) const NOT_ON_MACOS: &str = "`rbx fps` is supported on Windows and Linux only. On macOS a Studio window draws every frame while it is active, or as long as nobody has clicked it since it opened";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]

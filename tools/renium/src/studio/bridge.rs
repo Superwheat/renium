@@ -3712,6 +3712,46 @@ impl BridgeServer {
         self.call_for_target(method, params, default_method_target(method))
     }
 
+    /// Calls `steps` one after the other and gives their answers: in one
+    /// request, for each is a frame of Studio, where they fit in one and the
+    /// plugin takes them so.
+    pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+        let timeout = (steps
+            .iter()
+            .map(|(method, _)| bridge_response_timeout(method)))
+        .max();
+        let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
+        let size = sizes.sum::<serde_json::Result<usize>>()?;
+        let mut together = Value::Null;
+        if size + 65536 <= MAX_BRIDGE_REQUEST_BYTES {
+            for (method, params) in steps.iter().skip(1).rev() {
+                let mut params = params.clone();
+                if !together.is_null() {
+                    params["next"] = together;
+                }
+                together = json!({ "method": method, "params": params });
+            }
+        }
+        let mut answers = Vec::<Value>::with_capacity(steps.len());
+        for (method, mut params) in steps {
+            let taken = answers
+                .last_mut()
+                .and_then(|answer| answer.as_object_mut()?.remove("next"));
+            let answer = match taken {
+                Some(answer) => answer,
+                None => {
+                    if !together.is_null() {
+                        params["next"] = std::mem::take(&mut together);
+                    }
+                    let target = default_method_target(method);
+                    self.call_for_selector_with_timeout(method, params, target, None, timeout)?
+                }
+            };
+            answers.push(answer);
+        }
+        Ok(answers)
+    }
+
     /// Tells the Edit window that works under `lease` to cancel it: the
     /// window that last took a call under the lease, or the selected one
     /// when none did.

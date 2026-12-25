@@ -47,9 +47,8 @@ pub(crate) fn accepted_editor_entries(
             let state = entry.map(|entry| match entry {
                 SnapshotEntry::Directory => PublishEntryState::Directory,
                 SnapshotEntry::File(bytes) => PublishEntryState::File {
-                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                    sha256: crate::system::files::sha256_hex(bytes),
                     length: bytes.len() as u64,
-                    hash: fnv1a(bytes),
                 },
                 SnapshotEntry::Symlink { target, .. } => PublishEntryState::Symlink(target.clone()),
             });
@@ -78,7 +77,7 @@ fn editor_acknowledgment_uses_captured_and_generated_bytes_including_deletions()
     let accepted = accepted_editor_entries(root, &previous, &current, &generated);
     assert!(matches!(accepted.get(&root.join(removed)), Some(None)));
     assert!(
-        matches!(accepted.get(&root.join(path)), Some(Some(PublishEntryState::File { length: 9, hash, .. })) if *hash == fnv1a(b"generated"))
+        matches!(accepted.get(&root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
     );
 }
 

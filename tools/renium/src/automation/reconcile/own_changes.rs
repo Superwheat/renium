@@ -1,4 +1,5 @@
-//! What a push says of the changes Studio has of its own: each once.
+//! What a push says of the changes Studio has of its own: each once, and all
+//! of them where the push itself has nothing to send.
 
 use super::unlike_rows::instances_apart;
 use super::*;
@@ -24,24 +25,48 @@ pub(super) fn own_changes(
 }
 
 /// Names the services of Studio's own changes under `paths`, `now`, that no push
-/// named with these changes yet. Studio changes some values itself where it opens a
-/// place: those of a place as Renium made it, where nobody did anything
-/// since, are never named.
+/// named with these changes yet, or of `all` of them.
 pub(super) fn untold_changes(
     context: &BoundContext,
     bridge: &BridgeServer,
-    paths: &[PathBuf],
+    (paths, all): (&[PathBuf], bool),
     now: &BTreeMap<PathBuf, String>,
 ) -> Result<Option<String>> {
     let told = tell_instead(&synced_files(context, bridge)?.path, paths, now)?;
     let new = (now.iter())
-        .filter(|(path, digest)| told.get(*path) != Some(*digest))
+        .filter(|(path, digest)| all || told.get(*path) != Some(*digest))
         .map(|(path, _)| path.clone())
         .collect::<HashSet<_>>();
-    if new.is_empty() || is_as_built(context, bridge)? {
+    message(context, bridge, &services_for_snapshot_paths(context, &new))
+}
+
+/// The answer of a push of `services` that has nothing to send to a Studio
+/// that still holds what the push before `left` alone.
+pub(super) fn unchanged_answer(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+    left: &LeftAlone,
+) -> Result<Map<String, Value>> {
+    let told = left.told.keys().cloned().collect();
+    let mut told = services_for_snapshot_paths(context, &told);
+    told.retain(|service| services.contains(service));
+    let note = message(context, bridge, &told)?.map(|note| ("note".into(), json!(note)));
+    let answer = ["ok", "unchanged"].map(|key| (key.into(), json!(true)));
+    Ok(answer.into_iter().chain(note).collect())
+}
+
+/// Studio changes some values itself where it opens a place: those of a place
+/// as Renium made it, where nobody did anything since, are never named.
+fn message(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+) -> Result<Option<String>> {
+    if services.is_empty() || is_as_built(context, bridge)? {
         return Ok(None);
     }
-    let services = services_for_snapshot_paths(context, &new).join(",");
+    let services = services.join(",");
     Ok(Some(format!(
         "Studio has changes of its own, or values that the files no longer give, which this push left alone; `rbx pl -s {services}` brings them into the files."
     )))

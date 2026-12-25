@@ -1046,9 +1046,20 @@ function rowHtml(item){
   out.push('</div>');
   return out.join('');
 }
+function paintRows(html){
+  var input=currentRenameInput();
+  if(!input){tree.innerHTML=html;return}
+  var start=input.selectionStart,end=input.selectionEnd,suppressed=suppressRenameFocusoutRender;
+  suppressRenameFocusoutRender=true;
+  tree.innerHTML=html;
+  suppressRenameFocusoutRender=suppressed;
+  var next=currentRenameInput();
+  if(!next){renameId=null;renameOriginal='';return}
+  next.replaceWith(input);input.focus();input.setSelectionRange(start,end);
+}
 function renderFlatRows(){
   if(totalRows===0){
-    tree.innerHTML=currentEmptyHtml;
+    paintRows(currentEmptyHtml);
     return;
   }
   var out=[];
@@ -1059,7 +1070,7 @@ function renderFlatRows(){
   }
   var remaining=Math.max(0,totalRows-rowWindowStart-flatRows.length);
   if(remaining>0)out.push('<div style="height:'+(remaining*ROW_HEIGHT)+'px"></div>');
-  tree.innerHTML=out.join('');
+  paintRows(out.join(''));
 }
 function scheduleVisibleRows(){
   updateScrollVelocity();
@@ -1122,7 +1133,6 @@ function render(anchor,preserveScroll){
   renderFlatRows();
   updateSearchMeta();
   if(scrollAnchor)restoreScrollAnchor(scrollAnchor);
-  if(renameId){setTimeout(function(){var el=rowEl(renameId);var input=el&&el.querySelector('.rename');if(input){input.focus();input.select()}},0)}
 }
 function scheduleRender(anchor){
   if(anchor)pendingRenderAnchor=anchor;
@@ -1185,6 +1195,7 @@ function selectNode(id){
 function startRename(id){
   var n=nodes[id];if(!n||n.canRename===false)return;
   renameId=id;renameOriginal=n.name;selectedId=id;closeMenus();render();
+  setTimeout(function(){var input=currentRenameInput();if(input){input.focus();input.select()}},0);
 }
 function finishRename(input,shouldRender){
   if(!renameId)return false;
@@ -1256,6 +1267,7 @@ function createClass(className){
   expanded.add(addParentId);save();
   vscode.postMessage({type:'createInstance',nodeId:addParentId,className:className,name:className});
   classPicker.classList.add('hidden');
+  tree.focus();
 }
 window.addEventListener('message',function(e){
   var m=e.data;
@@ -1341,7 +1353,7 @@ window.addEventListener('message',function(e){
     currentEmptyHtml=filter?'<div id="treeEmpty">No matches found.</div>':'<div id="treeEmpty">No services found in src.</div>';
     save();render(anchor,m.preserveAnchor===true);syncSelectionToHost();
     if(m.scrollToReferencePreview&&referencePreviewId){setTimeout(function(){scrollToId(referencePreviewId)},0)}
-    if(m.scrollToSelected&&selectedId){setTimeout(function(){scrollToId(selectedId);if(document.activeElement===search||Date.now()<searchRetainFocusUntil){if(document.activeElement!==search)searchRestoringFocus=true;search.focus();return}tree.focus()},0)}
+    if(m.scrollToSelected&&selectedId){setTimeout(function(){scrollToId(selectedId);if(currentRenameInput())return;if(document.activeElement===search||Date.now()<searchRetainFocusUntil){if(document.activeElement!==search)searchRestoringFocus=true;search.focus();return}tree.focus()},0)}
     if(firstMissingRow(rowWindowStart,rowWindowStart+visibleCount())>=0)requestRows(true);else schedulePrefetch();
   }
   else if(m.type==='rowsPrefetch'){
@@ -1836,11 +1848,13 @@ tree.addEventListener('keydown',function(e){
       e.preventDefault();
       e.stopPropagation();
       finishRename(e.target,true);
+      tree.focus();
     }
     else if(e.key==='Escape'){
       e.preventDefault();
       e.stopPropagation();
       cancelRename(true);
+      tree.focus();
     }
   }
   if(e.key==='Escape'&&externalPackageDrag){

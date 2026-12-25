@@ -156,7 +156,7 @@ assert(
 	table.concat(lines, "\n")
 )
 
--- Of the colors of the ground's materials it names those that differ.
+-- Of the colors of the ground's materials it names those that differ, and of a service no parent.
 local grass, sand = { EnumType = "Material", Name = "Grass" }, { EnumType = "Material", Name = "Sand" }
 local colors = table.clone(helpers)
 colors.resolveInstance = function()
@@ -169,7 +169,7 @@ colors.decodeValue = function()
 	return true, { [grass] = "blue", [sand] = "yellow" }
 end
 lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Workspace", {}, { { kind = "property", name = "MaterialColors", value = {} } }) }, colors).roots, 9)
-assert(string.find(lines[1], "MaterialColors Grass green -> Grass blue;", 1, true), lines[1])
+assert(lines[1] == "Workspace: MaterialColors Grass green -> Grass blue", lines[1])
 
 -- One in its place under another class is changed.
 lines = ReviewModel.lines(ReviewModel.buildTree({}, { group("Snap", { "Rig", "ManualWeld" }, added) }, helpers).roots, 9)
