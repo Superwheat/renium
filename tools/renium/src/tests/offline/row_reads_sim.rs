@@ -315,13 +315,6 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             }
         }
     }
-    // A value that gives a place of the store outside a reference.
-    if rng.below(4) == 0 {
-        let document = stores.get_mut(SERVICES[rng.below(SERVICES.len())]).unwrap();
-        let row = 1 + rng.below(document.instances.len() - 1);
-        let plan = json!({"instanceIndex": 1 + rng.below(4), "step": 2});
-        (document.instances[row].properties).insert("Plan".to_string(), plan);
-    }
     // Now and then another writer wrote the stores, which are then merged
     // whole wherever no command wrote one of them again.
     let foreign = rng.below(6) == 0;

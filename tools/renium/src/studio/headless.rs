@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
@@ -425,11 +427,24 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 pub(crate) fn of(pid: u32) -> Option<Session> {
-    if let Some(file) = std::env::var_os(SESSION_VARIABLE)
-        .filter(|_| crate::studio::native::serializer::host::serves())
-    {
-        return Some(Session(file.into()));
+    // In Wine, where it takes long to list the processes, this one serves a
+    // single engine.
+    static SERVED: OnceLock<Session> = OnceLock::new();
+    if !crate::studio::native::serializer::host::serves() {
+        return find(pid);
     }
+    if let Some(session) = SERVED.get() {
+        return Some(session.clone());
+    }
+    let session = match std::env::var_os(SESSION_VARIABLE) {
+        Some(file) => Session(file.into()),
+        None => find(pid)?,
+    };
+    Some(SERVED.get_or_init(|| session).clone())
+}
+
+#[cfg(windows)]
+fn find(pid: u32) -> Option<Session> {
     let sessions = fs::read_dir(folder().ok()?)
         .into_iter()
         .flatten()

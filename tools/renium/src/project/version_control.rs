@@ -3410,9 +3410,6 @@ fn stores_beside<const N: usize>(
             .zip(held)
             .for_each(|(shared, held)| *shared &= held);
     }
-    if others[0].holds_text_beside(&shared, "instanceIndex")? {
-        return Ok(None);
-    }
     let structure = base.held_structure()?;
     let base_rows = store_side(
         &base,

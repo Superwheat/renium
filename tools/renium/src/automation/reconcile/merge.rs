@@ -1,3 +1,4 @@
+use super::file_edits::is_lost_text;
 use super::kept_scripts::with_kept_scripts;
 use super::lost_files::LostFiles;
 use super::moves_across::MovedAcross;
@@ -341,6 +342,10 @@ fn with_lost_stores<'a>(
         .cloned()
         .collect::<HashSet<_>>();
     given.extend(lost.iter().cloned());
+    let unknown = given.extract_if(|path| is_lost_text(&baseline.entries[path]));
+    for path in unknown.collect::<Vec<_>>() {
+        baseline.to_mut().entries.remove(&path);
+    }
     let mut files = sides.editor.clone();
     for path in &given {
         files
@@ -845,7 +850,18 @@ pub(crate) fn settle_script_paths(
             && !studio.entries.contains_key(path)
     };
     let gone_from_both = baseline.is_some_and(|baseline| baseline.entries.iter().any(gone));
-    let every_store = merged.keys().filter(|_| gone_from_both).filter(is_store);
+    // The other side still has the file it had before that.
+    let in_two_forms = || {
+        let sides = [&editor.entries, &studio.entries];
+        (changes.editor.iter().chain(&changes.studio)).any(|path| {
+            is_source_path(path)
+                && sides[0].contains_key(path) != sides[1].contains_key(path)
+                && other_file_form(path)
+                    .is_some_and(|other| sides.iter().any(|side| side.contains_key(&other)))
+        })
+    };
+    let every = gone_from_both || in_two_forms();
+    let every_store = merged.keys().filter(|_| every).filter(is_store);
     // A store both sides changed from the shared state moved its scripts on
     // both sides too, even where they now hold it alike: a sync that stopped
     // halfway leaves one side holding the result of the other's rename.
