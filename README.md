@@ -100,7 +100,7 @@ Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studi
 - **Starts and closes Studio itself**, in the background, including the startup dialogs.
 - **Runs multiplayer tests in one command**, with Luau and input on each client. Studio MCP has no tool for it.
 - **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends keyboard and mouse.
-- **Records Edit and Play at 60 FPS** with game audio while your speakers stay muted. Studio MCP records playtests only.
+- **Records Edit and Play at 60 FPS in up to 4K** with game audio while your speakers stay muted. Studio MCP records playtests only.
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
@@ -150,7 +150,7 @@ Studio MCP column: Studio 0.751, December 2026.
 - **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed.
 - **Studio lifecycle.** Launch, reopen, save, and close Studio windows in the background, with no window open beforehand. Renium handles common startup dialogs without taking focus.
 - **Multiplayer tests and input.** Start a local server and multiple clients, run Luau on any client, inspect its console, and send mouse, drag, touch, or gamepad input without taking focus.
-- **Recording and audio on Windows.** Capture 60 FPS H.264 video in Edit or Play with game audio while `rbx audio mute` keeps your speakers quiet. Use `rbx fps unlock` to keep unfocused Studio windows running up to 240 FPS.
+- **Recording and audio on Windows and Linux.** Capture 60 FPS H.264 video in Edit or Play with game audio, in up to 4K whatever size the window has, while `rbx audio mute` keeps your speakers quiet. Use `rbx fps unlock` to keep unfocused Studio windows running up to 240 FPS.
 - **Roblox account access.** Upload images with `rbx iu`, browse creator inventory, and publish with `rbx publish --as <PLACE_ID>` using your Studio session.
 - **Luau watchdog.** Renium gives Studio time to respond during long Edit commands and stops runaway loops, including those in modules loaded with `require()`.
 - **AI agent setup.** The installer detects Claude Code, Codex, Cursor, Windsurf, Gemini CLI, and OpenCode. `rbx init` adds a short `RENIUM.md` and topic guides to your project.

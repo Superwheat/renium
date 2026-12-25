@@ -1,0 +1,96 @@
+//! Studio hands Renium the pictures it draws, for as long as a `FilmHook` lives.
+use super::*;
+use crate::studio::film::{Clock, VERSION};
+
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-film.dll"));
+/// Studio makes a graphics device for the first recording.
+const START_LIMIT: u32 = 10_000;
+
+#[repr(C)]
+struct Request {
+    size: u32,
+    version: u32,
+    start: u32,
+    host: u32,
+    fps: f64,
+    done: u32,
+    reserved: u32,
+    name: [u16; 128],
+    error: [u8; 256],
+}
+
+const SIZE: usize = std::mem::size_of::<Request>();
+const _: () = assert!(SIZE == 544);
+
+pub(crate) struct FilmHook {
+    process: ProcessMemory,
+    entry: usize,
+}
+
+// SAFETY: it owns its handle of the process, which any thread may use.
+unsafe impl Send for FilmHook {}
+
+impl FilmHook {
+    /// `memory` is the name of what the pictures go to.
+    pub(crate) fn start(pid: u32, memory: &str, fps: f64) -> Result<(Self, Clock)> {
+        let process = ProcessMemory::open_for(NativeOperation::Recording, pid)?;
+        let path = helper_file("renium-film", HELPER)?;
+        let entry = helper_export_rva(&path, c"ReniumFilm")?;
+        let base = ensure_library_loaded(&process, &process.modules()?, 5_000, &path)?;
+        let hook = Self {
+            process,
+            entry: base + entry,
+        };
+        hook.ask(Some((memory, fps)))?;
+        Ok((hook, Clock::now()))
+    }
+
+    fn ask(&self, start: Option<(&str, f64)>) -> Result<()> {
+        let (memory, fps) = start.unwrap_or_default();
+        let mut request = Request {
+            size: SIZE as u32,
+            version: VERSION,
+            start: start.is_some().into(),
+            host: std::process::id(),
+            fps,
+            done: 0,
+            reserved: 0,
+            name: [0; 128],
+            error: [0; 256],
+        };
+        let name = memory.encode_utf16().collect::<Vec<_>>();
+        anyhow::ensure!(name.len() < 128, "The name of the memory is too long");
+        request.name[..name.len()].copy_from_slice(&name);
+        // SAFETY: `Request` is plain numbers without gaps, of this size.
+        let bytes: &mut [u8; SIZE] = unsafe { transmute(&mut request) };
+        let mut remote = self.process.allocate(SIZE)?;
+        self.process.write(remote.address, bytes)?;
+        let result = remote.run(self.entry, START_LIMIT)?;
+        anyhow::ensure!(
+            result == 0,
+            "Studio refused to hand over pictures ({result})"
+        );
+        self.process.read(remote.address, bytes)?;
+        let error = String::from_utf8_lossy(&request.error);
+        anyhow::ensure!(request.done == 1, "{}", error.trim_end_matches('\0'));
+        Ok(())
+    }
+}
+
+impl Drop for FilmHook {
+    fn drop(&mut self) {
+        let _ = self.ask(None);
+    }
+}
+
+pub(super) fn probe(loaded: &[ModuleEntry], from_file: bool) -> Result<serde_json::Value> {
+    if from_file {
+        return Err(Unjudged::RunningOnly("what it draws with").into());
+    }
+    let draws = |module: &ModuleEntry| module.name.eq_ignore_ascii_case("d3d11.dll");
+    anyhow::ensure!(
+        loaded.iter().any(draws),
+        "This Studio does not draw with Direct3D 11"
+    );
+    Ok(serde_json::json!({"contract": "swap chains of Direct3D 11; no engine offsets"}))
+}
