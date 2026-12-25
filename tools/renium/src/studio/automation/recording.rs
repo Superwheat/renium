@@ -1485,7 +1485,9 @@ fn stream_frames(
         next = (next + interval).max(Instant::now());
         let capture_started = Instant::now();
         let captured = capture.next(stop);
-        cost.add(capture_started);
+        if captured.is_ok() {
+            cost.add(capture_started);
+        }
         cost.watch(capture.pid(), capture.in_background());
         let frame = match captured {
             Err(_) if refused < 4 => {

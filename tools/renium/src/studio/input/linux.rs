@@ -16,8 +16,8 @@ use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, ImageFormat, MapState, PropMode,
-    StackMode, Window,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, ImageFormat,
+    MapState, PropMode, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -136,10 +136,12 @@ fn windows_of(x: &RustConnection, root: Window, pid: u32) -> Result<Vec<Window>>
 }
 
 /// Studio draws no world while it is minimized. Its window comes back behind
-/// all others and without the focus.
+/// all others and without the focus. Until Wine draws in it, the X server
+/// leaves there what other windows show, or the color it is told.
 pub fn bring_back(pid: u32) -> Result<()> {
     const NORMAL: u32 = 1;
     const ICONIC: u32 = 3;
+    const UNDRAWN: [u8; 4] = [3, 2, 1, 0];
     let (x, screen) = connect()?;
     let atom = |name: &[u8]| anyhow::Ok(x.intern_atom(false, name)?.reply()?.atom);
     let (state, hints) = (atom(b"WM_STATE")?, atom(b"WM_HINTS")?);
@@ -153,8 +155,18 @@ pub fn bring_back(pid: u32) -> Result<()> {
         if read(window, state)?.first() != Some(&ICONIC) {
             continue;
         }
-        // Wine asks for the focus as it restores a window, and says in the
-        // hints when it has. A window that takes none is not given it.
+        // Wine says in the hints when it has minimized or restored a window.
+        // One that is back before it noticed is never drawn again. As it
+        // restores one it asks for the focus, and is not given it for a
+        // window that takes none.
+        let within = |ready: &dyn Fn() -> Result<bool>| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(2) && !ready().unwrap_or(false) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let says = |wanted| Ok(read(window, hints)?.get(2) == Some(&wanted));
+        within(&|| says(ICONIC));
         let own = read(window, protocols)?;
         let mut quiet = own.clone();
         quiet.retain(|protocol| *protocol != takes_focus);
@@ -164,16 +176,18 @@ pub fn bring_back(pid: u32) -> Result<()> {
         };
         let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
         x.configure_window(window, &below)?;
+        let colored = ChangeWindowAttributesAux::new();
+        let color = colored.background_pixel(u32::from_le_bytes(UNDRAWN));
+        x.change_window_attributes(window, &color)?;
         speaks(&quiet)?;
-        let restored = x.map_window(window).map(|_| {
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(2)
-                && read(window, hints).is_ok_and(|hints| hints.get(2) != Some(&NORMAL))
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        });
+        let ready = || {
+            let picture = drawn(&x, window, &whole(&x, window)?)?;
+            let undrawn = picture.pixels.as_chunks::<4>().0.contains(&UNDRAWN);
+            Ok(!undrawn && says(NORMAL)?)
+        };
+        let restored = x.map_window(window).map(|_| within(&ready));
+        let uncolored = colored.background_pixmap(x11rb::NONE);
+        x.change_window_attributes(window, &uncolored)?;
         speaks(&own)?;
         restored?;
     }
@@ -399,6 +413,10 @@ impl<'a> Capture<'a> {
     }
 
     pub(crate) fn next(&mut self, _stop: &AtomicBool) -> Result<(u32, u32, Vec<u8>)> {
+        self.look().inspect_err(|_| drop(bring_back(self.pid)))
+    }
+
+    fn look(&self) -> Result<(u32, u32, Vec<u8>)> {
         let mut area = whole(&self.shown.x, self.shown.window)?;
         area.across = self.shown.view.across.start..area.across.end - self.beside.0;
         area.down = self.shown.view.down.start..area.down.end - self.beside.1;
