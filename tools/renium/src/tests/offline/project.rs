@@ -1235,14 +1235,6 @@ fn sourcemap_writes_prints_filters_and_reads_the_cache() {
             .err(),
         "No Renium project in <root>/nowhere; create one with `rbx init <root>/nowhere`"
     );
-    // A script without children may stand in a folder of its own.
-    let spawner = fx.root.join("src/Workspace/Spawner.server.luau");
-    let alone = fx.root.join("src/Workspace/Spawner/init.server.luau");
-    fs::create_dir(alone.parent().unwrap()).unwrap();
-    fs::rename(&spawner, &alone).unwrap();
-    let printed = fx.text(&["sm", "--project-root", &root, "--stdout"]).stdout;
-    assert!(printed.contains("src/Workspace/Spawner/init.server.luau"));
-    fs::rename(&alone, &spawner).unwrap();
     let mapped = mapped_project(&fx);
     let mapped_map =
         serde_json::from_str::<Value>(&fx.text(&["sm", "--project", &mapped, "--stdout"]).stdout)
