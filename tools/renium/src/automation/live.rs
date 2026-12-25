@@ -1306,9 +1306,10 @@ impl Manager {
         log_live_timing("startup filesystem scan", phase);
         let phase = Instant::now();
         let mut baseline = current.clone();
-        // Files edited while the startup reconcile ran start out pending.
-        for path in &setup.unsynced_paths {
-            baseline.remove(&absolute(path.clone(), &project.root));
+        // Files edited since the startup reconcile read them start out pending.
+        let left = (&setup.key[..], &setup.unsynced_paths[..]);
+        for path in unsynced_files(&self.coordinator, &context, left, (&project, &current))? {
+            baseline.remove(&path);
         }
         log_live_timing("startup baseline clone", phase);
         let control = Arc::new(Control::new(
@@ -2128,6 +2129,31 @@ fn scan(project: &WatchProject) -> Result<BTreeMap<PathBuf, FileStamp>> {
         .into_par_iter()
         .filter_map(|path| Some(stamp(&path).transpose()?.map(|value| (path, value))))
         .collect()
+}
+
+/// The files that a reconcile `left` to be pushed, and those that `current`
+/// holds otherwise than it recorded them.
+fn unsynced_files(
+    coordinator: &Coordinator,
+    context: &BoundContext,
+    (key, left): (&str, &[PathBuf]),
+    (project, current): (&WatchProject, &BTreeMap<PathBuf, FileStamp>),
+) -> Result<BTreeSet<PathBuf>> {
+    let root = &project.root;
+    let now = current.keys().filter(|path| relevant(project, path));
+    let edited = coordinator.edited_since_sync(
+        context,
+        key,
+        now.filter_map(|path| path.strip_prefix(root).ok()),
+        |path, digest| {
+            let path = root.join(path);
+            !relevant(project, &path)
+                || (current.get(&path))
+                    .is_some_and(|stamp| stamp.link || stamp.hash == content_hash(digest))
+        },
+    )?;
+    let paths = left.iter().cloned().chain(edited);
+    Ok(paths.map(|path| absolute(path, root)).collect())
 }
 
 fn capture_pending(
@@ -3520,11 +3546,12 @@ impl LiveLoop {
                 self.baseline = scan(&self.project)?;
                 self.pending.clear();
                 self.blocked.clear();
-                // Files edited while the reconcile ran are not in Studio yet.
-                // Dropping them from the stamp baseline keeps later watcher
+                // Files edited since the reconcile read them are not in Studio
+                // yet. Dropping them from the stamp baseline keeps later watcher
                 // events for them from counting as already synchronized.
-                for path in &setup.unsynced_paths {
-                    let path = absolute(path.clone(), &self.project.root);
+                let left = (&setup.key[..], &setup.unsynced_paths[..]);
+                let now = (&self.project, &self.baseline);
+                for path in unsynced_files(&self.coordinator, &self.context, left, now)? {
                     self.baseline.remove(&path);
                     self.pending.insert(path);
                 }

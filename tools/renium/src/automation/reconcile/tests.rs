@@ -367,6 +367,25 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     }
     assert_eq!(fs::read(root.join(&source))?, b"return 'edited since'");
     assert!(!root.join(&added).exists());
+    let mut settled = load_record(&context, "pull-test")?.unwrap();
+    settled.clear_review();
+    write_record(&context, "pull-test", &settled)?;
+    let new = source.with_file_name("New.luau");
+    fs::write(root.join(&new), "return 'new'")?;
+    let edited = Coordinator::default().edited_since_sync(
+        &context,
+        "pull-test",
+        [source.as_path(), &new].into_iter(),
+        |path, digest| {
+            crate::system::files::read_file_if_present(&root.join(path)).is_ok_and(|bytes| {
+                bytes.is_some_and(|bytes| crate::system::files::sha256_hex(&bytes) == digest)
+            })
+        },
+    )?;
+    assert_eq!(
+        BTreeSet::from_iter(edited),
+        BTreeSet::from([source, added, new])
+    );
     let _ = fs::remove_dir_all(root);
     Ok(())
 }

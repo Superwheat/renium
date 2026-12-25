@@ -2202,6 +2202,45 @@ impl Coordinator {
         Ok((settled, left))
     }
 
+    /// The files that hold something else than the last sync recorded, by
+    /// what `now` says of a path and its digest.
+    pub(crate) fn edited_since_sync<'a>(
+        &self,
+        context: &BoundContext,
+        key: &str,
+        now: impl Iterator<Item = &'a Path>,
+        holds: impl Fn(&Path, &str) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let pair_lock = self.pair_lock(key);
+        let _pair = pair_lock.lock_recover();
+        let record = load_record(context, key)?.filter(|record| {
+            record.mode == PairMode::Reconcile
+                && !record.has_open_review()
+                && !record.resolution_required
+        });
+        let Some(last_sync) = record.and_then(|record| record.baseline) else {
+            return Ok(Vec::new());
+        };
+        let edited =
+            (last_sync.file_digests(|_| true)).filter(|(path, digest)| !holds(path, digest));
+        let new = now.filter(|path| {
+            !last_sync.holds(path) && path.ancestors().skip(1).any(|above| last_sync.holds(above))
+        });
+        let new = new.map(Path::to_path_buf);
+        let moved = (edited.map(|(path, _)| path))
+            .chain(new)
+            .collect::<Vec<_>>();
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        let root = Path::new(&context.root);
+        let previous = last_sync.load_scopes(root, key, &moved)?;
+        let current = capture_snapshot(root, &moved)?;
+        let edited =
+            super::replacement::snapshot_differences_prepared(&previous, &current, None, true)?;
+        Ok(edited.into_iter().collect())
+    }
+
     /// A session about to stop, with no review open and Studio at its last
     /// sync: where only scripts moved since the held baseline, that sync
     /// becomes the baseline under Studio's proof of now, so the next start
