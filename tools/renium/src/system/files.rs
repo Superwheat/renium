@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,12 +228,9 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let file = File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    if matches!(reader.fill_buf(), Ok(buffer) if buffer.starts_with(&[0xEF, 0xBB, 0xBF])) {
-        reader.consume(3);
-    }
-    serde_json::from_reader(reader).with_context(|| format!("Invalid JSON in {}", path.display()))
+    let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    serde_json::from_slice(json).with_context(|| format!("Invalid JSON in {}", path.display()))
 }
 
 pub(crate) fn read_file_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
