@@ -1147,6 +1147,21 @@ impl Manager {
             .map(|_| alias.key)
     }
 
+    /// A session of this context that writes.
+    #[cfg(test)]
+    pub(crate) fn fixture_writing(&self, context_id: u64, root: &Path) {
+        let (key, session_id) = ("place".to_string(), 1);
+        let control = Control::new(root.into(), true, false, PairMode::Reconcile, false);
+        let session = Session {
+            id: session_id,
+            control: Arc::new(control),
+            runtime_id: None,
+        };
+        self.sessions.lock_recover().insert(key.clone(), session);
+        let alias = SessionAlias { key, session_id };
+        self.aliases.lock_recover().insert(context_id, alias);
+    }
+
     fn control(&self, context_id: u64) -> Option<Arc<Control>> {
         let alias = self.session_alias(context_id)?;
         self.sessions

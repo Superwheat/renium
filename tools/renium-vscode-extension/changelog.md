@@ -15,7 +15,7 @@
 - **Players who cheat, lag or crowd the server.** `fuzz(REMOTE, GOOD ARGUMENTS)` sends a remote every kind of wrong argument, `rbx lc --times 5` runs the same code five times at once, `rbx play -s --net high` plays a whole test under lag, and `crowd(39)` gives the server the work of 39 more players.
 - **Tests without Studio.** `rbx test --offline` runs `NAME.spec.luau` and `NAME.test.luau` scripts with describe, it and expect as in TestEZ or Jest, so they run in CI with nothing but `rbx`.
 - `rbx go A B C` walks and jumps through several targets and says where the character fell, died or got stuck. Without Play it plans the course in Edit and names the tightest jumps.
-- `rbx inp` answers with what the input changed: windows, texts, stats, health, position and the sounds it played. `--read PATH` reads values without Luau, `--sample LUAU` reads one every frame, and `touch` uses several fingers.
+- `rbx inp` answers with what the input changed: windows, Roblox prompts, texts, stats, health, position and the sounds it played. `--read PATH` reads values without Luau, `--sample LUAU` reads one every frame, and `touch` uses several fingers.
 
 **Seeing the game**
 
@@ -62,6 +62,7 @@
 **Speed and memory**
 
 - Play starts in about 2 seconds in an empty place and stops in half a second. A small push into a big place takes about half a second, and giving 125,000 parts a value about 5 seconds instead of minutes, also when Live Sync sends it.
+- An edit with `rbx se` under Live Sync no longer waits until the edit before it is sent.
 - **Reading, searching and editing your files is faster.** In a place of 200,000 instances on a Mac, `rbx sr` answers in 14 ms where it took 41, `rbx sg` in 22 ms where it took 48, `rbx tr` in 50 ms where it took 116, and `rbx mv` in half a second where it took 1 s.
 - **Edits with `--push` reach a big place two to ten times as fast.** On a Mac in that place, a value takes 0.3 s where it took 0.8, a rename 0.25 s where it took 1.6, a move 0.3 to 0.7 s where it took 3.3, a new part 0.3 s where it took 0.9 and a removal 0.25 s where it took 0.5. A Studio busy with something else no longer delays finding the one that has the place open.
 - `rbx ps` after an edit of one script takes 2.8 s in that place where it took 6.2 s, and `rbx dev list` 0.1 s where it took 0.8 s.
