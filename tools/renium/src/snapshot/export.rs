@@ -80,6 +80,7 @@ pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
         .collect::<Vec<_>>()
         .join(": ");
     [
+        crate::studio::bridge::BUSY,
         "Bridge call failed",
         "Bridge send failed",
         "Bridge read failed",

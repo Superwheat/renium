@@ -170,6 +170,7 @@ impl std::fmt::Display for BridgeResponseTimeout {
 
 impl std::error::Error for BridgeResponseTimeout {}
 
+pub(crate) const BUSY: &str = "Studio still works on an earlier request and took no further one";
 pub(crate) const ENDED: &str = "closed or crashed before this command was done";
 
 fn ended_text(target: BridgeTarget) -> String {
@@ -3737,15 +3738,17 @@ impl BridgeServer {
             thread::sleep(Duration::from_millis(2));
         }
 
+        if connected && last_error.is_none() {
+            bail!("{BUSY}. `rbx status -w 60` waits until it answers; then run the command again");
+        }
         bail!(
             "{label} failed for {} on {} target: {}",
             context.method,
             Self::target_label(context.target),
-            match &last_error {
-                Some((_, error)) => error,
-                None if connected => "all compatible bridge channels are busy",
-                None => "the pinned Studio runtime disconnected or has no connected channel",
-            }
+            last_error.as_ref().map_or(
+                "the pinned Studio runtime disconnected or has no connected channel",
+                |(_, error)| error
+            )
         )
     }
 

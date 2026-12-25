@@ -218,7 +218,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
             || lower.contains("plugin bridge did not connect");
         return automation::Failure::new("timeout", message, waiting_for_connection, "studios");
     }
-    if lower.contains("all compatible bridge channels are busy") {
+    if message.contains(crate::studio::bridge::BUSY) {
         return automation::Failure::new("busy", message, true, "retry");
     }
     if lower.contains("connection reset")
