@@ -206,15 +206,19 @@ end
 -- What an Edit chunk of the user changed becomes one step of Studio's undo.
 -- What Renium's own changes stays out of it, as its pushes do. Studio drops a
 -- step without a change, except a place's first, so that one is made before the
--- chunk and says by its name that nothing changed. A waypoint also drops the
--- steps the user can still redo, so while there are some it takes a change that
--- was seen; reading then costs the user nothing. Two steps in a row differ in
--- name, which is how `changedAt` tells that the second was kept.
+-- chunk and says by its name that nothing changed. So is one for the
+-- InsertionHash that Studio's first save of a place adds. A waypoint also drops
+-- the steps the user can still redo, so while there are some it takes a change
+-- that was seen; reading then costs the user nothing. Two steps in a row differ
+-- in name, which is how `changedAt` tells that the second was kept.
+local insertionHash: Instance? = nil
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
 	local canUndo, last = history:GetCanUndo()
 	local name = if last == "rbx l" then "rbx l " else "rbx l"
 	if not history:GetCanRedo() then
-		if not canUndo then
+		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
+		if not canUndo or hash ~= insertionHash then
+			insertionHash = hash
 			history:SetWaypoint("rbx l (read)")
 		end
 		return function()

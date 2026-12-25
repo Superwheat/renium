@@ -4767,7 +4767,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local step = undoStep()
 			if step ~= lastStep then
 				lastStep = step
-				noteChange()
+				if step then
+					noteChange()
+				end
 			end
 		end
 		return changedAt

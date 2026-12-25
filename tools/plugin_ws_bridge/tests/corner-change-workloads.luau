@@ -741,6 +741,7 @@ do
 		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
 		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
 		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
+		firstSave = { false, function() step = "Move" tracker.changedAt() now += 1 step = "rbx l (read)" end },
 		service = { false, function() testGame.DescendantAdded:Fire(storage) end },
 		read = { false, function() end },
 	} do
