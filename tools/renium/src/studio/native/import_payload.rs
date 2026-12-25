@@ -1083,6 +1083,7 @@ fn native_import_paths_preserve_ordinals_in_wide_mixed_class_siblings() -> Resul
     [0, 5].into_iter().try_for_each(check_sibling_ordinals)
 }
 
+#[cfg(test)]
 fn check_sibling_ordinals(held: usize) -> Result<()> {
     let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
     let service = dom.insert(
