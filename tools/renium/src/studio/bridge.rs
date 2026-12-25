@@ -642,10 +642,8 @@ impl BridgeConnection {
         }
     }
 
-    /// Whether its process is gone: Wine keeps the connection of a Studio that
-    /// was killed.
     fn has_ended(&self) -> bool {
-        (self.studio_pid).is_some_and(|pid| !crate::daemon::is_process_alive(pid))
+        !BridgeServer::studio_runs(self.studio_pid)
     }
 
     fn is_alive(&self) -> bool {
@@ -4192,12 +4190,12 @@ impl BridgeServer {
     }
 
     /// Wine keeps the connection of a killed Studio open, so its process counts.
-    fn studio_runs(socket: &BridgeSocket) -> bool {
-        (socket.studio_pid).is_none_or(crate::daemon::is_process_alive)
+    fn studio_runs(pid: Option<u32>) -> bool {
+        pid.is_none_or(crate::daemon::is_process_alive)
     }
 
     pub(crate) fn socket_is_alive(socket: &mut BridgeSocket) -> bool {
-        if !Self::studio_runs(socket) {
+        if !Self::studio_runs(socket.studio_pid) {
             return false;
         }
         let stream = socket.socket.get_ref();
@@ -4331,7 +4329,9 @@ impl BridgeServer {
                     .collect(),
             };
             for snapshot in snapshots {
-                if !self.runtime_is_routable(&snapshot.bridge_info) {
+                if !self.runtime_is_routable(&snapshot.bridge_info)
+                    || !Self::studio_runs(snapshot.studio_pid)
+                {
                     continue;
                 }
                 let role = Self::bridge_role_key_base(&snapshot.role_key).to_string();
@@ -4858,7 +4858,7 @@ impl BridgeServer {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || checked.elapsed() >= BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT {
                 checked = Instant::now();
-                if !Self::studio_runs(bridge_socket) {
+                if !Self::studio_runs(bridge_socket.studio_pid) {
                     bail!("Bridge closed while waiting for {method}: its process has ended");
                 }
             }
@@ -5266,6 +5266,10 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
     let stopped = (who == "Studio").then(studio_watchdog_stop_note).flatten();
     let next = if let Some(stopped) = stopped {
         stopped
+    } else if let Some(pid) = pid.filter(|pid| crate::daemon::is_suspended(*pid)) {
+        format!(
+            "It is suspended: `kill -CONT {pid}` lets it go on with what was sent to it. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
+        )
     } else if silent < BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
     } else if let Some(stands) = pid.and_then(crate::studio::native::serializer::wine_stands) {

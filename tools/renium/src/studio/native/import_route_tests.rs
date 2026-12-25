@@ -73,6 +73,7 @@ fn new_roots(path: &[&str], ordinals: &[usize], roots: &[(&str, &str)]) -> NewRo
         path_ordinals: ordinals.to_vec(),
         settings_id: None,
         roots: names,
+        behind: BTreeMap::new(),
     }
 }
 
@@ -394,14 +395,13 @@ fn import_builder_preserves_reader_routes_packages_and_additive_identity() -> Re
                 removed.instances[0].settings_id = "not-in-store".into();
                 changes.instance_changes.insert(0, removed);
             }
-            assert_eq!(
-                selected.additive_roots,
-                [new_roots(
-                    &[service],
-                    &[1],
-                    &[("Clouds", "twin"), ("Clouds", "new"), ("Terrain", "folder")]
-                )]
+            let mut added = new_roots(
+                &[service],
+                &[1],
+                &[("Clouds", "twin"), ("Clouds", "new"), ("Terrain", "folder")],
             );
+            added.behind.insert("Terrain".into(), 1);
+            assert_eq!(selected.additive_roots, [added]);
             let check_uncertain = |duplicate, whole_service| -> Result<()> {
                 let mut uncertain_document = document.clone();
                 let mut uncertain = EditorChangeSet {
@@ -614,7 +614,7 @@ fn additive_invalid_reference_is_not_retried_as_a_store_decode() -> Result<()> {
 }
 
 #[test]
-fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
+fn a_new_root_among_namesakes_keeps_its_place_and_that_of_its_parent() {
     let row = |id: &str, name: &str, parent| {
         SettingsBytecodeInstance::new(id.into(), name.into(), "Folder".into(), parent)
     };
@@ -638,8 +638,8 @@ fn a_new_root_below_a_namesake_keeps_the_place_of_its_parent() {
     };
     let above = new_roots(&["Workspace", "Map"], &[1, 2], &[("Row", "new")]);
     let rows = additive_subtree(&document, "Workspace", &[&above]).unwrap();
-    assert_eq!(rows.selected, [0, 1, 4, 6, 7]);
-    assert_eq!(rows.anchors, HashSet::from([0, 1, 4]));
+    assert_eq!(rows.selected, [0, 1, 4, 5, 6, 7]);
+    assert_eq!(rows.anchors, HashSet::from([0, 1, 4, 5]));
 }
 
 #[test]
@@ -1147,6 +1147,113 @@ fn check_additive_legacy_fallbacks(
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources() -> Result<()> {
+    let dir = crate::tests::support::project_dir("additive-outside-ref-unstaged-script");
+    let _cleanup = crate::system::files::OnDrop::new(|| {
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+    let service = "ReplicatedStorage";
+    let service_dir = dir.join("src").join(service);
+    std::fs::create_dir_all(&service_dir)?;
+    let mut script = SettingsBytecodeInstance::new(
+        "cfg".into(),
+        "Config".into(),
+        "ModuleScript".into(),
+        Some(0),
+    );
+    script.properties.insert(
+        "Source".into(),
+        json!(crate::settings::EXTERNAL_SOURCE_MARKER),
+    );
+    let mut added = SettingsBytecodeInstance::new(
+        "alt".into(),
+        "AltSpawnRef".into(),
+        "ObjectValue".into(),
+        Some(0),
+    );
+    added.properties.insert(
+        "Value".into(),
+        json!({"_type": "Ref", "settingsId": "ws-spawn", "pathSegments": ["Workspace", "SpawnPad"], "pathOrdinals": [1, 1]}),
+    );
+    let document = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: vec![
+            SettingsBytecodeInstance::new("rs".into(), service.into(), service.into(), None),
+            script,
+            added,
+        ],
+    };
+    let store_path = service_settings_path(&service_dir);
+    std::fs::create_dir_all(store_path.parent().unwrap())?;
+    document.write_file(&store_path)?;
+    let mut args = PushEditorChangesArgs::new(
+        ProjectSourceArgs {
+            project_root: dir.clone(),
+            src_root: "src".into(),
+        },
+        BridgeConnectionArgs::local(0.1),
+    );
+    args.disable_service_reader = true;
+    args.changed_paths = vec![store_path];
+    let changes = EditorChangeSet {
+        instance_changes: vec![EditorInstanceChange {
+            service: service.into(),
+            mode: "upsertInstances".into(),
+            allow_deletes: false,
+            instances: vec![crate::editor::types::EditorInstanceDescriptor {
+                settings_id: "alt".into(),
+                class_name: "ObjectValue".into(),
+                path_segments: vec![service.into(), "AltSpawnRef".into()],
+                path_ordinals: vec![1, 1],
+                ..Default::default()
+            }],
+            preserve_instances: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    for use_file in [false, true] {
+        let selection = BinaryImportSelection {
+            services: HashSet::from([service.to_string()]),
+            additive_roots: vec![new_roots(&[service], &[1], &[("AltSpawnRef", "alt")])],
+            fallback_reason: Some(ServiceReaderFallback::Disabled),
+            first_generation: None,
+        };
+        let bridge = fixture();
+        let stream = connect(&bridge, 0, edit_info("additive-outside-ref", 31));
+        let peer = std::thread::spawn(move || {
+            let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+            while let Ok(Message::Text(text)) = socket.read() {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let res = json!({"generations": { "ReplicatedStorage": 1 }, "hasPackageLinks": { "ReplicatedStorage": false }, "absentRoots": [["AltSpawnRef"]]});
+                let _ = socket.send(Message::Text(
+                    json!({"id": req["id"], "ok": true, "result": res})
+                        .to_string()
+                        .into(),
+                ));
+            }
+        });
+        let inputs = if use_file {
+            HashMap::new()
+        } else {
+            HashMap::from([(service.into(), RbxPlaceDocument::Borrowed(&document))])
+        };
+        let result =
+            build_editor_binary_import_with_documents(&args, &changes, &bridge, selection, inputs);
+        drop(bridge);
+        let _ = peer.join();
+        let import = result
+            .with_context(|| format!("use_file={use_file}"))?
+            .context("expected additive binary import")?;
+        assert!(
+            import.groups.len() == 1
+                && import.groups[0].additive
+                && import.groups[0].root_settings_ids == ["alt"]
+        );
+    }
     Ok(())
 }
 

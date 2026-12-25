@@ -119,8 +119,10 @@ fn host(pid: u32) -> Result<Arc<Host>> {
     let started = Host::start(pid).map_err(|error| format!("{error:#}"));
     let known =
         matches!((&*state, &started), (Some(Err((known, _))), Err(reason)) if known == reason);
+    let runs = || fs::read_link(format!("/proc/{pid}/exe")).is_ok();
     if let Err(reason) = &started
         && !known
+        && runs()
     {
         crate::app::output::log_global(
             2,

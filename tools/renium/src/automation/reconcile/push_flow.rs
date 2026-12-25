@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use super::*;
 
 /// A push the Studio review held (`heldForReview`) or skipped applied no
@@ -74,81 +76,118 @@ pub(super) fn is_whole_project_push(
     crate::editor::sync::project_files_say_all(push_args)
 }
 
-pub(super) fn reuse_verified_subset_push(
+/// What the baseline of the whole project says of a push that names services.
+enum NamedPush {
+    Unchanged(Map<String, Value>),
+    /// Nothing else changed either, so it is the push of the whole project.
+    AllThatChanged,
+    Part,
+}
+
+/// The services a push goes through, whether it replaces them and whether they
+/// are the whole project.
+type PushScope<'a> = (&'a [String], bool, bool);
+
+/// The scope of a push, unless it has its answer already.
+fn push_scope<'a>(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    (services, all_services): (&'a [String], &'a [String]),
+    push_args: &mut PushEditorChangesArgs,
+    guard: Option<&StudioChangeGuard>,
+    (replace, lost): (bool, &[PathBuf]),
+) -> Result<ControlFlow<Map<String, Value>, PushScope<'a>>> {
+    let whole = is_whole_project_push(services, push_args, guard, replace)?;
+    if whole || guard.is_some() {
+        return Ok(ControlFlow::Continue((services, replace, whole)));
+    }
+    Ok(match named_push(context, bridge, services, push_args)? {
+        NamedPush::Unchanged(answer) => ControlFlow::Break(answer),
+        NamedPush::Part => ControlFlow::Continue((services, replace, whole)),
+        NamedPush::AllThatChanged => {
+            push_args.paths.clear();
+            push_args.changed_paths.clear();
+            push_args.changed_paths_files.clear();
+            let replaces = lost.is_empty()
+                && crate::editor::sync::native_editor_full_push_eligible(push_args)?;
+            let whole = is_whole_project_push(all_services, push_args, guard, replaces)?;
+            ControlFlow::Continue((all_services, replaces, whole))
+        }
+    })
+}
+
+fn named_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
     push_args: &PushEditorChangesArgs,
-) -> Result<Option<Map<String, Value>>> {
+) -> Result<NamedPush> {
     if services.is_empty()
         || !push_args.target_settings_ids.is_empty()
         || !push_args.target_properties.is_empty()
         || push_args.upsert_instances_only
     {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     let all_services = sync_services();
     if !services
         .iter()
         .all(|service| all_services.contains(service))
     {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     if !crate::editor::sync::project_files_say_all(push_args).unwrap_or(false) {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     }
     let Ok(plain_input) = plain_push_input(push_args) else {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     };
     let followed = take_followed_baseline(context, bridge, &plain_input);
     let Some(mut cached) = followed.and_then(FollowedBaseline::with_files) else {
-        return Ok(None);
+        return Ok(NamedPush::Part);
     };
-    let mut check = || -> Result<bool> {
+    let mut check = || -> Result<NamedPush> {
         let root = &push_args.project.project_root;
-        let paths = crate::snapshot::export::service_publish_paths(
+        let named = crate::snapshot::export::service_publish_paths(
             root,
             &push_args.project.src_root,
             services,
         )?;
-        let files_unchanged = cached.says_nothing_new(push_args.replace_studio, |project| {
-            snapshot_matches_disk_subset(root, &paths, project)
-        })?;
-        Ok(files_unchanged && held_proof_matches(context, bridge, &cached)?)
+        let others = (cached.paths.iter())
+            .filter(|path| !named.contains(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut same = |paths: &[PathBuf]| {
+            cached.says_nothing_new(push_args.replace_studio, |project| {
+                snapshot_matches_disk_subset(root, paths, project)
+            })
+        };
+        let unchanged = same(&named)?;
+        let all_that_changed = !push_args.replace_studio && !push_args.only_named;
+        let known = unchanged || all_that_changed && same(&others)?;
+        if !known || !held_proof_matches(context, bridge, &cached)? {
+            return Ok(NamedPush::Part);
+        }
+        if !unchanged {
+            return Ok(NamedPush::AllThatChanged);
+        }
+        cached.renew();
+        own_changes::unchanged_answer(context, bridge, services, &cached.left)
+            .map(NamedPush::Unchanged)
     };
     let check = check();
-    let reinsert_baseline = |cached: VerifiedFullPush| {
-        if let Some(runtime) = context.runtime_id.as_deref() {
-            bridge
-                .verified_full_pushes
-                .lock_recover()
-                .insert(runtime.to_string(), cached);
-        }
-    };
-    match check {
-        Ok(true) => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: scoped service push unchanged"),
-            );
-            cached.renew();
-            let answer = own_changes::unchanged_answer(context, bridge, services, &cached.left);
-            reinsert_baseline(cached);
-            answer.map(Some)
-        }
-        Ok(false) => {
-            reinsert_baseline(cached);
-            Ok(None)
-        }
-        Err(error) => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: scoped service pre-check skipped: {error:#}"),
-            );
-            reinsert_baseline(cached);
-            Ok(None)
-        }
+    if let Some(runtime) = context.runtime_id.as_deref() {
+        bridge
+            .verified_full_pushes
+            .lock_recover()
+            .insert(runtime.to_string(), cached);
     }
+    Ok(check.unwrap_or_else(|error| {
+        log_global(
+            5,
+            format_args!("[renium] baseline: scoped service pre-check skipped: {error:#}"),
+        );
+        NamedPush::Part
+    }))
 }
 
 /// A full push whose files match the last verified one answers "unchanged"
@@ -2387,13 +2426,14 @@ fn push_compared_project(
     unheld: &mut Option<String>,
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
-    let whole_project_push = is_whole_project_push(services, &push_args, guard, replace)?;
-    if !whole_project_push
-        && guard.is_none()
-        && let Some(result) = reuse_verified_subset_push(context, bridge, services, &push_args)?
-    {
-        return Ok(result);
-    }
+    let all_services = sync_services();
+    let services = (services, all_services.as_slice());
+    let replaces = (replace, lost);
+    let scope = push_scope((context, bridge), services, &mut push_args, guard, replaces)?;
+    let (services, replace, whole_project_push) = match scope {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(scope) => scope,
+    };
     let verified_candidate = {
         match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
@@ -2644,8 +2684,9 @@ fn push_compared_project(
     };
     let last = synced_files(context, bridge)?;
     let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let aligned =
-        super::studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured)?;
+        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
     let (differences, promoted_services, stores_read) = if replace {
         prepare_replace_push_differences(
             context,
@@ -2695,7 +2736,7 @@ fn push_compared_project(
         && let Some(edits) = super::file_edits::edits_over_studio(
             context,
             bridge,
-            (&compared, &studio, &aligned),
+            [&project, &compared, &studio, &aligned],
             &differences,
             &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),
@@ -2707,6 +2748,7 @@ fn push_compared_project(
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            beside,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2763,6 +2805,7 @@ fn push_compared_project(
         );
         return Ok(Map::from_iter([("ok".to_string(), Value::Bool(true))]));
     }
+    order.extend(beside);
     plan.order.clone_from(&order);
     let pushed_services_for_scope: BTreeSet<String> =
         services_for_snapshot_paths(context, &differences)
@@ -3257,7 +3300,7 @@ fn push_compared_project(
             &mut readback,
         )?;
     }
-    super::studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
+    studio_order::refer_as_sent(&order, &expected_after_push, &mut readback)?;
     log_reconcile_timing("full push readback", phase);
     let phase = Instant::now();
     let values = verify::NewInstanceValues::of(bridge, context.runtime_id.as_deref());

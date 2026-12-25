@@ -406,12 +406,6 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         if creates_source {
             create_directories_tracked(&source_directory, &mut created_directories)?;
         }
-        if args.with.contains(&InitFeature::Git) && !root.join(".git").exists() {
-            run_checked(
-                child_command("git").arg("init").current_dir(&root),
-                "git init",
-            )?;
-        }
         if args.with.contains(&InitFeature::RobloxTs) {
             validate_roblox_ts_project(&root)?;
             let package_manager = project_package_manager(&root)?;
@@ -427,6 +421,15 @@ pub fn run_init(args: InitArgs) -> Result<()> {
                         .unwrap_or("package manager")
                 ),
             )?;
+        }
+        if args.with.contains(&InitFeature::Git) {
+            crate::project::version_control::set_up_git(&crate::cli::args::VcInitArgs {
+                project_root: root.clone(),
+                git_path: "git".to_string(),
+                skip_git: false,
+                remote: None,
+                pretty: false,
+            })?;
         }
         Ok(())
     })();
@@ -4779,5 +4782,24 @@ mod tests {
             upgraded
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_project_made_with_git_merges_its_stores() -> Result<()> {
+        let root = crate::tests::support::temp_dir("init-with-git");
+        let _clean = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        run_init(InitArgs {
+            path: root.clone(),
+            with: vec![InitFeature::Git],
+            preview: false,
+        })?;
+        let attributes = fs::read_to_string(root.join(".gitattributes"))?;
+        assert!(attributes.contains("merge=renium"), "{attributes}");
+        let config = fs::read_to_string(root.join(".git/config"))?;
+        // Git puts the path in quotes itself.
+        assert!(config.contains("--path %P\n"), "{config}");
+        Ok(())
     }
 }

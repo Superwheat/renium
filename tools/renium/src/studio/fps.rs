@@ -345,14 +345,6 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
             action,
         })?,
     )?;
-    let mut worker = background_command()?;
-    worker.args([
-        "fps-worker",
-        "--pid",
-        &pid.to_string(),
-        "--identity",
-        &identity,
-    ]);
     let lock = open_lock(&dir.join("worker.lock"))?;
     let mut started = false;
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -371,9 +363,7 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
         // Also after a worker that was about to end when the request came.
         if !started && lock.try_lock().is_ok() {
             lock.unlock()?;
-            worker
-                .spawn()
-                .context("Could not start Studio FPS control")?;
+            start_worker(pid, &identity, action)?;
             started = true;
         }
         if Instant::now() >= deadline {
@@ -385,8 +375,30 @@ pub(crate) fn command(pid: u32, action: Action) -> Result<Value> {
     }
 }
 
+/// A mode that stays needs a process that outlives this one. For the rest this
+/// one has its helper in Studio's Wine already, which gives Studio its own
+/// frame rate back however this one ends.
+fn start_worker(pid: u32, identity: &str, action: Action) -> Result<()> {
+    if cfg!(target_os = "linux") && action != Action::Unlock {
+        let args = WorkerArgs {
+            pid,
+            identity: identity.to_string(),
+        };
+        std::thread::spawn(move || work(&args, true));
+        return Ok(());
+    }
+    background_command()?
+        .args(["fps-worker", "--pid", &pid.to_string()])
+        .args(["--identity", identity])
+        .spawn()
+        .context("Could not start Studio FPS control")?;
+    Ok(())
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 struct WorkerState {
+    /// Ends with this process, so it leaves a mode that stays to another.
+    passing: bool,
     last_request: String,
     mode: Action,
     last_bytes: Vec<u8>,
@@ -394,8 +406,9 @@ struct WorkerState {
 
 #[cfg(any(not(target_os = "macos"), test))]
 impl WorkerState {
-    fn new() -> Self {
+    fn new(passing: bool) -> Self {
         Self {
+            passing,
             last_request: String::new(),
             mode: Action::Default,
             last_bytes: Vec::new(),
@@ -417,6 +430,9 @@ impl WorkerState {
         let request: Request = serde_json::from_slice(&fs::read(dir.join("request.json"))?)?;
         let mut action = self.mode;
         if request.id != self.last_request {
+            if self.passing && request.action == Action::Unlock {
+                return Ok(true);
+            }
             self.last_request = request.id;
             action = request.action;
             if action != Action::Status {
@@ -466,6 +482,10 @@ impl WorkerState {
 }
 
 pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
+    work(&args, false)
+}
+
+fn work(args: &WorkerArgs, passing: bool) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         anyhow::ensure!(
@@ -494,7 +514,7 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
                 return Ok(());
             }
         };
-        let mut state = WorkerState::new();
+        let mut state = WorkerState::new(passing);
         loop {
             let same = identity(args.pid).as_deref() == Some(args.identity.as_str());
             if state.step_once(&dir, &mut backend, same)? {
@@ -508,7 +528,7 @@ pub(crate) fn run_worker(args: WorkerArgs) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = args;
+        let _ = (args, passing);
         bail!(NOT_ON_MACOS)
     }
 }
@@ -591,7 +611,7 @@ mod tests {
     fn worker_state_machine_handles_unlock_status_default_error_and_idle_exit() {
         let dir = crate::tests::support::temp_dir("fps-worker-sm");
         let mut backend = FakeBackend::new();
-        let mut worker = WorkerState::new();
+        let mut worker = WorkerState::new(false);
 
         write_req(&dir, "r1", Action::Status);
         assert!(worker.step_once(&dir, &mut backend, true).unwrap());
@@ -601,7 +621,7 @@ mod tests {
         assert!(!r1.status.unlocked);
         assert_eq!(backend.calls, vec![Action::Status]);
 
-        let mut worker = WorkerState::new();
+        let mut worker = WorkerState::new(false);
         write_req(&dir, "r2", Action::Unlock);
         assert!(!worker.step_once(&dir, &mut backend, true).unwrap());
         let r2 = read_reply(&dir);
@@ -627,7 +647,7 @@ mod tests {
         let mut expired = FakeBackend::new();
         expired.hook_installed = true;
         expired.unlocked = false;
-        let mut worker = WorkerState::new();
+        let mut worker = WorkerState::new(false);
         write_req(&dir, "r5", Action::Status);
         assert!(worker.step_once(&dir, &mut expired, true).unwrap());
         assert_eq!(expired.calls, vec![Action::Status]);
@@ -636,7 +656,7 @@ mod tests {
 
         let mut failing = FakeBackend::new();
         failing.fail_next = Some("probe refused".into());
-        let mut worker = WorkerState::new();
+        let mut worker = WorkerState::new(false);
         write_req(&dir, "r6", Action::Unlock);
         assert!(worker.step_once(&dir, &mut failing, true).unwrap());
         let r6 = read_reply(&dir);
@@ -656,7 +676,7 @@ mod tests {
     fn a_measured_window_is_unlocked_while_anyone_measures_and_keeps_the_chosen_mode() {
         let dir = crate::tests::support::temp_dir("fps-worker-lift");
         let mut backend = FakeBackend::new();
-        let mut worker = WorkerState::new();
+        let mut worker = WorkerState::new(false);
         let hold = || {
             let lock = open_lock(&dir.join(LIFT_LOCK)).unwrap();
             lock.lock_shared().unwrap();
@@ -692,6 +712,11 @@ mod tests {
             step(None) == says(false, "default", true)
         });
         assert!(ended);
+
+        write_req(&dir, "r11", Action::Unlock);
+        let mut passing = WorkerState::new(true);
+        assert!(passing.step_once(&dir, &mut backend, true).unwrap());
+        assert!(!backend.unlocked);
 
         let _ = fs::remove_dir_all(&dir);
     }

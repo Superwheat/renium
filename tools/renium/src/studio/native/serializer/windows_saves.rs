@@ -234,7 +234,7 @@ pub(crate) fn separate_saves(
         anyhow::ensure!(
             read_u32(&answer, PARAM_STATUS)? == 1,
             "{}",
-            String::from_utf8_lossy(&answer[PARAM_ERROR..PARAM_CLOSED]).trim_end_matches('\0')
+            refusal(&answer[PARAM_ERROR..PARAM_CLOSED])
         );
         Ok(())
     })

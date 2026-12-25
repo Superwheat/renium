@@ -16,6 +16,7 @@ pub(super) fn from_report(
             | NativeOperation::StudioActions
             | NativeOperation::Input
             | NativeOperation::ViewportCapture
+            | NativeOperation::MemoryAreas
     ) {
         return Ok(None);
     }
@@ -76,9 +77,9 @@ mod tests {
                 Some(value)
             );
         }
-        assert_eq!(
-            from_report(NativeOperation::Input, &serde_json::Value::Null).unwrap(),
-            None
-        );
+        for operation in [NativeOperation::Input, NativeOperation::MemoryAreas] {
+            let abi = from_report(operation, &serde_json::Value::Null).unwrap();
+            assert_eq!(abi, None, "{operation:?}");
+        }
     }
 }

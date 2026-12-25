@@ -398,6 +398,18 @@ during(function()
 		["return workspace:GetServerTimeNow() // 60"] = "return serverTimeNow(workspace) // 60",
 		['local t = game:GetService("Workspace"):GetServerTimeNow()'] = 'local t = serverTimeNow(game:GetService("Workspace"))',
 		["f(game.Workspace:GetServerTimeNow())"] = "f(serverTimeNow(game.Workspace))",
+		["function Clock:GetServerTimeNow() end"] = "function Clock:GetServerTimeNow() end",
+		['Remotes:WaitForChild("Coins"):FireClient(player, 5)'] = 'fireClient(Remotes:WaitForChild("Coins"), player, 5)',
+		["Net.Coins:FireClient(player)"] = "fireClient(Net.Coins, player)",
+		['game:GetService("ReplicatedStorage"):WaitForChild("Net"):FireClient(player)'] = 'fireClient(game:GetService("ReplicatedStorage"):WaitForChild("Net"), player)',
+		['game:GetService("ReplicatedStorage").Net.Coins:FireClient(player)'] = 'fireClient(game:GetService("ReplicatedStorage").Net.Coins, player)',
+		['Net["Coins"]:FireClient(player)'] = 'Net["Coins"]:FireClient(player)',
+		["function Net:FireClient(player, ...)"] = "function Net:FireClient(player, ...)",
+		["stats.Parent = player\nstats.Name = 'x'"] = "stats.Parent = bodyOf(player, stats)\nstats.Name = 'x'",
+		["self.gui.Parent = nil"] = "self.gui.Parent = bodyOf(nil, self.gui)",
+		["a.Parent = player:FindFirstChild('x')"] = "a.Parent = player:FindFirstChild('x')",
+		["a.Parent = if b then c else d"] = "a.Parent = if b then c else d",
+		["if a.Parent == player then return end"] = "if a.Parent == player then return end",
 	} do
 		assert(spelled(given) == wanted, spelled(given))
 	end
@@ -476,5 +488,27 @@ during(function()
 	local carl = a.join("Carl")
 	a.close()
 	assert(closed and carl.Parent == nil and a.gone, "a server that closes runs BindToClose")
+end)
+
+-- What a game puts into a player is there, and stays the instance it was.
+during(function()
+	local new = roblox.Instance.new
+	Instance.new = new
+	local a = cloud()()
+	local ann = a.join("Ann", 1)
+	a.require(function(env)
+		local stats = env.Instance.new("Folder")
+		stats.Name = "leaderstats"
+		stats.Parent = env.bodyOf(ann, stats)
+		local coins = env.Instance.new("IntValue", ann)
+		coins.Name = "Coins"
+		assert(ann.leaderstats == stats and ann:FindFirstChild("Coins") == coins and typeof(coins) == "Instance")
+		assert(env.bodyOf(ann, {}) == ann, "a table of the game keeps the player")
+		env.fireClient(new("RemoteEvent"), ann, 5)
+		local sent = nil
+		env.fireClient({ FireClient = function(_, player) sent = player end }, ann)
+		assert(sent == ann, "the game's own way to send still runs")
+		return true
+	end)
 end)
 print("Edit chunks run several servers that share memory stores and messages")

@@ -506,6 +506,76 @@ pub(super) fn instance_index(
     }
 }
 
+/// The scripts, by service and file, that the rest of a collection's files
+/// stood for before a removal: it can give scripts of the same name the file
+/// names of others.
+pub(super) type StoodFor = HashMap<String, HashMap<String, String>>;
+
+/// The script of the file at `path`, with its index.
+pub(super) fn script_of(
+    document: &SettingsBytecode,
+    (service, src_root): (&str, &Path),
+    path: &Path,
+    children: &[Vec<usize>],
+    stems: &mut HashMap<String, EditorChildStemCache>,
+    stood_for: &StoodFor,
+) -> Option<(usize, EditorSourceTarget)> {
+    let known = stood_for
+        .get(service)
+        .and_then(|ids| ids.get(&path_key(path)));
+    let Some(id) = known else {
+        return editor_source_index_with_cache(
+            document,
+            service,
+            &src_root.join(service),
+            path,
+            children,
+            stems.entry(service.to_string()).or_default(),
+        );
+    };
+    let index = document_instance_index_by_settings_id(document, id)?;
+    let mut paths = build_editor_instance_paths_for_indices(document, service, &[index]);
+    let place = paths.remove(&index)?;
+    let target = EditorSourceTarget {
+        service: service.to_string(),
+        settings_id: Some(id.clone()),
+        path_segments: place.path_segments,
+        path_ordinals: place.path_ordinals,
+        class_name: document.instances[index].class_name.clone(),
+    };
+    Some((index, target))
+}
+
+/// Before the script at `index` is removed: notes the scripts of the files
+/// that `following` still has, where others share its name.
+pub(super) fn note_stood_for(
+    stood_for: &mut StoodFor,
+    document: &SettingsBytecode,
+    (service, src_root): (&str, &Path),
+    index: usize,
+    children: &[Vec<usize>],
+    stems: &mut HashMap<String, EditorChildStemCache>,
+    following: &[InspectedPath],
+) {
+    let parent = document.instances[index].parent_index;
+    if stood_for.contains_key(service)
+        || parent.is_none_or(|parent| stems_are_names(document, &children[parent]))
+    {
+        return;
+    }
+    let of_service =
+        |path: &Path| service_from_changed_path(src_root, path).as_deref() == Some(service);
+    let ids = (following.iter())
+        .filter(|(path, ..)| of_service(path))
+        .filter_map(|(path, ..)| {
+            let place = (service, src_root);
+            let found = script_of(document, place, path, children, stems, stood_for);
+            Some((path_key(path), found?.1.settings_id?))
+        })
+        .collect();
+    stood_for.insert(service.to_string(), ids);
+}
+
 /// `editor_instance_descriptor_for_known_path`, which reads the instances
 /// that share the name and parent of the one at `index` from `children`, the
 /// document's children by parent, in place of a pass over the store.
@@ -617,6 +687,7 @@ pub(super) struct DeletedScriptRun<'a> {
     pub(super) referrers: &'a mut HashMap<String, StoreReferrers>,
     pub(super) indexes: &'a mut HashMap<String, EditorDocumentIndex>,
     pub(super) stems: &'a mut HashMap<String, EditorChildStemCache>,
+    pub(super) stood_for: &'a StoodFor,
     pub(super) seen_paths: &'a mut HashSet<String>,
     pub(super) changed_services: &'a mut EditorChangedServices,
     pub(super) retired_ids: &'a mut HashMap<String, HashSet<String>>,
@@ -686,13 +757,13 @@ impl DeletedScriptRun<'_> {
         let spec = infer_editor_source_path_spec(self.src_root, self.service, path)
             .filter(|spec| !spec.is_init)?;
         let document = self.documents.get(self.service)?.as_ref()?;
-        let found = editor_source_index_with_cache(
+        let found = script_of(
             document,
-            self.service,
-            &self.src_root.join(self.service),
+            (self.service, self.src_root),
             path,
             &self.indexes.get(self.service)?.children,
-            self.stems.entry(self.service.to_string()).or_default(),
+            self.stems,
+            self.stood_for,
         );
         let path = path.to_path_buf();
         Some(match found {
@@ -1151,6 +1222,40 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             outcome
         });
+    }
+
+    #[test]
+    fn files_of_scripts_of_one_name_stay_theirs_while_others_of_them_go() {
+        let root = temp_dir("bulk-namesakes");
+        project_file(&root);
+        let mut instances = vec![settings_instance("sss", SERVICE, SERVICE, None)];
+        instances.extend((1..6).map(|at| script(format!("editor:t{at}"), "Main", CLASSES[2], 0)));
+        let service_dir = service_dir(&root);
+        settings_document(instances)
+            .write_file(&service_settings_path(&service_dir))
+            .unwrap();
+        fs::create_dir_all(&service_dir).unwrap();
+        let [first, third, fourth, last] = ["Main", "Main_3", "Main_4", "Main_5"]
+            .map(|name| service_dir.join(format!("{name}.luau")));
+        fs::write(&fourth, "return 4\n").unwrap();
+        for changed in [
+            vec![first.clone(), third.clone(), fourth.clone(), last.clone()],
+            vec![last, fourth, third, first],
+        ] {
+            let changes = collect(&root, &changed, false).unwrap();
+            let gone = changes.instance_changes.iter().flat_map(|change| {
+                assert_eq!(change.mode, "deleteInstances");
+                change.instances.iter().map(|row| row.settings_id.as_str())
+            });
+            assert_eq!(
+                gone.collect::<BTreeSet<_>>(),
+                BTreeSet::from(["editor:t1", "editor:t3", "editor:t5"])
+            );
+            let sent = changes.source_changes.iter();
+            let sent = sent.map(|change| change.settings_id.as_deref());
+            assert_eq!(sent.collect::<Vec<_>>(), [Some("editor:t4")]);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn with_reference(
