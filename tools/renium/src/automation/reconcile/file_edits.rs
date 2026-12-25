@@ -19,7 +19,7 @@ pub(super) struct MergedEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     unsent: Vec<PathBuf>,
-    own: HashSet<PathBuf>,
+    own: BTreeMap<PathBuf, String>,
     undecided: Vec<PathBuf>,
     /// Edits of files that an `only_named` push does not name.
     unnamed: Vec<PathBuf>,
@@ -360,7 +360,8 @@ pub(super) fn edits_over_studio(
     .filter(|path| !as_here(path) && !left.changed.contains(*path))
     .filter(|path| !undecided.contains(path) && !unnamed.contains(path))
     .cloned()
-    .collect::<HashSet<_>>();
+    .collect();
+    let own = own_changes(project, &merged, &own)?;
     let unsent = (removed_here.chain(&kept))
         .chain(&left.changed)
         .cloned()
@@ -401,13 +402,13 @@ impl FileEdits {
 
 impl MergedEdits {
     fn push(
-        self,
+        mut self,
         context: &BoundContext,
         bridge: &BridgeServer,
         mut push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<Held>)> {
-        let mut own = own_changes(push.project, &self.merged, &self.own)?;
+        let mut own = std::mem::take(&mut self.own);
         own.extend(std::mem::take(&mut push.left.told));
         let paths = push.stage.publish_paths().to_vec();
         let links = (self.changes.editor.iter())

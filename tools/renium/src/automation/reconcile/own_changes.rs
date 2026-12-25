@@ -3,6 +3,7 @@
 
 use super::unlike_rows::instances_apart;
 use super::*;
+use crate::rbx::encode::COLLISION_HULL_PROPERTY;
 use crate::settings::equivalence::{is_as_new, reconciliation_property_is_metadata};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::sha256_hex;
@@ -145,18 +146,20 @@ fn told_by(
         let moved_to = (place.flatten().zip(parent))
             .filter(|([was, _], [now, _])| was != now)
             .map(|(_, [_, name])| name);
-        if moved_to.is_none()
-            && old.as_ref().is_some_and(|old| {
-                old.name == instance.name && instance_values_equal(None, old, &instance)
-            })
-        {
+        let stands = moved_to.is_none()
+            && (old.as_ref()).is_some_and(|old| {
+                (&old.name, &old.class_name) == (&instance.name, &instance.class_name)
+            });
+        if stands && (old.as_ref()).is_some_and(|old| instance_values_equal(None, old, &instance)) {
             continue;
         }
         let fields = |instance: &SettingsBytecodeInstance| {
             let values = [&instance.properties, &instance.attributes];
+            // The engine makes a hull anew at the fidelity, which Studio gives.
             let own = |(name, value): &(&String, &Value)| {
                 !reconciliation_property_is_metadata(name, value)
                     && !reconciliation_property_is_derived(name)
+                    && *name != COLLISION_HULL_PROPERTY
             };
             values.map(|values| {
                 let values = values.iter().filter(own);
@@ -178,7 +181,10 @@ fn told_by(
             set.chain(gone).collect::<BTreeMap<_, _>>()
         };
         let (name, class) = (&instance.name, &instance.class_name);
-        changes.push(json!([name, class, differs(0), differs(1), moved_to]).to_string());
+        let [properties, attributes] = [0, 1].map(differs);
+        if !(stands && properties.is_empty() && attributes.is_empty()) {
+            changes.push(json!([name, class, properties, attributes, moved_to]).to_string());
+        }
     }
     let gone = before.into_values();
     changes.extend(gone.map(|(gone, _)| json!([gone.name, gone.class_name]).to_string()));
@@ -248,6 +254,10 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
         SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
     };
     let icon = json!({ "_type": "Content", "value": "" });
+    let hull = |fidelity: u8| {
+        let hull = [&b"CSGPHS\x08\0\0\0"[..], &[fidelity, 0]].concat();
+        json!({ "PhysicalConfigData": { "_type": "SharedString", "base64": base64::encode(hull) } })
+    };
     let link = |id: &str| json!({ "_type": "Ref", "settingsId": id, "pathSegments": ["Workspace", "Gone"] });
     for (class, files, studio, differs) in [
         (
@@ -269,6 +279,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             true,
         ),
         ("Part", json!({ "Transparency": 0.7 }), json!({}), true),
+        ("MeshPart", hull(2), hull(1), false),
         (
             "ObjectValue",
             json!({}),
