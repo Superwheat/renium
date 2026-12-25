@@ -162,6 +162,34 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let _answers = respond(WebSocket::from_raw_socket(peer, client, None), json!({}));
     ask().unwrap();
     assert!(bridge.silent_since.lock().unwrap().is_empty());
+
+    let killed = "killed";
+    drop(connect(&bridge, 0, edit_info(killed, 22)));
+    let mut ended = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    ended.wait().unwrap();
+    for connection in bridge.channels[0].sockets.lock().unwrap().values_mut() {
+        if connection.bridge_info.runtime_id == killed {
+            connection.studio_pid = Some(ended.id());
+        }
+    }
+    let asked = Instant::now();
+    for _ in 0..2 {
+        let error = bridge
+            .call_for_runtime_with_timeout(
+                "getStudioState",
+                json!({}),
+                BridgeTarget::Edit,
+                killed,
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("`rbx ro`"), "{error:#}");
+    }
+    assert!(asked.elapsed() < Duration::from_secs(2));
     assert!(
         silent_text(BRIDGE_ROLE_PLAY_CLIENT, None, Duration::from_secs(9))
             .contains("`rbx play -r`")

@@ -233,7 +233,7 @@ fn classify_failure(error: &anyhow::Error) -> automation::Failure {
         || lower.contains("no connected")
         || lower.contains("no plugin bridge")
         || lower.contains("pinned studio runtime disconnected")
-        || lower.starts_with("the pinned studio runtime ended:")
+        || message.contains(crate::studio::bridge::ENDED)
     {
         return automation::Failure::new("no_studio", message, false, "studios");
     }
