@@ -1091,9 +1091,22 @@ impl<'a> EditorTransaction<'a> {
                     .map(|group| &group.service)
             })
             .collect::<BTreeSet<_>>();
+        // The binary creates what these name, with its text.
+        let added = |service: &str, path: &[String], ordinals: &[usize]| {
+            binary_import.is_some_and(|import| {
+                !import.imports_service(service) && import.imports_path(service, path, ordinals)
+            })
+        };
         let source_changes = changes
             .source_changes
             .iter()
+            .filter(|change| {
+                !added(
+                    &change.service,
+                    &change.path_segments,
+                    &change.path_ordinals,
+                )
+            })
             .map(|change| {
                 json!({
                     "service": &change.service,
@@ -1204,7 +1217,7 @@ impl<'a> EditorTransaction<'a> {
                 }
             }
         }
-        let has_instance_changes = changes_instances(&changes.instance_changes);
+        let has_instance_changes = changes_instances(&changes.instance_changes, binary_import);
         let destructive_services = changes
             .instance_changes
             .iter()
@@ -2838,13 +2851,17 @@ where
     )
 }
 
-/// Whether a change set creates, moves or removes an instance. An upsert
+/// Whether a change set creates, moves or removes an instance beside those an
+/// import brings, which a rollback takes out again by themselves. An upsert
 /// entry that only anchors a lookup does none of that, so values pushed to
 /// instances in place need no structural rollback snapshot of the branches
 /// that hold them. The values they held are then read by path before the
 /// anchors are resolved, which finds the same instances only where each
 /// anchor stands in Studio at the place the files give it.
-pub(crate) fn changes_instances(changes: &[super::types::EditorInstanceChange]) -> bool {
+pub(crate) fn changes_instances(
+    changes: &[super::types::EditorInstanceChange],
+    import: Option<&EditorBinaryImport>,
+) -> bool {
     let in_place = |instance: &super::types::EditorInstanceDescriptor| {
         let ordinal = |ordinals: &[usize], at: usize| ordinals.get(at).copied().unwrap_or(1);
         // An identity of Studio's capture names its instance whatever the
@@ -2864,7 +2881,16 @@ pub(crate) fn changes_instances(changes: &[super::types::EditorInstanceChange]) 
     changes.iter().any(|change| {
         change.mode != "upsertInstances"
             || change.allow_deletes
-            || !change.instances.iter().all(in_place)
+            || !change.instances.iter().all(|instance| {
+                in_place(instance)
+                    || import.is_some_and(|import| {
+                        import.imports_path(
+                            &change.service,
+                            &instance.path_segments,
+                            &instance.path_ordinals,
+                        )
+                    })
+            })
     })
 }
 
@@ -10639,27 +10665,75 @@ mod sync_tests {
                 preserve_instances: Vec::new(),
             }]
         };
-        assert!(!changes_instances(&upsert(anchor())));
+        assert!(!changes_instances(&upsert(anchor()), None));
         // Studio lists the namesakes in another order: the value read by
         // path before the push would be another instance's.
         let mut reordered = anchor();
         reordered.previous_path_ordinals = vec![1, 1];
-        assert!(changes_instances(&upsert(reordered)));
+        assert!(changes_instances(&upsert(reordered), None));
         let mut created = anchor();
         created.anchor_only = false;
-        assert!(changes_instances(&upsert(created)));
+        assert!(changes_instances(&upsert(created), None));
         let mut unplaced = anchor();
         unplaced.previous_path_segments.clear();
         unplaced.previous_path_ordinals.clear();
-        assert!(!changes_instances(&upsert(unplaced.clone())));
+        assert!(!changes_instances(&upsert(unplaced.clone()), None));
         unplaced.ambiguous_siblings = true;
-        assert!(changes_instances(&upsert(unplaced)));
+        assert!(changes_instances(&upsert(unplaced), None));
         let mut identified = anchor();
         identified.previous_settings_id = Some("debug:0_1".into());
-        assert!(changes_instances(&upsert(identified)));
+        assert!(changes_instances(&upsert(identified), None));
         let mut removal = upsert(anchor());
         removal[0].mode = "deleteInstances".into();
-        assert!(changes_instances(&removal));
+        assert!(changes_instances(&removal, None));
+
+        // What an import adds, a rollback takes out again by itself.
+        let place = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut import = super::sync_tests::replacement_fixture();
+        import.groups[0].additive = true;
+        import.groups[0].service = "Workspace".into();
+        import.groups[0].root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+            path_segments: place(&["Workspace", "Rail", "New"]),
+            path_ordinals: vec![1, 2, 1],
+        }];
+        for (path, ordinals, snapshot) in [
+            (
+                &["Workspace", "Rail", "New", "Script"][..],
+                &[1, 2, 1, 1][..],
+                false,
+            ),
+            (&["Workspace", "Rail", "Other"], &[1, 2, 1], true),
+        ] {
+            let changes = EditorChangeSet {
+                instance_changes: upsert(crate::editor::types::EditorInstanceDescriptor {
+                    path_segments: place(path),
+                    path_ordinals: ordinals.to_vec(),
+                    ..Default::default()
+                }),
+                source_changes: vec![EditorSourceChange {
+                    service: "Workspace".into(),
+                    settings_id: None,
+                    path_segments: place(path),
+                    path_ordinals: ordinals.to_vec(),
+                    class_name: "Script".into(),
+                    source: Some(String::new()),
+                    deleted: false,
+                }],
+                ..Default::default()
+            };
+            let services = vec!["Workspace".to_string()];
+            let sent = EditorTransaction::parameters(&changes, Some(&import), "id", services, None);
+            assert_eq!(sent["hasInstanceChanges"], snapshot, "{path:?}");
+            assert_eq!(
+                sent["sourceChanges"].as_array().unwrap().is_empty(),
+                !snapshot
+            );
+        }
     }
 
     #[test]

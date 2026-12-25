@@ -235,11 +235,15 @@ fn open_with(
     target: &StudioReopenTarget,
     started: impl FnOnce(u32),
 ) -> Result<u32> {
+    let target = StudioReopenTarget {
+        file: target.file.as_deref().map(place_file_path),
+        ..target.clone()
+    };
     let place = match &target.file {
-        Some(file) => json!({ "path": engine_path(&place_file_path(file)) }),
+        Some(file) => json!({ "path": engine_path(file) }),
         None => json!({ "placeId": target.place_id, "universeId": target.game_id }),
     };
-    let session = Session::start(program, plugin, sessions)?;
+    let session = Session::start(program, plugin, sessions, &target)?;
     let opening = thread::spawn({
         let session = session.clone();
         move || session.call("open", place, START_LIMIT)
@@ -471,13 +475,19 @@ fn start(
 }
 
 impl Session {
-    fn start(program: &Path, plugin: &Path, sessions: &Path) -> Result<Self> {
+    fn start(
+        program: &Path,
+        plugin: &Path,
+        sessions: &Path,
+        place: &StudioReopenTarget,
+    ) -> Result<Self> {
         fs::create_dir_all(sessions)?;
         for left in fs::read_dir(sessions)?.flatten() {
-            Self(left.path()).forget_dead();
+            Self(left.path().with_extension("json")).forget_dead();
         }
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
+        fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
         let arguments = [
             "--listen",
@@ -514,20 +524,26 @@ impl Session {
         }
     }
 
-    /// Removes the port file of a program that was killed or failed.
+    /// Names the place, before the program runs and as long as it does.
+    fn place_file(&self) -> PathBuf {
+        self.0.with_extension("place")
+    }
+
+    /// Removes the files of a program that has ended or failed.
     fn forget_dead(&self) {
         let ended = match self.ready() {
             Ok(Some(Ready::Listens { port, .. })) => {
                 TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
             }
-            // Another Renium may be about to read why its start failed.
-            Ok(Some(Ready::Failed { .. })) => fs::metadata(&self.0)
+            // Another Renium may still start it, or read why that failed.
+            Ok(_) => fs::metadata(self.place_file())
                 .and_then(|file| file.modified())
                 .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > START_LIMIT)),
-            _ => false,
+            Err(_) => false,
         };
         if ended {
             let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_file(self.place_file());
         }
     }
 
@@ -629,9 +645,13 @@ impl Session {
             .collect()
     }
 
-    /// The place that is open.
+    /// The place that is open or opens. The one in a window is asked for, since
+    /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
-        named_place(&self.status().ok()?["place"])
+        match fs::read(self.place_file()) {
+            Ok(place) => serde_json::from_slice(&place).ok(),
+            Err(_) => named_place(&self.status().ok()?["place"]),
+        }
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
@@ -688,7 +708,6 @@ mod tests {
                     json!({ "result": {} })
                 }
                 "status" => json!({ "result": {
-                    "place": path,
                     "processes": [
                         { "name": "edit", "pid": 32, "unix_pid": engine },
                         { "name": "server", "pid": 36, "unix_pid": 7 },
@@ -750,9 +769,9 @@ mod tests {
             open_with(&program, &plugin, &sessions, &target(home, file), started)
         };
         let mut told = None;
-        let pid = start(&home, "My Game.rbxl", &mut |pid| told = Some(pid)).unwrap();
-        assert_eq!(told, Some(pid));
-        assert_eq!(vinegar::place_file(pid), Some(place));
+        let mut starts = |pid| told = Some((pid, vinegar::place_file(pid)));
+        let pid = start(&home, "My Game.rbxl", &mut starts).unwrap();
+        assert_eq!(told, Some((pid, Some(place))));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
         assert!(

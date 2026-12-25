@@ -2324,15 +2324,16 @@ mod platform {
             if error.raw_os_error() == Some(87) {
                 return Ok(());
             }
-            bail!("Could not open Studio process {pid} for termination: {error}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { TerminateProcess(handle, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
             unsafe { CloseHandle(handle) };
-            bail!("Could not terminate Studio process {pid}");
+            bail!("Could not end process {pid}: {error}");
         }
         if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
-            bail!("Studio process {pid} is still ending after 30 seconds");
+            bail!("Process {pid} is still ending after 30 seconds");
         }
         unsafe { CloseHandle(handle) };
         Ok(())

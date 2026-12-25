@@ -71,7 +71,6 @@ use crate::automation::reconcile::{LastSync, last_synced_root};
 use crate::studio::native::serializer;
 use crate::system::LockRecover;
 
-#[cfg(not(target_os = "macos"))]
 use super::capture::CaptureUnavailable;
 #[cfg(any(
     not(target_os = "macos"),
@@ -382,6 +381,25 @@ fn begin_editor_binary_export_for_runtime(
     result
 }
 
+/// The groups with what their services hold themselves, and the names of the
+/// fields nothing read.
+fn capture_service_roots(
+    bridge: &BridgeServer,
+    groups: &[EditorBinaryExportGroup],
+) -> Result<Vec<EditorBinaryExportGroup>> {
+    let mut groups = groups.to_vec();
+    capture_native_service_root_properties(bridge, None, &mut groups)?;
+    for group in &mut groups {
+        let read = &group.root_properties;
+        group.unread_root_fields =
+            crate::editor::native_roots::unread_root_fields(&group.service, read)?;
+    }
+    Ok(groups)
+}
+
+/// How long a read of a Studio that is busy may take.
+const NATIVE_READ_LIMIT: Duration = Duration::from_secs(30);
+
 fn capture_native_service_root_properties(
     bridge: &BridgeServer,
     runtime_id: Option<&str>,
@@ -389,11 +407,13 @@ fn capture_native_service_root_properties(
 ) -> Result<()> {
     use crate::editor::native_roots::{capture_properties, decode_service_property, root_fields};
     use crate::studio::bridge::BridgeTarget;
+    use crate::studio::native::field_batch::{NativeField, NativePropertyPath, run_native_fields};
 
-    let fields = (groups.iter())
-        .map(|group| root_fields(&group.service))
-        .collect::<Result<Vec<_>>>()?;
-    if fields.iter().all(|fields| fields.is_empty()) {
+    let mut names = Vec::new();
+    for (target, group) in groups.iter().enumerate() {
+        names.extend((root_fields(&group.service)?.into_iter()).map(|name| (target, name)));
+    }
+    if names.is_empty() {
         return Ok(());
     }
     let started = Instant::now();
@@ -407,52 +427,44 @@ fn capture_native_service_root_properties(
     // Service roots cannot enter SerializeInstancesAsync. Capture these blocked
     // saved settings through existing identity-checked reads, not a second
     // whole-place export. The active export guard still fences outside edits.
-    // macOS queues both the ownership probe and the read on the DataModel;
-    // give saved fields the same load budget as its standalone native probe.
-    let read_timeout = if cfg!(target_os = "macos") {
-        Duration::from_secs(10)
-    } else {
-        Duration::from_secs(2)
+    let read = {
+        let paths = groups.iter().map(|group| NativePropertyPath {
+            segments: &group.target_path,
+            ordinals: &[1],
+        });
+        let fields = names.iter().map(|(target, property)| NativeField {
+            target: *target,
+            class: &groups[*target].service,
+            property,
+            text: None,
+        });
+        let (paths, fields) = (paths.collect::<Vec<_>>(), fields.collect::<Vec<_>>());
+        serializer::NativePropertyBatch::new(pid, &title, &paths, NATIVE_READ_LIMIT)
+            .and_then(|mut batch| run_native_fields(&mut batch, &fields, NATIVE_READ_LIMIT))
     };
-    for (group, fields) in groups.iter_mut().zip(fields) {
-        for name in fields {
-            let read = serializer::optional_native(serializer::read_property(
-                pid,
-                &title,
-                &group.target_path,
-                &[1],
-                &group.service,
-                name,
-                read_timeout,
-            ))
-            .and_then(|text| {
-                text.map(|text| decode_service_property(&group.service, name, &text))
-                    .transpose()
-            });
-            let value = match read {
-                Ok(Some(value)) => value,
-                Err(error) if !capture_properties(&group.service).contains(&name) => {
-                    crate::app::output::log_global(
-                        3,
-                        format_args!(
-                            "[renium] {}.{name} stays as at the last sync: {error:#}",
-                            group.service
-                        ),
-                    );
-                    continue;
-                }
-                Err(error) => return Err(error),
-                Ok(None) => {
-                    crate::app::output::log_global(
-                        3,
-                        format_args!(
-                            "[renium] native service root capture unavailable; its fields stay as at the last sync"
-                        ),
-                    );
-                    return Ok(());
-                }
-            };
-            group.root_properties.insert(name.into(), value);
+    let Some(values) = serializer::optional_native(read)? else {
+        crate::app::output::log_global(
+            3,
+            format_args!(
+                "[renium] native service root capture unavailable; its fields stay as at the last sync"
+            ),
+        );
+        return Ok(());
+    };
+    for ((target, name), value) in names.into_iter().zip(values) {
+        let group = &mut groups[target];
+        match value.and_then(|value| decode_service_property(&group.service, name, &value.text)) {
+            Ok(value) => drop(group.root_properties.insert(name.into(), value)),
+            Err(error) if !capture_properties(&group.service).contains(&name) => {
+                crate::app::output::log_global(
+                    3,
+                    format_args!(
+                        "[renium] {}.{name} stays as at the last sync: {error:#}",
+                        group.service
+                    ),
+                );
+            }
+            Err(error) => return Err(error),
         }
     }
     log_timing("native service root capture", started);
@@ -3494,6 +3506,8 @@ fn editor_binary_export_parts_once<'a>(
         .cloned()
         .collect::<HashSet<_>>();
     let native_binary_batches = OnceLock::<Result<Arc<NativeBinaryBatches>, String>>::new();
+    let captured_roots =
+        OnceLock::<Result<Vec<EditorBinaryExportGroup>, Arc<anyhow::Error>>>::new();
     let finish_dependencies = NativeServiceFinishDependencies {
         bridge,
         export_id,
@@ -3591,6 +3605,7 @@ fn editor_binary_export_parts_once<'a>(
         let capture_serialized = &capture_serialized;
         let serialization_complete_signal = &serialization_complete_signal;
         let service_groups = &export.groups;
+        let captured_roots = &captured_roots;
         let finish_dependencies = &finish_dependencies;
         run_workers_and_drain(
             worker_count,
@@ -3616,19 +3631,11 @@ fn editor_binary_export_parts_once<'a>(
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
                             let root_capture = (!native_capture && !chosen).then(|| {
-                                reference_scope.spawn(move || -> Result<EditorBinaryExportGroup> {
-                                    let mut captured = group.clone();
-                                    capture_native_service_root_properties(
-                                        bridge,
-                                        None,
-                                        std::slice::from_mut(&mut captured),
-                                    )?;
-                                    captured.unread_root_fields =
-                                        crate::editor::native_roots::unread_root_fields(
-                                            &captured.service,
-                                            &captured.root_properties,
-                                        )?;
-                                    Ok(captured)
+                                reference_scope.spawn(move || {
+                                    captured_roots.get_or_init(|| {
+                                        capture_service_roots(bridge, service_groups)
+                                            .map_err(Arc::new)
+                                    })
                                 })
                             });
                             let selective_refs = group.instance_count
@@ -3847,8 +3854,15 @@ fn editor_binary_export_parts_once<'a>(
                             let settings_ids = std::mem::take(&mut overlay.settings_ids);
                             let captured_group = root_capture
                                 .map(|task| task.join().expect("native root capture panicked"))
+                                .map(|roots| {
+                                    let roots = roots
+                                        .as_ref()
+                                        .map_err(|error| shared_capture_error(error))?;
+                                    (roots.iter().find(|root| root.service == group.service))
+                                        .context("A service is missing from the root capture")
+                                })
                                 .transpose()?;
-                            let group = captured_group.as_ref().unwrap_or(group);
+                            let group = captured_group.unwrap_or(group);
                             let mut result = finish_native_service_export(
                                 finish_dependencies,
                                 group,
@@ -3974,7 +3988,6 @@ fn editor_binary_export_parts_once<'a>(
     Ok((finish_guard, report))
 }
 
-#[cfg(not(target_os = "macos"))]
 fn shared_capture_error(error: &anyhow::Error) -> anyhow::Error {
     // OnceLock shares the one capture between services. Preserve the typed
     // refusal through worker fanout; never classify decode/identity errors by
@@ -6935,7 +6948,9 @@ fn partition_bulk_patches_by_service(
 ) {
     let structural_services: std::collections::HashSet<&str> = instance_changes
         .iter()
-        .filter(|change| crate::editor::sync::changes_instances(std::slice::from_ref(*change)))
+        .filter(|change| {
+            crate::editor::sync::changes_instances(std::slice::from_ref(*change), None)
+        })
         .map(|change| change.service.as_str())
         .collect();
     patches
@@ -6973,9 +6988,11 @@ fn verify_unreadable_properties(
         property: native_name(&rows[*row].class_name, name),
         text: None,
     });
-    let timeout = Duration::from_secs(3);
-    let values = NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), timeout * 10)
-        .and_then(|mut batch| run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), timeout));
+    let values =
+        NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), NATIVE_READ_LIMIT)
+            .and_then(|mut batch| {
+                run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), NATIVE_READ_LIMIT)
+            });
     let values = match values {
         Ok(values) => values,
         Err(error) => {
