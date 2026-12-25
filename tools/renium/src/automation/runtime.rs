@@ -4314,17 +4314,13 @@ fn automation_live_operation_result(
         state
             .live_sync()
             .update_runtime_settings(context.clone(), Arc::clone(bridge), configuration)
-            .map_err(automation_failure)?
+            .map_err(automation_failure)
+            .map_err(restore_failed)?
     } else {
         None
     };
     let refresh_plugin = restored_daemon.is_some() || settings_update.is_some();
     let mut daemon = restored_daemon.or(settings_update).unwrap_or(daemon);
-    if operation == op::LIVE_STATUS
-        && let Some(message) = state.live_sync().restore_failure(context)
-    {
-        daemon["restoreError"] = json!(message);
-    }
     if refresh_plugin {
         plugin = live_plugin_status(context, parameters, bridge, bridge_wait_seconds)?;
     }
@@ -4368,6 +4364,13 @@ fn automation_live_operation_result(
                 daemon.insert("unsettled".to_string(), Value::String(reason));
             }
         }
+    }
+    if operation == op::LIVE_STATUS
+        && let Some(message) = state.live_sync().restore_failure(context)
+    {
+        daemon["error"] = json!(format!(
+            "Live Sync is off, `rbx lon` starts it again: {message}"
+        ));
     }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }

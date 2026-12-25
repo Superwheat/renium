@@ -169,6 +169,7 @@ This is Renium's biggest release yet—over 1,900 commits since 0.7.6—bringing
 - **Faster Linux startup-crash detection.** If Studio crashes while opening a place on Linux, `rbx so` reports it in about 6 seconds instead of over a minute with a dead window left behind.
 - **Suspended Studios detected clearly.** On Linux and macOS, suspended Studios report that `kill -CONT <PID>` resumes them instead of appearing frozen or still starting.
 - **Linux recovery-file status.** `rbx status` no longer intermittently reports a place as closed while Studio writes its recovery file.
+- **`rbx lst` says why Live Sync went off.** Where it could not go on after a change of the project file or a restart, `rbx lst` keeps naming the reason until `rbx lon`.
 - **`rbx lof` works while Studio is closed.** Live Sync can now be switched off without Studio open instead of turning back on with the place.
 - **Linux Wine hang detection and reset.** When Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` restarts Wine automatically.
 - **Port-reuse safety.** Another program using the same port number for an outbound connection no longer stops Renium from recognizing Studio.
