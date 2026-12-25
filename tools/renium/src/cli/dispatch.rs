@@ -131,7 +131,13 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::ScriptEdit(args) => {
             crate::automation::script_edit::script_edit_command(args, project)
         }
-        Commands::StartStopPlay(args) => start_stop_play_command(args),
+        Commands::StartStopPlay(args) => {
+            let ends = args.stop && !args.restart;
+            start_stop_play_command(args).or_else(|error| match ends {
+                true => crate::automation::presence::end_tests_left(None, error),
+                false => Err(error),
+            })
+        }
         Commands::Test(args) => match &args.offline {
             Some(asked) => crate::project::unit_tests::run(asked, project),
             None => start_stop_play_command(args.into_play_args()),
@@ -151,7 +157,6 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Setup(args) => setup_command(args),
         Commands::Mcp(args) => crate::app::mcp::run(args),
         Commands::Do(args) => crate::app::mcp::run_checks(args),
-        Commands::McpWorker => crate::app::mcp::run_worker(),
         Commands::StudioChangeState(args) => studio_change_state_command(args, project),
         Commands::LiveStart(args) => {
             studio_change_state_operation_command(args, op::LIVE_START, project)

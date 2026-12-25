@@ -623,13 +623,7 @@ fn try_verify_terrain_grids_after_import(
             .get("PhysicsGrid")
             .map(decode_terrain_grid_value)
             .transpose()?;
-        let mut terrain = access::prepare_terrain(
-            pid,
-            &title,
-            &row.path_segments,
-            &ordinals,
-            std::time::Duration::from_secs(3),
-        )?;
+        let mut terrain = access::prepare_terrain(pid, &title, &row.path_segments, &ordinals)?;
         let _ = terrain.write("renium-verify-terrain", None, None)?;
         let (smooth_ok, physics_ok) = terrain_fingerprint_matches(
             &terrain.fingerprint(),

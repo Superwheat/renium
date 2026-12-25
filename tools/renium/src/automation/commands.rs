@@ -20,6 +20,7 @@ use crate::system::captures::is_image_file_name;
 use crate::system::files::place_file_path;
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(10);
+const CONNECTION_POLL: Duration = Duration::from_millis(50);
 
 /// After a launch (or the reuse of an open Studio), waits until that process
 /// is connected as an Edit client or gives up, so the next command finds a
@@ -46,6 +47,7 @@ pub(crate) fn wait_for_launched_studio(
     };
     let deadline = started + Duration::from_secs_f64(wait);
     let mut delay = Duration::from_millis(250);
+    let mut next_look = started;
     let mut empty_probes = 0;
     let answers = (result["alreadyOpen"] == true).then_some(pid);
     let mut log = None;
@@ -68,6 +70,10 @@ pub(crate) fn wait_for_launched_studio(
                 json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0),
             );
             return Ok(());
+        }
+        if Instant::now() < next_look {
+            thread::sleep(CONNECTION_POLL);
+            continue;
         }
         let diagnosis = crate::studio::diagnosis::diagnose_pid(&clients, pid);
         let verdict = diagnosis["verdict"].as_str().unwrap_or_default();
@@ -110,15 +116,21 @@ pub(crate) fn wait_for_launched_studio(
         if crate::studio::diagnosis::is_signed_out(&diagnosis) {
             bail!("{verdict}");
         }
-        if Instant::now() >= deadline {
-            bail!("Studio (pid {pid}) has not connected within {wait:.0}s. {verdict}");
+        // One that opened its place before connects within seconds or not at all.
+        let settled = answers.is_some()
+            && started.elapsed().as_secs_f64() >= wait_seconds
+            && !crate::studio::diagnosis::is_starting(&diagnosis)
+            && crate::studio::diagnosis::has_opened_its_place(pid);
+        if settled || Instant::now() >= deadline {
+            let waited = started.elapsed().as_secs_f64();
+            bail!("Studio (pid {pid}) has not connected within {waited:.0}s. {verdict}");
         }
         note.tell(|| {
             format!(
                 "Waiting up to {wait:.0} s for Studio (pid {pid}) to open the place and connect"
             )
         });
-        thread::sleep(delay);
+        next_look = Instant::now() + delay;
         delay = (delay * 2).min(Duration::from_secs(1));
     }
 }
@@ -684,6 +696,10 @@ pub(crate) fn studio_close(args: StudioCloseArgs, project: Option<&Path>) -> Res
         true,
         Some(&args.bridge),
     )
+    .or_else(|error| match args.save || args.pid.is_some() {
+        true => Err(error),
+        false => super::presence::end_tests_left(project, error),
+    })
 }
 
 pub(crate) fn multi_edit(args: MultiEditArgs, project: Option<&Path>) -> Result<()> {

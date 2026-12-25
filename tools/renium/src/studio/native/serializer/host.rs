@@ -34,6 +34,8 @@ use super::{
     NativeInput, PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
 };
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
+use crate::project::workflows::windows_launch;
+use crate::studio::input::Place;
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
 use crate::studio::{audio, fps, sound};
 use crate::system::LockRecover;
@@ -239,6 +241,7 @@ passed_by_value!(
     u16,
     i32,
     i64,
+    Option<u32>,
     Option<i64>,
     Duration,
     NativeInput,

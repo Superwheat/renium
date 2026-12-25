@@ -4,7 +4,7 @@ use crate::studio::native::serializer::functions as native_functions;
 
 pub(super) const PUBLISH_AS_RTTI: &str =
     ".?AV?$BoundFuncDesc@VStudioPublishService@RBX@@$$A6AX_J00_NVVariant@Reflection@2@11@Z$0A@";
-pub(super) const IDENTITY_TIMEOUT_MS: u32 = properties::task_timeout_limit_ms(0);
+pub(super) const IDENTITY_TIMEOUT_MS: u32 = properties::TASK_LIMIT_MS;
 const PUBLISH_TIMEOUT_MS: u32 = 15_000;
 
 struct PublishAsBinding {
@@ -235,11 +235,11 @@ pub(super) fn probe(
     }
     let request = identity_request(memory, studio, layout, model, binding.service, task_context)?;
     let identity_timeout = read_u32(&request, 80)?;
-    for (stage, operation, timeout) in [
-        ("identity", 0, identity_timeout),
-        ("PublishAs", 9, PUBLISH_TIMEOUT_MS),
+    let limit = properties::TASK_LIMIT_MS;
+    for (stage, timeout) in [
+        ("identity", identity_timeout),
+        ("PublishAs", PUBLISH_TIMEOUT_MS),
     ] {
-        let limit = properties::task_timeout_limit_ms(operation);
         anyhow::ensure!(
             (1..=limit).contains(&timeout),
             "StudioPublishService {stage} timeout is {timeout} ms, expected 1 to {limit} ms"
