@@ -1412,6 +1412,9 @@ pub(crate) fn name_without_file_ending(
     name: String,
     service_dir: &Path,
 ) -> Result<String> {
+    if name.is_empty() {
+        bail!("Instance name cannot be empty");
+    }
     if !is_lua_source_class(class_name) || !name.ends_with(".luau") && !name.ends_with(".lua") {
         return Ok(name);
     }
