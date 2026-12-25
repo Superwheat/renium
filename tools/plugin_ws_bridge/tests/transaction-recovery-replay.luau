@@ -87,7 +87,7 @@ do
 	local h = harness(); local s = h.begin("outside-root")
 	local parent = outsideNode(h,"Package",h.realGame:GetService("Workspace"))
 	local root = outsideNode(h,"Manual",parent); parent.children = {root}
-	s.mutated = true; s.placements.before[parent] = {name="Package"}
+	s.mutated = true; s.placements.before[root] = {name="Manual"}
 	s.changeJournal = {{instance=root,currentInstance=root,parent=parent,service="Workspace",structural=true,properties={},attributes={},parentPathSegments={"Workspace","Package"}}}
 	h.r.state.rollback = function() parent.Parent=nil; error("missing",0) end
 	h.advance(240)
