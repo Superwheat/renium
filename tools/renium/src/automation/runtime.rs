@@ -1120,6 +1120,9 @@ const NO_PLACE_FILE: &str = "This place has no file yet: `rbx publish --as PLACE
 fn save_local_studio(studio: &ConnectedStudio, bridge: &BridgeServer) -> Result<()> {
     let _save = crate::app::profile::span("save local Studio");
     let file = studio.target.file.as_deref().context(NO_PLACE_FILE)?;
+    if let Some(session) = crate::studio::headless::of(studio.pid) {
+        return session.save();
+    }
     write_place_file(studio, file, bridge)
 }
 
@@ -1158,7 +1161,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
 #[cfg(not(any(windows, target_os = "macos")))]
 fn write_place_file(_studio: &ConnectedStudio, _file: &Path, _bridge: &BridgeServer) -> Result<()> {
     bail!(
-        "Renium cannot save a place on Linux yet; `rbx pl` brings its edits into the project files and `rbx bep -o Place.rbxl` makes a place file of them"
+        "Renium cannot save from Studio's window on Linux yet; `rbx pl` brings its edits into the project files and `rbx bep -o Place.rbxl` makes a place file of them"
     )
 }
 
@@ -1316,7 +1319,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             save_local_studio(studio, bridge)?;
         }
     }
-    let mut targets: Vec<automation::StudioReopenTarget> = Vec::new();
+    let mut closed: Vec<automation::OpenStudio> = Vec::new();
     let mut left_open = 0usize;
     for studio in studios {
         if studio.local && local_action == "leaveOpen" {
@@ -1326,13 +1329,10 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.local && local_action == "ask" {
             unreachable!("local Studio ask mode is rejected above");
         }
+        let headless = crate::studio::headless::of(studio.pid).is_some();
         if let Err(error) = crate::studio::automation::end_studio(studio.pid) {
-            for target in &targets {
-                let _ = workflows::launch_exact_studio(
-                    target.file.as_deref(),
-                    target.game_id,
-                    target.place_id,
-                );
+            for studio in &closed {
+                let _ = workflows::launch_exact_studio(&studio.target, studio.headless);
             }
             return Err(error);
         }
@@ -1340,11 +1340,14 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         if studio.target.file.is_some()
             || studio.target.game_id.is_some() && studio.target.place_id.is_some()
         {
-            targets.push(studio.target);
+            closed.push(automation::OpenStudio {
+                target: studio.target,
+                headless,
+            });
         }
     }
     Ok(json!({
-        "reopenTargets": targets,
+        "reopenTargets": closed,
         "localPlaces": local_count,
         "leftOpen": left_open,
     }))
@@ -1414,8 +1417,12 @@ fn close_studio_by_pid(
         if studio.local && local_action == Some("saveAndClose") {
             save_local_studio(&studio, bridge)?;
         }
+        let open = automation::OpenStudio {
+            target: studio.target.clone(),
+            headless: crate::studio::headless::of(studio.pid).is_some(),
+        };
         for affected_context in &affected {
-            state.remember_studio_target(affected_context, studio.target.clone());
+            state.remember_studio(affected_context, open.clone());
             state.clear_studio_launch(affected_context);
         }
         let end = crate::app::profile::span("close Studio: end its process");
@@ -1504,7 +1511,11 @@ fn close_studio(
             _ => unreachable!("local close action was validated before stopping Live Sync"),
         }
     }
-    state.remember_studio_target(context, target.clone());
+    let open = automation::OpenStudio {
+        target: target.clone(),
+        headless: crate::studio::headless::of(pid).is_some(),
+    };
+    state.remember_studio(context, open);
     state.clear_studio_launch(context);
     let end = crate::app::profile::span("close Studio: end its process");
     crate::studio::automation::end_studio(pid)?;
@@ -1767,13 +1778,14 @@ fn open_studio_with(
     if parameters.get("check").and_then(Value::as_bool) == Some(true) {
         return check_open_with(context, parameters, state, &clients, lookup);
     }
+    let headless = parameters["headless"] == true;
     let Some((target, reason, from_lookup)) =
         reopen_target_with(context, parameters, state, &clients, lookup)?
     else {
         let project = Path::new(&context.project);
         let _selection =
             crate::app::context::select_automation_for_thread(None, project.to_path_buf(), None);
-        return workflows::launch_studio(None, Some(project));
+        return workflows::launch_studio(None, Some(project), headless, true);
     };
     if let Some(file) = target.file.as_deref() {
         workflows::resolve_studio_file(Some(file), None, false)?;
@@ -1788,14 +1800,19 @@ fn open_studio_with(
         ("--place", Some(file)) => owns_file(context, state, file),
         _ => true,
     };
-    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own)?;
+    let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, headless)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
-        state.remember_studio_target(context, target.clone());
+        let open = automation::OpenStudio {
+            target: target.clone(),
+            headless: crate::studio::headless::has_opened(&result),
+        };
+        state.remember_studio(context, open);
     }
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
-        result["note"] = json!(open_note(parameters, own_place.is_some(), (game, place)));
+        let note = open_note(parameters, own_place.is_some(), (game, place));
+        automation::commands::add_note(&mut result, &note);
     }
     Ok(result)
 }
@@ -1870,6 +1887,7 @@ fn reuse_or_launch(
     state: &automation::State,
     bridge: &BridgeServer,
     own: bool,
+    headless: bool,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
     // One that was just killed counts as connected until its memory is gone.
@@ -1922,7 +1940,7 @@ fn reuse_or_launch(
         starting["target"] = json!(target);
         return Ok(starting);
     }
-    let result = launch_target(&target, bridge)?;
+    let result = launch_target(&target, bridge, headless)?;
     if own {
         state.remember_studio_launch(context, target, result.clone());
     } else {
@@ -1945,7 +1963,11 @@ thread_local! {
 
 /// Launches Studio on the target, after the macOS test windows of a local
 /// place are closed.
-fn launch_target(target: &automation::StudioReopenTarget, bridge: &BridgeServer) -> Result<Value> {
+fn launch_target(
+    target: &automation::StudioReopenTarget,
+    bridge: &BridgeServer,
+    headless: bool,
+) -> Result<Value> {
     #[cfg(test)]
     if let Some(launch) = TEST_LAUNCH.get() {
         return Ok(launch(target));
@@ -1977,8 +1999,7 @@ fn launch_target(target: &automation::StudioReopenTarget, bridge: &BridgeServer)
         })
         .unwrap_or_default();
     #[allow(unused_mut)]
-    let mut result =
-        workflows::launch_exact_studio(target.file.as_deref(), target.game_id, target.place_id)?;
+    let mut result = workflows::launch_exact_studio(target, headless)?;
     #[cfg(target_os = "macos")]
     if !closed_orphans.is_empty() {
         result["closedOrphans"] = json!(closed_orphans);
