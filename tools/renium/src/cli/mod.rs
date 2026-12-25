@@ -1101,7 +1101,11 @@ pub(super) enum Commands {
     MultiEdit(MultiEditArgs),
     #[command(name = "f", alias = "find", about = "Find instances in saved data")]
     Find(FindArgs),
-    #[command(name = "tr", alias = "tree", about = "Show an instance subtree")]
+    #[command(
+        name = "tr",
+        alias = "tree",
+        about = "Show an instance subtree, or the services and what is in them"
+    )]
     Tree(TreeArgs),
     #[command(name = "in", alias = "inspect", about = "Inspect one instance")]
     Inspect(InspectArgs),
@@ -1480,6 +1484,22 @@ pub(super) struct HighLevelTargetArgs {
     pub(super) selector: BytecodeInstanceSelectorArgs,
 }
 
+impl HighLevelTargetArgs {
+    pub(super) fn names_nothing(&self) -> bool {
+        let by = &self.selector;
+        let words = [
+            &self.service_or_target,
+            &self.service,
+            &by.target,
+            &by.settings_id,
+            &by.name,
+            &by.class_name,
+            &by.path_segments_json,
+        ];
+        words.iter().all(|word| word.is_none()) && by.index.is_none()
+    }
+}
+
 /// The fields `rbx f` shows when none are asked for.
 pub(crate) const FIND_DEFAULT_FIELDS: &str = "lookup,ords";
 
@@ -1493,7 +1513,7 @@ pub(super) struct TreeArgs {
     #[command(flatten)]
     pub(super) target: HighLevelTargetArgs,
     #[arg(
-        help = "More targets, each printed after the other",
+        help = "More targets, each printed after the other; without any, every service",
         value_name = "TARGET",
         num_args = 0..
     )]
