@@ -990,6 +990,17 @@ fn chosen_place(cli: &Cli) -> Option<String> {
         .map(|value| studio::target::resolved_place_selector(&value))
 }
 
+/// Reads the class list beside a command that needs it: as soon as its name is
+/// known, and for another of its names once that is read.
+fn load_classes_for(command: &str) {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    if cli::queue::names_classes(command) {
+        LOADED.call_once(|| {
+            std::thread::spawn(rbx_reflection_database::get);
+        });
+    }
+}
+
 fn run_cli_from_args(
     raw_arguments: Vec<std::ffi::OsString>,
     mut session: Option<&mut WorkerSession>,
@@ -999,6 +1010,9 @@ fn run_cli_from_args(
     let words = arguments.iter().skip(1);
     let words = words.map(|word| word.to_string_lossy().into_owned());
     let words = words.collect::<Vec<_>>();
+    if let Some((_, command)) = app::mcp::step_subcommand(&words) {
+        load_classes_for(command);
+    }
     let Some((mut cli, matches)) = parse_cli_args(arguments, session.is_some(), root.is_some())?
     else {
         return Ok(());
@@ -1070,12 +1084,7 @@ fn run_cli_from_args(
     let running = matches.subcommand_name().unwrap_or_default();
     let only_reads = cli::queue::only_looks(running, &words);
     let (alone, names_classes) = (session.is_none(), cli::queue::names_classes(running));
-    if names_classes {
-        static LOADED: std::sync::Once = std::sync::Once::new();
-        LOADED.call_once(|| {
-            std::thread::spawn(rbx_reflection_database::get);
-        });
-    }
+    load_classes_for(running);
     let refreshes = keeps_agent_files
         && session.as_deref_mut().is_none_or(|session| {
             let root = cli.project.clone().or_else(|| std::env::current_dir().ok());
