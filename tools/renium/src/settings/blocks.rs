@@ -1705,14 +1705,13 @@ impl<'a> BlockStore<'a> {
     /// Blocks are opened and decoded in bounded batches so temporary block
     /// buffers and decoded column vectors stay bounded on very large stores.
     pub(crate) fn decode(&self) -> Result<SettingsBytecode> {
-        const DECODE_BLOCKS_AT_ONCE: usize = 4;
         let structure = self.content(self.structure)?;
         #[cfg(test)]
         WHOLE_DECODES.set(WHOLE_DECODES.get() + 1);
         let mut document = self.structure_of(structure)?;
         let mut chunks = self.split(&mut document.instances);
-        for (batch_idx, batch) in chunks.chunks_mut(DECODE_BLOCKS_AT_ONCE).enumerate() {
-            let first_block = batch_idx * DECODE_BLOCKS_AT_ONCE;
+        for (batch_idx, batch) in chunks.chunks_mut(KEPT_BLOCKS).enumerate() {
+            let first_block = batch_idx * KEPT_BLOCKS;
             batch
                 .par_iter_mut()
                 .enumerate()
@@ -5525,6 +5524,9 @@ impl EditedStore {
 /// The blocks a read of consecutive rows decodes at once, in parallel.
 const READ_AHEAD_BLOCKS: usize = 4;
 
+/// `READ_AHEAD_BLOCKS` of a read whose rows stay in memory all the same.
+const KEPT_BLOCKS: usize = 16;
+
 /// A v12 store read for `RetainedRowColumns`, each block decoded whole when
 /// the first of its rows is read, with the next few beside it.
 pub(crate) struct RowBlocks {
@@ -5808,7 +5810,7 @@ impl RowReader {
         let filled = &mut self.filled;
         self.store.read(
             &rows,
-            READ_AHEAD_BLOCKS,
+            KEPT_BLOCKS,
             |_| true,
             |row, values| {
                 let instance = &mut document.instances[row];

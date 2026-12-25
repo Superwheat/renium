@@ -2941,10 +2941,6 @@ pub(crate) fn collect_project_editor_changes(
 /// its document is small and stays cached.
 const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 
-/// The most instances a push of chosen instances reads of one store before
-/// it reads the store whole.
-const MAX_TARGETED_INSTANCES: usize = 16_384;
-
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
@@ -3054,8 +3050,8 @@ fn collect_verified_editor_changes(
 }
 
 /// One store read for the instances `chosen` (see `documents_of_targets`).
-/// `None` where the store holds none of them, where so many instances are
-/// read that the whole store is as well, and for a store of an older version.
+/// `None` where the store holds none of them, where they are all it holds, and
+/// for a store of an older version.
 fn document_of_targets(
     bytes: &[u8],
     chosen: impl Fn(&crate::settings::bytecode::SettingsBytecodeInstance) -> bool + Sync,
@@ -3121,7 +3117,7 @@ fn document_of_targets(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     drop(namesakes);
-    if rows.len() > MAX_TARGETED_INSTANCES || rows.len() == count {
+    if rows.len() == count {
         return Ok(None);
     }
     (document.instances.par_iter_mut())
