@@ -1201,7 +1201,12 @@ pub(crate) fn append_aligned_settings_push_plan(
                         observed_instance
                             .attributes
                             .keys()
-                            .filter(|name| !instance.attributes.contains_key(*name))
+                            .filter(|name| {
+                                !instance.attributes.contains_key(*name)
+                                    && !crate::settings::equivalence::is_engine_managed_attribute(
+                                        name,
+                                    )
+                            })
                             .cloned()
                             .collect(),
                     )
