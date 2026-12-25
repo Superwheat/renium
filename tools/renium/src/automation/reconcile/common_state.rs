@@ -826,7 +826,13 @@ pub(super) fn studio_store_after(held: &[u8], [was, now]: &[Arc<Store>; 2]) -> R
 /// the engine has values of its own.
 pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<String>> {
     let [then, is] = [was.rows()?, now.rows()?];
-    let ids = edited_between([was, now])?;
+    let mut ids = edited_between([was, now])?;
+    let classes = ids.iter().filter_map(|id| is.get(id));
+    let mut classes = classes.map(|instance| instance.class_name.as_str());
+    if let Some(class) = classes.find(|class| matches!(*class, "PackageLink" | "Camera")) {
+        return Ok(Some(class.into()));
+    }
+    ids.retain(|id| then.at.contains_key(id) && is.at.contains_key(id));
     let (stood, stands) = (was.values_of(&ids)?, now.values_of(&ids)?);
     let database = rbx_reflection_database::get()?;
     let is_left = |was: &SettingsBytecodeInstance, now: &SettingsBytecodeInstance| {
@@ -862,16 +868,8 @@ pub(super) fn left_alone_between([was, now]: &[Arc<Store>; 2]) -> Result<Option<
         })
     };
     let left = stands.iter().find(|(id, now)| {
-        let was = stood.get(*id);
-        let alike = |was: &SettingsBytecodeInstance| {
-            was.properties == now.properties && was.attributes == now.attributes
-        };
-        let changed = then.place(id) != is.place(id) || !was.is_some_and(alike);
-        changed
-            && match now.class_name.as_str() {
-                "PackageLink" | "Camera" => true,
-                class => was.is_some_and(|was| was.class_name == class && is_left(was, now)),
-            }
+        let was = &stood[*id];
+        was.class_name == now.class_name && is_left(was, now)
     });
     Ok(left.map(|(_, now)| now.class_name.clone()))
 }
