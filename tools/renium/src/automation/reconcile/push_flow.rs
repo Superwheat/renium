@@ -512,12 +512,12 @@ pub(super) fn capture_scoped_push_baseline(
         && let Some((stores, _)) = super::instance_pull::touched_stores(
             (bridge, runtime),
             &baseline,
-            None,
+            (None, false),
             (&moved.iter().cloned().collect(), &touched, false),
         )?
     {
         let stores = (stores.into_iter())
-            .map(|(path, _, bytes)| (path, SnapshotEntry::File(bytes)))
+            .map(|store| (store.path, SnapshotEntry::File(store.now)))
             .collect::<Vec<_>>();
         baseline.entries.extend(stores);
         return Ok(baseline);
@@ -2800,6 +2800,7 @@ fn push_compared_project(
             &differences,
             &prepared_settings,
             (!keeps_studio_changes, lost, &left),
+            &push_args,
         )?
     {
         let push = super::file_edits::EditsPush {
@@ -3823,7 +3824,7 @@ impl TakenFiles {
 /// A held baseline under a tracking lease, by which Studio tells what Renium
 /// changes meanwhile from every other change.
 pub(crate) struct LeasedBaseline<'a> {
-    held: VerifiedFullPush,
+    followed: FollowedBaseline,
     pub(crate) guard: StudioChangeGuard,
     release: StudioTrackingGuardRelease<'a>,
 }
@@ -3837,21 +3838,22 @@ impl<'a> LeasedBaseline<'a> {
         bridge: &'a BridgeServer,
         args: &PushEditorChangesArgs,
     ) -> Result<Option<Self>> {
-        let Some(held) = take_baseline(context, bridge, &plain_push_input(args)?) else {
+        let input = plain_push_input(args)?;
+        let Some(followed) = take_followed_baseline(context, bridge, &input) else {
             return Ok(None);
         };
         let _span = crate::app::profile::span("held state: lease");
-        match baseline_lease(context, bridge, &held) {
+        match baseline_lease(context, bridge, &followed.held) {
             Ok(Some((guard, release))) => {
                 return Ok(Some(Self {
-                    held,
+                    followed,
                     guard,
                     release,
                 }));
             }
             Ok(None) => {
                 if let Some(runtime) = context.runtime_id.as_deref() {
-                    keep_baseline(bridge, runtime, held, "a change of Studio's own");
+                    followed.keep(bridge, runtime, "a change of Studio's own");
                 }
             }
             Err(error) => baseline_not_kept(&error),
@@ -3870,10 +3872,11 @@ impl<'a> LeasedBaseline<'a> {
         taken: Option<TakenFiles>,
     ) {
         let Self {
-            mut held,
+            mut followed,
             guard,
             mut release,
         } = self;
+        let held = &mut followed.held;
         release.proof = proof.or_else(|| taken.is_none().then(|| held.proof.clone()));
         if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
             return baseline_not_kept(&error);
@@ -3890,11 +3893,32 @@ impl<'a> LeasedBaseline<'a> {
         held.proof = proof;
         held.renew();
         let Some(taken) = taken else {
-            return keep_baseline(bridge, &release.runtime_id, held, "an unchanged place");
+            return followed.keep(bridge, &release.runtime_id, "an unchanged place");
         };
+        let known = VerifiedFullPush {
+            connections: Vec::new(),
+            input: Value::Null,
+            project: std::mem::take(&mut held.project),
+            paths: held.paths.clone(),
+            proof: Value::Null,
+            expires: held.expires,
+            sourcemap: held.sourcemap.take(),
+            pushed_from_pull: held.pushed_from_pull.take(),
+            left: std::mem::take(&mut held.left),
+            relay: None,
+        };
+        let before = followed.files.take();
         let (context, summary) = (context.clone(), summary.clone());
-        let following = std::thread::spawn(move || {
+        followed.files = Some(std::thread::spawn(move || {
             let after = taken.after.recv().ok()?;
+            let syncs = [&taken.before, &after];
+            let files = (Path::new(&context.root), &known.paths[..]);
+            // Read before the next request changes them.
+            let changed = files_after(files, syncs);
+            let mut held = match before {
+                Some(before) => before.join().ok()??,
+                None => known,
+            };
             let is_verified = |path: &Path| {
                 let Some(verified) = &taken.verified else {
                     return true;
@@ -3913,12 +3937,9 @@ impl<'a> LeasedBaseline<'a> {
             held.exchange_left();
             let files = held.project.clone();
             held.exchange_left();
-            let files = baseline_after(
-                files,
-                (Path::new(&context.root), &held.paths),
-                [&taken.before, &after],
-                is_verified,
-            );
+            let within = (Path::new(&context.root), &held.paths[..]);
+            let files = changed
+                .and_then(|changed| baseline_after(files, within, syncs, changed, is_verified));
             let project = files.and_then(|files| held.left.follow(&held.project, files));
             let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
             let (sourcemap, pushed_from_pull) =
@@ -3930,8 +3951,8 @@ impl<'a> LeasedBaseline<'a> {
                 pushed_from_pull,
                 ..held
             })
-        });
-        defer_targeted_baseline(bridge, release.runtime_id.clone(), following);
+        }));
+        followed.keep(bridge, &release.runtime_id, "the change");
     }
 }
 

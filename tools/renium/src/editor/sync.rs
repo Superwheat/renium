@@ -1202,105 +1202,6 @@ impl<'a> EditorTransaction<'a> {
                 })
             })
             .collect::<Vec<_>>();
-        let mut mutation_root_keys = HashSet::new();
-        let mut mutation_root_names = Vec::<(&str, Vec<&str>, Vec<usize>)>::new();
-        let retained_by_native_import = |service: &str, path: &[String], ordinals: &[usize]| {
-            binary_import.is_some_and(|import| import.retains_path(service, path, ordinals))
-        };
-        let mut add_mutation_root = |service: &'c str, path: &'c [String], ordinals: &[usize]| {
-            if path.len() < 2 {
-                return;
-            }
-            let ordinal = ordinals.get(1).copied().unwrap_or(1);
-            if mutation_root_keys.insert((service, path[1].as_str(), ordinal)) {
-                let position = match mutation_root_names
-                    .iter()
-                    .position(|(name, ..)| *name == service)
-                {
-                    Some(position) => position,
-                    None => {
-                        mutation_root_names.push((service, Vec::new(), Vec::new()));
-                        mutation_root_names.len() - 1
-                    }
-                };
-                let (_, names, ordinals) = &mut mutation_root_names[position];
-                names.push(path[1].as_str());
-                ordinals.push(ordinal);
-            }
-        };
-        for change in &changes.source_changes {
-            if retained_by_native_import(
-                &change.service,
-                &change.path_segments,
-                &change.path_ordinals,
-            ) {
-                continue;
-            }
-            add_mutation_root(
-                &change.service,
-                &change.path_segments,
-                &change.path_ordinals,
-            );
-        }
-        for change in &changes.property_changes {
-            if retained_by_native_import(
-                &change.service,
-                &change.path_segments,
-                &change.path_ordinals,
-            ) {
-                continue;
-            }
-            add_mutation_root(
-                &change.service,
-                &change.path_segments,
-                &change.path_ordinals,
-            );
-        }
-        for change in &changes.instance_changes {
-            for instance in &change.instances {
-                if instance.anchor_only
-                    || retained_by_native_import(
-                        &change.service,
-                        &instance.path_segments,
-                        &instance.path_ordinals,
-                    )
-                {
-                    continue;
-                }
-                add_mutation_root(
-                    &change.service,
-                    &instance.path_segments,
-                    &instance.path_ordinals,
-                );
-            }
-        }
-        if let Some(binary_import) = binary_import {
-            for group in &binary_import.groups {
-                for root in &group.root_paths {
-                    if !retained_by_native_import(
-                        &group.service,
-                        &root.path_segments,
-                        &root.path_ordinals,
-                    ) {
-                        add_mutation_root(&group.service, &root.path_segments, &root.path_ordinals);
-                    }
-                }
-                for package_root in &group.package_roots {
-                    let retained = group.retained_roots.iter().any(|root| {
-                        root.payload_omitted
-                            && root.path_segments == package_root.path_segments
-                            && root.path_ordinals == package_root.path_ordinals
-                    });
-                    if !retained {
-                        add_mutation_root(
-                            &group.service,
-                            &package_root.path_segments,
-                            &package_root.path_ordinals,
-                        );
-                    }
-                }
-            }
-        }
         let has_instance_changes = changes_instances(&changes.instance_changes, binary_import);
         let destructive_services = changes
             .instance_changes
@@ -1340,50 +1241,6 @@ impl<'a> EditorTransaction<'a> {
                 }) || property_change_needs_post_native_apply(change)
             })
             .collect::<Vec<_>>();
-        // A descriptor names roots of one service by name and ordinal under it,
-        // at most 1,024 of them so an upload row stays small.
-        let bulk_only_services = changes
-            .bulk_property_patches
-            .iter()
-            .map(|patch| patch.service.as_str())
-            .filter(|service| {
-                !changes
-                    .instance_changes
-                    .iter()
-                    .any(|change| change.service == *service)
-                    && !changes
-                        .source_changes
-                        .iter()
-                        .any(|change| change.service == *service)
-                    && !changes
-                        .property_changes
-                        .iter()
-                        .any(|change| change.service == *service)
-                    && !changes
-                        .deferred_native_rows
-                        .iter()
-                        .any(|change| change.service == *service)
-                    && !binary_import.is_some_and(|import| {
-                        import.groups.iter().any(|group| group.service == *service)
-                    })
-            })
-            .collect::<BTreeSet<_>>();
-        let mutation_roots = mutation_root_names
-            .iter()
-            .flat_map(|(service, names, ordinals)| {
-                names
-                    .chunks(1024)
-                    .zip(ordinals.chunks(1024))
-                    .map(move |(names, ordinals)| {
-                        json!({ "service": service, "names": names, "ordinals": ordinals })
-                    })
-            })
-            .chain(
-                bulk_only_services
-                    .into_iter()
-                    .map(|service| json!({ "service": service, "names": [], "ordinals": [] })),
-            )
-            .collect::<Vec<_>>();
         json!({
             "transactionId": id,
             "services": services,
@@ -1391,7 +1248,6 @@ impl<'a> EditorTransaction<'a> {
             "destructiveServices": destructive_services,
             "sourceChanges": source_changes,
             "propertyChanges": property_changes,
-            "mutationRoots": mutation_roots,
             "mutationPackageTargets": editor_mutation_package_targets(changes, binary_import, |_, _| false),
             "postCommitPropertyChanges": post_commit_property_changes,
             "hasBulkPropertyPatches": !changes.bulk_property_patches.is_empty(),
@@ -1411,7 +1267,6 @@ impl<'a> EditorTransaction<'a> {
             ("sourceChanges", "source"),
             ("propertyChanges", "property"),
             ("postCommitPropertyChanges", "postCommitProperty"),
-            ("mutationRoots", "mutationRoot"),
             ("mutationPackageTargets", "mutationPackageTarget"),
         ] {
             let Some(Value::Array(values)) = object.remove(field) else {
@@ -1547,9 +1402,7 @@ impl<'a> EditorTransaction<'a> {
             let id = &id;
             let lease = bridge.active_request_lease();
             let begin_handle = scope.spawn(move || {
-                let _lease = lease
-                    .map(|lease| bridge.inherit_request_lease(lease))
-                    .transpose()?;
+                let _lease = bridge.inherit_request_lease(lease)?;
                 begin_editor_transaction(bridge, id, parameters)
             });
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
@@ -2540,6 +2393,7 @@ pub(crate) fn push_request_with_reader_setting(
         "srcDir": args.project.src_root,
         "changedPaths": args.changed_paths,
         "changedPathsFiles": args.changed_paths_files,
+        "services": args.services,
         "targetSettingsIds": args.target_settings_ids,
         "exactTargetIds": args.exact_target_ids,
         "previousClassNames": args.previous_class_names,
@@ -2593,9 +2447,9 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
                 _ => true,
             });
     }
-    for service in std::mem::take(&mut args.services) {
-        let known = crate::snapshot::import::synced_service(service.trim());
-        let service = known.as_ref().map_or(service.trim(), |known| known);
+    for asked in &mut args.services {
+        let known = crate::snapshot::import::synced_service(asked.trim());
+        let service = known.as_ref().map_or(asked.trim(), |known| known);
         let within = |key: &str| key.split('/').next() == Some(service);
         let paths = (stores.iter()).filter(|(key, _)| within(key));
         let mut paths = paths.map(|(_, store)| store.clone()).collect::<Vec<_>>();
@@ -2616,6 +2470,7 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
                 args.project.src_root.display()
             );
         }
+        *asked = service.to_owned();
         args.changed_paths.extend(paths);
     }
     Ok(())
@@ -6641,10 +6496,7 @@ fn fetch_live_editor_sources(
             batches
                 .par_iter()
                 .map(|batch| {
-                    let _lease = request_lease
-                        .as_ref()
-                        .map(|lease| bridge.inherit_request_lease(Arc::clone(lease)))
-                        .transpose()?;
+                    let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     fetch_live_source_batch(bridge, changes, batch, transaction_id)
                 })
                 .collect::<Result<Vec<_>>>()
@@ -12131,52 +11983,5 @@ mod named_script_tests {
         let err = handle_bulk_fallback_capture(&summary, Some(&mut tx))
             .expect_err("rollback failure must propagate instead of being discarded");
         assert!(!err.to_string().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod bulk_only_service_tests {
-    use super::*;
-
-    #[test]
-    fn a_service_with_only_a_bulk_patch_gets_no_rollback_snapshot_roots() {
-        let patch = |service: &str| crate::editor::types::EditorBulkPropertyPatch {
-            service: service.into(),
-            strings: Vec::new(),
-            nodes: Vec::new(),
-            columns: Vec::new(),
-            field_count: 1,
-            instance_count: 1,
-            expected_terrain_digest: None,
-            return_old_values: false,
-            package_targets: Vec::new(),
-        };
-        let changes = EditorChangeSet {
-            bulk_property_patches: vec![patch("Workspace"), patch("ServerScriptService")],
-            source_changes: vec![EditorSourceChange {
-                service: "ServerScriptService".into(),
-                settings_id: None,
-                path_segments: vec!["ServerScriptService".into(), "Honk".into()],
-                path_ordinals: Vec::new(),
-                class_name: "Script".into(),
-                source: Some(String::new()),
-                deleted: false,
-            }],
-            ..Default::default()
-        };
-        let parameters = EditorTransaction::parameters(
-            &changes,
-            None,
-            "id",
-            vec!["Workspace".into(), "ServerScriptService".into()],
-            None,
-        );
-        assert_eq!(
-            parameters["mutationRoots"],
-            json!([
-                { "service": "ServerScriptService", "names": ["Honk"], "ordinals": [1] },
-                { "service": "Workspace", "names": [], "ordinals": [] },
-            ])
-        );
     }
 }
