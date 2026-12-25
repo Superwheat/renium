@@ -1723,7 +1723,7 @@ fn prepare_replace_push_differences(
         studio,
         &paths.difference(&told).cloned().collect(),
         prepared_settings,
-        stores_read,
+        (stores_read, true),
         imports_heavy.then_some(&imported),
     )?;
     unchanged_settings.extend(
@@ -5344,6 +5344,57 @@ mod stores_read_tests {
         .unwrap();
         assert!(differences.contains(&store_rel) && imported.is_empty());
         assert!(replaced_in_bulk.contains_key(&store_rel) && replaced.contains_key(&store_rel));
+
+        // An import replaces a service whole. A push beside changes of
+        // Studio's own names each instance that goes.
+        let mut other = desired.clone();
+        other.instances.truncate(3);
+        for (index, instance) in other.instances.iter_mut().enumerate().skip(1) {
+            let unique = json!({"_type": "UniqueId", "value": format!("{:032x}", index + 900)});
+            instance.settings_id = format!("other-{index}");
+            instance.name = format!("Other{index}");
+            instance.properties.insert("UniqueId".into(), unique);
+        }
+        let other = snapshot(&other);
+        for told in [true, false] {
+            let mut prepared = HashMap::new();
+            let differences = HashSet::from([store_rel.clone()]);
+            if told {
+                let copies = (&project, &other);
+                let bulk = &mut HashMap::new();
+                let push = (false, true);
+                prepare_replace_push_differences(
+                    &context,
+                    &root,
+                    copies,
+                    push,
+                    &mut prepared,
+                    bulk,
+                )
+                .unwrap();
+            }
+            let mut changes = MergeChanges {
+                studio: differences,
+                ..Default::default()
+            };
+            let source = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            };
+            let bridge = crate::cli::BridgeConnectionArgs::default_connection();
+            let (plan, _) = crate::automation::reconcile::coordinator::build_reconcile_push_plan(
+                &context,
+                (&project, [&other; 2], &project),
+                &mut changes,
+                (None, false),
+                &mut prepared,
+                &mut PushEditorChangesArgs::new(source, bridge),
+                None,
+            )
+            .unwrap();
+            let gone = plan.instance_deletes.iter().flat_map(|of| &of.instances);
+            assert_eq!(gone.count(), 2, "{told}");
+        }
         let _ = fs::remove_dir_all(&root);
 
         let mut prepared_settings = HashMap::new();
