@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::output::{
     ReportedFailure, automation_token, ensure_luau_api_ok, ensure_plugin_api_ok, log_global,
-    print_json_output, print_json_result,
+    print_json_output, print_json_result, print_tables,
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
@@ -2602,6 +2602,11 @@ fn stand_player_code(target: &str) -> Result<String> {
 local spot = if game:FindFirstChild(names[1]) then game else workspace
 for _, name in names do
     local child = spot:FindFirstChild(name)
+    local base, nth = string.match(name, '^(.+)%[(%d+)%]$')
+    for _, item in if child then {{}} else spot:GetChildren() do
+        nth = if item.Name == base then nth - 1 else nth
+        child = child or if nth == 0 then item else nil
+    end
     if child == nil then
         local last, alike = string.lower(names[#names]), {{}}
         for _, item in workspace:GetDescendants() do
@@ -2762,6 +2767,7 @@ fn compact_play_result(result: &mut Value, named_players: bool) {
     for key in [
         "readySeconds",
         "waitedForStudioMs",
+        "waitedForSavesMs",
         "retriedAfterMs",
         "retryReason",
         "startAttempts",
@@ -6871,7 +6877,11 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
                 .studio_pid_for_selector(BridgeTarget::Edit, None)
                 .ok()
     };
-    let use_simulator = simulated && !args.client && (!play_running || client_is_in_studio());
+    let client_ready =
+        bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
+    // The edited place does not run while a test has windows of its own.
+    let in_edit = !play_running && (args.studio || player.is_none() && !client_ready);
+    let use_simulator = simulated && !args.client && (in_edit || client_is_in_studio());
     if use_simulator {
         let settle_seconds = studio_status
             .as_ref()
@@ -6883,8 +6893,6 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
             thread::sleep(Duration::from_secs_f64(settle_seconds));
         }
     }
-    let client_ready =
-        bridge.channel_count_for_target(BridgeTarget::Client) >= bridge.expected_channel_count();
     let use_studio = args.studio
         || (args.preview.is_some() && !play_running)
         || use_simulator
@@ -6932,6 +6940,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         })),
         Err(refused) if cfg!(windows) || windowless => return Err(refused),
         Err(refused) if in_studio() => {
+            #[cfg(target_os = "linux")]
+            if input_inject::preflight_capture_access().is_ok() {
+                input_inject::bring_back(bridge.studio_pid_for_selector(gui_target, player)?)?;
+            }
             lacks = (shows_client && !args.view.no_ui).then(|| {
                 let own = "Roblox's own menu, chat and player list";
                 (100., format!("{own}: not in the picture, as {refused:#}"))
@@ -7423,7 +7435,7 @@ pub(crate) fn compact_input_result(
             }
         }
         op::INPUT => {
-            // Virtual input is the default method; a null click count means
+            // Virtual input is the default method; a null count or list means
             // no click was sent; a screenshot written where it was asked for
             // is confirmed without repeating the path.
             map.remove("action");
@@ -7431,9 +7443,7 @@ pub(crate) fn compact_input_result(
             if map.get("inputMethod") == Some(&json!("virtual")) {
                 map.remove("inputMethod");
             }
-            if map.get("verifiedClicks") == Some(&Value::Null) {
-                map.remove("verifiedClicks");
-            }
+            map.retain(|_, value| !value.is_null());
             if requested_output.is_some_and(|output| map.get("shot") == Some(output)) {
                 map.insert("shot".to_string(), Value::Bool(true));
             }
@@ -7466,7 +7476,7 @@ pub(crate) fn ui_command(args: UiArgs) -> Result<()> {
     if stored && args.player.is_none() && args.include.is_empty() {
         return stored_ui_command(args);
     }
-    let result = input_command_result(
+    let mut result = input_command_result(
         op::UI,
         json!({
             "player": args.player,
@@ -7483,7 +7493,14 @@ pub(crate) fn ui_command(args: UiArgs) -> Result<()> {
         println!("{}", live_ui_text(&result, &args.include)?);
         return Ok(());
     }
-    print_json_result(&result, false)
+    // A path has the number of its element among its namesakes.
+    if crate::app::output::prints_words() {
+        let items = result["items"].as_array_mut().into_iter().flatten();
+        items
+            .filter_map(Value::as_object_mut)
+            .for_each(|item| drop(item.remove("id")));
+    }
+    print_tables(&result)
 }
 
 pub(crate) fn type_command(args: TypeArgs) -> Result<()> {
@@ -7654,7 +7671,7 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
     if !args.no_review && result["video"] != false {
         recording_review::attach_review(&mut result, &args.review);
     }
-    print_json_output(&result, false)
+    print_tables(&result)
 }
 
 pub(crate) fn list_clients_command(args: ListClientsArgs) -> Result<()> {

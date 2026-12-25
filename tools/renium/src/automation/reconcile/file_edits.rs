@@ -272,11 +272,6 @@ pub(super) fn edits_over_studio(
         last_sync(context, &files, (project, aligned), differences)?
     };
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
-    for path in told {
-        if let Some(store) = baseline.entries.get_mut(path) {
-            super::silence::tell_empty_terrain(store)?;
-        }
-    }
     for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
         match held {
             Some(bytes) => {
@@ -565,10 +560,7 @@ impl MergedEdits {
             .entries
             .retain(|path, _| !changes.editor.contains(path));
         history.note_studio(&changes.editor, [project, &merged])?;
-        summary.insert(
-            "historyId".into(),
-            json!(history.commit(project, &generated)?),
-        );
+        history.commit_push(project, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
             root,

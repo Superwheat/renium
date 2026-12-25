@@ -448,14 +448,20 @@ pub(crate) fn build_service_sourcemap_from_settings_with_files(
     ))
 }
 
-/// Stages the project's sourcemap with the nodes of `services`, whose stores
-/// hold other instances than it names; `false` where the project has none.
+/// Stages the project's sourcemap, or the one staged already, with the nodes
+/// of `services`, whose stores hold other instances than it names; `false`
+/// where the project has none.
 pub(crate) fn stage_restructured_services(
     services: &[(&str, &SettingsBytecode)],
     (project_root, src_dir): (&Path, &Path),
     staged_root: &Path,
 ) -> Result<bool> {
-    let Some(mut root) = load_existing_sourcemap_root(project_root)? else {
+    let staged = load_existing_sourcemap_root(staged_root)?;
+    let Some(mut root) = staged.map_or_else(
+        || load_existing_sourcemap_root(project_root),
+        |staged| Ok(Some(staged)),
+    )?
+    else {
         return Ok(false);
     };
     for (service, document) in services {

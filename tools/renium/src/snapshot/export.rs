@@ -870,6 +870,17 @@ impl ExportProjectStage {
         self.publish_paths = kept;
     }
 
+    /// Publishes these project paths too, which hold `current` now.
+    pub(crate) fn publish_beside(
+        &mut self,
+        paths: Vec<PathBuf>,
+        current: BTreeMap<PathBuf, PublishEntryState>,
+    ) {
+        self.publish_baseline.extend(current);
+        self.publish_paths.extend(paths);
+        normalize_owned_paths(&mut self.publish_paths);
+    }
+
     /// Treats the project's current content at these paths as already
     /// accounted for, after the stage has taken those edits into its copy.
     pub(crate) fn accept_project_changes(
@@ -3181,32 +3192,37 @@ fn stamps_hold(
 }
 
 /// Puts the staged path at `destination` without replacing what is there:
-/// false where something is. A path that cannot move there, on another
-/// volume or as a directory whose path crosses a link, is copied beside
-/// `destination` first, and that copy moved in.
+/// false where something is. A path that cannot move there, as a directory
+/// whose path crosses a link, is copied first, and that copy moved in: from
+/// beside `destination` where that is on another volume.
 fn place_staged(staged: &Path, destination: &Path, movable: bool) -> Result<bool> {
-    use crate::system::files::{move_no_replace, sibling_temp_path};
-    let taken = |error: &std::io::Error| error.kind() == std::io::ErrorKind::AlreadyExists;
-    if movable {
-        match move_no_replace(staged, destination) {
-            Ok(()) => return Ok(true),
-            Err(error) if taken(&error) => return Ok(false),
-            Err(_) => {}
-        }
+    use crate::system::files::{move_no_replace, temp_path_for};
+    use std::io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
+    let copied = |copy: &Path| -> Result<std::io::Result<()>> {
+        let moved = copy_isolated_path(staged, copy).map(|()| move_no_replace(copy, destination));
+        let done = matches!(moved, Ok(Ok(())));
+        let _ = remove_path(if done { staged } else { copy });
+        moved
+    };
+    let fails = |moved: &std::io::Result<()>, unless: &[std::io::ErrorKind]| {
+        (moved.as_ref()).is_err_and(|error| !unless.contains(&error.kind()))
+    };
+    let mut moved = if movable {
+        move_no_replace(staged, destination)
+    } else {
+        Err(Unsupported.into())
+    };
+    if fails(&moved, &[AlreadyExists, CrossesDevices]) {
+        moved = copied(&temp_path_for(destination))?;
     }
-    let copy = sibling_temp_path(destination);
-    let moved = copy_isolated_path(staged, &copy).and_then(|()| {
-        match move_no_replace(&copy, destination) {
-            Err(error) if taken(&error) => Ok(false),
-            outcome => Ok(outcome.map(|()| true)?),
-        }
-    });
-    if !matches!(moved, Ok(true)) {
-        let _ = remove_path(&copy);
-        return moved;
+    if fails(&moved, &[AlreadyExists]) {
+        let temp = temp_path_for(destination);
+        moved = copied(&destination.with_file_name(temp.file_name().unwrap_or_default()))?;
     }
-    let _ = remove_path(staged);
-    Ok(true)
+    match moved {
+        Err(error) if error.kind() == AlreadyExists => Ok(false),
+        moved => Ok(moved.map(|()| true)?),
+    }
 }
 
 fn remove_path(path: &Path) -> std::io::Result<()> {
@@ -3704,9 +3720,15 @@ pub(crate) fn export_snapshots_with_warm_bridge(
         bridge_info_refresh_ms,
         repair_reference_paths,
         purpose,
-        &mut || Ok(()),
+        (&mut |_| Ok(()), &mut || Ok(())),
     )
 }
+
+/// What adds to the stage of an export, and what it checks before it publishes.
+pub(crate) type BeforePublish<'a> = (
+    &'a mut dyn FnMut(&mut ExportProjectStage) -> Result<()>,
+    &'a mut dyn FnMut() -> Result<()>,
+);
 
 /// A pull's export whose publication waits on `before_publish`: an error
 /// from it leaves the project's files as they were.
@@ -3714,7 +3736,7 @@ pub(crate) fn export_pull_checked(
     args: &PullArgs,
     bridge: &BridgeServer,
     bridge_info: &BridgeInfoPayload,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    before_publish: BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     export_snapshots_core(
         args,
@@ -4070,7 +4092,7 @@ fn export_snapshots_core(
     all_channels_connected_to_bridge_info_ms: f64,
     repair_reference_paths: bool,
     purpose: ExportPurpose,
-    before_publish: &mut dyn FnMut() -> Result<()>,
+    (add_to_stage, before_publish): BeforePublish<'_>,
 ) -> Result<PublishedProjectChanges> {
     let ExportPrelude {
         total_started,
@@ -4164,6 +4186,7 @@ fn export_snapshots_core(
         dispatcher_drain_ms,
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
+    add_to_stage(&mut project_stage)?;
     let (mut published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
         &project_root,
@@ -5130,6 +5153,34 @@ mod publication_tests {
             fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
             "return 'edited meanwhile'\n"
         );
+    }
+
+    /// Files and folders reach a folder of the project that lies on another
+    /// volume, and nothing else stays there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_on_another_volume_takes_files_and_folders() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = crate::tests::support::temp_dir("two-volumes");
+        crate::project::version_control::ensure_renium_local_state_ignored(&root).unwrap();
+        let volume = create_unique_directory(Path::new("/dev/shm"), "renium-volume-").unwrap();
+        let device = |path: &Path| fs::metadata(path).unwrap().dev();
+        assert_ne!(device(&root), device(&volume));
+        symlink(&volume, root.join("src")).unwrap();
+        let staged = root.join(".renium/stage/Shared");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("A.luau"), "staged").unwrap();
+        let written = root.join("src/B.luau");
+        for text in ["first", "second"] {
+            crate::system::files::write_utf8_file(&written, text).unwrap();
+        }
+        assert!(place_staged(&staged, &root.join("src/Shared"), false).unwrap());
+        assert_eq!(fs::read(volume.join("B.luau")).unwrap(), b"second");
+        assert_eq!(fs::read(volume.join("Shared/A.luau")).unwrap(), b"staged");
+        assert_eq!(fs::read_dir(&volume).unwrap().count(), 2);
+        assert!(!staged.exists());
+        let _ = fs::remove_dir_all(volume);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6976,11 +7027,11 @@ mod publication_tests {
             let mut stage =
                 ExportProjectStage::create(&fixture.root, Path::new("src"), &["Workspace".into()])
                     .unwrap();
-            stage.order = [(
-                store("ReplicatedStorage"),
-                ["first", "third", "second"].map(String::from).to_vec(),
-            )]
-            .into();
+            let apart = crate::automation::reconcile::Apart {
+                ids: ["first", "third", "second"].map(String::from).to_vec(),
+                namesakes: true,
+            };
+            stage.order = [(store("ReplicatedStorage"), apart)].into();
             let of = |holders: Vec<(&str, usize)>| {
                 let holders = holders.into_iter().map(|(name, at)| holder(name, at));
                 settings_document([vec![workspace.clone()], holders.collect()].concat())

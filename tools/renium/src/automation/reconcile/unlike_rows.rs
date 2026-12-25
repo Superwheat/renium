@@ -575,10 +575,12 @@ fn reindex_references(document: &mut SettingsBytecode) {
 
 /// `studio`, each store of it with the ids of the files' where the two hold
 /// the same instances at the same places (`BlockStore::with_ids_of`), or with
-/// siblings in another order.
+/// siblings in another order, and else with those its instances had when the
+/// two were last `synced`.
 pub(super) fn with_the_files_ids(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
+    synced: impl Fn(&Path) -> Option<Vec<u8>> + Sync,
 ) -> ProjectSnapshot {
     let aligned = |(path, held): (&PathBuf, &SnapshotEntry)| {
         let (SnapshotEntry::File(held), SnapshotEntry::File(files)) =
@@ -589,14 +591,18 @@ pub(super) fn with_the_files_ids(
         if held == files || !is_block_store(held) || !is_block_store(files) {
             return None;
         }
-        let (store, files) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
-        if store.holds_structure_of(&files) {
+        let (store, theirs) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        if store.holds_structure_of(&theirs) {
             return None;
         }
-        let in_place = store.with_ids_of(&files).ok()?;
-        in_place.or_else(|| {
+        let in_place = store.with_ids_of(&theirs).ok()?;
+        let in_another_order = || {
             let service = super::replacement::settings_path_service_name(path)?;
-            with_ids(held, &ids_in_another_order(&files, &store, service).ok()??).ok()
+            with_ids(held, &ids_in_another_order(&theirs, &store, service).ok()??).ok()
+        };
+        in_place.or_else(in_another_order).or_else(|| {
+            let synced = synced(path).filter(|synced| synced != files)?;
+            under_ids_of(&synced, held).ok()?
         })
     };
     let entries = (studio.entries.par_iter())

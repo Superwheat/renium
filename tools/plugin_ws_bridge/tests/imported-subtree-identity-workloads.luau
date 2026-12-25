@@ -25,6 +25,7 @@ local parallel = { newWorkBudget = function() return budget end, newRequestBudge
 local identity = luau.load(slice("local function settingsIdText(", "local function getStateForService(")
 	.. "\nreturn { validate = validatedImportIdentities, prepare = prepareImportedIdentities, remember = rememberImportedIdentities, captured = capturedSettingsId }",
 	{ environment = {
+		BridgeEditorSync = {},
 		BridgeConnection = require("../BridgeConnection.module"),
 		denseArrayLength = denseArrayLength,
 		EncodingService = { Base64Decode = function(_, value) return value end },
@@ -358,6 +359,7 @@ do
 	local mocked = luau.load(slice("local function settingsIdText(", "local function getStateForService(")
 		.. "\nreturn { prepare = prepareImportedIdentities, remember = rememberImportedIdentities }",
 		{ environment = {
+			BridgeEditorSync = {},
 			BridgeConnection = require("../BridgeConnection.module"),
 			BridgeParallel = parallel,
 			typeof = function(value) return if getmetatable(value) == Mock then "Instance" else engineTypeof(value) end,

@@ -34,7 +34,7 @@ s.nativeRootWrites = {{ index = 1, instance = mesh, name = "MeshId", finished = 
 local ok, detail
 h.gate.spawn(function()
 	ok, detail = pcall(h.api.withRequestLease, "owner", false, h.api.getTransactionState,
-		{ transactionId = s.transactionId, nativeRootWrite = 1 })
+		{ transactionId = s.transactionId, loadMeshes = {{ index = 1 }} })
 end)
 assert(asyncThread and h.gate.busy() and s.activeOperations == 1)
 h.changeOwnershipGeneration(9)

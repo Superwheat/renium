@@ -30,7 +30,7 @@ use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
     StudioChangedScripts, apply_editor_delete_with_warm_bridge,
-    apply_editor_property_with_warm_bridge, keeps_out_of_undo,
+    apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
 use crate::project::workflows;
@@ -664,6 +664,20 @@ fn push_counts(summary: &Map<String, Value>) -> Map<String, Value> {
     counts
 }
 
+/// Whether the push that `summary` tells of changed something in Studio, or
+/// still has to.
+pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
+    let others = [
+        "protectedApplied",
+        "protectedPending",
+        "savedFieldsApplied",
+        "supplementalImportPendingWrites",
+        "packageModified",
+    ];
+    !push_counts(summary).is_empty()
+        || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
+}
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -751,10 +765,7 @@ fn compact_push_summary(
         result.insert("verified".into(), Value::Bool(false));
         return result;
     }
-    let changed = !counts.is_empty()
-        || ["protectedApplied", "savedFieldsApplied", "packageModified"]
-            .iter()
-            .any(|key| result.contains_key(*key));
+    let changed = changed_studio(summary);
     let nothing_sent = summary.get("unchanged") == Some(&Value::Bool(true))
         || summary.keys().all(|key| key == "ok")
         || ["instanceQueued", "sourceQueued", "propertyQueued"]
@@ -888,13 +899,13 @@ pub(crate) fn pull_into_files(
     parameters: &Value,
     bridge: &BridgeServer,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    use crate::automation::reconcile::{follow_moved_files, gone_with_their_stores};
+    use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        followed = follow_moved_files(context, bridge, &synced)?;
+        followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
     }
@@ -1453,6 +1464,7 @@ fn close_studio_by_pid(
         drop(end);
         let _retire = crate::app::profile::span("close Studio: retire its runtime");
         bridge.retire_runtime(&studio.runtime_id);
+        sessions::closed(&studio.runtime_id);
         for affected_context in &affected {
             state.clear_context_runtime(affected_context.id);
         }
@@ -1529,6 +1541,7 @@ fn close_studio(
     drop(end);
     let _retire = crate::app::profile::span("close Studio: retire its runtime");
     bridge.retire_runtime(&studio.runtime_id);
+    sessions::closed(&studio.runtime_id);
     state.clear_context_runtime(context.id);
     Ok(json!({ "closed": true, "pid": pid, "reopenTarget": studio.target }))
 }
@@ -2988,6 +3001,27 @@ fn operation_failure(operation: u16, error: anyhow::Error) -> automation::Failur
     failure
 }
 
+/// What a request answers where it fails. Whatever fails once Studio has
+/// closed only follows from that.
+fn failure_with(
+    operation: u16,
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+) -> impl Fn(anyhow::Error) -> automation::Failure + Copy {
+    move |error| {
+        let closed = operation != op::STUDIO_CLOSE
+            && !error.is::<crate::snapshot::export::IncompleteRollback>()
+            && (context.runtime_id.as_deref()).is_some_and(|runtime| bridge.studio_ended(runtime));
+        let error = if closed {
+            log_global(4, format_args!("[renium] Studio closed before: {error:#}"));
+            anyhow::anyhow!(ended_text(BridgeTarget::Edit))
+        } else {
+            error
+        };
+        operation_failure(operation, error)
+    }
+}
+
 fn automation_dispatch_with_retry(
     operation: u16,
     context: &automation::BoundContext,
@@ -3012,6 +3046,7 @@ fn automation_dispatch_with_retry(
         }
         Ok(result)
     };
+    let failed = failure_with(operation, context, bridge);
     let first = automation_dispatch_operation(
         operation,
         context,
@@ -3020,7 +3055,7 @@ fn automation_dispatch_with_retry(
         bridge_wait_seconds,
         reviewed,
     )
-    .map_err(|error| operation_failure(operation, error))
+    .map_err(failed)
     .and_then(check_result);
     match first {
         Err(failure) if automation_retry_is_safe(operation, parameters, &failure) => {
@@ -3039,7 +3074,7 @@ fn automation_dispatch_with_retry(
                 bridge_wait_seconds,
                 reviewed,
             )
-            .map_err(|error| operation_failure(operation, error))
+            .map_err(failed)
             .and_then(check_result)
         }
         result => result,
@@ -3159,7 +3194,14 @@ fn automation_dispatch_managed(
         );
     }
     if operation == op::PUSH_LOST {
-        return push_lost_work(context, state, bridge, bridge_wait_seconds, false);
+        let mut sent = push_lost_work(context, state, bridge, bridge_wait_seconds, false)?;
+        let built = automation::reconcile::built_stores(context, bridge);
+        let unloaded = built.and_then(|stores| load_unsized_meshes(bridge, stores));
+        let unloaded = unloaded.map_err(automation_failure)?;
+        if let (Some(unloaded), Some(sent)) = (unloaded.first(), sent.as_object_mut()) {
+            crate::automation::reconcile::add_note(sent, format!("Not loaded: {unloaded}"));
+        }
+        return Ok(sent);
     }
     if operation == op::STUDIO_SAVE {
         return save_studio(context, parameters, state, bridge, bridge_wait_seconds)
@@ -3292,8 +3334,9 @@ fn automation_dispatch_managed(
     .map(crate::app::context::run_as);
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
     let result = if operation == op::PULL {
+        let failed = failure_with(operation, context, bridge);
         let first = automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-            .map_err(automation_failure);
+            .map_err(failed);
         let pulled = match first {
             Err(failure) if failure.0.rt == 1 => {
                 log_global(
@@ -3304,7 +3347,7 @@ fn automation_dispatch_managed(
                     ),
                 );
                 automation_pull_operation(context, parameters, bridge, bridge_wait_seconds)
-                    .map_err(automation_failure)
+                    .map_err(failed)
             }
             result => result,
         };
@@ -3927,7 +3970,9 @@ fn stop_live_sync_of_closed_studio(
     bridge: &BridgeServer,
 ) -> std::result::Result<Value, automation::Failure> {
     (state.live_sync().set_enabled(context, bridge, false)).map_err(automation_failure)?;
-    let daemon = state.live_sync().stop(context.id);
+    let daemon = state
+        .live_sync()
+        .stop_ended(Path::new(&context.root), bridge);
     let compact = parameters["compact"] != false;
     Ok(merge_live_status(json!({}), daemon, compact))
 }
@@ -7092,6 +7137,20 @@ mod tests {
             .unwrap();
         assert_eq!(failure.c, "no_studio");
         assert!(!failure.m.contains("runtime"), "{}", failure.m);
+
+        let bound = (studios.state)
+            .attach_context_runtime(context, "gate-a".into(), None)
+            .unwrap();
+        let run = || {
+            let (none, bridge) = (json!({}), &studios.bridge);
+            automation_dispatch_with_retry(u16::MAX, &bound, &none, bridge, 0.1, false)
+                .unwrap_err()
+                .0
+                .m
+        };
+        assert!(run().starts_with("Unsupported"), "{}", run());
+        studios.bridge.retire_runtime("gate-a");
+        assert_eq!(run(), ended_text(BridgeTarget::Edit));
         let _ = std::fs::remove_dir_all(&studios.root);
     }
 
