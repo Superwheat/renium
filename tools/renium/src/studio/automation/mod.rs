@@ -4652,13 +4652,17 @@ impl LaunchWatch {
     /// Fails once a window of the test has gone again: the others would wait
     /// for it.
     fn check_windows(&mut self) -> Result<()> {
-        let Some(edit) = self
-            .edit_pid
-            .filter(|_| self.looked.elapsed() > Duration::from_secs(1))
-        else {
+        if self.looked.elapsed() < Duration::from_secs(1) {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        self.look()
+    }
+
+    fn look(&mut self) -> Result<()> {
+        let Some(edit) = self.edit_pid else {
             return Ok(());
         };
-        self.looked = Instant::now();
         let table = test_processes::studio_process_table();
         let tests = test_processes::studio_descendants(&table, edit);
         let tests = tests
@@ -4699,8 +4703,10 @@ fn lost_window(
     edit: u32,
 ) -> Result<()> {
     let runs = |pid| table.iter().any(|process| process.pid == pid);
-    let lost = windows.iter().find(|(pid, _)| !runs(**pid) && runs(edit));
-    let Some((pid, role)) = lost else {
+    let lost = windows.iter().find(|(pid, _)| !runs(**pid));
+    // Without any window left the test has ended, whichever window was first.
+    let Some((pid, role)) = lost.filter(|_| runs(edit) && windows.keys().any(|pid| runs(*pid)))
+    else {
         return Ok(());
     };
     let what = if *role == BRIDGE_ROLE_PLAY_SERVER {
@@ -4743,8 +4749,9 @@ fn launch_status_outcome(
             plan.session_kind()
         ),
         None if begun => bail!(
-            "The {} session ended while it was starting",
-            plan.session_kind()
+            "The {} session ended while it was starting. Run the command again{}.",
+            plan.session_kind(),
+            (plan.players()).map_or("", |_| crate::studio::diagnosis::IF_IT_ENDS_AGAIN)
         ),
         None => Ok(Some(LaunchOutcome::Ignored(
             "Studio returned from the start without opening the test".to_string(),
@@ -4851,8 +4858,14 @@ fn launch_play_session(
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
         let last_status = match &status {
             Ok(status) => {
-                if let Some(outcome) = launch_status_outcome(status, launch, plan, watch.begun)? {
-                    return Ok(outcome);
+                match launch_status_outcome(status, launch, plan, watch.begun) {
+                    Ok(None) => {}
+                    Ok(Some(outcome)) => return Ok(outcome),
+                    Err(error) => {
+                        // Studio ends a test once one of its windows crashed.
+                        watch.look()?;
+                        return Err(error);
+                    }
                 }
                 status.clone()
             }
@@ -8846,6 +8859,7 @@ mod play_state_tests {
             (vec![edit.clone(), server.clone(), player.clone()], None),
             (vec![edit.clone(), server], Some("a player (pid 12)")),
             (vec![edit, player], Some("the test server (pid 11)")),
+            (vec![process(10, 1)], None),
             (vec![], None),
         ] {
             let error = lost_window(&windows, &table, 10).err();
