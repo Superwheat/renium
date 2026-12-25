@@ -199,14 +199,23 @@ fn a_studio_that_answers_nothing_is_named_until_it_answers() {
     let left_open = "left open";
     let _peers = [0, 1].map(|channel| {
         let peer = connect(&bridge, channel, edit_info(left_open, 22));
-        for connection in bridge.channels[channel].sockets.lock().unwrap().values() {
+        for connection in (bridge.channels[channel].sockets.lock().unwrap()).values_mut() {
             let mut socket = connection.io.lock().unwrap();
             if socket.bridge_info.runtime_id == left_open {
                 socket.studio_pid = Some(ended.id());
+                connection.studio_pid = socket.studio_pid;
             }
         }
         peer
     });
+    // A request that still reads from it holds it.
+    let held = (bridge.channels[0].sockets.lock().unwrap().values())
+        .map(|connection| Arc::clone(&connection.io))
+        .collect::<Vec<_>>();
+    let held = held.iter().map(|io| io.lock().unwrap()).collect::<Vec<_>>();
+    let mut listed = bridge.list_bridge_clients().into_iter();
+    assert!(listed.all(|client| client["runtimeId"] != left_open));
+    drop(held);
     (bridge.routing.lock().unwrap().studios).insert(left_open.into(), ended.id());
     let asked = Instant::now();
     let long = bridge.call_for_runtime_with_timeout("getTree", json!({}), target, left_open, None);
