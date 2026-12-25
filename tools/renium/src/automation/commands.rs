@@ -95,11 +95,12 @@ pub(crate) fn wait_for_launched_studio(
             if empty_probes >= 2 {
                 let why = (session.as_ref().and_then(Session::failure)).unwrap_or_else(|| {
                     let again = crate::studio::diagnosis::IF_IT_ENDS_AGAIN;
-                    format!("Run the command again{again}.")
+                    format!("Run the command again{again}")
                 });
+                let why = why.trim_end_matches('.');
                 let log = log.map(|log| format!(" Its log is {}.", log.display()));
                 bail!(
-                    "Studio (pid {pid}) ended before it had opened the place. {why}{}",
+                    "Studio (pid {pid}) ended before it had opened the place. {why}.{}",
                     log.unwrap_or_default()
                 );
             }
