@@ -148,6 +148,7 @@
 - Work that was pushed but not saved before Studio crashed or closed comes back when a command opens the place again. It used to be taken for your own deletion.
 - Live Sync goes on by itself once there is room again on a full disk.
 - Live Sync waits while Git moves files, so `git stash -u` and switching branches lose nothing on either side.
+- With several scripts or folders of one name side by side, such as `Main.luau`, `Main_2.luau` and `Main_3.luau`, deleting or renaming one of the files while Live Sync ran sent later edits of the others to the wrong script, and deleting two at once could delete the wrong one.
 - A ModuleScript named like `Shop.server` or `Shop.client` keeps a file of its own, now `Shop.server_2.luau`. It had the file of a Script named `Shop`, so an edit made that Script in Studio and never reached the module.
 - Notes, pictures and other files of your own in the source folders, symbolic links and empty folders stay when Studio changes something beside them. A pull or Live Sync used to delete them.
 - On Linux Live Sync no longer misses files written into folders made a moment before, or what changes while the system drops file events. Where the system's limit of watched folders is reached, `rbx lst` says so with the command that raises it.
