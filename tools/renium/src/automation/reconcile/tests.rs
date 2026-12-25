@@ -3728,6 +3728,35 @@ fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()
     Ok(())
 }
 
+/// Studio gives a script with children the file `Main/init.luau`, whichever form
+/// the files have; one the files have in neither form has to be gone.
+#[test]
+fn a_pushed_script_is_verified_in_the_form_studio_gives_its_file() -> Result<()> {
+    let [single, init] = ["Main.luau", "Main/init.luau"];
+    let side = |files: &[(&str, &str)]| scripts_snapshot(&[], files);
+    let before = side(&[(init, "text")]);
+    let paths = [single, init].map(|name| PathBuf::from("src/ReplicatedStorage").join(name));
+    let cases = [
+        (vec![(single, "text")], vec![(init, "text")], None),
+        (vec![(single, "new")], vec![(init, "text")], Some(0)),
+        (vec![(single, "text")], vec![], Some(0)),
+        (vec![], vec![(init, "text")], Some(1)),
+        (vec![], vec![], None),
+    ];
+    for (files, studio, refused) in cases {
+        let (mismatches, _) = snapshot_intended_delta_mismatches(
+            &before,
+            &side(&files),
+            &side(&studio),
+            &paths.iter().cloned().collect(),
+            &mut HashMap::new(),
+        )?;
+        let refused = refused.map(|form: usize| paths[form].clone());
+        assert_eq!(mismatches, Vec::from_iter(refused), "{files:?} {studio:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_worker_refuses_a_vanished_store_and_names_an_undecodable_one() {
     let store = PathBuf::from("instances/Workspace.renium");
