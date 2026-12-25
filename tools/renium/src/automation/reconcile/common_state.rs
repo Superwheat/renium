@@ -12,10 +12,9 @@ use crate::bytecode::assign::Edits;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
 use crate::editor::types::{EditedValues, SentParts};
 use crate::project::storage;
+use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{
-    is_block_store, rows_of_other_blocks, same_structure_frame,
-};
+use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
 use crate::settings::equivalence::is_engine_managed_attribute;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
@@ -1060,8 +1059,8 @@ impl Rows {
     }
 }
 
-/// Whether two stores hold the same scripts under the same names, as their
-/// blocks tell.
+/// Whether two stores hold the same instances, and the scripts among them
+/// alike.
 fn hold_scripts_alike([base, both]: [&Option<Arc<Store>>; 2]) -> Result<bool> {
     let (Some(base), Some(both)) = (base, both) else {
         return Ok(false);
@@ -1069,44 +1068,31 @@ fn hold_scripts_alike([base, both]: [&Option<Arc<Store>>; 2]) -> Result<bool> {
     if !same_structure_frame(&base.bytes, &both.bytes) {
         return Ok(false);
     }
-    let instances = &base.rows()?.document.instances[..];
-    let [rows, _] = rows_of_other_blocks([base, both].map(|store| (&store.bytes[..], instances)))?;
-    let mut classes = rows.iter().map(|row| &instances[*row].class_name);
+    let Some([(held, rows), _]) = rows_apart(&base.bytes, &both.bytes)? else {
+        return Ok(false);
+    };
+    let mut classes = rows.iter().map(|row| &held.instances[*row].class_name);
     Ok(!classes.any(|class| is_lua_source_class(class)))
 }
 
-/// The instances that an edit which made one store of the other may have
-/// changed.
+/// The instances that an edit which made one store of the other changed, or
+/// all where that cannot be told.
 fn edited_between([before, after]: [&Store; 2]) -> Result<AHashSet<String>> {
     if before.bytes == after.bytes {
         return Ok(AHashSet::new());
     }
+    if is_block_store(&before.bytes)
+        && is_block_store(&after.bytes)
+        && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
+    {
+        let ids = sides.iter().flat_map(|(held, rows)| {
+            let rows = rows.iter().map(|row| &held.instances[*row]);
+            rows.map(|row| row.settings_id.clone())
+        });
+        return Ok(ids.collect());
+    }
     let [then, now] = [before.rows()?, after.rows()?];
-
-    let mut ids = AHashSet::new();
-    if is_block_store(&before.bytes) && is_block_store(&after.bytes) {
-        let files = [(before, then), (after, now)];
-        let files = files.map(|(store, rows)| (&store.bytes[..], &rows.document.instances[..]));
-        for (rows, side) in rows_of_other_blocks(files)?.into_iter().zip([then, now]) {
-            let rows = rows.into_iter().map(|row| &side.document.instances[row]);
-            ids.extend(rows.map(|row| row.settings_id.clone()));
-        }
-    } else {
-        ids.extend(then.at.keys().chain(now.at.keys()).cloned());
-    }
-    if std::ptr::eq(then, now) {
-        return Ok(ids);
-    }
-    for (row, instance) in now.document.instances.iter().enumerate() {
-        let id = &instance.settings_id;
-        let was = then.at.get(id).map(|row| then.place_at(*row));
-        if was != Some(now.place_at(row)) {
-            ids.insert(id.clone());
-        }
-    }
-    let gone = then.at.keys().filter(|id| !now.at.contains_key(*id));
-    ids.extend(gone.cloned());
-    Ok(ids)
+    Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
 }
 
 /// Has the stores `later`, which the next push of a command settles, hold only
