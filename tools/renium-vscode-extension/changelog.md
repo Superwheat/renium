@@ -143,6 +143,9 @@
 - Devices and lag set for a test no longer stay on afterwards, and `rbx dev set` and `dev off` no longer stall for up to 22 seconds.
 - Pictures and Luau no longer answer from the Edit window without a word when Studio closed during Play.
 - When Studio closes or crashes while a command works in it, the command says so within seconds and how to go on. A save used to wait two minutes, and a pull said that no bridge was found.
+- On Linux, when Studio crashes while it opens a place, `rbx so` says so about six seconds later. It could take more than a minute, during which the dead window stayed.
+- When Studio is suspended, commands on Linux and the Mac say so and that `kill -CONT` with its number lets it go on. They called it frozen or still starting.
+- On Linux, `rbx status` no longer says now and then that a place is closed while Studio writes its recovery file.
 - `rbx lof` also switches Live Sync off while Studio is closed. It was refused, and Live Sync came back with the place.
 - On Linux, when Wine itself hangs, commands say so instead of calling Studio frozen, and once its Studios are closed `rbx so` starts Wine anew. Each new Studio used to wait two minutes until you ended Wine by hand.
 - A Studio is recognized when another program happens to use the same port number for a connection to the internet. Commands used to say that no Studio was connected.
