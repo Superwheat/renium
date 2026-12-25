@@ -31,9 +31,13 @@ fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
         assert!(memory.read_u32(missing as usize).is_err());
         page(missing, MEM_COMMIT);
         assert!(memory.read_u32(missing as usize).is_err());
+        memory.look_again();
+        assert_eq!(memory.read_u32(address).unwrap(), 2);
+        value.set(3);
+        assert_eq!(memory.read_u32(address).unwrap(), 2);
     }
     assert_eq!(memory.read_u32(missing as usize).unwrap(), 0);
-    assert_eq!(memory.read_u32(address).unwrap(), 2);
+    assert_eq!(memory.read_u32(address).unwrap(), 3);
 }
 
 #[test]

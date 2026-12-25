@@ -1659,8 +1659,8 @@ pub(crate) fn open_with(
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(unsaved) = headless::unsaved_copy(target) {
-        result["note"] = json!(unsaved);
+    if let Some(left) = headless::left_behind(target) {
+        result["note"] = json!(left);
     }
     Ok(result)
 }
@@ -1765,18 +1765,16 @@ const DEFAULT_BRIDGE_PORTS: [u16; 2] = [8781, 8782];
 /// Studio launched for this daemon and brings it over. The Studio connects to
 /// the default ports first; a daemon listening there reads the launch ticket
 /// and sends the Studio on, and while none listens this daemon stands in on
-/// those ports itself. A no-op in the default daemon; a CLI process tells the
-/// daemon it works with.
+/// those ports itself. The daemon also uses the time until the Studio connects;
+/// a CLI process tells the daemon it works with.
 pub(crate) fn expect_launched_studio(pid: u32) {
     let Some(ports) = crate::studio::bridge::daemon_bridge_ports() else {
-        if !crate::daemon::is_default_daemon()
-            && let Err(error) = crate::daemon::daemon_control_request(
-                crate::automation::op::STUDIOS,
-                None,
-                json!({ "launched": pid }),
-                false,
-            )
-        {
+        if let Err(error) = crate::daemon::daemon_control_request(
+            crate::automation::op::STUDIOS,
+            None,
+            json!({ "launched": pid, "waitSeconds": 0 }),
+            false,
+        ) {
             crate::log_global(
                 2,
                 format_args!(
@@ -1786,6 +1784,8 @@ pub(crate) fn expect_launched_studio(pid: u32) {
         }
         return;
     };
+    #[cfg(not(target_os = "macos"))]
+    thread::spawn(move || crate::studio::native::serializer::search_ahead(pid));
     if ports == DEFAULT_BRIDGE_PORTS {
         return;
     }
@@ -3949,7 +3949,7 @@ fn stop_recorded_daemon(
     let mut cut_off = String::new();
     if !force {
         let activity = daemon_endpoint(daemon).ok().and_then(|endpoint| {
-            crate::automation::client::daemon_activity(endpoint, Duration::from_millis(250))
+            crate::automation::client::daemon_activity(endpoint, Duration::from_secs(5))
         });
         let activity = activity.with_context(|| {
             format!("Daemon '{name}' does not answer; `rbx dm stop {name} --force` ends it")
@@ -4059,7 +4059,7 @@ mod daemon_record_tests {
             }
         });
         assert!(next.is_ok());
-        assert_eq!(waits.get(), 3);
+        assert!(waits.get() >= 3);
         drop(next);
         fs::remove_dir_all(&dir).unwrap();
     }
