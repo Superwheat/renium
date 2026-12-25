@@ -552,17 +552,11 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         ..entry("subtree", &["Workspace", "A", name])
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
-    let pull_told = |told: TouchedInstance, new: SettingsBytecodeInstance, in_order| {
-        let entries = [
-            debug_ids("came", 8),
-            debug_ids("gone", 5),
-            told,
-            arrived("X", 3, 1),
-        ];
-        let mut plan = StructurePull::plan("Workspace", &held, &entries, &known).unwrap();
+    let pull_of = |entries: &[TouchedInstance], rows, in_order| {
+        let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
         let references = plan.references().unwrap();
         let captured = CapturedRows {
-            rows: vec![(8, None, new), (3, None, part(3, "X", None))],
+            rows,
             outside: vec![7],
         };
         let (bytes, _) = plan
@@ -572,6 +566,16 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         let ids = rows.iter().map(|row| row.settings_id.as_str());
         Ok(ids.collect::<Vec<_>>().join(" "))
     };
+    let pull_told = |told: TouchedInstance, new: SettingsBytecodeInstance, in_order| {
+        let entries = [
+            debug_ids("came", 8),
+            debug_ids("gone", 5),
+            told,
+            arrived("X", 3, 1),
+        ];
+        let rows = vec![(8, None, new), (3, None, part(3, "X", None))];
+        pull_of(&entries, rows, in_order)
+    };
     let pull = |new, in_order| pull_told(arrived("N", 8, 2), new, in_order);
     assert_eq!(pull(part(8, "N", None), true), Ok("1 2 4 3 8 6 7".into()));
     assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 6 7 3".into()));
@@ -580,6 +584,12 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         pull(instance(8, "N", "Weld", None, beside), true),
         Err("a new joint holds instances beside the captured ones".to_string())
     );
+    let out_of_the_removed = [debug_ids("gone", 6), arrived("Z", 7, 1)];
+    for in_order in [true, false] {
+        let rows = vec![(7, None, part(7, "Z", None))];
+        let pulled = pull_of(&out_of_the_removed, rows, in_order);
+        assert_eq!(pulled, Ok("1 2 3 4 5 7".into()));
+    }
     let values = touched("0_8", &["Workspace", "A", "N"], &["Transparency"]);
     assert_eq!(
         pull_told(values, part(8, "N", None), true),

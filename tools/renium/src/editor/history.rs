@@ -897,7 +897,7 @@ fn restore_kept_item(
         let service_dir = storage::source_directory(&store_path);
         let before = build_editor_source_paths_by_index(&current, &item.service, &service_dir);
         let after = collect_source_path_updates(
-            &SourcePathsBefore::capture(&current, &before),
+            &SourcePathsBefore::of_edit((&current, &next), &service_dir, &before)?,
             &next,
             &item.service,
             &service_dir,

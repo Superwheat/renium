@@ -16,6 +16,7 @@ use crate::bytecode::answer::{EXAMPLES, LISTED, Refusals, listed_paths, unshared
 use crate::bytecode::assign::{
     Assigned, assign, carriers, is_assignment, place_in_world, world_place,
 };
+use crate::bytecode::described::{DescribedMoves, Named};
 use crate::bytecode::missing::{add_missing_parents, reject_second_container};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
@@ -1911,7 +1912,19 @@ pub(crate) fn clone_stored_instance(
             "changedPaths": changed_paths,
         })
     };
+    let source_dir = crate::project::storage::source_directory(source_file);
+    let copy_described = |document: &SettingsBytecode, root: usize, writes: &mut _| {
+        let from = original.as_ref().map_or(document, |(from, _)| from);
+        let was = Named::new(from, &source_dir);
+        let copies = cloned_settings_ids.iter().zip(&cloned.copies);
+        let copies = copies.map(|(id, (original, _))| (id.as_str(), *original));
+        let copies = copies.collect::<HashMap<_, _>>();
+        let of = |id: &str| Some((&was, *copies.get(id)?));
+        let now = Named::new(document, &service_dir);
+        DescribedMoves::default().copied(&of, (&now, root), writes)
+    };
     let Some(name) = name else {
+        copy_described(&document, cloned.root_index, &mut writes)?;
         writes.insert(
             settings_file.clone(),
             stored.encode_restructured(&document)?,
@@ -1947,6 +1960,7 @@ pub(crate) fn clone_stored_instance(
         (root_index, referring),
         (name, &mut writes, &mut removals),
     )?;
+    copy_described(&document, root_index, &mut writes)?;
     writes.insert(
         settings_file.clone(),
         stored.encode_restructured(&document)?,
@@ -2931,7 +2945,11 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     )?;
     document = after;
     collect_source_path_updates(
-        &SourcePathsBefore::capture(&before_document, &source_paths_by_index),
+        &SourcePathsBefore::of_edit(
+            (&before_document, &document),
+            service_dir,
+            &source_paths_by_index,
+        )?,
         &document,
         &service,
         service_dir,
