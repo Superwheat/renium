@@ -4,7 +4,8 @@ Each row constructs a situation seen live on the fixture and asserts the result 
 Studio state; scenario ids are the matrix row ids (a function covering a group of rows carries
 the first one). Multi-client rows launch a local server and client windows and close them
 before the row ends. Rows that change Studio-wide state (gfx, dev, net, audio, pf, access)
-restore it in a finally block.
+restore it in a finally block. While a command waits in a test, the test's clock runs ahead of
+the real one, so what lasts a while there is timed by the clock of the test.
 """
 
 from __future__ import annotations
@@ -155,6 +156,11 @@ def _bg(ctx: Context, *args: str, **kwargs):
     return future
 
 
+def _clock(ctx: Context, *target: str) -> float:
+    """The seconds of the test's clock, on the server or with `lc` and a client's number."""
+    return ctx.rbx(*(("lc", "return os.clock()", *target) if target else ("l", "--server", "return os.clock()")), timeout=120).get("results")[0]
+
+
 def _roles(result) -> list:
     return sorted(c.get("role") for c in result.get("clients") or [])
 
@@ -270,7 +276,7 @@ def second_start_reports_the_running_session(ctx: Context):
         ctx.expect(again.get("action") == "status" and again.get("running") is True, f"second start: {again.json}")
         ctx.expect(again.get("launchNonce") == started.get("launchNonce"), f"same launchNonce: {again.get('launchNonce')} vs {started.get('launchNonce')}")
         multi = ctx.rbx("play", "-s", "-p", "2", ok=False, timeout=120)
-        ctx.expect_in("A Studio play session is already active", multi.error, "-p 2 during Play")
+        ctx.expect_in("A session with 1 client is running: `rbx play -r -p 2` restarts it with 2", multi.error, "-p 2 during Play")
     finally:
         _stop(ctx)
 
@@ -290,24 +296,27 @@ def run_and_server_modes(ctx: Context):
 
 
 def play_refusals_before_studio(ctx: Context):
-    """PLAY-004: conflicting play flags are refused before any Studio is reached; a player count outside
-    1-8 is refused by the start once Studio answers, without launching anything."""
+    """PLAY-004: conflicting play flags are refused before any Studio is reached, and more than 8 players by
+    the start once Studio answers, without launching anything; one player is ordinary Play."""
     cases = [
         (("-s", "-x"), "Use either --start or --stop"),
-        (("-x", "-p", "2"), "cannot be combined with --stop"),
+        (("-x", "-p", "2"), "A stop ends the whole session: `rbx play -x`. `rbx play --leave -p N` takes out one client"),
         (("-s", "--mode", "foo"), "Invalid play mode"),
         (("-s", "--mode", "run", "-p", "2"), "only be used with --mode play"),
-        (("-s", "-p", "1"), "--players 1 launches"),
+        (("-s", "-p", "0"), "from 1 to 8"),
     ]
     for args, needle in cases:
         refused = ctx.rbx("play", *args, "-w", "2", ok=False, timeout=60)
         ctx.expect_in(needle, refused.error, f"play {' '.join(args)}")
     ctx.open_studio()
-    for count in ("9", "0"):
-        refused = ctx.rbx("play", "-s", "-p", count, ok=False, timeout=120)
-        ctx.expect_in("between 1 and 8", refused.error, f"play -s -p {count}")
+    ctx.expect_in("between 1 and 8", ctx.rbx("play", "-s", "-p", "9", ok=False, timeout=120).error, "play -s -p 9")
     listing = ctx.rbx("cs", timeout=60)
     ctx.expect(not _own_test_windows(ctx, listing), f"test windows after the refusals: {listing.json}")
+    try:
+        started = ctx.rbx("play", "-s", "-p", "1", timeout=240)
+        ctx.expect(started.get("mode") == "play" and started.get("action") == "start", f"play -s -p 1: {started.json}")
+    finally:
+        _stop(ctx)
 
 
 def restart_keeps_or_overrides_the_shape(ctx: Context):
@@ -322,27 +331,28 @@ def restart_keeps_or_overrides_the_shape(ctx: Context):
         ctx.expect(restarted.get("launchNonce") != started.get("launchNonce"), f"new launchNonce: {restarted.get('launchNonce')}")
         ctx.expect("restartNote" not in (restarted.json or {}), f"restartNote on a known launch: {restarted.json}")
         ctx.expect_in("--until workspace.Props --at 0,20,0", str(restarted.get("repeated")), "repeated")
-        ctx.expect(restarted.pointer("/until/ok") is True and restarted.pointer("/at/moved") is True, f"play -r repeats: {restarted.json}")
+        ctx.expect(restarted.pointer("/until/ok") is True and str(restarted.pointer("/at/on/path")).startswith("game.Workspace."), f"play -r repeats: {restarted.json}")
         ctx.expect(len(restarted.get("ready") or []) == 1 and " stands on " in restarted.get("ready")[0], f"ready: {restarted.get('ready')}")
         main2 = _poll(ctx, lambda: ctx.rbx("co", "--server", "--grep", "^main2$", timeout=60).get("matched") == 1)
         ctx.expect(main2, "the restarted session runs the pushed script (co --server --grep ^main2$)")
         multi = ctx.rbx("play", "-r", "-p", "2", "--plain", timeout=300)
         ctx.expect("repeated" not in (multi.json or {}) and len(multi.get("ready") or []) == 2, f"play -r --plain: {multi.json}")
-        ctx.expect(multi.get("mode") == "multi" and "restarted the 2-client session" in str(multi.get("restartNote")), f"play -r -p 2: {multi.json}")
+        ctx.expect(multi.get("mode") == "multi" and "local server plus 2 client windows" in str(multi.get("note")) and "restartNote" not in multi.json, f"play -r -p 2: {multi.json}")
     finally:
         _stop(ctx)
 
 
-def restart_without_a_known_launch(ctx: Context):
-    """PLAY-006: play -r on a fresh Edit window with nothing running starts ordinary Play and says that
-    no launch was known. The Edit window is reopened first so the daemon knows no launch for it."""
-    ctx.open_studio()
+def restart_in_a_reopened_window(ctx: Context):
+    """PLAY-006: play -r with nothing running in a reopened Edit window starts as the project's last start
+    did, says which parts it repeats and does not call itself a restart."""
+    _play(ctx, "--at", "0,20,0")
+    _stop(ctx)
     ctx.close_studio()
     ctx.reopen_studio()
     try:
         restarted = ctx.rbx("play", "-r", timeout=240)
-        ctx.expect(restarted.get("restarted") is False and restarted.get("mode") == "play", f"play -r with nothing known: {restarted.json}")
-        ctx.expect_in("No session was running and none started by this Renium daemon", str(restarted.get("restartNote")), "restartNote")
+        ctx.expect(restarted.get("restarted") is False and restarted.get("mode") == "play" and "restartNote" not in restarted.json, f"play -r in a reopened window: {restarted.json}")
+        ctx.expect_in("--at 0,20,0", str(restarted.get("repeated")), "repeated")
     finally:
         _stop(ctx)
 
@@ -402,10 +412,10 @@ def client_selectors(ctx: Context):
         ctx.expect(ctx.rbx("lc", "return game.Players.LocalPlayer.Name", "2", timeout=60).get("results") == ["Player2"], "lc by index")
         ctx.expect(ctx.rbx("lc", "return game.Players.LocalPlayer.Name", "Player1", timeout=60).get("results") == ["Player1"], "lc by name")
         missing = ctx.rbx("lc", "return 1", "5", ok=False, timeout=60)
-        ctx.expect_in("asks for client 5, but the session has 2", missing.error, "lc on client 5")
-        ctx.expect_in("rbx play --add-players", missing.error, "lc on client 5 names add-players")
+        connected = "it has Player1 (-p 1), Player2 (-p 2). `rbx play --add-players 1` adds one more"
+        ctx.expect_in(f"No client of this Play is 5; {connected}", missing.error, "lc on client 5")
         nobody = ctx.rbx("inp", "-p", "Nobody", "key", "E", ok=False, timeout=60)
-        ctx.expect_in("No connected play client matches player selector", nobody.error, "inp -p Nobody")
+        ctx.expect_in(f"No client of this Play is Nobody; {connected}", nobody.error, "inp -p Nobody")
     finally:
         _stop(ctx)
 
@@ -440,8 +450,8 @@ def leave_needs_a_client_index(ctx: Context):
         left = ctx.rbx("play", "--leave", "-p", "3", timeout=120)
         ctx.expect(left.get("player") == "Player3" and left.get("kicked") is True and left.get("serverListsPlayer") is False and left.get("windowClosed") is True and left.get("clients") == 2, f"leave -p 3: {left.json}")
         ctx.expect_in("Name the client to remove", ctx.rbx("play", "--leave", ok=False, timeout=60).error, "--leave alone")
-        ctx.expect_in("start at 1", ctx.rbx("play", "--leave", "-p", "0", ok=False, timeout=60).error, "--leave -p 0")
-        ctx.expect_in("No play client 7 is connected", ctx.rbx("play", "--leave", "-p", "7", "-w", "2", ok=False, timeout=60).error, "--leave -p 7")
+        ctx.expect_in("with --leave the player", ctx.rbx("play", "--leave", "-p", "0", ok=False, timeout=60).error, "--leave -p 0")
+        ctx.expect_in("No client of this Play is 7", ctx.rbx("play", "--leave", "-p", "7", "-w", "2", ok=False, timeout=60).error, "--leave -p 7")
     finally:
         _stop(ctx)
 
@@ -502,7 +512,7 @@ def until_result_and_timeout(ctx: Context):
 
 def bad_until_and_failing_result(ctx: Context):
     """PLAY-031: an --until that does not parse is refused before Play starts; a --result that errors
-    after the condition held fails with the condition marked as met."""
+    after the condition held fails with that error and the condition marked as met."""
     ctx.open_studio()
     bad = ctx.rbx("play", "-s", "--until", "workspace.(", ok=False, timeout=240)
     ctx.expect_in("neither a Luau expression nor a chunk", bad.error, "unparsable --until")
@@ -512,7 +522,7 @@ def bad_until_and_failing_result(ctx: Context):
     try:
         ctx.expect(failed.code == 1, f"failing --result exit: {failed.code} {failed.json}")
         ctx.expect(failed.pointer("/until/conditionMet") is True, f"conditionMet: {failed.json}")
-        ctx.expect_in("the result expression failed", str(failed.pointer("/until/error")).lower(), "until.error")
+        ctx.expect("--server: " in str(failed.get("error")) and ": x" in str(failed.get("error")), f"error of the --result: {failed.get('error')!r}")
     finally:
         _stop(ctx)
 
@@ -551,20 +561,17 @@ def wait_across_runner_slices(ctx: Context):
         _stop(ctx)
 
 
-def wait_holds_its_runtime(ctx: Context):
-    """PLAY-034: a server wait holds the server's request gate, so a later server request runs after it
-    without a busy answer, while an Edit request answers at once."""
+def wait_lets_other_requests_in(ctx: Context):
+    """PLAY-034: a server wait takes a turn for each of its checks, so a server run and an Edit run sent
+    while it goes on answer at once."""
     _play(ctx)
     try:
-        waiting = _bg(ctx, "wait", "false", "--server", "-t", "8", ok=False, timeout=60)
+        waiting = _bg(ctx, "wait", "false", "--server", "-t", "40", ok=False, timeout=120)
         time.sleep(1)
-        server = _bg(ctx, "l", "--server", "return 1", timeout=60)
-        time.sleep(0.5)
-        edit = ctx.rbx("l", "--edit", "return 2", timeout=60)
-        ctx.expect(edit.get("results") == [2] and edit.seconds < 2, f"--edit during a server wait: {edit.seconds:.1f}s {edit.json}")
-        queued = server.result(timeout=90)
-        ctx.expect(queued.get("results") == [1] and queued.seconds >= 5.5, f"server request after the wait: {queued.seconds:.1f}s {queued.json}")
-        ctx.expect(waiting.result(timeout=90).get("timedOut") is True, "the wait itself timed out")
+        for target in ("--server", "--edit"):
+            beside = ctx.rbx("l", target, "return 1", timeout=60)
+            ctx.expect(beside.get("results") == [1] and beside.seconds < 2 and not waiting.done(), f"{target} during a server wait: {beside.seconds:.1f}s {beside.json}")
+        ctx.expect(waiting.result(timeout=150).get("timedOut") is True, "the wait itself timed out")
     finally:
         _stop(ctx)
 
@@ -588,7 +595,7 @@ def wait_past_thirty_minutes(ctx: Context):
     _play(ctx)
     try:
         expired = ctx.rbx("wait", "false", "--server", "-t", "2400", ok=None, timeout=2700)
-        ctx.expect(expired.get("timedOut") is True and expired.seconds >= 2390, f"wait -t 2400 after {expired.seconds:.0f}s: {expired.json} {expired.error[:300]}")
+        ctx.expect(expired.get("timedOut") is True and (expired.get("elapsedSeconds") or 0) >= 2390, f"wait -t 2400 after {expired.seconds:.0f}s: {expired.json} {expired.error[:300]}")
     finally:
         _stop(ctx)
 
@@ -596,9 +603,9 @@ def wait_past_thirty_minutes(ctx: Context):
 def stop_during_a_wait(ctx: Context):
     """PLAY-037: play -x during a server wait or a long server run stops in normal time and the wait or
     run fails soon after instead of going on to its timeout."""
-    for name, code in (("wait", "false"), ("l", "task.wait(55)")):
+    for name, code in (("wait", "false"), ("l", "task.wait(890)")):
         _play(ctx)
-        waiting = _bg(ctx, name, code, "--server", "-t", "60", ok=None, timeout=120)
+        waiting = _bg(ctx, name, code, "--server", "-t", "900", ok=None, timeout=120)
         time.sleep(2)
         stopped = ctx.rbx("play", "-x", timeout=120)
         ctx.expect(stopped.get("action") == "stop" and stopped.seconds < 15, f"stop during {name}: {stopped.seconds:.1f}s {stopped.json}")
@@ -617,7 +624,7 @@ def luau_contexts(ctx: Context):
     edit = ctx.rbx("l", "return workspace.Name", timeout=60)
     ctx.expect(edit.get("context") == "edit" and edit.get("results") == ["Workspace"] and "persistence" not in edit.json, f"edit context: {edit.json}")
     no_server = ctx.rbx("l", "--server", "return 1", ok=False, timeout=60)
-    ctx.expect_in("No play server is connected: Play is stopped", no_server.error, "--server without Play")
+    ctx.expect(re.search(r"No play server is connected: Play (is|was) stopped.* Start it with rbx play -s", no_server.error), f"--server without Play: {no_server.error}")
     _play(ctx)
     try:
         server = ctx.rbx("l", "return game:GetService('RunService'):IsServer()", timeout=60)
@@ -663,8 +670,7 @@ def lc_argument_mistakes(ctx: Context):
 
 
 def value_shapes(ctx: Context):
-    """PLAY-044: l results keep arrays, maps, nil, Instances and Vector3 typed; a large map is truncated
-    at 128 keys with the total."""
+    """PLAY-044: l results keep arrays, maps, nil, Instances and Vector3 typed; a large map comes whole."""
     ctx.open_studio()
     shaped = ctx.rbx("l", "return {1,2}, {a=1}, nil, workspace.Props, Vector3.new(1,2,3)", timeout=60)
     results = shaped.get("results") or []
@@ -673,15 +679,13 @@ def value_shapes(ctx: Context):
     ctx.expect(isinstance(results[3], dict) and results[3].get("_type") == "Instance" and "Props" in str(results[3].get("path")), f"Instance: {results[3:4]}")
     ctx.expect(isinstance(results[4], dict) and results[4].get("_type") == "Vector3", f"Vector3: {results[4:5]}")
     big = ctx.rbx("l", "local t = {} for i = 1, 200 do t['k'..i] = i end return t", timeout=60)
-    table = (big.get("results") or [{}])[0]
-    keys = [k for k in table if k != "_truncated"]
-    ctx.expect(len(keys) == 128 and table.get("_truncated") == {"kept": 128, "total": 200}, f"truncated map: {len(keys)} keys, {table.get('_truncated')}")
+    ctx.expect(big.get("results") == [{f"k{i}": i for i in range(1, 201)}], f"map of 200 keys: {str(big.json)[:400]}")
 
 
 def text_results_are_short(ctx: Context):
     """PLAY-047: text mode prints typed values short and a lone list of records as rows, and leaves text
-    the code built alone; -a passes values as `...` to code and to a file; a long result is cut with the
-    whole text kept in the project and its hint after the cut; -o writes a result to a file; a chunk
+    the code built alone; -a passes values as `...` to code and to a file; a long result shows its
+    start and its end and names the file that has all of it; -o writes a result to a file; a chunk
     resent with other values gets a hint."""
     ctx.open_studio()
 
@@ -703,15 +707,16 @@ def text_results_are_short(ctx: Context):
     from_file = text("-f", "probe.luau", "-a", "x", "-a", "-7")
     ctx.expect(from_file.splitlines() == ["x!", "-7"], f"-f with -a: {from_file!r}")
     failed = ctx.rbx("l", "--edit", "local a = ...\nerror('boom ' .. a)", "-a", "x", ok=False, timeout=60)
-    ctx.expect_in('[string "Renium"]:2: boom x', failed.error, "-a keeps error lines")
+    ctx.expect_in("[Edit window] line 2: boom x", failed.error, "-a keeps error lines")
     ctx.expect_in("not valid JSON", ctx.rbx("l", "--edit", "return ...", "-a", "{y:2.5}", ok=False, timeout=60).error, "-a with a broken table")
     ctx.expect_in("--collect", ctx.rbx("l", "--collect", "none", "-a", "1", ok=False, timeout=60).error, "-a with --collect")
 
     long = text("local t = {} for i = 1, 900 do t[i] = ('line %d of a long listing'):format(i) end return t").splitlines()
-    named = re.search(r"all of it is in (\.renium/cache/luau-output-\d+-\d+\.txt)\. Read with `rbx l --read-output \"\1\" --offset \d+`\)$", long[-1])
-    ctx.expect(long[-1].startswith("... (cut: ") and named is not None, f"cut line: {long[-1]!r}")
-    ctx.expect(sum(len(line) + 1 for line in long) < 12200 and long[-2].startswith("line "), "cut on a line end")
-    ctx.expect((ctx.root / named.group(1)).read_text(encoding="utf-8").splitlines()[-1] == "line 900 of a long listing", "the whole result is kept")
+    at = next((at for at, line in enumerate(long) if line.startswith("... (")), 0)
+    named = re.fullmatch(r"\.\.\. \((\d+) lines, \d+ characters left out here; all of it is in (\.renium/cache/luau-output-\d+-\d+\.txt)\. Read with `rbx l --read-output \"\2\" --offset \d+`\)", long[at])
+    ctx.expect(named is not None and int(named.group(1)) + len(long) == 901, f"line where the middle is left out: {long[at]!r} of {len(long)}")
+    ctx.expect(sum(len(line) + 1 for line in long) < 12400 and long[at - 1] == f"line {at} of a long listing" and long[-1] == "line 900 of a long listing", "cut on line ends")
+    ctx.expect((ctx.root / named.group(2)).read_text(encoding="utf-8").splitlines()[-1] == "line 900 of a long listing", "the whole result is kept")
     written = text("local t = {} for i = 1, 900 do t[i] = {i = i, third = i / 3} end return t", "-o", "big.txt")
     ctx.expect(written == "901 lines (%d characters) written to big.txt" % len((ctx.root / "big.txt").read_text(encoding="utf-8").rstrip("\n")), f"-o: {written!r}")
     ctx.expect((ctx.root / "big.txt").read_text(encoding="utf-8").splitlines()[:2] == ["i third", "1 0.333"], "-o holds the text form")
@@ -723,20 +728,22 @@ def text_results_are_short(ctx: Context):
     runs = [text(chunk % (index, f"N{index}", 900 if index == 3 else 2)).splitlines() for index in range(1, 5)]
     hints = [any(line.startswith("hint: this chunk has now been sent") for line in run) for run in runs]
     ctx.expect(hints == [False, False, True, False], f"resent chunk hints: {hints}")
-    ctx.expect(runs[2][-2].startswith("... (cut: ") and runs[2][-1].endswith("`rbx l -f FILE -a VALUE`"), f"the hint follows the cut: {runs[2][-2:]}")
+    ctx.expect(any(line.startswith("... (") for line in runs[2]) and runs[2][-1].endswith("`rbx l -f FILE -a VALUE`"), f"the hint follows a cut result: {runs[2][-2:]}")
 
 
 def captured_output(ctx: Context):
-    """PLAY-045: a runner's print and warn come back in output and stay out of the console; a flood is cut
-    at 257 entries with a closing note; Play runner prints stay out of the server console too."""
+    """PLAY-045: a runner's print and warn come back in output and stay out of the console; a flood is cut in
+    its middle, with a line that says how much is missing; Play runner prints stay out of the server
+    console too."""
     ctx.open_studio()
     printed = ctx.rbx("l", "print('cap1') warn('cap2') return 1", timeout=60)
     messages = [(o.get("type"), o.get("message")) for o in printed.get("output") or []]
     ctx.expect([m for _, m in messages] == ["cap1", "cap2"], f"output: {printed.json}")
     ctx.expect(ctx.rbx("co", "--grep", "cap", timeout=60).get("matched") == 0, "runner prints reached the Edit console")
-    flood = ctx.rbx("l", "for i = 1, 300 do print(i) end", timeout=60)
-    entries = flood.get("output") or []
-    ctx.expect(len(entries) == 257 and "Renium stopped capturing command output" in str(entries[-1].get("message")), f"flood: {len(entries)} entries, last {entries[-1:]}")
+    flood = ctx.rbx("l", "for i = 1, 300 do print(i, string.rep('x', 10000)) end", timeout=60)
+    lines = [str(entry.get("message")) for entry in flood.get("output") or []]
+    cut = [at for at, line in enumerate(lines) if re.fullmatch(r"\.\.\. \d+ lines left out here \.\.\.", line)]
+    ctx.expect(len(cut) == 1 and int(lines[cut[0]].split()[1]) + len(lines) == 301 and lines[0].startswith("1\t") and lines[-1].startswith("300\t"), f"flood: {len(lines)} lines, cut at {cut}, {[line[:40] for line in lines[:1] + lines[-1:]]}")
     _play(ctx)
     try:
         ctx.rbx("l", "print('cap3')", timeout=60)
@@ -780,7 +787,7 @@ def luau_from_file_and_stdin(ctx: Context):
     ctx.expect(from_stdin.get("results") == ["piped"], f"stdin: {from_stdin.json}")
     with_bom = ctx.rbx("l", "-", stdin="﻿return 'piped'", timeout=60)
     ctx.expect(with_bom.get("results") == ["piped"], f"stdin with a BOM: {with_bom.json}")
-    ctx.expect_in("Missing Luau code. Use -e <code> or -f <file>.", ctx.rbx("l", ok=False, timeout=60).error, "l without code")
+    ctx.expect_in("Add the code, as in `rbx l 'return 1'`; -f FILE reads it from a file and - from stdin", ctx.rbx("l", ok=False, timeout=60).error, "l without code")
     ctx.expect_in("Failed to read", ctx.rbx("l", "-f", "nope.luau", ok=False, timeout=60).error, "l -f missing file")
 
 
@@ -823,8 +830,8 @@ def luau_timeouts(ctx: Context):
     ctx.expect(after.get("results") == [1] and after.get("timeoutSeconds") is None and after.seconds < 3, f"run after the loop ({after.seconds:.1f}s): {after.json}")
     _play(ctx)
     try:
-        long = ctx.rbx("l", "--server", "-t", "300", "task.wait(125) return 1", timeout=400)
-        ctx.expect(long.get("results") == [1] and 120 <= long.seconds <= 135, f"125 s Play run ({long.seconds:.1f}s): {long.json}")
+        long = ctx.rbx("l", "--server", "-t", "300", "return task.wait(125)", timeout=400)
+        ctx.expect(125 <= (long.get("results") or [0])[0] <= 126 and long.seconds <= 135, f"125 s Play run ({long.seconds:.1f}s): {long.json}")
         cut = ctx.rbx("lc", "-t", "3", "for sample = 1, 9 do print('sample ' .. sample) task.wait(1) end", "1", ok=False, timeout=60)
         ctx.expect("timed out after 3.0s" in cut.error and "sample 2" in cut.error, f"output of a stopped run ({cut.seconds:.1f}s): {cut.error[:300]}")
         refused = ctx.rbx("l", "--server", "-t", "4000", "return 1", ok=False, timeout=60)
@@ -869,20 +876,26 @@ def what_waits_behind_an_edit_holder(ctx: Context):
     ctx.expect(holder.result(timeout=60).get("results") == [1], "holder result")
 
 
+def _runs_after(ctx: Context, holder, player: str):
+    """Another run on this client waits for the holder, which goes on when it is sent."""
+    ctx.expect(not holder.done(), f"the holder of client {player} ended before the next run: {holder.done() and holder.result().json}")
+    later = _clock(ctx, player)
+    held = holder.result(timeout=120).get("results")[0]
+    ctx.expect(later >= held, f"client {player} ran at {later}, its holder until {held}")
+
+
 def play_runtimes_gate_separately(ctx: Context):
-    """PLAY-056: a 6 s run on client 1 holds only client 1: client 2 and Edit answer at once and the next
+    """PLAY-056: a 40 s run on client 1 holds only client 1: client 2 and Edit answer at once and the next
     client 1 run waits for it without a busy answer."""
     _play(ctx, "-p", "2")
     try:
-        holder = _bg(ctx, "lc", "task.wait(6) return 1", "1", timeout=60)
+        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "1", timeout=120)
         time.sleep(1)
         other = ctx.rbx("lc", "return 2", "2", timeout=60)
         ctx.expect(other.get("results") == [2] and other.seconds < 2, f"client 2 ({other.seconds:.1f}s): {other.json}")
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit ({edit.seconds:.1f}s): {edit.json}")
-        same = ctx.rbx("lc", "return 4", "1", timeout=60)
-        ctx.expect(same.get("results") == [4] and same.seconds >= 3, f"client 1 after its holder ({same.seconds:.1f}s): {same.json}")
-        ctx.expect(holder.result(timeout=60).get("results") == [1], "client 1 holder result")
+        _runs_after(ctx, holder, "1")
     finally:
         _stop(ctx)
 
@@ -904,22 +917,18 @@ def play_gates_follow_the_requests_client(ctx: Context):
     try:
         added = ctx.rbx("play", "--add-players", "1", timeout=300)
         ctx.expect(added.get("added") == ["Player3"], f"a third client joined: {added.json}")
-        holder = _bg(ctx, "lc", "task.wait(6) return 1", "3", timeout=120)
+        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "3", timeout=120)
         time.sleep(1)
-        later = ctx.rbx("lc", "return 2", "3", timeout=120)
-        ctx.expect(later.get("results") == [2] and later.seconds >= 3, f"client 3 after its holder ({later.seconds:.1f}s): {later.json}")
-        ctx.expect(holder.result(timeout=120).get("results") == [1], "client 3 holder result")
+        _runs_after(ctx, holder, "3")
     finally:
         _stop(ctx)
     _play(ctx)
     try:
-        bare = _bg(ctx, "lc", "task.wait(5) return 1", timeout=120)
+        bare = _bg(ctx, "lc", "task.wait(40) return os.clock()", timeout=120)
         time.sleep(1)
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit beside a bare client holder ({edit.seconds:.1f}s): {edit.json}")
-        explicit = ctx.rbx("lc", "return 2", "1", timeout=120)
-        ctx.expect(explicit.get("results") == [2] and explicit.seconds >= 2.5, f"client 1 after the bare holder ({explicit.seconds:.1f}s): {explicit.json}")
-        ctx.expect(bare.result(timeout=120).get("results") == [1], "bare holder result")
+        _runs_after(ctx, bare, "1")
     finally:
         _stop(ctx)
 
@@ -1181,14 +1190,14 @@ def viewport_clicks(ctx: Context):
 
 
 def key_presses(ctx: Context):
-    """PLAY-085: inp key presses a key, on Windows also those Roblox binds itself: 1 equips and unequips
+    """PLAY-085: inp key presses a key, except on macOS also those Roblox binds itself: 1 equips and unequips
     the first tool and Escape opens and closes the Roblox menu; a click on the hotbar slot does as 1; the
     CLI refuses non-keyboard key codes."""
     _play(ctx)
     try:
         key = ctx.rbx("inp", "-p", "1", "key", "Space", timeout=60)
         ctx.expect(key.get("actions") == 1 and key.get("inputMethod") == "virtual", f"inp key Space: {key.json}")
-        if os.name == "nt":
+        if sys.platform != "darwin":
             ctx.rbx("l", "--server", "local tool = Instance.new('Tool') tool.Name = 'Probe' tool.RequiresHandle = false tool.Parent = game.Players:GetPlayers()[1].Backpack", timeout=60)
 
             def becomes(expression, expected):
@@ -1211,7 +1220,7 @@ def key_presses(ctx: Context):
                 ctx.expect(not ctx.rbx("inp", "-p", "1", "ku", name, timeout=60).get("heldKeys"), f"inp ku {name}")
         else:
             ctx.expect_in("Renium could not send Escape", ctx.rbx("inp", "-p", "1", "key", "Escape", ok=False, timeout=60).error, "inp key Escape")
-        ctx.expect_in("Unsupported keyboard key", ctx.rbx("inp", "-p", "1", "key", "Gamepad1", ok=False, timeout=60).error, "inp key Gamepad1")
+        ctx.expect_in("Unsupported key 'Gamepad1'", ctx.rbx("inp", "-p", "1", "key", "Gamepad1", ok=False, timeout=60).error, "inp key Gamepad1")
     finally:
         _stop(ctx)
 
@@ -1222,12 +1231,13 @@ def long_key_holds(ctx: Context):
     _play(ctx)
     try:
         ctx.rbx("lc", "--detach", "keys", SAMPLER, "1", timeout=60)
-        held = ctx.rbx("inp", "-p", "1", "hold", "W", "45000", ok=None, timeout=180)
-        sampled = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
-        ctx.expect(held.ok and held.seconds >= 44, f"inp hold W 45000 ({held.seconds:.1f}s): {held.json} {held.error[:300]}")
-        ctx.expect(40 <= sampled <= 50, f"sampler saw W down for {sampled}s")
-        clamped = ctx.rbx("inp", "-p", "1", "hold", "W", "70000", ok=None, timeout=180)
-        ctx.expect(clamped.ok and 59 <= clamped.seconds < 69, f"inp hold W 70000 ({clamped.seconds:.1f}s): {clamped.json} {clamped.error[:300]}")
+        before = 0
+        for ms, least, most in (("45000", 40, 50), ("70000", 55, 65)):
+            held = ctx.rbx("inp", "-p", "1", "hold", "W", ms, ok=None, timeout=180)
+            ctx.expect(held.ok, f"inp hold W {ms} ({held.seconds:.1f}s): {held.json} {held.error[:300]}")
+            down = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
+            ctx.expect(least <= down - before <= most, f"inp hold W {ms}: the sampler saw W down for {down - before}s")
+            before = down
     finally:
         _stop(ctx)
 
@@ -1251,18 +1261,20 @@ def type_into_a_box(ctx: Context):
 
 
 def walk_and_teleport(ctx: Context):
-    """PLAY-088: go walks to a part and teleports to a position; ambiguous, non-part, missing and badly
-    formed targets are refused; a point too far for the time limit says how far the walk got."""
+    """PLAY-088: go walks to a part, of several with one name to the nearest, and teleports to a position;
+    non-part, missing and badly formed targets are refused; a point too far for the time limit says how
+    far the walk got."""
     _play(ctx)
     try:
         walked = ctx.rbx("go", "Props.Crate[1]", "-p", "1", timeout=120)
         ctx.expect(str((walked.get("reached") or [""])[0]).endswith("Workspace.Props.Crate"), f"go Crate[1]: {walked.json}")
         teleported = ctx.rbx("go", "--pos", "0,5,0", "--tp", "-p", "1", timeout=60)
         ctx.expect(teleported.get("reached") == ["teleported to 0.0,5.0,0.0"], f"go --tp: {teleported.json}")
-        ctx.expect_in("add [n] ordinals", ctx.rbx("go", "Props.Crate", "-p", "1", ok=False, timeout=60).error, "ambiguous go")
+        nearest = ctx.rbx("go", "Props.Crate", "-p", "1", timeout=60)
+        ctx.expect(re.search(r"Workspace\.Props\.Crate\[\d\], the nearest of 2$", str((nearest.get("reached") or [""])[0])), f"go to one of two crates: {nearest.json}")
         ctx.expect_in("is not a BasePart or Model", ctx.rbx("go", "Props.Sign", "-p", "1", ok=False, timeout=60).error, "go to a StringValue")
         ctx.expect_in("not found", ctx.rbx("go", "Props.Nope", "-p", "1", ok=False, timeout=60).error, "go to a missing part")
-        ctx.expect_in("--pos X,Y,Z must contain exactly three numbers", ctx.rbx("go", "--pos", "1,2", "-p", "1", ok=False, timeout=60).error, "go --pos 1,2")
+        ctx.expect_in("--pos takes X,Y,Z, or X,Z for the ground there, got 1", ctx.rbx("go", "--pos", "1", "-p", "1", ok=False, timeout=60).error, "go --pos 1")
         far = ctx.rbx("go", "--pos", "900,5,900", "-t", "3", "-p", "1", ok=False, timeout=60)
         ctx.expect_in("the character was still walking at", far.error, "too far for 3 s")
     finally:
@@ -1271,12 +1283,17 @@ def walk_and_teleport(ctx: Context):
 
 def long_walk(ctx: Context):
     """PLAY-089: go -t 200 on a 125 s walk arrives."""
+    ctx.open_studio()
+    ctx.rbx("l", "--edit", "local g = Instance.new('Part') g.Name = 'Ground' g.Anchored = true g.Size = Vector3.new(500, 1, 50) g.Position = Vector3.new(100, 0.1, 0) g.Parent = workspace return true", timeout=60)
     _play(ctx)
     try:
+        begun = _clock(ctx, "1")
         walked = ctx.rbx("go", "--pos", "200,5,0", "--speed-multiplier", "0.1", "-t", "200", "-p", "1", ok=None, timeout=400)
-        ctx.expect(walked.ok and walked.seconds > 120, f"go -t 200 ({walked.seconds:.0f}s): {walked.json} {(walked.error or '')[:300]}")
+        took = _clock(ctx, "1") - begun
+        ctx.expect(walked.ok and took > 120, f"go -t 200 ({took:.0f}s): {walked.json} {(walked.error or '')[:300]}")
     finally:
         _stop(ctx)
+        ctx.rbx("l", "--edit", "local g = workspace:FindFirstChild('Ground') if g then g:Destroy() end return true", ok=None, timeout=60)
 
 
 def walk_a_course(ctx: Context):
@@ -1323,7 +1340,7 @@ def inp_long_hold(ctx: Context):
         ctx.rbx("lc", "--detach", "keys", SAMPLER, "1", timeout=60)
         held = ctx.rbx("inp", "-p", "1", "hold", "W", "15000", ok=None, timeout=120)
         sampled = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
-        ctx.expect(held.ok and held.seconds >= 14.5 and 13.5 <= sampled <= 16.5, f"inp hold W 15000 ({held.seconds:.1f}s, sampler {sampled}s, D4): {held.json}")
+        ctx.expect(held.ok and 13.5 <= sampled <= 16.5, f"inp hold W 15000 ({held.seconds:.1f}s, sampler {sampled}s, D4): {held.json}")
     finally:
         _stop(ctx)
 
@@ -1346,7 +1363,7 @@ def inp_world_clicks(ctx: Context):
         alone = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=None, timeout=60)
         ctx.expect(alone.ok and _poll(ctx, lambda: clicks() == 2, 5), f"inp click a world part alone (D8): {alone.json} {alone.error[:300]}")
         ctx.expect(alone.get("verifiedClicks") == 1 and alone.pointer("/hits/0/path") == "Workspace.Props.Target", f"the click is confirmed: {alone.json}")
-        ctx.rbx("lc", "local target, eye = workspace.Props.Target, workspace.CurrentCamera.CFrame.Position local cover = Instance.new('Part') cover.Name = 'Cover' cover.Anchored = true cover.CanCollide = false cover.Size = Vector3.new(6, 6, 1) cover.CFrame = CFrame.lookAt(eye:Lerp(target.Position, 0.2), eye) cover.Parent = workspace return true", "1", timeout=60)
+        ctx.rbx("lc", "local target, eye = workspace.Props.Target, workspace.CurrentCamera.CFrame.Position local cover = Instance.new('Part') cover.Name = 'Cover' cover.Anchored = true cover.CanCollide = false cover.Size = Vector3.new(6, 6, 1) cover.CFrame = CFrame.lookAt(eye:Lerp(target.Position, 0.2), eye) cover.Parent = workspace game.Players.LocalPlayer.PlayerGui.Shop.Enabled = false return true", "1", timeout=60)
         covered = ctx.rbx("inp", "-p", "1", "click", "Workspace.Props.Target", ok=False, timeout=60)
         ctx.expect_in("Workspace.Props.Target is covered by Workspace.Cover", covered.error, "a part before the target")
         ctx.expect(clicks() == 2, "a covered target was pressed")
@@ -1765,12 +1782,12 @@ def graphics_quality_per_client(ctx: Context):
 
 
 def perf_counters_and_capture(ctx: Context):
-    """PLAY-120: perf reads Edit counters; a server recording says what the frames took, and analyze
-    writes the split of every frame."""
+    """PLAY-120: perf reads Edit counters; the recording of a server with a process of its own says what
+    the frames took, and analyze writes the split of every frame."""
     ctx.open_studio()
     counters = ctx.rbx("perf", timeout=120)
     ctx.expect(isinstance(counters.pointer("/counters/InstanceCount"), (int, float)), f"perf: {counters.json}")
-    _play(ctx)
+    _play(ctx, "-p", "1", "--mode", "play")
     try:
         started = ctx.rbx("perf", "start", "--server", "--seconds", "2", timeout=60)
         ctx.expect(started.get("captureId"), f"perf start: {started.json}")
@@ -1789,13 +1806,13 @@ def perf_counters_and_capture(ctx: Context):
 
 
 def perf_refusals(ctx: Context):
-    """PLAY-121: one recording at a time; heap, scene and network need Play; assets has no server;
+    """PLAY-121: one recording at a time; heap and scene need Play; a server has no assets of its own;
     --out, --a and the filters name the action they go with."""
     ctx.open_studio()
     for words, problem in (
         (["heap"], "running Play session"),
         (["scene"], "looks at a running Play"),
-        (["assets", "--server"], "A server loads no textures"),
+        (["assets", "--server"], "No play server is connected"),
         (["snapshot", "--out", str(ctx.root / "s.json")], "--out goes with"),
         (["start", "--seconds", "5", "--a", "return", "--b", "return"], "--a and --b go with"),
         (["--frame", "3"], "go with `rbx perf analyze"),
@@ -1805,6 +1822,7 @@ def perf_refusals(ctx: Context):
     try:
         ctx.rbx("perf", "start", "--server", "--seconds", "60", timeout=60)
         ctx.expect_in("already", ctx.rbx("perf", "start", "--server", ok=False, timeout=60).error, "a second recording")
+        ctx.expect_in("a server loads no textures", str(ctx.rbx("perf", "assets", "--server", timeout=60).get("note")), "perf assets --server")
     finally:
         ctx.rbx("perf", "stop", "--server", ok=None, timeout=60)
         _stop(ctx)
@@ -1819,7 +1837,7 @@ def heap_finds_a_leak(ctx: Context):
         out = ctx.root / "h.json"
         heap = ctx.rbx("perf", "heap", "--server", "--out", str(out), timeout=180)
         summary = heap.get("summary") or {}
-        ctx.expect((heap.get("bytes") or 0) > 0, f"perf heap: {sorted(heap.json)}")
+        ctx.expect((summary.get("luauBytes") or 0) > 0, f"perf heap: {sorted(heap.json)}")
         listed = json.dumps(summary.get("unparentedInstanceReferences"))
         raw = out.read_text(encoding="utf-8")
         saved = json.loads(raw)
@@ -2048,7 +2066,7 @@ SCENARIOS = [
     Scenario("PLAY-003", "--mode run and server", "small", run_and_server_modes),
     Scenario("PLAY-004", "play refusals before Studio", "small", play_refusals_before_studio),
     Scenario("PLAY-005", "-r keeps or overrides the shape", "small", restart_keeps_or_overrides_the_shape),
-    Scenario("PLAY-006", "-r without a known launch", "small", restart_without_a_known_launch),
+    Scenario("PLAY-006", "-r in a reopened window", "small", restart_in_a_reopened_window),
     Scenario("PLAY-007", "start right after a stop", "small", start_right_after_a_stop),
     Scenario("PLAY-020", "multi-client session lifecycle", "small", multi_client_session_lifecycle),
     Scenario("PLAY-021", "client selectors", "small", client_selectors),
@@ -2059,7 +2077,7 @@ SCENARIOS = [
     Scenario("PLAY-031", "bad --until and failing --result", "small", bad_until_and_failing_result),
     Scenario("PLAY-032", "wait forms and timeout", "small", wait_forms_and_timeout),
     Scenario("PLAY-033", "wait across runner slices", "small", wait_across_runner_slices),
-    Scenario("PLAY-034", "wait holds its runtime", "small", wait_holds_its_runtime),
+    Scenario("PLAY-034", "wait lets other requests in", "small", wait_lets_other_requests_in),
     Scenario("PLAY-035", "Edit wait can be satisfied (D9)", "small", edit_wait_can_be_satisfied),
     Scenario("PLAY-036", "wait past 30 minutes (D6)", "small", wait_past_thirty_minutes, long=True),
     Scenario("PLAY-037", "stop during a wait", "small", stop_during_a_wait),

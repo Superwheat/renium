@@ -1,0 +1,12 @@
+{
+  "name": "database",
+  "tree": {
+    "$path": "database.json"
+  },
+  "syncRules": [
+    {
+      "pattern": "*.json",
+      "use": "text"
+    }
+  ]
+}

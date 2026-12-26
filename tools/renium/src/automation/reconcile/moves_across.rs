@@ -118,7 +118,7 @@ impl Bench {
             |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
+        apply_store_batch(ops, &resolve, ScriptFiles::Moved(&[]), &mapped, false, true).map(drop)
     }
 
     fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {

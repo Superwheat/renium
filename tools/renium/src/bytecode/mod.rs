@@ -431,11 +431,29 @@ fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
 
 /// What the script files are to an edit of the store of their instances.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScriptFiles {
+pub(crate) enum ScriptFiles<'a> {
     /// The edit takes in what other tools did to them, then moves them along.
     TakenIn,
-    /// They stand where the edit puts their instances.
-    Moved,
+    /// They stand where the edit puts their instances, those listed here before
+    /// it at the latest.
+    Moved(&'a [PathBuf]),
+}
+
+/// A file `ScriptFiles::Moved` does not list that stands where the edit would
+/// take its instance away. The edit wrote nothing.
+#[derive(Debug)]
+pub(crate) struct FileIsBack(PathBuf);
+
+impl std::error::Error for FileIsBack {}
+
+impl std::fmt::Display for FileIsBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.0.display();
+        write!(
+            f,
+            "{path} changed while the files were compared; retry the sync"
+        )
+    }
 }
 
 /// A store as a command that adds, removes or moves instances reads it
@@ -449,7 +467,7 @@ pub(crate) fn read_store_for_structure(
     let read = read_for_structural_edit(path)?;
     match files {
         ScriptFiles::TakenIn => read_store_for_edit(path, read),
-        ScriptFiles::Moved => with_script_contexts(read),
+        ScriptFiles::Moved(_) => with_script_contexts(read),
     }
 }
 

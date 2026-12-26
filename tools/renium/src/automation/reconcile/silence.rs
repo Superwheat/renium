@@ -121,6 +121,17 @@ fn told(
     Ok(told.iter().any(Option::is_some).then_some(told))
 }
 
+/// The store of the `files` with the defaults of what it took back since the
+/// `last` sync, where there is any.
+pub(super) fn with_own_defaults(
+    files: &SnapshotEntry,
+    last: &SnapshotEntry,
+    studio: &SnapshotEntry,
+) -> Result<Option<SnapshotEntry>> {
+    let told = told([files, files], last, studio)?;
+    Ok(told.and_then(|[of_files, _]| Some(of_files?.0)))
+}
+
 /// `copy` with the ids that the files' store has for its instances.
 pub(super) fn named_as<'a>(
     files: &SnapshotEntry,

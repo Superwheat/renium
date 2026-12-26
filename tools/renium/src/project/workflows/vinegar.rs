@@ -65,14 +65,14 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
             offer_to_the_browser()?;
         }
     }
-    lift_instance_limit();
+    set_studio_flags();
     start(launcher, arguments, &cache.join("logs"))
 }
 
-/// Lifts Studio's limit on open windows. When none is open yet, Vinegar writes
-/// the flag file beside Studio anew, from the flags in its own configuration.
-pub(crate) fn lift_instance_limit() {
-    if patches::leaves_instance_limit() {
+/// Sets the flags that Renium gives Studio. When no window is open yet, Vinegar
+/// writes the file beside Studio anew, from the flags in its own configuration.
+pub(crate) fn set_studio_flags() {
+    if patches::leaves_studio_flags() {
         return;
     }
     let homes = [DATA, CONFIG].map(|place| homes(place).into_iter().flatten());
@@ -81,7 +81,7 @@ pub(crate) fn lift_instance_limit() {
         let shared = vinegar.join("appdata/Roblox").join(patches::FLAG_FILE);
         let versions = fs::read_dir(vinegar.join("versions"));
         for version in versions.into_iter().flatten().flatten() {
-            patches::raise_limit_flags(&shared, &version.path().join(patches::FLAG_FILE), false);
+            patches::place_studio_flags(&shared, &version.path().join(patches::FLAG_FILE), false);
         }
         let file = config.join("config.toml");
         // It may be a link to where the user keeps such files.
@@ -91,14 +91,14 @@ pub(crate) fn lift_instance_limit() {
             Err(_) => continue,
             Ok(text) => text,
         };
-        if let Some(text) = with_limit_flags(&text) {
+        if let Some(text) = with_studio_flags(&text) {
             let _ = crate::system::files::atomic_write_file(&file, text.as_bytes());
         }
     }
 }
 
 /// Vinegar's configuration with those of the flags it does not set.
-fn with_limit_flags(text: &str) -> Option<String> {
+fn with_studio_flags(text: &str) -> Option<String> {
     let mut wanted: toml::Table = toml::from_str(text).ok()?;
     let mut flags = &mut wanted;
     for table in ["studio", "fflags"] {
@@ -106,7 +106,7 @@ fn with_limit_flags(text: &str) -> Option<String> {
         flags = table.as_table_mut()?;
     }
     let mut missing = Vec::new();
-    for (name, value) in patches::INSTANCE_LIMIT_FLAGS {
+    for (name, value) in patches::STUDIO_FLAGS {
         if !flags.contains_key(name) {
             flags.insert(name.into(), value.into());
             missing.push(format!("{name} = \"{value}\""));
@@ -798,10 +798,10 @@ pub(crate) mod tests {
     const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; [ -e "${0%/*}/setup" ] && rm "${0%/*}/setup" && echo "WRN Bootstrapper currently in setup, ignoring run request" >> "${0%/*}/a.log" && exit 0; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
 
     #[test]
-    fn vinegars_configuration_gets_the_raised_limit_and_keeps_the_rest() {
+    fn vinegars_configuration_gets_the_flags_and_keeps_the_rest() {
         const COUNT: &str = "FIntStudioMaxInstanceCount = \"100000\"\n";
-        const MEMORY: &str = "FIntStudioPerInstanceMemoryMB = \"1\"\n";
-        let table = format!("[studio.fflags]\n{COUNT}{MEMORY}");
+        const OTHERS: &str = "FIntStudioPerInstanceMemoryMB = \"1\"\nFIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs = \"10000\"\n";
+        let table = format!("[studio.fflags]\n{COUNT}{OTHERS}");
         for (before, after) in [
             ("", Some(table.clone())),
             (
@@ -813,20 +813,20 @@ pub(crate) mod tests {
             (
                 "[ studio.fflags ] # mine\nFFlagOther = true\n\n[env]\nA = \"1\"\n",
                 Some(format!(
-                    "[ studio.fflags ] # mine\n{COUNT}{MEMORY}FFlagOther = true\n\n[env]\nA = \"1\"\n"
+                    "[ studio.fflags ] # mine\n{COUNT}{OTHERS}FFlagOther = true\n\n[env]\nA = \"1\"\n"
                 )),
             ),
             (
                 "[studio.fflags]\nFIntStudioMaxInstanceCount = 4\n",
                 Some(format!(
-                    "[studio.fflags]\n{MEMORY}FIntStudioMaxInstanceCount = 4\n"
+                    "[studio.fflags]\n{OTHERS}FIntStudioMaxInstanceCount = 4\n"
                 )),
             ),
             (table.as_str(), None),
             ("[studio]\nfflags = { FFlagOther = true }\n", None),
             ("not toml", None),
         ] {
-            assert_eq!(with_limit_flags(before), after, "{before}");
+            assert_eq!(with_studio_flags(before), after, "{before}");
         }
     }
 

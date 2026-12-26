@@ -348,6 +348,7 @@ local function dataModel(role)
 		runtimeId = role,
 		bridgeRole = role,
 		changedAt = function() end,
+		ownEdit = function() end,
 		networkSimulation = { restore = function() end },
 		renderQuality = quality(),
 		assertRequestLeaseActive = function()

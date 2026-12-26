@@ -780,6 +780,7 @@ impl Sides {
         args.target_settings_ids = pushed.iter().map(|(id, _)| id.clone()).collect();
         args.exact_target_ids = pushed.iter().all(|(_, op)| op.is_some());
         let paths = script_paths(&self.files);
+        let edits = pushed.iter().any(|(_, op)| op.is_some());
         for (id, op) in pushed {
             let sent = match op {
                 Some(_) => vec![id.clone()],
@@ -805,8 +806,15 @@ impl Sides {
                 }
                 if op.is_none() && !pushed.iter().any(|(id, op)| *id == sent && op.is_some()) {
                     args.changed_paths.extend(paths.get(&sent).cloned());
+                    // Beside edited values a push says nothing of a script
+                    // without values, whose last attribute then stays.
+                    let is_bare = wanted.source.is_some() && wanted.attributes.is_empty();
                     for side in &mut sides {
-                        side.nodes.insert(sent.clone(), wanted.clone());
+                        let mut node = wanted.clone();
+                        if let Some(held) = side.nodes.get(&sent).filter(|_| edits && is_bare) {
+                            node.attributes.clone_from(&held.attributes);
+                        }
+                        side.nodes.insert(sent.clone(), node);
                     }
                 }
             }
@@ -1279,7 +1287,8 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
         &[
-            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1022003934,
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1000018722, 1022003934,
+            1032002767,
         ],
         run_sync_seed,
     );

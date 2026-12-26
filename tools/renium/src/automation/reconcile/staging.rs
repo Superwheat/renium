@@ -545,17 +545,21 @@ pub(crate) fn prepare_editor_settings_changes_from(
 /// made again from the whole documents, which `prepared` then holds. So is
 /// one that creates an instance beside another store: what refers to a new
 /// instance is sent again, and a store is read for what names an id only
-/// where it holds an instance more itself, never for another store's.
+/// where it holds an instance more itself, never for another store's. Studio
+/// has the instances of `previous` in the `kept` order.
 pub(crate) fn incremental_push_plan(
     (previous, current, scopes): (&ProjectSnapshot, &ProjectSnapshot, &[PathBuf]),
     changed: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    bootstrap: bool,
+    (bootstrap, kept): (bool, &KeptOrder),
 ) -> Result<ReconcilePushPlan> {
-    let planned = |prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>| {
-        reconciliation_push_plan_for_paths_with_prepared_settings(
+    let planned = |prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>| {
+        studio_order::stand_as_kept(prepared, kept);
+        let mut plan = reconciliation_push_plan_for_paths_with_prepared_settings(
             previous, current, changed, prepared, bootstrap, false,
-        )
+        )?;
+        plan.order = studios_order(current, previous, prepared)?;
+        Ok(plan)
     };
     let plan = planned(prepared);
     let unread = |change: &PreparedEditorSettingsChange| {

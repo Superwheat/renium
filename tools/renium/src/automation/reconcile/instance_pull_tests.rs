@@ -917,6 +917,106 @@ fn what_came_or_moved_disturbs_no_other_row() {
     assert_eq!((captured.rows.len(), captured.outside), (1, vec![7]));
 }
 
+/// Studio has the last of many children take the place of one that leaves: the
+/// store takes the order it tells of those that share their names, wherever
+/// its rows stand, and says that their numbers changed.
+#[test]
+fn same_named_siblings_take_the_order_studio_tells() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, ChildOrder, StructurePull};
+    let instance = |number: usize, name: &str, parent| {
+        let class = if parent == Some(0) || number == 1 {
+            "Folder"
+        } else {
+            "Part"
+        };
+        let class = if number == 1 { "Workspace" } else { class };
+        let values = json!({"UniqueId": unique_id(&format!("u{number}"))});
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let mut rows = vec![instance(1, "Workspace", None), instance(2, "Box", Some(0))];
+    rows.extend((3..=30).map(|number| instance(number, "Car", Some(1))));
+    rows.extend([instance(31, "Lamp", Some(1)), instance(32, "Lid", Some(0))]);
+    let held = encoded(&settings_document(rows));
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let gone = TouchedInstance {
+        kind: "gone".into(),
+        fields: None,
+        debug_ids: vec!["0_5".into()],
+        ..touched("", &["Workspace"], &[])
+    };
+    let renamed = TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: "0_7".into(),
+            parent_debug_id: "0_2".into(),
+            arrived: None,
+        }),
+        ..touched("", &["Workspace", "Box", "Bus"], &[])
+    };
+    let pull = |entries: &[TouchedInstance], told: Option<Vec<u64>>, for_files| {
+        let mut plan = StructurePull::plan("Workspace", &held, entries, &known)?;
+        assert_eq!(
+            plan.unordered(None),
+            [1].into(),
+            "the box lost one of its cars"
+        );
+        let place = (vec!["Workspace".to_string(), "Box".into()], Some("u2"));
+        let (names, id) = plan.place_of(1);
+        assert_eq!((names, id), place);
+        let orders = told.map(|children| ChildOrder {
+            parent: 1,
+            children,
+        });
+        plan.take_orders(orders.into_iter().collect());
+        let references = plan.references().unwrap();
+        let captured = CapturedRows {
+            rows: (entries.iter().any(|entry| entry.place.is_some()))
+                .then(|| (7, None, instance(7, "Bus", None)))
+                .into_iter()
+                .collect(),
+            outside: Vec::new(),
+            texts: Vec::new(),
+            alone: Vec::new(),
+        };
+        let sent = Sent::default();
+        let taken = plan.apply(captured, &known, (&references, &sent, for_files), None)?;
+        let (bytes, changes) = taken.store.unwrap();
+        let rows = decode_settings_bytecode(&bytes).unwrap().instances;
+        let cars = rows.iter().filter(|row| row.name == "Car");
+        let cars = cars.map(|row| row.settings_id.parse().unwrap());
+        let renumbers = changes.iter().any(|change| {
+            matches!(change, StructuralPathChange::Children { parent, child_names: Some(names) }
+                if parent.len() == 2 && names.iter().any(|name| name == "Car"))
+        });
+        assert!(renumbers);
+        Ok::<_, String>(cars.collect::<Vec<u64>>())
+    };
+    let files = (3..=30).filter(|number| *number != 5).collect::<Vec<_>>();
+    let mut stands = files.clone();
+    stands.pop();
+    stands.insert(2, 30);
+    for for_files in [true, false] {
+        let gone = std::slice::from_ref(&gone);
+        assert_eq!(pull(gone, None, for_files), Ok(files.clone()));
+        assert_eq!(
+            pull(gone, Some(stands.clone()), for_files),
+            Ok(stands.clone())
+        );
+        let refused = Err("Studio does not say where a same-named instance stands".into());
+        assert_eq!(pull(gone, Some(stands[1..].to_vec()), for_files), refused);
+        let without = |of: &[u64]| {
+            of.iter()
+                .copied()
+                .filter(|car| *car != 7)
+                .collect::<Vec<_>>()
+        };
+        let both = [gone, std::slice::from_ref(&renamed)].concat();
+        let told = pull(&both, Some(without(&stands)), for_files);
+        assert_eq!(told, Ok(without(&stands)));
+    }
+}
+
 /// Studio says of a script that took a new place only where it stands, also
 /// where that is the place it had.
 #[test]

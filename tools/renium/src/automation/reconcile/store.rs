@@ -254,6 +254,34 @@ impl StoredSnapshot {
         Ok(())
     }
 
+    /// Takes what a command brought to both sides `within` the project since
+    /// Live Sync did: where the last sync has a record of its own, that is the
+    /// newer one. Gives which of those files hold something else now.
+    pub(super) fn catch_up(
+        &mut self,
+        root: &Path,
+        key: &str,
+        within: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let Some(synced) = super::saved_synced_files(root, key)? else {
+            return Ok(Vec::new());
+        };
+        let held = self.file_digests(&within);
+        let held = held.collect::<BTreeMap<_, _>>();
+        let since = synced.hashes.keys().filter(|path| within(path));
+        let mut since = (since.chain(held.keys()))
+            .filter(|path| held.get(*path) != synced.hashes.get(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if since.is_empty() {
+            return Ok(since);
+        }
+        since.sort();
+        since.dedup();
+        let current = super::capture_snapshot(root, &since)?;
+        self.replace_pushed(root, key, &since, &current)
+    }
+
     /// `replace_scopes` after a push, whose record says what Studio has of the
     /// files: one that it did not get as `current` holds it stays as both sides
     /// held it last. Gives those.

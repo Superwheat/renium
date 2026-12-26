@@ -234,7 +234,7 @@ impl Hold {
                 "A test process was not started, because its saves could not be kept separate: {reason}"
             );
         }
-        let mut processes = leftover_test_processes(session.pid);
+        let mut processes = running_test_processes(session.pid);
         processes.push(session.pid);
         for pid in processes {
             anyhow::ensure!(

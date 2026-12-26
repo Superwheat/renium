@@ -15,9 +15,10 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, held_pull_proof,
-    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
-    studio_change_guard_from_state, unkept_note,
+    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, files_that_cannot_go,
+    held_pull_proof, is_source_path, lost_with_a_store, push_project_delta,
+    retry_where_studio_changed, sent_again, settle_aside, studio_change_guard_from_state,
+    unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -132,11 +133,27 @@ struct Status {
     differences: Option<Vec<String>>,
 }
 
+/// How the error of a pull, or of waiting for one, begins.
+const PULL_FAILED: &str = "Studio live sync failed: ";
+
 impl Status {
     /// Takes what a comparison of both sides whole found.
     fn tell_unheld(&mut self, unheld: Vec<config::Unheld>) {
         self.differs = !unheld.is_empty();
         self.unheld = unheld;
+    }
+
+    /// Drops the error, and the last one with it unless the session holds back
+    /// all it has.
+    fn settle_error(&mut self) {
+        self.error = None;
+        if self.mode != PairMode::Verify.name() {
+            (self.last_error, self.last_error_at) = (None, None);
+        }
+    }
+
+    fn pull_failed(&self) -> bool {
+        (self.error.as_ref()).is_some_and(|error| error.starts_with(PULL_FAILED))
     }
 }
 
@@ -325,6 +342,35 @@ fn hold_deferred(
     }
 }
 
+/// Holds the files of a push that failed until one of them changes, or only
+/// those that `cannot` go, with the folders they are in: the others go again.
+fn hold_failed(
+    (paths, captured): (&[PathBuf], &BTreeMap<PathBuf, Option<FileStamp>>),
+    cannot: &BTreeSet<PathBuf>,
+    baseline: &BTreeMap<PathBuf, FileStamp>,
+    blocked: &mut BTreeMap<PathBuf, Option<FileStamp>>,
+) {
+    let captured = |path: &PathBuf| captured.get(path).copied().flatten();
+    let is_folder = |path: &&PathBuf| {
+        let stamp = captured(path).or(baseline.get(*path).copied());
+        stamp.is_some_and(|stamp| stamp.directory)
+    };
+    let (folders, files) = (paths.iter()).partition::<Vec<_>, _>(is_folder);
+    let failed = files.into_iter();
+    for path in failed.filter(|path| cannot.is_empty() || cannot.contains(*path)) {
+        blocked.insert(path.clone(), captured(path));
+    }
+    for folder in folders {
+        let mut held = blocked.range(folder.clone()..);
+        if held
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(folder))
+        {
+            blocked.insert(folder.clone(), captured(folder));
+        }
+    }
+}
+
 fn auto_desynced_packages(summary: &serde_json::Map<String, Value>) -> Vec<String> {
     summary
         .get("autoDesyncedPackages")
@@ -412,6 +458,22 @@ pub(crate) struct CapturedState {
     entries: BTreeMap<PathBuf, Option<FileStamp>>,
     /// The files that a push left to be sent.
     left: BTreeSet<PathBuf>,
+}
+
+impl CapturedState {
+    /// What counts as sent after a push with that `answer`. Where a note says
+    /// that some of what was captured may have stayed, that is only what the
+    /// push sent beyond it, and the rest stays to be sent.
+    pub(crate) fn sent_by(mut self, answer: &Value) -> Option<Self> {
+        if (answer.as_object()).is_some_and(super::reconcile::push_applied_nothing) {
+            return None;
+        }
+        if answer.get("note").is_some() {
+            self.full = false;
+            self.scopes.clear();
+        }
+        Some(self)
+    }
 }
 
 impl Control {
@@ -793,6 +855,7 @@ impl Control {
 
     fn snapshot(&self) -> Value {
         let mut status = self.status.lock_recover().clone();
+        status.last_error.take_if(|_| status.error.is_some());
         let notes = [
             &mut status.note,
             &mut status.missing_stores,
@@ -881,11 +944,21 @@ impl Control {
 
     fn clear_error(&self) {
         let mut status = self.status.lock_recover();
-        status.error = None;
+        status.settle_error();
         status.conflicts = None;
         status.differences = None;
         drop(status);
         self.notify_sync_state();
+    }
+
+    /// Drops the error once the files are well again. That of a pull stays until
+    /// one goes through, which is tried again: what stopped it may be gone.
+    fn clear_files_error(&self) {
+        if self.status.lock_recover().pull_failed() {
+            self.retry_pull.store(true, Ordering::Release);
+        } else {
+            self.clear_error();
+        }
     }
 
     fn show_links(&self, project: &WatchProject, files: &BTreeMap<PathBuf, FileStamp>) {
@@ -908,7 +981,7 @@ impl Control {
         if status.error.as_deref() != Some(error) {
             return;
         }
-        status.error = None;
+        status.settle_error();
         drop(status);
         self.notify_sync_state();
     }
@@ -934,7 +1007,7 @@ impl Control {
             .as_ref()
             .is_some_and(|error| status.error.as_ref() == Some(error))
         {
-            status.error = None;
+            status.settle_error();
         }
     }
 
@@ -1765,7 +1838,7 @@ impl Manager {
         let paths = captured.scopes.iter().cloned().collect::<Vec<_>>();
         if let Some(control) = self.control(context.id) {
             let result = (|| {
-                if full {
+                let (settled, left) = if full {
                     log_global(
                         5,
                         format_args!("[renium] reconcile reason: full acknowledgment"),
@@ -1777,16 +1850,15 @@ impl Manager {
                         .session_key(context.id)
                         .context("Live sync has no reconciliation context")?;
                     self.coordinator
-                        .record_full_editor_push_with_gate_held(context, &key, bridge)
+                        .record_full_editor_push_with_gate_held(context, &key, bridge)?
                 } else if let Some(key) = self.session_key(context.id) {
-                    let (settled, left) = self
-                        .coordinator
-                        .advance_baseline(context, bridge, &key, &paths, side)?;
-                    captured.left = left.iter().map(|path| control.root.join(path)).collect();
-                    Ok(settled)
+                    self.coordinator
+                        .advance_baseline(context, bridge, &key, &paths, side)?
                 } else {
-                    Ok(false)
-                }
+                    return Ok(false);
+                };
+                captured.left = left.iter().map(|path| control.root.join(path)).collect();
+                Ok(settled)
             })();
             if let Err(error) = control.rebase_without_resume(Rebase::Captured(captured)) {
                 control.set_mode(PairMode::Verify);
@@ -2776,7 +2848,7 @@ fn poll_studio_event(
             if failure.0.c == "no_studio" {
                 return Err(error);
             }
-            control.fail_studio_wait(format!("Studio live sync failed: {}", failure.0.m));
+            control.fail_studio_wait(format!("{PULL_FAILED}{}", failure.0.m));
             state.wait_paused = true;
             state.retry_delay = next_retry_delay(state.retry_delay);
             state.resume_at = Some(Instant::now() + state.retry_delay);
@@ -2833,6 +2905,17 @@ fn file_stamp_label(state: Option<&FileStamp>) -> String {
         None => "missing".to_string(),
         Some(state) if state.directory => "directory".to_string(),
         Some(state) => format!("file({},{:016x})", state.length, state.hash),
+    }
+}
+
+/// Adds to the entries a push `accepted` the files `captured` for it that it did
+/// not find: they were gone as it read them, whatever is there before and after.
+fn add_unread(
+    captured: &BTreeMap<PathBuf, Option<FileStamp>>,
+    accepted: &mut BTreeMap<PathBuf, Option<PublishEntryState>>,
+) {
+    for path in captured.keys() {
+        accepted.entry(path.clone()).or_insert(None);
     }
 }
 
@@ -3028,7 +3111,7 @@ fn receive_project_event(
                 }
             }
             if had_failed && !holds_failed(blocked) {
-                control.clear_error();
+                control.clear_files_error();
             }
         }
         Ok(Err(error)) => {
@@ -3070,7 +3153,7 @@ fn rescan_project_if_due(
                 control.update_pending(pending);
             }
             if had_failed && !holds_failed(blocked) {
-                control.clear_error();
+                control.clear_files_error();
             }
             *rescan_pending = false;
             changed
@@ -3082,6 +3165,23 @@ fn rescan_project_if_due(
     }
 }
 
+/// Has the scripts that a push `left` go to Studio, which holds something else
+/// than those files, also where that is not what it held before the push.
+fn note_left(
+    project: &WatchProject,
+    baseline: &mut BTreeMap<PathBuf, FileStamp>,
+    left: impl IntoIterator<Item = PathBuf>,
+) {
+    let other = FileStamp {
+        directory: false,
+        link: false,
+        length: 0,
+        hash: 0,
+    };
+    let scripts = (left.into_iter()).filter(|path| is_source_path(path) && relevant(project, path));
+    baseline.extend(scripts.map(|path| (path, other)));
+}
+
 fn apply_captured_rebase(
     project: &WatchProject,
     baseline: &mut BTreeMap<PathBuf, FileStamp>,
@@ -3091,12 +3191,13 @@ fn apply_captured_rebase(
     captured: CapturedState,
 ) {
     if captured.full {
-        *baseline = captured
+        let left = &captured.left;
+        baseline.retain(|path, _| left.contains(path));
+        let taken = captured
             .entries
             .into_iter()
-            .filter(|(path, _)| relevant(project, path))
-            .filter_map(|(path, stamp)| stamp.map(|stamp| (path, stamp)))
-            .collect();
+            .filter(|(path, _)| relevant(project, path) && !left.contains(path));
+        baseline.extend(taken.filter_map(|(path, stamp)| Some((path, stamp?))));
     } else {
         let candidates = baseline
             .keys()
@@ -3117,6 +3218,7 @@ fn apply_captured_rebase(
             }
         }
     }
+    note_left(project, baseline, captured.left);
     blocked.clear();
     pending.clear();
     queue_scan_changes(project, baseline, snapshot, pending, blocked);
@@ -3152,7 +3254,7 @@ fn apply_rebase_request(
                 }
             }
             control.update_pending(pending);
-            control.clear_error();
+            control.clear_files_error();
             if resume {
                 control.release_pause();
             }
@@ -3910,6 +4012,15 @@ impl LiveLoop {
             .iter()
             .filter_map(|(path, stamp)| stamp.map(|stamp| (path.clone(), stamp)))
             .collect();
+        let (_, left) = self.coordinator.advance_baseline(
+            &self.context,
+            &self.bridge,
+            &self.pair_key,
+            &[],
+            BaselineSide::Pushed,
+        )?;
+        let left = (left.iter()).map(|path| self.project.root.join(path));
+        note_left(&self.project, &mut self.baseline, left);
         self.blocked.clear();
         self.pending.clear();
         queue_scan_changes(
@@ -3925,34 +4036,9 @@ impl LiveLoop {
     fn record_incremental_push(
         &mut self,
         push: &PreparedPush,
-        accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+        mut accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
     ) {
-        for (path, captured_stamp) in &push.captured {
-            if accepted.contains_key(path) {
-                continue;
-            }
-            match stamp(path) {
-                Ok(current) if *captured_stamp == current => {
-                    record_stamp(
-                        path,
-                        current,
-                        &mut self.baseline,
-                        &mut self.pending,
-                        &mut self.blocked,
-                    );
-                }
-                Ok(_) => {
-                    self.pending.insert(path.clone());
-                    self.blocked.remove(path);
-                }
-                Err(error) => {
-                    self.control.fail(format!(
-                        "Live sync could not verify a pushed file: {error:#}"
-                    ));
-                    self.rescan_pending = true;
-                }
-            }
-        }
+        add_unread(&push.captured, &mut accepted);
         for (path, expected) in accepted {
             let current = stamp(&path);
             record_accepted_stamp(
@@ -4009,8 +4095,10 @@ impl LiveLoop {
             record_successful_push(&mut status, auto_desynced_packages);
             status.note = note;
         }
-        if !holds_failed(&self.blocked) {
-            status.error = None;
+        if status.pull_failed() {
+            self.studio.pull_ready = true;
+        } else if !holds_failed(&self.blocked) {
+            status.settle_error();
         }
         drop(status);
         let runtime = self.bridge.edit_runtime(self.context.runtime_id.as_deref());
@@ -4050,14 +4138,10 @@ impl LiveLoop {
             self.push_retry_delay = next_retry_delay(self.push_retry_delay);
             self.last_event = Instant::now();
         } else {
-            for path in &push.paths {
-                let captured = push.captured.get(path).copied().unwrap_or(None);
-                // A folder goes with the next push: nothing in it failed.
-                let folder = captured.or(self.baseline.get(path).copied());
-                if !folder.is_some_and(|stamp| stamp.directory) {
-                    self.blocked.insert(path.clone(), captured);
-                }
-            }
+            let cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let failed = (&push.paths[..], &push.captured);
+            hold_failed(failed, &cannot, &self.baseline, &mut self.blocked);
+            self.push_ready = !cannot.is_empty();
         }
         Ok(false)
     }
@@ -4277,7 +4361,7 @@ impl LiveLoop {
         (status.unheld).retain(|unheld| !pulled.services.contains(&unheld.service));
         status.unheld.append(&mut pulled.published.unheld);
         if !holds_failed(&self.blocked) {
-            status.error = None;
+            status.settle_error();
         }
         drop(status);
         self.control.update_pending(&self.pending);
@@ -4310,6 +4394,11 @@ impl LiveLoop {
     fn record_empty_pull(&mut self) {
         if !self.studio.retry_delay.is_zero() && !holds_failed(&self.blocked) {
             self.control.clear_error();
+        } else {
+            let mut status = self.control.status.lock_recover();
+            if status.error.is_none() {
+                status.settle_error();
+            }
         }
         self.push_ready = !self.pending_push_paths().is_empty();
         self.studio.retry_delay = Duration::ZERO;
@@ -4330,8 +4419,7 @@ impl LiveLoop {
             return Ok(());
         }
         let retry = failure.0.rt == 1;
-        self.control
-            .fail(format!("Studio live sync failed: {}", failure.0.m));
+        self.control.fail(format!("{PULL_FAILED}{}", failure.0.m));
         // Observation resumes either way, with backoff: a pull that fails on
         // the current files (a store the daemon cannot decode) is tried again
         // once Studio reports a change, not parked until the session restarts.
@@ -4652,6 +4740,45 @@ mod tests {
         }
     }
 
+    /// What a push left to be sent stays so, whether it was one of all files.
+    #[test]
+    fn files_that_a_push_did_not_send_stay_pending() {
+        let root = crate::tests::support::project_dir("live-left");
+        let project = project_at(&root);
+        let [sent, left, gone] = ["Sent", "Left", "Gone"]
+            .map(|name| root.join(format!("src/ReplicatedStorage/{name}.luau")));
+        let stamp = |hash| FileStamp {
+            directory: false,
+            link: false,
+            length: 1,
+            hash,
+        };
+        for full in [true, false] {
+            let snapshot = BTreeMap::from([(sent.clone(), stamp(2)), (left.clone(), stamp(2))]);
+            let before = [&sent, &left, &gone].map(|path| (path.clone(), stamp(1)));
+            let (mut baseline, mut pending) = (BTreeMap::from(before), BTreeSet::new());
+            let entries = snapshot
+                .iter()
+                .map(|(path, now)| (path.clone(), Some(*now)));
+            let captured = CapturedState {
+                full,
+                scopes: BTreeSet::from([root.join("src")]),
+                entries: entries.collect(),
+                left: BTreeSet::from([left.clone(), gone.clone()]),
+            };
+            apply_captured_rebase(
+                &project,
+                &mut baseline,
+                &snapshot,
+                &mut pending,
+                &mut BTreeMap::new(),
+                captured,
+            );
+            assert_eq!(pending, [&left, &gone].map(PathBuf::clone).into(), "{full}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn files_written_into_new_folders_are_all_queued() {
         let root = crate::tests::support::project_dir("live-new-folders");
@@ -4836,6 +4963,45 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_go_holds_back_only_itself_and_its_folder() {
+        let root = PathBuf::from("test-project");
+        let [new, bad, beside, later, empty] = [
+            "src/New",
+            "src/New/Bad.luau",
+            "src/New/Good.luau",
+            "src/Z.luau",
+            "src/None",
+        ]
+        .map(|path| root.join(path));
+        let stamp = |directory| {
+            Some(FileStamp {
+                directory,
+                link: false,
+                length: 8,
+                hash: 1,
+            })
+        };
+        let captured = [
+            (&new, true),
+            (&bad, false),
+            (&beside, false),
+            (&later, false),
+            (&empty, true),
+        ];
+        let captured = captured.map(|(path, folder)| (path.clone(), stamp(folder)));
+        let captured = BTreeMap::from(captured);
+        let paths = captured.keys().cloned().collect::<Vec<_>>();
+        for (cannot, held) in [
+            (BTreeSet::from([bad.clone()]), vec![&new, &bad]),
+            (BTreeSet::new(), vec![&new, &bad, &beside, &later]),
+        ] {
+            let mut blocked = BTreeMap::new();
+            hold_failed((&paths, &captured), &cannot, &BTreeMap::new(), &mut blocked);
+            assert_eq!(blocked.keys().collect::<Vec<_>>(), held);
+        }
+    }
+
+    #[test]
     fn acknowledged_intermediate_state_does_not_erase_a_later_revert() {
         let root = PathBuf::from("test-project");
         let project = project_at(&root);
@@ -4897,6 +5063,30 @@ mod tests {
             );
             assert!(pending.is_empty());
         }
+    }
+
+    #[test]
+    fn a_file_gone_only_while_a_push_read_the_files_is_pushed_again() {
+        let root = PathBuf::from("test-project");
+        let [back, gone] = ["src/Back/init.luau", "src/Gone.luau"].map(|path| root.join(path));
+        let there = FileStamp {
+            directory: false,
+            link: false,
+            length: 8,
+            hash: 1,
+        };
+        let captured = BTreeMap::from([(back.clone(), Some(there)), (gone.clone(), Some(there))]);
+        let mut accepted = BTreeMap::new();
+        add_unread(&captured, &mut accepted);
+        let mut baseline = BTreeMap::new();
+        let mut pending = BTreeSet::from([back.clone(), gone]);
+        for (path, expected) in accepted {
+            let current = (path == back).then_some(&there);
+            let expected = expected.as_ref();
+            record_accepted_stamp(&root, &path, expected, current, &mut baseline, &mut pending);
+        }
+        assert!(baseline.is_empty());
+        assert_eq!(pending, BTreeSet::from([back]));
     }
 
     #[test]
@@ -5129,10 +5319,30 @@ mod tests {
         assert!(writing.delivers_file_edits());
         writing.fail("Studio rejected the push".to_string());
         assert!(!writing.delivers_file_edits());
+        let errors = |control: &Control| {
+            let status = control.snapshot();
+            ["error", "lastError"].map(|key| status[key].as_str().map(str::to_string))
+        };
+        let rejected = || Some("Studio rejected the push".to_string());
+        assert_eq!(errors(&writing), [rejected(), None]);
+        writing.retry();
+        assert_eq!(errors(&writing), [None, rejected()]);
         writing.clear_error();
+        assert_eq!(errors(&writing), [None, None]);
         assert!(writing.delivers_file_edits());
+        writing.fail(format!("{PULL_FAILED}no answer"));
+        writing.clear_files_error();
+        assert_eq!(errors(&writing)[0], Some(format!("{PULL_FAILED}no answer")));
+        assert!(writing.retry_pull.swap(false, Ordering::AcqRel));
+        writing.fail("Studio rejected the push".to_string());
+        writing.clear_files_error();
+        assert_eq!(errors(&writing), [None, None]);
+        assert!(!writing.retry_pull.load(Ordering::Acquire));
         writing.set_mode(PairMode::Verify);
         assert!(!writing.delivers_file_edits());
+        writing.fail("Studio rejected the push".to_string());
+        writing.clear_error();
+        assert_eq!(errors(&writing), [None, rejected()]);
         assert!(!session(PairMode::Verify, false).delivers_file_edits());
         assert!(!session(PairMode::Reconcile, true).delivers_file_edits());
 
@@ -5207,6 +5417,42 @@ mod tests {
         live.stop_ended(&root, &bridge);
         assert!(live.control(7).is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What a push took out of Studio while its file was away is sent again,
+    /// also with the text it had before.
+    #[test]
+    fn a_script_that_a_push_left_goes_to_studio_unchanged_too() {
+        let root = PathBuf::from("test-project");
+        let project = project_at(&root);
+        let [left, kept] = ["Left", "Kept"].map(|name| root.join(format!("src/{name}.luau")));
+        let held = FileStamp {
+            directory: false,
+            link: false,
+            length: 8,
+            hash: 1,
+        };
+        let snapshot = BTreeMap::from([(left.clone(), held), (kept, held)]);
+        for full in [false, true] {
+            let mut baseline = snapshot.clone();
+            let entries = (snapshot.iter()).map(|(path, held)| (path.clone(), Some(*held)));
+            let captured = CapturedState {
+                full,
+                scopes: BTreeSet::new(),
+                entries: entries.collect(),
+                left: BTreeSet::from([left.clone()]),
+            };
+            let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+            apply_captured_rebase(
+                &project,
+                &mut baseline,
+                &snapshot,
+                &mut pending,
+                &mut blocked,
+                captured,
+            );
+            assert_eq!(pending, BTreeSet::from([left.clone()]), "{full}");
+        }
     }
 
     /// A file Studio deferred fields of after a push is not synchronized: it
