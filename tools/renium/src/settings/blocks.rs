@@ -2347,7 +2347,7 @@ impl<'a> BlockStore<'a> {
                 Ok((open, values))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut rows = (batch.iter())
+        let mut rows = (batch.par_iter())
             .map(|index| edit.document.instances[edit.ranges[*index].clone()].to_vec())
             .collect::<Vec<_>>();
         let mut blocks = Vec::with_capacity(opened.len());
