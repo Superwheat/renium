@@ -2419,7 +2419,7 @@ fn settled_beside(
     if !conflicts.iter().any(in_a_store) {
         return Ok(settled);
     }
-    let mut scripts = std::array::from_fn::<_, 5, _>(|_| ScriptFiles::new());
+    let mut stores = Vec::new();
     for store in differences.iter().filter(|path| is_store_path(path)) {
         let entries = sides.map(|side| side.entries.get(store));
         let named = |entries: [Option<&SnapshotEntry>; 4]| {
@@ -2452,9 +2452,6 @@ fn settled_beside(
         if contested {
             files = named(entries)?;
         }
-        for (scripts, files) in scripts.iter_mut().zip(files) {
-            scripts.extend(files);
-        }
         let held = match entries {
             [
                 Some(SnapshotEntry::File(base)),
@@ -2470,23 +2467,31 @@ fn settled_beside(
             _ => None,
         };
         let names = script_paths_of(&scripts_document(held.as_ref().or(entries[1]))?, store)?;
-        scripts[4].extend(script_files(names, |_| true));
+        stores.push((files, script_files(names, |_| true)));
     }
-    let [was, theirs, files, own, both] = scripts;
-    let scripts = was.values().chain(theirs.values());
+    let scripts = stores.iter().flat_map(|(files, _)| &files[..2]);
+    let scripts = scripts.flat_map(HashMap::values);
     settled.extend(scripts.map(|[_, script]| (script.clone(), None)));
-    for (id, [name, _]) in both {
-        let sides = [&was, &theirs, &files, &own].map(|side| side.get(&id));
-        let mut places = sides.into_iter().flatten().flatten();
-        let contested = removed.contains(&id) || places.any(|path| conflicts.contains(path));
-        let text = match theirs.get(&id).filter(|_| !contested) {
-            Some([_, script]) => match studio.entries.get(script) {
-                Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
-                _ => None,
-            },
-            None => was.get(&id).and_then(|[_, script]| synced(script)),
-        };
-        settled.insert(file_in_place(&name, [sides[1], sides[0]]), text);
+    for (here, both) in &stores {
+        for (id, [name, _]) in both {
+            // One that moved is in another store on some side. Two scripts of
+            // two stores may have one id as well.
+            let [was, theirs, files, own] = std::array::from_fn(|side| {
+                let elsewhere = stores.iter().filter(|(_, both)| !both.contains_key(id));
+                let elsewhere = elsewhere.map(|(files, _)| files);
+                (std::iter::once(here).chain(elsewhere)).find_map(|files| files[side].get(id))
+            });
+            let mut places = [was, theirs, files, own].into_iter().flatten().flatten();
+            let contested = removed.contains(id) || places.any(|path| conflicts.contains(path));
+            let text = match theirs.filter(|_| !contested) {
+                Some([_, script]) => match studio.entries.get(script) {
+                    Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
+                    _ => None,
+                },
+                None => was.and_then(|[_, script]| synced(script)),
+            };
+            settled.insert(file_in_place(name, [theirs, was]), text);
+        }
     }
     Ok(settled)
 }
