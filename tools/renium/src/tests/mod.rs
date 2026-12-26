@@ -852,6 +852,7 @@ fn synthesized_mesh_initial_size_uses_cumulative_model_scale() {
     let mut inner_model_properties = Map::new();
     inner_model_properties.insert("Scale".to_string(), json!(0.5));
     let mut mesh_properties = Map::new();
+    mesh_properties.insert("MeshId".to_string(), json!("rbxassetid://1"));
     mesh_properties.insert(
         "Size".to_string(),
         json!({ "_type": "Vector3", "x": 2.0, "y": 4.0, "z": 6.0 }),
@@ -2205,6 +2206,7 @@ fn base_place_numbers_take_the_declared_width_before_writing() {
 #[test]
 fn bytecode_export_uses_size_for_file_created_meshes_in_all_formats() {
     let mut properties = Map::new();
+    properties.insert("MeshId".to_string(), json!("rbxassetid://1"));
     properties.insert("Size".to_string(), vector3_json(4.0, 5.0, 6.0));
     let (project_root, settings_path) =
         write_mesh_export_fixture("file-created-mesh", None, properties);
@@ -2302,8 +2304,16 @@ fn synthesized_mesh_initial_size_handles_metadata_states() {
         ),
         (
             "MeshPart",
-            Map::from_iter([("Size".to_string(), vector3_json(4.0, 5.0, 6.0))]),
+            Map::from_iter([
+                ("Size".to_string(), vector3_json(4.0, 5.0, 6.0)),
+                ("MeshId".to_string(), json!("rbxassetid://1")),
+            ]),
             Some((4.0, 5.0, 6.0)),
+        ),
+        (
+            "MeshPart",
+            Map::from_iter([("Size".to_string(), vector3_json(4.0, 5.0, 6.0))]),
+            None,
         ),
     ] {
         let document = single_mesh_document(class_name, properties);

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::types::{
@@ -28,7 +28,6 @@ use rbx_reflection::{
     ClassDescriptor as RbxClassDescriptor, DataType as RbxDataType,
     PropertyDescriptor as RbxPropertyDescriptor, PropertyKind as RbxPropertyKind,
     PropertySerialization as RbxPropertySerialization, ReflectionDatabase,
-    Scriptability as RbxScriptability,
 };
 use serde_json::{Map, Value, json};
 
@@ -1025,7 +1024,13 @@ fn raw_vector3(raw: &RawBlockValue<'_>) -> Option<RbxVector3> {
     }
 }
 
+/// Whether a part never got a mesh: Studio saves it without the size of one.
+fn lacks_mesh(class_name: &str, holds: impl Fn(&str) -> bool) -> bool {
+    class_name == "MeshPart" && !holds("MeshId") && !holds("MeshContent")
+}
+
 pub(crate) fn synthesized_mesh_initial_size_from_raw(
+    class_name: &str,
     properties: &[(&str, RawBlockValue<'_>)],
     triangle_mesh_part: bool,
     ancestor_scale: impl FnOnce() -> Option<f32>,
@@ -1051,6 +1056,11 @@ pub(crate) fn synthesized_mesh_initial_size_from_raw(
         .filter(rbx_vector3_is_non_zero)
     {
         return Some(mesh_size);
+    }
+    if lacks_mesh(class_name, |name| {
+        properties.iter().any(|(k, _)| *k == name)
+    }) {
+        return None;
     }
     let size = find("Size", "size")
         .and_then(raw_vector3)
@@ -1277,12 +1287,16 @@ pub(crate) fn synthesized_mesh_initial_size_for_rbx_export_class(
     triangle_mesh_part: bool,
 ) -> Option<RbxVector3> {
     let instance = document.instances.get(index)?;
-    synthesized_mesh_initial_size_from_values(&instance.properties, triangle_mesh_part, || {
-        cumulative_ancestor_model_scale(document, index)
-    })
+    synthesized_mesh_initial_size_from_values(
+        &instance.class_name,
+        &instance.properties,
+        triangle_mesh_part,
+        || cumulative_ancestor_model_scale(document, index),
+    )
 }
 
 pub(crate) fn synthesized_mesh_initial_size_from_values(
+    class_name: &str,
     properties: &Map<String, Value>,
     triangle_mesh_part: bool,
     ancestor_scale: impl FnOnce() -> Option<f32>,
@@ -1306,6 +1320,9 @@ pub(crate) fn synthesized_mesh_initial_size_from_values(
         .filter(rbx_vector3_is_non_zero)
     {
         return Some(mesh_size);
+    }
+    if lacks_mesh(class_name, |name| properties.contains_key(name)) {
+        return None;
     }
 
     let size = properties
@@ -1629,8 +1646,7 @@ fn rbx_serialized_property_descriptor<'db>(
 /// The binary writer fills from the reflection database instead and, for a
 /// member it cannot default, from zero values, an invalid enum among them.
 /// Fill those from the values the stores carry so a saved field unknown to
-/// the database keeps the engine's value on every instance (`fill_members`),
-/// and drop empty unscriptable blobs, which Studio leaves out of its own saves.
+/// the database keeps the engine's value on every instance (`fill_members`).
 /// Studio reads a StyleRule's property map strictly: an empty map must still
 /// carry its zero count (four bytes), where the attribute writer emits
 /// nothing and Studio then refuses the place ("Failed to read StyleRule
@@ -1673,7 +1689,6 @@ pub(crate) fn normalize_export_dom(
             // Indexed collection and merging in traversal order preserve the
             // original first-seen tie breaker, independently of worker scheduling.
             let mut presence = AHashMap::<rbx_dom_weak::Ustr, ExportPresence>::new();
-            let mut empty = Vec::new();
             // Keep only a worker batch of samples, even if unknown members
             // contain large strings in a service with millions of instances.
             let batch_rows = 2048usize.saturating_mul(rayon::current_num_threads());
@@ -1683,23 +1698,17 @@ pub(crate) fn normalize_export_dom(
                     .map(|chunk| scan_export_presence(dom, database, class_name, chunk))
                     .collect::<Vec<_>>();
                 for chunk in chunks {
-                    empty.extend(chunk.empty);
-                    for (name, values) in chunk.presence {
+                    for (name, values) in chunk {
                         if let Some(values) = values {
                             presence.entry(name).or_default().merge(values);
                         }
                     }
                 }
             }
-            (referents, presence, empty)
+            (referents, presence)
         })
         .collect::<Vec<_>>();
-    for (referents, presence, empty) in scanned {
-        for (referent, name) in empty {
-            if let Some(instance) = dom.get_by_ref_mut(referent) {
-                instance.properties.remove(&name);
-            }
-        }
+    for (referents, presence) in scanned {
         for (name, values) in presence {
             if !fill_members || values.present >= referents.len() {
                 continue;
@@ -1723,32 +1732,22 @@ pub(crate) fn normalize_export_dom(
     }
 }
 
-#[derive(Default)]
-struct ExportPresenceScan {
-    presence: AHashMap<rbx_dom_weak::Ustr, Option<ExportPresence>>,
-    empty: Vec<(RbxRef, rbx_dom_weak::Ustr)>,
-}
-
 fn scan_export_presence(
     dom: &RbxWeakDom,
     database: &ReflectionDatabase<'_>,
     class_name: rbx_dom_weak::Ustr,
     referents: &[RbxRef],
-) -> ExportPresenceScan {
+) -> AHashMap<rbx_dom_weak::Ustr, Option<ExportPresence>> {
     let class = database.classes.get(class_name.as_str());
-    let mut scan = ExportPresenceScan::default();
+    let mut presence = AHashMap::new();
     for referent in referents {
         let Some(instance) = dom.get_by_ref(*referent) else {
             continue;
         };
         for (name, value) in &instance.properties {
-            if is_empty_unscriptable_blob(database, class_name.as_str(), name.as_str(), value) {
-                scan.empty.push((*referent, *name));
-                continue;
-            }
             // Reflected defaults already supply missing values. Resolve that
             // once per class member, and never clone values for unused counts.
-            let values = scan.presence.entry(*name).or_insert_with(|| {
+            let values = presence.entry(*name).or_insert_with(|| {
                 let has_default = class.is_some_and(|class| {
                     database
                         .find_default_property(class, name.as_str())
@@ -1765,7 +1764,7 @@ fn scan_export_presence(
             }
         }
     }
-    scan
+    presence
 }
 
 const EXPORT_FILL_DISTINCT_LIMIT: usize = 64;
@@ -1837,8 +1836,9 @@ pub(crate) const COLLISION_HULL_PROPERTY: &str = "PhysicalConfigData";
 
 /// Saved members an import keeps even at their reflection default: Studio
 /// always writes them, and Open Cloud treats SurfaceAppearance as a type that
-/// must round-trip byte for byte.
-pub(crate) const RETAINED_DEFAULT_PROPERTIES: [&str; 2] = [COLLISION_HULL_PROPERTY, "SurfaceSlot"];
+/// must round-trip byte for byte. A weld without its offset is a new one.
+pub(crate) const RETAINED_DEFAULT_PROPERTIES: [&str; 3] =
+    [COLLISION_HULL_PROPERTY, "SurfaceSlot", WELD_OFFSET_PROPERTY];
 
 /// A union, negation or intersection: a part whose geometry is the result of
 /// a CSG operation the engine stores as opaque data.
@@ -2216,14 +2216,9 @@ pub(crate) fn physical_hint(name: &str) -> &'static str {
     }
 }
 
-/// What Studio saves for `Enabled` of a WeldConstraint: whether it is on, and
-/// whether it holds the offset of its parts.
-fn weld_state(enabled: bool) -> RbxVariant {
-    RbxVariant::Int32(if enabled { 3 } else { 0 })
-}
-
 /// Adds what Studio saves in place of `Enabled` for a script and a weld. Tells
-/// whether the property `name` is dealt with: a weld's own State is older.
+/// whether the property `name` is dealt with: a weld's own State is older, and
+/// one that is turned on takes the offset its parts stand at.
 fn saves_switch(
     builder: &mut RbxInstanceBuilder,
     database: &ReflectionDatabase<'_>,
@@ -2236,7 +2231,8 @@ fn saves_switch(
         return false;
     }
     match enabled() {
-        Some(enabled) if is_weld => builder.add_property("State", weld_state(enabled)),
+        Some(true) if is_weld => {}
+        Some(false) if is_weld => builder.add_property("State", RbxVariant::Int32(0)),
         Some(enabled) if rbx_reflection_class_is_a(database, class_name, "BaseScript") => {
             builder.add_property("Disabled", RbxVariant::Bool(!enabled));
         }
@@ -2245,32 +2241,121 @@ fn saves_switch(
     true
 }
 
-const WELD_PROPERTIES: [&str; 4] = ["CFrame0", "Part0", "Part1", "CFrame"];
+const WELD_OFFSET_PROPERTY: &str = "CFrame0";
+const WELD_PROPERTIES: [&str; 5] = [WELD_OFFSET_PROPERTY, "Part0", "Part1", "CFrame", "State"];
+
+/// Where the second part of a weld stands from the first, by their CFrames,
+/// and whether the offset it holds is another one.
+pub(crate) fn weld_stand(offset: LinkCFrame, parts: [LinkCFrame; 2]) -> (LinkCFrame, bool) {
+    let stands = parts[0].inverse().then(parts[1]);
+    (stands, !offset.is_near(stands, 0.02))
+}
+
+/// Whether the parts of a weld stand in two services, by the classes of what
+/// they stand under. Such a weld holds nothing, and as a capture of one service
+/// cannot compare the two, it stays as it is everywhere.
+fn in_two_services(tops: [rbx_dom_weak::Ustr; 2]) -> bool {
+    let is_service = |class: &rbx_dom_weak::Ustr| {
+        (rbx_reflection_database::get().ok())
+            .and_then(|database| database.classes.get(class.as_str()))
+            .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
+    };
+    tops[0] != tops[1] && tops.iter().all(is_service)
+}
+
+fn placed(value: Option<&RbxVariant>) -> LinkCFrame {
+    match value {
+        Some(RbxVariant::CFrame(place)) => LinkCFrame::from(place),
+        _ => LinkCFrame::IDENTITY,
+    }
+}
 
 /// The offset the two parts of a WeldConstraint stand at, where the weld does
-/// not hold it. Studio saves it with the weld and holds the parts to it once
-/// the game runs: a new weld has none, and that of one whose part was moved is
-/// out of date. `names` are those of `WELD_PROPERTIES`.
+/// not hold it: a new weld has none, and that of one whose part was moved in
+/// the files is out of date. Studio holds the parts to the offset it finds
+/// with a State of 3, which is the default, and takes it from where they stand
+/// with any other. A State the files name is that of a weld to leave alone:
+/// see `name_state_of_apart_welds`. `names` are those of `WELD_PROPERTIES`.
 fn weld_offset(
     dom: &RbxWeakDom,
     weld: &rbx_dom_weak::Instance,
-    [offset, part0, part1, cframe]: &[rbx_dom_weak::Ustr; 4],
+    [offset, part0, part1, cframe, state]: &[rbx_dom_weak::Ustr; 5],
 ) -> Option<LinkCFrame> {
-    const NEAR: f64 = 0.02;
-    let place = |instance: &rbx_dom_weak::Instance, name| match instance.properties.get(name)? {
-        RbxVariant::CFrame(place) => Some(LinkCFrame::from(place)),
+    if weld.properties.contains_key(state) {
+        return None;
+    }
+    let part = |name| match weld.properties.get(name)? {
+        RbxVariant::Ref(part) => dom.get_by_ref(*part),
         _ => None,
     };
-    let part = |weld: &rbx_dom_weak::Instance, name| match weld.properties.get(name)? {
-        RbxVariant::Ref(part) => place(dom.get_by_ref(*part)?, cframe),
+    let top = |part: &rbx_dom_weak::Instance| {
+        let (mut class, mut above) = (part.class, part.parent());
+        while let Some(instance) = dom
+            .get_by_ref(above)
+            .filter(|above| above.parent().is_some())
+        {
+            (class, above) = (instance.class, instance.parent());
+        }
+        class
+    };
+    let parts = [part(part0)?, part(part1)?];
+    let held = weld.properties.get(offset);
+    let places = parts.map(|part| placed(part.properties.get(cframe)));
+    let (stands, apart) = weld_stand(placed(held), places);
+    (held.is_none() || apart && !in_two_services(parts.map(top))).then_some(stands)
+}
+
+/// Names the State, else left out as the default, of each weld whose parts
+/// stand elsewhere than its offset holds them. Studio saves such welds of parts
+/// outside the world, and moves the parts once they come into it.
+pub(crate) fn name_state_of_apart_welds(flat: &mut rbx_binary::FlatDom) {
+    fn held<'v>(
+        instance: &'v rbx_binary::FlatInstance,
+        name: &rbx_dom_weak::Ustr,
+    ) -> Option<&'v RbxVariant> {
+        let mut properties = instance.properties.iter();
+        properties.find_map(|(held, value)| (held == name).then_some(value))
+    }
+    let [offset, part0, part1, cframe, state] = &WELD_PROPERTIES.map(rbx_dom_weak::Ustr::from);
+    let part = |weld, name| match held(weld, name)? {
+        RbxVariant::Ref(part) => Some(*part),
         _ => None,
     };
-    let stands = part(weld, part0)?.inverse().then(part(weld, part1)?);
-    match place(weld, offset) {
-        Some(held) => (!held.is_near(stands, NEAR)).then_some(stands),
-        // The store holds no offset for parts at one and the same place.
-        None if stands.is_near(LinkCFrame::IDENTITY, 1e-6) => Some(LinkCFrame::IDENTITY),
-        None => Some(stands),
+    let welds = (flat.instances.iter().enumerate())
+        .filter(|(_, weld)| weld.class == "WeldConstraint" && held(weld, state).is_none())
+        .filter_map(|(at, weld)| Some((at, [part(weld, part0)?, part(weld, part1)?])))
+        .collect::<Vec<_>>();
+    let parts = (welds.iter())
+        .flat_map(|(_, parts)| *parts)
+        .collect::<AHashSet<_>>();
+    if parts.is_empty() {
+        return;
+    }
+    let places = (flat.instances.iter())
+        .filter(|instance| parts.contains(&instance.referent))
+        .map(|part| (part.referent, (part, placed(held(part, cframe)))))
+        .collect::<AHashMap<_, _>>();
+    let top = |part: &rbx_binary::FlatInstance| {
+        let (mut class, mut above) = (part.class, part.parent_index);
+        while let Some(instance) = above.map(|above| &flat.instances[above]) {
+            (class, above) = (instance.class, instance.parent_index);
+        }
+        class
+    };
+    let apart = (welds.into_iter())
+        .filter(|(at, [part0, part1])| {
+            let places = (places.get(part0)).zip(places.get(part1));
+            places.is_some_and(|((part0, place0), (part1, place1))| {
+                let offset = placed(held(&flat.instances[*at], offset));
+                weld_stand(offset, [*place0, *place1]).1
+                    && !in_two_services([part0, part1].map(|part| top(part)))
+            })
+        })
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    for at in apart {
+        let properties = &mut flat.instances[at].properties;
+        properties.push((*state, RbxVariant::Int32(3)));
     }
 }
 
@@ -2299,15 +2384,11 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
         entry.0 += 1;
         entry.1 += usize::from(takes_box || has_collision_hull(instance));
     }
-    let [offset, ..] = weld_names;
-    let state = rbx_dom_weak::Ustr::from("State");
+    let [offset, .., state] = weld_names;
     for (weld, stands) in welds {
         if let Some(weld) = dom.get_by_ref_mut(weld) {
-            let properties = &mut weld.properties;
-            properties.insert(offset, RbxVariant::CFrame(stands.into()));
-            if !matches!(properties.get(&state), Some(RbxVariant::Int32(0))) {
-                properties.insert(state, weld_state(true));
-            }
+            (weld.properties).insert(offset, RbxVariant::CFrame(stands.into()));
+            weld.properties.insert(state, RbxVariant::Int32(3));
         }
     }
     give_box_hulls(dom, boxed);
@@ -2323,27 +2404,6 @@ pub(crate) fn finish_place_dom(dom: &mut RbxWeakDom) {
             ),
         );
     }
-}
-
-fn is_empty_unscriptable_blob(
-    database: &ReflectionDatabase<'_>,
-    class_name: &str,
-    name: &str,
-    value: &RbxVariant,
-) -> bool {
-    let RbxVariant::BinaryString(bytes) = value else {
-        return false;
-    };
-    if !<[u8]>::is_empty(bytes.as_ref())
-        || database
-            .classes
-            .get(class_name)
-            .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
-    {
-        return false;
-    }
-    rbx_property_descriptor(database, class_name, name)
-        .is_some_and(|descriptor| matches!(descriptor.scriptability, RbxScriptability::None))
 }
 
 fn report_unknown_numeric_member(class_name: &str, name: &str) {
@@ -4650,7 +4710,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_fills_undefaulted_members_from_the_stores_and_drops_empty_blobs() {
+    fn export_fills_undefaulted_members_from_the_stores() {
         let database = rbx_reflection_database::get().unwrap();
         let mut dom = RbxWeakDom::new(RbxInstanceBuilder::new("DataModel"));
         let workspace = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("Workspace"));
@@ -4666,19 +4726,11 @@ mod tests {
                 .with_property("UndefaultedMode", RbxVariant::Enum(RbxEnum::from_u32(0))),
         );
         let plain_texture = dom.insert(workspace, RbxInstanceBuilder::new("Texture"));
-        let model = dom.insert(
+        let blob = |bytes: &[u8]| RbxVariant::BinaryString(RbxBinaryString::from(bytes.to_vec()));
+        let link = dom.insert(
             workspace,
-            RbxInstanceBuilder::new("Model").with_property(
-                "SerializedOverrides",
-                RbxVariant::BinaryString(RbxBinaryString::new()),
-            ),
-        );
-        let overridden = dom.insert(
-            workspace,
-            RbxInstanceBuilder::new("Model").with_property(
-                "SerializedOverrides",
-                RbxVariant::BinaryString(RbxBinaryString::from(vec![1u8])),
-            ),
+            RbxInstanceBuilder::new("PackageLink")
+                .with_property("SerializedDefaultAttributes", blob(&[])),
         );
         let part = dom.insert(
             workspace,
@@ -4719,10 +4771,9 @@ mod tests {
             [Some(fidelity(0)), Some(fidelity(COLLISION_FIDELITY_BOX))],
             "a part with the box hull is a Box part"
         );
-        assert_eq!(property(model, "SerializedOverrides"), None);
         assert_eq!(
-            property(overridden, "SerializedOverrides"),
-            Some(RbxVariant::BinaryString(RbxBinaryString::from(vec![1u8])))
+            property(link, "SerializedDefaultAttributes"),
+            Some(blob(&[]))
         );
         assert_eq!(
             property(part, "Transparency"),
@@ -4887,20 +4938,41 @@ mod tests {
             let part = RbxInstanceBuilder::new("Part").with_property("CFrame", place);
             dom.insert(workspace, part)
         });
-        let weld = RbxInstanceBuilder::new("WeldConstraint")
-            .with_property("Part0", RbxVariant::Ref(post))
-            .with_property("Part1", RbxVariant::Ref(arm))
-            .with_property("CFrame0", RbxCFrame::new(vector3([9.0; 3]), turned));
-        let weld = dom.insert(workspace, weld);
+        let origin = dom.insert(workspace, RbxInstanceBuilder::new("Part"));
+        let held = RbxCFrame::new(vector3([9.0; 3]), turned);
+        let weld = |part0| {
+            RbxInstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", RbxVariant::Ref(part0))
+                .with_property("Part1", RbxVariant::Ref(arm))
+        };
+        let of_origin = dom.insert(workspace, weld(origin));
+        let stored = [0, 1, 3].map(|state| {
+            let weld = weld(post).with_property("CFrame0", held);
+            dom.insert(workspace, weld.with_property("State", state))
+        });
+        let storage = dom.insert(dom.root_ref(), RbxInstanceBuilder::new("ReplicatedStorage"));
+        let away = dom.insert(storage, RbxInstanceBuilder::new("Part"));
+        let across = [weld(away), weld(away).with_property("CFrame0", held)]
+            .map(|weld| dom.insert(workspace, weld));
+        let weld = dom.insert(workspace, weld(post).with_property("CFrame0", held));
         normalize_export_dom(&mut dom, rbx_reflection_database::get().unwrap(), true);
         finish_place_dom(&mut dom);
+        let offset = |weld| dom.get_by_ref(weld).unwrap().properties[&"CFrame0".into()].clone();
         assert_eq!(
-            dom.get_by_ref(weld).unwrap().properties[&"CFrame0".into()],
+            offset(weld),
             RbxVariant::CFrame(RbxCFrame::new(
                 vector3([-2.0, 2.0, 0.0]),
                 RbxMatrix3::identity()
             ))
         );
+        let from_origin = RbxCFrame::new(vector3([1.0, 7.0, 2.0]), turned);
+        assert_eq!(offset(of_origin), RbxVariant::CFrame(from_origin));
+        // Of a weld between two services the offset it has stays.
+        assert_eq!(
+            across.map(offset),
+            [from_origin, held].map(RbxVariant::CFrame)
+        );
+        assert_eq!(stored.map(offset), [held; 3].map(RbxVariant::CFrame));
         assert_eq!(
             dom.get_by_ref(boxed).unwrap().properties.get(&key),
             Some(&RbxVariant::SharedString(RbxSharedString::new(

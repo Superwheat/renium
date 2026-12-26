@@ -224,6 +224,74 @@ fn pull(
 }
 
 #[test]
+fn a_part_moved_outside_the_world_names_the_state_of_its_weld() {
+    let end = |id: &str| json!({"_type": "Ref", "settingsId": id});
+    let at = |y: f64| json!({"_type": "CFrame", "components": [0.0, y, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+    // Two parts and the weld between them, whose offset is 5.
+    let model = |y: f64, weld: Value| {
+        let mut values = json!({"Part0": end("p1"), "Part1": end("p2"), "CFrame0": at(5.0)});
+        for (name, value) in weld.as_object().unwrap() {
+            match value.is_null() {
+                true => values.as_object_mut().unwrap().remove(name),
+                false => values
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(name.clone(), value.clone()),
+            };
+        }
+        encoded(&settings_document(vec![
+            row("rs", "Store", "Folder", None, json!({})),
+            row("p1", "P1", "Part", Some(0), json!({})),
+            row("p2", "P2", "Part", Some(0), json!({"CFrame": at(y)})),
+            row("weld", "Weld", "WeldConstraint", Some(1), values),
+        ]))
+    };
+    let settled = |service: &str, before: Vec<u8>, now: Vec<u8>| {
+        let mut store = TouchedStore {
+            service: service.into(),
+            path: PathBuf::new(),
+            now,
+            restructured: None,
+        };
+        settles_weld_states(&before, &mut store)
+            .unwrap()
+            .then_some(store.now)
+    };
+    let storage = |before, now| settled("ReplicatedStorage", before, now);
+    let (none, apart) = (json!({}), json!({"State": 3}));
+    let moved = model(8.0, none.clone());
+    assert_eq!(
+        storage(model(5.0, none.clone()), moved.clone()),
+        Some(model(8.0, apart.clone()))
+    );
+    assert_eq!(
+        settled("Workspace", model(5.0, none.clone()), moved.clone()),
+        Some(moved.clone())
+    );
+    // The part went back, or on.
+    assert_eq!(
+        storage(model(8.0, apart.clone()), model(5.0, apart.clone())),
+        Some(model(5.0, none.clone()))
+    );
+    let further = model(9.0, apart.clone());
+    assert_eq!(storage(model(8.0, apart), further.clone()), Some(further));
+    // Studio takes the offset of a new weld from where its parts stand.
+    let new = model(8.0, json!({"State": 1}));
+    assert_eq!(
+        storage(model(5.0, json!({"State": 1})), new.clone()),
+        Some(new)
+    );
+    // The files moved the part, or never held the offset: Studio's is unknown.
+    assert_eq!(storage(moved.clone(), model(9.0, none.clone())), None);
+    assert_eq!(storage(moved.clone(), moved.clone()), Some(moved));
+    let without = json!({"CFrame0": null});
+    assert_eq!(
+        storage(model(5.0, without.clone()), model(8.0, without)),
+        None
+    );
+}
+
+#[test]
 fn named_values_are_written_as_a_whole_pull_writes_them() {
     let studio = edited(|place| {
         set(place, "p1", "Transparency", json!(0.5));

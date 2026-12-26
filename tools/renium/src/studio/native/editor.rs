@@ -2475,6 +2475,7 @@ fn decode_native_service_dom(
                 group.service
             )
         })?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", group.service),
         decode_started,
@@ -2706,6 +2707,7 @@ fn decode_native_serialization_batch(
             error
         ),
     };
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", batch.id),
         decode_started,

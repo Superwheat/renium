@@ -1796,6 +1796,7 @@ fn read_place_chunk_values(
                 )
             });
             let initial_size = crate::rbx::encode::synthesized_mesh_initial_size_from_values(
+                &row.class_name,
                 &values.properties,
                 mesh,
                 || ancestor_scales[index],
@@ -2610,6 +2611,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                             });
                                         let initial_size =
                                             crate::rbx::encode::synthesized_mesh_initial_size_from_raw(
+                                                &instance.class_name,
                                                 &row_props[local],
                                                 mesh,
                                                 || ancestor_scales[index],

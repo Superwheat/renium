@@ -267,6 +267,7 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         "Batch op 0 (add #rack): PrimaryPart takes a part inside the Model, and it holds no Pole and no other part"
     );
     // A place holds welded parts where they stand, also after one was moved.
+    // Studio takes the offset of one that is off once it is turned on.
     let place = fx.path("welds.rbxl");
     let bolt = r##"[
         {"parent":"Workspace","name":"Bolt","class":"Part","ref":"bolt","props":{"CFrame":"4,2,0;0,90,0"}},
@@ -274,7 +275,7 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         {"parent":"#bolt","name":"Weld","class":"WeldConstraint","props":{"Part0":"#bolt","Part1":"#nut"}}
     ]"##;
     run_batch(&fx, bolt).unwrap();
-    for (height, enabled) in [(3, true), (7, false)] {
+    for (height, enabled) in [(3, true), (7, false), (6, true)] {
         let moved = format!("Position.Y={height}");
         fx.text(&["bs", "-f", &store, "Bolt.Nut", "-p", &moved])
             .ok();
@@ -292,12 +293,9 @@ fn a_batch_checks_the_unresolved_references_its_copies_carry() {
         let Some(RbxVariant::CFrame(offset)) = held("CFrame0") else {
             panic!("the weld holds no offset");
         };
-        let up = offset.position.y;
-        assert!(
-            (up - (height - 2) as f32).abs() < 1e-3,
-            "{height}: {offset:?}"
-        );
-        assert!((offset.orientation.x.z + 1.0).abs() < 1e-3, "{offset:?}");
+        let (up, turn) = (offset.position.y, offset.orientation.x.z);
+        let stands = (up - (height - 2) as f32).abs() < 1e-3 && (turn + 1.0).abs() < 1e-3;
+        assert!(stands || !enabled, "{height}: {offset:?}");
         let state = if enabled { 3 } else { 0 };
         assert_eq!(held("State"), Some(RbxVariant::Int32(state)));
         // As Studio saves it, and as an import brings it.
