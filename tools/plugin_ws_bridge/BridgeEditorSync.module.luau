@@ -3714,6 +3714,12 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	end
 	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
 	if okWrite then
+		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
+			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
+			local row = stats.protectedWrites[#stats.protectedWrites]
+			row.missing = true
+			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
+		end
 		return
 	end
 	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
@@ -11378,14 +11384,14 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 		local propertyChanges = params.propertyChanges
 		if not aborted and type(propertyChanges) == "table" then
-			if not aborted then
-				for index, change in ipairs(propertyChanges) do
+			TransactionState.eachResolving(propertyChanges, ctx, function(change, index)
+				if not aborted then
 					stats.verificationRow = if verifyOnly then index else nil
-					if not runStep(applyPropertyChange, change, ctx, stats, touchedServices) then
-						break
-					end
+					runStep(applyPropertyChange, change, ctx, stats, touchedServices)
 				end
-			end
+			end, function(change)
+				return type(change) == "table" and type(change.properties) == "table" and change.properties.Name ~= nil
+			end)
 		end
 		stats.verificationRow = nil
 

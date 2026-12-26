@@ -3863,7 +3863,6 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
         return Ok(false);
     }
     let unwritten = [
-        "unsupportedProperties",
         "protectedPending",
         "supplementalImportPendingWrites",
         "protectedOfflineApply",
@@ -3871,6 +3870,7 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
     if failed
         || summary.get("verified") == Some(&Value::Bool(false))
         || unwritten.iter().any(|key| summary.contains_key(*key))
+        || !unkept::lacks_targets_alone(summary)
     {
         return Err("the push left changes unwritten or unverified");
     }

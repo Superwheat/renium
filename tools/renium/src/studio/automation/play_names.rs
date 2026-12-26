@@ -716,6 +716,8 @@ mod tests {
         ] {
             assert_eq!(free_names(code).join(" "), names, "{code}");
         }
+        let own = crate::bytecode::edit::read_back_luau(&[], &Default::default());
+        assert_eq!(free_names(&own), ["storedInstance"]);
     }
 
     #[test]
