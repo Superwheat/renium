@@ -72,6 +72,8 @@ pub(crate) fn package_notice_connected(pid: u32) -> bool {
 pub(crate) fn daemon_bridge_ports() -> Option<Vec<u16>> {
     DAEMON_BRIDGE_PORTS.get().cloned()
 }
+/// The most that goes to Studio in one request where it can go in several:
+/// Studio's window stands still while it reads one.
 pub(crate) const MAX_BRIDGE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRIDGE_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BRIDGE_UNRELATED_MESSAGES: usize = 64;
@@ -2828,7 +2830,6 @@ impl BridgeServer {
         let socket_config = WebSocketConfig::default()
             .read_buffer_size(256 * 1024)
             .write_buffer_size(32 * 1024)
-            .max_write_buffer_size(MAX_BRIDGE_MESSAGE_BYTES)
             .max_message_size(Some(MAX_BRIDGE_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_BRIDGE_MESSAGE_BYTES))
             .accept_unmasked_frames(false);
@@ -4818,13 +4819,6 @@ impl BridgeServer {
             params: crate::settings::held::AsPayloads(params),
             profile: crate::app::profile::enabled().then_some(true),
         })?;
-        if payload.len() > MAX_BRIDGE_REQUEST_BYTES {
-            bail!(
-                "Bridge request for {method} is {} bytes, above the {MAX_BRIDGE_REQUEST_BYTES}-byte safety limit",
-                payload.len()
-            );
-        }
-
         Ok(payload)
     }
 

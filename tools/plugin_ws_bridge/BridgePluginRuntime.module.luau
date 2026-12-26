@@ -5154,7 +5154,6 @@ function BridgePluginRuntime.start(context)
 		fastReconnectWindowSeconds = FAST_RECONNECT_WINDOW_SECONDS,
 		connectSessionTimeoutSeconds = CONNECT_SESSION_TIMEOUT_SECONDS,
 		debugBridgeConnection = DEBUG_BRIDGE_CONNECTION,
-		maxRequestBytes = 16 * 1024 * 1024,
 		maxQueuedExclusiveRequests = 16,
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)

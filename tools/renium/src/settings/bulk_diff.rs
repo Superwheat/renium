@@ -997,7 +997,7 @@ fn held_columns(
     let mut marked: Option<Vec<Cow<'_, str>>> = None;
     let mut out: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
     let mut groups = BytecodeReader::new(&open.content[open.rest..]);
-    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names)? {
+    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names, &budget)? {
         if (skip_unique_id && name == UNIQUE_ID) || changed.is_some_and(|set| !set.contains(name)) {
             continue;
         }
@@ -1142,10 +1142,16 @@ pub(super) fn changed_columns(
     mut also: impl FnMut(&str, u8) -> bool,
 ) -> Result<AHashSet<String>> {
     type Groups<'a> = AHashMap<&'a str, Vec<(u8, usize, &'a [u8])>>;
-    fn groups<'a>(open: &'a OpenBlock, names: &'a [String]) -> Result<Groups<'a>> {
+    fn groups<'a>(
+        store: &BlockStore<'_>,
+        open: &'a OpenBlock,
+        names: &'a [String],
+    ) -> Result<Groups<'a>> {
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
         let mut by_name = Groups::new();
-        for (name, kind, count, body) in read_settings_property_groups(&mut reader, names)? {
+        for (name, kind, count, body) in
+            read_settings_property_groups(&mut reader, names, &store.budget)?
+        {
             by_name
                 .entry(name.as_str())
                 .or_default()
@@ -1217,7 +1223,10 @@ pub(super) fn changed_columns(
     };
     let d_names = block_property_names(desired, open_d)?;
     let o_names = block_property_names(observed, open_o)?;
-    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
+    let (d, o) = (
+        groups(desired, open_d, &d_names)?,
+        groups(observed, open_o, &o_names)?,
+    );
     let mut changed = AHashSet::new();
     for name in d.keys().chain(o.keys()) {
         let mut same = d.get(name).map(Vec::len) == o.get(name).map(Vec::len);
