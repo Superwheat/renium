@@ -3356,6 +3356,10 @@ fn automation_dispatch_managed(
     {
         return Ok(result);
     }
+    let approved = (operation == op::PUSH)
+        .then(|| approved_by_live_sync(context, parameters, state))
+        .flatten();
+    let parameters = approved.as_ref().unwrap_or(parameters);
     let writes_project = matches!(
         operation,
         op::PULL
@@ -5642,6 +5646,22 @@ fn left_to_live_sync(
     })
 }
 
+/// A push of file edits beside a Live Sync that is writing asks for no approval:
+/// it sends the same edits by itself, whatever the answer is.
+fn approved_by_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+) -> Option<Value> {
+    let sends =
+        parameters["replaceStudio"] != true && state.live_sync().delivers_file_edits(context.id);
+    sends.then(|| {
+        let mut approved = parameters.clone();
+        approved["yes"] = json!(true);
+        approved
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -7564,7 +7584,11 @@ mod tests {
         }
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
+        let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
+        assert!(approved(json!({})).is_none());
         (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
+        assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = studios
             .bridge
             .acquire_edit_gate(Some("gate-a"), "live-sync");
