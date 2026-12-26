@@ -295,6 +295,13 @@ impl ClassProperty {
         }
     }
 
+    /// The names, in lower case, that it is read from.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = String> {
+        let others = self.whole.into_iter().chain(self.contrary);
+        let held = self.held.iter().map(String::as_str);
+        held.chain(others).map(str::to_ascii_lowercase)
+    }
+
     /// The entries of a record that hold it, one or, as the four radii of a
     /// CornerRadius, several.
     pub(crate) fn held_in(&self, record: &Map<String, Value>) -> Map<String, Value> {
@@ -630,10 +637,7 @@ impl Field {
             return;
         }
         for class_name in classes {
-            let property = self.of_class(class_name);
-            let others = property.whole.into_iter().chain(property.contrary);
-            let held = property.held.iter().map(String::as_str);
-            names.extend(held.chain(others).map(str::to_ascii_lowercase));
+            names.extend(self.of_class(class_name).sources());
         }
         if let Some(beyond) = &self.beyond {
             beyond.reads(classes, names);
@@ -1691,7 +1695,10 @@ impl Test {
             Self::Not(test) => test.reads(classes, names),
             Self::Compare(comparison) => comparison.field.reads(classes, names),
             Self::Word(word) => word.reads(classes, names),
-            Self::Kind(_) | Self::Source(_) => {}
+            Self::Source(_) => {
+                names.insert("source".to_string());
+            }
+            Self::Kind(_) => {}
         }
     }
 
@@ -1952,14 +1959,19 @@ impl Search {
         document: &SettingsBytecode,
         counted: &[Field],
     ) -> Option<HashSet<String>> {
-        let mut names = HashSet::new();
         let classes = document.instances.iter().map(|row| row.class_name.as_str());
-        let classes = classes.collect::<HashSet<_>>();
-        self.test.reads(&classes, &mut names);
-        for field in counted {
-            field.reads(&classes, &mut names);
-        }
+        let names = self.reads_of(&classes.collect(), counted);
         (!names.is_empty()).then_some(names)
+    }
+
+    /// `reads` of these classes.
+    pub(crate) fn reads_of(&self, classes: &HashSet<&str>, counted: &[Field]) -> HashSet<String> {
+        let mut names = HashSet::new();
+        self.test.reads(classes, &mut names);
+        for field in counted {
+            field.reads(classes, &mut names);
+        }
+        names
     }
 
     /// Of what the search and `counted` read, the fields that begin with a

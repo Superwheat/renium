@@ -1717,12 +1717,7 @@ fn rbx_ref_to_settings_json(referent: RbxRef, refs: &BytecodeModelImportRefs) ->
             out.insert("settingsId".to_string(), Value::String(settings_id.clone()));
         }
     }
-    let path_segments = refs.path_segments_by_ref.get(&referent).or_else(|| {
-        imported_instance_index(refs, referent)
-            .and_then(|index| refs.path_segments_by_index.get(index))
-            .and_then(Option::as_ref)
-    });
-    if let Some(path_segments) = path_segments {
+    if let Some(path_segments) = refs.path_segments_by_ref.get(&referent) {
         out.insert(
             "pathSegments".to_string(),
             Value::Array(path_segments.iter().cloned().map(Value::String).collect()),

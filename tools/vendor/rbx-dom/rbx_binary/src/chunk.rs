@@ -27,6 +27,23 @@ pub(crate) struct RawChunk {
     raw_data: Vec<u8>,
 }
 
+/// The length a chunk's header gives, unless `packed` cannot hold as much: four
+/// bytes of ZSTD give at most 128 KB, one of LZ4 at most 255 bytes.
+fn unpacked_len(len: u32, packed: &[u8]) -> io::Result<usize> {
+    let most = if packed.starts_with(ZSTD_MAGIC_NUMBER) {
+        packed.len() << 15
+    } else {
+        packed.len() * 255
+    };
+    if len as usize > most {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Chunk length mismatch: expected {len} bytes, got at most {most}"),
+        ));
+    }
+    Ok(len as usize)
+}
+
 impl RawChunk {
     pub(crate) fn decompress(self) -> io::Result<Chunk> {
         let data = if self.compressed_len == 0 {
@@ -34,13 +51,13 @@ impl RawChunk {
             self.raw_data
         } else {
             let compressed_data = self.raw_data;
+            let len = unpacked_len(self.len, &compressed_data)?;
             if compressed_data.starts_with(ZSTD_MAGIC_NUMBER) {
                 log::trace!("ZSTD compression");
-                zstd::bulk::decompress(&compressed_data, self.len as usize)?
+                zstd::bulk::decompress(&compressed_data, len)?
             } else {
                 log::trace!("LZ4 compression");
-                lz4_flex::block::decompress(&compressed_data, self.len as usize)
-                    .map_err(io::Error::other)?
+                lz4_flex::block::decompress(&compressed_data, len).map_err(io::Error::other)?
             }
         };
 
@@ -100,7 +117,7 @@ fn decompress_into_scratch(
     scratch_raw: &[u8],
     scratch_out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let expected = header.len as usize;
+    let expected = unpacked_len(header.len, scratch_raw)?;
     scratch_out.resize(expected, 0);
     let written = if scratch_raw.starts_with(ZSTD_MAGIC_NUMBER) {
         zstd::bulk::Decompressor::new()?
@@ -202,8 +219,13 @@ mod tests {
             chunk.dump(&mut bytes).unwrap();
             assert!(Chunk::decode(bytes.as_slice()).is_ok());
             assert!(Chunk::decode(&bytes[..bytes.len() - 1]).is_err());
-            bytes[8..12].copy_from_slice(&999u32.to_le_bytes());
-            assert!(Chunk::decode(bytes.as_slice()).is_err());
+            let mut reserved = bytes.clone();
+            reserved[12] = 1;
+            assert!(Chunk::decode(reserved.as_slice()).is_err());
+            for claimed in [999, u32::MAX] {
+                bytes[8..12].copy_from_slice(&claimed.to_le_bytes());
+                assert!(Chunk::decode(bytes.as_slice()).is_err());
+            }
         }
         let mut short_compressed = Vec::new();
         short_compressed.extend_from_slice(b"META");
@@ -246,14 +268,17 @@ mod tests {
                     &mut scratch_out,
                 )
                 .is_err());
-                let mut wrong_len = bytes.clone();
-                wrong_len[8..12].copy_from_slice(&999u32.to_le_bytes());
-                assert!(Chunk::read_structure_raw(
-                    wrong_len.as_slice(),
-                    &mut scratch_raw,
-                    &mut scratch_out,
-                )
-                .is_err());
+                for claimed in [999, u32::MAX] {
+                    let mut wrong_len = bytes.clone();
+                    wrong_len[8..12].copy_from_slice(&claimed.to_le_bytes());
+                    assert!(Chunk::read_structure_raw(
+                        wrong_len.as_slice(),
+                        &mut scratch_raw,
+                        &mut scratch_out,
+                    )
+                    .is_err());
+                    assert!(scratch_out.capacity() < 1 << 20);
+                }
                 if compression != CompressionType::None {
                     let mut corrupt = bytes.clone();
                     let last = corrupt.len() - 1;
@@ -391,10 +416,10 @@ fn decode_chunk_header<R: Read>(source: &mut R) -> io::Result<ChunkHeader> {
     let reserved = source.read_le_u32()?;
 
     if reserved != 0 {
-        panic!(
-            "Chunk reserved space was not zero, it was {}. This chunk may be malformed.",
-            reserved
-        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Chunk reserved space was not zero, it was {reserved}"),
+        ));
     }
 
     Ok(ChunkHeader {

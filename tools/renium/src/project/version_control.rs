@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -42,8 +41,8 @@ use crate::snapshot::refs::{
     InstanceNames, remap_store_reference_ids, stabilize_record_references, store_service,
 };
 use crate::system::files::{
-    fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
-    write_shared_file,
+    fnv1a_hex, read_if_there, resolve_link_project_root, strip_extended_prefix,
+    write_bytes_if_changed, write_shared_file,
 };
 use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
 
@@ -102,20 +101,12 @@ fn vc_run_git(git_path: &str, args: &[&str], cwd: &Path) -> Result<String> {
     run_git_checked(git_path, &owned, cwd)
 }
 
-fn read_optional_text(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
-}
-
 fn append_missing_lines<'a>(
     path: &Path,
     heading: Option<&str>,
     required: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<&'a str>> {
-    let existing = read_optional_text(path)?;
+    let existing = read_if_there(path)?.unwrap_or_default();
     let existing_lines = existing.lines().map(str::trim).collect::<HashSet<_>>();
     let missing = required
         .into_iter()
@@ -734,7 +725,7 @@ pub(super) fn place_text(
     at_once: usize,
     out: impl FnMut(String),
 ) -> Result<()> {
-    let place = super::place_file::sparse_place_dom(path)?;
+    let place = super::place_file::sparse_place_dom(path, &|_| HashSet::new())?;
     let mut rows = super::place_diff::dom_rows(&place.dom, "place", None, false)?;
     rows.plan.left_out = place.elided_defaults;
     text_by_rows(&mut rows.structure(), &rows, part, at_once, out)

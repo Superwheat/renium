@@ -91,6 +91,10 @@ pub struct Deserializer<'db> {
     keep_below: Option<(HashSet<String>, HashSet<String>)>,
 }
 
+fn everything(_: &str) -> HashSet<String> {
+    HashSet::new()
+}
+
 impl<'db> Deserializer<'db> {
     /// Create a new `Deserializer` with the default settings.
     pub fn new() -> Self {
@@ -165,12 +169,22 @@ impl<'db> Deserializer<'db> {
     /// Deserialize a Roblox binary model or place from the given stream using
     /// this deserializer.
     pub fn deserialize<R: Read>(&self, reader: R) -> Result<WeakDom, Error> {
-        Ok(self.read_state(reader)?.finish())
+        Ok(self.read_state(reader, &everything)?.finish())
     }
 
     /// Elide only bit-exact reflection defaults and record their original field
     /// presence. Restore these fields, or seed their class columns, before writing.
     pub fn deserialize_sparse<R: Read>(&self, reader: R) -> Result<SparseDom, Error> {
+        self.deserialize_sparse_without(reader, &everything)
+    }
+
+    /// `deserialize_sparse` without the canonical properties `left_out` gives
+    /// for each class.
+    pub fn deserialize_sparse_without<R: Read>(
+        &self,
+        reader: R,
+        left_out: &dyn Fn(&str) -> HashSet<String>,
+    ) -> Result<SparseDom, Error> {
         let mut options = self.clone();
         options.elide_defaults = true;
         options.record_elided_defaults = true;
@@ -197,10 +211,14 @@ impl<'db> Deserializer<'db> {
                 }
             }
         }
-        Ok(options.read_state(reader)?.finish_sparse())
+        Ok(options.read_state(reader, left_out)?.finish_sparse())
     }
 
-    fn read_state<R: Read>(&self, reader: R) -> Result<DeserializerState<'_, R>, Error> {
+    fn read_state<R: Read>(
+        &self,
+        reader: R,
+        left_out: &dyn Fn(&str) -> HashSet<String>,
+    ) -> Result<DeserializerState<'_, R>, Error> {
         profiling::scope!("rbx_binary::deserialize");
         let mut deserializer = DeserializerState::new(self, reader, false)?;
         // With `keep_below`, the values wait for the chunk that places the
@@ -214,7 +232,7 @@ impl<'db> Deserializer<'db> {
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, left_out)?,
                 b"PROP" if !placed => {
                     deserializer.check_prop_chunk_type(&chunk.data)?;
                     waiting.push(chunk);
@@ -267,7 +285,7 @@ impl<'db> Deserializer<'db> {
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, &everything)?,
                 b"PRNT" => deserializer.decode_prnt_chunk(&chunk.data)?,
                 b"END\0" => {
                     deserializer.decode_end_chunk(&chunk.data)?;
@@ -309,7 +327,7 @@ impl<'db> Deserializer<'db> {
                 .map_err(crate::deserializer::error::InnerError::from)?;
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, &everything)?,
                 b"PRNT" => deserializer.decode_prnt_chunk(&chunk.data)?,
                 b"END\0" => {
                     deserializer.decode_end_chunk(&chunk.data)?;
@@ -339,6 +357,57 @@ mod structure_tests {
     use crate::serializer::CompressionType;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
     use std::io::Write;
+
+    #[test]
+    fn a_file_that_places_an_instance_twice_is_refused() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let folder = InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("Part"));
+        dom.insert(dom.root_ref(), folder);
+        let mut bytes = Vec::new();
+        crate::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let at = |name: &[u8]| bytes.windows(4).rposition(|window| window == name).unwrap();
+        let (places, end) = (at(b"PRNT"), at(b"END\0"));
+        let twice = [&bytes[..end], &bytes[places..]].concat();
+
+        let reader = Deserializer::new();
+        assert!(reader.deserialize(bytes.as_slice()).is_ok());
+        let refused = [
+            reader.deserialize(twice.as_slice()).err(),
+            reader.deserialize_sparse(twice.as_slice()).err(),
+            reader.deserialize_flat_structure(twice.as_slice()).err(),
+        ];
+        for error in refused {
+            let error = error.expect("the file was read").to_string();
+            assert!(error.contains("has already appeared"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_given_room_for_what_it_holds_and_not_for_what_it_claims() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for index in 0..200 {
+            let class = ["Folder", "Part", "Model"][index % 3];
+            dom.insert(dom.root_ref(), InstanceBuilder::new(class));
+        }
+        let mut bytes = Vec::new();
+        crate::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let reader = Deserializer::new();
+        for claimed in [0, 200, u32::MAX] {
+            bytes[16..20].copy_from_slice(&claimed.to_le_bytes());
+            bytes[20..24].copy_from_slice(&claimed.to_le_bytes());
+            let tree = reader.deserialize(bytes.as_slice()).unwrap();
+            assert_eq!(tree.instance_count(), 201);
+            let flat = reader.deserialize_flat(bytes.as_slice()).unwrap();
+            assert_eq!(flat.instances.len(), 200);
+        }
+
+        let mut chunk = ChunkBuilder::new(b"META", CompressionType::None);
+        chunk.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        let mut entries = bytes[..32].to_vec();
+        chunk.dump(&mut entries).unwrap();
+        entries.extend_from_slice(&bytes[32..]);
+        assert!(reader.deserialize(entries.as_slice()).is_err());
+    }
 
     #[test]
     fn deserialize_flat_structure_rejects_unknown_prop_type_id() {

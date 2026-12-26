@@ -14,8 +14,9 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    self, BaselineSide, NOTHING_SENT, SentEdit, forget_told_changes, push_project_delta,
-    push_project_replacement, selected_push_delta_services, sync_services, synced_files,
+    self, BaselineSide, NOTHING_SENT, NamesakesNotPlaced, SentEdit, forget_told_changes,
+    push_project_delta, push_project_replacement, selected_push_delta_services, sync_services,
+    synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -41,10 +42,10 @@ use crate::snapshot::export::{
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
-    get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
-    press_result, record_end_result, record_start_result, screen_condition, screen_result,
-    sessions, shot_result, start_stop_play_result, studio_change_state_result, type_result,
-    ui_result, wait_until_result,
+    get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
+    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
+    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
+    type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -2739,7 +2740,9 @@ fn push_operation(
         } else {
             let mut merged = args.clone();
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
-                Err(error) if error.is::<StudioChangedScripts>() => {
+                Err(error)
+                    if error.is::<StudioChangedScripts>() || error.is::<NamesakesNotPlaced>() =>
+                {
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
                     push_project_delta(context, bridge, &services, merged, None)
@@ -3029,6 +3032,9 @@ fn automation_dispatch_operation(
                     BridgeTarget::main_or_client(parsed.client)
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
+            }
+            if parsed.shot.is_some() {
+                load_view(bridge, parsed.player.as_deref(), parsed.timeout);
             }
             let mut answer = wait_until_result(&parsed, bridge)?;
             if let Some(ran_on) = parameters.get("ranOn") {

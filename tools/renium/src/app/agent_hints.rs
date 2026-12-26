@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::system::files::{home_directory, write_shared_file};
+use crate::system::files::{home_directory, read_if_there, write_shared_file};
 
 const START: &str = "<!-- renium:start -->";
 const END: &str = "<!-- renium:end -->";
@@ -136,9 +136,10 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
 pub(crate) fn install_in(home: &Path, version: &str) -> Result<Vec<PathBuf>> {
     let mut changed = Vec::new();
     for target in targets_in(home) {
-        let current = fs::read_to_string(&target.path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
+        let Ok(current) = read_if_there(&target.path) else {
+            continue;
+        };
+        let current = current.unwrap_or_default().replace("\r\n", "\n");
         let wanted = with_block(&current, version);
         if current != wanted {
             write_text(&target.path, &wanted)?;
@@ -273,6 +274,7 @@ pub(crate) fn describe(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::files::away_for_a_moment;
 
     struct ScratchHome(PathBuf);
 
@@ -322,6 +324,7 @@ mod tests {
         assert!(!home.path().join(".gemini/GEMINI.md").exists());
 
         assert!(install_in(home.path(), "1.0.0")?.is_empty());
+        away_for_a_moment(&home.path().join(".codex/AGENTS.md"));
         let changed = install_in(home.path(), "1.1.0")?;
         assert_eq!(changed.len(), 2);
         let codex = fs::read_to_string(home.path().join(".codex/AGENTS.md"))?;
@@ -336,6 +339,10 @@ mod tests {
         );
         assert!(!home.path().join(".claude/CLAUDE.md").exists());
         assert!(remove_in(home.path())?.is_empty());
+        let unread = b"\xff\xfeB\0e\0";
+        fs::write(home.path().join(".claude/CLAUDE.md"), unread)?;
+        assert_eq!(install_in(home.path(), "1.0.0")?.len(), 1);
+        assert_eq!(fs::read(home.path().join(".claude/CLAUDE.md"))?, unread);
         Ok(())
     }
 

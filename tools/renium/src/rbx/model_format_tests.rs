@@ -36,13 +36,6 @@ fn renamed_service_raw_dom_import_refs_encode_canonical_paths() {
         );
         assert_eq!(value["pathOrdinals"], json!([1, 1, 2]));
         assert_eq!(value.get("instanceIndex").is_some(), include_indices);
-        if include_indices {
-            let index = refs.new_index_by_ref[&target];
-            assert_eq!(
-                refs.path_segments_by_index[index].as_ref(),
-                refs.path_segments_by_ref.get(&target)
-            );
-        }
     }
 }
 

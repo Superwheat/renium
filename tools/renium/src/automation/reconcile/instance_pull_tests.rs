@@ -728,6 +728,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         let captured = CapturedRows {
             rows,
             outside: vec![7],
+            texts: Vec::new(),
         };
         let (bytes, _) = plan
             .apply(captured, &known, (&references, None, in_order), None)?
@@ -799,6 +800,136 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
     )
     .unwrap();
     assert_eq!((captured.rows.len(), captured.outside), (1, vec![7]));
+}
+
+/// Studio says of a script that took a new place only where it stands, also
+/// where that is the place it had.
+#[test]
+fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    type Row = (u64, Option<usize>, SettingsBytecodeInstance);
+    let instance = |number: usize, name: &str, class: &str, parent| {
+        let values = json!({"UniqueId": unique_id(&format!("u{number}"))});
+        row(&number.to_string(), name, class, parent, values)
+    };
+    let folder = |parent| instance(2, "A", "Folder", parent);
+    let code = |parent| instance(3, "Code", "ModuleScript", parent);
+    let other = |parent| instance(4, "Other", "ModuleScript", parent);
+    let part = || instance(5, "P", "Part", None);
+    let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
+    let of_code = PathBuf::from("src/Workspace/A/Code.luau");
+    let bytes = encoded(&settings_document(vec![
+        instance(1, "Workspace", "Workspace", None),
+        folder(Some(0)),
+        code(Some(1)),
+        other(Some(1)),
+    ]));
+    let file = |text: &str| SnapshotEntry::File(text.into());
+    let held = ProjectSnapshot {
+        entries: BTreeMap::from([
+            (store.clone(), SnapshotEntry::File(bytes.clone())),
+            (of_code.clone(), file("return 1\r\n")),
+            ("src/Workspace/A/Other.luau".into(), file("return 1\n")),
+        ]),
+    };
+    let stands = |number: u64, parent: u64, path: &[&str], arrived| TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: format!("0_{parent}"),
+            arrived,
+        }),
+        ..touched("", path, &[])
+    };
+    let came = TouchedInstance {
+        kind: "came".into(),
+        fields: None,
+        debug_ids: vec!["0_5".into()],
+        ..touched("", &["Workspace"], &[])
+    };
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let pull = |entries: &[TouchedInstance], rows: Vec<Row>, text: &str, in_order| {
+        let mut plan = StructurePull::plan("Workspace", &bytes, entries, &known)?;
+        let references = plan.references().unwrap();
+        let texts = (rows.iter().enumerate())
+            .filter(|(_, (.., row))| row.class_name == "ModuleScript")
+            .map(|(at, (.., row))| match row.name.as_str() {
+                "Code" => (at, text.to_string()),
+                _ => (at, "return 1\n".to_string()),
+            })
+            .collect();
+        let captured = CapturedRows {
+            rows,
+            outside: Vec::new(),
+            texts,
+        };
+        let as_pulled = (&*references, None, in_order);
+        let (files, _) = plan.files((&held, &store), captured, &known, as_pulled, None)?;
+        Ok::<_, String>(
+            (files.into_iter())
+                .map(|file| (file.path, file.now))
+                .collect(),
+        )
+    };
+    let (at_a, at_code) = (["Workspace", "A"], ["Workspace", "A", "Code"]);
+    let back = || stands(3, 2, &at_code, Some(1));
+    let mut above = touched("0_2", &at_a, &[]);
+    above.fields.as_mut().unwrap().attributes = true;
+    let alone = || vec![(3, None, code(None))];
+    let in_folder = || {
+        let below = [(3, Some(0), code(None)), (4, Some(0), other(None))];
+        [vec![(2, None, folder(None))], below.to_vec()].concat()
+    };
+    for in_order in [true, false] {
+        for (entries, rows) in [
+            (vec![back()], alone()),
+            (vec![stands(2, 1, &at_a, None)], in_folder()),
+            (vec![above.clone(), back()], in_folder()),
+            (vec![touched("0_3", &at_code, &["Source"])], alone()),
+        ] {
+            let now = pull(&entries, rows.clone(), "return 2\n", in_order);
+            assert_eq!(now, Ok(vec![(of_code.clone(), b"return 2\n".to_vec())]));
+            assert_eq!(pull(&entries, rows, "return 1\n", in_order), Ok(vec![]));
+        }
+        let entries = [
+            back(),
+            came.clone(),
+            stands(5, 2, &["Workspace", "A", "P"], Some(2)),
+        ];
+        let rows = vec![(3, None, code(None)), (5, None, part())];
+        let now = pull(&entries, rows, "return 2\n", in_order).unwrap();
+        let paths = now.iter().map(|(path, _)| path).collect::<Vec<_>>();
+        assert_eq!(paths, [&store, &of_code]);
+    }
+
+    let export = |properties: Value| {
+        let exported = |at, class: &str, properties: Value| SnapshotInstance {
+            name: class.into(),
+            class_name: class.into(),
+            properties: properties.as_object().cloned().unwrap(),
+            debug_id: Some(format!("0_{at}")),
+            instance_index: Some(at),
+            parent_index: (at > 1).then_some(at - 1),
+            ..Default::default()
+        };
+        let instances = vec![
+            exported(1, "Workspace", json!({})),
+            exported(2, "Folder", json!({})),
+            exported(3, "ModuleScript", properties),
+        ];
+        let parts = ExportedSnapshotParts {
+            class_defaults: json!({}),
+            instances,
+            native_properties_by_instance: None,
+            unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
+        };
+        CapturedRows::of("Workspace", parts).map(|captured| captured.texts)
+    };
+    let given = export(json!({"Source": "return 2"})).unwrap();
+    assert_eq!(given, [(1, "return 2".to_string())]);
+    assert!(export(json!({})).is_err());
 }
 
 #[test]
