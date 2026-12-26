@@ -48,6 +48,7 @@
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
+- **Studio's changes after a refused push.** When `rbx ps` stopped at a conflict in a project that was never synced here, and Studio was then closed and opened again, the next `rbx ps` wrote the files over Studio's values and scripts without asking. It stops at the conflict again now.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
 - **Many scripts renamed while Live Sync runs.** Renaming hundreds of scripts or their folder no longer leaves old copies in Studio or scripts missing there, and 2,000 scripts renamed at once arrive in about 4 s. In 0.7.7 the next `rbx pl` could then delete those script files; `rbx rev --list` and `rbx rev --sync ID` bring them back.
 - **`rbx ps` beside Live Sync.** It no longer says that changes wait for approval when the running Live Sync sends them anyway.
