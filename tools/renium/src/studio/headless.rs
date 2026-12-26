@@ -50,7 +50,7 @@ const PID: &str = if cfg!(target_os = "linux") {
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
 /// The renderer stays this long after a picture: a new one takes 1 to 3 s.
-const RENDERER_SECONDS: &str = "60";
+const RENDERER_SECONDS: f64 = 60.0;
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -136,6 +136,13 @@ impl View {
         let drawn = |seconds: f64| json!({ "on": self.on, "seconds": seconds });
         self.session.call("draw", drawn(0.0), CAPTURE_LIMIT)?;
         Ok(self.begin("draw", drawn(seconds), seconds))
+    }
+
+    /// Loads what is on view, so that a picture is quick that is asked for
+    /// within `seconds`.
+    pub(crate) fn load(&self, seconds: f64) -> Result<()> {
+        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + RENDERER_SECONDS });
+        self.session.call("draw", stays, CAPTURE_LIMIT).map(drop)
     }
 
     fn begin(&self, method: &'static str, parameters: Value, seconds: f64) -> Drawing {
@@ -700,13 +707,14 @@ impl Session {
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
+        let stays = RENDERER_SECONDS.to_string();
         let arguments = [
             "--listen",
             &listen,
             "--idle",
             IDLE_SECONDS,
             "--linger",
-            RENDERER_SECONDS,
+            &stays,
             "--plugin",
             &plugin,
         ];
@@ -877,9 +885,8 @@ impl Session {
 
     /// Whether it runs or ends a test. The processes of one outlive its
     /// DataModels, and the place takes no save until then.
-    pub(crate) fn in_test(&self) -> bool {
-        let play = self.status().map(|mut status| status["play"].take());
-        play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
+    pub(crate) fn in_test(&self) -> Option<bool> {
+        Some(self.status().ok()?["play"].as_str()? != "Stopped")
     }
 
     /// Why it ended its last test, where it did so for the memory that took.
@@ -914,6 +921,13 @@ impl Session {
             None => self.status().ok()?["place"]["name"].as_str()?.to_owned(),
         };
         Some(format!("{name} - Roblox Studio"))
+    }
+
+    /// Says that a test in the engine itself comes soon, so that it reads by
+    /// then what every test needs.
+    pub(crate) fn expect_test(self, runs: bool) {
+        let mode = json!({ "mode": if runs { "run" } else { "solo" } });
+        thread::spawn(move || self.call("prepare", mode, STATUS_LIMIT));
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
@@ -1050,12 +1064,14 @@ mod tests {
 
     fn draws_until_dropped(view: &View) {
         assert!(view.has_graphics_card().unwrap());
+        view.load(5.0).unwrap();
         drop(view.draw(5.0).unwrap());
         let mut drawn = std::mem::take(&mut *DRAWN.lock_recover());
         drawn.sort_unstable();
         assert_eq!(
             drawn,
             [
+                r#"draw {"linger":65.0,"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":5.0}"#,
                 r#"finish {"on":"client"}"#,
@@ -1160,7 +1176,7 @@ mod tests {
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
-        assert!(session.in_test());
+        assert_eq!(session.in_test(), Some(true));
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();
         for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {

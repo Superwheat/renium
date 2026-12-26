@@ -727,13 +727,13 @@ pub(crate) fn selected_push_delta_services(
     context: &BoundContext,
     args: &PushEditorChangesArgs,
 ) -> Result<Option<Vec<String>>> {
-    if !args.target_settings_ids.is_empty()
-        || !args.target_properties.is_empty()
-        || args.upsert_instances_only
-    {
+    if !args.target_settings_ids.is_empty() || args.replace_studio && args.sends_parts_of_stores() {
         return Ok(None);
     }
     let changed_paths = expand_editor_changed_paths(args)?;
+    if changed_paths.is_empty() && args.sends_parts_of_stores() {
+        return Ok(Some(sync_services()));
+    }
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
     // Only Studio's copy tells what a deleted script was where no store does.
     let gone_without_a_store = |path: &Path| {

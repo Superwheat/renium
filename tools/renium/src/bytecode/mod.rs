@@ -96,8 +96,8 @@ use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, local_state_of,
-    path_key, read_file_if_present, service_settings_path, set_path_readonly,
+    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, is_gone,
+    local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
@@ -6134,7 +6134,7 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 /// work in the files waits for no Studio, else from the place the project was
 /// imported from. Where neither has it the store stays missing.
 fn pull_missing_service_store(settings_file: &Path) -> Result<()> {
-    if settings_file.exists() {
+    if !is_gone(settings_file) {
         return Ok(());
     }
     let Some(service) = crate::project::storage::service_of_store(settings_file)
@@ -6253,7 +6253,7 @@ pub(super) fn lock_or_create_service_store(
         check_service(service)?;
     }
     let lock = acquire_settings_file_lock(settings_file)?;
-    if !settings_file.exists() {
+    if is_gone(settings_file) {
         make_store(settings_file, service)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
     }
@@ -6269,7 +6269,7 @@ pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<Settin
 /// one where the project has only its scripts.
 pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     pull_missing_service_store(settings_file)?;
-    if settings_file.exists() {
+    if !is_gone(settings_file) {
         return Ok(());
     }
     let service = crate::project::storage::service_of_store(settings_file);

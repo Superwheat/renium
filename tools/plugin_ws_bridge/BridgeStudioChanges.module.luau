@@ -5270,11 +5270,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	-- Export invalidation remains active when Live Sync/transaction tracking stops.
 	-- Sharing the engine subscriptions avoids dispatching each event into Lua twice.
+	-- Whether both are told of all changes.
 	function api.observeExports(
 		structure: (string, Instance) -> boolean?,
 		property: (Instance, any) -> (),
 		propertyRelevant: ((string, string) -> boolean)?
-	)
+	): boolean
 		exportStructureObserver = structure
 		exportPropertyObserver = property
 		exportPropertyRelevant = propertyRelevant
@@ -5282,7 +5283,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for serviceName in pairs(allowedServices) do
 			ensureServiceSignals(serviceName)
 		end
-		ensurePropertySignal()
+		return ensurePropertySignal()
 	end
 
 	local function reconcileServiceConnections(descendants: { Instance }, serviceName: string)

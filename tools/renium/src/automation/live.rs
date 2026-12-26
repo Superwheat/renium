@@ -546,9 +546,10 @@ impl Control {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let mut state = self.reset_state.lock_recover();
         while state.completed < sequence {
+            // A session that ended reads the files anew when it starts again.
             if *self.finished.lock_recover() {
                 self.release_pause();
-                anyhow::bail!("Live sync watcher stopped before refreshing its project state");
+                return Ok(());
             }
             state = self
                 .reset_event
@@ -2851,6 +2852,7 @@ fn reconcile_published_changes(
                 .map(|path| project.root.join(path)),
         )
         .collect::<BTreeSet<_>>();
+    let kept = (published.preserved.iter().map(PathBuf::as_path)).collect::<BTreeSet<_>>();
     for path in candidates {
         // Publication also contains generated sourcemaps, link locks and
         // displaced-file backups, which are not editor inputs to this watcher.
@@ -2860,7 +2862,13 @@ fn reconcile_published_changes(
             continue;
         }
         let relative = path.strip_prefix(&project.root).unwrap_or(&path);
-        if let Some(expected) = published.expected.get(relative) {
+        let expected = published.expected.get(relative);
+        if expected.is_some() && kept.contains(relative) {
+            // A merged file holds what both sides do and work of its own, so
+            // no state of it is known to be Studio's.
+            baseline.remove(&path);
+            pending.insert(path);
+        } else if let Some(expected) = expected {
             record_accepted_stamp(
                 &project.root,
                 &path,
@@ -4859,6 +4867,37 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_which_a_pull_kept_edits_goes_to_studio() {
+        let root = crate::tests::support::temp_dir("live-merged-pull");
+        let service = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&service).unwrap();
+        let (merged, taken) = (service.join("Merged.luau"), service.join("Taken.luau"));
+        for path in [&merged, &taken] {
+            fs::write(path, "1").unwrap();
+        }
+        let project = project_at(&root);
+        let mut baseline = scan(&project).unwrap();
+        let relative = |path: &Path| path.strip_prefix(&root).unwrap().to_path_buf();
+        let mut published = PublishedProjectChanges {
+            preserved: vec![relative(&merged)],
+            ..Default::default()
+        };
+        for path in [&merged, &taken] {
+            fs::write(path, "2").unwrap();
+            let state = crate::snapshot::export::file_publish_state(b"2");
+            published.expected.insert(relative(path), Some(state));
+        }
+        let current = scan(&project).unwrap();
+        let mut pending = BTreeSet::new();
+        reconcile_published_changes(&project, &mut baseline, &current, &mut pending, &published);
+        assert_eq!(pending, BTreeSet::from([merged]));
+        let (mut queued, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        queue_scan_changes(&project, &baseline, &current, &mut queued, &mut blocked);
+        assert_eq!(queued, pending);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn restored_pull_rebases_own_files_but_keeps_a_later_editor_save_pending() {
         use crate::snapshot::export::{ExportProjectStage, finish_export_publication};
         use crate::tests::support::{settings_document, settings_instance};
@@ -4970,6 +5009,14 @@ mod tests {
             session_id: 1,
         };
         stopping.finish();
+        // A push that ends after the session is done all the same.
+        let pushed = Rebase::Captured(CapturedState {
+            full: false,
+            scopes: BTreeSet::new(),
+            entries: BTreeMap::new(),
+            left: BTreeSet::new(),
+        });
+        stopping.rebase_without_resume(pushed).unwrap();
         live.sessions.lock_recover().insert(
             ended.key.clone(),
             Session {

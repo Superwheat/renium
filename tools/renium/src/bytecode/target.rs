@@ -906,14 +906,15 @@ impl<'a> Route<'a> {
         Some((above.map_or(at, str::len), number))
     }
 
-    /// Where the path starts when it leads to `index`, and the number written
-    /// behind each of its names.
-    fn leads_to(
+    /// The instance that the path starts below when it leads to `index`, and
+    /// the number written behind each of its names. Where it goes on above the
+    /// service, the service and where that part of it ends.
+    fn way_up(
         &self,
         document: &SettingsBytecode,
         index: usize,
         any_case: bool,
-    ) -> Option<(Start, Vec<Option<usize>>)> {
+    ) -> Option<(usize, usize, Vec<Option<usize>>)> {
         let mut end = self.end();
         let mut at = index;
         let mut numbers = Vec::new();
@@ -923,16 +924,30 @@ impl<'a> Route<'a> {
             end = above;
             at = parent;
             if end == 0 {
-                numbers.reverse();
-                let start = match numbers.len() {
-                    _ if document.instances[at].parent_index.is_none() => Start::BelowService,
-                    1 => Start::Name,
-                    _ => Start::Anywhere,
-                };
-                return Some((start, numbers));
+                break;
             }
         }
         numbers.reverse();
+        Some((at, end, numbers))
+    }
+
+    /// Where the path starts when it leads to `index`, and the number written
+    /// behind each of its names.
+    fn leads_to(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+        any_case: bool,
+    ) -> Option<(Start, Vec<Option<usize>>)> {
+        let (at, end, numbers) = self.way_up(document, index, any_case)?;
+        if end == 0 && at != index {
+            let start = match numbers.len() {
+                _ if document.instances[at].parent_index.is_none() => Start::BelowService,
+                1 => Start::Name,
+                _ => Start::Anywhere,
+            };
+            return Some((start, numbers));
+        }
         let (above, _) = self.above(end, &document.instances[at].name, any_case)?;
         let game = || self.above(above, "game", any_case);
         let whole = above == 0 || game().is_some_and(|(end, _)| end == 0);
@@ -952,6 +967,22 @@ pub(crate) enum Start {
 
 type Numbered = (usize, Vec<Option<usize>>);
 
+/// What `found` says of the instances of a store, in their order.
+fn of_each<T: Send>(
+    document: &SettingsBytecode,
+    found: impl Fn(usize) -> Option<T> + Send + Sync,
+) -> Vec<T> {
+    const AT_ONCE: usize = 8192;
+    let rows = 0..document.instances.len();
+    match rows.len() {
+        ..=AT_ONCE => rows.filter_map(found).collect(),
+        _ => {
+            let rows = rows.into_par_iter().with_min_len(AT_ONCE);
+            rows.filter_map(found).collect()
+        }
+    }
+}
+
 /// The instances a path leads to from its likeliest start, each with the
 /// numbers written behind its names. Where a shared name is refused, every
 /// start below the service is as good as another.
@@ -961,23 +992,14 @@ fn led_to(
     any_case: bool,
     shared: Shared,
 ) -> (Start, Vec<Numbered>) {
-    const AT_ONCE: usize = 8192;
-    let leads = |index| {
+    let led = of_each(document, |index| {
         let (from, numbers) = route.leads_to(document, index, any_case)?;
         let from = match shared {
             Shared::Refused if from != Start::Service => Start::Anywhere,
             _ => from,
         };
         Some((from, (index, numbers)))
-    };
-    let rows = 0..document.instances.len();
-    let led: Vec<_> = match rows.len() {
-        ..=AT_ONCE => rows.filter_map(leads).collect(),
-        _ => {
-            let rows = rows.into_par_iter().with_min_len(AT_ONCE);
-            rows.filter_map(leads).collect()
-        }
-    };
+    });
     let start = led.iter().map(|(from, _)| *from).min();
     let start = start.unwrap_or(Start::Anywhere);
     let found = led.into_iter().filter(|(from, _)| *from == start);
@@ -1277,18 +1299,22 @@ fn closest(
     let unnumbered = |name| split_number(name).map_or(name, |(name, _)| name);
     // A name may hold a separator, so each can end the misspelled one.
     let misspelled = rest.match_indices(SEPARATORS).find_map(|(at, _)| {
-        let (misspelled, below) = (unnumbered(&rest[..at]), &rest[at..]);
-        let children = document.instances.iter().enumerate();
-        let mut children = children
-            .filter(|(_, child)| child.parent_index.is_some_and(|at| parents.contains(&at)))
-            .filter_map(|(index, child)| Some((near(misspelled, &child.name)?, index)))
-            .collect::<Vec<_>>();
-        children.sort_unstable();
-        children.into_iter().find_map(|(_, child)| {
-            let path = format!("{}{below}", path_text(document, child));
-            let found = at_path(document, &Route::of(&path), &[], (Start::Service, false));
-            found.first().copied()
-        })
+        let (misspelled, below) = (unnumbered(&rest[..at]), Route::of(&rest[at + 1..]));
+        let mut led = of_each(document, |index| {
+            let (child, end, numbers) = below.way_up(document, index, false)?;
+            let above = document.instances[child].parent_index?;
+            if end > 0 || !parents.contains(&above) {
+                return None;
+            }
+            let distance = near(misspelled, &document.instances[child].name)?;
+            Some(((distance, child, index), numbers))
+        });
+        led.sort_unstable();
+        let led = led
+            .into_iter()
+            .map(|((.., index), numbers)| (index, numbers));
+        let found = numbered_as_said(document, led.collect(), &[]);
+        found.first().copied()
     });
     if let Some(index) = misspelled {
         return Some(((0, 0, depth(document, index)), index));
@@ -1474,6 +1500,14 @@ mod tests {
             (
                 "Tyres.Meshes/Tyr.001.Rim",
                 "the closest is ServerStorage.Cars.Tyres.Meshes/Tyre.001.Rim",
+            ),
+            (
+                "Cras.Tyres.Meshes/Tyre[2]",
+                "the closest is ServerStorage.Cars.Tyres.Meshes/Tyre[2]. ",
+            ),
+            (
+                "Cars.Tyers.[2].Bolt",
+                "the closest is ServerStorage.Cars.Tyres.[2].Bolt. ",
             ),
             (
                 "Nut",

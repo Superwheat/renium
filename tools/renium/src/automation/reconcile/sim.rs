@@ -1761,7 +1761,7 @@ fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const STRUCTURE_OUTCOMES: [&str; 10] = [
+const STRUCTURE_OUTCOMES: [&str; 11] = [
     "a pull of what came, left or moved wrote",
     "a pull of what came, left or moved wrote in several services",
     "a pull wrote instances that came",
@@ -1772,10 +1772,11 @@ const STRUCTURE_OUTCOMES: [&str; 10] = [
     "a pull of what came, left or moved wrote beside a service captured whole",
     "a pull wrote a store that a push changed the instances of",
     "a pull left a store as a push of its instances wrote it",
+    "a pull of what came, left or moved wrote the text of a script",
 ];
 
-static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 10] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 10];
+static STRUCTURE_COUNTS: [std::sync::atomic::AtomicUsize; 11] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 11];
 
 fn structure_outcome(index: usize) {
     STRUCTURE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2092,6 +2093,16 @@ fn try_scoped_edit(
                 }
                 (1, "ModuleScript") => {
                     node.source = Some(format!("return {fresh}\n"));
+                    // Edited while it, or what it stands in, stood in another
+                    // place: Studio tells of the place alone.
+                    let above = |id: &String| tree.nodes[id].parent.clone();
+                    let above = (std::iter::successors(Some(id.clone()), above))
+                        .filter(|id| movable.contains(id))
+                        .collect::<Vec<_>>();
+                    if let Some(back) = rng.pick(&above).filter(|_| rng.below(3) == 0) {
+                        let what = format!("source of {id}, with {back} out of its place");
+                        return Some((what, arrived(tree, back)));
+                    }
                     ("source", Some("Source"))
                 }
                 (2, _) => {
@@ -2867,27 +2878,31 @@ fn structure_pull(
             }
         }
         let references = plan.references().map_err(|error| format!("{error:#}"))?;
-        let now = plan
-            .apply(
+        let store = stores[&service].as_path();
+        let (files, changes) = plan
+            .files(
+                (held, store),
                 captured,
                 &known,
                 (&references, sent.values.get(&service), for_files),
                 pushed.as_ref(),
             )
             .map_err(|reason| Refused::of(&service, reason))?;
-        let Some((now, changes)) = now else {
-            continue;
-        };
         let changes = StructuralChanges::from([(service.clone(), changes)]);
         let mut referring =
             referring_services_for_changes(held, &changes).map_err(|error| format!("{error:#}"))?;
         taken.whole.append(&mut referring);
-        taken.stores.push(TouchedStore {
-            path: stores[&service].clone(),
-            service: service.clone(),
-            now,
-            restructured: None,
-        });
+        if files.iter().any(|file| is_source_path(&file.path)) {
+            reached.insert(10);
+        }
+        let now = files
+            .iter()
+            .find(|file| file.path == store)
+            .map(|file| file.now.clone());
+        taken.stores.extend(files);
+        let Some(now) = now else {
+            continue;
+        };
         let entries = touched[&service].iter().flatten();
         for entry in entries.filter(|entry| !entry.debug_ids.is_empty() || entry.kind == "left") {
             match entry.kind.as_str() {
@@ -2901,8 +2916,7 @@ fn structure_pull(
             reached.insert(6);
         }
         if let Some(files) = sent.stores.get(&service) {
-            let as_pushed = taken.stores.last().is_some_and(|store| store.now == *files);
-            reached.insert(if as_pushed { 9 } else { 8 });
+            reached.insert(if now == *files { 9 } else { 8 });
         }
     }
     if plans.len() > 1 && reached.contains(&0) {
@@ -2949,6 +2963,13 @@ fn captured_rows(
     for (at, row) in others.iter().enumerate() {
         places[*row] = Some(taken.len() + 1 + at);
     }
+    let studio = Tree::read(whole)?;
+    let texts = (taken.iter().enumerate())
+        .filter_map(|(at, (row, _))| {
+            let node = &studio.nodes[&held[*row].settings_id];
+            Some((at, node.source.clone()?))
+        })
+        .collect();
     let rows = (taken.iter())
         .map(|(row, parent)| {
             let mut instance = held[*row].clone();
@@ -2961,6 +2982,7 @@ fn captured_rows(
     Ok(CapturedRows {
         rows,
         outside: others.into_iter().map(number).collect(),
+        texts,
     })
 }
 

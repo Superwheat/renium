@@ -489,38 +489,20 @@ impl StoreInstancePull {
         (captured, texts): (&[Vec<CapturedInstance>], Vec<Option<String>>),
         sent: &UnlikeValues,
     ) -> std::result::Result<Vec<TouchedStore>, String> {
-        use crate::system::text::normalized_source_bytes as normalized;
         let mut files = (self.apply(captured, sent)?.into_iter())
             .map(|now| (store.to_path_buf(), now))
             .collect::<Vec<_>>();
-        let rows = (self.scripts.iter())
-            .map(|script| (script.touched).map_or(&script.rows, |at| &self.touched[at].0)[0])
-            .collect::<Vec<_>>();
-        let mut in_order = rows.clone();
-        in_order.sort_unstable();
-        (self.retained)
-            .give(
-                &mut self.document,
-                &in_order,
-                crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
-            )
-            .map_err(|_| "the store's instances do not read")?;
-        let paths = super::merge::source_paths_of_rows(&self.document, store, &rows)
-            .map_err(|error| format!("{error:#}"))?;
-        for (path, text) in paths.into_iter().zip(texts) {
-            let text = text.ok_or("the text of a script did not read")?;
-            let (path, was) = (path.into_iter())
-                .flat_map(|path| [Some(path.clone()), other_file_form(&path)])
-                .flatten()
-                .find_map(|path| match held.entries.get(&path)? {
-                    SnapshotEntry::File(was) => Some((path, was)),
-                    _ => None,
-                })
-                .ok_or("a script with another text has no file")?;
-            if !normalized(was).eq(normalized(text.as_bytes())) {
-                files.push((path, text.into_bytes()));
-            }
-        }
+        let texts = (self.scripts.iter().zip(texts))
+            .map(|(script, text)| {
+                let rows = (script.touched).map_or(&script.rows, |at| &self.touched[at].0);
+                Ok((rows[0], text.ok_or("the text of a script did not read")?))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        files.extend(files_of_other_text(
+            (&mut self.document, &mut self.retained),
+            (held, store),
+            texts,
+        )?);
         Ok((files.into_iter())
             .map(|(path, now)| TouchedStore {
                 service: self.service.clone(),
@@ -530,6 +512,46 @@ impl StoreInstancePull {
             })
             .collect())
     }
+}
+
+/// The files of `held` that hold another text than Studio does, which `texts`
+/// says of the scripts at some rows of `document`, the store at `store`.
+pub(super) fn files_of_other_text(
+    (document, retained): (
+        &mut SettingsBytecode,
+        &mut crate::settings::bytecode::property_edit::RetainedPropertyColumns,
+    ),
+    (held, store): (&ProjectSnapshot, &Path),
+    texts: Vec<(usize, String)>,
+) -> std::result::Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    use crate::system::text::normalized_source_bytes as normalized;
+    let rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+    let mut in_order = rows.clone();
+    in_order.sort_unstable();
+    retained
+        .give(
+            document,
+            &in_order,
+            crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
+        )
+        .map_err(|_| "the store's instances do not read")?;
+    let paths = super::merge::source_paths_of_rows(document, store, &rows)
+        .map_err(|error| format!("{error:#}"))?;
+    let mut files = Vec::new();
+    for (path, (_, text)) in paths.into_iter().zip(texts) {
+        let (path, was) = (path.into_iter())
+            .flat_map(|path| [Some(path.clone()), other_file_form(&path)])
+            .flatten()
+            .find_map(|path| match held.entries.get(&path)? {
+                SnapshotEntry::File(was) => Some((path, was)),
+                _ => None,
+            })
+            .ok_or("a script with another text has no file")?;
+        if !normalized(was).eq(normalized(text.as_bytes())) {
+            files.push((path, text.into_bytes()));
+        }
+    }
+    Ok(files)
 }
 
 /// The rows right below each row.
