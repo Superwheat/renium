@@ -2550,6 +2550,7 @@ pub(crate) fn extend_replaced_service_references(
     if promoted.is_empty() {
         return Ok(());
     }
+    plan.replaced_services.clone_from(promoted);
     for (path, change) in prepared {
         if promoted.contains(&settings_service_name(
             path,

@@ -712,6 +712,28 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn a_reviewed_push_asks_for_nothing_in_a_root_that_studio_lacks() {
+        let generations = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": [["Crate"]],
+        }});
+        let refusal = json!({"ok": false, "error": "enough"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getEditorServiceChangeGenerations", generations),
+            ("requestEditorPushReview", refusal),
+        ]);
+        let (root, mut args) = edited_crate();
+        args.edited_values.clear();
+        args.exact_target_ids = false;
+        args.yes = false;
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        assert_eq!(peer.join().unwrap()[1]["changeCount"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
@@ -3121,11 +3143,15 @@ where
     let started = Instant::now();
     // Filters and interactive review require the complete edit plan. Native
     // replacement selection is internal, never inferred from a partial edit.
-    if (!args.no_review && !args.yes && !global_yes())
-        || files_to_studio_filter_rules(&args.project.project_root)?.is_some()
-    {
-        read_imported_documents_whole(&args, &mut prepared_documents)?;
-        prepared_documents.created = Arc::default();
+    let filtered = files_to_studio_filter_rules(&args.project.project_root)?.is_some();
+    if !args.no_review && !args.yes && !global_yes() || filtered {
+        // A report counts what comes in a new instance.
+        if filtered || !args.review_report || !bridge.counts_created() {
+            prepared_documents.created = Arc::default();
+            let imported = std::mem::take(&mut prepared_documents.native_services);
+            prepared_documents.replaced_services = imported;
+        }
+        read_replaced_documents_whole(&args, &mut prepared_documents)?;
     }
     if !args.edited_values.is_empty() {
         prepared_documents.created = Arc::default();
@@ -5414,7 +5440,7 @@ fn push_with_reader_platform(
             crate::automation::reconcile::last_synced_store(&last.state, service)
         })?;
     }
-    let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
+    let selected = (args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
     if let Some(selection) = &selected {
@@ -5506,6 +5532,7 @@ fn push_with_reader_platform(
         return Ok(summary);
     }
     let selected = selected.filter(|_| missing.len() == made && packages.is_empty());
+    let mut selected_after_review = 0;
     let mut selection = if let Some(selection) = selected {
         selection
     } else {
@@ -5519,9 +5546,9 @@ fn push_with_reader_platform(
                 })
             });
         }
+        selected_after_review = reviews_shown.get();
         select(&changes, Some(&importable))?
     };
-    let selected_after_review = reviews_shown.get();
     let fallback = prepared_binary_import
         .as_ref()
         .and_then(|import| import.fallback_reason.as_ref())
@@ -8363,15 +8390,16 @@ fn store_bytes(stores_root: &Path, service: &str) -> Result<Vec<u8>> {
 /// takes from the store file in that file. A document of any other service
 /// that holds unread instances was compared by the instances that differ,
 /// and the others are the ones Studio holds.
-fn read_imported_documents_whole(
+fn read_replaced_documents_whole(
     args: &PushEditorChangesArgs,
     prepared: &mut PreparedEditorDocuments,
 ) -> Result<()> {
     let _span = crate::app::profile::span("imported documents read whole");
     let (_, src_root) = editor_project_roots(args)?;
-    let imported = std::mem::take(&mut prepared.native_services);
+    let replaced = std::mem::take(&mut prepared.replaced_services);
+    (prepared.native_services).retain(|service| !replaced.contains(service));
     for (service, document) in &mut prepared.documents {
-        if imported.contains(service)
+        if replaced.contains(service)
             && crate::settings::equivalence::holds_unread_instances(document)
         {
             crate::settings::equivalence::read_unread_instances(

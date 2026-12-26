@@ -171,6 +171,7 @@ pub(crate) fn push_staged_project(
         PreparedEditorDocuments {
             documents: prepared_documents,
             native_services: plan.initial_native_services.clone(),
+            replaced_services: plan.replaced_services.clone(),
             created: Arc::clone(&plan.recreated_instances),
             virtual_files,
             ..PreparedEditorDocuments::default()

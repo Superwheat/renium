@@ -493,6 +493,8 @@ mod virtual_stage_files_tests {
 pub(crate) struct PreparedEditorDocuments {
     pub(crate) documents: HashMap<String, Arc<SettingsBytecode>>,
     pub(crate) native_services: HashSet<String>,
+    /// Those of them whose instances Studio has too.
+    pub(crate) replaced_services: HashSet<String>,
     /// Instances the last sync did not have, by service, whose values may be
     /// left to the import that brings them.
     pub(crate) created: Arc<HashMap<String, HashSet<String>>>,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use crate::app::output::global_log_enabled;
 use crate::app::timing::current_millis;
 use crate::cli::PushEditorChangesArgs;
+use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
+use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::{BulkColumnKind, EditorChangeSet, EditorInstancePath};
 use crate::project::workflows;
 use crate::rbx::decode::rbx_variant_to_settings_json;
@@ -736,14 +738,112 @@ fn append_editor_review_entry<'a>(
     row
 }
 
+/// For each of the new instances of `document` that `has_row`, how many come
+/// in it and how many of all these a push waits for: scripts and the folders
+/// around them need no approval.
+fn arrivals(
+    document: &SettingsBytecode,
+    is_new: impl Fn(usize) -> bool,
+    has_row: impl Fn(usize) -> bool,
+) -> BTreeMap<usize, (u64, u64)> {
+    let rows = &document.instances;
+    let mut arrivals = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if row.class_name == "PackageLink" || !is_new(index) {
+            continue;
+        }
+        let mut told = index;
+        while !has_row(told)
+            && let Some(above) = rows[told].parent_index
+        {
+            told = above;
+        }
+        let plain = row.class_name == "Folder"
+            && row.attributes.is_empty()
+            && !row.properties.contains_key("Tags");
+        let (inside, counted): &mut (u64, u64) = arrivals.entry(told).or_default();
+        *inside += u64::from(told != index);
+        *counted += u64::from(!plain && !is_lua_source_class(&row.class_name));
+    }
+    arrivals
+}
+
+/// The services a push imports whole, in which Studio has only what the
+/// engine keeps there.
+fn whole_services(
+    changes: &EditorChangeSet,
+) -> impl Iterator<Item = (&String, &Arc<SettingsBytecode>)> {
+    (changes.instance_changes.iter())
+        .filter(|change| change.mode == "reconcileService" && change.instances.is_empty())
+        .filter_map(|change| {
+            changes
+                .native_property_documents
+                .get_key_value(&change.service)
+        })
+}
+
+fn is_kept_by_engine(document: &SettingsBytecode, row: usize) -> bool {
+    document.instances[row].parent_index.is_none() || is_protected_engine_container(document, row)
+}
+
+/// Adds a row for each new instance right below what the engine keeps in a
+/// service that is imported whole, and returns how many come in all.
+fn append_whole_services(
+    changes: &EditorChangeSet,
+    rows: &mut Vec<Value>,
+    row_index_by_key: &mut HashMap<String, usize>,
+) -> u64 {
+    let mut count = 0;
+    for (service, document) in whole_services(changes) {
+        let instances = &document.instances;
+        let is_kept = |row| is_kept_by_engine(document, row);
+        let arrivals = arrivals(
+            document,
+            |row| !is_kept(row),
+            |row| instances[row].parent_index.is_none_or(is_kept),
+        );
+        let told = arrivals.keys().copied().collect::<Vec<_>>();
+        let paths = build_editor_instance_paths_for_indices(document, service, &told);
+        for (index, (inside, counted)) in arrivals {
+            let Some(path) = paths.get(&index) else {
+                continue;
+            };
+            let target = EditorReviewTarget {
+                service,
+                settings_id: Some(&instances[index].settings_id),
+                path_segments: &path.path_segments,
+                path_ordinals: &path.path_ordinals,
+                class_name: &instances[index].class_name,
+            };
+            let entry = json!({ "kind": "instanceAdd", "allowDeletes": false });
+            let row = append_editor_review_entry(rows, row_index_by_key, target, entry);
+            row["recreate"] = json!(true);
+            row["inside"] = json!(inside);
+            row["counted"] = json!(counted);
+            count += 1 + inside;
+        }
+    }
+    count
+}
+
 pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Value>) {
+    let mut arrived = HashMap::new();
+    for store in &changes.created.stores {
+        let rows = &store.document.instances;
+        let ids = changes.created.ids.get(&store.service);
+        let is_new = |row: usize| ids.is_some_and(|ids| ids.contains(&rows[row].settings_id));
+        let is_new = |row| store.untold[row] || is_new(row);
+        for (row, counts) in arrivals(&store.document, is_new, |row| !store.untold[row]) {
+            arrived.insert((&*store.service, &*rows[row].settings_id), counts);
+        }
+    }
     let mut rows = Vec::new();
     let mut row_index_by_key = HashMap::new();
     let mut change_count: u64 = 0;
     // A new instance arrives with its properties; they are part of the one
     // addition, not separate changes to review. A service sent whole names
     // the containers the engine keeps in it, which are no addition.
-    let mut added_instances = std::collections::HashSet::new();
+    let mut added_instances = HashSet::new();
     for change in &changes.instance_changes {
         let kind = match change.mode.as_str() {
             "deleteInstances" => "instanceRemove",
@@ -784,9 +884,28 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
             if instance.recreate {
                 row["recreate"] = json!(true);
             }
+            if let Some((inside, counted)) =
+                arrived.get(&(&*change.service, &*instance.settings_id))
+            {
+                row["inside"] = json!(inside);
+                row["counted"] = json!(counted);
+                change_count += inside;
+            }
         }
     }
+    change_count += append_whole_services(changes, &mut rows, &mut row_index_by_key);
+    let brought = whole_services(changes)
+        .flat_map(|(service, document)| {
+            let new = (document.instances.iter().enumerate())
+                .filter(|(row, _)| !is_kept_by_engine(document, *row));
+            new.map(move |(_, row)| (&**service, &*row.settings_id))
+        })
+        .collect::<HashSet<_>>();
     for change in &changes.source_changes {
+        let id = change.settings_id.as_deref();
+        if id.is_some_and(|id| brought.contains(&(&*change.service, id))) {
+            continue;
+        }
         change_count += 1;
         append_editor_review_entry(
             &mut rows,
@@ -1965,6 +2084,76 @@ mod review_threshold_tests {
                 { "kind": "property", "name": "Tags", "value": "-Old" },
             ])
         );
+    }
+
+    #[test]
+    fn a_new_instance_tells_how_many_come_in_it() {
+        use crate::editor::types::{
+            CreatedStore, CreatedStores, EditorInstanceChange, EditorInstanceDescriptor,
+        };
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let document = settings_document(vec![
+            settings_instance("Workspace", "Workspace", "Workspace", None),
+            settings_instance("old", "Old", "Part", Some(0)),
+            settings_instance("map", "Map", "Folder", Some(0)),
+            settings_instance("car", "Car", "Model", Some(2)),
+            settings_instance("hood", "Hood", "Part", Some(3)),
+            settings_instance("drive", "Drive", "Script", Some(3)),
+            settings_instance("code", "Code", "Folder", Some(0)),
+            settings_instance("main", "Main", "ModuleScript", Some(6)),
+        ]);
+        let empty = settings_document(vec![
+            settings_instance("ServerStorage", "ServerStorage", "ServerStorage", None),
+            settings_instance("a", "Tower", "Model", Some(0)),
+            settings_instance("b", "Tower", "Model", Some(0)),
+            settings_instance("c", "Roof", "Part", Some(2)),
+        ]);
+        let ids = ["map", "car", "hood", "drive", "code", "main"];
+        let row = |id: &str| EditorInstanceDescriptor {
+            settings_id: id.into(),
+            path_segments: vec!["Workspace".into(), id.into()],
+            class_name: "Folder".into(),
+            ..Default::default()
+        };
+        let changes = EditorChangeSet {
+            instance_changes: vec![
+                EditorInstanceChange {
+                    service: "Workspace".into(),
+                    mode: "upsertInstances".into(),
+                    instances: ["old", "map", "code"].map(row).into(),
+                    allow_deletes: false,
+                    preserve_instances: Vec::new(),
+                },
+                EditorInstanceChange {
+                    service: "ServerStorage".into(),
+                    mode: "reconcileService".into(),
+                    instances: Vec::new(),
+                    allow_deletes: true,
+                    preserve_instances: Vec::new(),
+                },
+            ],
+            native_property_documents: [("ServerStorage".into(), Arc::new(empty))].into(),
+            created: CreatedStores {
+                ids: Arc::new([("Workspace".into(), ids.map(String::from).into())].into()),
+                stores: vec![CreatedStore {
+                    service: "Workspace".into(),
+                    document: Arc::new(document),
+                    untold: vec![false, false, false, true, true, true, false, true],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (count, rows) = editor_review_payload(&changes);
+        assert_eq!(count, 10);
+        let told = rows.iter().map(|row| (&row["inside"], &row["counted"]));
+        let told = told.collect::<Vec<_>>();
+        assert_eq!(
+            json!(told),
+            json!([[null, null], [3, 2], [1, 0], [0, 1], [1, 2]])
+        );
+        assert_eq!(rows[4]["pathOrdinals"], json!([1, 2]));
     }
 
     #[test]
