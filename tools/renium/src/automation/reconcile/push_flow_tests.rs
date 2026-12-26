@@ -3649,15 +3649,6 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
     Ok(())
 }
 
-/// Takes `file` of the project at `root` away, as Windows does for a moment
-/// while it is replaced, until the running command looks for it again.
-fn away_for_a_moment(root: &Path, file: &Path) -> Result<()> {
-    let (file, away) = (root.join(file), root.join(".renium/away"));
-    fs::rename(&file, &away)?;
-    crate::system::files::WHILE_GONE.set(Some(Box::new(move || fs::rename(away, file).unwrap())));
-    Ok(())
-}
-
 /// Git takes a store away together with the script below another, whose file
 /// is `Main.luau` then.
 #[test]
@@ -3727,7 +3718,7 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     };
     for (gone, text) in [(&init, "return 7"), (&store, "return 8")] {
         write(&init, text.as_bytes())?;
-        away_for_a_moment(root, gone)?;
+        crate::system::files::away_for_a_moment(&root.join(gone));
         push(&[&init], text, 0)?;
         assert_eq!(fs::read(root.join(&store))?, bytes);
     }
@@ -3901,7 +3892,7 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     };
     assert_eq!(push()?["heldForReview"], true);
     for gone in [&script, &store] {
-        away_for_a_moment(root, gone)?;
+        crate::system::files::away_for_a_moment(&root.join(gone));
         let pushed = push()?;
         assert_eq!(pushed["heldForReview"], true);
         assert!(gone.exists() && !pushed.contains_key("note"), "{pushed:?}");

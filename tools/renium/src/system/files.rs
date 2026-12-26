@@ -7,7 +7,6 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -61,6 +60,21 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         read => read.map(Some),
     }
+}
+
+/// Whether nothing is at `path`, also at a second look (`still_gone`).
+pub(crate) fn is_gone(path: &Path) -> bool {
+    !path.exists() && !still_gone(Path::new("."), vec![path]).is_empty()
+}
+
+/// The text of the file at `path`; None where there is none.
+pub(crate) fn read_if_there(path: &Path) -> Result<Option<String>> {
+    let read = || unless_gone(fs::read_to_string(path));
+    let text = match read() {
+        Ok(None) if !is_gone(path) => read(),
+        text => text,
+    };
+    text.with_context(|| format!("Failed to read {}", path.display()))
 }
 
 /// An archive made with another code page unpacks such names on Linux.
@@ -621,8 +635,17 @@ pub(crate) const FILES_GO_FOR_A_MOMENT: bool = cfg!(any(windows, test));
 #[cfg(test)]
 thread_local! {
     /// What happens beside this test thread while `still_gone` waits.
-    pub(crate) static WHILE_GONE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+    static WHILE_GONE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Takes a file away until this test thread takes a second look, as while it
+/// is replaced.
+#[cfg(test)]
+pub(crate) fn away_for_a_moment(file: &Path) {
+    let (file, away) = (file.to_path_buf(), temp_path_for(file));
+    fs::rename(&file, &away).unwrap();
+    WHILE_GONE.set(Some(Box::new(move || fs::rename(away, file).unwrap())));
 }
 
 /// Those of `gone`, files that the project at `root` had, that are not there
@@ -630,7 +653,7 @@ thread_local! {
 /// replaced has no name, for up to 400 ms. A small write of our own waits for
 /// the same room, and the file is mostly back after it; one that Renium
 /// replaces is waited for as long as what takes its place is there.
-pub(crate) fn still_gone<P: AsRef<Path> + Send>(root: &Path, mut gone: Vec<P>) -> Vec<P> {
+pub(crate) fn still_gone<P: AsRef<Path>>(root: &Path, mut gone: Vec<P>) -> Vec<P> {
     if gone.is_empty() || !FILES_GO_FOR_A_MOMENT {
         return gone;
     }
@@ -641,18 +664,19 @@ pub(crate) fn still_gone<P: AsRef<Path> + Send>(root: &Path, mut gone: Vec<P>) -
         happens();
     }
     for _ in 0..100 {
-        let temps = small.parent().and_then(|folder| fs::read_dir(folder).ok());
-        let temps = (temps.into_iter().flatten().flatten())
-            .map(|temp| temp.file_name().to_string_lossy().into_owned())
-            .filter(|temp| temp.ends_with(TEMP_SUFFIX))
-            .collect::<Vec<_>>();
-        gone = (gone.into_par_iter())
-            .filter(|path| !root.join(path).is_file())
-            .collect();
+        let mut temps = files_in(small.parent());
+        temps.retain(|temp| temp.ends_with(TEMP_SUFFIX));
+        let mut there = HashMap::new();
+        gone.retain(|path| {
+            let folder = path.as_ref().parent();
+            let files = there.entry(folder.map(Path::to_path_buf));
+            let files =
+                files.or_insert_with(|| files_in(folder.map(|path| root.join(path)).as_deref()));
+            !files.contains(&name_of(path.as_ref()))
+        });
         let replaced = |path: &P| {
-            let name = path.as_ref().file_name().unwrap_or_default();
-            let name = name.to_string_lossy();
-            temps.iter().any(|temp| temp.starts_with(&*name))
+            let name = name_of(path.as_ref());
+            temps.iter().any(|temp| temp.starts_with(&name))
         };
         if temps.is_empty() || !gone.iter().any(replaced) {
             break;
@@ -660,6 +684,20 @@ pub(crate) fn still_gone<P: AsRef<Path> + Send>(root: &Path, mut gone: Vec<P>) -
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     gone
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The names of the files in a folder.
+fn files_in(folder: Option<&Path>) -> HashSet<String> {
+    let entries = folder.and_then(|folder| fs::read_dir(folder).ok());
+    (entries.into_iter().flatten().flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Moves `from` to `to` without replacing what is there, which fails with
