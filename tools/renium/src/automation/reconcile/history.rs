@@ -2463,8 +2463,8 @@ mod tests {
             ids: vec!["part".into()],
         }];
         let found = crate::editor::types::FoundValues {
-            store: None,
             values: own.clone().into(),
+            ..Default::default()
         };
         let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
         let own = OwnOfStore {

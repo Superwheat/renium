@@ -1108,14 +1108,24 @@ fn editor_mutation_package_targets(
     targets
 }
 
-/// Has Studio tell with the `targets` what it holds where `changes` give values.
-fn ask_for_values(targets: &mut [Value], changes: &EditorChangeSet) {
+/// Has Studio tell with the `targets` what it holds where `changes` give values,
+/// at the `places` alone if there are such.
+fn ask_for_values(
+    targets: &mut [Value],
+    changes: &EditorChangeSet,
+    places: Option<&HashSet<Vec<String>>>,
+) {
+    let is_asked = |target: &Value| {
+        let path = Vec::deserialize(&target["pathSegments"]);
+        places.is_none_or(|places| path.is_ok_and(|path| places.contains(&path)))
+    };
     let rows = (changes.property_changes.iter())
         .filter_map(|change| Some((change.settings_id.as_deref()?, change)));
     let rows = rows.collect::<HashMap<_, _>>();
     for target in targets.iter_mut() {
         let row = target["settingsId"].as_str().and_then(|id| rows.get(id));
-        if let Some(row) = row.filter(|_| target["kind"] == "property") {
+        let row = row.filter(|_| target["kind"] == "property" && is_asked(target));
+        if let Some(row) = row {
             let attributes = row.attributes.keys().chain(&row.deleted_attributes);
             let all = row.attributes_complete.then(|| "@".to_string());
             let names = (row.properties.keys().chain(&row.reset_properties).cloned())
@@ -1136,8 +1146,15 @@ fn owners_of_targets(
     bridge: &BridgeServer,
 ) -> Result<Vec<EditorPackageTarget>> {
     let own = targets.len();
-    if args.sent_edit.is_none() && args.sends_parts_of_stores() {
-        ask_for_values(&mut targets, changes);
+    if args.sent_edit.is_none()
+        && args.sends_parts_of_stores()
+        && let Some(found) = &args.found
+    {
+        ask_for_values(
+            &mut targets,
+            changes,
+            found.lock_recover().own_places.as_ref(),
+        );
     }
     let edits = sends_an_edit(args);
     let names_files = !edits

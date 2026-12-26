@@ -1477,6 +1477,9 @@ pub(crate) type ReplacedFiles = std::collections::BTreeMap<PathBuf, Option<Vec<u
 /// values by the ids of what has them and the names a push sends them under.
 #[derive(Default)]
 pub(crate) struct FoundValues {
+    /// Where alone Studio may hold other values than the last sync, if that is
+    /// known.
+    pub(crate) own_places: Option<HashSet<Vec<String>>>,
     pub(crate) store: Option<Vec<u8>>,
     pub(crate) values: HashMap<(String, String), Option<Value>>,
 }

@@ -3524,12 +3524,16 @@ fn push_named(
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    if is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH {
+    if edit.is_none() && edited.is_empty() && !partly_sent.is_empty() {
+        leased = leased.and_then(LeasedBaseline::with_files);
+        found.lock_recover().own_places =
+            (leased.as_ref()).and_then(|leased| leased.own_places(root, &synced, &partly_sent));
+    } else if is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH {
         leased = leased.and_then(LeasedBaseline::with_files);
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
-    let (mut summary, settled) =
+    let (mut summary, mut settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
         let at = root.join(store);
@@ -3555,22 +3559,18 @@ fn push_named(
         }
     }
     if !push_applied_nothing(&summary) {
-        let none = Default::default();
-        let (stores, parts) = match &settled {
-            Some(settled) if edit.is_none() && edited.is_empty() => (&*partly_sent, &settled.parts),
-            _ => (&[][..], &none),
-        };
         let created = summary.get("instanceCreated").and_then(Value::as_f64);
-        let is_new = created == Some(parts.instances.len() as f64);
+        let sent = settled.as_mut().filter(|_| edited.is_empty());
+        let before = sent.map(|settled| {
+            let is_new = created == Some(settled.parts.instances.len() as f64);
+            let mut before = std::mem::take(&mut settled.before);
+            before.retain(|_, parts| is_new || parts.is_synced());
+            before
+        });
         let edit = edit.as_ref().map(|edit| edit.entry.as_str());
         let mut replaced = replaced.lock_recover();
-        let sent = (stores, parts, (is_new, &*found.lock_recover()));
-        keep_named_push(
-            context,
-            &synced,
-            (edit, sent),
-            (&mut replaced, &mut summary),
-        )?;
+        let sent = (before.unwrap_or_default(), &*found.lock_recover());
+        keep_named_push(context, (edit, sent), (&mut replaced, &mut summary))?;
     }
     let took = took_the_push(&summary);
     let verified = services_verified_by(&summary).map(str::to_lowercase);
@@ -3631,47 +3631,32 @@ fn push_named(
     Ok(summary)
 }
 
-/// The stores a push sent parts of, those parts, whether all of them were new
-/// to Studio, and what it held of them.
+/// The stores a push sent parts of as they were before those, and what Studio
+/// held of them.
 type SentOfStores<'a> = (
-    &'a [PathBuf],
-    &'a crate::editor::types::SentParts,
-    (bool, &'a crate::editor::types::FoundValues),
+    BTreeMap<PathBuf, common_state::BeforeParts>,
+    &'a crate::editor::types::FoundValues,
 );
 
 /// The history entry of a push of named files: `replaced` has what it wrote
-/// over. Of the stores that it sent `parts` of, all new to Studio or not, it
-/// takes those parts back, to the values `found` in Studio.
+/// over. Of the stores that it sent parts of it takes those back, from what they
+/// were `before`, to the values `found` in Studio.
 pub(super) fn keep_named_push(
     context: &BoundContext,
-    synced: &SyncedFiles,
-    (edit, (stores, parts, (is_new, found))): (Option<&str>, SentOfStores<'_>),
+    (edit, (before, found)): (Option<&str>, SentOfStores<'_>),
     (replaced, summary): (
         &mut crate::editor::types::ReplacedFiles,
         &mut Map<String, Value>,
     ),
 ) -> Result<()> {
+    let _span = crate::app::profile::span("undo of the push kept");
     let root = Path::new(&context.root);
     let (mut own, mut places) = (Vec::new(), Vec::new());
-    for store in stores {
-        let (at, last) = (root.join(store), synced.kept(store));
-        if last.is_none() && !is_new {
-            continue;
-        }
-        let held = match replaced.remove(&at) {
-            Some(held) => held,
-            None => crate::system::files::read_file_if_present(&at)?,
-        };
-        let Some(held) = held else {
-            replaced.insert(at, None);
-            continue;
-        };
-        let (before, lacked) = common_state::before_sent_parts(store, (&held, last), parts)?;
-        let mut of_store = common_state::own_values_found(synced, store, &before, found)?;
-        of_store.lacked = lacked;
-        places.extend(common_state::places_of(&before, &of_store)?);
+    for (store, parts) in before {
+        let (held, of_store, otherwise) = parts.with_own(found)?;
+        places.extend(otherwise);
+        replaced.insert(root.join(&store), Some(held));
         own.push((store, of_store));
-        replaced.insert(at, Some(before));
     }
     let id = history::keep_pushed(root, Path::new(&context.source), edit, replaced)?;
     let Some(id) = id else {
@@ -3681,7 +3666,7 @@ pub(super) fn keep_named_push(
         .into_iter()
         .filter(|(_, own)| *own != Default::default())
     {
-        history::SyncHistory::note_own(root, &id, store, own)?;
+        history::SyncHistory::note_own(root, &id, &store, own)?;
     }
     summary.insert("historyId".into(), json!(id));
     if !places.is_empty() {
@@ -4010,6 +3995,51 @@ impl<'a> LeasedBaseline<'a> {
             Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
             whole => whole.is_some(),
         }))
+    }
+
+    /// Where alone Studio may hold other values than the last sync `synced` in
+    /// the `stores`, by paths that the files have too. `None` where that is not
+    /// known.
+    fn own_places(
+        &self,
+        root: &Path,
+        synced: &SyncedFiles,
+        stores: &[PathBuf],
+    ) -> Option<HashSet<Vec<String>>> {
+        use crate::settings::bytecode::blocks::same_structure_frame;
+        let is_synced = |path: &PathBuf| {
+            self.store(path)
+                .is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
+        };
+        if !stores.iter().all(is_synced) {
+            return None;
+        }
+        let (services, touched) = match &self.lease {
+            Ok(_) => return Some(HashSet::new()),
+            Err(ProofScope::Unknown(_)) => return None,
+            Err(ProofScope::Services {
+                services, touched, ..
+            }) => (services, touched),
+        };
+        let is_placed_alike = |path: &PathBuf| {
+            let file = fs::read(root.join(path)).ok()?;
+            Some(same_structure_frame(self.store(path)?, &file))
+        };
+        if !stores
+            .iter()
+            .all(|path| is_placed_alike(path) == Some(true))
+        {
+            return None;
+        }
+        let mut places = HashSet::new();
+        for service in services {
+            let touched = touched.get(service)?.as_ref()?;
+            if touched.iter().any(|at| at.kind != "values") {
+                return None;
+            }
+            places.extend(touched.iter().map(|at| at.path_segments.clone()));
+        }
+        Some(places)
     }
 
     /// This one with its files, or none where they are not known.

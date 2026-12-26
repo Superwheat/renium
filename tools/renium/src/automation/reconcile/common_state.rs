@@ -358,30 +358,39 @@ pub(super) fn own_values(
     before: &[u8],
     (edited, found): (&[EditedValues], &FoundValues),
 ) -> Result<OwnOfStore> {
+    let last = files.kept(path).filter(|last| last != before);
+    let before = Store::of(before.to_vec());
+    let last = last.map(|last| Store::beside(last, std::slice::from_ref(&before)));
+    let was = match last.is_some() || found.store.is_none() {
+        true => before.values_of(edited.iter().flat_map(|edited| &edited.ids))?,
+        false => HashMap::new(),
+    };
+    own_values_beside(last.as_ref(), (&before, was), (edited, found))
+}
+
+/// `own_values` where `last` is the store of the last sync, if another than
+/// `before`, which had the edited instances as they `was`.
+fn own_values_beside(
+    last: Option<&Arc<Store>>,
+    (before, mut was): (&Arc<Store>, HashMap<String, SettingsBytecodeInstance>),
+    (edited, found): (&[EditedValues], &FoundValues),
+) -> Result<OwnOfStore> {
+    let ids = edited.iter().flat_map(|edited| &edited.ids);
+    let last = last.map(|last| last.values_of(ids)).transpose()?;
     let edited = EditedValues::names_by_id(edited);
-    let ids = edited.keys().map(|id| id.to_string());
     let names = |id: &str| {
         let names = edited.get(id).into_iter().copied().flatten();
         names.filter(|name| !matches!(name.as_str(), "Name" | "Parent" | "Source"))
     };
     let database = rbx_reflection_database::get()?;
     let mut own = OwnOfStore::default();
-    let last = files.kept(path).filter(|last| last != before);
-    let before = Store::of(before.to_vec());
-    let mut was = HashMap::new();
-    if last.is_some() || found.store.is_none() {
-        let ids = ids.collect::<Vec<_>>();
-        was = before.values_of(&ids)?;
-        let last = last.map(|last| Store::beside(last, std::slice::from_ref(&before)));
-        let last = last.map(|last| last.values_of(&ids)).transpose()?;
-        for (id, last) in last.unwrap_or_default() {
-            let class = &last.class_name;
-            for name in names(&id) {
-                let sides = [was.get(&id), Some(&last)];
-                let [was, last] = sides.map(|row| row.and_then(|row| value_of(row, name)));
-                if !values_equal(class, name, was, last) {
-                    own.synced.insert((id.clone(), name.clone()), last.cloned());
-                }
+    for (id, last) in last.unwrap_or_default() {
+        let class = &last.class_name;
+        for name in names(&id) {
+            let sides = [was.get(&id), Some(&last)];
+            let [was, last] = sides.map(|row| row.and_then(|row| value_of(row, name)));
+            if !values_equal(class, name, was, last) {
+                own.synced.insert((id.clone(), name.clone()), last.cloned());
             }
         }
     }
@@ -427,11 +436,10 @@ pub(super) fn own_values(
     Ok(own)
 }
 
-/// `own_values` of all that a push of a part of the store `found`.
-pub(super) fn own_values_found(
-    files: &SyncedFiles,
-    path: &Path,
-    before: &[u8],
+/// `own_values_beside` of all that a push of a part of the store `found`.
+fn own_values_found(
+    last: Option<&Arc<Store>>,
+    before: &Arc<Store>,
     found: &FoundValues,
 ) -> Result<OwnOfStore> {
     let mut sent = BTreeMap::<_, EditedValues>::new();
@@ -441,8 +449,9 @@ pub(super) fn own_values_found(
     }
     let database = rbx_reflection_database::get()?;
     let ids = sent.keys().cloned().collect::<Vec<_>>();
-    for (id, row) in Store::of(before.to_vec()).values_of(&ids)? {
-        let edited = sent.entry(id).or_default();
+    let was = before.values_of(&ids)?;
+    for (id, row) in &was {
+        let edited = sent.entry(id.clone()).or_default();
         for name in row.properties.keys() {
             let logical = rbx_logical_property_name(database, &row.class_name, name);
             if logical.is_some_and(|logical| logical != name && edited.names.remove(logical)) {
@@ -455,12 +464,11 @@ pub(super) fn own_values_found(
         edited.ids.push(id.clone());
     }
     let sent = Vec::from_iter(sent.into_values());
-    own_values(files, path, before, (&sent, found))
+    own_values_beside(last, (before, was), (&sent, found))
 }
 
 /// The places in `store` of the values that `own` has otherwise than that says.
-pub(super) fn places_of(store: &[u8], own: &OwnOfStore) -> Result<Vec<String>> {
-    let store = Store::of(store.to_vec());
+fn places_of(store: &Store, own: &OwnOfStore) -> Result<Vec<String>> {
     let rows = store.rows()?;
     let values = store.values_of(own.values.keys().map(|(id, _)| id))?;
     let database = rbx_reflection_database::get().ok();
@@ -566,12 +574,15 @@ pub(crate) struct Settled {
     pub(crate) untold: bool,
     /// What a push sent.
     pub(super) parts: SentParts,
+    /// The stores that it sent parts of and no edit changed.
+    pub(super) before: BTreeMap<PathBuf, BeforeParts>,
 }
 
-/// What a request did to a store.
+/// What a request did to a store: nothing to one that both held as it is, or
+/// something that cannot be told, as of one that no sync has.
 enum Taken {
-    Nothing,
-    Untold,
+    Nothing(Arc<Store>),
+    Untold(Option<Arc<Store>>),
     Changed(Versions),
 }
 
@@ -773,6 +784,14 @@ pub(crate) fn settled_by_edit(
         }
     }
     let (mut versions, mut untold) = (Vec::new(), false);
+    let mut before = BTreeMap::new();
+    let mut before_parts = |path: &PathBuf, held: &Arc<Store>, synced: Option<[&Arc<Store>; 2]>| {
+        if let Some(push) = push.filter(|_| edit.is_none()) {
+            let parts = BeforeParts::of(path, (held, synced), push.parts()?)?;
+            before.insert(path.clone(), parts);
+        }
+        anyhow::Ok(())
+    };
     let reading = crate::app::profile::span("store versions read");
     for (path, sides) in stores {
         let now = match left.remove(path) {
@@ -781,7 +800,11 @@ pub(crate) fn settled_by_edit(
         };
         match versions_of(files, root, path, (sides, now))? {
             Taken::Changed(store) => versions.push((path, store)),
-            taken => untold |= matches!(taken, Taken::Untold),
+            Taken::Nothing(held) => before_parts(path, &held, Some([&held, &held]))?,
+            Taken::Untold(held) => {
+                untold = true;
+                held.map_or(Ok(()), |held| before_parts(path, &held, None))?;
+            }
         }
     }
     drop(reading);
@@ -831,6 +854,9 @@ pub(crate) fn settled_by_edit(
         let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone();
         let both = settled_store(path, store, (push, &taken_in))?;
+        if let (Some(held), Some(base), Some(both)) = (&left_by_command[path], &base, &both) {
+            before_parts(path, held, Some([both, base]))?;
+        }
         if let (Some(base), Some(both)) = (&base, &both)
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
@@ -880,6 +906,7 @@ pub(crate) fn settled_by_edit(
         order,
         untold,
         parts: parts.unwrap_or_default(),
+        before,
     })
 }
 
@@ -1012,37 +1039,74 @@ pub(super) fn refer_to_moved(
     Ok(())
 }
 
-/// The store `held` from before a push sent `parts` of it: with those as they
-/// were at the last sync, which had the store at `path` as `synced`. Studio had
-/// none of them where there was no such store. What holds an instance that
-/// nobody sent stays, and is given by its id where Studio lacked that.
-pub(super) fn before_sent_parts(
-    path: &Path,
-    (held, synced): (&[u8], Option<Vec<u8>>),
-    parts: &SentParts,
-) -> Result<(Vec<u8>, BTreeSet<String>)> {
-    let held = Store::of(held.to_vec());
-    let sent = sent_rows(parts, path, &held)?;
-    let was = match synced {
-        Some(synced) => Store::beside(synced, std::slice::from_ref(&held)),
-        None => Arc::clone(&held).without(&sent.keys().map(|id| (*id).clone()).collect())?,
-    };
-    let none = AHashSet::new();
-    let is = with_change(&was, [&held, &held], (Some(&sent), &none))?;
-    let [rows, was_rows, is_rows] = [held.rows()?, was.rows()?, is.rows()?];
-    let new = gone_between(is_rows, was_rows);
-    let (mut unsent, mut lacked) = (AHashSet::new(), BTreeSet::new());
-    let own = rows.at.keys().filter(|id| !is_rows.at.contains_key(*id));
-    for id in own.filter(|_| !new.is_empty()) {
-        unsent.insert(id.clone());
-        for above in std::iter::successors(rows.parent(id), |above| rows.parent(above)) {
-            if new.contains(above) && unsent.insert(above.clone()) {
-                lacked.insert(above.clone());
+/// A store that a push sent parts of, as the files have it without those.
+pub(super) struct BeforeParts {
+    held: Arc<Store>,
+    store: Arc<Store>,
+    /// As the last sync has it.
+    last: Option<Arc<Store>>,
+    /// The new instances that stay as they hold one that nobody sent.
+    lacked: BTreeSet<String>,
+}
+
+impl BeforeParts {
+    /// Of the store `held` at `path`, which both sides hold as the first of
+    /// `synced` with the `parts` and held as the second before. Studio had none
+    /// of those where no sync has the store.
+    fn of(
+        path: &Path,
+        (held, synced): (&Arc<Store>, Option<[&Arc<Store>; 2]>),
+        parts: &SentParts,
+    ) -> Result<Self> {
+        let [is, was] = match synced {
+            Some(synced) => synced.map(Arc::clone),
+            None => {
+                let sent = sent_rows(parts, path, held)?;
+                let sent = sent.keys().map(|id| (*id).clone()).collect();
+                [Arc::clone(held), Arc::clone(held).without(&sent)?]
+            }
+        };
+        let [rows, was_rows, is_rows] = [held.rows()?, was.rows()?, is.rows()?];
+        let new = gone_between(is_rows, was_rows);
+        let (mut unsent, mut lacked) = (AHashSet::new(), BTreeSet::new());
+        let own = rows.at.keys().filter(|id| !is_rows.at.contains_key(*id));
+        for id in own.filter(|_| !new.is_empty()) {
+            unsent.insert(id.clone());
+            for above in std::iter::successors(rows.parent(id), |above| rows.parent(above)) {
+                if new.contains(above) && unsent.insert(above.clone()) {
+                    lacked.insert(above.clone());
+                }
             }
         }
+        Ok(Self {
+            held: Arc::clone(held),
+            store: with_change(held, [&is, &was], (None, &unsent))?,
+            last: synced.map(|_| was),
+            lacked,
+        })
     }
-    let before = with_change(&held, [&is, &was], (None, &unsent))?;
-    Ok((before.bytes.clone(), lacked))
+
+    pub(super) fn is_synced(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// The store, what of it Studio had otherwise by what the push `found`, and
+    /// where. The store itself says that where the push changed Studio alone.
+    pub(super) fn with_own(
+        self,
+        found: &FoundValues,
+    ) -> Result<(Vec<u8>, OwnOfStore, Vec<String>)> {
+        let last = self.last.as_ref();
+        let last = last.filter(|last| last.bytes != self.store.bytes);
+        let mut own = own_values_found(last, &self.store, found)?;
+        let places = places_of(&self.store, &own)?;
+        if self.held.bytes == self.store.bytes && !own.values.is_empty() {
+            let store = with_values(&self.store.bytes, &own.values)?;
+            return Ok((store, OwnOfStore::default(), places));
+        }
+        own.lacked = self.lacked;
+        Ok((self.store.bytes.clone(), own, places))
+    }
 }
 
 /// The stores among `paths` with the folder of the scripts of each, the
@@ -1151,7 +1215,7 @@ fn versions_of(
     };
     let Some(base) = base else {
         if before.is_some() || files.hashes.contains_key(path) {
-            return Ok(Taken::Untold);
+            return Ok(Taken::Untold(Some(Store::of(now))));
         }
         return Ok(Taken::Changed(Versions {
             base: None,
@@ -1163,7 +1227,7 @@ fn versions_of(
     };
     let base_held = held(&base).0;
     if base_held == *after {
-        return Ok(Taken::Nothing);
+        return Ok(Taken::Nothing(Store::of(base)));
     }
     let worked_on = before != Some(&base_held);
     let on_disk = *after == now_held && !worked_on;
@@ -1182,7 +1246,7 @@ fn versions_of(
     let beside = |store| Store::beside(store, std::slice::from_ref(&base));
     Ok(after
         .filter(|_| before != Some(None) && (before.is_some() || !worked_on))
-        .map_or(Taken::Untold, |after| {
+        .map_or(Taken::Untold(None), |after| {
             Taken::Changed(Versions {
                 before: before.flatten().map(beside),
                 after: Some(beside(after)),
@@ -2096,6 +2160,10 @@ fn with_change(
     [before, after]: [&Arc<Store>; 2],
     (sent, unsent): (Option<&SentRows<'_>>, &AHashSet<String>),
 ) -> Result<Arc<Store>> {
+    let is_all = sent.is_none() && unsent.is_empty() && base.bytes == before.bytes;
+    if is_all && same_structure_frame(&base.bytes, &after.bytes) {
+        return Ok(Arc::clone(after));
+    }
     let [then, now] = [before.rows()?, after.rows()?];
     let (mut lost, mut whole) = fallen(base.rows()?, [then, now]);
     whole &= lost.is_disjoint(unsent);

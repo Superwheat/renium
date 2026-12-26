@@ -635,16 +635,18 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         ("Other", 0, ""),
     ];
     let beside = [&files[..], &[("Frame", 2, "")]].concat();
-    let parts = SentParts {
+    let parts = || SentParts {
         instances: ["Old", "Shop", "Main"]
             .map(|id| (("ReplicatedStorage".into(), id.into()), None))
             .into(),
         ..SentParts::default()
     };
+    let unchanged = [("Old", 0, "1")];
     for (rows, is_synced, left) in [
         (&files[..], true, "Old1 Other"),
         (&beside, true, "Frame Old1 Other Shop"),
         (&files, false, "Other"),
+        (&unchanged, true, "Old7"),
     ] {
         let studio_rows = [("Old", 0, "1")][..usize::from(is_synced)].to_vec();
         let studio = ["", "Old1"][usize::from(is_synced)];
@@ -671,10 +673,17 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
             let at = ("Old".to_string(), "Value".to_string());
             found.values.insert(at, Some(json!("7")));
         }
-        let parts = (std::slice::from_ref(&store), &parts, (true, &found));
+        let paths = std::slice::from_ref(&store);
+        let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
+        let (tell, told) = std::sync::mpsc::channel();
+        tell.send(parts())?;
+        let push = common_state::SentPush::of((paths, &sent), paths, told);
+        let settled =
+            common_state::settled_by_edit(&synced, root, (None, Some(push)), BTreeMap::new())?;
         let mut summary = Map::new();
         let told = (&mut BTreeMap::new(), &mut summary);
-        super::push_flow::keep_named_push(context, &synced, (None, parts), told)?;
+        let before = (settled.before, &found);
+        super::push_flow::keep_named_push(context, (None, before), told)?;
         let mut id = summary["historyId"].as_str().unwrap().to_string();
         let names_it =
             |note: &str| note.starts_with("Studio had changed ReplicatedStorage.Old.Value itself");
@@ -685,6 +694,11 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
                 .is_some_and(names_it),
             is_synced
         );
+        if rows == unchanged {
+            history::revert_sync(root, Path::new(&context.source), &id)?;
+            assert_eq!(named(&fs::read(root.join(&store))?)?, left);
+            continue;
+        }
         let sent = held(&[("Old", 0, "2"), ("Shop", 0, ""), ("Main", 2, "")])?;
         let undone = (left.to_owned(), studio, sent);
         let all = named(&now)?;
