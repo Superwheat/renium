@@ -2340,7 +2340,11 @@ local function writePropertyForSync(
 					`Roblox did not retain CFrame; the part is held by {joint:GetFullName()}, so move the assembly root or recreate the model instead`
 			end
 		end
-		local detail = `wanted {tostring(value)}; has {tostring(current)}`
+		-- An answer carries text alone.
+		local function shown(held: any): string
+			return if type(held) == "string" and utf8.len(held) == nil then `{#held} bytes` else tostring(held)
+		end
+		local detail = `wanted {shown(value)}; has {shown(current)}`
 		if propertyName == "CFrame" then
 			detail ..= `; had {tostring(before)}; anchored {tostring((instance :: any).Anchored)}`
 		end
