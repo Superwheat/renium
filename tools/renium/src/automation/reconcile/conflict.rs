@@ -233,7 +233,7 @@ pub(crate) fn conflict_path(path: &Path) -> String {
 }
 
 /// The first of `paths` and how many more there are.
-pub(super) fn named_paths<P: AsRef<Path>>(paths: &[P]) -> String {
+pub(crate) fn named_paths<P: AsRef<Path>>(paths: &[P]) -> String {
     const NAMED: usize = 5;
     let named = (paths.iter().take(NAMED))
         .map(|path| conflict_path(path.as_ref()))

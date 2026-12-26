@@ -133,7 +133,9 @@ impl NativeOperation {
             Self::BackgroundLaunch => {
                 "Studio may take the focus when it starts, and the mouse for a game in the background"
             }
-            Self::InstanceLimit => "Studio refuses another window once enough are open",
+            Self::InstanceLimit => {
+                "Studio refuses another window once enough are open, and a test on a busy computer can start without its arguments"
+            }
             Self::SignIn => {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
@@ -146,10 +148,10 @@ impl NativeOperation {
     }
 }
 
-/// Studio's own flags that Renium raises before it starts another window.
+/// Studio's own flags that Renium sets before it starts another window.
 #[cfg(not(target_os = "linux"))]
 pub(super) fn instance_limit(names: impl Fn(&str) -> bool) -> Result<Value> {
-    let flags = crate::studio::native::patches::INSTANCE_LIMIT_FLAGS.map(|(name, _)| name);
+    let flags = crate::studio::native::patches::STUDIO_FLAGS.map(|(name, _)| name);
     for flag in flags {
         anyhow::ensure!(
             names(flag.trim_start_matches("FInt")),

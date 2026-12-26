@@ -37,12 +37,12 @@ use crate::bytecode::target::{
     reject_mapped_root, split_number,
 };
 use crate::bytecode::{
-    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, acquire_settings_file_locks,
-    check_link_path, check_new_source_file, collect_source_path_updates, locked_store_key,
-    missing_service_store_error, preserve_source_path_extension, read_decoded_store,
-    read_store_for_structure, reject_owned_instance, release_settings_file_locks,
-    resolve_bytecode_settings_file, settings_lock_order_key, source_folders_by_index,
-    store_link_enforcement,
+    FileIsBack, FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore,
+    acquire_settings_file_locks, check_link_path, check_new_source_file,
+    collect_source_path_updates, locked_store_key, missing_service_store_error,
+    preserve_source_path_extension, read_decoded_store, read_store_for_structure,
+    reject_owned_instance, release_settings_file_locks, resolve_bytecode_settings_file,
+    settings_lock_order_key, source_folders_by_index, store_link_enforcement,
 };
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
@@ -945,7 +945,7 @@ struct PendingReference {
 
 struct BatchState<'a> {
     resolve_store: &'a StoreResolver<'a>,
-    script_files: ScriptFiles,
+    script_files: ScriptFiles<'a>,
     mapped: &'a MappedStores,
     push: bool,
     override_packages: bool,
@@ -1473,7 +1473,7 @@ impl BatchState<'_> {
         let ids = ids.collect::<HashSet<_>>();
         let mut rows = HashMap::with_capacity(subtree.len());
         for &row in &subtree {
-            if self.script_files == ScriptFiles::Moved {
+            if self.script_files != ScriptFiles::TakenIn {
                 state.source_paths_before[row] = None;
             }
             let source = match script_file_names(&state.document.instances[row].class_name) {
@@ -2194,8 +2194,7 @@ impl BatchState<'_> {
                 let refuse = |op: usize, error: &anyhow::Error| {
                     self.refusals.add(op, &self.labels[op], error);
                 };
-                let described =
-                    (self.script_files == ScriptFiles::TakenIn).then_some(&self.receipts[..]);
+                let described = (self.script_files, &self.receipts[..]);
                 let files = &mut script_files[position];
                 let plan = store.plan(&self.stores, described, refuse, files)?;
                 planned.insert(position, plan);
@@ -2889,24 +2888,46 @@ impl StoreState {
         Ok(rows)
     }
 
+    /// The files of instances the batch moved that stand where they were before.
+    /// Those below a moved script may.
+    fn left(&self, before: &SourcePathsBefore, after: &[Option<PathBuf>]) -> Vec<PathBuf> {
+        if self.moved.is_empty() {
+            return Vec::new();
+        }
+        let instances = &self.document.instances;
+        let goes = |row: usize| {
+            let above = std::iter::successors(Some(row), |row| instances[*row].parent_index);
+            (above.filter(|above| self.moved.contains(above)))
+                .any(|above| above == row || !is_lua_source_class(&instances[above].class_name))
+        };
+        let spelled = |path: &Path| path_key(path).to_lowercase();
+        (instances.iter().zip(after).enumerate())
+            .filter_map(|(row, (instance, now))| {
+                let was = before.files.get(&instance.settings_id)?;
+                let left = spelled(was) != spelled(now.as_deref()?) && goes(row) && was.is_file();
+                left.then(|| was.clone())
+            })
+            .collect()
+    }
+
     /// The writes and removals that bring the store's script files to the
     /// batch's result. Script files of removed instances go, created scripts
     /// adopt a file already at their path unless the batch moves or removes
     /// it, and `script_files` gains every script file written or adopted for
     /// an op that created or sourced it. `refuse` takes each op whose script
-    /// meets another file. The files that describe instances go along where the
-    /// receipts of the batch are given for them.
+    /// meets another file. The files that describe instances go along by the
+    /// receipts of the batch where it takes the files in.
     fn plan(
         &self,
         stores: &[Self],
-        described: Option<&[Receipt]>,
+        (files, receipts): (ScriptFiles, &[Receipt]),
         mut refuse: impl FnMut(usize, &anyhow::Error),
         script_files: &mut HashMap<String, (PathBuf, bool)>,
     ) -> Result<FileMutations> {
         let mut writes = BTreeMap::new();
         let mut removals = Vec::new();
         let mut sources = self.sources_before();
-        if let Some(receipts) = described {
+        if files == ScriptFiles::TakenIn {
             sources.described = self.described(stores, receipts, &mut writes)?;
         }
         let after = collect_source_path_updates(
@@ -2917,14 +2938,23 @@ impl StoreState {
             &mut writes,
             &mut removals,
         )?;
-        for (row, path) in self.source_paths_before.iter().enumerate() {
-            if let Some(path) = path
-                && self.index.is_removed(row)
-                && path.is_file()
-            {
-                removals.push(path.clone());
+        let removed = (self.source_paths_before.iter().enumerate())
+            .filter(|(row, _)| self.index.is_removed(*row))
+            .filter_map(|(_, path)| path.as_ref().filter(|path| path.is_file()));
+        let removed = removed.cloned().collect::<Vec<_>>();
+        if let ScriptFiles::Moved(listed) = files {
+            let mut there = self.left(&sources, &after);
+            there.extend_from_slice(&removed);
+            if !there.is_empty() {
+                let spelled = |path: &PathBuf| path_key(path).to_lowercase();
+                let listed = listed.iter().map(spelled).collect::<HashSet<_>>();
+                there.retain(|path| !listed.contains(&spelled(path)));
+            }
+            if let Some(back) = there.pop() {
+                return Err(FileIsBack(back).into());
             }
         }
+        removals.extend(removed);
         let mut came = BTreeMap::<usize, Vec<(&str, &Path)>>::new();
         if !self.came.is_empty() {
             let folders = source_folders_by_index(&self.document, &after);
@@ -3275,7 +3305,7 @@ impl StudioPrep {
              for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
-             inst.Name = target[1][#target[1]] found[i] = inst \
+             inst.Name = target[1][#target[1]] found[i] = inst made[inst] = target[3] \
              else found[i] = at(target, may[i], not leaves[i]) if not found[i] then absent[i] = label(target) if not may[i] then table.insert(missing, absent[i]) end end end end \
              if #lost > 0 then return {{ lost = lost }} end \
              local moving = false \

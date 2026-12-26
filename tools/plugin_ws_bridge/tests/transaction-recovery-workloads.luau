@@ -402,7 +402,7 @@ do
 	luau.compile(source)
 	local first = assert(source:find("isExclusiveMethod = function(method, params)", 1, true))
 	local last = assert(source:find("isSessionOwnedMethod = function", first, true))
-	local config = {bridgeRole = "edit", bridgeExclusiveMethods = {executeLuau = true, startStopPlay = true}}
+	local config = {bridgeRole = "edit", bridgeExclusiveMethods = {executeLuau = true, startStopPlay = true, cameraCapture = true}}
 	local dispatch = luau.load("return {" .. source:sub(first, last - 1) .. "}", {
 		environment = {Config = config},
 	})().isExclusiveMethod
@@ -411,6 +411,7 @@ do
 		assert(dispatch("getEditorTransactionState", {[parameter] = true}))
 	end
 	assert(dispatch("startStopPlay", {start = true}) and not dispatch("startStopPlay", {}))
+	assert(dispatch("cameraCapture", {action = "prepare"}) and not dispatch("cameraCapture", {action = "restore"}), "a Luau run holds up no end of a recording")
 	config.bridgeRole = "play-server"
 	assert(dispatch("executeLuau", {}) and not dispatch("startStopPlay", {stop = true}), "a Luau run holds up no stop")
 end

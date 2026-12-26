@@ -13,9 +13,10 @@ rbx lof                # stop
 - A new project gets every service from Studio, a partly pulled one those it lacks. After `rbx pi FILE` run `rbx pl` once in the opened place first.
 - Saved files go to Studio by themselves, so push nothing and do not poll. During Play they reach the Edit place too; the running test keeps its scripts until `rbx play -r`. Use `rbx lst --wait` (10 s, `--wait 120` at most) only when the next step needs them in Studio.
 - After a failure `rbx lst --details` names the cause; fix it, then `rbx rp` tries again. `rbx dp` discards the pending edits.
+- `error` in the `liveSync` part of `rbx status` means that Live Sync holds something back, even with `running: true`; `notInStudio` names files whose edits Studio lacks because of it. A `lastError` goes with the next sync that works.
 - In a Team Create place one collaborator's Renium runs Live Sync and the others get its edits through Team Create. If `lon` is refused, tell the user who runs it (`liveSyncHolder`). `lon --take-over` ends theirs, so ask first. Pushes, pulls and Play work without it.
 - Other files in the source folders, such as notes and pictures, are yours alone: no sync sends or removes them. A symlink counts as one: keep a copy of what it leads to with `rbx lka` and `rbx lk` ([links](links.md)).
-- Two names that differ only in upper and lower case are refused, because Windows and the Mac take them for one.
+- Two names that differ only in upper and lower case are refused, because Windows and the Mac take them for one. So are two files for one script (`Shop.luau` and `Shop/init.luau`) and a script file that is not UTF-8 text. Live Sync holds back only such a file and sends the others.
 - When Studio does not connect, `rbx status` has the reason in `diagnosis.verdict`. Pass it on: Disconnect pressed in the panel, Auto connect off or other ports are the user's settings.
 - What Studio lost in a crash or by closing unsaved is sent again when Renium opens the place, or by the next `ps` or `lon`.
 

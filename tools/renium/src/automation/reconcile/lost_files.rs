@@ -1,13 +1,16 @@
-//! Scripts whose file is gone from the files and that hold instances: the
-//! files' store has a folder in the place of each. Studio may have edited or
-//! moved the script, and a decision may keep its file, so a merge takes them
-//! as the scripts they were. Those without a file afterwards are folders.
+//! Scripts whose file went from the files and that hold instances: the files'
+//! store has a folder in the place of each. Studio may have edited or moved
+//! the script, a decision may keep its file, and that can be back, so a merge
+//! takes them as the scripts they were. Those without a file afterwards are
+//! folders.
 
+use super::file_edits::is_lost_text;
 use super::merge::source_paths_by_settings_index;
 use super::unlike_rows::rows_changed;
 use super::*;
 use crate::editor::document::{change_class, restore_script};
 use crate::project::storage::store_service_name;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::snapshot::export::is_store_path;
 
 /// The files' side of a merge with those as scripts, and their ids.
@@ -21,35 +24,51 @@ impl LostFiles {
         let Some(baseline) = sides.baseline else {
             return Ok(None);
         };
-        let files = &sides.editor.entries;
-        let lost = |path: &PathBuf| is_source_path(path) && !files.contains_key(path);
-        if !baseline.entries.keys().any(lost) {
+        let held = |path: &Path| (baseline.entries.get(path)).filter(|last| !is_lost_text(last));
+        let last = |path: &Path| match held(path) {
+            Some(SnapshotEntry::File(last)) => Some(last),
+            _ => None,
+        };
+        let changed = (sides.editor.entries.iter())
+            .filter(|(path, _)| is_store_path(path))
+            .filter_map(|(path, store)| match store {
+                SnapshotEntry::File(store) => Some((store_service_name(path)?, (path, store))),
+                _ => None,
+            })
+            .filter(|(_, (path, store))| {
+                last(path).is_none_or(|last| !same_structure_frame(last, store))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let of_class = |store: &[u8], is: fn(&str) -> bool| -> Result<Vec<String>> {
+            let store = SettingsBytecode::held_structure(store)?;
+            let rows = store.instances.iter().filter(|row| is(&row.class_name));
+            Ok(rows.map(|row| row.settings_id.clone()).collect())
+        };
+        let mut were = HashSet::new();
+        for store in changed.values().filter_map(|(path, _)| last(path)) {
+            were.extend(of_class(store, is_lua_source_class)?);
+        }
+        let mut any = false;
+        for (_, store) in changed.values().filter(|_| !were.is_empty()) {
+            let folders = of_class(store, |class| class == "Folder")?;
+            any |= folders.iter().any(|id| were.contains(id));
+        }
+        if !any {
             return Ok(None);
         }
-        let changed = (files.iter())
-            .filter(|(path, store)| {
-                is_store_path(path) && baseline.entries.get(*path) != Some(*store)
-            })
-            .filter_map(|(path, store)| Some((store_service_name(path)?, (path, store))))
-            .collect::<BTreeMap<_, _>>();
         let mut scripts = HashMap::new();
         let mut known = HashSet::new();
         for (service, (path, _)) in &changed {
-            let last = scripts_document(baseline.entries.get(*path))?;
-            let paths = script_paths_by_settings_id(&baseline.entries, path)?;
-            for instance in last.instances {
+            for instance in scripts_document(held(path))?.instances {
                 let id = instance.settings_id.clone();
-                if paths.get(&id).is_some_and(lost) {
+                if is_lua_source_class(&instance.class_name) {
                     scripts.insert((service, id.clone()), instance);
                 }
                 known.insert((service, id));
             }
         }
         let mut found = None;
-        for (service, (path, store)) in changed.iter().filter(|_| !scripts.is_empty()) {
-            let SnapshotEntry::File(bytes) = store else {
-                continue;
-            };
+        for (service, (path, bytes)) in &changed {
             let was = |id: &String| {
                 let here = (service, id.clone());
                 if known.contains(&here) {

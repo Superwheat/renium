@@ -1975,8 +1975,16 @@ local function resolveEntryInstance(
 	if entry.recreate then
 		-- The reconciler found no Studio counterpart for this identity. A
 		-- same-named sibling that no other entry claimed is another instance,
-		-- so this one is created rather than matched.
-		return nil
+		-- so this one is created rather than matched. Only what a push made
+		-- here under this identity since the reconciler looked is this one.
+		local since = matchedSettingsInstance(serviceName, entry.settingsId, ctx)
+		return if since ~= nil
+				and since.Name == entry.pathSegments[#entry.pathSegments]
+				and since.Parent == resolveEntryParent(entry, resolvedEntries, ctx)
+				and not claimedInstances[since]
+				and classCompatible(since)
+			then since
+			else nil
 	end
 	local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 	-- A matched duplicate ancestor can have a different live ordinal. Resolve
@@ -4517,9 +4525,10 @@ end
 -- Tells `rows` of one class and name below one parent apart among the
 -- `instances` that could be theirs: by each value that one row and one
 -- instance alone have, the most telling first, and what is left by the most
--- values. Instances that are the same in all of these are as good as each
--- other. Gives a row false where no instance is left for it, and nothing where
--- several could be it.
+-- values. Among instances that are the same in all of these the place tells.
+-- Gives a row false where no instance is left for it, and nothing where several
+-- could be it, or where Studio may have it `unplaced` in another order and no
+-- instance alone has all its values.
 function BridgeEditorSync._tellApart(
 	rows: { any },
 	instances: { any },
@@ -4551,14 +4560,13 @@ function BridgeEditorSync._tellApart(
 		local held = {}
 		keys[instance] = held
 		for name in pairs(fields) do
-			local value
+			local ok, value = true, nil
 			if string.sub(name, 1, 1) == "@" then
 				value = instance:GetAttribute(string.sub(name, 2))
 			else
-				local _, read = readProperty(instance, name)
-				value = read
+				ok, value = readProperty(instance, name)
 			end
-			held[name] = BridgeEditorSync._valueKey(value)
+			held[name] = if ok then BridgeEditorSync._valueKey(value) else nil
 		end
 	end
 
@@ -4644,8 +4652,12 @@ function BridgeEditorSync._tellApart(
 	table.sort(rowKinds, function(a, b)
 		return if unlike[a] == unlike[b] then a[1].number < b[1].number else unlike[a] < unlike[b]
 	end)
+	local untold = {}
 	for _, kind in ipairs(rowKinds) do
-		local candidates = nil
+		local candidates = best(kind[1])
+		if kind[1].unplaced and candidates ~= nil and math.max(#kind, #candidates) > 1 then
+			table.move(kind, 1, #kind, #untold + 1, untold)
+		end
 		for _, row in ipairs(kind) do
 			if candidates == nil or #candidates == 0 then
 				candidates = best(row)
@@ -4663,12 +4675,24 @@ function BridgeEditorSync._tellApart(
 			found[row], found[instance] = instance, row
 		end
 	end
-	for _, kind in ipairs(instanceKinds) do
-		if #kind > 0 then
-			return found
+	for _, row in ipairs(rows) do
+		if row.unplaced and found[row] then
+			for name, key in pairs(keys[found[row]]) do
+				if keys[row][name] ~= nil and keys[row][name] ~= key then
+					untold[#untold + 1] = row
+					break
+				end
+			end
 		end
 	end
-	for _, row in ipairs(rows) do
+	for _, row in ipairs(untold) do
+		found[row] = nil
+	end
+	local left = #untold
+	for _, kind in ipairs(instanceKinds) do
+		left += #kind
+	end
+	for _, row in ipairs(if left == 0 then rows else {}) do
 		found[row] = found[row] or false
 	end
 	return found
@@ -4687,6 +4711,7 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 			entry.number = number
 			entry.edited = cloneArray(raw.edited)
 			entry.told = raw.matchProperties ~= nil
+			entry.unplaced = raw.unplaced == true
 			entry.parentKey = entryParentKey(entry)
 			entry.alone = not entry.ambiguousSiblings
 				or entry.previousSettingsId ~= nil
@@ -8346,19 +8371,34 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return { packages = packages, missing = missing, unsure = unsure, held = held }
 	end
 
-	-- How a chunk of Renium's own changes the place under a lease: as a push
-	-- does, so that the change tracking takes none of it for an edit.
-	api.ownEdit = {
-		rename = function(instance: Instance, name: string)
-			setNameForSync(instance, name, ctx)
-		end,
-		move = function(instance: Instance, parent: Instance?)
-			setParentForSync(instance, parent, ctx)
-		end,
-		destroy = function(instance: Instance)
-			TransactionState.destroyOwned(instance, ctx)
-		end,
-	}
+	api.namesakes = BridgeInstanceSwap.namesakes
+
+	-- How a chunk of Renium's own changes the place: under a lease, which has it
+	-- `expected`, as a push does, so that the change tracking takes none of it
+	-- for an edit.
+	function api.ownEdit(expected: boolean?): { [string]: any }
+		return BridgeInstanceSwap.watched(if expected then {
+			rename = function(instance: Instance, name: string)
+				setNameForSync(instance, name, ctx)
+			end,
+			move = function(instance: Instance, parent: Instance?)
+				setParentForSync(instance, parent, ctx)
+			end,
+			destroy = function(instance: Instance)
+				TransactionState.destroyOwned(instance, ctx)
+			end,
+		} else {
+			rename = function(instance: Instance, name: string)
+				instance.Name = name
+			end,
+			move = function(instance: Instance, parent: Instance?)
+				instance.Parent = parent
+			end,
+			destroy = function(instance: Instance)
+				instance:Destroy()
+			end,
+		})
+	end
 
 	function api.storedInstance(serviceName: string, settingsId: string, instance: Instance?): Instance?
 		if instance ~= nil then
@@ -8968,10 +9008,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			ctx.updateStatus()
 		end
 		session.changeJournal = nil
+		local jumped = BridgeInstanceSwap.jumped(session.placements, function()
+			local ids = {}
+			for _, matches in pairs(ctx.matchedSettingsInstancesByService or {}) do
+				for settingsId, instance in pairs(matches) do
+					ids[instance] = settingsId
+				end
+			end
+			return ids
+		end)
 		setTrackedOperationPhase(operation, "cleanup")
 		return finishTerminalTransaction(session, "committed", {
 			verifiedPushProof = verifiedPushProof,
 			pushProofUnavailable = pushProofUnavailable,
+			jumped = jumped,
 		})
 	end
 

@@ -1523,6 +1523,9 @@ pub(crate) struct FoundValues {
     /// Where alone Studio may hold other values than the last sync, if that is
     /// known.
     pub(crate) own_places: Option<HashSet<Vec<String>>>,
+    /// By service, the parents whose children Studio may have in another order
+    /// than the files name them in, and `None` where any may have that.
+    pub(crate) reordered: HashMap<String, Option<Vec<Vec<String>>>>,
     pub(crate) store: Option<Vec<u8>>,
     pub(crate) values: HashMap<(String, String), Option<Value>>,
 }
