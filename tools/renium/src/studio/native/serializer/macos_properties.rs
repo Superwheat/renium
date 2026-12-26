@@ -882,12 +882,6 @@ impl NativeProperty {
         Ok(())
     }
 
-    /// Discovery, fencing and history registration spend the budget set at
-    /// preparation; the engine calls that follow get their own.
-    pub(crate) fn restart_deadline(&mut self, timeout: Duration) {
-        self.memory.deadline = Instant::now() + timeout;
-    }
-
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
         self.memory.deadline = Instant::now() + timeout.min(Duration::from_secs(30));
         String::from_utf8(self.invoke(9)?[16..].to_vec())

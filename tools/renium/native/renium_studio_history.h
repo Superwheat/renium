@@ -2,6 +2,7 @@
 // teammate's: it learns the new instances and values, so that a person's own
 // change to them can be undone, and makes no step.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #if !defined(_WIN32)
@@ -43,6 +45,7 @@ inline constexpr const char* kInitToken = "__ReniumInit";
 inline constexpr const char* kPauseToken = "__ReniumPause";
 inline constexpr const char* kResumeToken = "__ReniumResume";
 inline constexpr const char* kSyntheticPrefix = "__RTx:";
+inline constexpr const char* kEndReadPrefix = "__ReniumEndRead:";
 using Options = std::optional<std::shared_ptr<const void>>;
 // Nontrivial by-value arguments are indirect on the supported native ABIs.
 // Preserve those exact argument objects and their destruction responsibility:
@@ -105,6 +108,8 @@ struct Registration {
     std::function<void()> checkTerrain;
     bool terrainWritten = false;
     std::shared_ptr<void> preparedTerrain;
+    // Ends the native read of the push and tells what it has made.
+    std::function<const std::string&()> endRead{};
 };
 // The engine's table and the copy that stands in for it, with the two words
 // before a table that say its type.
@@ -120,6 +125,7 @@ static std::mutex registrationsMutex;
 static std::mutex installationMutex;
 static std::mutex suppressMutex;
 static std::unordered_map<std::string, Registration> registrations;
+static std::unordered_set<std::string> endedReads;
 static std::unordered_map<std::uintptr_t, ModelHistory> modelHistories;
 static std::unordered_map<void*, std::size_t> suppressedHistories;
 #if defined(_WIN32)
@@ -232,16 +238,43 @@ static void* HistoryForModel(std::uintptr_t model) {
     return nullptr;
 }
 
-static void KeepUndo(std::uintptr_t model, const std::string& token, std::function<void()> undo) {
-    std::lock_guard lock(registrationsMutex);
+static Registration* Registered(std::uintptr_t model, const std::string& token) {
     auto found = registrations.find(token);
     if (found == registrations.end()) {
         const auto known = modelHistories.find(model);
-        if (token.rfind(kSyntheticPrefix, 0) != 0 || known == modelHistories.end() || !known->second.modelOwner->Alive()) return;
+        if (token.rfind(kSyntheticPrefix, 0) != 0 || known == modelHistories.end() || !known->second.modelOwner->Alive()) return nullptr;
         found = registrations.emplace(token,
             Registration{known->second.history, model, known->second.modelOwner, {}, {}, false, {}}).first;
     }
-    if (found->second.model == model) found->second.undo.push_back(std::move(undo));
+    return found->second.model == model ? &found->second : nullptr;
+}
+
+static void KeepUndo(std::uintptr_t model, const std::string& token, std::function<void()> undo) {
+    std::lock_guard lock(registrationsMutex);
+    if (auto* push = Registered(model, token)) push->undo.push_back(std::move(undo));
+}
+
+[[maybe_unused]] static void KeepRead(std::uintptr_t model, const std::string& token, std::function<const std::string&()> endRead) {
+    std::lock_guard lock(registrationsMutex);
+    auto* push = endedReads.contains(token) ? nullptr : Registered(model, token);
+    if (!push) throw std::runtime_error("The push of this read has ended");
+    push->endRead = std::move(endRead);
+}
+
+// Studio passes text on from here only as an error, and not more than a million
+// characters of it, so the plugin asks for one part after the other.
+[[noreturn]] static void EndRead(const std::string& asked) {
+    const auto split = asked.rfind(':');
+    const auto token = asked.substr(0, split);
+    std::function<const std::string&()> endRead;
+    {
+        std::lock_guard lock(registrationsMutex);
+        endedReads.insert(token);
+        if (const auto found = registrations.find(token); found != registrations.end()) endRead = found->second.endRead;
+    }
+    const std::string nothing;
+    const auto& made = endRead ? endRead() : nothing;
+    throw std::runtime_error("ReniumRead:" + made.substr(std::min<std::size_t>(made.size(), std::stoull(asked.substr(split + 1))), 900000));
 }
 
 struct SuppressionGuard {
@@ -334,6 +367,7 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
             SuppressExit(history);
             return;
         }
+        if (engineToken->rfind(kEndReadPrefix, 0) == 0) EndRead(engineToken->substr(std::strlen(kEndReadPrefix)));
     }
     const std::string token(*engineToken);
     const bool synthetic = noOptions && token.rfind(kSyntheticPrefix, 0) == 0;

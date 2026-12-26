@@ -5390,9 +5390,7 @@ fn send_editor_service_replacement(
                     (1, 8, error.to_string()),
                 ),
                 Err(error) => {
-                    return Err(error.context(format!(
-                    "Native insertion outcome is unknown (transaction {transaction_id}, import {import_id}); rollback remains blocked because a native write may still be running. Restart Studio to clear this operation"
-                )));
+                    return Err(error.context("Studio did not say how its native read ended, so this push is taken back; run it again"));
                 }
             };
         log_timing("native import load", import_step_started);

@@ -5333,7 +5333,7 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
 
 /// What to say when more work waits for this computer's processors than they
 /// can do.
-fn overload() -> Option<String> {
+pub(crate) fn overload() -> Option<String> {
     #[cfg(unix)]
     {
         let cores = thread::available_parallelism().ok()?.get();

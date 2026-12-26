@@ -12,6 +12,7 @@ use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
 use crate::studio::headless;
+use crate::studio::renium::Kind;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -1018,9 +1019,14 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
         ));
     }
     if let Some(pid) = observation.signed_out.first() {
-        return Some(format!(
-            "Studio (pid {pid}) is signed out and shows the Roblox sign-in dialog instead of its place; sign in to Studio, then run the command again."
-        ));
+        return Some(match Kind::of(*pid) {
+            Kind::Renium => format!(
+                "Nobody is signed in to Renium Studio (pid {pid}). Somebody has to sign in once in its window, which may be behind the others; it opens the place then. After that run the command again."
+            ),
+            _ => format!(
+                "Studio (pid {pid}) is signed out and shows the Roblox sign-in dialog instead of its place; sign in to Studio, then run the command again."
+            ),
+        });
     }
     let (pid, hang) = observation.startup_hangs.first()?;
     let stage = if hang.signed_in {
@@ -1259,7 +1265,7 @@ fn diagnose_windows(
         .collect::<Vec<_>>();
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
-        let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
+        let windowed = |process: &StudioProcess| Kind::of(process.pid) != Kind::Headless;
         processes.is_empty() || processes.iter().any(windowed)
     });
     let open_places = clients
@@ -1315,7 +1321,10 @@ fn diagnose_windows(
         .collect::<Vec<_>>();
     let signed_out = silent
         .iter()
-        .filter(|process| studio_signed_out(process.pid, process.started_unix))
+        .filter(|process| {
+            studio_signed_out(process.pid, process.started_unix)
+                || headless::of(process.pid).is_some_and(|window| window.is_signed_out())
+        })
         .map(|process| process.pid)
         .collect::<Vec<_>>();
     let suspended = silent

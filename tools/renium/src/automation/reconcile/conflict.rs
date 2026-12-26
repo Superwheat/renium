@@ -368,11 +368,16 @@ impl Conflict {
             .map(|(name, _)| name.to_string())
             .collect();
         self.held = digest_of([base, files, studio].map(|value| {
-            value.map(|value| {
-                crate::settings::held::resolve(value)
-                    .to_string()
-                    .into_bytes()
-            })
+            let value = crate::settings::held::resolve(value?);
+            let mut text = value.to_string();
+            // Where a reference's target stands is not what the place holds.
+            if value["_type"] == "Ref"
+                && let Some(mut reference) = value.as_object().cloned()
+                && reference.remove("path").is_some()
+            {
+                text = Value::Object(reference).to_string();
+            }
+            Some(text.into_bytes())
         }));
         self
     }
@@ -583,7 +588,9 @@ pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     let text = match value {
         Value::String(text) => format!("{text:?}"),
         Value::Object(reference)
-            if reference.contains_key("settingsId") && !reference.contains_key("pathSegments") =>
+            if reference.contains_key("settingsId")
+                && !reference.contains_key("pathSegments")
+                && !reference.contains_key("path") =>
         {
             let id = reference["settingsId"].as_str().unwrap_or_default();
             format!("an instance that is gone (id {id})")
@@ -594,6 +601,15 @@ pub(crate) fn quoted_value(value: Option<&Value>) -> String {
         format!("{}…", text.chars().take(59).collect::<String>())
     } else {
         text
+    }
+}
+
+/// Where an instance stands, and where Studio holds it when that is another
+/// place.
+pub(crate) fn place_on_both(at: &str, studio: Option<&str>) -> String {
+    match studio {
+        Some(studio) if studio != at => format!("{at} (in Studio {studio})"),
+        _ => at.to_string(),
     }
 }
 

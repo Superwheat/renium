@@ -127,7 +127,7 @@ fn sorted(texts: impl Iterator<Item = String>) -> Vec<String> {
 fn instances(store: &SettingsBytecode) -> Vec<String> {
     let instances = store.instances.iter().enumerate();
     sorted(instances.map(|(row, instance)| {
-        let place = settings_instance_path(store, row);
+        let place = InstanceNames::default().path(store, row);
         let (class, values) = (&instance.class_name, &instance.properties);
         format!("{} {place} {class} {values:?}", instance.settings_id)
     }))

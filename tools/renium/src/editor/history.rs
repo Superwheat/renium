@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::context;
-use crate::app::output::{log_global, print_json_output, print_json_result};
+use crate::app::output::{print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{SentEdit, history as sync_history, is_source_path};
 use crate::automation::tools::script_there_or_removed;
@@ -22,8 +22,10 @@ use crate::bytecode::{
 use crate::cli::{EditorRevertArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::editor::document::document_instance_index_by_settings_id;
 use crate::editor::paths::build_editor_source_paths_by_index;
-use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::{EditorChangeSet, EditorHistoryEntry, EditorRevertManifest};
+use crate::editor::sync::{live_source_texts, push_editor_changes_result};
+use crate::editor::types::{
+    EditorChangeSet, EditorHistoryEntry, EditorInstancePath, EditorRevertManifest,
+};
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
@@ -141,83 +143,27 @@ impl Drop for EditorHistoryTransaction {
     }
 }
 
-#[derive(Deserialize)]
-struct EditorHistorySourceBatch {
-    rows: Vec<EditorHistorySourceRow>,
-}
-
-#[derive(Deserialize)]
-struct EditorHistorySourceRow {
-    index: usize,
-    source: Option<String>,
-    error: Option<String>,
-}
-
+/// The text Studio holds of the script of each entry, by the entry's index.
 fn fetch_editor_history_sources(
     bridge: &BridgeServer,
     entries: &[EditorHistoryEntry],
-) -> (HashMap<usize, String>, HashMap<usize, String>) {
-    let mut indexes_by_service = BTreeMap::<&str, Vec<usize>>::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if entry.source_key.is_some() {
-            indexes_by_service
-                .entry(&entry.service)
-                .or_default()
-                .push(index);
-        }
-    }
-
-    let mut sources = HashMap::new();
-    let mut errors = HashMap::new();
-    for (service, indexes) in indexes_by_service {
-        for batch in indexes.chunks(64) {
-            let selectors = batch
-                .iter()
-                .map(|index| {
-                    let entry = &entries[*index];
-                    json!({
-                        "index": index,
-                        "pathSegments": &entry.path_segments,
-                        "pathOrdinals": &entry.path_ordinals,
-                    })
-                })
-                .collect::<Vec<_>>();
-            for index in batch {
-                errors.insert(
-                    *index,
-                    "Studio did not return the script Source".to_string(),
-                );
-            }
-            let response = bridge
-                .call(
-                    "getLiveSourceBatch",
-                    json!({ "service": service, "selectors": selectors }),
-                )
-                .and_then(|value| {
-                    serde_json::from_value::<EditorHistorySourceBatch>(value)
-                        .context("Studio returned an invalid live source batch")
-                });
-            match response {
-                Ok(response) => {
-                    for row in response.rows {
-                        if let Some(source) = row.source {
-                            sources.insert(row.index, source);
-                            errors.remove(&row.index);
-                        } else if let Some(error) = row.error {
-                            errors.insert(row.index, error);
-                        }
-                    }
-                }
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    for index in batch {
-                        errors.insert(*index, message.clone());
-                    }
-                }
-            }
-        }
-    }
-    (sources, errors)
+) -> Result<HashMap<usize, String>> {
+    let scripts = (entries.iter().enumerate()).filter(|(_, entry)| entry.source_key.is_some());
+    let (indexes, scripts) = scripts
+        .map(|(index, entry)| {
+            let path = EditorInstancePath {
+                path_segments: entry.path_segments.clone(),
+                path_ordinals: entry.path_ordinals.clone(),
+                settings_id: None,
+            };
+            (index, (entry.service.clone(), path))
+        })
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let texts = live_source_texts(bridge, scripts)?;
+    let texts = indexes.into_iter().zip(texts);
+    Ok(texts
+        .filter_map(|(index, text)| Some((index, text?)))
+        .collect())
 }
 
 pub(crate) fn save_editor_history_entries(
@@ -229,14 +175,8 @@ pub(crate) fn save_editor_history_entries(
         return Ok(None);
     }
     let project_root = resolve_project_root_if_present(project_root_arg)?;
-    let (source_before_by_index, source_errors_by_index) =
-        fetch_editor_history_sources(bridge, &changes.history_entries);
-    write_editor_history_entries(
-        &project_root,
-        &changes.history_entries,
-        &source_before_by_index,
-        &source_errors_by_index,
-    )
+    let sources = fetch_editor_history_sources(bridge, &changes.history_entries)?;
+    write_editor_history_entries(&project_root, &changes.history_entries, &sources)
 }
 
 type HistoryFiles<'a> = Vec<(PathBuf, Cow<'a, [u8]>)>;
@@ -258,7 +198,6 @@ pub(crate) fn write_editor_history_entries(
     project_root: &Path,
     entries: &[EditorHistoryEntry],
     source_before_by_index: &HashMap<usize, String>,
-    source_errors_by_index: &HashMap<usize, String>,
 ) -> Result<Option<EditorHistoryTransaction>> {
     let _span = crate::app::profile::span("editor history entries written");
     // The entries of a push share its stamp and order by their sequence.
@@ -294,19 +233,6 @@ pub(crate) fn write_editor_history_entries(
                 != Some(before)
         });
         if entry.settings_before.is_none() && !source_changed {
-            if let Some(error) = source_errors_by_index
-                .get(&sequence)
-                .filter(|error| error.as_str() != "Script was not found")
-            {
-                log_global(
-                    5,
-                    format_args!(
-                        "[renium] editor history skipped Source for {}: {}",
-                        entry.path_segments.join("."),
-                        error
-                    ),
-                );
-            }
             continue;
         }
 
@@ -1835,10 +1761,9 @@ mod tests {
                 settings_before: Some(Arc::clone(&encoded[at * 3 / 40])),
             })
             .collect::<Vec<_>>();
-        let transaction =
-            write_editor_history_entries(&root, &entries, &HashMap::new(), &HashMap::new())
-                .unwrap()
-                .unwrap();
+        let transaction = write_editor_history_entries(&root, &entries, &HashMap::new())
+            .unwrap()
+            .unwrap();
         let mut dirs = (fs::read_dir(&transaction.stage_root).unwrap())
             .map(|entry| entry.unwrap().path())
             .collect::<Vec<_>>();
