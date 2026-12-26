@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::app::output::log_global;
 use crate::daemon::is_process_alive;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER};
+#[cfg(windows)]
+use crate::studio::performance::process_command_line;
 use crate::system::LockRecover;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +87,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
         .into_iter()
         .map(|entry| {
             let test_role = if entry.studio {
-                crate::studio::performance::process_command_line(entry.pid)
+                process_command_line(entry.pid)
                     .as_deref()
                     .and_then(test_role_from_command_line)
             } else {
@@ -111,28 +113,28 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    let run = |args: &[&str]| {
-        std::process::Command::new("ps")
-            .args(args)
-            .output()
-            .ok()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let Some(listing) = run(&["-axo", "pid=,ppid=,comm="]) else {
-        return Vec::new();
-    };
-    let mut processes = parse_ps_processes(&listing);
-    let studio = processes
-        .iter()
-        .filter(|process| process.studio)
-        .map(|process| process.pid.to_string())
-        .collect::<Vec<_>>();
-    if !studio.is_empty()
-        && let Some(commands) = run(&["-ww", "-o", "pid=,args=", "-p", &studio.join(",")])
-    {
-        apply_ps_command_lines(&mut processes, &commands);
-    }
-    processes
+    crate::studio::diagnosis::running_processes()
+        .into_iter()
+        .filter_map(|(pid, studio)| {
+            Some(StudioProcess {
+                pid,
+                parent: crate::daemon::process_info(pid)?.pbi_ppid,
+                studio,
+                test_role: studio
+                    .then(|| process_command_line(pid))
+                    .flatten()
+                    .as_deref()
+                    .and_then(test_role_from_command_line),
+                parent_reused: false,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn process_command_line(pid: u32) -> Option<String> {
+    let arguments = crate::studio::input::process_arguments(pid as i32).ok()?;
+    Some(arguments.join(" ".as_ref()).to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -191,50 +193,6 @@ fn with_launching_windows(studios: &[(u32, String, Option<String>)]) -> Vec<Stud
         .collect()
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn split_pid(line: &str) -> Option<(u32, &str)> {
-    let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
-    Some((pid.parse().ok()?, rest.trim_start()))
-}
-
-/// `ps -o pid=,ppid=,comm=` lines; comm is the executable path, as in
-/// `studio::diagnosis`.
-#[cfg(any(target_os = "macos", test))]
-fn parse_ps_processes(text: &str) -> Vec<StudioProcess> {
-    text.lines()
-        .filter_map(|line| {
-            let (pid, rest) = split_pid(line)?;
-            let (parent, command) = match split_pid(rest) {
-                Some(found) => found,
-                None => (rest.trim().parse().ok()?, ""),
-            };
-            Some(StudioProcess {
-                pid,
-                parent,
-                studio: matches!(
-                    command.trim_end().rsplit('/').next(),
-                    Some("RobloxStudio" | "RobloxStudio.bin")
-                ),
-                test_role: None,
-                parent_reused: false,
-            })
-        })
-        .collect()
-}
-
-/// `ps -o pid=,args=` lines for the Studio processes.
-#[cfg(any(target_os = "macos", test))]
-fn apply_ps_command_lines(processes: &mut [StudioProcess], text: &str) {
-    let roles = text
-        .lines()
-        .filter_map(split_pid)
-        .map(|(pid, args)| (pid, test_role_from_command_line(args)))
-        .collect::<HashMap<_, _>>();
-    for process in processes.iter_mut().filter(|process| process.studio) {
-        process.test_role = roles.get(&process.pid).copied().flatten();
-    }
-}
-
 /// Studio test processes started from `root`, a Studio Edit window.
 pub(crate) fn test_descendants(processes: &[StudioProcess], root: u32) -> Vec<u32> {
     studio_descendants(processes, root)
@@ -255,34 +213,11 @@ pub(crate) fn edit_window_pids(processes: &[StudioProcess]) -> Vec<u32> {
 }
 
 /// The command line of every Studio, the windows of tests among them.
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
     crate::studio::diagnosis::studio_process_ids()
         .into_iter()
-        .filter_map(|pid| Some((pid, crate::studio::performance::process_command_line(pid)?)))
-        .collect()
-}
-
-/// The command line of every Studio, the windows of tests among them.
-#[cfg(target_os = "macos")]
-pub(crate) fn studio_command_lines() -> Vec<(u32, String)> {
-    let pids = crate::studio::diagnosis::studio_process_ids()
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>();
-    if pids.is_empty() {
-        return Vec::new();
-    }
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-ww", "-o", "pid=,args=", "-p", &pids.join(",")])
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(split_pid)
-        .map(|(pid, args)| (pid, args.to_string()))
+        .filter_map(|pid| Some((pid, process_command_line(pid)?)))
         .collect()
 }
 
@@ -682,37 +617,28 @@ mod tests {
     }
 
     #[test]
-    fn mac_process_lines_keep_paths_and_roles() {
-        let mut table = parse_ps_processes(
-            "  1     0 /sbin/launchd\n\
-             500     1 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             501   500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             502   501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio\n\
-             503     1 /usr/bin/grep\n\
-             504     1 /Applications/My Tools/RobloxStudio Notes\n",
-        );
-        apply_ps_command_lines(
-            &mut table,
-            "500 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio roblox-studio:1+launchmode:edit\n\
-             501 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartServer -studiotestservicemode\n\
-             502 /Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio -task StartClient\n\
-             503 /usr/bin/grep -task StartServer\n",
-        );
-        assert_eq!(
-            table,
-            vec![
-                other(1, 0),
-                process(500, 1, None),
-                process(501, 500, Some(BRIDGE_ROLE_PLAY_SERVER)),
-                process(502, 501, Some(BRIDGE_ROLE_PLAY_CLIENT)),
-                other(503, 1),
-                other(504, 1),
-            ]
-        );
-        assert_eq!(
-            edit_window_pids(&table),
-            vec![500],
-            "a test server or client showing the place is not a window with it open"
-        );
+    fn a_test_showing_the_place_is_no_window_with_it_open() {
+        let table = [
+            other(1, 0),
+            process(500, 1, None),
+            process(501, 500, Some(BRIDGE_ROLE_PLAY_SERVER)),
+            process(502, 501, Some(BRIDGE_ROLE_PLAY_CLIENT)),
+        ];
+        assert_eq!(edit_window_pids(&table), [500]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_shows_its_parent_and_command_line() {
+        let own = std::process::id();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .args(["60", "-task", "StartServer"])
+            .spawn()
+            .unwrap();
+        let (table, line) = (studio_process_table(), process_command_line(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(table.contains(&other(child.id(), own)));
+        assert_eq!(line.unwrap(), "/bin/sleep 60 -task StartServer");
     }
 }

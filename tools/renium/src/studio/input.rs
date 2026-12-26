@@ -300,6 +300,8 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use platform::process_arguments;
 #[cfg(windows)]
 pub use platform::restore_minimized;
 #[cfg(not(windows))]
@@ -3126,7 +3128,7 @@ mod platform {
         Ok(arguments)
     }
 
-    fn process_arguments(pid: i32) -> Result<Vec<OsString>> {
+    pub(crate) fn process_arguments(pid: i32) -> Result<Vec<OsString>> {
         let mut argmax = 0i32;
         let mut argmax_size = size_of_val(&argmax);
         let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
