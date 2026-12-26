@@ -1152,9 +1152,9 @@ fn held_rows(
 }
 
 /// Whether the last sync knows the files as they are, whatever the order of a
-/// store's instances. Of a script that a push of named values made, it may lack
-/// the `UniqueId`, which such a push does not send, and any script may say that
-/// its source is in a file.
+/// store's instances. Of an instance that a push of named values made, it may
+/// lack the `UniqueId` and what only folders have, which such a push does not
+/// send, and any script may say that its source is in a file.
 fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
     for path in known.entries.keys().chain(files.entries.keys()) {
         let [known, files] = [known, files].map(|side| side.entries.get(path));
@@ -1172,8 +1172,10 @@ fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
             }
         }
         for (id, (_, row)) in &mut files {
-            if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key("UniqueId")) {
-                row.properties.remove("UniqueId");
+            for name in ["UniqueId", FOLDER_ONLY] {
+                if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key(name)) {
+                    row.properties.remove(name);
+                }
             }
         }
         if known != files {
@@ -1276,7 +1278,9 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
-        &[90, 147, 4505, 4559, 995003702, 996020969, 998028104],
+        &[
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1022003934,
+        ],
         run_sync_seed,
     );
     let [lost, followed, alike] =
