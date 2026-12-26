@@ -1738,6 +1738,24 @@ impl<'a> Day<'a> {
         (self.saved_own).retain(|mark| !after.iter().all(|side| side.contains_key(mark)));
     }
 
+    /// A push names once what Studio has otherwise in a script since it opened a
+    /// place without what it had taken.
+    fn note_named_once(&mut self, studio: &Marks, answer: &Answer) -> Result<()> {
+        let named = answer.text.split("this push left alone (").nth(1);
+        let named = named
+            .filter(|_| answer.lost)
+            .and_then(|text| text.split(')').next());
+        for script in self.scripts()? {
+            if named.is_some_and(|named| named.contains(&conflict_path(&script))) {
+                let mut marks = Marks::new();
+                count_lines(&mut marks, &fs::read_to_string(self.root.join(&script))?);
+                let own = marks.into_keys().filter(|mark| !studio.contains_key(mark));
+                self.dropped[1].extend(own);
+            }
+        }
+        Ok(())
+    }
+
     fn check(&mut self, before: &[Marks; 2], answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -1916,6 +1934,7 @@ impl<'a> Day<'a> {
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
         self.dropped[0].extend(self.leaving.iter().cloned());
         self.note_given_up(&after, answer);
+        self.note_named_once(&after[1], answer)?;
         for mark in after[0]
             .keys()
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
