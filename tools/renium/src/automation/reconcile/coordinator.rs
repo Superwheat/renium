@@ -140,16 +140,15 @@ fn capture_for_reconcile(
     } else {
         None
     };
-    let (stage, mut studio, mut editor) = if let Some(captured) = selective_capture {
+    let (stage, mut studio, editor) = if let Some(captured) = selective_capture {
         captured
     } else {
         let (stage, studio) = capture_studio_project_for_comparison(context, bridge)?;
         let editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
         (stage, studio, editor)
     };
-    if misses_a_file(Path::new(&context.root), studio.entries.keys(), &editor) {
-        editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
-    }
+    let (root, before) = (Path::new(&context.root), studio.entries.keys());
+    let editor = seen_whole(root, stage.publish_paths(), before, editor)?;
     let link_enforcement =
         packing_link_enforcement(Path::new(&context.root), Path::new(&context.source))?;
     if let Some(enforcement) = &link_enforcement {
@@ -3157,7 +3156,8 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let mut current = capture_since(root, scopes, previous.entries.keys())?;
+    let current = capture_snapshot(root, scopes)?;
+    let mut current = seen_whole(root, scopes, previous.entries.keys(), current)?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
     let prepare = |current: &ProjectSnapshot| {

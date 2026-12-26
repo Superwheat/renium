@@ -2690,10 +2690,9 @@ fn push_compared_project(
     };
     let (stage, (mut studio, moved)) = captured?;
     let (mut moved, captured_whole) = moved.unzip();
-    let mut project = project?;
-    if !requires_stage && misses_a_file(&root, studio.entries.keys(), &project) {
-        project = capture_snapshot(&root, &source_paths)?;
-    }
+    let before = (!requires_stage).then(|| studio.entries.keys());
+    let before = before.into_iter().flatten();
+    let project = seen_whole(&root, &source_paths, before, project?)?;
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });

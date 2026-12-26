@@ -1871,14 +1871,14 @@ fn snapshot_matches_disk_entries(
         .try_reduce(|| true, |a, b| Ok(a && b))
 }
 
-/// `capture_snapshot` of a project that had the files `before`, in order: read
-/// once more where one that was missing is there after all.
-pub(crate) fn capture_since<'a>(
+/// `now`, the `roots` of a project that had the files `before`, in order. They
+/// are read once more where one it lacks is there after all.
+pub(crate) fn seen_whole<'a>(
     root: &Path,
     roots: &[PathBuf],
     before: impl Iterator<Item = &'a PathBuf>,
+    now: ProjectSnapshot,
 ) -> Result<ProjectSnapshot> {
-    let now = capture_snapshot(root, roots)?;
     if misses_a_file(root, before, &now) {
         return capture_snapshot(root, roots);
     }
