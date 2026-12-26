@@ -76,6 +76,7 @@ pub(super) fn probe_operation(
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
         NativeOperation::Recording => film::probe(pid),
+        NativeOperation::Pace => pace::probe(pid),
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
@@ -85,6 +86,7 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -97,6 +99,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
         NativeOperation::Recording => Err(Unjudged::RunningOnly("what it draws with").into()),
+        NativeOperation::Pace => Err(Unjudged::RunningOnly("how it reads its clock").into()),
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
         }
@@ -104,6 +107,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             sign_in_names(path)?;
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -128,6 +132,11 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         _ => Err(unsupported(operation).into()),
     }
+}
+
+fn instance_limit(path: &Path) -> Result<serde_json::Value> {
+    let build = lookup::Build::of(path)?;
+    super::probes::instance_limit(|name| !build.image.strings(name).is_empty())
 }
 
 fn sign_in_names(path: &Path) -> Result<()> {
@@ -216,12 +225,15 @@ mod fps;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
+#[path = "macos_pace.rs"]
+mod pace;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use pace::skip_waits;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{

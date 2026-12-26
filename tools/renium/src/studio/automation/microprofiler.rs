@@ -27,8 +27,7 @@ pub(super) enum Whose {
     Undrawn,
 }
 
-const SHARED: &str =
-    "server, client and Edit share one process in this Play, and their frames cannot be told apart";
+const SHARED: &str = "server, client and Edit share the frames of one process here";
 
 impl Whose {
     fn of(measured: &Value) -> Self {

@@ -1751,16 +1751,16 @@ function BridgeLooks.create(context)
 	local fades = {}
 	function api.watchLight()
 		local Lighting = game:GetService("Lighting")
-		local hour, hourAt = Lighting.ClockTime, os.clock()
+		local hour, hourAt = Lighting.ClockTime, time()
 		local function note(name)
-			local fade, now = fades[name], os.clock()
+			local fade, now = fades[name], time()
 			fades[name] = { at = now, before = if fade then fade.at else 0 }
 		end
 		Lighting.Changed:Connect(function(property)
 			if LIGHT[property] then
 				note(property)
 			elseif property == "ClockTime" then
-				local now = os.clock()
+				local now = time()
 				if math.abs(Lighting.ClockTime - hour) > HOURS_A_SECOND * math.max(now - hourAt, 0.001) then
 					note(property)
 				end
@@ -1780,7 +1780,7 @@ function BridgeLooks.create(context)
 
 	-- What makes a picture of a running game show something else than it seems.
 	local function sayView(lines)
-		local names, now = {}, os.clock()
+		local names, now = {}, time()
 		for name, fade in fades do
 			if now - fade.at < 0.15 and fade.at - fade.before < 0.2 then
 				table.insert(names, name)
@@ -1835,16 +1835,16 @@ function BridgeLooks.create(context)
 	end
 
 	-- A path in Workspace or in another service, or where it is not `whole` the
-	-- only instance of that name anywhere in Workspace. A part named like the
-	-- model it is in is not another one.
+	-- nearest of several at that path or the only instance of that name anywhere
+	-- in Workspace. A part named like the model it is in is not another one.
 	function api.find(path: string, whole: boolean?)
 		local first = string.match(path, "^[^%.]+") or path
 		local stored = (whole or workspace:FindFirstChild(first) == nil) and game:FindFirstChild(first) ~= nil
-		local target, problem = context.resolve(if stored then `game.{path}` else path)
-		if target then
+		local target, problem, several = context.resolve(if stored then `game.{path}` else path)
+		if target and not (whole and several) then
 			return target, nil
 		end
-		if stored or whole then
+		if stored or whole or several then
 			return nil, problem
 		end
 		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")

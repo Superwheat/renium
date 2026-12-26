@@ -68,6 +68,8 @@ local SUPERCLASS = {
 	ViewportFrame = "GuiObject",
 	GuiButton = "GuiObject",
 	Part = "BasePart",
+	BasePart = "PVInstance",
+	Model = "PVInstance",
 	Workspace = "Model",
 	DragDetector = "ClickDetector",
 	IntValue = "ValueBase",
@@ -129,6 +131,9 @@ Fake.__newindex = function(instance, key, value)
 			props.TextChanged:Fire()
 		end
 	end
+end
+function Fake:GetPivot()
+	return self.CFrame
 end
 function Fake:IsA(className)
 	local current = self.ClassName
@@ -678,8 +683,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		end },
 		os = virtualOs,
 		task = virtualTask,
-		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
-		script = { Parent = { BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
+			BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()
@@ -3104,6 +3109,23 @@ end
 workspace.CurrentCamera.CFrame = CFrame.new(620, 300, 0)
 assert(api.resolveWorldInstance("Workspace.Coin").Position.X == 610, "of alike siblings the nearest is meant")
 assert(api.resolveWorldInstance("Workspace.Coin[3]").Position.X == 60)
+
+local coins = new("Folder", workspace, { Name = "Coins" })
+for _, x in { 40, 5, -20 } do
+	new("Decal", part("Coin", coins, x, 0, 20, 20), { Name = if x == 5 then "Star" else "Face" })
+end
+local near = roblox.Vector3.new(30, 0, 0)
+local first, _, several = api.resolveWorldInstance("Workspace.Coins.Coin", near)
+assert(first == coins:GetChildren()[1] and several == 3)
+assert(api.resolveWorldInstance("Coins.Coin", near, { [first] = true }) == coins:GetChildren()[2])
+assert(api.resolveWorldInstance("Coins.Coin[3]", near) == coins:GetChildren()[3])
+assert(api.resolveWorldInstance("Coins.Coin.Star") == coins:GetChildren()[2]:GetChildren()[1])
+for x = 600, 700, 50 do
+	part("Coin", workspace, x, 300, 20, 20)
+end
+local clicked = send({ clickPath("Workspace.Coin") })
+assert(clicked.ok and #clicked.matches == 1 and clicked.matches[1].of == 6, clicked.error)
+assert(string.find(clicked.matches[1].path, "^Workspace.Coin%[%d%]$"), clicked.matches[1].path)
 
 -- Fingers go their own ways at once: the moves run beside the actions after them.
 local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}

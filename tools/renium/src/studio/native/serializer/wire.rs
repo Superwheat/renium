@@ -206,11 +206,11 @@ macro_rules! calls {
             watch_auto_recovery_dialog() -> () = watch_auto_recovery_dialog;
             suppress_package_notices() -> () = super::suppress_package_notices;
             keep_selection_across_undo() -> () = super::keep_selection_across_undo;
-            lift_instance_limit() -> () = super::lift_instance_limit;
             set_permission(from: u8, to: u8) -> () = super::windows::set_permission;
             separate_saves_port() -> Option<u16> = super::separate_saves_port;
             separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;
             restore_saves() -> () = super::restore_saves;
+            skip_waits(test: &str) -> () = super::skip_waits;
             history_diagnostic(title: &str) -> Value = super::history_diagnostic;
             register_history(title: &str, token: &str) -> () = register_history;
             observe_terrain(title: &str, relay_path: &[String], catch_up: bool) -> () = super::observe_terrain;

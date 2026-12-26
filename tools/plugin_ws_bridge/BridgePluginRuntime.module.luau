@@ -189,6 +189,7 @@ function BridgePluginRuntime.start(context)
 	local BRIDGE_PROTOCOL_VERSION = "compact-v5"
 	local BRIDGE_BUILD_UNIX = 1798218963
 	local MAX_ACTIVE_DEMAND_SERIALIZERS = 4
+	local PERFORMANCE_ANSWER_SECONDS = 30
 	local MAX_SOURCE_BATCH_PATHS = 1024
 	local COMPACT_TYPE_IDS = {
 		Absent = 0,
@@ -426,6 +427,7 @@ function BridgePluginRuntime.start(context)
 		return epoch
 	end
 	Config.collisionGroups = CollisionGroupsModule
+	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -448,6 +450,9 @@ function BridgePluginRuntime.start(context)
 		return UserSettings():GetService("UserGameSettings")
 	end, Enum.QualityLevel:GetEnumItems())
 	local BridgePerformance = requireChildModule("BridgePerformance")
+	local BridgePace = requireChildModule("BridgePace")
+	local pace = if RunService:IsEdit() then nil else BridgePace.create()
+	local endMeasurement = nil
 	local function watchDrawing()
 		return if RunService:IsClient() then BridgePerformance.watchDrawing(RunService, os.clock) else function() end
 	end
@@ -504,6 +509,9 @@ function BridgePluginRuntime.start(context)
 			return Config.looks.closed(screen, window)
 		end,
 	})
+	if RunService:IsEdit() then
+		BridgePace.watchRests(RuntimeApi.isPlayModeRunning)
+	end
 	Config.units = requireChildModule("BridgeUnits")
 	local motion = requireChildModule("BridgeMotion").create({
 		followed = Config.units.followed,
@@ -553,6 +561,10 @@ function BridgePluginRuntime.start(context)
 		isPlace = Config.looks.isPlace,
 		element = RuntimeApi.elementAt,
 		motion = motion,
+		unixMs = BridgePace.unixMillis,
+		keepReal = if pace then pace.keepReal else function()
+			return function() end
+		end,
 		sounds = Config.followSounds,
 		load = Config.looks.load,
 		effects = requireChildModule("BridgeEffects"),
@@ -603,7 +615,7 @@ function BridgePluginRuntime.start(context)
 		stats = game:GetService("Stats"), runService = RunService,
 		studioVersion = studioVersion, bridgeVersion = BRIDGE_VERSION,
 		timestamp = function() return DateTime.now():ToIsoDate() end,
-		unixMs = function() return DateTime.now().UnixTimestampMillis end,
+		unixMs = BridgePace.unixMillis,
 		memoryTags = Enum.DeveloperMemoryTag:GetEnumItems(),
 		trace = requireChildModule("BridgeMicroProfiler").create(function()
 			return game:GetService("MicroProfilerService")
@@ -1042,15 +1054,7 @@ function BridgePluginRuntime.start(context)
 		if scopedTerrainProof ~= nil then
 			return scopedTerrainProof
 		end
-		local started = os.clock()
-		local payload = game:GetService("SerializationService"):SerializeInstancesAsync({ game:GetService("Workspace").Terrain })
-		ConnectionModule.profileStep("Terrain proof serialization", started, { instances = 1, bytes = buffer.len(payload) })
-		started = os.clock()
-		local digest = buffer.tostring(
-			EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
-		)
-		ConnectionModule.profileStep("Terrain proof hash", started, { bytes = buffer.len(payload) })
-		return digest
+		return Config.terrainProof.capture()
 	end
 	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
 		local editor = game:GetService("ScriptEditorService")
@@ -1248,6 +1252,7 @@ function BridgePluginRuntime.start(context)
 		nativeExportGeneration = nativeExportGeneration,
 		capturePushProof = Config.studioChanges.capturePushProof,
 		finishPushProofTerrain = Config.studioChanges.finishPushProofTerrain,
+		forgetTerrainProof = Config.terrainProof.forget,
 		beginOwnTerrainClear = Config.studioChanges.beginOwnTerrainClear,
 		endOwnTerrainClear = Config.studioChanges.endOwnTerrainClear,
 		getPropertySchema = function(className: string)
@@ -4838,6 +4843,7 @@ function BridgePluginRuntime.start(context)
 	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
+		pathOf = RuntimeApi.pathOf,
 	})
 	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
 	Config.bridgeMethodHandlers.planCourse = walker.planCourse
@@ -4873,7 +4879,18 @@ function BridgePluginRuntime.start(context)
 				return { ok = true, runtimeId = Config.bridgeRuntimeId, assets = requireChildModule("BridgeAssets").list(game, p.top, p.server) }
 			end })[p.action]
 		assert(action, "Unknown performance action")
+		if pace and (p.action == "start" or p.action == "stop") then
+			local endLast = endMeasurement
+			endMeasurement = if p.action == "start" then pace.keepReal((p.seconds or 0) + PERFORMANCE_ANSWER_SECONDS) else nil
+			if endLast then
+				endLast()
+			end
+		end
 		return action(p)
+	end
+	Config.bridgeMethodHandlers.passTime = function(p)
+		task.wait(p.seconds)
+		return { ok = true }
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
@@ -4883,7 +4900,16 @@ function BridgePluginRuntime.start(context)
 		local moved = if Config.startedInPlayMode then nil
 			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
 		local function run()
+			-- What counts frames is to count those that Studio really draws.
+			local timed = if pace and p.realSeconds then pace.keepReal() else nil
+			if pace then
+				pace.follow(tostring(p.code))
+			end
 			local ok, result = pcall(RuntimeApi.executeLuau, p)
+			if timed then
+				pace.keepReal(p.realSeconds)
+				timed()
+			end
 			if moved ~= nil and Config.studioChanges.noteItem ~= nil then
 				moved(Config.studioChanges.noteItem)
 			end
@@ -4908,7 +4934,7 @@ function BridgePluginRuntime.start(context)
 		return result
 	end
 	if Config.bridgeRole == "play-client" then
-		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
+		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
@@ -5031,18 +5057,27 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
 		Config.studioChanges.noteCollisionGroups()
-		local answer = editorSync.withRequestLease(
-			leaseId,
-			allowCancelled,
-			handler,
-			params,
-			sessionGeneration,
-			leaseId
-		)
+		local function run()
+			return editorSync.withRequestLease(
+				leaseId,
+				allowCancelled,
+				handler,
+				params,
+				sessionGeneration,
+				leaseId
+			)
+		end
+		local aheadBefore = if pace then BridgePace.aheadMs() else 0
+		local answer = if pace then pace.during(run) else run()
 		local following = params.next
 		if following ~= nil then
 			answer = table.clone(answer)
 			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
+			answer.next.skippedMs = nil
+		end
+		local skipped = if pace then BridgePace.aheadMs() - aheadBefore else 0
+		if skipped > 0 and type(answer) == "table" then
+			answer.skippedMs = skipped
 		end
 		return answer
 	end

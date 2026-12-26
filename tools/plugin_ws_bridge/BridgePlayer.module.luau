@@ -65,7 +65,8 @@ end
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
 -- and goes does not keep a start waiting. `coveredBy` names a loading screen.
-function BridgePlayer.create(coveredBy: () -> string?)
+-- `now` tells the time outside of the test, in Unix milliseconds.
+function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
@@ -78,10 +79,7 @@ function BridgePlayer.create(coveredBy: () -> string?)
 	local rootPart = nil
 	local function tell(_what: string, _message: string) end
 
-	-- When this client got what a player waits for, in Unix milliseconds.
-	local function now()
-		return DateTime.now().UnixTimestampMillis
-	end
+	-- When this client got what a player waits for.
 	local joined = { attached = now(), loadedBefore = game:IsLoaded() or nil, mostAssets = 0 }
 	game.Loaded:Once(function()
 		joined.loaded = now()

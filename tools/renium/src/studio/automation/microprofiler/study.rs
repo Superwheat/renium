@@ -1332,7 +1332,7 @@ impl Study {
         }
         if self.whose == Whose::SharedServer {
             answer["limit"] = json!(format!(
-                "Unknown: {SHARED}. Only what is the server's own is here. `rbx play -r -p 1 --mode play` gives the server a process of its own, where this measures all its work in each heartbeat"
+                "Unknown: {SHARED}, so this counts only what is surely the server's. `rbx play -r -p 1 --mode play` gives the server a process of its own"
             ));
             answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
             return Ok(answer);

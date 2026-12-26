@@ -118,7 +118,6 @@ local function client()
 				IsLoaded = function() return isLoaded end,
 				Loaded = { Once = function(_, handler) loaded = handler end },
 			},
-			DateTime = { now = function() return { UnixTimestampMillis = 5000 + clock * 1000 } end },
 			task = {
 				spawn = function(callback) sampled = coroutine.wrap(callback) sampled() end,
 				wait = coroutine.yield,
@@ -131,7 +130,7 @@ local function client()
 			RaycastParams = { new = function() return {} end },
 		},
 	})()
-	local watcher = module.create(function() return shown.cover end)
+	local watcher = module.create(function() return shown.cover end, function() return 5000 + clock * 1000 end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
 		local root = new("Part", character, "HumanoidRootPart", {

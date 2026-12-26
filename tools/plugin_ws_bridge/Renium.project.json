@@ -7,6 +7,9 @@
       "BridgeMotion": {
         "$path": "BridgeMotion.module.luau"
       },
+      "BridgePace": {
+        "$path": "BridgePace.module.luau"
+      },
       "BridgeSettings": {
         "$path": "BridgeSettings.module.luau"
       },
@@ -42,6 +45,9 @@
       },
       "BridgeScriptDocuments": {
         "$path": "BridgeScriptDocuments.module.luau"
+      },
+      "BridgeTerrainProof": {
+        "$path": "BridgeTerrainProof.module.luau"
       },
       "BridgeContent": {
         "$path": "BridgeContent.module.luau"

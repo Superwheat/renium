@@ -771,6 +771,7 @@ impl Server {
         let mut content = Vec::new();
         let mut failures = Vec::new();
         let mut reasons = Vec::new();
+        let mut told: Vec<(usize, String)> = Vec::new();
         let mut skipped = Vec::new();
         let mut unmade = Unmade::default();
         let mut gaps = Vec::new();
@@ -829,7 +830,7 @@ impl Server {
                     images: arguments.images,
                 },
             );
-            let answer = match &mut again {
+            let mut answer = match &mut again {
                 Some(again) => Step {
                     text: std::mem::take(&mut again.text),
                     failed: again.failed,
@@ -873,6 +874,7 @@ impl Server {
             owned.after(&args, &answer);
             if answer.failed {
                 unmade.add(kind, step);
+                say_once(numbered, &mut told, step.number, &mut answer.text);
                 reasons.push(reason(step.number, &answer.text));
                 if steps.len() > 1 {
                     failures.push(step.number);
@@ -1365,6 +1367,17 @@ fn meant_to_write(arguments: &Value) -> bool {
         || steps.map_or(true, |steps| {
             steps.iter().any(|(args, _)| step_kind(args).writes())
         })
+}
+
+/// Points to the step that failed in the same words before.
+fn say_once(numbered: bool, told: &mut Vec<(usize, String)>, number: usize, answer: &mut String) {
+    if !numbered {
+        return;
+    }
+    match told.iter().find(|(_, before)| before == answer) {
+        Some((before, _)) => *answer = format!("error: the same as step {before}"),
+        None => told.push((number, answer.clone())),
+    }
 }
 
 fn under_number(answer: String, step: Option<&Queued>) -> String {
@@ -2170,7 +2183,7 @@ mod tests {
             let expected = text.replace("2199", &width.to_string());
             assert_eq!(result["content"][1]["text"], expected);
         }
-        let own = crate::system::captures::new_file("shot_inline.png").unwrap();
+        let own = crate::system::captures::file("shot_inline.png").unwrap();
         std::fs::copy(root.join("shot.png"), &own).unwrap();
         for (text, kept) in [
             (
@@ -2312,6 +2325,20 @@ mod tests {
             owned.after(&["lc".into(), "return 1".into()], &gone);
             assert!(owned.play.is_empty());
         }
+    }
+
+    #[test]
+    fn a_failure_in_the_same_words_points_to_the_first() {
+        let mut told = Vec::new();
+        let mut say = |number, text: &str| {
+            let mut text = text.to_string();
+            super::say_once(true, &mut told, number, &mut text);
+            text
+        };
+        assert_eq!(say(2, "error: no test runs"), "error: no test runs");
+        assert_eq!(say(4, "error: no Shop"), "error: no Shop");
+        assert_eq!(say(5, "error: no test runs"), "error: the same as step 2");
+        assert_eq!(say(9, "error: no test runs"), "error: the same as step 2");
     }
 
     #[test]
