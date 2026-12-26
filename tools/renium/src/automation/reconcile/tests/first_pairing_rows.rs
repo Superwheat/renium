@@ -124,6 +124,15 @@ fn sorted(texts: impl Iterator<Item = String>) -> Vec<String> {
     texts
 }
 
+fn instances(store: &SettingsBytecode) -> Vec<String> {
+    let instances = store.instances.iter().enumerate();
+    sorted(instances.map(|(row, instance)| {
+        let place = InstanceNames::default().path(store, row);
+        let (class, values) = (&instance.class_name, &instance.properties);
+        format!("{} {place} {class} {values:?}", instance.settings_id)
+    }))
+}
+
 /// What a merge says of the two copies, and the instances it gives where it
 /// changes one of them.
 fn merged(
@@ -140,19 +149,33 @@ fn merged(
     let (merged, conflicts, changes) =
         merge_snapshots_with_changes(None, &files?, &studio?, preference, None)?;
     let changed = [&changes.editor, &changes.studio].map(|paths| paths.contains(path));
-    let mut instances = Vec::new();
-    if conflicts.is_empty() && changed.contains(&true) {
-        let store = settings_document(merged.entries.get(path))?;
-        instances = (store.instances.iter().enumerate())
-            .map(|(row, instance)| {
-                let place = InstanceNames::default().path(&store, row);
-                let (class, values) = (&instance.class_name, &instance.properties);
-                format!("{} {place} {class} {values:?}", instance.settings_id)
-            })
-            .collect();
-    }
+    let gives = conflicts.is_empty() && changed.contains(&true);
+    let store = gives.then(|| settings_document(merged.entries.get(path)));
+    let store = store.transpose()?.as_ref().map_or(Vec::new(), instances);
     let conflicts = conflicts.into_iter().map(|conflict| conflict.detail);
-    Ok((sorted(conflicts), changed, sorted(instances.into_iter())))
+    Ok((sorted(conflicts), changed, store))
+}
+
+/// The instances that Studio's place file is taken to hold before a sync of
+/// the two copies. A reference to one that it does not hold names nothing.
+fn learned(
+    encode: impl Fn(&SettingsBytecode) -> Result<Vec<u8>>,
+    [files, studio]: [&SettingsBytecode; 2],
+    all: bool,
+) -> Result<Option<Vec<String>>> {
+    let files = SnapshotEntry::File(encode(files)?);
+    let store = open_place::studio_store(Some(&files), encode(studio)?, all)?;
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    let mut store = settings_document(Some(&SnapshotEntry::File(store)))?;
+    let ids = unlike_rows::ids_of(&store);
+    for value in (store.instances.iter_mut()).filter_map(|row| row.properties.get_mut("Value")) {
+        if let Some(reference) = value.as_object_mut() {
+            reference.retain(|_, id| *id == "Ref" || ids.iter().any(|held| *id == **held));
+        }
+    }
+    Ok(Some(instances(&store)))
 }
 
 #[test]
@@ -190,6 +213,14 @@ fn a_first_pairing_by_rows_is_that_of_the_whole_documents() {
         let by_rows = merged(encode_settings_bytecode, sides, preference).map_err(told)?;
         if by_rows != whole {
             return Err(format!("by rows {by_rows:#?}\nwhole {whole:#?}"));
+        }
+        let all = rng.below(2) == 0;
+        let whole = learned(encode_settings_bytecode_v11, sides, all).map_err(told)?;
+        let by_rows = learned(encode_settings_bytecode, sides, all).map_err(told)?;
+        if by_rows != whole {
+            return Err(format!(
+                "learned by rows {by_rows:#?}\nwhole {whole:#?} all {all}"
+            ));
         }
         Ok(())
     });

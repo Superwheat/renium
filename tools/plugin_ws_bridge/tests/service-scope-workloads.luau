@@ -303,8 +303,22 @@ do
 end
 print("Renamed service: upsert, delete and reconcile address the service by class name")
 
-local applyProperty = extract("local function applyChangedProperty(", "local function resetProperty(",
-	{ Workspace = {}, error = error }, "applyChangedProperty")
+local targets = { ["Workspace.Held"] = {} }
+local applyProperty = extract("local function applyChangedProperty(", "local function resetProperty(", {
+	Workspace = {}, error = error, type = type, table = table,
+	isNativeRootProperty = function() return false end,
+	classHasProperty = function() return true end,
+	decodePropertyValue = function(_, _, raw) return true, targets[table.concat(raw.pathSegments, ".")] end,
+	writeDecodedProperty = function() return true end,
+	recordProtectedWrite = function(stats, change, _, name) table.insert(stats.protectedWrites, { path = change.pathSegments, name = name }) end,
+}, "applyChangedProperty")
+local told = { noops = 0, protectedWrites = {} }
+for _, name in { "Held", "Unsent" } do
+	applyProperty({ IsA = function() return false end }, "Value", { _type = "Ref", pathSegments = { "Workspace", name } }, {}, {}, told)
+end
+assert(#told.protectedWrites == 1 and told.protectedWrites[1].missing
+	and told.protectedWrites[1].notKept:find("does not have Workspace.Unsent", 1, true),
+	"a reference to something Studio does not have is told as not kept")
 local moved = { GetFullName = function() return "StarterGui.Overlay" end }
 local reparented, reparentError = pcall(applyProperty, moved, "Parent", { _type = "Ref", pathSegments = { "CoreGui" } }, {}, {}, { noops = 0 })
 assert(not reparented and tostring(reparentError):find("Parent is not a property a push sets", 1, true),

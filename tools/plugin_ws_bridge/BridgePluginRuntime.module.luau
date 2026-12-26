@@ -4869,11 +4869,21 @@ function BridgePluginRuntime.start(context)
 		if p.expected then
 			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
+		local moved = if Config.startedInPlayMode then nil
+			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
+		local function run()
+			local ok, result = pcall(RuntimeApi.executeLuau, p)
+			if moved ~= nil and Config.studioChanges.noteItem ~= nil then
+				moved(Config.studioChanges.noteItem)
+			end
+			return ok, result
+		end
 		if not p.timesFrames then
-			return RuntimeApi.executeLuau(p)
+			local ok, result = run()
+			return if ok then result else error(result, 0)
 		end
 		local drawing, started = watchDrawing(), os.clock()
-		local ok, result = pcall(RuntimeApi.executeLuau, p)
+		local ok, result = run()
 		-- A chunk that only connects its counters returns at once.
 		local left = 0.2 - (os.clock() - started)
 		if left > 0 then

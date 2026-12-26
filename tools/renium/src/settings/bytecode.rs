@@ -289,6 +289,9 @@ struct SettingsDocumentCache {
 
 static SETTINGS_DOCUMENT_CACHE: OnceLock<Mutex<SettingsDocumentCache>> = OnceLock::new();
 
+/// The instances of a store without their values, with the row of each id.
+pub(crate) type HeldRows = (Arc<SettingsBytecode>, Arc<AHashMap<String, usize>>);
+
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct SettingsBytecode {
     pub(crate) version: u8,
@@ -460,6 +463,21 @@ impl SettingsBytecode {
             true => blocks::BlockStore::open(bytes)?.held_structure(),
             false => Self::decode_structure(bytes).map(Arc::new),
         }
+    }
+
+    pub(crate) fn held_rows(bytes: &[u8]) -> Result<HeldRows> {
+        if blocks::is_block_store(bytes) {
+            return blocks::BlockStore::open(bytes)?.held_rows();
+        }
+        let structure = Self::decode_structure(bytes)?;
+        let rows = structure.rows_of_ids();
+        Ok((Arc::new(structure), Arc::new(rows)))
+    }
+
+    pub(crate) fn rows_of_ids(&self) -> AHashMap<String, usize> {
+        let rows = self.instances.iter().enumerate();
+        rows.map(|(row, instance)| (instance.settings_id.clone(), row))
+            .collect()
     }
 
     /// Decodes a store when it holds every string of one of the sets in
