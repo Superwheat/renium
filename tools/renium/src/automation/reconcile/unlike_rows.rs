@@ -260,6 +260,22 @@ fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
     Ok(told.map(|(ids, _)| ids))
 }
 
+/// Whether `merged`, which a merge made of `files`, holds each of their
+/// instances under its id there: one of the two holds no id the other lacks.
+pub(super) fn keeps_ids(files: Option<&SnapshotEntry>, merged: Option<&SnapshotEntry>) -> bool {
+    let Some((files, merged)) =
+        (files.and_then(held_structure)).zip(merged.and_then(held_structure))
+    else {
+        return false;
+    };
+    fn ids(store: &SettingsBytecode) -> AHashSet<&str> {
+        let ids = store.instances.iter();
+        ids.map(|instance| instance.settings_id.as_str()).collect()
+    }
+    let (files, merged) = rayon::join(|| ids(&files), || ids(&merged));
+    files.is_subset(&merged) || merged.is_subset(&files)
+}
+
 fn ids_of(document: &SettingsBytecode) -> Vec<String> {
     let ids = document.instances.iter();
     ids.map(|instance| instance.settings_id.clone()).collect()

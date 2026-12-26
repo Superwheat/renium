@@ -1889,7 +1889,7 @@ impl Coordinator {
             compared_capture(context, bridge, (&*setup, &record), &studio_state, start)?;
         let placed_otherwise = capture.placed_otherwise();
         let ReconcileCapture {
-            stage,
+            mut stage,
             studio,
             editor,
             apart,
@@ -2082,6 +2082,7 @@ impl Coordinator {
             // guarded by, with what it sent. Only what Studio did not verify
             // of that is read back.
             let mut readback = studio;
+            let mut captured_again = HashSet::new();
             if services.is_empty() {
                 overlay_snapshot_paths(&mut readback, &merged, &changes.studio);
             } else {
@@ -2109,7 +2110,18 @@ impl Coordinator {
                 let read = within(&synced);
                 overlay_snapshot_paths(&mut readback, &captured, &read);
                 apply_snapshot_paths(&stage.project_root, &read, &captured)?;
+                captured_again = read;
             }
+            stage.note_placed(
+                (changes.editor.intersection(&changes.studio))
+                    .filter(|path| !captured_again.contains(*path))
+                    .filter(|path| {
+                        super::unlike_rows::keeps_ids(
+                            editor.entries.get(*path),
+                            merged.entries.get(*path),
+                        )
+                    }),
+            );
             log_reconcile_timing("readback capture", phase);
             let phase = Instant::now();
             if !pending.is_empty() {
