@@ -6770,7 +6770,8 @@ mod tests {
             bound.map(|context| context.runtime_id)
         };
         let runtime = |name: &str| Ok(Some(name.to_string()));
-        let _person = connect_from(1, &bridge, 0, edit_info("person", 5));
+        let mut persons = crate::tests::support::sleeper();
+        let _person = connect_from(persons.id(), &bridge, 0, edit_info("person", 5));
         assert_eq!(bound(), runtime("person"));
         let opened = |pid| {
             let open = automation::OpenStudio {
@@ -6799,6 +6800,8 @@ mod tests {
         );
         ro((&state, &bridge), &root, (None, false), Some("10:5"));
         assert!(matches!(bound(), Ok(Some(_))));
+        persons.kill().unwrap();
+        persons.wait().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

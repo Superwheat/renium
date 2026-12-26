@@ -3983,28 +3983,9 @@ mod daemon_record_tests {
 
     use super::*;
 
-    /// A process that outlives the test unless something stops it.
-    fn sleeper() -> std::process::Child {
-        let mut command = if cfg!(windows) {
-            let mut command = crate::system::tools::hidden_command("ping");
-            command.args(["-n", "60", "127.0.0.1"]);
-            command
-        } else {
-            let mut command = crate::system::tools::hidden_command("sleep");
-            command.arg("60");
-            command
-        };
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
     #[test]
     fn a_record_whose_pid_belongs_to_another_process_is_stale() {
-        let mut other = sleeper();
+        let mut other = crate::tests::support::sleeper();
         let pid = other.id();
         let record = |identity: Option<String>| DaemonDiscovery {
             name: "stale".to_string(),
@@ -4036,7 +4017,7 @@ mod daemon_record_tests {
 
     #[test]
     fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
-        let mut studio = sleeper();
+        let mut studio = crate::tests::support::sleeper();
         let dir = crate::tests::support::temp_dir("launch-ticket");
         write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
         let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
