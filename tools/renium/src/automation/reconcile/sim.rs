@@ -469,6 +469,27 @@ impl Edits {
         }
     }
 
+    /// Leaves out the contests that are none in the end: of an attribute that
+    /// both sides removed, or that one of them holds as `shared` does.
+    fn settle(&mut self, shared: &Tree) {
+        let (sides, expected) = (&self.sides, &mut self.expected);
+        self.contested.retain(|(id, field)| {
+            let Some(key) = field.strip_prefix("attribute ") else {
+                return true;
+            };
+            let held = |tree: &Tree| tree.nodes[id].attributes.get(key).cloned();
+            let (was, [editor, studio]) = (held(shared), sides.each_ref().map(held));
+            if editor != studio && editor != was && studio != was {
+                return true;
+            }
+            let value = if editor == was { studio } else { editor };
+            for tree in expected.iter_mut() {
+                Op::Attribute(id.clone(), key.to_string(), value.clone()).apply(tree);
+            }
+            false
+        });
+    }
+
     fn edit(&mut self, rng: &mut Rng, counter: &mut u64, side: Side, contests: bool) {
         let own = self.sides[side.index()].clone();
         let present = own
@@ -778,6 +799,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             };
             edits.edit(&mut rng, &mut counter, side, contests);
         }
+        edits.settle(&shared);
         log.push(format!(
             "round {round}: {}",
             shared
