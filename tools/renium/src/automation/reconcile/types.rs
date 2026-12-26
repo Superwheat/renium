@@ -135,8 +135,8 @@ pub(crate) struct Pulled {
     /// What the files held then wherever they hold another now.
     pub(crate) files: HeldEntries,
     /// Whether it is a push's capture of all that Studio holds, which stands
-    /// for a pull: that took no change of Studio's that the push left alone,
-    /// and does not know the sourcemap.
+    /// for a pull: `files` then hold Studio's changes that the push left alone
+    /// too, and the sourcemap is not known.
     pub(crate) captured: bool,
 }
 
@@ -548,12 +548,6 @@ impl VerifiedFullPush {
         if let Some(before) = self.before_pushes() {
             let sent = before.keys().cloned().collect();
             (moved.services).extend(services_for_snapshot_paths(context, &sent));
-        }
-        if self.pulled.as_ref().is_some_and(|pulled| pulled.captured) {
-            let left = self.left.files.keys().cloned().collect();
-            for service in services_for_snapshot_paths(context, &left) {
-                moved.as_a_whole(&service, true);
-            }
         }
         // These take Studio's order of same-named siblings, which a capture of
         // the service gives.

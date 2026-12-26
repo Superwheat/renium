@@ -3258,20 +3258,29 @@ fn push_lost_work(
     }
     let root = Path::new(&context.root);
     let paths = lost.paths.iter().map(|path| root.join(path));
-    let push = json!({
-        "changedPaths": paths.collect::<Vec<_>>(),
-        "yes": lost.as_synced,
-        "reviewReport": true,
-    });
-    let sent = automation_dispatch_managed(
-        op::PUSH,
-        context,
-        &push,
-        state,
-        bridge,
-        bridge_wait_seconds,
-        true,
-    );
+    let paths = json!(paths.collect::<Vec<_>>());
+    let send = |whole: bool| {
+        let mut push = json!({ "yes": lost.as_synced, "reviewReport": true });
+        if !whole {
+            push["changedPaths"] = paths.clone();
+        }
+        automation_dispatch_managed(
+            op::PUSH,
+            context,
+            &push,
+            state,
+            bridge,
+            bridge_wait_seconds,
+            true,
+        )
+    };
+    let alone = automation::reconcile::waits_alone(context, bridge, &lost);
+    let whole = alone.map_err(automation_failure)? && lost.as_synced;
+    let whole = whole.then(|| send(true));
+    // What refuses all of the project may have nothing to do with these files.
+    let sent = whole
+        .filter(|sent| sent.is_ok())
+        .unwrap_or_else(|| send(false));
     let sent = sent.unwrap_or_else(|failure| {
         log_global(
             2,

@@ -912,6 +912,54 @@ pub(crate) fn lost_work(context: &BoundContext, bridge: &BridgeServer) -> Result
     lost_files(context, &identity)
 }
 
+/// Whether nothing but `lost` waits in the files and most of the place is in
+/// the services of these: a push of the whole project then sends the same and
+/// reads hardly more, and the next command finds all it read.
+pub(crate) fn waits_alone(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    lost: &LostWork,
+) -> Result<bool> {
+    is_all_that_waits(context, &PairIdentity::from_context(context, bridge)?, lost)
+}
+
+fn is_all_that_waits(
+    context: &BoundContext,
+    identity: &PairIdentity,
+    lost: &LostWork,
+) -> Result<bool> {
+    let root = Path::new(&context.root);
+    let last = last_synced(context, &identity.pair_key())?.unwrap_or_default();
+    let lost = lost.paths.iter().cloned().collect::<HashSet<_>>();
+    let source = bound_context::source_dir(context)?;
+    let roots = crate::snapshot::export::service_publish_paths(root, &source, &sync_services())?;
+    let files = crate::snapshot::export::collect_publish_hashes(root, &roots)?;
+    let mut sizes = BTreeMap::new();
+    for (path, state) in &files {
+        match state {
+            PublishEntryState::Directory => {}
+            PublishEntryState::File { sha256, length }
+                if lost.contains(path) || last.hashes.get(path) == Some(sha256) =>
+            {
+                if is_store_path(path) {
+                    sizes.insert(path.clone(), *length);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    let mut synced = last.hashes.keys();
+    if synced.any(|path| !files.contains_key(path) && !lost.contains(path)) {
+        return Ok(false);
+    }
+    let services = services_for_snapshot_paths(context, &lost);
+    let read = sizes.iter().filter(|(path, _)| {
+        let of = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
+        of.iter().any(|service| services.contains(service))
+    });
+    Ok(2 * read.map(|(_, length)| length).sum::<u64>() >= sizes.values().sum::<u64>())
+}
+
 fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWork> {
     let Some(state) = state_of(context, identity)? else {
         return Ok(LostWork::default());
@@ -1108,6 +1156,13 @@ mod tests {
             let missing = lost()?;
             assert_eq!(missing.paths, FILES.map(PathBuf::from));
             assert!(missing.as_synced);
+            let alone = || is_all_that_waits(&context, &identity, &missing);
+            assert!(alone()?);
+            let other = root.join("src/ReplicatedStorage/Other.luau");
+            fs::write(&other, "return 1")?;
+            assert!(!alone()?, "another file waits");
+            fs::remove_file(&other)?;
+            assert!(alone()?);
             let told = missing.told();
             assert!(
                 told.ends_with("instances/ReplicatedStorage.renium. `rbx ps` sends it again."),

@@ -48,6 +48,8 @@ impl MergedEdits {
 /// whether the files have more that it did not send.
 type Held = (LeftAlone, ProjectSnapshot, bool);
 
+type Left = (LeftAlone, ProjectSnapshot);
+
 /// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
 /// of the files' in the stores of which a part goes.
 type AsSynced<'a> = dyn Fn(&mut HashSet<PathBuf>, &BTreeMap<PathBuf, FileBytes>) -> Result<Cow<'a, ProjectSnapshot>>
@@ -658,7 +660,7 @@ impl MergedEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<(Map<String, Value>, Option<(LeftAlone, ProjectSnapshot)>)> {
+    ) -> Result<(Map<String, Value>, Option<Left>)> {
         let Self {
             mut merged,
             mut changes,
