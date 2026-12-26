@@ -2,6 +2,10 @@ use super::*;
 use crate::settings::equivalence::{
     SettingsAlignment, align_pulled_settings_documents_to_reference,
 };
+use crate::tests::support::run_seeds_and;
+
+/// The seeds beyond those of every run that once failed.
+const FAILED: [u64; 1] = [997_101_881];
 
 /// A service's store with cameras, nested instances, same-named siblings,
 /// references, nested enum items and ids of the kinds a capture gives:
@@ -640,7 +644,7 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
     let (renamed, renamed_and_changed) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (grown, shrunk) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (displaced, displaced_by_instance) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    run_seeds(1_200, |seed, steps| {
+    run_seeds_and(1_200, &FAILED, |seed, steps| {
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let native = seed % 2 == 0;
         let sparse = seed % 11 == 0;

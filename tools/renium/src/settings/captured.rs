@@ -626,14 +626,18 @@ pub(super) fn changed_document_rows(
                         .contains(id)
             })
     });
+    let run = moved.clone();
     let told_in_place = || {
         if unresolvable_alone {
             return false;
         }
         let records = collect_service_settings_binary_instances(state);
         let lookup = build_settings_binary_instance_lookup(state, &records);
-        told_alone(file, state, &records, &lookup).is_some_and(|(moved, _)| {
-            (0..records.len()).all(|index| moved.in_store(index) == Some(index))
+        told_alone(file, state, &records, &lookup).is_some_and(|(told, _)| {
+            (0..records.len()).all(|index| {
+                let place = (run.as_ref()).map_or(Some(index), |run| run.in_store(index));
+                told.in_store(index) == place
+            })
         })
     };
     let mut changed = Vec::new();
@@ -2314,12 +2318,7 @@ fn changed_rows<'a>(
     };
     let stored_at_index = |index: usize| moved.map_or(Some(index), |moved| moved.in_store(index));
     let mut told_in_place_cached: Option<bool> = None;
-    let mut check_told_in_place = || {
-        if moved.is_some() {
-            return false;
-        }
-        *told_in_place_cached.get_or_insert_with(told_in_place)
-    };
+    let mut check_told_in_place = || *told_in_place_cached.get_or_insert_with(told_in_place);
     let precheck_other_ids_namesakes = match precheck_namesakes_in_place(
         paired,
         moved,
@@ -2596,9 +2595,8 @@ fn changed_rows<'a>(
         // where each holds the stored values as a pull counts them, the
         // viewport camera too. Where one does not, it matches each instance
         // by what tells it alone, and gives a new one the id it came with.
-        // Nothing may say an instance is another stored one, and the stored
-        // camera goes back as the store holds it, which a reference by
-        // position does not survive.
+        // The stored camera goes back as the store holds it, which a
+        // reference by position does not survive.
         let camera_alike = match &camera_pair {
             Some((stored, captured)) => {
                 match pulled_instance_values_unchanged(stored, captured, root_service)? {
@@ -2609,11 +2607,11 @@ fn changed_rows<'a>(
             None => true,
         };
         !camera_holds_a_reference
-            && read.as_ref().is_some_and(|read| {
+            && (read.as_ref().is_some_and(|read| {
                 places.stored_identities_stand(&ids, read, stored_at)
                     && (camera_alike && same_values.iter().all(|same| *same)
                         || places.matched_alone(&ids, read, now.viewport_camera, stored_at))
-            })
+            }) || check_told_in_place())
     } else if own_ids {
         // An instance that took another UniqueId under its id became another
         // instance, which the alignment matches.
@@ -2648,7 +2646,7 @@ fn changed_rows<'a>(
         });
         stand_as_stored || !renamed && places.kept_under_other_ids(&ids)
     };
-    if !(kept || check_told_in_place()) {
+    if !(kept || moved.is_none() && check_told_in_place()) {
         return whole("nothing tells every instance for the stored one at its place");
     }
     // The alignment puts the stored camera back before it compares anything
@@ -2860,8 +2858,8 @@ impl Places {
     /// Whether the alignment, matching instance by instance, takes each for
     /// the stored one `stored_at` gives: the viewport camera, a sole root, an
     /// instance whose own UniqueId is the stored one's and no other stored
-    /// instance's, and any instance the store holds under an id that is not
-    /// Studio's, which it is matched by once it carries that id.
+    /// instance's, and one that came with the stored one's id, which is not
+    /// Studio's. No such id may be that of another stored instance.
     fn matched_alone(
         &self,
         stored_ids: &[String],
@@ -2870,15 +2868,25 @@ impl Places {
         stored_at: impl Fn(usize) -> Option<usize>,
     ) -> bool {
         let stored_places = unique_id_places(&read.unique_ids);
-        (0..self.ids.len()).all(|index| {
-            let Some(stored) = stored_at(index) else {
-                return true;
-            };
-            viewport_camera == Some(index)
-                || self.sole_root == Some(index)
-                || !stored_ids[stored].starts_with("debug:")
-                || self.told_alone[index]
-                    && stored_places.get(&read.captured_unique_ids[index]) == Some(&Some(stored))
+        let mut known = None;
+        self.ids.iter().enumerate().all(|(index, id)| {
+            let stored = stored_at(index);
+            let of_studio = id.starts_with("debug:");
+            let own_id = !of_studio && stored.is_some_and(|stored| stored_ids[stored] == *id);
+            let of_another = !of_studio
+                && !own_id
+                && known
+                    .get_or_insert_with(|| stored_ids.iter().collect::<AHashSet<_>>())
+                    .contains(id);
+            !of_another
+                && stored.is_none_or(|stored| {
+                    own_id
+                        || viewport_camera == Some(index)
+                        || self.sole_root == Some(index)
+                        || self.told_alone[index]
+                            && stored_places.get(&read.captured_unique_ids[index])
+                                == Some(&Some(stored))
+                })
         })
     }
 
