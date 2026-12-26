@@ -287,10 +287,16 @@ fn in_studios_order(files: &SettingsBytecode, studio: &SettingsBytecode) -> Opti
     })
 }
 
-pub(super) fn moved_apart(
-    files: &SettingsBytecode,
-    studio: &SettingsBytecode,
-) -> Option<(SettingsBytecode, Apart)> {
+/// Where Studio has the siblings of a store in another order than the files.
+pub(super) struct Disorder {
+    /// The rows of their parents in the files.
+    holders: ahash::AHashSet<usize>,
+    /// Those in Studio that are of another class in the files.
+    replaced: Vec<usize>,
+    namesakes: bool,
+}
+
+pub(super) fn disorder(files: &SettingsBytecode, studio: &SettingsBytecode) -> Option<Disorder> {
     let in_place = files.instances.len() == studio.instances.len()
         && (files.instances.par_iter().zip(&studio.instances)).all(|(now, was)| {
             now.settings_id == was.settings_id
@@ -338,6 +344,22 @@ pub(super) fn moved_apart(
             namesakes |= before > Some(place);
         }
     }
+    Some(Disorder {
+        holders,
+        replaced,
+        namesakes,
+    })
+}
+
+fn moved_apart(
+    files: &SettingsBytecode,
+    studio: &SettingsBytecode,
+) -> Option<(SettingsBytecode, Apart)> {
+    let Disorder {
+        holders,
+        replaced,
+        namesakes,
+    } = disorder(files, studio)?;
     let (mut store, mut studio) = (files.bare(), studio.bare());
     for row in replaced {
         studio.instances[row].settings_id.clear();
@@ -374,8 +396,9 @@ fn stores_in_disorder(
             let read = |store: &[u8]| SettingsBytecode::held_structure(store);
             let pair = read(files).and_then(|files| Ok([files, read(studio)?]));
             let pair = pair.map(|[files, studio]| {
-                let (_, apart) = moved_apart(&files, &studio)?;
-                (apart.namesakes).then(|| (path.clone(), [files, studio]))
+                disorder(&files, &studio)
+                    .filter(|disorder| disorder.namesakes)
+                    .map(|_| (path.clone(), [files, studio]))
             });
             pair.transpose()
         })
@@ -562,7 +585,7 @@ pub(super) fn as_last_synced(
         let as_synced = same_structure_frame(there, &synced);
         let read = |store: &[u8]| SettingsBytecode::held_structure(store);
         let [there, stands, synced] = [read(there)?, read(stands)?, read(&synced)?];
-        let in_disorder = moved_apart(&there, &stands).is_some_and(|(_, apart)| apart.namesakes);
+        let in_disorder = disorder(&there, &stands).is_some_and(|disorder| disorder.namesakes);
         if in_disorder && as_synced || !in_disorder && places_apart(&stands, &synced).is_empty() {
             continue;
         }
@@ -949,7 +972,7 @@ pub(super) fn named_as(files: &[u8], studio: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (files, stands) = (read(files)?, read(studio)?);
-    let apart = moved_apart(&files, &stands).filter(|(_, apart)| apart.namesakes);
+    let apart = disorder(&files, &stands).filter(|disorder| disorder.namesakes);
     apart.map(|_| in_order(studio, &files)).transpose()
 }
 

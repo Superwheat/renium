@@ -1469,7 +1469,7 @@ pub(super) fn moves_among_siblings(
     let moved = |id| then.at.contains_key(id) && then.parent(id) != stands.parent(id);
     Ok(!same_structure_frame(&was.bytes, &now.bytes)
         && ((ids.iter()).any(|id| stands.at.contains_key(id) && moved(id))
-            || studio_order::moved_apart(&stands.document, &then.document).is_some()))
+            || studio_order::disorder(&stands.document, &then.document).is_some()))
 }
 
 /// The values that two versions of an instance do not share, an attribute with `@`
