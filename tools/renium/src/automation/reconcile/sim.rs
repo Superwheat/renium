@@ -14,7 +14,7 @@ use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureR
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
 use crate::settings::bytecode::visit_reference_objects_mut;
-use crate::tests::support::{SimRng as Rng, run_seeds, settings_instance};
+use crate::tests::support::{SimRng as Rng, run_seeds, run_seeds_and, settings_instance};
 
 mod syncs;
 
@@ -1575,7 +1575,7 @@ fn run_decision_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn seeded_decisions_by_id_keep_the_laws_of_a_conflict_record() {
-    run_seeds(80, run_decision_seed);
+    run_seeds_and(80, &[1030002900], run_decision_seed);
 }
 
 /// The files the daemon holds as what Studio holds, at the Studio version
@@ -3594,13 +3594,13 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         let [was, now, held, both] = versions(class, was, now);
         let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
         let files = (side(&now), changed(&was, &now));
-        let mut studio = left.follow(&side(&held), files).unwrap();
+        let mut studio = left.follow(&side(&held), files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert_eq!(values(&studio), values(&side(&both)));
         assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
         let same = &studio.entries[&path];
         let files = (side(same), changed(&now, same));
-        let mut studio = left.follow(&studio, files).unwrap();
+        let mut studio = left.follow(&studio, files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert!(left.changed.is_empty() && left.files.is_empty());
     }
@@ -3616,7 +3616,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
     for edits in [&edits[..2], &edits[2..]] {
         for [was, now] in edits {
             let files = (side(now), changed(was, now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         let (mut left, mut studio) = (left.clone(), studio.clone());
         left.settle(&mut studio).unwrap();
@@ -3653,7 +3653,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         for edit in stand.windows(2) {
             let [was, now] = [edit[0], edit[1]].map(|rows| folders(rows, 0.0));
             let files = (side(&now), changed(&was, &now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         left.settle(&mut studio).unwrap();
         let store = settings_document(studio.entries.get(&path)).unwrap();

@@ -911,13 +911,15 @@ impl ExportProjectStage {
         self.placed.extend(paths.cloned());
     }
 
-    /// Publishes these project paths too, which hold `current` now.
+    /// Publishes these project paths too, which hold `current` now and are to
+    /// have their same-named siblings in Studio's order.
     pub(crate) fn publish_beside(
         &mut self,
         paths: Vec<PathBuf>,
         current: BTreeMap<PathBuf, PublishEntryState>,
     ) {
         self.publish_baseline.extend(current);
+        self.order.retain(|path, _| !paths.contains(path));
         self.publish_paths.extend(paths);
         normalize_owned_paths(&mut self.publish_paths);
     }
@@ -1583,8 +1585,14 @@ impl ExportProjectStage {
         {
             lost.clear();
         }
-        let unlike = !conflicts.is_empty() || !lost.is_empty();
-        if let Some(files) = guard.last_sync.as_ref().filter(|_| unlike) {
+        let mut merges = !conflicts.is_empty() || !lost.is_empty();
+        let mut moved = Vec::new();
+        if !merges {
+            moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
+            merges = !moved.is_empty();
+        }
+        let known = kept.len();
+        if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
             let edited = kept.iter().chain(studio).chain(lost).cloned().collect();
@@ -1633,6 +1641,10 @@ impl ExportProjectStage {
             staged.remove(&studio);
             kept.push(studio);
         }
+        if merges || kept.len() != known {
+            moved = self.moved_beside(project_root, &kept, (current, staged), &naming)?;
+        }
+        kept.extend(moved);
         let roots = self.source_roots(project_root)?;
         let synced = synced.into_iter();
         found.gone.extend(keep_scripts_of_kept_stores(
@@ -1646,6 +1658,79 @@ impl ExportProjectStage {
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
         Ok(found)
+    }
+
+    /// The stores and scripts to keep with those `kept` where a script of these
+    /// goes by another file in Studio's store than in the one here, or its file
+    /// by another script: a file goes by the place of its script among
+    /// namesakes, so one of Studio's put beside the others here would hold the
+    /// text of another script.
+    fn moved_beside(
+        &self,
+        project_root: &Path,
+        kept: &[PathBuf],
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &BTreeMap<PathBuf, PublishEntryState>,
+        ),
+        naming: &config::ProjectScriptNaming,
+    ) -> Result<Vec<PathBuf>> {
+        use crate::automation::reconcile::{hold_same_scripts, is_source_path, script_paths_in};
+        let mut moved = Vec::new();
+        if kept.is_empty() {
+            return Ok(moved);
+        }
+        let kept = kept.iter().collect::<HashSet<_>>();
+        let differs = |path: &&PathBuf| current.get(*path) != staged.get(*path);
+        for store in staged.keys().filter(|path| is_store_path(path)) {
+            let folder = crate::project::storage::source_directory(&project_root.join(store));
+            let is_of_it = |path: &PathBuf| {
+                is_source_path(path) && project_root.join(path).starts_with(&folder)
+            };
+            let edited = (kept.iter().filter(|path| is_of_it(path)))
+                .filter_map(|path| script_instance(path, naming))
+                .collect::<HashSet<_>>();
+            let keeps_store = kept.contains(store);
+            if !current.contains_key(store)
+                || !differs(&store)
+                || (edited.is_empty() && !keeps_store)
+            {
+                continue;
+            }
+            let scripts = (current.keys())
+                .chain(staged.keys().filter(|path| !current.contains_key(*path)))
+                .filter(|path| is_of_it(path) && differs(path));
+            let others = (scripts.chain([store]))
+                .filter(|path| !kept.contains(path))
+                .collect::<Vec<_>>();
+            if others.is_empty() {
+                continue;
+            }
+            let [here, there] = [project_root, &self.project_root].map(|root| root.join(store));
+            let (here, there) = (fs::read(here)?, fs::read(there)?);
+            if hold_same_scripts(&here, &there) {
+                continue;
+            }
+            let [here, there] = [here, there].map(|held| {
+                let paths = script_paths_in(held, project_root, store)?.into_iter();
+                let named =
+                    paths.filter_map(|(id, path)| Some((id, script_instance(&path, naming)?)));
+                anyhow::Ok(named.collect::<HashMap<_, _>>())
+            });
+            let (here, there) = (here?, there?);
+            let by_name = (there.iter())
+                .map(|(id, name)| (name, id))
+                .collect::<HashMap<_, _>>();
+            let stands_elsewhere = |(id, name): (&String, &(String, String))| {
+                (keeps_store || edited.contains(name))
+                    && (there.get(id).is_some_and(|now| now != name)
+                        || by_name.get(name).is_some_and(|now| *now != id))
+            };
+            if here.iter().any(stands_elsewhere) {
+                moved.extend(others.into_iter().cloned());
+            }
+        }
+        Ok(moved)
     }
 
     /// Merges the files under `scope` into what the stage holds of them: what
@@ -7312,6 +7397,166 @@ mod publication_tests {
                 let stage = capture(Mutex::new(UnkeptValues::Changed), Some(&files))?;
                 let published = stage.publish(root, false)?;
                 assert!(published.conflicts.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    /// Beside an edit that waits to be sent, a pull takes no script of a
+    /// service in which Studio put same-named instances in another order.
+    #[test]
+    fn a_pull_puts_no_text_of_a_namesake_beside_an_edit() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let service = "ReplicatedStorage";
+        let folder = Path::new("src").join(service);
+        let scripts = ["Car/Main.luau", "Car_2/Main.luau"].map(|path| folder.join(path));
+        for (moved, edits_store) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let write = |root: &Path, order: [&str; 2], text: &str| {
+                let store = crate::system::files::service_settings_path(&root.join(&folder));
+                let mut rows = vec![settings_instance("root", service, service, None)];
+                for (id, script) in order.into_iter().zip(&scripts) {
+                    let parent = Some(rows.len());
+                    rows.push(settings_instance(id, "Car", "Folder", Some(0)));
+                    rows.push(settings_instance(
+                        format!("{id}-main"),
+                        "Main",
+                        "ModuleScript",
+                        parent,
+                    ));
+                    fs::create_dir_all(root.join(script).parent().unwrap()).unwrap();
+                    fs::write(root.join(script), format!("return '{id}{text}'\n")).unwrap();
+                }
+                settings_document(rows).write_file(&store).unwrap();
+                store.strip_prefix(root).unwrap().to_path_buf()
+            };
+            let store = write(&fixture.root, ["a", "b"], "");
+            let services = [service.to_string()];
+            let mut stage =
+                ExportProjectStage::create(&fixture.root, Path::new("src"), &services).unwrap();
+            let order = if moved { ["b", "a"] } else { ["a", "b"] };
+            write(
+                &stage.project_root,
+                order,
+                if moved { "" } else { " of Studio" },
+            );
+            let edited = if edits_store { &store } else { &scripts[1] };
+            if !edits_store {
+                fs::write(fixture.root.join(edited), "return 'edited'\n").unwrap();
+                stage.publish_baseline.extend(
+                    collect_publish_hashes(&fixture.root, std::slice::from_ref(edited)).unwrap(),
+                );
+            }
+            stage.settings_already_aligned = true;
+            stage.pull_guard = Some(unsynced(edited));
+            let published = stage.publish(&fixture.root, false).unwrap();
+            let held = scripts
+                .each_ref()
+                .map(|script| fs::read_to_string(fixture.root.join(script)).unwrap());
+            let own = if edits_store { "b" } else { "edited" };
+            let expected = match (moved, edits_store) {
+                (true, _) => ["a", own],
+                (false, true) => ["a of Studio", "b of Studio"],
+                (false, false) => ["a of Studio", own],
+            };
+            let expected = expected.map(|text| format!("return '{text}'\n"));
+            assert_eq!(
+                held, expected,
+                "moved {moved}, edits the store {edits_store}"
+            );
+            for path in scripts.iter().chain([&store]).filter(|_| moved) {
+                assert!(published.preserved.contains(path), "{}", path.display());
+            }
+        }
+    }
+
+    /// The text of each script beside an edit that Studio does not have, after
+    /// Studio renamed the first of its namesakes, put the edited one last or
+    /// added something else: as Live Sync pulls it, and with the last sync at
+    /// hand.
+    #[test]
+    fn a_pull_beside_an_edit_leaves_each_script_its_text() -> Result<()> {
+        use crate::automation::reconcile::script_paths_in;
+        use crate::tests::support::{settings_document, settings_instance};
+        let service = "ReplicatedStorage";
+        let folder = Path::new("src").join(service);
+        let edited = folder.join("Car_2/Main.luau");
+        for case in 0..10 {
+            let studio = ["renames", "adds", "puts last"][case / 4];
+            let [alike, live] = [case & 1 != 0, case & 2 == 0];
+            let case = format!("{studio}, alike {alike}, live {live}");
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let text = |id: &str| match alike {
+                true => "return 1\n".to_string(),
+                false => format!("return '{id}'\n"),
+            };
+            let project = fixture.root.clone();
+            let _selection = crate::app::context::select_automation_for_thread(
+                None,
+                project.join("renium.project.jsonc"),
+                None,
+            );
+            let write = |root: &Path, studio: &str| -> Result<PathBuf> {
+                let mut rows = vec![settings_instance("root", service, service, None)];
+                let order = match studio {
+                    "puts last" => ["a", "c", "b"],
+                    _ => ["a", "b", "c"],
+                };
+                for id in order {
+                    let parent = Some(rows.len());
+                    let renamed = studio == "renames" && id == "a";
+                    let name = if renamed { "Ren" } else { "Car" };
+                    rows.push(settings_instance(id, name, "Folder", Some(0)));
+                    let script = format!("{id}-main");
+                    rows.push(settings_instance(script, "Main", "ModuleScript", parent));
+                }
+                if studio == "adds" {
+                    rows.push(settings_instance("new", "New", "Folder", Some(0)));
+                }
+                let store = crate::system::files::service_settings_path(&project.join(&folder));
+                let store = store.strip_prefix(&project)?.to_path_buf();
+                settings_document(rows).write_file(&root.join(&store))?;
+                let held = fs::read(root.join(&store))?;
+                for (id, script) in script_paths_in(held, &project, &store)? {
+                    fs::create_dir_all(root.join(&script).parent().unwrap())?;
+                    fs::write(root.join(script), text(&id))?;
+                }
+                Ok(store)
+            };
+            let store = write(&fixture.root, "")?;
+            let scopes = [store.clone(), folder.clone(), PathBuf::from(SOURCE)];
+            let files = SyncedFiles {
+                path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+                ..Default::default()
+            };
+            let synced = collect_publish_hashes(&fixture.root, &scopes)?;
+            let files = files.remember(&scopes, &[], &synced, SettledFiles::new())?;
+            fs::write(fixture.root.join(&edited), "return 'edited'\n")?;
+            let services = [service.to_string()];
+            let mut stage = ExportProjectStage::create(&fixture.root, Path::new("src"), &services)?;
+            write(&stage.project_root, studio)?;
+            stage.settings_already_aligned = true;
+            stage.pull_guard = Some(match live {
+                true => unsynced(&edited),
+                false => files.guard(),
+            });
+            let published = stage.publish(&fixture.root, false)?;
+            let kept = published.preserved.contains(&store);
+            assert_eq!(kept, live && studio != "adds", "{case}");
+            assert!(published.conflicts.is_empty() || live, "{case}");
+            let held = fs::read(fixture.root.join(&store))?;
+            let rows = crate::settings::bytecode::decode_settings_bytecode(&held)?.instances;
+            let taken = (rows.iter()).any(|row| ["Ren", "New"].contains(&row.name.as_str()));
+            assert_eq!(taken, !kept && studio != "puts last", "{case}");
+            for (id, script) in script_paths_in(held, &fixture.root, &store)? {
+                let expected = match id.as_str() {
+                    "b-main" => "return 'edited'\n".to_string(),
+                    id => text(id),
+                };
+                let found = fs::read_to_string(fixture.root.join(&script))?;
+                assert_eq!(found, expected, "{case}: {}", script.display());
             }
         }
         Ok(())

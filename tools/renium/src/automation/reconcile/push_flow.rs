@@ -591,11 +591,8 @@ pub(super) fn capture_scoped_push_baseline(
     (stage, requires_stage): (&ExportProjectStage, bool),
     (mut baseline, sent): (ProjectSnapshot, Option<&Sent>),
 ) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
-    // The references of a store in another order name the files' places, those
-    // of a captured instance Studio's.
-    let in_order = sent.is_some() || kept_order(&pair_state(context, bridge)?.state)?.is_empty();
-    let runtime = (context.runtime_id.as_deref()).filter(|_| in_order && !requires_stage);
-    let taken = match runtime {
+    let runtime = (context.runtime_id.as_deref()).filter(|_| !requires_stage);
+    let mut taken = match runtime {
         Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
             (&baseline, sent.unwrap_or(&Sent::default())),
@@ -604,6 +601,16 @@ pub(super) fn capture_scoped_push_baseline(
         )?,
         None => TouchedStores::none(moved.captured()),
     };
+    if sent.is_none() && !taken.stores.is_empty() {
+        // The references of a store in another order name the files' places,
+        // those of a captured instance Studio's.
+        let places = studio_order::places_at_sync(&synced_files(context, bridge)?)?;
+        for store in &taken.stores {
+            if places.refer(&mut store.now.clone())? {
+                taken.whole.insert(store.service.clone());
+            }
+        }
+    }
     let whole = (taken.whole.into_iter())
         .filter(|service| services.contains(service))
         .collect::<Vec<_>>();
@@ -2281,6 +2288,7 @@ struct BulkPushFallback<'a> {
     stores_read: StoresRead,
     replace: bool,
     guard: &'a StudioChangeGuard,
+    order: &'a StudiosOrder,
 }
 
 fn retry_full_push_without_bulk(
@@ -2313,12 +2321,13 @@ fn retry_full_push_without_bulk(
         true,
         false,
     )?;
-    let fallback_plan = plan_from_whole_stores(
+    let mut fallback_plan = plan_from_whole_stores(
         (input.stores_read, input.replace, fallback_plan),
         (input.project, input.studio),
         input.differences,
         &mut fallback_prepared,
     )?;
+    fallback_plan.order = fallback_plan.placed(input.context, input.order.clone());
     let history = history::SyncHistory::begin_push(
         input.root,
         input.src_dir,
@@ -2667,7 +2676,8 @@ fn push_compared_project(
     // Under another order the names of what was read are not those held.
     let left_counts = keeps_studio_changes
         && lost.is_empty()
-        && (takes_held || kept_order(&pair_state(context, bridge)?.state)?.is_empty());
+        && (takes_held
+            || studio_order::kept_namesakes(&pair_state(context, bridge)?.state)?.is_empty());
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -2873,7 +2883,7 @@ fn push_compared_project(
         );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
-    let mut order = studios_order(&project, &aligned, &prepared_settings)?;
+    let order = studios_order(&project, &aligned, &prepared_settings)?;
     let phase = Instant::now();
     let mut plan = plan_with_bulk_patches(
         (stores_read, replace, !requires_stage),
@@ -2890,16 +2900,10 @@ fn push_compared_project(
     )?;
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
-    // An import puts every instance of a service where the files have it.
-    order.retain(|path, _| {
-        !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
-            .iter()
-            .any(|service| plan.initial_native_services.contains(service))
-    });
-    studio_order::keep_order(&pair_state(context, bridge)?.state, &order, |path| {
-        studio.entries.contains_key(path)
-    })?;
+    let mut order = plan.placed(context, order);
     if plan.is_empty() {
+        let (state, sides) = (&last.path, [&project, &aligned]);
+        let order = studio_order::keep_order_taken(state, order, sides, Took::PUSH)?;
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         remember_pushed(context, bridge, &source_paths, &project)?;
@@ -3015,6 +3019,7 @@ fn push_compared_project(
                 stores_read,
                 replace,
                 guard: &guard,
+                order: &order,
             },
             &mut tracking_release,
             retry_args,
@@ -3043,6 +3048,8 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
+    let took = Took::told(false, Some(&mut pushed.summary));
+    let mut order = studio_order::keep_order_taken(&last.path, order, [&project, &aligned], &took)?;
     history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),
@@ -3563,28 +3570,50 @@ fn push_named(
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
     let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
+    let mut is_known = false;
     if let Some(leased) = &mut leased
         && (sends_parts || is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH)
     {
         leased.wait_for_files();
         if sends_parts {
             found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
+            is_known = is_unchanged && leased.hold_last_sync(&synced, &partly_sent);
         }
     }
-    if edit.is_none()
-        && !args.replace_studio
-        && found.lock_recover().own_places.is_none()
-        && chose_unplaced(root, &args, (&partly_sent, &synced))?
-    {
+    let stores = synced.hashes.keys();
+    for path in stores.filter(|path| crate::snapshot::export::is_store_path(path)) {
+        let target = crate::project::storage::store_target(path).unwrap_or_default();
+        if let Some(service) = target.first().filter(|service| services.contains(service)) {
+            let parents = leased.as_ref().and_then(|leased| leased.reordered(path));
+            let mut found = found.lock_recover();
+            let held = found.reordered.entry(service.clone());
+            let held = held.or_insert_with(|| Some(Vec::new()));
+            *held = (held.take().zip(parents)).map(|(held, parents)| [held, parents].concat());
+        }
+    }
+    let unplaced = match &edit {
+        Some(edit) => edit
+            .names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?
+            .then(NamesakesNotPlaced::default),
+        None if args.replace_studio || found.lock_recover().own_places.is_some() => None,
+        None => chose_unplaced(root, &args, (&partly_sent, &synced), is_known)?,
+    };
+    if let Some(unplaced) = unplaced {
         if let Some(leased) = leased {
             leased.follow(context, bridge, (None, &Map::new()), None);
         }
-        return Err(NamesakesNotPlaced.into());
+        return Err(unplaced.into());
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
-    let (mut summary, mut settled) =
-        settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    let pushed = settled_while(context, &synced, (edit.as_ref(), Some(push)), send);
+    if let Err(error) = &pushed
+        && error.is::<NamesakesNotPlaced>()
+        && let Some(leased) = leased.take()
+    {
+        leased.follow(context, bridge, (None, &Map::new()), None);
+    }
+    let (mut summary, mut settled) = pushed?;
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
         let at = root.join(store);
         let before = edit.as_ref().map(|edit| edit.before(root, &at));
@@ -3622,7 +3651,8 @@ fn push_named(
         let sent = (before.unwrap_or_default(), &*found.lock_recover());
         keep_named_push(context, (edit, sent), (&mut replaced, &mut summary))?;
     }
-    let took = took_the_push(&summary);
+    let took_it = took_the_push(&summary);
+    let took = Took::told(edit.is_some(), Some(&mut summary));
     let scripts = sent.keys().filter(|path| is_source_path(path)).count();
     let verified = Some(VerifiedPush::of(&summary, scripts as u64));
     let mut taken = None;
@@ -3646,8 +3676,9 @@ fn push_named(
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
+            took: took.clone(),
             after: settle_beside(synced, move |synced| {
-                studio_order::keep_new_order(&state, settled.order)?;
+                studio_order::keep_order_after(&state, &settled.order, &took)?;
                 sent_aside(&state, |aside| {
                     paths.iter().any(|path| path.starts_with(aside))
                 })?;
@@ -3662,7 +3693,7 @@ fn push_named(
     if let Some(leased) = leased {
         let proof = summary.get("verifiedPushProof");
         let proof = proof.filter(|value| !value.is_null()).cloned();
-        match (took, taken) {
+        match (took_it, taken) {
             (Ok(false), _) => leased.follow(context, bridge, (None, &summary), None),
             (Ok(true), Some(taken)) => {
                 leased.follow(context, bridge, (proof, &summary), Some(taken));
@@ -3677,8 +3708,13 @@ fn push_named(
 /// The push chose instances of which several have the same name, or that the
 /// files moved, and nothing says yet where Studio has them: only a comparison
 /// can send them.
-#[derive(Debug)]
-pub(crate) struct NamesakesNotPlaced;
+#[derive(Debug, Default)]
+pub(crate) struct NamesakesNotPlaced {
+    /// The files that the last sync had for those that came from another
+    /// service, and their ids with that service.
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) ids: Vec<String>,
+}
 
 impl std::error::Error for NamesakesNotPlaced {}
 
@@ -3688,54 +3724,132 @@ impl std::fmt::Display for NamesakesNotPlaced {
     }
 }
 
-/// Whether the push `args` chose an instance of the `stores` by its id that has
-/// same-named siblings or another name or parent than at the last sync, or
-/// something in it or above it has.
-fn chose_unplaced(
+/// Those that the push `args` chose of the `stores` by their ids, where one has
+/// same-named siblings or another name, parent or service than at the last
+/// sync, or something in it or above it has. New ones come behind their
+/// siblings where `is_known` that Studio holds the last sync.
+pub(super) fn chose_unplaced(
     root: &Path,
     args: &PushEditorChangesArgs,
     (stores, synced): (&[PathBuf], &SyncedFiles),
-) -> Result<bool> {
+    is_known: bool,
+) -> Result<Option<NamesakesNotPlaced>> {
     use crate::editor::diff::expand_ambiguous_editor_siblings;
-    use crate::settings::bytecode::blocks::same_structure_frame;
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, same_structure_frame};
     use crate::settings::instance::rows_by_id;
     let edits = !args.edited_values.is_empty();
     if !args.chooses_by_id() || args.exact_target_ids && !edits {
-        return Ok(false);
+        return Ok(None);
     }
+    let (mut unplaced, mut came) = (false, Vec::new());
     for path in stores {
         let Ok(store) = fs::read(root.join(path)) else {
             continue;
         };
         let last = synced.kept(path);
-        let last = last.filter(|last| !same_structure_frame(last, &store));
+        let is_alike = (last.as_ref()).is_some_and(|last| same_structure_frame(last, &store));
         // An edit finds its instance among the namesakes itself.
-        if edits && last.is_none() {
+        if edits && is_alike {
             continue;
         }
         let document = SettingsBytecode::decode_structure(&store)?;
         let [chosen, mut rows] = common_state::chosen_rows(&document, args)?;
-        rows.extend(chosen);
-        if let Some(last) = last {
-            let last = SettingsBytecode::held_structure(&last)?;
+        rows.extend(&chosen);
+        if !is_alike {
+            let last = last.map(|last| SettingsBytecode::held_structure(&last));
+            let last = last.transpose()?.unwrap_or_default();
             let was = rows_by_id(&document.instances, &last.instances);
             let is_moved = |row: &usize| {
                 let named = |was| studio_order::named_in(&last, was);
                 was[*row].is_some_and(|was| named(was) != studio_order::named_in(&document, *row))
             };
-            if rows.iter().any(is_moved) {
-                return Ok(true);
+            unplaced |= rows.iter().any(is_moved);
+            let new = (chosen.into_iter()).filter(|row| was[*row].is_none());
+            let new = new.collect::<Vec<_>>();
+            if is_known {
+                rows.retain(|row| was[*row].is_some());
             }
+            came.extend(decode_rows_with_structure(
+                &store,
+                &document.instances,
+                &new,
+            )?);
         }
-        if edits {
-            continue;
-        }
-        let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
-        if siblings.values().any(|siblings| siblings.len() > 1) {
-            return Ok(true);
+        if !unplaced && !edits {
+            let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
+            unplaced = siblings.values().any(|siblings| siblings.len() > 1);
         }
     }
-    Ok(false)
+    let left = left_behind(root, &came, synced)?;
+    Ok((unplaced || !left.ids.is_empty()).then_some(left))
+}
+
+/// What the last sync had of the instances that `came` to a store since, in
+/// the services that the files moved them from.
+pub(super) fn left_behind(
+    root: &Path,
+    came: &[SettingsBytecodeInstance],
+    synced: &SyncedFiles,
+) -> Result<NamesakesNotPlaced> {
+    use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, same_structure_frame};
+    use crate::settings::instance::rows_by_id;
+    use crate::settings::tree::settings_children_by_parent;
+    let mut left = NamesakesNotPlaced::default();
+    if came.is_empty() {
+        return Ok(left);
+    }
+    // One whose id the other store had taken is told by its UniqueId.
+    let told = |row: &SettingsBytecodeInstance| {
+        let own = row.properties.get("UniqueId").map(Value::to_string);
+        [Some(row.settings_id.clone()), own].map(|id| Some((row.class_name.clone(), id?)))
+    };
+    let came = came.iter().flat_map(told).flatten().collect::<HashSet<_>>();
+    let changed = (synced.hashes.par_iter())
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, digest)| {
+            let now = fs::read(root.join(path)).ok()?;
+            let is_changed = crate::system::files::sha256_hex(&now) != *digest;
+            is_changed.then_some((path, now))
+        })
+        .collect::<Vec<_>>();
+    for (path, now) in changed {
+        let last = synced.kept(path);
+        let Some(last) = last.filter(|last| !same_structure_frame(last, &now)) else {
+            continue;
+        };
+        let was = SettingsBytecode::held_structure(&last)?;
+        let now = SettingsBytecode::held_structure(&now)?;
+        let stays = rows_by_id(&was.instances, &now.instances);
+        let gone = (0..stays.len()).filter(|row| stays[*row].is_none());
+        let gone = gone.collect::<Vec<_>>();
+        let rows = decode_rows_with_structure(&last, &was.instances, &gone)?;
+        let children = settings_children_by_parent(&was);
+        let mut below = Vec::new();
+        for (row, _) in (gone.iter().zip(&rows))
+            .filter(|(_, held)| told(held).iter().flatten().any(|id| came.contains(id)))
+        {
+            collect_settings_subtree_preorder(&children, *row, &mut below);
+        }
+        below.retain(|row| stays[*row].is_none());
+        below.sort_unstable();
+        below.dedup();
+        if below.is_empty() {
+            continue;
+        }
+        let service = bytecode_service_name(&was, path, "");
+        let id = |row: &usize| format!("{service}/{}", was.instances[*row].settings_id);
+        left.ids.extend(below.iter().map(id));
+        let scripts = scripts_document(Some(&SnapshotEntry::File(last)))?;
+        let files = source_paths_by_settings_index(&scripts, path)?;
+        let files = below.iter().filter_map(|row| files[*row].as_ref());
+        let files = files
+            .map(|file| root.join(file))
+            .filter(|file| !file.exists());
+        left.files
+            .extend(std::iter::once(root.join(path)).chain(files));
+    }
+    Ok(left)
 }
 
 /// The stores a push sent parts of as they were before those, and what Studio
@@ -4025,6 +4139,8 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
 pub(crate) struct TakenFiles {
     /// The last sync before.
     before: SyncedFiles,
+    /// How Studio took them.
+    took: Took,
     /// Gives the one after.
     after: std::sync::mpsc::Receiver<SyncedFiles>,
     /// `None` where the request sent no values.
@@ -4058,10 +4174,15 @@ impl VerifiedPush {
 }
 
 impl TakenFiles {
-    /// Has `before`, the last sync, know that Studio took `edit`.
-    pub(crate) fn by_edit(context: &BoundContext, before: SyncedFiles, edit: SentEdit) -> Self {
+    /// Has `before`, the last sync, know that Studio `took` an edit.
+    pub(crate) fn by_edit(
+        context: &BoundContext,
+        before: SyncedFiles,
+        (edit, took): (SentEdit, Took),
+    ) -> Self {
         Self {
-            after: settle_edit_beside(context, before.clone(), edit),
+            took: took.clone(),
+            after: settle_edit_beside(context, before.clone(), (edit, took)),
             before,
             verified: None,
         }
@@ -4128,29 +4249,54 @@ impl<'a> LeasedBaseline<'a> {
         }))
     }
 
+    /// Where Studio may have reordered the children in the store at `path`
+    /// itself since the last sync.
+    pub(crate) fn reordered(&self, path: &Path) -> common_state::Reordered {
+        use crate::settings::bytecode::blocks::same_structure_frame;
+        let left = &self.followed.held.left;
+        if left.changed.contains(path) {
+            let files = left.files.get(path)?.as_ref()?;
+            let SnapshotEntry::File(files) = files else {
+                return None;
+            };
+            if !same_structure_frame(self.store(path)?, files) {
+                return None;
+            }
+        }
+        let touched = match &self.lease {
+            Ok(_) => return Some(Vec::new()),
+            Err(ProofScope::Unknown(_)) => return None,
+            Err(ProofScope::Services { touched, .. }) => touched,
+        };
+        let service = crate::project::storage::store_target(path)?.swap_remove(0);
+        let Some(touched) = touched.get(&service) else {
+            return Some(Vec::new());
+        };
+        let touched = touched.as_ref()?.iter();
+        let parents = touched.filter_map(|at| match at.kind.as_str() {
+            "values" | "subtree" | "came" | "gone" => None,
+            "children" => Some(Some(at.path_segments.clone())),
+            _ => Some(None),
+        });
+        parents.collect()
+    }
+
     /// Where alone Studio may hold other values than the last sync `synced` in
     /// the `stores`, by paths that the files have too. `None` where that is not
     /// known.
-    fn own_places(
+    pub(super) fn own_places(
         &self,
         root: &Path,
         synced: &SyncedFiles,
         stores: &[PathBuf],
     ) -> Option<HashSet<Vec<String>>> {
         use crate::settings::bytecode::blocks::same_structure_frame;
-        let is_synced = |path: &PathBuf| {
-            self.store(path)
-                .is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
-        };
         let is_placed_alike = |path: &PathBuf| {
             let file = fs::read(root.join(path)).ok();
-            let sides = self.store(path).zip(file.as_deref());
+            let sides = self.store_of_files(path).zip(file.as_deref());
             sides.is_some_and(|(held, file)| same_structure_frame(held, file))
         };
-        if !stores
-            .iter()
-            .all(|path| is_placed_alike(path) && is_synced(path))
-        {
+        if !stores.iter().all(is_placed_alike) || !self.hold_last_sync(synced, stores) {
             return None;
         }
         let (services, touched) = match &self.lease {
@@ -4171,9 +4317,29 @@ impl<'a> LeasedBaseline<'a> {
         Some(places)
     }
 
+    /// Whether the `stores` are those of the last sync `synced`, which Studio may
+    /// hold in another order.
+    pub(super) fn hold_last_sync(&self, synced: &SyncedFiles, stores: &[PathBuf]) -> bool {
+        stores.iter().all(|path| {
+            let held = self.store_of_files(path);
+            held.is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
+        })
+    }
+
+    /// The store at `path` as the files had it, where Studio holds no values of
+    /// its own there.
+    fn store_of_files(&self, path: &Path) -> Option<&[u8]> {
+        let studio = self.store(path)?;
+        let left = &self.followed.held.left;
+        match left.files.get(path) {
+            Some(Some(SnapshotEntry::File(files))) if !left.changed.contains(path) => Some(files),
+            _ => Some(studio),
+        }
+    }
+
     /// Waits for its files, as Studio holds them, where they are known. The
     /// lease stays either way: the plugin would track the whole place anew.
-    fn wait_for_files(&mut self) {
+    pub(super) fn wait_for_files(&mut self) {
         let held = &mut self.followed;
         if held.wait_for_files()
             && let Err(error) = held.held.left.settle(&mut held.held.project)
@@ -4184,7 +4350,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 
     /// Studio's copy of the store at `path`, where it is known.
-    fn store(&self, path: &Path) -> Option<&[u8]> {
+    pub(super) fn store(&self, path: &Path) -> Option<&[u8]> {
         let known = self
             .followed
             .files
@@ -4250,8 +4416,10 @@ impl<'a> LeasedBaseline<'a> {
             relay: None,
         };
         known.pulled = known.take_pulled();
-        // The next lease names its proof before the files are known.
+        // The next lease names its proof, and the next edit asks what Studio
+        // changed, before the files are known.
         held.pulled = known.pulled.as_ref().map(Pulled::without_files);
+        held.left.changed.clone_from(&known.left.changed);
         let before = followed.files.take();
         let (context, summary) = (context.clone(), summary.clone());
         followed.files = Some(std::thread::spawn(move || {
@@ -4289,7 +4457,8 @@ impl<'a> LeasedBaseline<'a> {
                     (held.pulled.take()).map(|pulled| pulled.follow(&held.project, after));
             }
             held.exchange_left();
-            let project = files.and_then(|files| held.left.follow(&held.project, files));
+            let project =
+                files.and_then(|files| held.left.follow(&held.project, files, &taken.took));
             let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
             let sourcemap = sourcemap_after_push(&held, &project, &summary);
             log_global(5, format_args!("[renium] baseline: kept after the change"));

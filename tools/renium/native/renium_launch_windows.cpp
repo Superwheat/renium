@@ -5,6 +5,7 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_players_windows.h"
 #include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
 
@@ -845,6 +846,7 @@ static void armCurrentThread()
         renium_shader_cache::start();
         keepLockUsable();
         renium_sign_in::install();
+        renium_players::start();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
@@ -961,6 +963,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepBehind(
     if (code >= 0 && (rootPid || pinModule()))
     {
         ReniumConfigureLaunch(GetCurrentProcessId());
+        renium_players::start();
         guardOwnCalls();
         // Studio makes its first windows before it loads what shows them.
         if (OwnCalls<1>::guarded)

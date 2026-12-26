@@ -64,6 +64,33 @@ pub(super) fn with_kept_scripts(
     Ok(whole)
 }
 
+/// Writes the stores of `whole`, `files` with its `kept_scripts`, over those of
+/// the project: a script no store has would stay in Studio when its file goes.
+/// Whether all are written. One that changed since `files` was read stays.
+pub(super) fn give_back(
+    root: &Path,
+    files: &ProjectSnapshot,
+    whole: &ProjectSnapshot,
+) -> Result<bool> {
+    for (path, store) in &whole.entries {
+        let held = files.entries.get(path);
+        let SnapshotEntry::File(bytes) = store else {
+            continue;
+        };
+        if held == Some(store) {
+            continue;
+        }
+        let file = root.join(path);
+        let _lock = crate::bytecode::acquire_settings_file_lock(&file)?;
+        let now = unless_gone(fs::read(&file))?.map(SnapshotEntry::File);
+        if now.as_ref() != held {
+            return Ok(false);
+        }
+        crate::system::files::atomic_write_file(&file, bytes)?;
+    }
+    Ok(true)
+}
+
 /// The last sync with the scripts whose files it had and the files lack in its
 /// stores, as Studio holds them: one that a push made has no instance in the
 /// files' store until a pull. `None` where its stores have them all.

@@ -514,6 +514,36 @@ pub(crate) fn expand_ambiguous_editor_siblings<'a>(
         .collect()
 }
 
+/// The rows by which Studio finds the instances `ids` of a store: theirs, those
+/// of what holds them, and those of all their namesakes.
+pub(crate) fn editor_rows_to_find(
+    document: &SettingsBytecode,
+    service: &str,
+    ids: &HashSet<&str>,
+) -> Vec<EditorInstanceDescriptor> {
+    let mut filter = EditorPropertyFilter::default();
+    filter.add_service_ids(service, ids.iter().map(ToString::to_string));
+    let (targets, mut selected) = editor_target_indices(document, service, &filter, &[]);
+    let counts = expand_ambiguous_editor_siblings(document, &mut selected);
+    let mut paths = vec![None; document.instances.len()];
+    let indices = selected.iter().copied().collect::<Vec<_>>();
+    for (index, path) in build_editor_instance_paths_for_indices(document, service, &indices) {
+        paths[index] = Some(path);
+    }
+    let mut changes = EditorChangeSet::default();
+    append_editor_target_instance_upserts_for_indices(
+        &mut changes,
+        document,
+        service,
+        &paths,
+        &counts,
+        &targets,
+        &selected,
+    );
+    let change = changes.instance_changes.pop();
+    change.map(|change| change.instances).unwrap_or_default()
+}
+
 fn append_editor_target_instance_upserts_for_indices(
     changes: &mut EditorChangeSet,
     document: &SettingsBytecode,

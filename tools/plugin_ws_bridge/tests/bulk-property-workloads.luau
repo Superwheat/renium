@@ -1471,19 +1471,23 @@ end
 -- stand in another order here than in the store, what stands below them in a
 -- later request too, and all of them by their identities from then on. One
 -- without a value of its own is what the others leave, and nothing is known of
--- those that several could be.
+-- those that several could be. Only their place tells those that are the same,
+-- so none does where Studio may have them at another one.
 for _, case in {
 	{ count = 3, bare = { 1 }, missing = "4", unsure = "" },
 	{ count = 40, bare = { 1 }, missing = "41", unsure = "" },
 	{ count = 3, bare = { 1, 2 }, missing = "", unsure = "1 2 4" },
 	{ count = 3, bare = { 1, 2 }, alike = true, missing = "4", unsure = "" },
+	{ count = 3, bare = { 1, 2 }, alike = true, unplaced = true, missing = "", unsure = "1 2 4" },
+	{ count = 3, bare = {}, unplaced = true, missing = "4", unsure = "" },
+	{ count = 3, bare = {}, unplaced = true, moved = 1, missing = "", unsure = "1 4" },
 	{ count = 3, bare = {}, unasked = true, missing = "", unsure = "1 2 3 4" },
 } do
 	local ws, twins, faces = root({}), {}, {}
 	local count = case.count
 	ws.IsDescendantOf = always
 	for i = count, 1, -1 do
-		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(if case.alike and i < 3 then 1 else i, 0, 0), Transparency = 0 }, {
+		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(if case.alike and i < 3 then 1 elseif case.moved == i then 9 else i, 0, 0), Transparency = 0 }, {
 			IsDescendantOf = always,
 			GetAttributes = function() return { Level = i, RBX_Own = 1 } end,
 			GetAttribute = function(_, name) return if name == "Level" then i else nil end,
@@ -1518,6 +1522,7 @@ for _, case in {
 			ambiguousSiblings = true,
 			edited = if bare then { "CFrame" } else nil,
 			matchProperties = if case.unasked then nil elseif bare then {} else place,
+			unplaced = case.unplaced,
 			includeSelf = false, held = { "Transparency", "@Level", "@Other" },
 		})
 	end

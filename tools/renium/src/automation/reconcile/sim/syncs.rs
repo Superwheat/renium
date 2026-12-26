@@ -781,6 +781,7 @@ impl Sides {
         args.target_settings_ids = pushed.iter().map(|(id, _)| id.clone()).collect();
         args.exact_target_ids = pushed.iter().all(|(_, op)| op.is_some());
         let paths = script_paths(&self.files);
+        let edits = pushed.iter().any(|(_, op)| op.is_some());
         for (id, op) in pushed {
             let sent = match op {
                 Some(_) => vec![id.clone()],
@@ -806,8 +807,15 @@ impl Sides {
                 }
                 if op.is_none() && !pushed.iter().any(|(id, op)| *id == sent && op.is_some()) {
                     args.changed_paths.extend(paths.get(&sent).cloned());
+                    // Beside edited values a push says nothing of a script
+                    // without values, whose last attribute then stays.
+                    let is_bare = wanted.source.is_some() && wanted.attributes.is_empty();
                     for side in &mut sides {
-                        side.nodes.insert(sent.clone(), wanted.clone());
+                        let mut node = wanted.clone();
+                        if let Some(held) = side.nodes.get(&sent).filter(|_| edits && is_bare) {
+                            node.attributes.clone_from(&held.attributes);
+                        }
+                        side.nodes.insert(sent.clone(), node);
                     }
                 }
             }
@@ -1153,9 +1161,9 @@ fn held_rows(
 }
 
 /// Whether the last sync knows the files as they are, whatever the order of a
-/// store's instances. Of a script that a push of named values made, it may lack
-/// the `UniqueId`, which such a push does not send, and any script may say that
-/// its source is in a file.
+/// store's instances. Of an instance that a push of named values made, it may
+/// lack the `UniqueId` and what only folders have, which such a push does not
+/// send, and any script may say that its source is in a file.
 fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
     for path in known.entries.keys().chain(files.entries.keys()) {
         let [known, files] = [known, files].map(|side| side.entries.get(path));
@@ -1173,8 +1181,10 @@ fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
             }
         }
         for (id, (_, row)) in &mut files {
-            if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key("UniqueId")) {
-                row.properties.remove("UniqueId");
+            for name in ["UniqueId", FOLDER_ONLY] {
+                if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key(name)) {
+                    row.properties.remove(name);
+                }
             }
         }
         if known != files {
@@ -1278,7 +1288,8 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
         &[
-            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 999023255, 1000019496, 1000025164,
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 999023255, 1000018722,
+            1000019496, 1000025164, 1022003934, 1032002767,
         ],
         run_sync_seed,
     );

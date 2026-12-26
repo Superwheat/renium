@@ -614,9 +614,11 @@ static void** importSlot(HMODULE importer, const char* name)
         if (!dll->OriginalFirstThunk)
             continue;
         auto* slot = reinterpret_cast<void**>(image + dll->FirstThunk);
+        const auto library = GetModuleHandleA(reinterpret_cast<const char*>(image + dll->Name));
         for (auto* entry = reinterpret_cast<const IMAGE_THUNK_DATA*>(image + dll->OriginalFirstThunk); entry->u1.AddressOfData; ++entry, ++slot)
-            if (!IMAGE_SNAP_BY_ORDINAL(entry->u1.Ordinal)
-                && !std::strcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(image + entry->u1.AddressOfData)->Name, name))
+            if (IMAGE_SNAP_BY_ORDINAL(entry->u1.Ordinal)
+                    ? *slot == reinterpret_cast<void*>(GetProcAddress(library, name))
+                    : !std::strcmp(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(image + entry->u1.AddressOfData)->Name, name))
                 return slot;
     }
     return nullptr;
