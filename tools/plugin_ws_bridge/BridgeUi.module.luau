@@ -2255,6 +2255,9 @@ function BridgeUi.create(plugin, bridgeInfo)
 						group = table.clone(row)
 						group.className = tostring(row.className or "Instance")
 						group.entries = {}
+						if row.inside then
+							group.changes = if skipScriptWork then row.counted else row.inside + 1
+						end
 						groups[key] = group
 						table.insert(groupOrder, group)
 					end
@@ -2269,11 +2272,20 @@ function BridgeUi.create(plugin, bridgeInfo)
 			end
 		end
 		local tree = buildReviewTree(summaryRows, groupOrder, helpers)
+		-- The new instances beyond those that a report has lines for come as numbers.
+		local unlisted, unlistedLines = params.unlisted, 0
+		if unlisted then
+			unlistedLines = unlisted.rows + if skipScriptWork then 0 else unlisted.scriptRows
+			local changes = if skipScriptWork then unlisted.counted else unlisted.changes + unlisted.scriptChanges
+			tree.effectiveCount += changes
+			tree.instanceCount += changes
+		end
 		if tree.effectiveCount <= threshold then
 			return { required = false }
 		end
 		if params.report == true then
 			local lines, more = BridgeReviewModel.lines(tree.roots, MOST_REVIEW_LINES)
+			more += unlistedLines
 			return {
 				required = true,
 				report = true,

@@ -972,7 +972,8 @@ impl<'a> Day<'a> {
             let document = SettingsBytecode::read_file(&self.root.join(store))?;
             for row in self.fileless(&document, store)? {
                 let instance = &document.instances[row];
-                marks.extend(self.folders_gone(&document, row));
+                let gone = self.folders_gone(&document, row).into_iter();
+                marks.extend(gone.map(|row| document.instances[row].name.clone()));
                 marks.insert(instance.name.clone());
                 let values = instance.attributes.values().filter_map(text);
                 marks.extend(values.map(str::to_string));
@@ -981,19 +982,17 @@ impl<'a> Day<'a> {
         Ok(marks)
     }
 
-    /// The names of what stands above such a script without its folder.
-    fn folders_gone(&self, document: &SettingsBytecode, row: usize) -> Vec<String> {
+    /// What stands above such a script without its folder.
+    fn folders_gone(&self, document: &SettingsBytecode, row: usize) -> Vec<usize> {
         let above = |row: &usize| document.instances[*row].parent_index;
-        let mut names = std::iter::successors(above(&row), above)
-            .map(|row| document.instances[row].name.clone())
-            .collect::<Vec<_>>();
-        names.reverse();
+        let mut rows = std::iter::successors(above(&row), above).collect::<Vec<_>>();
+        rows.reverse();
         let mut folder = self.root.join("src");
-        names.retain(|name| {
-            folder.push(name);
+        rows.retain(|row| {
+            folder.push(&document.instances[*row].name);
             !folder.is_dir()
         });
-        names
+        rows
     }
 
     fn fileless(&self, document: &SettingsBytecode, store: &Path) -> Result<HashSet<usize>> {
@@ -1016,6 +1015,18 @@ impl<'a> Day<'a> {
                 self.synced.remove(&name);
             }
             self.revived.insert(name);
+        }
+    }
+
+    /// A folder that moved goes with the last script it has: nothing says
+    /// that it stands empty.
+    fn note_emptied(&mut self, from: &Path, scripts: &[PathBuf]) {
+        for folder in from.ancestors().skip(1) {
+            let moved = self.moved.iter().any(|[_, to]| folder.starts_with(to));
+            let mut left = scripts.iter().filter(|script| !script.starts_with(from));
+            if moved && !left.any(|script| script.starts_with(folder)) {
+                self.leaving.extend(names_of(folder).pop());
+            }
         }
     }
 
@@ -1075,6 +1086,7 @@ impl<'a> Day<'a> {
                     return Ok("files: no script".into());
                 };
                 self.drop_row_marks(&script, true)?;
+                self.note_emptied(&script, &scripts);
                 fs::remove_file(self.root.join(&script))?;
                 format!("files: rm {}", script.display())
             }
@@ -1086,6 +1098,7 @@ impl<'a> Day<'a> {
                 let init = within.join("init.luau");
                 let of_folder = within != folder
                     && !self.root.join(&init).exists()
+                    && !other_form_stands(&self.root.join(&within))
                     && scripts.iter().any(|script| script.starts_with(&within))
                     && !(self.moved.iter()).any(|[_, to]| within.starts_with(to))
                     && !self.of_a_value(&within)?;
@@ -1136,6 +1149,7 @@ impl<'a> Day<'a> {
                 for folder in below.filter_map(Path::parent) {
                     self.leaving.extend(names_of(folder));
                 }
+                self.note_emptied(&from, &scripts);
                 let old = names_of(Path::new(from.file_name().unwrap()));
                 fs::create_dir_all(self.root.join(&into))?;
                 fs::rename(self.root.join(&from), self.root.join(&to))?;
@@ -1254,9 +1268,11 @@ impl<'a> Day<'a> {
             return Ok("files: the moves left no store".into());
         }
         let document = SettingsBytecode::read_file(store)?;
-        let fileless = self.fileless(&document, &self.scopes[service][0])?;
+        let mut gone = self.fileless(&document, &self.scopes[service][0])?;
+        let folders = (gone.iter()).flat_map(|row| self.folders_gone(&document, *row));
+        gone.extend(folders.collect::<Vec<_>>());
         let mut rows = (0..document.instances.len()).collect::<Vec<_>>();
-        rows.retain(|row| !fileless.contains(row));
+        rows.retain(|row| !gone.contains(row));
         let Some(row) = self.rng.pick(&rows[1..]) else {
             return Ok("files: empty store".into());
         };
@@ -1502,18 +1518,17 @@ impl<'a> Day<'a> {
             prefers = true;
         }
         log.push(format!("lon {:?}", configuration.resolution_preference));
+        let refused = |error: &anyhow::Error| Answer {
+            text: format!("{error:#}"),
+            held: true,
+            yields: [false; 2],
+            prefers: false,
+            live: true,
+            one: None,
+            lost: false,
+        };
         let mut setup = match self.start(configuration) {
-            Err(error) if self.refuses_a_move(&error) => {
-                return Ok(Answer {
-                    text: format!("{error:#}"),
-                    held: true,
-                    yields: [false; 2],
-                    prefers: false,
-                    live: true,
-                    one: None,
-                    lost: false,
-                });
-            }
+            Err(error) if self.refuses_a_move(&error) => return Ok(refused(&error)),
             setup => setup.context("lon")?,
         };
         if setup.error.is_some() && !setup.conflicts.is_empty() && self.rng.below(2) == 0 {
@@ -1540,7 +1555,10 @@ impl<'a> Day<'a> {
             self.arm();
             let mut configuration = writing_pair();
             configuration.decisions = decisions;
-            setup = self.start(configuration).context("lon --resolve")?;
+            setup = match self.start(configuration) {
+                Err(error) if self.refuses_a_move(&error) => return Ok(refused(&error)),
+                setup => setup.context("lon --resolve")?,
+            };
         }
         let held = setup.error.is_some();
         if held && setup.conflicts.is_empty() {
@@ -2000,8 +2018,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 15] = [
+    const FAILED: [u64; 16] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
+        996000210,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))

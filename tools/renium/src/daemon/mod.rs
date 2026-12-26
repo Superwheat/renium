@@ -1840,19 +1840,6 @@ mod notice_tests {
 
     #[test]
     fn a_reviewed_edit_sends_its_hold_notice_to_the_caller() {
-        // Binding a context selects it process-wide; keep this wire test isolated.
-        if std::env::var_os("RENIUM_TEST_REVIEWED_NOTICE").is_none() {
-            let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "daemon::notice_tests::a_reviewed_edit_sends_its_hold_notice_to_the_caller",
-                ])
-                .env("RENIUM_TEST_REVIEWED_NOTICE", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
         use crate::automation::authorization::signed_fixture_request;
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         use tungstenite::{Message, WebSocket, protocol::Role};

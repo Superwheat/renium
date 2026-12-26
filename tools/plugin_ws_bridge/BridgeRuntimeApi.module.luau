@@ -3027,6 +3027,17 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 	end
 
+	-- The character that `me`, `p2` or, as a test names its players, `Player2`
+	-- stands for where nothing in Workspace has that name.
+	local function characterOf(name: string)
+		local called = string.gsub(name, "^Player(%d)$", "p%1")
+		if called ~= "me" and not string.match(called, "^p%d$") then
+			return nil
+		end
+		local _, player = require(script.Parent.BridgePlayNames)(nil, { called })
+		return player and player.Character
+	end
+
 	-- What `pathText` names in the world, from Workspace unless it starts at
 	-- `game`. Of several the one nearest to `from`, or to the player's character
 	-- and else the camera, that is not in `passed`; and then how many there are.
@@ -3048,9 +3059,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			-- A test's only player keeps the name of their account.
-			if #matches == 0 and found[1] == workspace and name == "Player1" and #players:GetPlayers() == 1 then
-				matches = { players:GetPlayers()[1].Character }
+			if #matches == 0 and found[1] == workspace and not ordinal then
+				matches = { characterOf(name) }
 			end
 			if #matches == 0 then
 				return nil, ("Path segment '%s' not found under %s"):format(segments[index], found[1]:GetFullName())

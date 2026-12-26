@@ -28,8 +28,8 @@ use crate::cli::{
 use crate::daemon::daemon_control_request;
 use crate::editor::diff::{
     CreatedRows, EditorPropertyScope, EditorTargetChangeOptions, append_editor_instance_reconcile,
-    append_editor_target_changes, below_new_roots, editor_instance_descriptor_for_known_path,
-    editor_match_values, push_editor_instance_change,
+    append_editor_target_changes, below_new_roots, brought_by_import,
+    editor_instance_descriptor_for_known_path, editor_match_values, push_editor_instance_change,
 };
 use crate::editor::document::{
     EditorDocumentIndex, change_class, document_instance_index_by_settings_id,
@@ -46,7 +46,7 @@ use crate::editor::review::{
     EditorReviewOutcome, OutsideReferencePaths, ProtectedPlaceCache,
     apply_protected_writes_offline, editor_review_payload, is_externally_managed_editor_property,
     is_externally_managed_protected_write, is_user_facing_protected_write,
-    local_place_path_for_bridge, normalize_editor_bridge_value,
+    local_place_path_for_bridge, marked_folders, normalize_editor_bridge_value,
     protected_root_write_rows_with_live_values, protected_write_matches_previous,
     request_editor_push_review, request_editor_push_review_payload, request_protected_write_review,
     studio_pid_for_bridge,
@@ -764,6 +764,11 @@ pub(super) mod transaction_recovery_tests {
                     "{rows:?}"
                 );
             }
+            let generations = json!({"ok": true, "result": {
+                "generations": {"ReplicatedStorage": 7},
+                "hasPackageLinks": {"ReplicatedStorage": false},
+                "absentRoots": [[]],
+            }});
             let lacking = json!({"ok": true, "result": {"packages": [], "missing": [1, 2, 3, 4]}});
             for synced in [false, true] {
                 let mut answers = vec![
@@ -771,6 +776,7 @@ pub(super) mod transaction_recovery_tests {
                         "getLiveSourceBatch",
                         json!({"ok": true, "result": {"rows": []}}),
                     ),
+                    ("getEditorServiceChangeGenerations", generations.clone()),
                     ("getEditorMutationPackages", lacking.clone()),
                 ];
                 if synced {
@@ -828,6 +834,28 @@ pub(super) mod transaction_recovery_tests {
             let (changes, _) = collect_project_editor_changes(&args).unwrap();
             assert_eq!(!changes.partly_sent.is_empty(), in_part, "{ids:?}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reviewed_push_asks_for_nothing_in_a_root_that_studio_lacks() {
+        let generations = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": [["Crate"]],
+        }});
+        let refusal = json!({"ok": false, "error": "enough"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getEditorServiceChangeGenerations", generations),
+            ("requestEditorPushReview", refusal),
+        ]);
+        let (root, mut args) = edited_crate();
+        args.edited_values.clear();
+        args.exact_target_ids = false;
+        args.yes = false;
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        assert_eq!(peer.join().unwrap()[1]["changeCount"], 2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1903,10 +1931,10 @@ impl<'a> EditorTransaction<'a> {
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
             let lease = bridge.active_request_lease();
-            let begin_handle = scope.spawn(move || {
+            let begin_handle = scope.spawn(crate::studio::bridge::for_request(move || {
                 let _lease = bridge.inherit_request_lease(lease)?;
                 begin_editor_transaction(bridge, id, parameters)
-            });
+            }));
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
@@ -2824,6 +2852,7 @@ fn push_editor_changes_via(
     resolve_cli_push_paths(&mut args, &invocation_root)?;
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
     add_service_store_paths(&mut args)?;
+    add_stores_of_targets(&mut args)?;
     add_scripts_of_targets(&mut args)?;
     let mut parameters = push_request_parameters(&args, named_scripts);
     let disable = parameters["disableServiceReader"] == true;
@@ -2984,6 +3013,23 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
         }
         *asked = service.to_owned();
         args.changed_paths.extend(paths);
+    }
+    Ok(())
+}
+
+/// `-i ID` alone names the stores that have the instance.
+fn add_stores_of_targets(args: &mut PushEditorChangesArgs) -> Result<()> {
+    if args.target_settings_ids.is_empty() || !args.changed_paths.is_empty() {
+        return Ok(());
+    }
+    let targets = EditorPropertyFilter::from_args(args)?;
+    let source = absolutize_under(&args.project.project_root, &args.project.src_root);
+    for (key, store) in crate::project::structural::store_paths(&source)? {
+        let service = key.split('/').next().unwrap_or(&key);
+        let rows = SettingsBytecode::read_structure_file(&store)?.instances;
+        if (rows.iter()).any(|row| targets.includes_instance_in(service, &row.settings_id)) {
+            args.changed_paths.push(store);
+        }
     }
     Ok(())
 }
@@ -3173,7 +3219,8 @@ fn sends_an_edit(args: &PushEditorChangesArgs) -> bool {
 /// Whether the last sync had one of the instances `ids` in the stores that
 /// the push of an edit names: one side then moved, renamed or removed it.
 fn synced_before(args: &PushEditorChangesArgs, ids: &[String]) -> Result<bool> {
-    let last = (args.pair_state.as_ref()).filter(|_| sends_an_edit(args) && !ids.is_empty());
+    let edits = sends_an_edit(args) || !args.edited_values.is_empty();
+    let last = (args.pair_state.as_ref()).filter(|_| edits && !ids.is_empty());
     let files = last.and_then(|last| crate::automation::reconcile::last_synced_files(&last.state));
     let root = &args.project.project_root;
     let mut stores = (args.changed_paths.iter()).filter_map(|path| {
@@ -3405,15 +3452,26 @@ where
     let started = Instant::now();
     // Filters and interactive review require the complete edit plan. Native
     // replacement selection is internal, never inferred from a partial edit.
-    if (!args.no_review && !args.yes && !global_yes())
-        || files_to_studio_filter_rules(&args.project.project_root)?.is_some()
-    {
-        read_imported_documents_whole(&args, &mut prepared_documents)?;
-        prepared_documents.created = Arc::default();
+    let filtered = files_to_studio_filter_rules(&args.project.project_root)?.is_some();
+    let complete = filtered || !args.no_review && !args.yes && !global_yes();
+    // A report counts what comes in a new instance.
+    let counted = !filtered && args.review_report && bridge.counts_created();
+    let replaced = match (complete, counted) {
+        (true, false) => std::mem::take(&mut prepared_documents.native_services),
+        (true, true) => std::mem::take(&mut prepared_documents.replaced_services),
+        (false, _) => HashSet::new(),
+    };
+    (prepared_documents.native_services).retain(|service| !replaced.contains(service));
+    let mut created = Arc::default();
+    if complete && !counted || !args.edited_values.is_empty() {
+        created = std::mem::take(&mut prepared_documents.created);
     }
-    if !args.edited_values.is_empty() {
-        prepared_documents.created = Arc::default();
-    }
+    read_documents_whole(
+        &args,
+        &mut prepared_documents.documents,
+        &replaced,
+        &created,
+    )?;
     let no_selection = args.changed_paths.is_empty()
         && args.changed_paths_files.is_empty()
         && args.target_settings_ids.is_empty()
@@ -5690,6 +5748,10 @@ fn push_with_reader_platform(
         None => select_editor_binary_import(&args, changes, missing, bridge),
     };
     let unreviewed = args.no_review || args.yes || global_yes();
+    let stores_root = match projection.filter(|stage| stage.is_temporary()) {
+        Some(projection) => projection.root().to_path_buf(),
+        None => absolutize_under(&args.project.project_root, &args.project.src_root),
+    };
     // The plugin of an older Renium finds the instances itself as it applies
     // the push, and tells only of new ones right below a service.
     let looks_up = bridge.takes_many_at_once();
@@ -5698,12 +5760,12 @@ fn push_with_reader_platform(
             crate::automation::reconcile::last_synced_store(&last.state, service)
         })?;
     }
-    let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
+    let selected = (args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
     if let Some(selection) = &selected {
         let makes = selection.as_ref().map(BinaryImportSelection::makes);
-        tell_of_created(&mut changes, |_, segments, ordinals| {
+        tell_of_created(&mut changes, &stores_root, |_, segments, ordinals| {
             (makes.as_ref()).is_some_and(|makes| makes(segments, ordinals))
         })?;
     }
@@ -5748,25 +5810,25 @@ fn push_with_reader_platform(
         })?
     };
     log_timing("native editor package ownership", phase_started);
-    let phase_started = Instant::now();
-    let mut review_payload = (!unreviewed
+    if !unreviewed {
+        changes.marked_folders = marked_folders(&changes, &stores_root)?;
+    }
+    let mut review_due = !unreviewed
         && (!changes.instance_changes.is_empty()
             || !changes.source_changes.is_empty()
             || !changes.property_changes.is_empty()
-            || !changes.bulk_property_patches.is_empty()))
-    .then(|| {
-        (
-            editor_review_payload(&changes),
+            || !changes.bulk_property_patches.is_empty());
+    let review_payload = |panel| {
+        let phase_started = Instant::now();
+        let payload = (
+            editor_review_payload(&changes, panel),
             skipped_editor_summary(&changes),
-        )
-    });
-    let review_payload_present = review_payload.is_some();
-    log_timing("native editor review payload", phase_started);
+        );
+        log_timing("native editor review payload", phase_started);
+        payload
+    };
     let reviews_shown = std::cell::Cell::new(0);
-    let mut review = |report| -> Result<Option<Map<String, Value>>> {
-        let Some((payload, skipped)) = review_payload.take() else {
-            return Ok(None);
-        };
+    let review = |(payload, skipped), report| -> Result<Option<Map<String, Value>>> {
         let (outcome, shown) = request_editor_push_review_payload(
             bridge,
             payload,
@@ -5781,15 +5843,20 @@ fn push_with_reader_platform(
         })
     };
     // A review can return immediately when its outcome cannot depend on the reader.
-    if (args.slow_import
-        || (prepared_binary_import.is_none()
-            && (!windows_reader || crate::studio::native::import::service_reader_disabled(&args)))
-        || (review_payload_present && individual_writes_fit_before_build(&changes)))
-        && let Some(summary) = review(args.review_report)?
+    if review_due
+        && (args.slow_import
+            || (prepared_binary_import.is_none()
+                && (!windows_reader
+                    || crate::studio::native::import::service_reader_disabled(&args)))
+            || individual_writes_fit_before_build(&changes))
     {
-        return Ok(summary);
+        review_due = false;
+        if let Some(summary) = review(review_payload(!args.review_report), args.review_report)? {
+            return Ok(summary);
+        }
     }
     let selected = selected.filter(|_| missing.len() == made && packages.is_empty());
+    let mut selected_after_review = 0;
     let mut selection = if let Some(selection) = selected {
         selection
     } else {
@@ -5803,9 +5870,9 @@ fn push_with_reader_platform(
                 })
             });
         }
+        selected_after_review = reviews_shown.get();
         select(&changes, Some(&importable))?
     };
-    let selected_after_review = reviews_shown.get();
     let fallback = prepared_binary_import
         .as_ref()
         .and_then(|import| import.fallback_reason.as_ref())
@@ -5814,8 +5881,12 @@ fn push_with_reader_platform(
                 .as_ref()
                 .and_then(|plan| plan.fallback_reason.as_ref())
         });
-    if !matches!(fallback, Some(ServiceReaderFallback::DiscoveryFailed(_)))
-        && let Some(summary) = review(args.review_report)?
+    // Whether Studio has to restart for it, and so asks itself, is not known yet.
+    let undecided = matches!(fallback, Some(ServiceReaderFallback::DiscoveryFailed(_)));
+    let mut due = review_due.then(|| review_payload(undecided || !args.review_report));
+    if !undecided
+        && let Some(payload) = due.take()
+        && let Some(summary) = review(payload, args.review_report)?
     {
         return Ok(summary);
     }
@@ -5832,29 +5903,12 @@ fn push_with_reader_platform(
     } else {
         build_native_import(&args, &changes, bridge, selection)?
     };
-    let stores_root = match projection.filter(|stage| stage.is_temporary()) {
-        Some(projection) => projection.root().to_path_buf(),
-        None => absolutize_under(&args.project.project_root, &args.project.src_root),
-    };
-    let supplemental = supplemental_documents(&changes, binary_import.as_mut(), &stores_root)?;
-    changes.native_property_documents.extend(supplemental);
-    materialize_native_property_changes(
+    keep_beside_import(
         &mut changes,
-        binary_import.as_ref(),
-        &args.project.project_root,
-        &stores_root,
+        binary_import.as_mut(),
+        (&args.project.project_root, &stores_root),
+        &missing,
     )?;
-    if let Some(import) = &mut binary_import {
-        changes.places.name_import(import);
-    }
-    tell_of_created(&mut changes, |service, segments, ordinals| {
-        (binary_import.as_ref())
-            .is_some_and(|import| import.imports_path(service, segments, ordinals))
-    })?;
-    for store in std::mem::take(&mut changes.created.stores) {
-        rayon::spawn(move || drop(store));
-    }
-    changes.load_created(&missing, binary_import.as_ref());
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
     dependent_rows_last(&mut changes.property_changes);
     if global_log_enabled(5) {
@@ -5898,7 +5952,9 @@ fn push_with_reader_platform(
         !args.no_review && local_place.is_some(),
         || !pending_before.is_empty(),
     )?;
-    if let Some(summary) = review(args.review_report && !requires_offline)? {
+    if let Some(payload) = due
+        && let Some(summary) = review(payload, args.review_report && !requires_offline)?
+    {
         return Ok(summary);
     }
     let needs_approval = !unreviewed;
@@ -7236,6 +7292,7 @@ fn fetch_live_editor_sources(
         batches.push(&indexes[batch_start..]);
     }
     let request_lease = bridge.active_request_lease();
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
     let workers = bridge.channel_count().clamp(1, batches.len().max(1));
     let fetched = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -7245,6 +7302,7 @@ fn fetch_live_editor_sources(
             batches
                 .par_iter()
                 .map(|batch| {
+                    let _request = request.enter();
                     let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     fetch_live_source_batch(bridge, changes, batch, transaction_id)
                 })
@@ -8529,7 +8587,8 @@ fn finish_editor_change_collection(
             }
             let created = Arc::clone(&changes.created.ids);
             let created = created.get(&service).filter(|_| !deferred);
-            let untold = created.map(|created| below_new_roots(document, created));
+            let untold =
+                created.map(|created| below_new_roots(document, |id| created.contains(id)));
             let untold = untold.unwrap_or_default();
             append_editor_target_changes(
                 &mut changes,
@@ -8555,6 +8614,7 @@ fn finish_editor_change_collection(
                 changes.created.stores.push(CreatedStore {
                     service,
                     document: Arc::clone(document),
+                    below: untold.clone(),
                     untold,
                 });
             }
@@ -8645,27 +8705,32 @@ pub(crate) fn read_whole_for_edit(
     Ok(())
 }
 
-fn store_bytes(stores_root: &Path, service: &str) -> Result<Vec<u8>> {
+pub(super) fn store_bytes(stores_root: &Path, service: &str) -> Result<Vec<u8>> {
     let path = service_settings_path(&stores_root.join(service));
     std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
 }
 
-/// A push that hands its services to no binary import reads the documents
-/// an import would have carried whole: those left the instances the import
-/// takes from the store file in that file. A document of any other service
-/// that holds unread instances was compared by the instances that differ,
-/// and the others are the ones Studio holds.
-fn read_imported_documents_whole(
+/// Reads the documents of the services that are `replaced` without an import,
+/// and those that left the `created` instances, each to be told of, in the
+/// store file. A document of any other service that holds unread instances was
+/// compared by the instances that differ, and the others are the ones Studio
+/// holds.
+fn read_documents_whole(
     args: &PushEditorChangesArgs,
-    prepared: &mut PreparedEditorDocuments,
+    documents: &mut HashMap<String, Arc<SettingsBytecode>>,
+    replaced: &HashSet<String>,
+    created: &HashMap<String, HashSet<String>>,
 ) -> Result<()> {
+    if replaced.is_empty() && created.is_empty() {
+        return Ok(());
+    }
     let _span = crate::app::profile::span("imported documents read whole");
     let (_, src_root) = editor_project_roots(args)?;
-    let imported = std::mem::take(&mut prepared.native_services);
-    for (service, document) in &mut prepared.documents {
-        if imported.contains(service)
-            && crate::settings::equivalence::holds_unread_instances(document)
-        {
+    for (service, document) in documents {
+        let created = created.get(service);
+        if crate::settings::equivalence::unread_ids(document).any(|id| {
+            replaced.contains(service) || created.is_some_and(|created| created.contains(id))
+        }) {
             crate::settings::equivalence::read_unread_instances(
                 Arc::make_mut(document),
                 &store_bytes(&src_root, service)?,
@@ -8714,10 +8779,89 @@ fn supplemental_documents(
         .collect()
 }
 
+/// Makes of `changes` what a push sends beside its `import`, where Studio
+/// lacks what is `missing`.
+pub(crate) fn keep_beside_import(
+    changes: &mut EditorChangeSet,
+    mut import: Option<&mut EditorBinaryImport>,
+    (project_root, stores_root): (&Path, &Path),
+    missing: &HashSet<(Vec<String>, Vec<usize>)>,
+) -> Result<()> {
+    read_created(changes, import.as_deref_mut(), stores_root)?;
+    let supplemental = supplemental_documents(changes, import.as_deref_mut(), stores_root)?;
+    changes.native_property_documents.extend(supplemental);
+    materialize_native_property_changes(changes, import.as_deref(), project_root, stores_root)?;
+    if let Some(import) = import.as_deref_mut() {
+        changes.places.name_import(import);
+    }
+    tell_of_created(changes, stores_root, |service, segments, ordinals| {
+        (import.as_deref()).is_some_and(|import| import.imports_path(service, segments, ordinals))
+    })?;
+    for store in std::mem::take(&mut changes.created.stores) {
+        rayon::spawn(move || drop(store));
+    }
+    changes.load_created(missing, import.as_deref());
+    Ok(())
+}
+
+/// Reads what a push sends of the new instances whose values were left in
+/// their store files: all of those the `import` does not bring, and of the
+/// others what it leaves to set afterwards.
+fn read_created(
+    changes: &mut EditorChangeSet,
+    mut import: Option<&mut EditorBinaryImport>,
+    stores_root: &Path,
+) -> Result<()> {
+    let ids = Arc::clone(&changes.created.ids);
+    for CreatedStore {
+        service, document, ..
+    } in &mut changes.created.stores
+    {
+        let created = &ids[service];
+        if !crate::settings::equivalence::unread_ids(document).any(|id| created.contains(id)) {
+            continue;
+        }
+        let import = import.as_deref_mut();
+        let kept = import.and_then(|import| {
+            let brought = brought_by_import(document, service, import);
+            Some((brought, import.kept_rows.remove(service)?))
+        });
+        let made = |row: &usize| {
+            created.contains(&document.instances[*row].settings_id)
+                && !(kept.as_ref()).is_some_and(|(brought, _)| brought[*row])
+        };
+        let made = (0..document.instances.len()).filter(made).collect();
+        read_left_rows(document, made, (stores_root, service))?;
+        if let Some((_, kept)) = kept {
+            *document = Arc::new(kept.materialize(document)?);
+        }
+    }
+    Ok(())
+}
+
+/// Reads those of the instances at `rows` that `document` left in the store
+/// file of its service.
+fn read_left_rows(
+    document: &mut Arc<SettingsBytecode>,
+    mut rows: Vec<usize>,
+    (stores_root, service): (&Path, &str),
+) -> Result<()> {
+    rows.retain(|row| {
+        crate::settings::held::stands_unchanged(&document.instances[*row].properties)
+    });
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_unstable();
+    let store = store_bytes(stores_root, service)?;
+    crate::settings::equivalence::read_rows(Arc::make_mut(document), &store, &rows)
+}
+
 /// Tells of the new instances below those that `is_brought` by no import, which
 /// Studio makes one by one.
-fn tell_of_created(
+pub(crate) fn tell_of_created(
     changes: &mut EditorChangeSet,
+    stores_root: &Path,
     is_brought: impl Fn(&str, &[String], &[usize]) -> bool,
 ) -> Result<()> {
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
@@ -8726,6 +8870,7 @@ fn tell_of_created(
         service,
         document,
         untold,
+        ..
     } in &mut stores
     {
         let brought = (changes.instance_changes.iter())
@@ -8751,6 +8896,8 @@ fn tell_of_created(
                 );
             }
         }
+        read_left_rows(document, below.clone(), (stores_root, service))?;
+        let rows = &document.instances;
         let ids = below.iter().map(|&row| rows[row].settings_id.clone());
         let filter = EditorPropertyFilter {
             service_settings_ids: [(service.clone(), ids.collect())].into(),
@@ -8883,8 +9030,7 @@ fn collect_settings_file_change(
 #[cfg(test)]
 pub(crate) fn collect_prepared_editor_changes(
     args: &PushEditorChangesArgs,
-    documents: HashMap<String, Arc<SettingsBytecode>>,
-    native_services: HashSet<String>,
+    mut prepared: PreparedEditorDocuments,
 ) -> Result<EditorChangeSet> {
     let (project_root, src_root) = editor_project_roots(args)?;
     collect_editor_changes_with_link_enforcement_and_documents(
@@ -8892,11 +9038,7 @@ pub(crate) fn collect_prepared_editor_changes(
         &project_root,
         &src_root,
         &LinkEnforcement::default(),
-        &mut PreparedEditorDocuments {
-            documents,
-            native_services,
-            ..PreparedEditorDocuments::default()
-        },
+        &mut prepared,
     )
 }
 
@@ -11796,6 +11938,7 @@ mod saved_field_review_tests {
         EditorBulkPropertyPatch,
     };
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+    use crate::tests::support::{settings_document, settings_instance};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
     use tungstenite::{Message, WebSocket, protocol::Role};
@@ -12054,6 +12197,12 @@ mod saved_field_review_tests {
         };
         let expected_settings =
             crate::settings::bytecode::encode_settings_bytecode(&document).unwrap();
+        let new = (0..40).map(|i| settings_instance(format!("new{i}"), "New", "Part", Some(0)));
+        let new_parts = settings_document(
+            std::iter::once(settings_instance("root", service, service, None))
+                .chain(new)
+                .collect(),
+        );
         let changes = EditorChangeSet {
             settings_writes: vec![EditorSettingsWrite {
                 expected_hash: settings_file_hash(&settings_path).unwrap(),
@@ -12069,6 +12218,7 @@ mod saved_field_review_tests {
                 instances: Vec::new(),
                 preserve_instances: Vec::new(),
             }],
+            native_property_documents: [(service.into(), Arc::new(new_parts))].into(),
             ..Default::default()
         };
         let result = push_with_root_availability(
@@ -12138,6 +12288,9 @@ mod saved_field_review_tests {
             .unwrap();
         assert!(review < panel);
         assert_eq!(calls[review]["params"]["report"], false);
+        let shown = calls[review]["params"]["rows"].as_array().unwrap();
+        let new = (shown.iter()).filter(|row| row["entries"][0]["kind"] == "instanceAdd");
+        assert_eq!(new.count(), 40, "Studio shows every new instance");
         assert_eq!(
             calls[panel]["params"]["rows"].as_array().unwrap().len(),
             count + 1
@@ -12580,6 +12733,52 @@ mod saved_field_review_tests {
                 ),
                 None => assert!(result.get("importOptionWarning").is_none()),
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_push_of_ids_alone_names_their_stores_and_scripts() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = project_with_threshold_zero("push-ids-alone");
+        let src = root.join("src");
+        for service in ["ReplicatedStorage", "ServerStorage", "Workspace"] {
+            let store = service_settings_path(&src.join(service));
+            fs::create_dir_all(store.parent().unwrap()).unwrap();
+            let mut rows = vec![settings_instance("0", service, service, None)];
+            if service != "Workspace" {
+                rows.push(settings_instance("7", "Kit", "Folder", Some(0)));
+                rows.push(settings_instance("8", "Main", "ModuleScript", Some(1)));
+                fs::create_dir_all(src.join(service).join("Kit")).unwrap();
+                fs::write(src.join(service).join("Kit/Main.luau"), "return 1").unwrap();
+            }
+            settings_document(rows).write_file(&store).unwrap();
+        }
+        for (id, services) in [
+            ("7", &["ReplicatedStorage", "ServerStorage"][..]),
+            ("ServerStorage/7", &["ServerStorage"]),
+            ("9", &[]),
+        ] {
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.target_settings_ids = vec![id.into()];
+            let mut named = BTreeSet::new();
+            push_editor_changes_via(args, |_, _, params, _| {
+                let paths = params["changedPaths"].as_array().unwrap().iter();
+                named.extend(paths.map(|path| PathBuf::from(path.as_str().unwrap())));
+                Ok(json!({"unchanged": true}))
+            })
+            .unwrap();
+            let files = services.iter().flat_map(|service| {
+                let folder = src.join(service);
+                [service_settings_path(&folder), folder.join("Kit/Main.luau")]
+            });
+            assert_eq!(named, files.collect(), "{id}");
         }
         fs::remove_dir_all(root).unwrap();
     }

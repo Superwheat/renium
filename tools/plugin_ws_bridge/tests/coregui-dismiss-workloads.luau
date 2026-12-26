@@ -132,6 +132,9 @@ Fake.__newindex = function(instance, key, value)
 		end
 	end
 end
+function Fake:GetPivot()
+	return self.CFrame
+end
 function Fake:IsA(className)
 	local current = self.ClassName
 	while current ~= nil do
@@ -3087,14 +3090,16 @@ message = failure({ clickPath("Workspace.Props") })
 assert(message == "Workspace.Props is not a BasePart, Model or GUI element", message)
 message = failure({ clickPath("workspace.Gone") })
 assert(message == "Path segment 'Gone' not found under Workspace", message)
+for _, x in { 900, 610, 60 } do
+	part("Coin", workspace, x, 300, 20, 20)
+end
+workspace.CurrentCamera.CFrame = CFrame.new(620, 300, 0)
+assert(api.resolveWorldInstance("Workspace.Coin").Position.X == 610, "of alike siblings the nearest is meant")
+assert(api.resolveWorldInstance("Workspace.Coin[3]").Position.X == 60)
 
 local coins = new("Folder", workspace, { Name = "Coins" })
 for _, x in { 40, 5, -20 } do
-	local coin = new("Part", coins, { Name = "Coin" })
-	new("Decal", coin, { Name = if x == 5 then "Star" else "Face" })
-	rawset(coin, "GetPivot", function()
-		return roblox.CFrame.new(x, 0, 0)
-	end)
+	new("Decal", part("Coin", coins, x, 0, 20, 20), { Name = if x == 5 then "Star" else "Face" })
 end
 local near = roblox.Vector3.new(30, 0, 0)
 local first, _, several = api.resolveWorldInstance("Workspace.Coins.Coin", near)

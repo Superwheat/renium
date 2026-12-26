@@ -66,7 +66,7 @@ pub use projection::{
 };
 pub(crate) use projection::{
     files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    projection_source_owner_paths, rewrite_staged_stores,
+    projection_source_owner_paths, rewrite_staged_stores, services_of_more_files,
 };
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,
@@ -4591,6 +4591,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&path)?, r#"{"studioAudioMode":"mute"}"#);
         assert_eq!(read(), path);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_alone_in_its_folder_has_no_more_files() -> Result<()> {
+        let mount = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]"#;
+        let nested =
+            r#""mounts":[{"source":"src/ServerStorage/Kit","target":"ReplicatedStorage.Kit"}]"#;
+        let tree = r#""tree":{"ReplicatedStorage":{"Lib":{"$path":"lib"}}}"#;
+        let swapped = r#""tree":{"ReplicatedStorage":{"$path":"src/ServerStorage"}}"#;
+        let given = r#""tree":{"Lighting":{"$properties":{"ClockTime":3}}}"#;
+        let rule = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"syncRules":[{"pattern":"**/*.txt","suffix":".txt","use":"txt"}]"#;
+        let filter = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"filters":[{"action":"ignore","class":"Part"}]"#;
+        let rows = [
+            (r#""tree":{}"#, "", ""),
+            (mount, "", "ReplicatedStorage"),
+            (nested, "", "ReplicatedStorage ServerStorage"),
+            (tree, "", "ReplicatedStorage"),
+            (swapped, "", "ReplicatedStorage ServerStorage"),
+            (given, "", "Lighting"),
+            (
+                mount,
+                "ServerStorage/A.meta.json",
+                "ReplicatedStorage ServerStorage",
+            ),
+            (r#""tree":{}"#, "ServerStorage.meta.json", "ServerStorage"),
+            (mount, "ServerStorage/Note.txt", "ReplicatedStorage"),
+            (
+                rule,
+                "ServerStorage/Note.txt",
+                "ReplicatedStorage ServerStorage",
+            ),
+            (rule, "Lighting.txt", "Lighting ReplicatedStorage"),
+            (filter, "", "Lighting ReplicatedStorage ServerStorage"),
+        ];
+        let services = ["Lighting", "ReplicatedStorage", "ServerStorage"].map(String::from);
+        for (project, file, more) in rows {
+            let root = crate::tests::support::temp_dir("more-files");
+            for folder in ["lib", "src/ServerStorage/Kit"] {
+                fs::create_dir_all(root.join(folder))?;
+            }
+            fs::write(
+                root.join(PROJECT_FILE_NAME),
+                format!(r#"{{"schemaVersion":1,"sourceRoot":"src",{project}}}"#),
+            )?;
+            if !file.is_empty() {
+                fs::write(root.join("src").join(file), "{}")?;
+            }
+            let loaded = load_project(None, Some(&root))?;
+            let found = services_of_more_files(&loaded, &BTreeSet::from(services.clone()))?;
+            assert_eq!(Vec::from_iter(found).join(" "), more, "{project} {file}");
+            let _ = fs::remove_dir_all(&root);
+        }
         Ok(())
     }
 

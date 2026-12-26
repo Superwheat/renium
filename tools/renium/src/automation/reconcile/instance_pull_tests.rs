@@ -1001,3 +1001,80 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
 fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
     captured_with(studio, id, &schemas())
 }
+
+#[test]
+fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
+    use super::instance_pull::stage_instance_stores;
+    use clap::Parser;
+    let mount = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]"#;
+    let tree = r#""tree":{"ReplicatedStorage":{"Lib":{"$path":"lib"}},"Lighting":{"$properties":{"ClockTime":3}}}"#;
+    let [kit, own] = ["lib/Kit.luau", "src/ReplicatedStorage/Own.luau"];
+    let [script, store] = ["src/ServerStorage/F.luau", "instances/ServerStorage.renium"];
+    let [held, moved] = [0.0, 0.5].map(|transparency| {
+        encoded(&settings_document(vec![
+            row("ss", "ServerStorage", "ServerStorage", None, json!({})),
+            row("f", "F", "ModuleScript", Some(0), json!({})),
+            row(
+                "p",
+                "P",
+                "Part",
+                Some(0),
+                json!({"Transparency": transparency}),
+            ),
+        ]))
+    });
+    for mapping in [mount, tree] {
+        let root = crate::tests::support::temp_dir("beside-mapped");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let write = |path: &str, bytes: &[u8]| -> Result<()> {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().context("a file has a folder")?)?;
+            Ok(fs::write(path, bytes)?)
+        };
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src",{mapping}}}"#);
+        write("renium.project.jsonc", project.as_bytes())?;
+        write(store, &held)?;
+        for path in [kit, own, script] {
+            write(path, b"return 0")?;
+        }
+        let mut args = crate::cli::PullArgs::try_parse_from(["pull"])?;
+        (args.project_root, args.src_dir) = (root.clone(), "src".into());
+        let mut stage =
+            ExportProjectStage::create(&root, &args.src_dir, &["ReplicatedStorage".into()])?;
+        for path in [
+            "ReplicatedStorage/Lib/Kit.luau",
+            "ReplicatedStorage/Own.luau",
+        ] {
+            let captured = stage.import_project_root.join(path);
+            assert!(captured.is_file(), "{}", captured.display());
+            fs::write(captured, "return 1")?;
+        }
+        let touched = |path: &str, now: &[u8]| TouchedStore {
+            service: "ServerStorage".into(),
+            path: path.into(),
+            now: now.into(),
+            restructured: None,
+        };
+        let written = [touched(script, b"return 1"), touched(store, &moved)];
+        let paths = written.iter().map(|file| file.path.clone());
+        let files = capture_snapshot(&root, &paths.collect::<Vec<_>>())?;
+        stage_instance_stores(&args, &files, &written, &mut stage)?;
+        stage.finish_projection(false)?;
+        stage.publish(&root, false)?;
+        for path in [kit, own, script] {
+            assert_eq!(
+                fs::read_to_string(root.join(path))?,
+                "return 1",
+                "{mapping} {path}"
+            );
+        }
+        assert_eq!(fs::read(root.join(store))?, moved, "{mapping}");
+        assert_eq!(
+            fs::read(root.join("renium.project.jsonc"))?,
+            project.as_bytes()
+        );
+    }
+    Ok(())
+}

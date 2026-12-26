@@ -228,8 +228,8 @@ pub(crate) fn discard_directory(path: &Path) {
 /// this before it exits: exiting stops the background threads, and a tree
 /// they had not finished deleting would stay on disk.
 pub(crate) fn wait_for_discards() {
-    let pending = std::mem::take(&mut *PENDING_DISCARDS.lock_recover());
-    for handle in pending {
+    // Another caller waits here until the deletions this one took have ended.
+    for handle in PENDING_DISCARDS.lock_recover().drain(..) {
         let _ = handle.join();
     }
 }
@@ -611,7 +611,10 @@ pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<
     retry_while_denied(20, act)
 }
 
-fn retry_while_denied<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_while_denied<T>(
+    tries: u32,
+    mut act: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut attempt = 0;
     loop {
         match act() {

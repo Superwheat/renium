@@ -716,7 +716,7 @@ pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> 
     } = prepared(check, &ran, open, cwd)?;
     check.save(&root)?;
     let mut text = format!(
-        "{}: kept ({}). Next time: [\"ps\"],[\"do\",\"{}\"]",
+        "{}: kept ({}). Next time: ps, then do {}",
         check.name,
         counted(check.steps.len(), "step"),
         check.name

@@ -184,7 +184,10 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         })
     });
     let retain = &params["retainPushProof"];
-    let retained = (!retain.is_null() && !differs(retain)).then(|| retain.clone());
+    let retained = match params["keepCachedProof"] == true {
+        true => Some(json!({"test": true})),
+        false => (!retain.is_null() && !differs(retain)).then(|| retain.clone()),
+    };
     let mut reply = json!({
         "pushProofMatches": matches, "pushProofScope": scope,
         "retainedPushProof": retained, "retainedPushProofLocal": true,
@@ -452,6 +455,7 @@ fn summary(verified: bool) -> Map<String, Value> {
 #[test]
 fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     use crate::snapshot::export::file_publish_state;
+    use crate::tests::support::{settings_document, settings_instance};
     let fixture = Fixture::new()?;
     let context = &fixture.context;
     let bridge = fixture.bridge.as_ref().unwrap();
@@ -520,6 +524,38 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         synced()?.hashes[&file],
         crate::system::files::sha256_hex(b"new")
     );
+    // What both sides held of a script that Studio has otherwise moves with it.
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let file_of = |[service, name]: [&str; 2]| format!("src/{service}/{name}.luau").into();
+    let project = |script: [&str; 2], text: &str| -> Result<ProjectSnapshot> {
+        let mut entries = BTreeMap::from([(file_of(script), text.as_bytes().to_vec())]);
+        for service in services {
+            let mut rows = vec![settings_instance("root", service, service, None)];
+            let row = settings_instance("one", script[1], "ModuleScript", Some(0));
+            rows.extend((script[0] == service).then_some(row));
+            let store = encode_settings_bytecode(&settings_document(rows))?;
+            let path = PathBuf::from(format!("instances/{service}.renium"));
+            crate::system::files::atomic_write_file(&root.join(&path), &store)?;
+            entries.insert(path, store);
+        }
+        let entries = entries.into_iter();
+        let entries = entries.map(|(path, held)| (path, SnapshotEntry::File(held)));
+        Ok(ProjectSnapshot {
+            entries: entries.collect(),
+        })
+    };
+    let all: [PathBuf; 2] = ["src".into(), "instances".into()];
+    let was = [services[0], "Shared"];
+    for is in [[services[0], "Renamed"], [services[1], "Shared"]] {
+        remember_pushed(context, bridge, &all, &project(was, "held")?)?;
+        let unsent = [file_of(is)];
+        let moved = project(is, "files")?;
+        remember_sent(context, bridge, (&all, &unsent), &moved, &BTreeMap::new())?;
+        let hashes = synced()?.hashes;
+        let held = crate::system::files::sha256_hex(b"held");
+        assert_eq!(hashes.get(&unsent[0]), Some(&held), "{is:?}");
+        assert!(!hashes.contains_key(&file_of(was)), "{is:?}");
+    }
     Ok(())
 }
 
@@ -2127,7 +2163,17 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
-        coordinator.hold_last_sync(context, &setup.key, bridge, true)?;
+        let mut stop = || {
+            let stop = json!({"stop": true, "keepCachedProof": true});
+            bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                stop,
+                BridgeTarget::Edit,
+                "push-fixture",
+                None,
+            )
+        };
+        coordinator.hold_last_sync(context, &setup.key, bridge, Some(&mut stop))?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
             .is_some_and(|kept| kept.project == started.files);
@@ -4976,6 +5022,84 @@ fn a_push_by_id_sends_the_chosen_instance_alone() -> Result<()> {
     Ok(())
 }
 
+/// An instance that the files alone moved or renamed goes to its new place, and
+/// nothing is made there beside the one Studio has.
+#[test]
+fn a_push_by_id_moves_what_the_files_moved() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let held = |prefix: &str, holder: usize, name: &str, other: &str| {
+        let id = |id: &str| format!("{prefix}{id}");
+        let service = "ReplicatedStorage";
+        let mut rows = vec![
+            settings_instance("root", service, service, None),
+            settings_instance(id("from"), "From", "Folder", Some(0)),
+            settings_instance(id("to"), "To", "Folder", Some(0)),
+            settings_instance(id("other"), "Other", "StringValue", Some(0)),
+            settings_instance(id("door"), name, "Folder", Some(holder)),
+            settings_instance(id("lock"), "Lock", "Folder", Some(4)),
+        ];
+        rows[3].properties.insert("Value".into(), json!(other));
+        encode_settings_bytecode(&settings_document(rows))
+    };
+    let cases = [(2, "Door", ""), (1, "Gate", ""), (2, "Gate", "")];
+    let edits = [(2, "Door", "Parent"), (1, "Gate", "Name")];
+    for (holder, name, edited) in cases.into_iter().chain(edits) {
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let scopes = [PathBuf::from("instances")];
+        let write =
+            |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
+        write(held("", 1, "Door", "o")?)?;
+        let last = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &last)?;
+        let mut there = last;
+        let bytes = SnapshotEntry::File(held("live-", 1, "Door", "o")?);
+        there.entries.insert(store.clone(), bytes);
+        replace_capture(there);
+        write(held("", holder, name, "work")?)?;
+        let mut args = fixture.push_args();
+        (args.yes, args.replace_studio) = (true, false);
+        args.target_settings_ids = vec!["door".into()];
+        args.changed_paths = vec![root.join(&store)];
+        if !edited.is_empty() {
+            // A command again that already gave the files what it gives.
+            args.exact_target_ids = true;
+            args.edited_values = vec![crate::editor::types::EditedValues {
+                names: [edited.to_owned()].into(),
+                ids: args.target_settings_ids.clone(),
+            }];
+        }
+        let refused = push_targeted(context, bridge, args.clone());
+        assert!(refused.unwrap_err().is::<NamesakesNotPlaced>());
+        args.only_named = true;
+        args.edited_values.clear();
+        let sent = committed_push(&fixture);
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_delta(context, bridge, services, args, None)?;
+        let plan = sent().context("nothing was sent")?;
+        assert_eq!(plan.target_settings_ids, ["ReplicatedStorage/door"]);
+        assert!(
+            plan.recreated_instances
+                .values()
+                .all(|made| made.is_empty())
+        );
+        assert!(plan.instance_deletes.is_empty());
+        let last = synced_files(context, bridge)?.kept(&store);
+        let last = decode_settings_bytecode(&last.context("no store is kept")?)?;
+        let door = (last.instances.iter()).find(|row| row.settings_id == "door");
+        let door = door.context("the instance stays")?;
+        assert_eq!(
+            (door.name.as_str(), door.parent_index),
+            (name, Some(holder))
+        );
+        let other = last.instances.iter().find(|row| row.settings_id == "other");
+        assert_eq!(other.context("it stays")?.properties["Value"], json!("o"));
+    }
+    Ok(())
+}
+
 /// `ps STORE -t PROPERTY` sends no script, also where the store has nothing else
 /// to send, and `-u` no removal. The undo of either leaves what else the files
 /// changed, also where Studio knows its instances by other ids.
@@ -5049,7 +5173,7 @@ fn a_push_of_a_part_of_a_store_leaves_the_rest_and_so_does_its_undo() -> Result<
 #[test]
 fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     let fixture = Fixture::new()?;
-    let _selection = bound_context::select(&fixture.context);
+    let _selection = bound_context::select_for_thread(&fixture.context);
     let paths = ["Workspace", "ReplicatedStorage"]
         .map(|service| PathBuf::from(format!("instances/{service}.renium")));
     let row = |id: &str, name: &str, class: &str, parent| {

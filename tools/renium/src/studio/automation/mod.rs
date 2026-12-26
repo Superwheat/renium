@@ -28,7 +28,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    OLDER_PLUGIN, RuntimeGateGuard, TestClock, is_response_timeout, request_edit_runtime,
+    OLDER_PLUGIN, RuntimeGateGuard, TestClock, for_request, is_response_timeout, request_edit_runtime,
 };
 use crate::studio::fps::{self, Lift};
 use crate::studio::input as input_inject;
@@ -3192,6 +3192,8 @@ pub(crate) fn studio_change_state_result(
         "stop": args.stop,
         "keepCachedProof": args.stop,
         "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
+        // The session's last report can still hold an error it had.
+        "liveSyncStatus": args.stop.then(crate::automation::live::PluginLiveStatus::default),
         "lazyTracking": !args.no_start && !args.stop,
         "deferNativeTracking": !args.no_start && !args.stop,
         "ackSeq": args.ack_seq,
@@ -3282,6 +3284,8 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
         "fullSyncServices",
         "liveSyncHolder",
         "olderReniums",
+        "retainedPushProof",
+        "retainedPushProofLocal",
     ] {
         if let Some(value) = source.get(key) {
             result.insert(key.to_string(), value.clone());
@@ -3500,11 +3504,7 @@ fn validate_play_args(args: &StartStopPlayArgs) -> Result<()> {
     Ok(())
 }
 
-/// How a play start or stop waits for Studio between two polls. The daemon's
-/// wait hands the process-wide request gate back for the duration and selects
-/// the request's context again before it returns, so requests of other Studios
-/// run meanwhile and re-pin the shared runtime pins. Every bridge call after
-/// a wait therefore names its runtime, or runs on that fresh selection.
+/// How a play start or stop waits for Studio between two polls.
 pub(crate) type PollWait<'a> = &'a dyn Fn(Duration);
 
 const PLAY_POLL: Duration = Duration::from_millis(50);
@@ -8311,7 +8311,7 @@ fn request_play_runtimes_to_stop(
         .collect::<Vec<_>>();
     thread::scope(|scope| {
         for (target, runtime_id) in &targets {
-            scope.spawn(move || {
+            scope.spawn(for_request(move || {
                 let answer = bridge.call_for_runtime_with_timeout(
                     "startStopPlay",
                     request.clone(),
@@ -8329,7 +8329,7 @@ fn request_play_runtimes_to_stop(
                         }
                     ),
                 );
-            });
+            }));
         }
     });
     targets

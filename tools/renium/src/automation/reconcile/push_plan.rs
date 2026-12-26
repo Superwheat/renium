@@ -123,7 +123,7 @@ pub(crate) fn push_staged_project(
         });
     }
     let staged = staged_context(context, stage, &push_args.project.src_root)?;
-    let _selection = bound_context::select(&staged);
+    let _selection = bound_context::select_for_thread(&staged);
     pin_edit_runtime(&staged, bridge)?;
     push_args
         .project
@@ -171,6 +171,7 @@ pub(crate) fn push_staged_project(
         PreparedEditorDocuments {
             documents: prepared_documents,
             native_services: plan.initial_native_services.clone(),
+            replaced_services: plan.replaced_services.clone(),
             created: Arc::clone(&plan.recreated_instances),
             virtual_files,
             ..PreparedEditorDocuments::default()
@@ -955,7 +956,7 @@ fn solid_geometry_replaced(
 }
 
 /// `store_target` of a store that holds one folder of a service.
-fn mapped_store_target(path: &Path) -> Option<Vec<String>> {
+pub(super) fn mapped_store_target(path: &Path) -> Option<Vec<String>> {
     crate::project::storage::store_target(path).filter(|target| target.len() > 1)
 }
 
@@ -2051,19 +2052,6 @@ mod review_threshold_tests {
 
     #[test]
     fn a_staged_push_reviews_against_the_authored_projects_threshold() {
-        // Pinning the staged context selects it process-wide; keep this isolated.
-        if std::env::var_os("RENIUM_TEST_STAGED_REVIEW").is_none() {
-            let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "automation::reconcile::push_plan::review_threshold_tests::a_staged_push_reviews_against_the_authored_projects_threshold",
-                ])
-                .env("RENIUM_TEST_STAGED_REVIEW", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
         let root = crate::tests::support::temp_dir("staged-review-threshold");
         fs::write(
             root.join("renium.project.jsonc"),
@@ -2121,6 +2109,11 @@ mod review_threshold_tests {
                         "rows": [{ "index": 0, "source": "return 1", "className": "Script" }]
                     }),
                     "getEditorMutationPackages" => json!({ "packages": [] }),
+                    "getEditorServiceChangeGenerations" => json!({
+                        "generations": { "ServerScriptService": 1 },
+                        "hasPackageLinks": { "ServerScriptService": false },
+                        "absentRoots": [[]],
+                    }),
                     "requestEditorPushReview" => {
                         seen.lock().unwrap().push(request["params"].clone());
                         json!({ "required": true, "reviewId": "studio-1" })
@@ -2164,7 +2157,7 @@ mod review_threshold_tests {
         let Err(skipped) = skipped else {
             panic!("a skipped review must not apply the staged push")
         };
-        assert!(skipped.is::<SkippedPushReview>());
+        assert!(skipped.is::<SkippedPushReview>(), "{skipped:#}");
         assert!(
             format!("{skipped:#}").contains("skipped at the Studio review"),
             "{skipped:#}"

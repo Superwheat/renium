@@ -791,12 +791,15 @@ pub(crate) struct EditorTargetChangeOptions<'a, 'db> {
     pub(crate) untold: &'a [bool],
 }
 
-/// The instances below the topmost new ones of `created`, where all that
-/// stands below such a one is new.
-pub(crate) fn below_new_roots(document: &SettingsBytecode, created: &HashSet<String>) -> Vec<bool> {
+/// The instances below the topmost ones that `is_new` by their ids, where all
+/// that stands below such a one is new.
+pub(crate) fn below_new_roots(
+    document: &SettingsBytecode,
+    is_new: impl Fn(&str) -> bool + Sync,
+) -> Vec<bool> {
     let rows = &document.instances;
     let is_new = (rows.par_iter())
-        .map(|row| created.contains(&row.settings_id))
+        .map(|row| is_new(&row.settings_id))
         .collect::<Vec<_>>();
     let children = crate::settings::tree::settings_children_by_parent(document);
     let mut below = vec![false; rows.len()];
@@ -817,7 +820,7 @@ pub(crate) fn below_new_roots(document: &SettingsBytecode, created: &HashSet<Str
 }
 
 /// Whether each instance stands in one of the new roots `import` brings.
-fn brought_by_import(
+pub(crate) fn brought_by_import(
     document: &SettingsBytecode,
     service: &str,
     import: &EditorBinaryImport,

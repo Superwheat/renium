@@ -36,12 +36,21 @@ fn new_name() -> String {
     name.iter().rev().collect()
 }
 
-pub(crate) fn file(name: &str) -> Result<PathBuf> {
-    let directory = if cfg!(test) {
+fn directory() -> Result<PathBuf> {
+    Ok(if cfg!(test) {
         std::env::temp_dir().join("renium-test-captures")
     } else {
         crate::app::update::user_data_dir()?.join("captures")
-    };
+    })
+}
+
+/// Whether Renium named this file itself.
+pub(crate) fn is_own(file: &Path) -> bool {
+    directory().is_ok_and(|directory| file.parent() == Some(&directory))
+}
+
+pub(crate) fn file(name: &str) -> Result<PathBuf> {
+    let directory = directory()?;
     fs::create_dir_all(&directory)
         .with_context(|| format!("Failed to create {}", directory.display()))?;
     remove_old(&directory, KEEP_BYTES);
