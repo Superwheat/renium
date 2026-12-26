@@ -725,7 +725,7 @@ pub(super) fn place_text(
     at_once: usize,
     out: impl FnMut(String),
 ) -> Result<()> {
-    let place = super::place_file::sparse_place_dom(path)?;
+    let place = super::place_file::sparse_place_dom(path, &|_| HashSet::new())?;
     let mut rows = super::place_diff::dom_rows(&place.dom, "place", None, false)?;
     rows.plan.left_out = place.elided_defaults;
     text_by_rows(&mut rows.structure(), &rows, part, at_once, out)

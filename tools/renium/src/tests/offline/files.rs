@@ -653,6 +653,15 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     );
     let saved = fx.root.join("saved.rbxl");
     write_place_file(&saved, &sample_place_dom());
+    for (asked, held) in [
+        ("all", json!({"Anchored": false, "Transparency": 0.0})),
+        ("Anchored", json!({"Anchored": false})),
+    ] {
+        let pad = ["-n", "Pad", "--props", asked];
+        let pad = place_query(&fx, &saved.to_string_lossy(), &pad, CaptureMode::Json).ok();
+        let pad = &pad["matches"][0];
+        assert_eq!((&pad["props"], &pad["defaulted"]), (&held, &Value::Null));
+    }
     let with_base = fx
         .text(&[
             "bep",
