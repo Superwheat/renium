@@ -1904,21 +1904,20 @@ fn a_write_clears_the_stale_temporary_files_of_its_directory() {
 fn a_folder_is_made_while_another_command_removes_the_empty_parent() {
     let root = temp_dir("shared-parent");
     let parent = root.join("shared");
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let failed = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = fs::remove_dir(&parent);
-            }
-        });
-        let failed = (0..2000).find_map(|_| {
+    let command = || {
+        (0..200).find_map(|_| {
             let made = crate::system::files::create_unique_directory(&parent, "");
-            made.map(fs::remove_dir).err()
-        });
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        failed
+            let ended = made.and_then(|own| Ok(fs::remove_dir(own)?));
+            let _ = fs::remove_dir(&parent);
+            ended.err()
+        })
+    };
+    let failed = std::thread::scope(|scope| {
+        [(); 4]
+            .map(|()| scope.spawn(command))
+            .map(|command| command.join().unwrap())
     });
-    assert!(failed.is_none(), "{failed:?}");
+    assert!(failed.iter().all(Option::is_none), "{failed:?}");
     let _ = fs::remove_dir_all(&root);
 }
 
