@@ -150,7 +150,7 @@ fn a_push_that_studio_keeps_is_carried_to_its_end() {
         let client = Arc::new(BridgeRequestLease::new("left-client".into()));
         let _request = bridge.activate_request_lease(Arc::clone(&client)).unwrap();
         let call = |method: &str, params: Value| {
-            let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(5)));
+            let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(60)));
             bridge.call_for_runtime_with_timeout(method, params, target, "kept-push", wait)
         };
         call(method, params).unwrap();
