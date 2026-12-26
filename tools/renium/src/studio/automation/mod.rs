@@ -8027,17 +8027,27 @@ impl PlayState {
         play_status_is_running(&self.status) || !self.running.is_empty()
     }
 
-    /// Whether the running test goes on. Its server knows: the Edit window hears
-    /// later that it ends, and never the mode of one a person started.
+    /// Whether the running test goes on. Its server knows, a moment after its
+    /// players are gone: the Edit window hears later that it ends, and never the
+    /// mode of one a person started.
     fn goes_on(&mut self, bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
-        let server = (self.running.iter()).find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER);
-        if let Some(server) = server.and_then(|server| play_client_status(bridge, server)) {
-            if let Some(mode) = server["mode"].as_str() {
-                self.status["mode"] = json!(mode);
-            }
+        let window = |role| (self.running.iter()).find(move |client| client["role"] == role);
+        let players = window(BRIDGE_ROLE_PLAY_CLIENT).is_some();
+        let asked = Instant::now();
+        while let Some(server) =
+            window(BRIDGE_ROLE_PLAY_SERVER).and_then(|server| play_client_status(bridge, server))
+        {
             if !play_status_is_running(&server) {
                 return false;
             }
+            let mode = server["mode"].as_str();
+            if players || mode == Some("run") || asked.elapsed() >= PLAY_END {
+                if let Some(mode) = mode {
+                    self.status["mode"] = json!(mode);
+                }
+                break;
+            }
+            thread::sleep(PLAY_POLL);
         }
         sessions::over(bridge, edit_runtime_id).is_none()
     }
@@ -9035,10 +9045,11 @@ mod play_state_tests {
             edit_info("edit", 20),
             move |_| json!({ "ok": true, "running": looks.fetch_add(1, Ordering::Relaxed) < 3 }),
         );
+        let looks = AtomicUsize::new(0);
         let server = data_model(
             &bridge,
             play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
-            |_| json!({ "ok": true, "running": false }),
+            move |_| json!({ "ok": true, "running": looks.fetch_add(1, Ordering::Relaxed) < 2 }),
         );
         let wait = |pause| {
             let _ = server.shutdown(std::net::Shutdown::Both);
