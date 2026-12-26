@@ -27,7 +27,7 @@ pub(super) fn ops(text: &str) -> Vec<BatchOp> {
         }
         let parent = above.last().map(|(_, path)| path.as_str());
         let reference = format!("{LINE}{}", number + 1);
-        let (op, path) = match Written::read(written) {
+        let (op, path) = match Written::read(written, parent.is_none()) {
             Ok(written) => written.op(parent, &reference),
             Err(error) => {
                 let refused = BatchOp::Refused(format!("{error:#}"), Some(reference.clone()));
@@ -50,7 +50,9 @@ struct Written {
 }
 
 impl Written {
-    fn read(line: &str) -> Result<Self> {
+    /// `is_path` where the line starts with a path, whose names may hold spaces
+    /// as they are when values of that instance follow.
+    fn read(line: &str, is_path: bool) -> Result<Self> {
         let words = words(line);
         let word = |(start, end): (usize, usize)| &line[start..end];
         let starts_a_field = |at: &(usize, usize)| is_assignment(word(*at)) || is_tag(word(*at));
@@ -65,14 +67,19 @@ impl Written {
             ([class], true) | ([.., class], false) => Some(word(*class)),
             _ => bail!("a class and its fields follow a quoted name"),
         };
-        if let Some(class) = class {
-            let database = rbx_reflection_database::get().ok();
-            if database.is_some_and(|database| !database.classes.contains_key(class)) {
-                bail!("{class} is no class; put a name with spaces in quotes");
-            }
+        let database = rbx_reflection_database::get().ok();
+        let known =
+            |class: &&str| database.is_none_or(|database| database.classes.contains_key(*class));
+        let spaced = class.filter(|class| !known(class));
+        if let Some(class) = spaced
+            && (quoted || !is_path || fields.is_empty())
+        {
+            bail!("{class} is no class; put a name with spaces in quotes");
         }
+        let class = class.filter(known);
         let name = match (quoted, more) {
             (true, _) => serde_json::from_str(word(*first)).context("The quoted name")?,
+            (false, [.., last]) if spaced.is_some() => line[..last.1].to_string(),
             (false, [.., before, _]) => line[..before.1].to_string(),
             (false, _) => word(*first).to_string(),
         };

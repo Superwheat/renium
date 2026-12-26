@@ -3614,6 +3614,7 @@ Workspace.Map.Ladder
  Rung[2] Position.Y+=3
  Rung Part Transparency=0.5
  Base Transparency=1
+Workspace.Map.Ladder.Top Step Transparency=.25
 StarterGui.Shop.Window.Title Text='Not now'
 ";
         for _ in 0..2 {
@@ -3657,7 +3658,7 @@ Ladder.Base Part Anchored=true CFrame=0,5,0;0,0,0 Material=Neon Size=4,1,4 Trans
 Base.Weld Weld C0=0,-5,0;0,0,0 Part0=Base Part1=\"Top Step\"
 Ladder.Rung Part CFrame=0,1,0;0,0,0 Transparency=.5
 Ladder.Rung Part CFrame=0,10,0;0,0,0
-Ladder.Top Step Part Color=#ff8800"
+Ladder.Top Step Part Color=#ff8800 Transparency=.25"
         );
         assert_eq!(
             shown(&store("StarterGui")),
