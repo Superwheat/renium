@@ -375,6 +375,24 @@ impl<'a> PeImage<'a> {
         found
     }
 
+    /// The functions that call what a slot for an imported function holds.
+    pub(crate) fn users_of_slot(&self, slot: usize) -> Vec<usize> {
+        const CALL: [u8; 2] = [0xff, 0x15];
+        let Ok((section, code)) = self.section_bytes(b".text") else {
+            return Vec::new();
+        };
+        let mut functions = memchr::memmem::find_iter(code, &CALL)
+            .filter_map(|at| {
+                let by = i32::from_le_bytes(code.get(at + 2..at + 6)?.try_into().ok()?);
+                let site = section.virtual_address + at;
+                let target = (site + 6).checked_add_signed(by as isize)?;
+                (target == slot).then(|| self.function_of(site))?
+            })
+            .collect::<Vec<_>>();
+        functions.dedup();
+        functions
+    }
+
     /// The functions this one calls or continues in.
     pub(crate) fn callees(&self, function: usize) -> Vec<usize> {
         let near = |i: &Instruction| match i.flow_control() {

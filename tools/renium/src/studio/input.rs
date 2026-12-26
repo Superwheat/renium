@@ -310,10 +310,10 @@ pub use platform::{bring_back, open_behind};
 #[cfg(windows)]
 pub(crate) use recording_capture::on_desktop as view_place;
 
+#[cfg(target_os = "macos")]
+pub(crate) use crate::studio::native::serializer::process_executable_path;
 #[cfg(windows)]
-pub fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
-    platform::process_executable_path(pid)
-}
+pub use platform::process_executable_path;
 
 pub fn studio_window_title(pid: u32) -> Result<String> {
     platform::studio_window_title(pid).or_else(|error| headless_title(pid).ok_or(error))
