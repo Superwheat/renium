@@ -1042,15 +1042,17 @@ function BridgePluginRuntime.start(context)
 		if scopedTerrainProof ~= nil then
 			return scopedTerrainProof
 		end
-		local started = os.clock()
-		local payload = game:GetService("SerializationService"):SerializeInstancesAsync({ game:GetService("Workspace").Terrain })
-		ConnectionModule.profileStep("Terrain proof serialization", started, { instances = 1, bytes = buffer.len(payload) })
-		started = os.clock()
-		local digest = buffer.tostring(
-			EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
-		)
-		ConnectionModule.profileStep("Terrain proof hash", started, { bytes = buffer.len(payload) })
-		return digest
+		return Config.studioChanges.terrainDigest(function(): string
+			local started = os.clock()
+			local payload = game:GetService("SerializationService"):SerializeInstancesAsync({ game:GetService("Workspace").Terrain })
+			ConnectionModule.profileStep("Terrain proof serialization", started, { instances = 1, bytes = buffer.len(payload) })
+			started = os.clock()
+			local digest = buffer.tostring(
+				EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
+			)
+			ConnectionModule.profileStep("Terrain proof hash", started, { bytes = buffer.len(payload) })
+			return digest
+		end)
 	end
 	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
 		local editor = game:GetService("ScriptEditorService")
@@ -1250,6 +1252,7 @@ function BridgePluginRuntime.start(context)
 		finishPushProofTerrain = Config.studioChanges.finishPushProofTerrain,
 		beginOwnTerrainClear = Config.studioChanges.beginOwnTerrainClear,
 		endOwnTerrainClear = Config.studioChanges.endOwnTerrainClear,
+		forgetTerrain = Config.studioChanges.forgetTerrain,
 		getPropertySchema = function(className: string)
 			return getClassPropertySchema(className) or {}
 		end,
@@ -3394,8 +3397,10 @@ function BridgePluginRuntime.start(context)
 		local scriptSourcesByIndex = {}
 		local nonArchivableInstances = {}
 		local nonArchivableInstance
+		-- To know it of a service may take a walk through all of it.
 		local descendantsAreArchivable = nativeExport
 			and not snapshotInstances
+			and #descendants > 1024
 			and Config.studioChanges.hasNonArchivable(serviceName) == false
 		if not snapshotInstances and not service.Archivable then
 			nonArchivableInstance = service
@@ -4802,7 +4807,10 @@ function BridgePluginRuntime.start(context)
 				liveSyncLock = liveSyncLock(),
 			}
 		end
+		-- What changes while an instance is copied is in the state after it.
+		local copies = if type(p.copies) == "table" then editorSync.serializedCopies(p.copies) else nil
 		local changeState = Config.studioChanges.getState(p, leaseId)
+		changeState.copies = copies
 		-- A pull of chosen instances converts them by the schema a capture of
 		-- their service reads.
 		if type(p.propertySchemaClasses) == "table" then

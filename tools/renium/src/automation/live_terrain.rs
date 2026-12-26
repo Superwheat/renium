@@ -1,5 +1,61 @@
 use super::*;
 
+/// The least time between two questions whether a Terrain is worth watching.
+const WATCH_EVERY: Duration = Duration::from_secs(20);
+
+/// Has Studio tell of each voxel written, where the plugin says that it
+/// serializes a large Terrain for each of its proofs. The proofs then keep
+/// their digest until something is written.
+pub(crate) fn watch(bridge: &Arc<BridgeServer>, context: &BoundContext) {
+    let Some(runtime) = context.runtime_id.clone() else {
+        return;
+    };
+    let mut asked = bridge.terrain_watches.lock_recover();
+    if !bridge
+        .verified_full_pushes
+        .lock_recover()
+        .contains_key(&runtime)
+        || (asked.get(&runtime)).is_some_and(|asked| asked.elapsed() < WATCH_EVERY)
+    {
+        return;
+    }
+    asked.insert(runtime.clone(), Instant::now());
+    drop(asked);
+    let bridge = Arc::clone(bridge);
+    thread::spawn(move || {
+        if let Err(error) = begin_watch(&bridge, &runtime) {
+            log_global(5, format_args!("[renium] Terrain not watched: {error:#}"));
+        }
+    });
+}
+
+fn begin_watch(bridge: &BridgeServer, runtime: &str) -> Result<()> {
+    let ask = |watching: Value| {
+        bridge.call_for_runtime_with_timeout(
+            "getStudioChangeState",
+            json!({"start": false, "watchTerrain": watching}),
+            BridgeTarget::Edit,
+            runtime,
+            Some(Duration::from_secs(3)),
+        )
+    };
+    let answer = ask(json!(true))?;
+    let Some(path) = answer.get("watchTerrain").filter(|path| path.is_array()) else {
+        return Ok(());
+    };
+    let path = serde_json::from_value::<Vec<String>>(path.clone())?;
+    attach(bridge, runtime, &path, false)?;
+    ask(json!(path.last())).map(drop)
+}
+
+/// Has the native helper report each voxel written to the relay at `path`.
+fn attach(bridge: &BridgeServer, runtime: &str, path: &[String], catch_up: bool) -> Result<()> {
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
+    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+    crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)
+}
+
 #[derive(Default)]
 pub(super) struct Observer {
     relay: Vec<String>,
@@ -75,10 +131,7 @@ impl Observer {
                 state["runtimeId"].as_str() == Some(runtime),
                 "Terrain relay runtime changed"
             );
-            let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime)?;
-            let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
-            let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-            crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)
+            attach(bridge, runtime, path, catch_up)
         });
         self.catch_up = true;
     }

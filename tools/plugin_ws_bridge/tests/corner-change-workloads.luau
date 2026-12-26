@@ -2883,12 +2883,12 @@ do
 	for _, item in { rig, free, kit, car, deep } do relocate(item, nil) end
 
 	local many = made("Folder", "Many", storage)
-	for index = 1, 257 do made("Part", `P{index}`, many) end
-	for _, limit in { 256, 257 } do
+	for index = 1, 2049 do made("Part", `P{index}`, many) end
+	for _, limit in { 2048, 2049 } do
 		context = start()
 		for index = 1, limit do testGame.ItemChanged:Fire(many.children[index], "Transparency") end
 		answer = scope(context)
-		assert(if limit == 256 then #answer.touched.ReplicatedStorage == 256 else answer.touched.ReplicatedStorage == "whole",
+		assert(if limit == 2048 then #answer.touched.ReplicatedStorage == 2048 else answer.touched.ReplicatedStorage == "whole",
 			`{limit} touched instances`)
 		context.observer.stop()
 	end
@@ -2901,7 +2901,7 @@ do
 	end
 	relocate(many, nil)
 	answer = scope(context)
-	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage:children,ReplicatedStorage:gone(515)",
+	assert(touched(answer, "ReplicatedStorage") == "ReplicatedStorage:children,ReplicatedStorage:gone(4099)",
 		"a removed subtree is its parent's children and all that left: " .. touched(answer, "ReplicatedStorage"))
 	context.observer.stop()
 
@@ -3027,20 +3027,20 @@ do
 	relocate(crate, box)
 	relocate(twin, nil)
 	-- More instances than an answer names leave the whole service.
-	for _, limit in { 4096, 4097 } do
+	for _, limit in { 16384, 16385 } do
 		context = start()
 		for _ = 1, limit do
 			storage.DescendantRemoving:Fire(made("Part", "Gone", box))
 		end
 		answer = scope(context)
-		assert(touched(answer, "ReplicatedStorage") == if limit == 4096 then "ReplicatedStorage.Box:children,ReplicatedStorage:gone(4096)" else "whole",
+		assert(touched(answer, "ReplicatedStorage") == if limit == 16384 then "ReplicatedStorage.Box:children,ReplicatedStorage:gone(16384)" else "whole",
 			`{limit} instances left`)
 		context.observer.stop()
 		for _ = 1, limit do relocate(box.children[#box.children], nil) end
 	end
 	relocate(box, nil)
 	storage.GetDebugId, workspace.GetDebugId = nil, nil
-	print("Scoped proof answer: one change, several kinds, the 256 cap, removed and moved instances, a fresh proof and the unanswerable cases")
+	print("Scoped proof answer: one change, several kinds, the cap of instances, removed and moved instances, a fresh proof and the unanswerable cases")
 end
 
 do

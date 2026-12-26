@@ -7398,6 +7398,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			pending[#pending + 1] = write
 			if write.instance:IsA("MeshPart") then
 				meshServices[write.change.service] = true
+			elseif write.name == "SmoothGrid" and ctx.forgetTerrain then
+				ctx.forgetTerrain()
 			end
 		end
 		session.pendingNativeRootWrites = pending
@@ -7578,6 +7580,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			if params.nativeTerrainBaseline ~= nil then
 				session.terrainBaseline = params.nativeTerrainBaseline
+				if ctx.forgetTerrain then
+					ctx.forgetTerrain()
+				end
 			end
 			local geometry = nil
 			if params.meshGeometry ~= nil then
@@ -12616,6 +12621,22 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		stats.followers = TransactionState.followerCount(session)
 		ctx.updateStatus()
 		return stats
+	end
+
+	-- The bytes of a copy of each instance `places` name, without what stands
+	-- below it and named by its number.
+	function api.serializedCopies(places: { any }): string
+		local copies = {}
+		for index, instance in ipairs(NativeSerialization.chosenRoots(places)) do
+			local copy = Instance.fromExisting(instance)
+			copy.Name, copy.Archivable = tostring(index), true
+			copies[index] = copy
+		end
+		local payload = SerializationService:SerializeInstancesAsync(copies)
+		for _, copy in copies do
+			copy:Destroy()
+		end
+		return buffer.tostring(EncodingService:Base64Encode(payload))
 	end
 
 	function api.requestCancellation()
