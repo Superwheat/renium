@@ -5,7 +5,7 @@ use crate::settings::equivalence::{
 use crate::tests::support::run_seeds_and;
 
 /// The seeds beyond those of every run that once failed.
-const FAILED: [u64; 2] = [2_011_253, 997_101_881];
+const FAILED: [u64; 3] = [2_011_253, 7_006_254, 997_101_881];
 
 /// A service's store with cameras, nested instances, same-named siblings,
 /// references, nested enum items and ids of the kinds a capture gives:

@@ -360,6 +360,11 @@ fn told_alone_with_reference(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Option<(Moved, Vec<String>)> {
+    use crate::settings::equivalence::{
+        keep_reference_viewport_camera, reference_viewport_camera, settings_ids_told_alone,
+        settings_topology_matches,
+    };
+
     let mut observed = skeleton(state, records, lookup).ok()?;
     for (index, instance) in observed.instances.iter_mut().enumerate() {
         if !instance.properties.contains_key(UNIQUE_ID)
@@ -370,8 +375,14 @@ fn told_alone_with_reference(
                 .insert(UNIQUE_ID.into(), json!({"_type": "UniqueId", "value": id}));
         }
     }
-    let (ids, in_store) =
-        crate::settings::equivalence::settings_ids_told_alone(reference, &observed)?;
+    // Over the same instances in one order the alignment puts the stored
+    // viewport camera back, its UniqueId with it, before it matches any.
+    if settings_topology_matches(reference, &observed)
+        && let Some(camera) = reference_viewport_camera(reference)
+    {
+        keep_reference_viewport_camera(&camera, &mut observed);
+    }
+    let (ids, in_store) = settings_ids_told_alone(reference, &observed)?;
     let mut in_state = vec![None; reference.instances.len()];
     for (index, stored) in in_store.into_iter().enumerate() {
         if let Some(stored) = stored {
