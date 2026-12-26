@@ -1255,7 +1255,8 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(SettingsBytecode::held_structure(&self.bytes)?)
+                    let (document, at) = SettingsBytecode::held_rows(&self.bytes)?;
+                    Rows { document, at }
                 }
             };
             _ = self.rows.set(rows);
@@ -1365,12 +1366,8 @@ struct Rows {
 
 impl Rows {
     fn of(document: Arc<SettingsBytecode>) -> Self {
-        let rows = document.instances.iter().enumerate();
-        let at = rows.map(|(row, instance)| (instance.settings_id.clone(), row));
-        Self {
-            at: Arc::new(at.collect()),
-            document,
-        }
+        let at = Arc::new(document.rows_of_ids());
+        Self { document, at }
     }
 
     fn document_mut(&mut self) -> &mut SettingsBytecode {
