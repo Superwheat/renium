@@ -226,7 +226,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         }
         memory::release_when_idle();
         if renewal.done(&bridge, &automation_state) {
-            std::process::exit(0);
+            renewal::end();
         }
         thread::sleep(Duration::from_millis(250));
     }

@@ -91,6 +91,22 @@ impl Renewal {
     }
 }
 
+/// Ends without the cleanup of drivers and libraries, during which the system
+/// still takes connections that nobody serves.
+pub(super) fn end() -> ! {
+    // SAFETY: nothing of this process is used any more.
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+        std::process::exit(0)
+    }
+}
+
 fn start_successor() -> Result<()> {
     drop(update::acquire_lifecycle_lock()?);
     let executable = crate::system::files::resolved_current_executable()
