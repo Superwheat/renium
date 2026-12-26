@@ -96,6 +96,9 @@
 - **Scripts saved at that very moment on a busy Windows.** While Windows has no room to note a change of its disk, a file that is replaced is gone for up to 0.4 s. Renium could take that for a deletion: the script left its store or went in Studio and came back as a new one. In a shared session it was deleted for everyone, and an edit could begin a service, the API keys or the settings of another program anew. It looks again now before it takes a file for deleted. A save that Windows refuses for a moment is tried for 5 s instead of 1.
 - **Notes for agents in another encoding.** `rbx setup` leaves a `CLAUDE.md` or `AGENTS.md` that is not UTF-8 as it is. Before, it replaced the file with its own note.
 - **Empty values in `rbx cmp`.** A property that is empty in one place and missing in the other counts as equal, and the answer no longer names it under "not compared" at times.
+- **Approval of very many new instances.** `rbx ps` that waits for approval names each new topmost instance once, with the number that comes in it, and is about ten times as fast for hundreds of thousands of them.
+- **Memory of large pushes.** A push of very many new instances beside others needs about 30 % less memory.
+- **Names offered for one that is not there.** They are the same each time. Before, of two names that differ only in upper and lower case a random one was offered.
 
 ## 0.7.7 - 2026-12-25
 
