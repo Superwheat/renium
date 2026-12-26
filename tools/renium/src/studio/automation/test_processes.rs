@@ -631,14 +631,16 @@ mod tests {
     #[test]
     fn a_process_shows_its_parent_and_command_line() {
         let own = std::process::id();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .args(["60", "-task", "StartServer"])
+        // It waits for a line that never comes.
+        let mut child = std::process::Command::new("/bin/bash")
+            .args(["-c", "read line", "-task", "StartServer"])
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let (table, line) = (studio_process_table(), process_command_line(child.id()));
         let _ = child.kill();
         let _ = child.wait();
         assert!(table.contains(&other(child.id(), own)));
-        assert_eq!(line.unwrap(), "/bin/sleep 60 -task StartServer");
+        assert_eq!(line.unwrap(), "/bin/bash -c read line -task StartServer");
     }
 }
