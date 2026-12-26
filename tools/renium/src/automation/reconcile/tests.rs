@@ -1153,6 +1153,17 @@ fn push_verification_follows_game_settings_policy_without_hiding_saved_values() 
             );
         }
     }
+    // Physics has the velocity of a part, and only that.
+    let mut instance = document("MaxPlayers", None, true).instances.remove(0);
+    let speeds = [7.0, 2.0].map(|speed| {
+        let speed = json!({ "_type": "Vector3", "x": 0.0, "y": speed, "z": 0.0 });
+        Map::from_iter([("Velocity".into(), speed)])
+    });
+    for (class, is_own) in [("Part", true), ("BodyVelocity", false)] {
+        instance.class_name = class.into();
+        let mismatch = expected_map_mismatch(&speeds[0], &speeds[1], true, &instance);
+        assert_eq!(mismatch.is_none(), is_own, "{class}");
+    }
 }
 
 #[test]

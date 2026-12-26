@@ -1746,7 +1746,6 @@ function BridgePluginRuntime.start(context)
 		receiveage = true,
 		rotvelocity = true,
 		timelength = true,
-		velocity = true,
 	}
 
 	local function shouldSkipStructuralTransportProperty(className: string, propertyName: string): boolean
