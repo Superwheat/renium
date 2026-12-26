@@ -47,7 +47,19 @@ type ServiceState = {
 
 local BridgePluginRuntime = {}
 
-local NEVER_SERIALIZED_CLASSES = { TouchTransmitter = true, Status = true }
+-- Studio leaves instances of these out of every place and model it saves.
+local NEVER_SERIALIZED_CLASSES = {
+	Annotation = true,
+	AudioSearchParams = true,
+	DataStoreGetOptions = true,
+	DataStoreIncrementOptions = true,
+	DataStoreOptions = true,
+	DataStoreSetOptions = true,
+	ExperienceInviteOptions = true,
+	Status = true,
+	TouchTransmitter = true,
+	WorkspaceAnnotation = true,
+}
 
 local function isNeverSerialized(instance: Instance): boolean
 	return NEVER_SERIALIZED_CLASSES[instance.ClassName] == true
