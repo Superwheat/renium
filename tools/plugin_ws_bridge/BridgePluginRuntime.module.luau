@@ -281,7 +281,7 @@ function BridgePluginRuntime.start(context)
 	local sessionLock
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
-	local RbxDomDatabase = requireModule(rootScript:FindFirstChild("RbxDom"), "database")
+	local RbxDomDatabase = RbxDomModule.database
 	local reportLiveSyncMoved
 	sessionLock = SessionLockModule.create(
 		Config.bridgeRuntimeId,
