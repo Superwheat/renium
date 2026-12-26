@@ -252,10 +252,10 @@ fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSn
                 let id = value.get("settingsId").and_then(Value::as_str);
                 let path = value.get("pathSegments").and_then(Value::as_array);
                 let path = path.map(|path| path.iter().filter_map(text).map(str::to_string));
-                let stays = match (id, path) {
-                    (Some(id), _) => held.contains(id),
-                    (None, Some(path)) => paths.contains(&path.collect::<Vec<_>>()),
-                    (None, None) => true,
+                let named = path.map(|path| paths.contains(&path.collect::<Vec<_>>()));
+                let stays = match id {
+                    Some(id) => held.contains(id) || named == Some(true),
+                    None => named != Some(false),
                 };
                 dangling |= !stays;
                 stays
@@ -2259,6 +2259,9 @@ fn a_script_that_lost_its_children_empties_no_lost_store() -> Result<()> {
             ],
         )?;
         day.move_row("parts", ["ReplicatedStorage", "ServerStorage"], "box")?;
+        let scripts = day.root.join("src/ReplicatedStorage");
+        fs::create_dir_all(scripts.join("Tool"))?;
+        fs::rename(scripts.join("Tool.luau"), scripts.join("Tool/init.luau"))?;
         fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
         day.run(command)?;
         let there = [
