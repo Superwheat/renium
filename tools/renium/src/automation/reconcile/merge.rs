@@ -1,7 +1,8 @@
+use super::common_state::with_ids_since;
 use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
-use super::moves_across::MovedAcross;
+use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
@@ -141,6 +142,39 @@ fn merge_sides_with_stores(
 }
 
 fn merge_sides_across(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    if !studio_moved_what_the_files_removed(sides)? {
+        return merge_files_across(sides, decisions, known_differences);
+    }
+    let turned = SnapshotSides {
+        editor: sides.studio,
+        studio: sides.editor,
+        paired: None,
+        aligned: None,
+        ..*sides
+    };
+    let Some(moved) = MovedAcross::find(&turned, known_differences)? else {
+        return merge_files_across(sides, decisions, known_differences);
+    };
+    let before = SnapshotSides {
+        studio: &moved.files,
+        paired: None,
+        aligned: None,
+        ..*sides
+    };
+    let (mut merged, mut conflicts, mut changes) =
+        merge_files_across(&before, decisions, moved.differences.as_ref())?;
+    std::mem::swap(&mut changes.editor, &mut changes.studio);
+    moved.settle(&turned, &mut merged, &mut conflicts, &mut changes)?;
+    std::mem::swap(&mut changes.editor, &mut changes.studio);
+    changes.aligned_studio.clear();
+    Ok((merged, conflicts, changes))
+}
+
+fn merge_files_across(
     sides: &SnapshotSides<'_>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
@@ -358,6 +392,17 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
         let text = entries.remove(&from);
         entries.extend(text.map(|text| (to, text)));
     }
+    for store in &lost {
+        let sides = [&*baseline, sides.studio].map(|side| side.entries.get(store));
+        if let [
+            Some(SnapshotEntry::File(held)),
+            Some(SnapshotEntry::File(studio)),
+        ] = sides
+            && let Some(held) = with_ids_since(held, studio)?
+        {
+            (baseline.to_mut().entries).insert(store.clone(), SnapshotEntry::File(held));
+        }
+    }
     let last = (baseline.entries.iter())
         .filter(|(_, entry)| !matches!(entry, SnapshotEntry::Directory))
         .map(|(path, _)| path);
@@ -365,9 +410,10 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
         .cloned()
         .collect::<HashSet<_>>();
     given.extend(lost.iter().cloned());
-    let unknown = given.extract_if(|path| is_lost_text(&baseline.entries[path]));
-    for path in unknown.collect::<Vec<_>>() {
-        baseline.to_mut().entries.remove(&path);
+    let lost_texts = given.extract_if(|path| is_lost_text(&baseline.entries[path]));
+    let mut unknown = BTreeMap::new();
+    for path in lost_texts.collect::<Vec<_>>() {
+        unknown.extend(baseline.to_mut().entries.remove_entry(&path));
     }
     let mut files = sides.editor.clone();
     for path in &given {
@@ -375,7 +421,12 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
             .entries
             .insert(path.clone(), baseline.entries[path].clone());
     }
-    leave_what_moved(&mut files, &baseline, &lost, &|path| given.contains(path))?;
+    let went = leave_what_moved(&mut files, &baseline, &lost, &|path| given.contains(path))?;
+    for path in &went {
+        if let Some((path, text)) = unknown.remove_entry(path) {
+            baseline.to_mut().entries.insert(path, text);
+        }
+    }
     given.retain(|path| files.entries.contains_key(path));
     let of = |store: &PathBuf| lost.contains(store);
     given.extend(with_what_may_have_moved(&mut files, &baseline, &lost, &of)?.paths);

@@ -2741,7 +2741,9 @@ pub(crate) fn pulled_edits(
     let none = &LeftAlone::default();
     let (mut baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
-    (baseline.entries).retain(|path, held| !lost(path) || !is_lost_text(held));
+    let mut unknown = (baseline.entries)
+        .extract_if(.., |path, held| lost(path) && is_lost_text(held))
+        .collect::<BTreeMap<_, _>>();
     let any_lost = baseline.entries.keys().any(|path| lost(path));
     for (path, held) in baseline.entries.iter_mut().filter(|_| any_lost) {
         if is_store_path(path)
@@ -2759,7 +2761,8 @@ pub(crate) fn pulled_edits(
         project.entries.insert(path.clone(), held.clone());
         stores.extend(is_store_path(path).then(|| path.clone()));
     }
-    super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
+    let went = super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
+    (baseline.entries).extend(went.iter().filter_map(|path| unknown.remove_entry(path)));
     let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
     differences.extend(put_back.paths);
     for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {

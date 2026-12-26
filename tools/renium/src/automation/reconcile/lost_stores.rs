@@ -223,13 +223,13 @@ pub(super) fn scripts_in_other_form(
 /// Takes out of the `lost` stores, which `files` hold as the `last` sync left
 /// them, what another store of the files took since: the files say that it is
 /// there now. The script files it had go with it where they are `given` back
-/// like the stores.
+/// like the stores. Answers the files of the scripts that went, in both forms.
 pub(super) fn leave_what_moved(
     files: &mut ProjectSnapshot,
     last: &ProjectSnapshot,
     lost: &[PathBuf],
     given: &dyn Fn(&Path) -> bool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let structure = |entry: Option<&SnapshotEntry>| match entry {
         Some(SnapshotEntry::File(bytes)) => SettingsBytecode::decode_structure(bytes).map(Some),
         _ => Ok(None),
@@ -267,6 +267,7 @@ pub(super) fn leave_what_moved(
             }
         }
     }
+    let mut went = Vec::new();
     for store in lost.iter().filter(|_| !stand.is_empty()) {
         let mut document = settings_document(files.entries.get(store))?;
         let took = (document.instances.iter().enumerate())
@@ -292,15 +293,18 @@ pub(super) fn leave_what_moved(
         for row in remove_instances_at_indices(&mut document, &rows, true)? {
             for script in scripts[row].iter() {
                 let forms = [Some(script.clone()), other_file_form(script)];
-                for form in forms.into_iter().flatten().filter(|form| given(form)) {
-                    files.entries.remove(&form);
+                for form in forms.into_iter().flatten() {
+                    if given(&form) {
+                        files.entries.remove(&form);
+                    }
+                    went.push(form);
                 }
             }
         }
         let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
         files.entries.insert(store.clone(), held);
     }
-    Ok(())
+    Ok(went)
 }
 
 /// Those of the `synced` paths that are gone with the `lost` stores: files of
