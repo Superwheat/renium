@@ -68,6 +68,7 @@
 - **Copy of a mapped folder made in Studio.** Live Sync goes on when Studio has a mapped folder twice, and says that the copy needs a name of its own to come into the files. Before, every sync was refused.
 - **Many folders removed at once.** Live Sync reads the project once for such a removal instead of once for each folder.
 - **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
+- **Updates that open Studio again on Linux.** When 0.7.8 or later is updated with `--local-places save-and-close`, Renium keeps full access to the Studio it opens afterwards. Before, it warned that `renium.exe` is missing.
 - **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
 
 ## 0.7.7 - 2026-12-25
