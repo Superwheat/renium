@@ -781,7 +781,6 @@ impl Sides {
         args.target_settings_ids = pushed.iter().map(|(id, _)| id.clone()).collect();
         args.exact_target_ids = pushed.iter().all(|(_, op)| op.is_some());
         let paths = script_paths(&self.files);
-        let edits = pushed.iter().any(|(_, op)| op.is_some());
         for (id, op) in pushed {
             let sent = match op {
                 Some(_) => vec![id.clone()],
@@ -807,15 +806,8 @@ impl Sides {
                 }
                 if op.is_none() && !pushed.iter().any(|(id, op)| *id == sent && op.is_some()) {
                     args.changed_paths.extend(paths.get(&sent).cloned());
-                    // Beside edited values a push says nothing of a script
-                    // without values, whose last attribute then stays.
-                    let is_bare = wanted.source.is_some() && wanted.attributes.is_empty();
                     for side in &mut sides {
-                        let mut node = wanted.clone();
-                        if let Some(held) = side.nodes.get(&sent).filter(|_| edits && is_bare) {
-                            node.attributes.clone_from(&held.attributes);
-                        }
-                        side.nodes.insert(sent.clone(), node);
+                        side.nodes.insert(sent.clone(), wanted.clone());
                     }
                 }
             }

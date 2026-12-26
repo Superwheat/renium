@@ -3254,13 +3254,36 @@ fn settled_beside(
     Ok(settled)
 }
 
+/// The store `base` with the instances it lacks that two others have alike.
+fn with_new_of_both(base: &Arc<Store>, sides: [&Arc<Store>; 2]) -> Result<Arc<Store>> {
+    let [one, other] = [sides[0].rows()?, sides[1].rows()?];
+    let mut new = gone_between(one, base.rows()?);
+    new.retain(|id| one.place(id) == other.place(id));
+    if new.is_empty() {
+        return Ok(Arc::clone(base));
+    }
+    let [mut values, others] = [sides[0].values_of(&new)?, sides[1].values_of(&new)?];
+    values.retain(|id, row| instance_values_equal(None, row, &others[id]));
+    base.changed(&[], |both| {
+        for row in one.at_ids(values.keys()) {
+            let id = &one.document.instances[row].settings_id;
+            if let Some(parent) = one.parent(id).filter(|id| both.at.contains_key(*id)) {
+                both.add(values[id].clone(), parent);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The store that both sides hold where the files' third one was merged from
 /// the other two, the last sync's and Studio's: without what the files alone
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
+    let base = with_new_of_both(&base, [&studio, &files])?;
     let with_own = with_change(&base, [&studio, &files], (None, &AHashSet::new()))?;
-    // Those below an instance that is new on both sides found no parent there.
+    // Those below an instance that both sides got new, but not alike, found no
+    // parent there.
     let mut own = gone_between(files.rows()?, studio.rows()?);
     let had = base.rows()?;
     own.retain(|id| had.get(id).is_none());
