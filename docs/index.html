@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Renium - Open-source Roblox Studio sync and MCP</title>
-  <meta name="description" content="Renium is 50% faster and 2.5× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
+  <meta name="description" content="Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
   <link rel="canonical" href="https://renium.wiki/">
   <link rel="icon" href="/favicon.png" sizes="192x192" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://renium.wiki/">
   <meta property="og:title" content="Renium - Open-source Roblox Studio sync and MCP">
-  <meta property="og:description" content="Renium is 50% faster and 2.5× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
+  <meta property="og:description" content="Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
   <meta property="og:image" content="https://raw.githubusercontent.com/Superwheat/renium/main/.github/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -37,7 +37,7 @@
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": ["Windows", "macOS", "Linux"],
       "downloadUrl": "https://github.com/Superwheat/renium/releases/latest",
-      "description": "Renium is 50% faster and 2.5× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place."
+      "description": "Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place."
     }
   </script>
   <script>if (!/bot|crawl|spider|slurp|google|bing|yandex|baidu|duckduck|headless|lighthouse|preview|facebookexternalhit|embed/i.test(navigator.userAgent)) document.documentElement.classList.add("js")</script>
@@ -249,65 +249,61 @@
     <section id="benchmarks">
       <div class="heading">
         <h2><span data-nosnippet>Renium vs. Roblox Studio MCP</span></h2>
-        <a href="https://github.com/Superwheat/renium#built-for-ai-agents-and-efficient-playtests">About the tests</a>
+        <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md">About the tests</a>
       </div>
       <p class="capabilities">Full automation in the background. Your agent can open and publish places, unlock FPS, record videos, iterate on your game’s performance, and fully push your place from disk, even protected properties.</p>
       <div class="pair">
         <figure>
           <figcaption>
-            <div class="metric"><strong>40%</strong> faster</div>
-            <p>Time for 11 tasks both tools completed.</p>
+            <div class="metric"><strong>28%</strong> faster</div>
+            <p>Time for one run of all 8 prompts (sum of means).</p>
           </figcaption>
           <div class="plot">
-            <svg viewBox="0 0 11 2665" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 0H11M0 1332.5H11M0 2665H11" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
-              <polyline points="0,2665 1,2299 2,2088 3,1916 4,1742 5,1483 6,1168 7,853 8,562 9,414 10,163 11,0"/>
-              <polyline points="0,2665 1,2480.75 2,2347 3,2283.75 4,2229 5,2049 6,1887.5 7,1516 8,1364.25 9,1262.75 10,1131.25 11,1069.5"/>
+            <svg viewBox="0 0 8 2103" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H8M0 1051H8M0 2103H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,2103 1,1963 2,1455 3,1328 4,1263 5,984 6,679 7,482 8,0"/>
+              <polyline points="0,2103 1,2004 2,1743 3,1596 4,1567 5,1479 6,1178 7,1082 8,458"/>
             </svg>
-            <span>Studio MCP<b>44.4 min</b></span>
-            <span style="top: 40.13%">Renium<b>26.6 min</b></span>
+            <span>Studio MCP<b>35.0 min</b></span>
+            <span style="top: 21.79%">Renium<b>27.4 min</b></span>
           </div>
-          <div class="axis"><span>0</span><span>11 tasks</span></div>
+          <div class="axis"><span>0</span><span>8 prompts</span></div>
         </figure>
         <figure>
           <figcaption>
-            <div class="metric"><strong>2.2×</strong> more token efficient</div>
-            <p>Tool tokens across all 12 tasks.</p>
+            <div class="metric"><strong>2.6×</strong> more token efficient</div>
+            <p>Tool tokens for one run of all 8 prompts (o200k_base).</p>
           </figcaption>
           <div class="plot">
-            <svg viewBox="0 0 12 340350" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 0H12M0 170175H12M0 340350H12" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
-              <polyline points="0,340350 1,283996 2,254450 3,240718 4,222878 5,193545 6,164645 7,124817 8,91218 9,69670 10,55255 11,28314 12,0"/>
-              <polyline points="0,340350 1,322470.75 2,307945.75 3,300320.75 4,290754.5 5,274901.5 6,263635 7,244678.5 8,229179.5 9,212853.5 10,205590 11,197636.75 12,186164.5"/>
+            <svg viewBox="0 0 8 207440" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H8M0 103720H8M0 207440H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,207440 1,190104 2,166233 3,141619 4,129553 5,112648 6,77479 7,47177 8,0"/>
+              <polyline points="0,207440 1,202962 2,195445 3,190758 4,186617 5,179462 6,161258 7,154905 8,127899"/>
             </svg>
-            <span>Studio MCP<b>340,350</b></span>
-            <span style="top: 54.70%">Renium<b>154,186</b></span>
+            <span>Studio MCP<b>207,440</b></span>
+            <span style="top: 61.66%">Renium<b>79,541</b></span>
           </div>
-          <div class="axis"><span>0</span><span>12 tasks</span></div>
+          <div class="axis"><span>0</span><span>8 prompts</span></div>
         </figure>
       </div>
       <details>
-        <summary>See all 12 tasks</summary>
-        <p>In November 2026, we gave AI agents the same tasks on a live Roblox game. We ran each task four times with Renium and once with the default Studio MCP, with a 30-minute limit per run. We checked the results in Edit and Play.</p>
-        <p>Renium passed 46 of 48 runs and Studio MCP passed 11 of 12. Times average successful runs. Token counts include tool calls and replies, averaged over all runs and rounded to the nearest token.</p>
-        <div class="scroll" tabindex="0" role="region" aria-label="Task results">
-          <table aria-label="Time and tool tokens by task">
+        <summary>See all 8 prompts</summary>
+        <p>In December 2026, we gave Claude Opus 5.6 (Claude Code 2.1.358) the same 8 prompts on fresh Roblox Studio places: 3 runs per prompt with Renium 0.7.7 and 3 with Roblox Studio MCP (Studio 0.751), one agent at a time, with a 45-minute limit per run. Automated Play checks graded every finished place.</p>
+        <p>All 48 runs passed every check (24 of 24 per tool). Renium started with local files and <code>rbx init</code> guides; Studio MCP started with only the place file. Times and tool tokens (<code>o200k_base</code>) are means of 3 runs per prompt. See the <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md" style="text-decoration:underline;text-underline-offset:3px">prompts, setup, exceptions, and full disclosure</a>.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Prompt results">
+          <table aria-label="Time and tool tokens by prompt">
             <thead>
-              <tr><th>Task</th><th>Studio MCP time</th><th>Renium time</th><th>Studio MCP tokens</th><th>Renium tokens</th></tr>
+              <tr><th>Prompt</th><th>Studio MCP time</th><th>Renium time</th><th>Studio MCP tokens</th><th>Renium tokens</th></tr>
             </thead>
             <tbody>
-              <tr><th>Promo codes</th><td>366 s</td><td>184.25 s</td><td>56,354</td><td>17,879</td></tr>
-              <tr><th>Mute setting</th><td>211 s</td><td>133.75 s</td><td>29,546</td><td>14,525</td></tr>
-              <tr><th>Shop bugs</th><td>172 s</td><td>63.25 s</td><td>13,732</td><td>7,625</td></tr>
-              <tr><th>Daily rewards</th><td>174 s</td><td>54.75 s</td><td>17,840</td><td>9,566</td></tr>
-              <tr><th>Number formatting</th><td>259 s</td><td>180 s</td><td>29,333</td><td>15,853</td></tr>
-              <tr><th>Lobby network traffic</th><td>315 s</td><td>161.5 s</td><td>28,900</td><td>11,267</td></tr>
-              <tr><th>What’s New panel</th><td>315 s</td><td>371.5 s</td><td>39,828</td><td>18,957</td></tr>
-              <tr><th>Quest data migration</th><td>291 s</td><td>151.75 s</td><td>33,599</td><td>15,499</td></tr>
-              <tr><th>Arena map</th><td>Failed</td><td>204.75 s</td><td>21,548</td><td>16,326</td></tr>
-              <tr><th>Win streak playtest</th><td>148 s</td><td>101.5 s</td><td>14,415</td><td>7,264</td></tr>
-              <tr><th>Obby playtest</th><td>251 s</td><td>131.5 s</td><td>26,941</td><td>7,953</td></tr>
-              <tr><th>Ranked shield bugs</th><td>163 s</td><td>61.75 s</td><td>28,314</td><td>11,472</td></tr>
+              <tr><th>Coin game</th><td>140 s</td><td>98 s</td><td>17,336</td><td>4,478</td></tr>
+              <tr><th>Obby</th><td>507 s</td><td>261 s</td><td>23,871</td><td>7,518</td></tr>
+              <tr><th>Sword</th><td>127 s</td><td>147 s</td><td>24,615</td><td>4,687</td></tr>
+              <tr><th>Lost coins</th><td>65 s</td><td>29 s</td><td>12,065</td><td>4,141</td></tr>
+              <tr><th>Lag after 10 minutes</th><td>279 s</td><td>88 s</td><td>16,905</td><td>7,155</td></tr>
+              <tr><th>Pet shop</th><td>305 s</td><td>301 s</td><td>35,169</td><td>18,204</td></tr>
+              <tr><th>Shop on phones</th><td>197 s</td><td>96 s</td><td>30,302</td><td>6,352</td></tr>
+              <tr><th>Trading</th><td>482 s</td><td>624 s</td><td>47,177</td><td>27,007</td></tr>
             </tbody>
           </table>
         </div>
@@ -322,8 +318,8 @@
       <div class="pair sync">
         <div>
           <div class="metric"><strong>2.27 s</strong> to pull the entire place from Studio</div>
-          <p>Rojo 7.7.1 wrote no files in our two-way sync test. Studio ran out of memory after 21 seconds, before Rojo connected.</p>
-          <small>Renium 0.6.18 results are medians of three Windows runs. Memory excludes Studio. We tested Rojo on an earlier copy of the game.</small>
+          <p>Rojo 7.7.1 wrote no files in our November 2026 two-way sync test on Windows (Studio ran out of memory after 21 seconds).</p>
+          <small>Renium 0.6.18 results are medians of three November 2026 Windows runs. Memory excludes Studio. Live sync has not yet been re-measured on Renium 0.7.7.</small>
         </div>
         <table aria-label="Sync times and peak memory">
           <thead><tr><th>Operation</th><th>Time</th><th>Peak memory</th></tr></thead>
@@ -349,18 +345,18 @@
         <figure>
           <figcaption>
             <div class="metric"><strong>26%</strong> smaller on disk</div>
-            <p>All 684 scripts stayed in plain Luau files. Renium compressed the rest of the place.</p>
+            <p>684 of the place’s 742 scripts stayed in plain Luau files (58 sit in Chat and HttpService). Excludes the regenerated 9.67 MB sourcemap (37.12 MB with it).</p>
           </figcaption>
           <div class="bar">Original .rbxl<b>37.09 MB</b></div>
           <div class="bar" style="--width: 74%">Renium project<b>27.45 MB</b></div>
         </figure>
         <figure>
           <figcaption>
-            <div class="metric"><strong class="leading-one">1.30 s</strong> to build a place</div>
-            <p>Renium built the place 12 times with Studio closed. All 12 files were identical.</p>
+            <div class="metric"><strong>0.80 s</strong> to build a place</div>
+            <p>208,921-instance public place on a MacBook Pro M1 Pro, December 2026 (Renium 0.7.7). Omits Chat, HttpService, and InsertService without the original .rbxl.</p>
           </figcaption>
-          <div class="bar">Import .rbxl<b>1.34 s</b></div>
-          <div class="bar" style="--width: 97%">Build .rbxl<b>1.30 s</b></div>
+          <div class="bar">Import .rbxl<b>1.21 s</b></div>
+          <div class="bar" style="--width: 66%">Build .rbxl<b>0.80 s</b></div>
         </figure>
       </div>
     </section>
