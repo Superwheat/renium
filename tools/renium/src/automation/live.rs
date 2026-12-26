@@ -3018,7 +3018,8 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    match project.watcher.renew().and_then(|()| scan(project)) {
+    let watched = (project.watcher).set_inputs(&project.files, &project.roots);
+    match watched.and_then(|()| scan(project)) {
         Ok(current) => {
             control.clear_watcher_error();
             let had_failed = holds_failed(blocked);
@@ -4655,6 +4656,62 @@ mod tests {
             missing.is_empty() || cfg!(windows) && told,
             "told: {told}, {missing:?}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_written_after_the_watched_folder_came_back_are_queued() {
+        let root = crate::tests::support::project_dir("live-folder-back");
+        let source = root.join("src/server");
+        fs::create_dir_all(source.join("Old")).unwrap();
+        let mut project = project_at(&root);
+        project.files = BTreeSet::from([root.join("renium.project.json")]);
+        project.roots = BTreeSet::from([source.clone()]);
+        (project.watcher.set_inputs(&project.files, &project.roots)).unwrap();
+        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let mut settle = |project: &mut WatchProject| {
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_secs(1) {
+                let event = receive_project_event(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    Duration::from_millis(50),
+                )
+                .unwrap();
+                let mut lost = event.rescan || project.watcher.take_overflowed();
+                let changed = rescan_project_if_due(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    &mut (Instant::now() - RESCAN_RETRY),
+                    &mut lost,
+                );
+                if event.changed || changed {
+                    quiet = Instant::now();
+                }
+            }
+            pending.clone()
+        };
+        for (round, moved) in [false, true].into_iter().enumerate() {
+            if moved {
+                fs::rename(&source, root.join("src/old")).unwrap();
+            } else {
+                fs::remove_dir_all(&source).unwrap();
+            }
+            settle(&mut project);
+            fs::create_dir_all(&source).unwrap();
+            for name in ["First", "Second"] {
+                let file = source.join(format!("{name}{round}.luau"));
+                fs::write(&file, "return 1\n").unwrap();
+                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
