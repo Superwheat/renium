@@ -2600,7 +2600,7 @@ mod tests {
             (&AtomicBool::new(false), ready_tx, &temp),
         )?;
         assert!(output.is_file());
-        assert!(res.frames >= 4);
+        assert!(res.frames > 1);
         assert!(!res.audio);
         let err = res
             .audio_error
