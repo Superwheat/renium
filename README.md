@@ -20,14 +20,14 @@ _Your AI agent can do everything in Studio, even what Studio MCP can’t: protec
 
 ### Native speed at any scale
 
-<img src=".github/assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Sync and build comparison. Live Studio sync on a 202,552-instance place (Windows, November 2026): Renium 0.6.18 pulled in 2.27 s and pushed in 7.39 s; Azul 2.5.0 pulled scripts in 16.1 s or packed in 31.0 s with no Terrain or unions, and projected 26 minutes to push; Argon 2.0.29 stopped after 55 s and ran out of memory at 6.9 GB; Rojo 7.7.1 ran out of memory after 21 s. Offline .rbxl import and build on a 208,921-instance public place (MacBook Pro M1 Pro, December 2026): Renium 0.7.7 imported in 1.21 s and built in 0.80 s; Rojo 7.8.1 failed on the unmodified place in 2.46 s, imported in 3.59 s with 2,480 names changed, and built in 1.68 s; Argon 2.0.29 built Rojo's project in 3.23 s with references missing and has no import; Azul 2.7.0 has neither.">
+<img src=".github/assets/benchmarks/tool-comparison-speed-memory.png" width="100%" alt="Sync and build comparison. Live Studio sync on a 202,552-instance place (Windows, November 2026): Renium 0.6.18 pulled in 2.27 s and pushed in 7.39 s; Argon 2.0.29 stopped after 55 s and ran out of memory at 6.9 GB; Rojo 7.7.1 ran out of memory after 21 s. Offline .rbxl import and build on a 208,921-instance public place (MacBook Pro M1 Pro, December 2026): Renium 0.7.7 imported in 1.21 s and built in 0.80 s; Rojo 7.8.1 failed on the unmodified place in 2.46 s, imported in 3.59 s with 2,480 names changed, and built in 1.68 s; Argon 2.0.29 built Rojo's project in 3.23 s with references missing and has no import.">
 
 </div>
 
 Renium transfers a whole place in Studio’s binary format. In our November 2026 **202,552-instance** Windows test, Renium 0.6.18 pulled the place in **2.27 s** and pushed it into an empty Studio window in **7.39 s**, with a single script edit reaching Studio in **0.19 s**. In December 2026 offline tests on a **208,921-instance** public place (MacBook Pro M1 Pro), Renium 0.7.7 imported the `.rbxl` in **1.21 s** and built it in **0.80 s**.
 
 <details>
-<summary>All timings, peak memory, and comparisons with Argon, Rojo, and Azul</summary>
+<summary>All timings, peak memory, and comparisons with Argon and Rojo</summary>
 
 <br/>
 
@@ -53,17 +53,17 @@ Live sync numbers above are from November 2026 on Windows x64 with Studio 0.750.
 
 **Live Studio sync (November 2026, 202,552-instance place, Windows)**
 
-| Operation | Renium 0.6.18 | Argon 2.0.29 | Rojo 7.7.1 | Azul 2.5.0 |
-|---|---|---|---|---|
-| Studio → files | ✅ 2.27 s · 0.93 GiB | ❌ Stopped after 55 s | ❌ Two-way sync hit out of memory after 21 s, wrote nothing | ⚠️ 16.1 s scripts only; 31.0 s `azul pack` (no Terrain or unions) |
-| Files → Studio | ✅ 7.39 s · 1.21 GiB | ❌ Out of memory at 6.9 GB | ❌ Out of memory after 21 s | ⚠️ 3 min measured + 23 min projected (`azul build`) |
+| Operation | Renium 0.6.18 | Argon 2.0.29 | Rojo 7.7.1 |
+|---|---|---|---|
+| Studio → files | ✅ 2.27 s · 0.93 GiB | ❌ Stopped after 55 s | ❌ Two-way sync hit out of memory after 21 s, wrote nothing |
+| Files → Studio | ✅ 7.39 s · 1.21 GiB | ❌ Out of memory at 6.9 GB | ❌ Out of memory after 21 s |
 
 **Offline `.rbxl` import and build (December 2026, 208,921-instance public place, MacBook Pro M1 Pro)**
 
-| Operation | Renium 0.7.7 | Argon 2.0.29 | Rojo 7.8.1 | Azul 2.7.0 |
-|---|---|---|---|---|
-| Import `.rbxl` | ✅ 1.21 s · 0.68 GiB | ❌ No import | ⚠️ Failed in 2.46 s as is; 3.59 s · 2.47 GiB with 2,480 names changed | ❌ No import |
-| Build `.rbxl` | ✅ 0.80 s · 0.90 GiB | ⚠️ 3.23 s · 2.17 GiB from Rojo's project (part references missing) | ✅ 1.68 s · 2.18 GiB (from the renamed copy) | ❌ No build |
+| Operation | Renium 0.7.7 | Argon 2.0.29 | Rojo 7.8.1 |
+|---|---|---|---|
+| Import `.rbxl` | ✅ 1.21 s · 0.68 GiB | ❌ No import | ⚠️ Failed in 2.46 s as is; 3.59 s · 2.47 GiB with 2,480 names changed |
+| Build `.rbxl` | ✅ 0.80 s · 0.90 GiB | ⚠️ 3.23 s · 2.17 GiB from Rojo's project (part references missing) | ✅ 1.68 s · 2.18 GiB (from the renamed copy) |
 
 A Renium build restores all 208,921 instances of the public place and every property value except 10 out of 7.1 million. Because `Chat`, `HttpService`, and `InsertService` are read from the original `.rbxl`, building without that file omits them. In a December 2026 Mac push of the 202,552-instance place, Renium 0.7.7 left 482 properties unwritten and flagged them in its output.
 
@@ -100,11 +100,11 @@ rbx play -x --errors
 
 Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studio window. Renium gives agents **one MCP tool** for the whole job, from place files to playtests to publishing, including everything Studio MCP can’t do:
 
-- **Keeps the whole place in Git**, down to protected data: `MeshId`, `CollisionFidelity`, Terrain voxels, unions, and collision hulls.
+- **Keeps the whole place in Git**, including properties closed to plugins (`MeshId`), Terrain voxels, unions, and collision hulls.
 - **Works with Studio closed.** Import, search, edit, and build a saved `.rbxl` with no Studio running.
 - **Starts and closes Studio itself**, in the background, including the startup dialogs.
 - **Runs multiplayer tests in one command**, with Luau and input on each client. Studio MCP has no tool for it.
-- **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends keyboard and mouse.
+- **Sends touch, gamepad, and drag input** without taking focus. Studio MCP sends mouse, one-finger drag, and keys (no gamepad).
 - **Records Edit and Play at 60 FPS in up to 4K** with game audio while your speakers stay muted. Studio MCP records playtests only.
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
@@ -126,31 +126,31 @@ In December 2026, we ran Claude Opus 5.6 at high effort on the same 8 prompts th
 
 ### Sync everything Studio actually saves
 
-<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 took 27.45 MB (18 stores and 684 scripts, excluding its regenerated 9.67 MB editor sourcemap). Rojo 7.8.1 took 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. Azul 2.7.0 took 371 MB including its 366.87 MB sourcemap and 681 scripts (no Terrain voxels or union geometry). In November 2026, Argon 2.0.29 stopped after 9,952 files.">
+<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 took 27.45 MB (18 stores and 684 scripts, excluding its regenerated 9.67 MB editor sourcemap). Rojo 7.8.1 took 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. In November 2026, Argon 2.0.29 stopped after 9,952 files.">
 
 </div>
 
 Scripts remain plain `.luau` files, while compressed stores hold the rest of the place for Git diffs and merges. Our 37.09 MB place drops to **27.45 MB** (**0.74×**) across **18 stores** and **684 scripts**, leaving out the regenerated 9.67 MB editor `sourcemap.json`. The remaining 58 scripts sit in `Chat` and `HttpService`, which stay inside the imported `.rbxl`.
 
-| Capability | Renium | Rojo | Argon | Azul | Studio MCP |
+| Capability | Renium | Rojo | Argon | Studio MCP | [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) |
 |---|---|---|---|---|---|
-| Sync to local files & Git | ✅ Two-way + merge | ⚠️ Files → Studio; two-way only for existing script text (stops if Workspace is in project) | ✅ Two-way | ⚠️ Two-way for scripts only | ❌ Direct edits only |
-| Protected properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ⚠️ Files → Studio & offline only | ⚠️ `MeshId` only (`CollisionFidelity` resets to Box) | ⚠️ `MeshId` via pack/build only (`CollisionFidelity` resets to Default) | ❌ |
-| Terrain voxels, collision hulls & unions | ✅ Full two-way | ⚠️ Hulls & unions files → Studio; voxels offline only | ❌ `MaterialColors` only | ❌ | ❌ |
-| Whole-place sync (202k instances, Nov 2026) | ✅ 2.27 s pull, 7.39 s push (0.6.18) | ❌ Out of memory (7.7.1) | ❌ Stopped / out of memory | ⚠️ 16.1 s scripts, 31.0 s pack; ~26 min projected push (2.5.0) | ❌ |
-| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped at 9,952 files (November 2026) | ⚠️ 371 MB packed (includes sourcemap) | ❌ |
-| Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ | ❌ Needs Studio open |
-| Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard, mouse & nav only |
-| 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only; no audio control |
-| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ Console only | ⚠️ No tool; scripted through Luau |
+| Sync to local files & Git | ✅ Two-way + merge | ⚠️ Files → Studio; two-way only for existing script text (stops if Workspace is in project) | ✅ Two-way | ❌ Direct edits only | ❌ Direct edits only |
+| Properties closed to plugins (`MeshId`) | ✅ Read & write | ⚠️ Files → Studio & offline only | ✅ Read & write | ⚠️ Read only | ⚠️ Read only |
+| Terrain voxels, collision hulls & unions | ✅ Full two-way | ⚠️ Hulls & unions files → Studio; voxels offline only | ❌ `MaterialColors` only | ❌ | ⚠️ Unions & hulls via `.rbxm`; no Terrain |
+| Whole-place sync (202k instances, Nov 2026) | ✅ 2.27 s pull, 7.39 s push (0.6.18) | ❌ Out of memory (7.7.1) | ❌ Stopped / out of memory | ❌ | ❌ `.rbxm` export & import only |
+| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped at 9,952 files (November 2026) | ❌ | ❌ |
+| Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ Needs Studio open | ❌ Needs Studio open |
+| Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ⚠️ Mouse & one-finger drag, keys; no gamepad | ⚠️ Mouse drag, keys & taps; no gamepad |
+| 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ⚠️ Playtest video only; no audio control | ⚠️ 60 FPS in front, 15 behind; no audio |
+| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ No tool; scripted through Luau | Pending |
 
-Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1, Azul 2.5.0). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1, Azul 2.7.0, Argon 2.0.29). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP: Studio 0.751, December 2026.
+Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS and Studio MCP video details from their docs).
 
 ---
 
 ## What Renium handles
 
-- **Protected properties and geometry.** Edit `MeshPart.MeshId` and `CollisionFidelity`, and sync Terrain voxels, unions, and collision hulls.
+- **Properties closed to plugins and geometry.** Edit `MeshPart.MeshId` (along with plugin-writable properties like `CollisionFidelity`), and sync Terrain voxels, unions, and collision hulls.
 - **Two-way merging.** Renium merges independent changes automatically. If Studio and your editor change the same value differently, you get a diff to resolve.
 - **Offline `.rbxl` workflows.** Import, build, search, diff, and edit saved place data with Studio closed.
 - **Studio lifecycle.** Launch, reopen, save, and close Studio windows in the background, with no window open beforehand. Renium handles common startup dialogs without taking focus.
