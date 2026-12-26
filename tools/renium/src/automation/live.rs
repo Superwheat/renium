@@ -4624,23 +4624,31 @@ mod tests {
             written
         });
         let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
-        let (mut quiet, mut told) = (Instant::now(), false);
-        while quiet.elapsed() < Duration::from_secs(1) {
+        let mut told = false;
+        let mut receive = |pending: &mut BTreeSet<PathBuf>| {
             let event = receive_project_event(
                 &mut project,
                 &BTreeMap::new(),
-                &mut pending,
+                pending,
                 &mut blocked,
                 &control,
                 Duration::from_millis(50),
             )
             .unwrap();
             told |= event.rescan || project.watcher.take_overflowed();
-            if event.changed || !writer.is_finished() {
+            event.changed
+        };
+        while !writer.is_finished() {
+            receive(&mut pending);
+        }
+        let written = writer.join().unwrap();
+        // A busy computer can take seconds to tell of a change.
+        let mut quiet = Instant::now();
+        while !written.is_subset(&pending) && quiet.elapsed() < Duration::from_secs(20) {
+            if receive(&mut pending) {
                 quiet = Instant::now();
             }
         }
-        let written = writer.join().unwrap();
         // A Windows too busy to keep up says so, and Live Sync looks through all files.
         let missing = written.difference(&pending).collect::<Vec<_>>();
         assert!(
