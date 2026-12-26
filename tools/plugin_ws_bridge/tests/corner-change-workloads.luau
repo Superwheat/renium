@@ -151,10 +151,14 @@ local dependencies = { BridgeScriptDocuments = { readSource = function(instance)
 	RbxDom = { getContentPropertyAliases = contentAliases,
 		getReferencePropertyNames = function(className) return if className == "SpringConstraint" then { "Attachment0", "Attachment1" } else {} end,
 		findCanonicalPropertyDescriptor = function(_, property)
-			return { dataType = "UDim", serialization = if property == "AbsoluteSize" then "DoesNotSerialize" else nil }
+			local saved = { AbsoluteSize = "DoesNotSerialize", MeshId = { Migrate = { To = "MeshContent" } }, Size = { SerializesAs = "size" } }
+			return { dataType = "UDim", serialization = saved[property] }
 		end } }
 dependencies.BridgeFollowers = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeFollowers.module.luau"),
 	{ environment = { game = testGame, workspace = workspace, script = { Parent = dependencies }, require = function(module) return module end } })()
+for name, isView in { AbsoluteSize = true, MeshId = true, Size = false, Transparency = false } do
+	assert(dependencies.BridgeFollowers.isView("Part", name) == isView, name)
+end
 local deferred = nil
 local capturedDelays = nil
 local function flushDeferred()

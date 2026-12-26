@@ -60,8 +60,8 @@ end
 -- attachment are. Enabled is saved under other names.
 function BridgeFollowers.isView(className: string, name: string): boolean
 	local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(className, name)
-	return descriptor ~= nil and name ~= "Enabled"
-		and (descriptor.serialization == "DoesNotSerialize" or type(descriptor.serialization) == "table")
+	local saved = descriptor and descriptor.serialization
+	return name ~= "Enabled" and (saved == "DoesNotSerialize" or type(saved) == "table" and saved.Migrate ~= nil)
 end
 
 function BridgeFollowers.beside(instance: Instance, name: string): string?
