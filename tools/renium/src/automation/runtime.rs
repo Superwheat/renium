@@ -973,15 +973,18 @@ pub(crate) fn pull_into_files(
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
         Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        with_edited_beside_lost,
     };
     let listed = ListedOnce::begin();
     let reading = crate::app::profile::span("pull arguments read");
     let mut args = automation_pull_args(context, parameters)?;
     drop(reading);
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
-    let parsed_services = parse_services(&args.services)?;
+    let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
+        parsed_services = with_edited_beside_lost(context, &synced, parsed_services);
+        args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
         let _span = crate::app::profile::span("moved files followed");
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
@@ -1127,7 +1130,14 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
         result["next"] = json!(kept_files_next(services, published));
     }
     let unheld = crate::project::config::unheld_note(&published.unheld);
+    let back = (!published.back.is_empty()).then(|| {
+        format!(
+            "Back in the files, as each was deleted or moved into a service whose store was gone: {}.",
+            automation::reconcile::named_paths(&published.back)
+        )
+    });
     let mut notes = Vec::from_iter(unheld.as_deref());
+    notes.extend(back.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(

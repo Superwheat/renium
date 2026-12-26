@@ -1520,6 +1520,7 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         .collect::<BTreeSet<_>>();
     // The children the stage has already, each taken by one instance.
     let mut held = settings_children_by_parent(&destination);
+    let mut made = Vec::new();
     for (source_index, source_instance) in mounted.instances.iter().enumerate() {
         let destination_index = if roots.contains(&source_index) && single_root {
             target_index
@@ -1553,6 +1554,7 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
             );
         }
         used_ids.remove(&current_id);
+        made.push(current_id);
         used_ids.insert(output_id.clone());
         let output = &mut destination.instances[destination_index];
         output.settings_id.clone_from(&output_id);
@@ -1568,7 +1570,11 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         id_map.insert(source_instance.settings_id.clone(), output_id);
     }
     // What the stage made before for the same instances, this store holds.
-    note_stage(|record| id_map.values().for_each(|id| _ = record.adopted.remove(id)));
+    note_stage(|record| {
+        for id in made.iter().chain(id_map.values()) {
+            record.adopted.remove(id);
+        }
+    });
     remap_mounted_document_references(
         &mounted,
         &mut destination,

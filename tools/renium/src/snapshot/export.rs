@@ -1305,6 +1305,7 @@ impl ExportProjectStage {
             own,
             both,
             held,
+            back,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1533,6 +1534,7 @@ impl ExportProjectStage {
             publish_paths: std::mem::take(&mut self.publish_paths),
             settled: staged,
             both,
+            back,
             written,
         })
     }
@@ -1614,10 +1616,18 @@ impl ExportProjectStage {
             .as_ref()
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
-        if let Some(files) = guard.last_sync.as_ref().filter(|_| !conflicts.is_empty()) {
+        // What an edited store has may have come from one the files lost.
+        let mut lost = guard.lost_stores(current, staged);
+        if !kept.iter().any(|path| is_store_path(path))
+            && !guard.changed_form(project_root, &lost, &kept)
+        {
+            lost.clear();
+        }
+        let unlike = !conflicts.is_empty() || !lost.is_empty();
+        if let Some(files) = guard.last_sync.as_ref().filter(|_| unlike) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
-            let edited = kept.iter().chain(studio).cloned().collect();
+            let edited = kept.iter().chain(studio).chain(lost).cloned().collect();
             let left = |store: &Path| {
                 guard.leaves_missing_stores
                     && files.hashes.contains_key(store)
@@ -1635,6 +1645,7 @@ impl ExportProjectStage {
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
+                found.back = pulled.back;
                 merged = scope;
             }
         }
@@ -1887,6 +1898,8 @@ struct Unsynced {
     both: SettledFiles,
     /// That of those that differ from Studio's, where some hold more.
     held: StudioOverrides,
+    /// The instances that `with_what_may_have_moved` put back.
+    back: Vec<String>,
 }
 
 /// The files `edited` with all else of the services they belong to, without
@@ -2267,6 +2280,8 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
+    /// The instances that `with_what_may_have_moved` put back.
+    pub(crate) back: Vec<String>,
     /// What the publish wrote at the `changed_roots`, which somebody may have
     /// edited since.
     pub(crate) written: ProjectSnapshot,
@@ -2485,6 +2500,34 @@ impl PullGuard {
         !self.leaves_missing_stores
             && !local.contains_key(path)
             && (is_store_path(path) || self.gone_with_stores.contains(path))
+    }
+
+    /// Whether one of the files `kept` is a script of a `lost` store that the
+    /// last sync has in the other form of its file.
+    fn changed_form(&self, project_root: &Path, lost: &[&PathBuf], kept: &[PathBuf]) -> bool {
+        let Some(files) = self.last_sync.as_ref().filter(|_| !lost.is_empty()) else {
+            return false;
+        };
+        let folders = script_folders(project_root, lost.iter().copied());
+        (kept.iter())
+            .filter(|path| folders.iter().any(|(_, folder)| path.starts_with(folder)))
+            .filter_map(|path| crate::automation::reconcile::other_file_form(path))
+            .any(|other| files.hashes.contains_key(&other))
+    }
+
+    /// The stores that the last sync knew and Studio still has, and the project
+    /// lost.
+    fn lost_stores<'a>(
+        &self,
+        local: &BTreeMap<PathBuf, PublishEntryState>,
+        incoming: &'a BTreeMap<PathBuf, PublishEntryState>,
+    ) -> Vec<&'a PathBuf> {
+        let known = |path: &PathBuf| {
+            (self.last_sync.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
+        };
+        let lost =
+            |path: &&PathBuf| is_store_path(path) && known(path) && self.is_lost(path, local);
+        incoming.keys().filter(lost).collect()
     }
 
     /// Keeps the files' values in the staged stores where Studio holds what
