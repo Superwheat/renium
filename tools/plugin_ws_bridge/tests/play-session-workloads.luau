@@ -66,6 +66,7 @@ local function studio(role)
 			RunState = roblox.Enum.RunState.Stopped,
 			IsEdit = function() return role == "edit" end,
 			IsRunning = function() return role ~= "edit" and self.running end,
+			IsRunMode = function() return self.runMode end,
 			IsClient = function() return false end,
 			IsServer = function() return true end,
 			IsStudio = function() return true end,
@@ -141,6 +142,9 @@ do
 	assert(listed.running and listed.players[1] == "Player1" and #listed.left == 0)
 	server.leave({ Name = "Player2" })
 	assert(server.play({ listPlayers = true }).left[1] == "Player2", "a start hears of a player who was kicked")
+	assert(server.play({}).mode == nil)
+	server.runMode = true
+	assert(server.play({}).mode == "run", "a Run that a person started has no player to wait for")
 	server.close()
 	assert(not server.play({}).running, "a server whose close callbacks run is ending")
 	server = studio("play-server")

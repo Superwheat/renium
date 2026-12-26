@@ -6293,7 +6293,7 @@ updateMouse()
 			engineStarted = playSession.engineStarted,
 			executing = playSession.executionPending,
 			sessionDevice = deviceSession and deviceSession.current,
-			mode = playSession.mode,
+			mode = playSession.mode or (if RunService:IsRunMode() then "run" else nil),
 			players = playSession.players,
 			launchNonce = playSession.launchNonce,
 			endedLaunchNonce = playSession.endedLaunchNonce,

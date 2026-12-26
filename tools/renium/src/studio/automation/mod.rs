@@ -8020,14 +8020,19 @@ impl PlayState {
         play_status_is_running(&self.status) || !self.running.is_empty()
     }
 
-    /// Whether the running test ends: its Edit window says so only later.
-    fn is_ending(&self, bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
-        let closes = |client: &Value| {
-            client["role"] == BRIDGE_ROLE_PLAY_SERVER
-                && play_client_status(bridge, client)
-                    .is_some_and(|status| !play_status_is_running(&status))
-        };
-        self.running.iter().any(closes) || sessions::over(bridge, edit_runtime_id).is_some()
+    /// Whether the running test goes on. Its server knows: the Edit window hears
+    /// later that it ends, and never the mode of one a person started.
+    fn goes_on(&mut self, bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
+        let server = (self.running.iter()).find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER);
+        if let Some(server) = server.and_then(|server| play_client_status(bridge, server)) {
+            if let Some(mode) = server["mode"].as_str() {
+                self.status["mode"] = json!(mode);
+            }
+            if !play_status_is_running(&server) {
+                return false;
+            }
+        }
+        sessions::over(bridge, edit_runtime_id).is_none()
     }
 
     fn into_status(mut self, bridge: &BridgeServer) -> Value {
@@ -8435,9 +8440,9 @@ fn wait_for_studio_play_ready(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut restored = false;
     loop {
-        let state = PlayState::read(bridge, runtime_id, None)?;
+        let mut state = PlayState::read(bridge, runtime_id, None)?;
         let out_of_time = Instant::now() >= deadline;
-        if state.is_running() && (out_of_time || !state.is_ending(bridge, runtime_id)) {
+        if state.is_running() && (state.goes_on(bridge, runtime_id) || out_of_time) {
             return Ok(Some(state.into_status(bridge)));
         }
         if play_status_is_stopped(&state.status) && (state.closing.is_empty() || out_of_time) {
@@ -9034,6 +9039,20 @@ mod play_state_tests {
         };
         let running = wait_for_studio_play_ready(&bridge, "edit", &wait).unwrap();
         assert!(running.is_none(), "{running:?}");
+
+        let bridge = fixture();
+        data_model(
+            &bridge,
+            edit_info("edit", 20),
+            |_| json!({ "ok": true, "running": true }),
+        );
+        data_model(
+            &bridge,
+            play_info("server", "edit", BRIDGE_ROLE_PLAY_SERVER, "", 20),
+            |_| json!({ "ok": true, "running": true, "mode": "run" }),
+        );
+        let running = wait_for_studio_play_ready(&bridge, "edit", &thread::sleep).unwrap();
+        assert_eq!(running.unwrap()["mode"], "run", "no player joins it");
     }
 
     #[test]
