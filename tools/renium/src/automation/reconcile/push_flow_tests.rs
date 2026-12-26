@@ -4107,6 +4107,163 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// `rbx ps NEW.luau` gives the script a row in the store too. Live Sync, which
+/// finds both changed, would make it a second time.
+#[test]
+fn live_sync_sends_nothing_again_that_a_command_sent() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let [store, new] = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/New.luau",
+    ]
+    .map(PathBuf::from);
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    (document.instances).push(settings_instance("New", "New", "ModuleScript", Some(0)));
+    document.write_file(&root.join(&store))?;
+    crate::system::files::atomic_write_file(&root.join(&new), b"return 1")?;
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let paths = [new.clone(), store];
+    let pushed = coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    assert_eq!(pushed.summary["unchanged"], true);
+
+    // Live Sync knows of the script from then on.
+    fs::remove_file(root.join(&new))?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            assert!(input.plan.changed_paths.contains(&new));
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &paths[..1], None)?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    Ok(())
+}
+
+/// A script whose file is gone for a moment may be taken for one that moved to
+/// a new file. Its own file is that of a new script once it is back.
+#[test]
+fn a_file_that_is_back_where_a_script_moved_from_is_sent() -> Result<()> {
+    use super::moved_files::{Chosen, Reach, follow_moved_files, with_moved};
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = root.join("instances/ReplicatedStorage.renium");
+    let [old, new, respelled] =
+        ["Old", "New", "old"].map(|name| root.join(format!("src/ReplicatedStorage/{name}.luau")));
+    let mut document = SettingsBytecode::read_file(&store)?;
+    (document.instances).push(settings_instance("Old", "Old", "ModuleScript", Some(0)));
+    document.write_file(&store)?;
+    crate::system::files::atomic_write_file(&old, b"return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let synced = synced_files(context, bridge)?;
+    let held = fs::read(&store)?;
+
+    for (now, is_back) in [(new, true), (respelled, false)] {
+        fs::rename(&old, &now)?;
+        let chosen = Chosen::new(root, std::slice::from_ref(&now));
+        let followed = follow_moved_files(context, bridge, &synced, Reach::Some(&chosen))?;
+        if is_back {
+            fs::copy(&now, &old)?;
+        }
+        let sent = with_moved(context, &synced, followed, &chosen)?;
+        let mut expected = vec![store.clone(), now.clone()];
+        if is_back || !old.exists() {
+            expected.push(old.clone());
+        }
+        expected.sort();
+        assert_eq!(sent, expected);
+        fs::rename(&now, &old)?;
+        crate::system::files::atomic_write_file(&store, &held)?;
+    }
+    Ok(())
+}
+
+/// Files that are gone for a moment take their scripts out of the store. One
+/// that is there gives its script back, or Studio would keep that for good, and
+/// one that is not is sent when it comes.
+#[test]
+fn live_sync_goes_by_the_files_of_the_scripts_a_store_lost() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let [store, file] = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/Main.luau",
+    ]
+    .map(PathBuf::from);
+    let without = fs::read(root.join(&store))?;
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    (document.instances).push(settings_instance("Main", "Main", "ModuleScript", Some(0)));
+    document.write_file(&root.join(&store))?;
+    crate::system::files::atomic_write_file(&root.join(&file), b"return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    let push = |paths: &[&PathBuf], deletes: bool| -> Result<bool> {
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                assert_eq!(input.plan.instance_deletes.is_empty(), !deletes);
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary: summary(false),
+                })
+            }));
+        });
+        let paths = paths.iter().copied().cloned().collect::<Vec<_>>();
+        coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+        Ok(MUTATION.with(|slot| slot.borrow_mut().take()).is_none())
+    };
+    let write = |path: &Path, bytes: &[u8]| {
+        crate::system::files::atomic_write_file(&root.join(path), bytes)
+    };
+    for text in ["return 1", "return 2"] {
+        write(&store, &without)?;
+        write(&file, text.as_bytes())?;
+        assert_eq!(push(&[&store, &file], false)?, text == "return 2");
+        let held = SettingsBytecode::read_file(&root.join(&store))?;
+        assert!((held.instances.iter()).any(|row| row.settings_id == "Main"));
+    }
+    write(&store, &without)?;
+    fs::remove_file(root.join(&file))?;
+    assert!(push(&[&store], true)?);
+    write(&file, b"return 2")?;
+    assert!(push(&[&file], false)?);
+    Ok(())
+}
+
 /// A store goes whole, with the names of all its scripts.
 #[test]
 fn a_push_of_one_renamed_script_takes_the_others_of_its_store_along() -> Result<()> {

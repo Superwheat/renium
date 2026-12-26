@@ -7460,7 +7460,8 @@ fn fetch_live_source_batch(
 // preflight and history recording scoped to real edits. A final line break
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
-// Returns how many it dropped.
+// Where the push takes an instance away or puts one, what Studio holds now is
+// another script's text. Returns how many it dropped.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
@@ -7481,12 +7482,16 @@ fn drop_unchanged_source_changes(
         return Ok(0);
     }
     let sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let placed = placed_by(changes);
     let unchanged = indexes
         .iter()
         .copied()
         .filter(|index| {
             let change = &changes.source_changes[*index];
+            let (names, ordinals) = (&change.path_segments, &change.path_ordinals);
+            let mut ends = (1..=names.len().min(ordinals.len())).rev();
             *index < own
+                && !ends.any(|end| placed.contains(&(&names[..end], &ordinals[..end])))
                 && matches!(
                     sources.get(index),
                     Some(Ok(live))
@@ -7543,6 +7548,24 @@ fn drop_unchanged_source_changes(
         keep
     });
     Ok(unchanged.len())
+}
+
+/// Where the push makes an instance, and from where to where it moves one.
+fn placed_by(changes: &EditorChangeSet) -> HashSet<(&[String], &[usize])> {
+    let sent = changes.instance_changes.iter().flat_map(|c| &c.instances);
+    let places = sent.flat_map(|instance| {
+        let now = (&*instance.path_segments, &*instance.path_ordinals);
+        let was = (
+            &*instance.previous_path_segments,
+            &*instance.previous_path_ordinals,
+        );
+        let moves = !was.0.is_empty() && was != now;
+        [
+            (moves || instance.recreate).then_some(now),
+            moves.then_some(was),
+        ]
+    });
+    places.flatten().collect()
 }
 
 /// The scripts a push removes because their files are gone.
@@ -11856,11 +11879,14 @@ pub(crate) mod sync_tests {
     }
 
     /// A push counts the scripts Studio holds without the file's final line
-    /// break; other line breaks are the same script, sent or not.
+    /// break; other line breaks are the same script, sent or not. What stands
+    /// where the push makes a script or moves one from is another script.
     #[test]
     fn a_push_counts_the_scripts_studio_holds_without_the_final_line_break() -> anyhow::Result<()> {
         use super::{EditorChangeSet, drop_unchanged_source_changes, verify_editor_source_changes};
-        use crate::editor::types::EditorSourceChange;
+        use crate::editor::types::{
+            EditorInstanceChange, EditorInstanceDescriptor, EditorSourceChange,
+        };
         use crate::studio::bridge::routing_tests;
         use serde_json::{Value, json};
         use tungstenite::{Message, WebSocket, protocol::Role};
@@ -11870,6 +11896,8 @@ pub(crate) mod sync_tests {
             ("return 2\n", "return 2"),
             ("a\r\nb", "a\nb"),
             ("return 3", "return 4"),
+            ("return 5", "return 5"),
+            ("return 6", "return 6"),
         ];
         let bridge = routing_tests::fixture();
         let stream = routing_tests::connect(&bridge, 0, routing_tests::edit_info("sources", 20));
@@ -11910,10 +11938,31 @@ pub(crate) mod sync_tests {
                     deleted: false,
                 })
                 .collect(),
+            instance_changes: vec![EditorInstanceChange {
+                mode: "upsertInstances".into(),
+                service: "ServerStorage".into(),
+                allow_deletes: false,
+                preserve_instances: Vec::new(),
+                instances: vec![
+                    EditorInstanceDescriptor {
+                        path_segments: vec!["ServerStorage".into(), "Script4".into()],
+                        path_ordinals: vec![1, 1],
+                        recreate: true,
+                        ..Default::default()
+                    },
+                    EditorInstanceDescriptor {
+                        path_segments: vec!["ServerStorage".into(), "Moved".into()],
+                        path_ordinals: vec![1, 1],
+                        previous_path_segments: vec!["ServerStorage".into(), "Script5".into()],
+                        previous_path_ordinals: vec![1, 1],
+                        ..Default::default()
+                    },
+                ],
+            }],
             ..EditorChangeSet::default()
         };
         let verification = verify_editor_source_changes(&bridge, &changes, None)?;
-        assert_eq!((verification.verified, verification.inexact), (3, 1));
+        assert_eq!((verification.verified, verification.inexact), (5, 1));
         let args = crate::cli::PushEditorChangesArgs::new(
             crate::cli::ProjectSourceArgs {
                 project_root: ".".into(),
@@ -11924,6 +11973,12 @@ pub(crate) mod sync_tests {
         assert_eq!(
             drop_unchanged_source_changes(&bridge, &mut changes, &args)?,
             2
+        );
+        let sent = changes.source_changes.iter();
+        let sent = sent.map(|sent| sent.path_segments[1].as_str());
+        assert_eq!(
+            sent.collect::<Vec<_>>(),
+            ["Script1", "Script3", "Script4", "Script5"]
         );
         drop(bridge);
         let _ = plugin.join();

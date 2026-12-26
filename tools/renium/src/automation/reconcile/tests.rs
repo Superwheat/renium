@@ -428,6 +428,34 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         let sent = SnapshotEntry::File(b"return 'edited since'".to_vec());
         assert!(recorded()?.entries[&source] == sent, "{text}");
     }
+    // A push that read the files while one was away took it out of Studio,
+    // whatever it named.
+    let new = source.with_file_name("New.luau");
+    let coordinator = Coordinator::default();
+    let sent = || -> Result<_> {
+        let sent = crate::snapshot::export::collect_publish_hashes(&root, &sources)?;
+        let synced = saved_synced_files(&root, "pull-test")?.unwrap();
+        synced.remember(&sources, &[], &sent, BTreeMap::new())
+    };
+    let whole =
+        || coordinator.record_full_editor_push_with_gate_held(&context, "pull-test", &bridge);
+    for named in [Some([root.join(&source)]), None] {
+        sent()?;
+        assert_eq!(whole()?.1, Vec::<PathBuf>::new());
+        assert!(recorded()?.entries.contains_key(&new));
+        fs::remove_file(root.join(&new))?;
+        sent()?;
+        fs::write(root.join(&new), "return 'new'")?;
+        let side = BaselineSide::Pushed;
+        let (_, left) = match &named {
+            Some(paths) => {
+                coordinator.advance_baseline(&context, &bridge, "pull-test", paths, side)?
+            }
+            None => whole()?,
+        };
+        assert_eq!(left, std::slice::from_ref(&new), "{named:?}");
+        assert!(!recorded()?.entries.contains_key(&new), "{named:?}");
+    }
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
@@ -3907,30 +3935,37 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
     let text = script_text(&merged, "B.luau");
     assert_eq!(text.as_deref(), Some("return 'edit'"));
 
-    // Studio can hold a copy of the script at its new name already: the text
-    // goes to the script, whatever stands at the path.
-    let files = scripts_snapshot(
-        &[("a", "B", "ModuleScript"), ("copy", "B", "ModuleScript")],
-        &[("B.luau", "return 'edit'"), ("B_2.luau", "return 'edit'")],
-    );
-    let studio = scripts_snapshot(
-        &[("a", "A", "ModuleScript"), ("copy", "B", "ModuleScript")],
-        &[("A.luau", "return 'base'"), ("B.luau", "return 'edit'")],
-    );
-    let mut prepared = HashMap::new();
-    let found = Some(&mut prepared);
-    let differing =
-        super::replacement::snapshot_differences_prepared(&files, &studio, found, true).unwrap();
-    let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
-        &studio, &files, &differing, &prepared, false, false,
-    )
-    .unwrap();
-    let text = PathBuf::from("src/ReplicatedStorage/B.luau");
-    assert!(
-        plan.changed_paths.contains(&text),
-        "{:?}",
-        plan.changed_paths
-    );
+    // Studio can hold the text where a script goes or comes already, as that
+    // of a copy or of the one that left: it goes to the script all the same.
+    let script = |id, name| (id, name, "ModuleScript");
+    let moved = [("A.luau", "return 'base'"), ("B.luau", "return 'base'")];
+    let copied = [("B.luau", "return 'edit'"), ("B_2.luau", "return 'edit'")];
+    let was = [("A.luau", "return 'base'"), ("B.luau", "return 'edit'")];
+    let (a, b) = (script("a", "A"), script("a", "B"));
+    let copy = script("copy", "B");
+    for (now, files, studio, text) in [
+        (&[b, copy][..], copied, (&[a, copy][..], &was[..]), "B.luau"),
+        (&[b, script("new", "A")], moved, (&[a], &was[..1]), "A.luau"),
+        (&[b], moved, (&[a], &was[..1]), "A.luau"),
+    ] {
+        let files = scripts_snapshot(now, &files);
+        let studio = scripts_snapshot(studio.0, studio.1);
+        let mut prepared = HashMap::new();
+        let found = Some(&mut prepared);
+        let differing =
+            super::replacement::snapshot_differences_prepared(&files, &studio, found, true)
+                .unwrap();
+        let plan = reconciliation_push_plan_for_paths_with_prepared_settings(
+            &studio, &files, &differing, &prepared, false, false,
+        )
+        .unwrap();
+        let text = Path::new("src/ReplicatedStorage").join(text);
+        assert!(
+            plan.changed_paths.contains(&text),
+            "{now:?} {:?}",
+            plan.changed_paths
+        );
+    }
 }
 
 #[test]

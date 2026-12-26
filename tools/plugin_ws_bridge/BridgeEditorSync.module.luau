@@ -1975,8 +1975,16 @@ local function resolveEntryInstance(
 	if entry.recreate then
 		-- The reconciler found no Studio counterpart for this identity. A
 		-- same-named sibling that no other entry claimed is another instance,
-		-- so this one is created rather than matched.
-		return nil
+		-- so this one is created rather than matched. Only what a push made
+		-- here under this identity since the reconciler looked is this one.
+		local since = matchedSettingsInstance(serviceName, entry.settingsId, ctx)
+		return if since ~= nil
+				and since.Name == entry.pathSegments[#entry.pathSegments]
+				and since.Parent == resolveEntryParent(entry, resolvedEntries, ctx)
+				and not claimedInstances[since]
+				and classCompatible(since)
+			then since
+			else nil
 	end
 	local parent = resolveEntryParent(entry, resolvedEntries, ctx)
 	-- A matched duplicate ancestor can have a different live ordinal. Resolve

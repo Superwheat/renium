@@ -2141,7 +2141,8 @@ fn known_universe(
 }
 
 /// The part of the Live Sync status a reader of `rbx status` acts on:
-/// whether it runs, what is pending, and the last failure.
+/// whether it runs, what is pending, what stopped it and some of the files
+/// Studio lacks for that.
 fn live_sync_summary(status: &Value) -> Option<Value> {
     let object = status.as_object()?;
     if object.get("running").and_then(Value::as_bool) != Some(true) {
@@ -2167,6 +2168,13 @@ fn live_sync_summary(status: &Value) -> Option<Value> {
         if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
             summary[key] = value.clone();
         }
+    }
+    let stopped = ["error", "resolutionRequired", "mode"];
+    if stopped.iter().any(|key| summary.get(key).is_some())
+        && let Some(paths) = object.get("pendingPaths").and_then(Value::as_array)
+        && !paths.is_empty()
+    {
+        summary["notInStudio"] = json!(paths[..paths.len().min(5)]);
     }
     if summary["resolutionRequired"] == json!(true) {
         summary["see"] = json!("rbx lst");
@@ -3522,12 +3530,7 @@ fn automation_dispatch_managed(
                 state.live_sync().resume(context.id, std::iter::empty());
             }
         } else if operation == op::PUSH {
-            if let Some(captured) = push_capture
-                && result.get("note").is_none()
-                && !result
-                    .as_object()
-                    .is_some_and(crate::automation::reconcile::push_applied_nothing)
-            {
+            if let Some(captured) = push_capture.and_then(|captured| captured.sent_by(&result)) {
                 state
                     .live_sync()
                     .acknowledge_then_resume_with_gate_held(

@@ -730,7 +730,9 @@ do
 			assert(parent == matchedParent and name == "Texture")
 			return if ordinal == 1 then first else if ordinal == 2 then second else nil
 		end,
-		matchedSettingsInstance = function() end,
+		matchedSettingsInstance = function(_, settingsId)
+			return if settingsId == "editor:made" then first else nil
+		end,
 		capturedIdentityInstance = function(_, settingsId)
 			return if settingsId == "debug:1_7" then first else nil
 		end,
@@ -769,6 +771,14 @@ do
 	entry.recreate = true
 	assert(resolve(entry, "Workspace", {}, { parent = matchedParent }, {}) == nil,
 		"A recreated instance is created, never matched to a sibling nobody claimed")
+	entry.settingsId = "editor:made"
+	first.Name = "Texture"
+	assert(resolve(entry, "Workspace", {}, { parent = matchedParent }, {}) == first,
+		"One that another push made here under this identity since is not made twice")
+	assert(resolve(entry, "Workspace", {}, { parent = matchedParent }, { [first] = true }) == nil)
+	first.Parent = wrong
+	assert(resolve(entry, "Workspace", {}, { parent = matchedParent }, {}) == nil)
+	first.Parent, entry.settingsId = matchedParent, nil
 	entry.recreate = false
 	entry.pathOrdinals[3] = 2
 	entry.previousPathSegments = { "Workspace", "Part", "Texture" }

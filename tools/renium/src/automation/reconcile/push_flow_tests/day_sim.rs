@@ -479,7 +479,9 @@ fn take_push(
         input.kept_stores,
     )?;
     for write in &changes.settings_writes {
-        crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+        if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
+            crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+        }
     }
     Ok(generated)
 }
