@@ -272,10 +272,10 @@ fn property_edit_decoder_retains_group_overwrite_and_error_rules() {
     let bytes = encode_settings_bytecode_v11(&document).unwrap();
     let (_, payload) = decode_settings_bytecode_container(&bytes).unwrap();
     let mut reader = BytecodeReader::new(&payload);
-    let budget = DecodeBudget::for_file(bytes.len());
+    let budget = DecodeBudget::for_store();
     let header = decode_settings_payload_header(&mut reader, &budget).unwrap();
     let prefix = &payload[..reader.position()];
-    let specs = read_settings_property_groups(&mut reader, &header.properties).unwrap();
+    let specs = read_settings_property_groups(&mut reader, &header.properties, &budget).unwrap();
     let body = specs[0].3;
     for (count, bodies) in [
         (1, vec![(12, body.to_vec()), (2, vec![0])]),

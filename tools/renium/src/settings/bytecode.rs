@@ -244,62 +244,27 @@ pub(crate) const SETTINGS_REFERENCE_SELECTOR_KEYS: [&str; 9] = [
     "ref",
 ];
 
-const MAX_SETTINGS_BYTECODE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SETTINGS_COLLECTION_ITEMS: usize = 500_000;
-const MAX_SETTINGS_STRING_BYTES: usize = 32 * 1024 * 1024;
+/// What the one frame of a store before v12 holds at most.
+const MAX_COLUMN_STORE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SETTINGS_VALUE_DEPTH: usize = 128;
-/// The memory a decoded store may take: this much for any file, and more for
-/// a larger one. A decoded value takes far more memory than its bytes in the
-/// file, and a payload of one repeated value compresses to almost nothing, so
-/// the byte limits alone leave a file of a few kilobytes room for gigabytes.
-/// Real stores decode to a few hundred megabytes at most and compress less
-/// than tenfold.
+/// The memory any store may take once it is decoded. A decoded value takes far
+/// more than its bytes in the file, and a payload of one repeated value
+/// compresses to almost nothing, so a file of a few kilobytes can ask for
+/// gigabytes. What a store takes beyond this comes out of the computer's free
+/// memory, of which all stores together get at most half.
 const SETTINGS_DECODE_BASE_BYTES: usize = 1 << 30;
-const SETTINGS_DECODE_BYTES_PER_FILE_BYTE: usize = 256;
+const SETTINGS_DECODE_GROWTH_BYTES: usize = 64 << 20;
 /// What the decoder charges, rounded up from what the types take: a value
-/// slot (in a group, an array or a map), a map's first node, and the fixed
-/// part of each value kind.
+/// slot (in a group, an array or a map), a map without its slots, and the
+/// fixed part of each value kind.
 const VALUE_SLOT_BYTES: usize = 64;
-const MAP_BYTES: usize = 640;
+const MAP_BYTES: usize = 128;
 const INSTANCE_BYTES: usize = 256;
 /// Properties a store never holds: the record's own name, class and parent say
 /// what the instance is and where it sits.
 const SETTINGS_RECORD_FIELDS: [&str; 3] = ["Name", "ClassName", "Parent"];
 const MAX_SETTINGS_HIERARCHY_DEPTH: usize = 512;
 
-fn checked_settings_collection_len(len: usize, label: &str) -> Result<usize> {
-    if len > MAX_SETTINGS_COLLECTION_ITEMS {
-        bail!("{label} exceeds safe collection limit of {MAX_SETTINGS_COLLECTION_ITEMS} items");
-    }
-    Ok(len)
-}
-
-fn check_settings_string_len(len: usize) -> Result<()> {
-    if len > MAX_SETTINGS_STRING_BYTES {
-        bail!("Settings string exceeds safe size limit of {MAX_SETTINGS_STRING_BYTES} bytes");
-    }
-    Ok(())
-}
-
-fn check_settings_file_len(len: usize) -> Result<()> {
-    if len > MAX_SETTINGS_BYTECODE_BYTES {
-        bail!("Settings bytecode exceeds safe size limit of {MAX_SETTINGS_BYTECODE_BYTES} bytes");
-    }
-    Ok(())
-}
-
-fn check_settings_payload_len(len: usize, label: &str) -> Result<()> {
-    if len > MAX_SETTINGS_BYTECODE_BYTES {
-        bail!(
-            "{label} settings bytecode payload exceeds safe size limit of {MAX_SETTINGS_BYTECODE_BYTES} bytes"
-        );
-    }
-    Ok(())
-}
-
-fn checked_cframe_rotation_count(count: usize) -> Result<usize> {
-    checked_settings_collection_len(count, "CFrame rotation table count")
-}
 // One document per service store; memory is bounded by the instance and byte
 // limits below, so a project's whole set of small stores stays cached. A
 // store that passes a limit by itself is decoded for its caller and not kept:
@@ -639,16 +604,6 @@ fn cached_settings_document(bytes: &[u8]) -> Result<Arc<SettingsBytecode>> {
 
 fn read_settings_file<T>(path: &Path, mut decode: impl FnMut(&[u8]) -> Result<T>) -> Result<T> {
     for attempt in 0..6 {
-        let file_len = fs::metadata(path)
-            .with_context(|| format!("Failed to stat {}", path.display()))?
-            .len();
-        if file_len > MAX_SETTINGS_BYTECODE_BYTES as u64 {
-            bail!(
-                "Settings bytecode file exceeds safe size limit of {} bytes: {}",
-                MAX_SETTINGS_BYTECODE_BYTES,
-                path.display()
-            );
-        }
         let bytes = fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
         match decode(&bytes) {
             Ok(document) => return Ok(document),
@@ -845,7 +800,7 @@ pub(crate) fn decode_settings_bytecode(bytes: &[u8]) -> Result<SettingsBytecode>
         return blocks::BlockStore::open(bytes)?.decode();
     }
     let (version, decoded) = decode_settings_bytecode_container(bytes)?;
-    decode_settings_bytecode_document(version, &decoded, &DecodeBudget::for_file(bytes.len()))
+    decode_settings_bytecode_document(version, &decoded, &DecodeBudget::for_store())
 }
 
 /// The document of a store for a pull or a push to compare, plan from and
@@ -862,7 +817,7 @@ pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsB
     decode_settings_bytecode_document(
         version,
         &decoded,
-        &DecodeBudget::for_file(bytes.len()).holding_payloads(),
+        &DecodeBudget::for_store().holding_payloads(),
     )
 }
 
@@ -881,9 +836,7 @@ pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) 
         return true;
     };
     let mut reader = BytecodeReader::new(&decoded);
-    let Ok(header) =
-        decode_settings_payload_header(&mut reader, &DecodeBudget::for_file(bytes.len()))
-    else {
+    let Ok(header) = decode_settings_payload_header(&mut reader, &DecodeBudget::for_store()) else {
         return true;
     };
     (header.instances.iter().map(|row| row.settings_id.as_str()))
@@ -933,13 +886,12 @@ fn decode_settings_bytecode_if_contains_any_string_set(
     Ok(Some(decode_settings_bytecode_document(
         version,
         &decoded,
-        &DecodeBudget::for_file(bytes.len()),
+        &DecodeBudget::for_store(),
     )?))
 }
 
 fn decode_settings_bytecode_container(bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     let _span = crate::app::profile::span("store decompress");
-    check_settings_file_len(bytes.len())?;
     let mut reader = BytecodeReader::new(bytes);
     reader.read_magic()?;
     let version = reader
@@ -950,19 +902,20 @@ fn decode_settings_bytecode_container(bytes: &[u8]) -> Result<(u8, Vec<u8>)> {
     }
 
     let (decoded_len, encoded_len) = read_frame_lengths(&mut reader)?;
+    anyhow::ensure!(
+        decoded_len <= MAX_COLUMN_STORE_BYTES,
+        "Settings bytecode of version {version} holds at most {MAX_COLUMN_STORE_BYTES} bytes"
+    );
     let encoded = reader.read_bytes(encoded_len)?;
     reader.finish()?;
     let decoded = zstd::bulk::decompress(encoded, decoded_len)?;
     Ok((version, decoded))
 }
 
-/// The length of a compressed frame's content and of the frame, each within
-/// what a store may hold.
+/// The length of a compressed frame's content and of the frame.
 fn read_frame_lengths(reader: &mut BytecodeReader<'_>) -> Result<(usize, usize)> {
     let decoded_len = reader.read_len("compressed settings bytecode payload length")?;
     let encoded_len = reader.read_len("compressed settings bytecode byte length")?;
-    check_settings_payload_len(decoded_len, "Decoded")?;
-    check_settings_payload_len(encoded_len, "Compressed")?;
     Ok((decoded_len, encoded_len))
 }
 
@@ -983,7 +936,7 @@ fn decode_settings_bytecode_structure(bytes: &[u8]) -> Result<SettingsBytecode> 
     }
     let (version, decoded) = decode_settings_bytecode_container(bytes)?;
     let mut reader = BytecodeReader::new(&decoded);
-    let header = decode_settings_payload_header(&mut reader, &DecodeBudget::for_file(bytes.len()))?;
+    let header = decode_settings_payload_header(&mut reader, &DecodeBudget::for_store())?;
     Ok(SettingsBytecode {
         version,
         instances: header.instances,
@@ -1002,28 +955,24 @@ fn decode_settings_payload_header<'a>(
     budget: &DecodeBudget,
 ) -> Result<SettingsPayloadHeader<'a>> {
     let _span = crate::app::profile::span("store header decode");
-    let string_count = reader.read_collection_len("string count")?;
-    let mut strings = Vec::with_capacity(reader.capacity(string_count, 1));
+    let (string_count, mut strings) = reader.read_table("string count", 1, budget)?;
     for _ in 0..string_count {
         let len = reader.read_len("string byte length")?;
-        check_settings_string_len(len)?;
         let bytes = reader.read_bytes(len)?;
         strings.push(std::str::from_utf8(bytes).context("Invalid UTF-8 settings string")?);
     }
 
-    let class_count = reader.read_collection_len("class count")?;
-    let mut classes = Vec::with_capacity(reader.capacity(class_count, 1));
+    let (class_count, mut classes) = reader.read_table("class count", 1, budget)?;
     for _ in 0..class_count {
         classes.push(reader.read_string(&strings, "class string id")?);
     }
 
-    let property_count = reader.read_collection_len("property count")?;
-    let mut properties = Vec::with_capacity(reader.capacity(property_count, 1));
+    let (property_count, mut properties) = reader.read_table("property count", 1, budget)?;
     for _ in 0..property_count {
         properties.push(budget.copied(reader.read_string(&strings, "property string id")?)?);
     }
 
-    let instance_count = reader.read_collection_len("instance count")?;
+    let instance_count = reader.read_len("instance count")?;
     let instances = decode_settings_instances(reader, &strings, &classes, instance_count, budget)?;
     validate_settings_hierarchy(&instances)?;
 
@@ -1047,7 +996,7 @@ fn decode_settings_bytecode_payload(
         instance_count,
     } = decode_settings_payload_header(reader, budget)?;
 
-    let specs = read_settings_property_groups(reader, &properties)?;
+    let specs = read_settings_property_groups(reader, &properties, budget)?;
     let scope = ValueScope::from_borrowed(&strings, instance_count, budget, None);
     let groups_span = crate::app::profile::span("store property columns decode");
     let decoded_groups = specs
@@ -1067,16 +1016,16 @@ type PropertyGroup<'a, 'b> = (&'a String, u8, usize, &'b [u8]);
 fn read_settings_property_groups<'a, 'b>(
     reader: &mut BytecodeReader<'b>,
     properties: &'a [String],
+    budget: &DecodeBudget,
 ) -> Result<Vec<PropertyGroup<'a, 'b>>> {
-    let group_count = reader.read_collection_len("property group count")?;
-    let mut specs = Vec::with_capacity(reader.capacity(group_count, 4));
+    let (group_count, mut specs) = reader.read_table("property group count", 4, budget)?;
     for _ in 0..group_count {
         let property_id = reader.read_len("property id")?;
         let property_name = properties
             .get(property_id)
             .with_context(|| format!("Invalid property id {property_id}"))?;
         let kind = reader.read_u8().context("Missing property kind")?;
-        let value_count = reader.read_collection_len("property value count")?;
+        let value_count = reader.read_len("property value count")?;
         let body_len = reader.read_len("property group byte length")?;
         let body = reader.read_bytes(body_len)?;
         if SETTINGS_RECORD_FIELDS.contains(&property_name.as_str()) {
@@ -1345,19 +1294,81 @@ impl<'a> ValueScope<'a> {
 /// The memory a document may still decode into, shared by the parts that
 /// decode in parallel and by every view of it.
 struct DecodeBudget {
-    remaining: Arc<AtomicUsize>,
-    /// What a part that one thread decodes drew from `remaining` and has not
-    /// used: threads that charged each value there would wait for each other.
+    pot: Arc<Pot>,
+    /// What a part that one thread decodes drew from `pot` and has not used:
+    /// threads that charged each value there would wait for each other.
     drawn: Option<AtomicUsize>,
     /// Whether the document holds each payload of some size once, by its
     /// handle (see `settings::held`).
     holds_payloads: bool,
 }
 
+struct Pot {
+    remaining: AtomicUsize,
+    /// What this pot got out of the computer's free memory.
+    grown: AtomicUsize,
+}
+
+/// What all pots got out of the computer's free memory and still hold.
+static GROWN: AtomicUsize = AtomicUsize::new(0);
+
+/// A test decodes as on a computer with no memory to spare.
+#[cfg(test)]
+fn free_memory() -> usize {
+    0
+}
+#[cfg(not(test))]
+use crate::system::free_memory;
+
+impl Pot {
+    fn take(&self, bytes: usize) -> Result<()> {
+        while (self.remaining)
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .is_err()
+        {
+            self.grow(
+                bytes.saturating_add(SETTINGS_DECODE_GROWTH_BYTES),
+                free_memory(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Adds `bytes` where all pots together then hold no more than what is
+    /// `free` now. As they fill, less is free: they get half of it at most.
+    fn grow(&self, bytes: usize, free: usize) -> Result<()> {
+        GROWN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |grown| {
+                grown.checked_add(bytes).filter(|grown| *grown <= free)
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("This store needs more memory than this computer has to spare")
+            })?;
+        self.grown.fetch_add(bytes, Ordering::Relaxed);
+        self.remaining.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn give_back(&self) {
+        GROWN.fetch_sub(self.grown.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Pot {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
 impl DecodeBudget {
     fn new(bytes: usize) -> Self {
         Self {
-            remaining: Arc::new(AtomicUsize::new(bytes)),
+            pot: Arc::new(Pot {
+                remaining: AtomicUsize::new(bytes),
+                grown: AtomicUsize::new(0),
+            }),
             drawn: None,
             holds_payloads: false,
         }
@@ -1371,7 +1382,7 @@ impl DecodeBudget {
     /// This budget, charged as it is, for a decode that holds no payloads.
     fn not_holding(&self) -> Self {
         Self {
-            remaining: Arc::clone(&self.remaining),
+            pot: Arc::clone(&self.pot),
             drawn: None,
             holds_payloads: false,
         }
@@ -1380,7 +1391,7 @@ impl DecodeBudget {
     /// This budget for a part that one thread decodes.
     fn drawing(&self) -> Self {
         Self {
-            remaining: Arc::clone(&self.remaining),
+            pot: Arc::clone(&self.pot),
             drawn: Some(AtomicUsize::new(0)),
             holds_payloads: self.holds_payloads,
         }
@@ -1395,46 +1406,32 @@ impl DecodeBudget {
         }
     }
 
-    fn for_file(file_bytes: usize) -> Self {
-        Self::new(
-            SETTINGS_DECODE_BASE_BYTES
-                .saturating_add(file_bytes.saturating_mul(SETTINGS_DECODE_BYTES_PER_FILE_BYTE)),
-        )
+    fn for_store() -> Self {
+        Self::new(SETTINGS_DECODE_BASE_BYTES)
     }
 
-    /// Gives back all a reader of a file of `file_bytes` bytes may take, for
-    /// a pass that reads again what an earlier pass of the reader read.
-    fn renew(&self, file_bytes: usize) {
-        let fresh = Self::for_file(file_bytes).remaining.load(Ordering::Relaxed);
-        self.remaining.store(fresh, Ordering::Relaxed);
+    /// Gives back all a reader of a store may take, for a pass that reads
+    /// again what an earlier pass of the reader read.
+    fn renew(&self) {
+        self.pot.give_back();
+        (self.pot.remaining).store(SETTINGS_DECODE_BASE_BYTES, Ordering::Relaxed);
     }
 
     fn take(&self, bytes: usize) -> Result<()> {
         const DRAWN_AT_ONCE: usize = 64 << 10;
-        let take = |bytes: usize| {
-            (self.remaining).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(bytes)
-            })
-        };
         let Some(drawn) = &self.drawn else {
-            return Self::taken(take(bytes));
+            return self.pot.take(bytes);
         };
         let held = drawn.load(Ordering::Relaxed);
         let left = match held.checked_sub(bytes) {
             Some(left) => left,
-            None if take(bytes.saturating_add(DRAWN_AT_ONCE)).is_ok() => held + DRAWN_AT_ONCE,
-            None => return Self::taken(take(bytes)),
+            None if (self.pot.take(bytes.saturating_add(DRAWN_AT_ONCE))).is_ok() => {
+                held + DRAWN_AT_ONCE
+            }
+            None => return self.pot.take(bytes),
         };
         drawn.store(left, Ordering::Relaxed);
         Ok(())
-    }
-
-    fn taken(taken: Result<usize, usize>) -> Result<()> {
-        taken.map(drop).map_err(|_| {
-            anyhow::anyhow!(
-                "Settings bytecode decodes to more memory than a file of its size may take"
-            )
-        })
     }
 
     fn copied(&self, text: &str) -> Result<String> {
@@ -1450,13 +1447,7 @@ impl DecodeBudget {
         self.take(count.saturating_mul(VALUE_SLOT_BYTES + name.len() + value_kind_bytes(kind)))
     }
 
-    fn numeric_array(&self, count: usize, kind: u8) -> Result<()> {
-        let label = if kind == 21 {
-            "f32 numeric array length"
-        } else {
-            "numeric array length"
-        };
-        checked_settings_collection_len(count, label)?;
+    fn values(&self, count: usize) -> Result<()> {
         self.take(count.saturating_mul(VALUE_SLOT_BYTES))
     }
 }
@@ -1464,7 +1455,7 @@ impl DecodeBudget {
 impl Drop for DecodeBudget {
     fn drop(&mut self) {
         if let Some(drawn) = &self.drawn {
-            (self.remaining).fetch_add(drawn.load(Ordering::Relaxed), Ordering::Relaxed);
+            (self.pot.remaining).fetch_add(drawn.load(Ordering::Relaxed), Ordering::Relaxed);
         }
     }
 }
@@ -1476,6 +1467,7 @@ fn value_kind_bytes(kind: u8) -> usize {
         0..=6 | 20 => 0,
         7 | 9 | 21 => VALUE_SLOT_BYTES,
         8 => MAP_BYTES,
+        11..=13 | 15 => MAP_BYTES + 4 * VALUE_SLOT_BYTES,
         16 => MAP_BYTES + 16 * VALUE_SLOT_BYTES,
         _ => MAP_BYTES + 8 * VALUE_SLOT_BYTES,
     }
@@ -1617,7 +1609,7 @@ fn skip_raw_value(
                 depth <= MAX_SETTINGS_VALUE_DEPTH,
                 "Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}"
             );
-            for _ in 0..reader.read_collection_len("value count")? {
+            for _ in 0..reader.read_len("value count")? {
                 if kind == 8 {
                     string(reader, "object key string id")?;
                 }
@@ -1938,11 +1930,11 @@ fn decode_raw_block_object<'s>(
     scope: ValueScope<'s>,
 ) -> Result<RawBlockValue<'s>> {
     let start = reader.position();
-    let field_count = reader.read_collection_len("object field count")?;
+    let field_count = reader.read_len("object field count")?;
     if field_count == 2
         && let Some(fast) = try_decode_raw_two_field_object(reader, scope)?
     {
-        scope.budget.take(2 * VALUE_SLOT_BYTES)?;
+        scope.budget.values(2)?;
         return Ok(fast);
     }
     reader.pos = start;
@@ -2649,9 +2641,7 @@ fn compress_store_payload_at_once(payload: &[u8], workers: u32) -> Result<Vec<u8
 #[cfg(test)]
 fn wrap_settings_bytecode_payload(payload: &[u8]) -> Result<Vec<u8>> {
     let _span = crate::app::profile::span("store compress");
-    check_settings_payload_len(payload.len(), "Decoded")?;
     let zstd = compress_store_payload(payload, compression_workers())?;
-    check_settings_payload_len(zstd.len(), "Compressed")?;
     let mut writer = Vec::with_capacity(
         SETTINGS_BINARY_MAGIC.len()
             + 1
@@ -2793,10 +2783,18 @@ impl<'a> BytecodeReader<'a> {
         count.min(remaining / item_bytes.max(1))
     }
 
-    #[inline]
-    fn read_collection_len(&mut self, label: &str) -> Result<usize> {
+    /// The length of a table whose items each take at least `item_bytes` of
+    /// the input, and the room for those it can hold, charged to `budget`.
+    fn read_table<T>(
+        &mut self,
+        label: &str,
+        item_bytes: usize,
+        budget: &DecodeBudget,
+    ) -> Result<(usize, Vec<T>)> {
         let len = self.read_len(label)?;
-        checked_settings_collection_len(len, label)
+        let room = self.capacity(len, item_bytes);
+        budget.take(room.saturating_mul(size_of::<T>()))?;
+        Ok((len, Vec::with_capacity(room)))
     }
 
     #[inline]
@@ -2852,8 +2850,8 @@ fn decode_raw_value_payload(
         5 => Ok(json_number_f64(read_f64(reader)?)),
         6 => Ok(Value::String(scope.string(reader, "value string id")?)),
         7 => {
-            let len = reader.read_collection_len("array length")?;
-            budget.take(len.saturating_mul(VALUE_SLOT_BYTES))?;
+            let len = reader.read_len("array length")?;
+            budget.values(len)?;
             let mut items = Vec::with_capacity(reader.capacity(len, 1));
             for _ in 0..len {
                 items.push(decode_raw_value_at_depth(reader, scope, depth + 1)?);
@@ -2863,7 +2861,7 @@ fn decode_raw_value_payload(
         8 => decode_object_payload(reader, scope, depth),
         9 => {
             let len = reader.read_len("numeric array length")?;
-            budget.numeric_array(len, kind)?;
+            budget.values(len)?;
             let mut items = Vec::with_capacity(reader.capacity(len, 8));
             for _ in 0..len {
                 items.push(json_number_f64(read_f64(reader)?));
@@ -2873,7 +2871,7 @@ fn decode_raw_value_payload(
         20 => Ok(json_number_f64(read_f32(reader)? as f64)),
         21 => {
             let len = reader.read_len("f32 numeric array length")?;
-            budget.numeric_array(len, kind)?;
+            budget.values(len)?;
             let mut items = Vec::with_capacity(reader.capacity(len, 4));
             for _ in 0..len {
                 items.push(json_number_f64(read_f32(reader)? as f64));
@@ -2932,7 +2930,7 @@ fn decode_object_payload(
     scope: ValueScope<'_>,
     depth: usize,
 ) -> Result<Value> {
-    let field_count = reader.read_collection_len("object field count")?;
+    let field_count = reader.read_len("object field count")?;
     scope
         .budget
         .take(field_count.saturating_mul(VALUE_SLOT_BYTES))?;
@@ -3021,7 +3019,7 @@ fn decode_attributes_payload(
     reader: &mut BytecodeReader<'_>,
     scope: ValueScope<'_>,
 ) -> Result<Map<String, Value>> {
-    let field_count = reader.read_collection_len("attribute count")?;
+    let field_count = reader.read_len("attribute count")?;
     scope
         .budget
         .take(field_count.saturating_mul(VALUE_SLOT_BYTES))?;
@@ -3097,7 +3095,7 @@ fn decode_ref_fallback_payload(
         );
     }
     if flags & 4 != 0 {
-        let len = reader.read_collection_len("ref path segment count")?;
+        let len = reader.read_len("ref path segment count")?;
         budget.take(len.saturating_mul(VALUE_SLOT_BYTES))?;
         let mut segments = Vec::with_capacity(reader.capacity(len, 1));
         for _ in 0..len {
@@ -3118,7 +3116,7 @@ fn decode_ref_fallback_payload(
         );
     }
     if flags & 32 != 0 {
-        let len = reader.read_collection_len("ref path ordinal count")?;
+        let len = reader.read_len("ref path ordinal count")?;
         budget.take(len.saturating_mul(VALUE_SLOT_BYTES))?;
         let mut ordinals = Vec::with_capacity(reader.capacity(len, 1));
         for _ in 0..len {
@@ -3175,8 +3173,7 @@ fn decode_cframe_group_header(
     match mode {
         0 => Ok(CFrameGroupDecoder::Inline),
         1 => {
-            let rotation_count =
-                checked_cframe_rotation_count(reader.read_len("CFrame rotation table count")?)?;
+            let rotation_count = reader.read_len("CFrame rotation table count")?;
             let mut rotations = Vec::with_capacity(reader.capacity(rotation_count, 36));
             for _ in 0..rotation_count {
                 let mut rotation = [0.0_f64; 9];
@@ -3344,163 +3341,12 @@ struct CFrameTableValue {
     rotation_index: usize,
 }
 
-#[derive(Default)]
-struct SettingsBinarySummary<'a> {
-    string_counts: SettingsStringCounts<'a>,
-    class_counts: SettingsStringCounts<'a>,
-    property_counts: SettingsStringCounts<'a>,
-    property_group_counts: AHashMap<(&'a str, u8), usize>,
-    /// Lower bound on string bytes that `convert_chunk` unconditionally copies
-    /// onto the decode budget, allowing `validate_header` to fail before
-    /// allocating chunks when the file-0 budget cannot cover them.
-    copied_string_bytes: usize,
-}
-
 fn shared_string_payload_text(value: &Value) -> Option<&str> {
     let object = value.as_object()?;
     if object.len() != 2 || object.get("_type")?.as_str()? != "SharedString" {
         return None;
     }
     object.get("base64")?.as_str()
-}
-
-fn collect_settings_binary_summary_chunk<'a>(
-    state: &'a ServiceState,
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    instances: &'a [SettingsBinaryInstance<'a>],
-) -> Result<SettingsBinarySummary<'a>> {
-    let mut out = SettingsBinarySummary::default();
-    let mut seen_shared_ptrs = AHashSet::<usize>::new();
-    for record in instances {
-        if let SettingsBinaryId::Text(settings_id) = &record.settings_id {
-            add_count(&mut out.string_counts, settings_id.as_ref());
-            out.copied_string_bytes = out.copied_string_bytes.saturating_add(settings_id.len());
-        } else if let SettingsBinaryId::NumericDebug(id) = &record.settings_id {
-            let digits = id.checked_ilog10().unwrap_or(0) as usize + 1;
-            out.copied_string_bytes = out.copied_string_bytes.saturating_add(8 + digits);
-        }
-        add_count(&mut out.string_counts, record.name);
-        add_count(&mut out.string_counts, record.class_name);
-        add_count(&mut out.class_counts, record.class_name);
-        out.copied_string_bytes = out
-            .copied_string_bytes
-            .saturating_add(record.name.len())
-            .saturating_add(record.class_name.len());
-        visit_settings_binary_properties(state, record, lookup, |name, kind, source| {
-            add_count(&mut out.string_counts, name);
-            add_count(&mut out.property_counts, name);
-            let shared_text = match &source {
-                SettingsBinaryValueSource::Property(value) if kind == 8 => {
-                    shared_string_payload_text(value)
-                        .map(|text| (*value as *const Value as usize, text))
-                }
-                _ => None,
-            };
-            if let Some((ptr, text)) = shared_text {
-                if seen_shared_ptrs.insert(ptr) {
-                    add_count(&mut out.string_counts, "_type");
-                    add_count(&mut out.string_counts, "SharedString");
-                    add_count(&mut out.string_counts, "base64");
-                    add_count(&mut out.string_counts, text);
-                }
-                if !SETTINGS_RECORD_FIELDS.contains(&name) {
-                    out.copied_string_bytes = out.copied_string_bytes.saturating_add(
-                        2 * VALUE_SLOT_BYTES
-                            + "_type".len()
-                            + "SharedString".len()
-                            + "base64".len()
-                            + text.len(),
-                    );
-                }
-            } else {
-                collect_binary_source_strings(&source, lookup, &mut out.string_counts)?;
-            }
-            *out.property_group_counts.entry((name, kind)).or_default() += 1;
-            if !SETTINGS_RECORD_FIELDS.contains(&name) && shared_text.is_none() {
-                match &source {
-                    SettingsBinaryValueSource::Native(
-                        NativeSettingsValue::String(text) | NativeSettingsValue::Enum(text),
-                    ) => {
-                        out.copied_string_bytes =
-                            out.copied_string_bytes.saturating_add(text.len());
-                    }
-                    SettingsBinaryValueSource::Property(value) if matches!(kind, 6 | 19) => {
-                        if let Some(text) = raw_string_payload(value) {
-                            out.copied_string_bytes =
-                                out.copied_string_bytes.saturating_add(text.len());
-                        }
-                    }
-                    SettingsBinaryValueSource::Settled(value) if matches!(kind, 6 | 19) => {
-                        if let Some(text) = raw_string_payload(value) {
-                            out.copied_string_bytes =
-                                out.copied_string_bytes.saturating_add(text.len());
-                        }
-                    }
-                    SettingsBinaryValueSource::Property(value) if kind == NESTED_ENUM_ITEM_KIND => {
-                        if let Some((enum_type, name)) = nested_enum_item(value) {
-                            out.copied_string_bytes = out
-                                .copied_string_bytes
-                                .saturating_add(enum_type.len())
-                                .saturating_add(name.len());
-                        }
-                    }
-                    SettingsBinaryValueSource::Settled(value) if kind == NESTED_ENUM_ITEM_KIND => {
-                        if let Some((enum_type, name)) = nested_enum_item(value) {
-                            out.copied_string_bytes = out
-                                .copied_string_bytes
-                                .saturating_add(enum_type.len())
-                                .saturating_add(name.len());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(out)
-}
-
-fn merge_settings_binary_summary<'a>(
-    target: &mut SettingsBinarySummary<'a>,
-    source: SettingsBinarySummary<'a>,
-) {
-    for (text, count) in source.string_counts {
-        add_count_key(&mut target.string_counts, text, count);
-    }
-    for (text, count) in source.class_counts {
-        add_count_key(&mut target.class_counts, text, count);
-    }
-    for (text, count) in source.property_counts {
-        add_count_key(&mut target.property_counts, text, count);
-    }
-    for (key, count) in source.property_group_counts {
-        *target.property_group_counts.entry(key).or_default() += count;
-    }
-    target.copied_string_bytes = target
-        .copied_string_bytes
-        .saturating_add(source.copied_string_bytes);
-}
-
-fn collect_settings_binary_summary<'a>(
-    state: &'a ServiceState,
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    instances: &'a [SettingsBinaryInstance<'a>],
-) -> Result<SettingsBinarySummary<'a>> {
-    let _span = crate::app::profile::span("captured store columns collect");
-    if instances.len() < SETTINGS_BINARY_PARALLEL_MIN_INSTANCES || rayon::current_num_threads() <= 1
-    {
-        return collect_settings_binary_summary_chunk(state, lookup, instances);
-    }
-    let partials = instances
-        .par_chunks(SETTINGS_BINARY_PARALLEL_CHUNK_SIZE)
-        .map(|records| collect_settings_binary_summary_chunk(state, lookup, records))
-        .collect::<Result<Vec<_>>>()?;
-    let mut out = SettingsBinarySummary::default();
-    for partial in partials {
-        merge_settings_binary_summary(&mut out, partial);
-    }
-    Ok(out)
 }
 
 #[derive(Default)]
@@ -6605,13 +6451,26 @@ mod tests {
     #[test]
     fn settings_bytecode_rejects_oversized_decoded_payload_before_decompression() {
         let mut bytes = SETTINGS_BINARY_MAGIC.to_vec();
-        bytes.push(SETTINGS_BINARY_VERSION);
-        bytes.extend([1, 1]);
-        write_var_u64(&mut bytes, (MAX_SETTINGS_BYTECODE_BYTES as u64) + 1).unwrap();
+        bytes.push(SETTINGS_COLUMN_VERSION);
+        write_var_u64(&mut bytes, (MAX_COLUMN_STORE_BYTES as u64) + 1).unwrap();
         write_var_u64(&mut bytes, 0).unwrap();
 
         let error = decode_settings_bytecode(&bytes).unwrap_err().to_string();
-        assert!(error.contains("Decoded settings bytecode payload exceeds safe size limit"));
+        assert!(error.contains("holds at most"), "{error}");
+    }
+
+    #[test]
+    fn all_stores_together_take_only_what_the_computer_has_free() {
+        let (first, second) = (DecodeBudget::new(0), DecodeBudget::new(0));
+        assert!(first.take(1).is_err());
+        first.pot.grow(100, 150).unwrap();
+        assert!(second.pot.grow(100, 150).is_err());
+        first.take(100).unwrap();
+        first.renew();
+        second.pot.grow(100, 150).unwrap();
+        assert!(first.pot.grow(100, 150).is_err());
+        drop(second);
+        first.pot.grow(100, 150).unwrap();
     }
 
     fn hierarchy_instance(
@@ -6702,16 +6561,16 @@ mod tests {
         let mut body = Vec::new();
         write_var_u64(&mut body, 0).unwrap();
         for _ in 0..=MAX_SETTINGS_VALUE_DEPTH {
-            write_var_u64(&mut body, MAX_SETTINGS_COLLECTION_ITEMS as u64).unwrap();
+            write_var_u64(&mut body, 500_000).unwrap();
             body.push(7);
         }
         let error = group_body(&body, 7, 1, usize::MAX).unwrap_err().to_string();
         assert!(error.contains("nesting exceeds safe depth"), "{error}");
-        // A file this small may not decode into that much either.
+        // Nor does a store take that much where the computer has no more.
         let error = decode_settings_bytecode(&store_with_group(7, 1, &body))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("more memory than a file"), "{error}");
+        assert!(error.contains("more memory than this"), "{error}");
     }
 
     #[test]
@@ -6724,7 +6583,7 @@ mod tests {
         let cost = VALUE_SLOT_BYTES + "Value".len() + value_kind_bytes(7) + 8 * VALUE_SLOT_BYTES;
         assert_eq!(group_body(&body, 7, 1, cost).unwrap(), 1);
         let error = group_body(&body, 7, 1, cost - 1).unwrap_err().to_string();
-        assert!(error.contains("more memory than a file"), "{error}");
+        assert!(error.contains("more memory than this"), "{error}");
         assert!(decode_settings_bytecode(&store_with_group(7, 1, &body)).is_ok());
 
         // One long string named by many instances is a copy for each.
@@ -6753,7 +6612,7 @@ mod tests {
         };
         assert!(decode(64 * (4096 + INSTANCE_BYTES) + 4096).is_ok());
         let error = decode(32 * 4096).unwrap_err().to_string();
-        assert!(error.contains("more memory than a file"), "{error}");
+        assert!(error.contains("more memory than this"), "{error}");
     }
 
     #[test]

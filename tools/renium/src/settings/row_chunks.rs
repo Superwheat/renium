@@ -136,10 +136,9 @@ pub(crate) struct RetainedRowColumns {
     groups: Vec<RowGroup>,
     cursors: Vec<GroupCursor>,
     budget: DecodeBudget,
-    file_bytes: usize,
     instance_count: usize,
     next_row: usize,
-    reference_budget: Option<(usize, Vec<bool>)>,
+    referenced: Option<Vec<bool>>,
     /// A v12 store keeps no columns: its rows come from its blocks.
     blocks: Option<super::super::blocks::RowBlocks>,
 }
@@ -152,10 +151,10 @@ pub(crate) fn decode_for_row_chunks(
     let _span = crate::app::profile::span("store retained row columns");
     if super::super::blocks::is_block_store(bytes) {
         let (structure, blocks) = super::super::blocks::RowBlocks::decode(bytes)?;
-        return Ok((structure, RetainedRowColumns::of_blocks(bytes, blocks)));
+        return Ok((structure, RetainedRowColumns::of_blocks(blocks)));
     }
     let (version, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_file(bytes.len()).holding_payloads();
+    let budget = DecodeBudget::for_store().holding_payloads();
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -163,7 +162,7 @@ pub(crate) fn decode_for_row_chunks(
         instances,
         instance_count,
     } = decode_settings_payload_header(&mut reader, &budget)?;
-    let specs = read_settings_property_groups(&mut reader, &properties)?;
+    let specs = read_settings_property_groups(&mut reader, &properties, &budget)?;
     let groups = specs
         .into_iter()
         .map(|(name, kind, count, body)| {
@@ -191,10 +190,9 @@ pub(crate) fn decode_for_row_chunks(
             groups,
             cursors,
             budget,
-            file_bytes: bytes.len(),
             instance_count,
             next_row: 0,
-            reference_budget: None,
+            referenced: None,
             blocks: None,
         },
     ))
@@ -205,22 +203,21 @@ pub(crate) fn retained_row_columns(bytes: &[u8]) -> Result<RetainedRowColumns> {
     if super::super::blocks::is_block_store(bytes) {
         let _span = crate::app::profile::span("store retained row columns");
         let blocks = super::super::blocks::RowBlocks::open(bytes)?;
-        return Ok(RetainedRowColumns::of_blocks(bytes, blocks));
+        return Ok(RetainedRowColumns::of_blocks(blocks));
     }
     Ok(decode_for_row_chunks(bytes)?.1)
 }
 
 impl RetainedRowColumns {
-    fn of_blocks(bytes: &[u8], blocks: super::super::blocks::RowBlocks) -> Self {
+    fn of_blocks(blocks: super::super::blocks::RowBlocks) -> Self {
         Self {
             strings: Vec::new(),
             groups: Vec::new(),
             cursors: Vec::new(),
-            budget: DecodeBudget::for_file(bytes.len()),
-            file_bytes: bytes.len(),
+            budget: DecodeBudget::for_store(),
             instance_count: blocks.rows(),
             next_row: 0,
-            reference_budget: None,
+            referenced: None,
             blocks: Some(blocks),
         }
     }
@@ -233,7 +230,7 @@ impl RetainedRowColumns {
         rows: Range<usize>,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.reference_budget.is_none(),
+            self.referenced.is_none(),
             "Selected reference columns require the same selected rows; restart the store read"
         );
         anyhow::ensure!(
@@ -341,7 +338,7 @@ impl RetainedRowColumns {
         if let Some(blocks) = &self.blocks {
             return blocks.project(document, names, project);
         }
-        let budget = DecodeBudget::for_file(self.file_bytes).holding_payloads();
+        let budget = DecodeBudget::for_store().holding_payloads();
         let scope = ValueScope::from_owned(&self.strings, self.instance_count, &budget);
         for group in self.groups.iter().filter(|group| names(&group.name)) {
             budget.property_group(group.count, &group.name, group.kind)?;
@@ -375,13 +372,10 @@ impl RetainedRowColumns {
             wanted.len() == self.instance_count
                 && document.instances.len() == self.instance_count
                 && self.next_row == 0
-                && self.reference_budget.is_none(),
+                && self.referenced.is_none(),
             "Reference selection requires unread store columns; restart the store read"
         );
-        self.reference_budget = Some((
-            self.budget.remaining.load(Ordering::Relaxed),
-            wanted.to_vec(),
-        ));
+        self.referenced = Some(wanted.to_vec());
         if let Some(blocks) = &mut self.blocks {
             return blocks.references(document, wanted, &REFERENCE_KINDS);
         }
@@ -438,14 +432,11 @@ impl RetainedRowColumns {
             document.instances.len() == self.instance_count
                 && wanted.len() == self.instance_count
                 && self.next_row == 0
-                && self
-                    .reference_budget
-                    .as_ref()
-                    .is_none_or(|(_, rows)| rows == wanted),
+                && self.referenced.as_ref().is_none_or(|rows| rows == wanted),
             "Store rows are selected from a store nothing was read of; restart the store read"
         );
         if let Some(blocks) = &mut self.blocks {
-            return blocks.select(document, wanted, self.reference_budget.is_some());
+            return blocks.select(document, wanted, self.referenced.is_some());
         }
         let scope = ValueScope::from_owned(&self.strings, self.instance_count, &self.budget);
         let groups = self

@@ -102,7 +102,7 @@ pub(crate) fn decode_for_property_edit(
         return Ok((document, columns));
     }
     let (version, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_file(bytes.len());
+    let budget = DecodeBudget::for_store();
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -110,7 +110,7 @@ pub(crate) fn decode_for_property_edit(
         mut instances,
         instance_count,
     } = decode_settings_payload_header(&mut reader, &budget)?;
-    let specs = read_settings_property_groups(&mut reader, &properties)?;
+    let specs = read_settings_property_groups(&mut reader, &properties, &budget)?;
     let mut occurrences = AHashMap::<&str, usize>::new();
     for (name, ..) in &specs {
         *occurrences.entry(name.as_str()).or_default() += 1;
@@ -243,7 +243,7 @@ pub(crate) fn decode_rows(
         return super::blocks::decode_rows(bytes, rows);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_file(bytes.len());
+    let budget = DecodeBudget::for_store();
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -251,7 +251,7 @@ pub(crate) fn decode_rows(
         mut instances,
         instance_count,
     } = decode_settings_payload_header(&mut reader, &budget)?;
-    let specs = read_settings_property_groups(&mut reader, &properties)?;
+    let specs = read_settings_property_groups(&mut reader, &properties, &budget)?;
     let mut wanted = vec![false; instance_count];
     for &row in rows {
         *wanted
@@ -427,7 +427,7 @@ fn row_digests_of(
             .row_digests(whole, &[], structure, plan);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_file(bytes.len());
+    let budget = DecodeBudget::for_store();
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -435,7 +435,7 @@ fn row_digests_of(
         mut instances,
         instance_count,
     } = decode_settings_payload_header(&mut reader, &budget)?;
-    let specs = read_settings_property_groups(&mut reader, &properties)?;
+    let specs = read_settings_property_groups(&mut reader, &properties, &budget)?;
     let Some((kept, moved)) = plan(&instances) else {
         return Ok(None);
     };
