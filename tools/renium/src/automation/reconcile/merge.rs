@@ -1,5 +1,5 @@
 use super::file_edits::is_lost_text;
-use super::kept_scripts::with_kept_scripts;
+use super::kept_scripts::{with_kept_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::moves_across::MovedAcross;
 use super::unlike_rows::unlike_rows;
@@ -46,6 +46,11 @@ pub(crate) fn merge_snapshot_sides(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let last = with_synced_scripts(sides)?;
+    let sides = &SnapshotSides {
+        baseline: last.as_ref().or(sides.baseline),
+        ..*sides
+    };
     let merge = merge_sides_with_scripts(sides, decisions.clone(), known_differences)?;
     let (merged, _, changes) = &merge;
     let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
