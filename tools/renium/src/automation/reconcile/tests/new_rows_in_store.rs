@@ -306,6 +306,7 @@ fn push(
     if held.is_some() {
         args.target_settings_ids = roots;
         (args.exact_target_ids, args.targets_extend_paths) = (false, false);
+        args.told = Some(std::sync::mpsc::channel().0);
     }
     args.override_packages = true;
     args.disable_service_reader = true;

@@ -7639,8 +7639,7 @@ impl SentParts {
         instances
             .extend(made.map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new))));
         for store in &changes.created.stores {
-            let rows = store.document.instances.iter().zip(&store.untold);
-            let ids = rows.filter_map(|(row, untold)| untold.then_some(&*row.settings_id));
+            let ids = store.untold_ids();
             instances.extend(ids.map(|id| (key(&store.service, id), None)));
         }
         for change in &changes.property_changes {
@@ -10139,6 +10138,10 @@ fn services_sent_in_part(
         let rows = change.instances.iter().filter(|row| !row.anchor_only);
         let ids = rows.map(|row| row.settings_id.as_str());
         sent.entry(&change.service).or_default().extend(ids);
+    }
+    // What stands below a new instance is told of with it.
+    for store in &changes.created.stores {
+        (sent.entry(&store.service).or_default()).extend(store.untold_ids());
     }
     let in_part = sent.into_iter().filter(|(service, sent)| {
         let rows = documents.get(*service).and_then(Option::as_ref);
