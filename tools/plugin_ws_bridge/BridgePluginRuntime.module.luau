@@ -1321,6 +1321,7 @@ function BridgePluginRuntime.start(context)
 		expectParentChange = Config.studioChanges.expectParentChange,
 		expectPropertyEvent = Config.studioChanges.expectPropertyEvent,
 		samplePropertyChange = Config.studioChanges.samplePropertyChange,
+		noteGivenRow = Config.studioChanges.noteGivenRow,
 		noteCollisionGroups = Config.studioChanges.noteCollisionGroups,
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,

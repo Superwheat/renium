@@ -513,7 +513,7 @@ local function editorSync(w: any, overrides: { [string]: any }): any
 	for name in string.gmatch("requests lastMs lastAtUnix propertyUpdated attributeUpdated noops errors sourceCreated sourceUpdated sourceDeleted instanceCreated instanceReplaced instanceDeleted", "%a+") do
 		ctx.stats[name] = 0
 	end
-	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
+	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange noteGivenRow beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
 		ctx[name] = noop
 	end
 	for name in string.gmatch("drainStudioChangeJournal finishStudioChangeJournal finishNativeImportObservations", "%a+") do

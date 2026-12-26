@@ -435,6 +435,20 @@ local colorJournal = tracker.drainChangeJournal("corner")
 assert(#colorJournal == 1 and colorJournal[1].properties.Color.value == mesh.Color)
 assert(colorJournal[1].properties.BrickColor == nil, "Replay must preserve exact Color, not the quantized BrickColor")
 generation += 1
+tracker.noteGivenRow({ instance = mesh, names = { color = true } })
+mesh.Color = roblox.Color3.new(0.5, 0.25, 0.125)
+mesh.Changed:Fire("Color")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "A setter changed another value of its row")
+tracker.noteGivenRow({ instance = mesh, names = { transparency = true } })
+mesh.Color = roblox.Color3.new(0.125, 0.25, 0.5)
+mesh.Changed:Fire("Color")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 1, "The row does not give this value")
+tracker.noteGivenRow(nil)
+mesh.Color = roblox.Color3.new(0.25, 0.5, 0.125)
+mesh.Changed:Fire("Color")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 2, "An edit after the row must still conflict")
+tracker.drainChangeJournal("corner")
+generation += 2
 for _, requested in { "FieldOfView", "MaxAxisFieldOfView", "DiagonalFieldOfView" } do
 	tracker.expectPropertyEvent(camera, requested, 85)
 	camera.FieldOfView += 1

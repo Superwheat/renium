@@ -245,6 +245,7 @@ type State = {
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
 	expectedDescriptions: { [Instance]: boolean },
+	givenRow: { instance: Instance, names: { [string]: boolean } }?,
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -1782,6 +1783,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			false,
 			nil
 		)
+	end
+
+	-- What a setter does to another value of the row it writes is no edit:
+	-- the row gives that one as well, as a MeshType beside a MeshId.
+	function api.noteGivenRow(row: any)
+		state.givenRow = row
 	end
 
 	function api.expectAttributeEvent(instance: Instance, attributeName: string, value: any)
@@ -4294,6 +4301,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
+			return
+		end
+		local given = state.givenRow
+		if given ~= nil and given.instance == instance and given.names[string.lower(property)] then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then

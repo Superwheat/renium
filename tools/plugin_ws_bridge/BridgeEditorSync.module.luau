@@ -2278,11 +2278,18 @@ local function writePropertyForSync(
 		-- Studio keeps another value than the wanted one.
 		token.writing = true
 	end
+	local row = if ctx ~= nil then ctx.givenRow else nil
+	if row ~= nil then
+		ctx.noteGivenRow(row)
+	end
 	local ok, result
 	if alone then
 		ok, result = pcall(BridgeFollowers.place, instance, value)
 	else
 		ok, result = writeProperty(instance, propertyName, value)
+	end
+	if row ~= nil then
+		ctx.noteGivenRow(nil)
 	end
 	if ctx ~= nil and propertyName == "CollisionGroupData" then
 		ctx.noteCollisionGroups()
@@ -3996,6 +4003,18 @@ local function expectContainerSettings(rows: { any }, ctx: { [string]: any }, to
 	end
 end
 
+-- The names of the values that a row gives an instance, as events name them.
+local function givenRow(instance: Instance, names: { string }): { instance: Instance, names: { [string]: boolean } }?
+	if #names < 2 then
+		return nil
+	end
+	local aliases, given = RbxDomModule.getContentPropertyAliases(instance.ClassName), {}
+	for _, name in ipairs(names) do
+		given[string.lower(aliases[string.lower(name)] or name)] = true
+	end
+	return { instance = instance, names = given }
+end
+
 local function applyPropertyChange(
 	change: { [string]: any },
 	ctx: { [string]: any },
@@ -4038,6 +4057,20 @@ local function applyPropertyChange(
 	local properties = change.properties
 	local heldAnchored = if ctx.editorTransaction then ctx.editorTransaction.heldAnchored else nil
 	local placesHeld = heldAnchored ~= nil and heldAnchored[instance] == true
+	-- One value can change another, as a MeshId does the MeshType: the values
+	-- given come behind the defaults, and those again where one was lost.
+	local defaults, firstRefused = {}, #stats.protectedWrites + 1
+	local names = table.clone(change.resetProperties or {})
+	for propertyName in pairs(properties or {}) do
+		names[#names + 1] = propertyName
+	end
+	ctx.givenRow = givenRow(instance, names)
+	for _, propertyName in ipairs(change.resetProperties or {}) do
+		if not (placesHeld and propertyName == "Anchored")
+			and resetProperty(instance, propertyName, change, ctx, stats, unreadableNames) then
+			defaults[#defaults + 1] = propertyName
+		end
+	end
 	if type(properties) == "table" then
 		if instance:IsA("Terrain") and (properties.SmoothGrid ~= nil or properties.PhysicsGrid ~= nil) then
 			queueNativeRootWrite(instance, "SmoothGrid", {
@@ -4074,10 +4107,22 @@ local function applyPropertyChange(
 		end
 	end
 
-	local resetProperties = change.resetProperties
-	if type(resetProperties) == "table" then
-		for _, propertyName in ipairs(resetProperties) do
-			resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
+	if #defaults > 1 or type(properties) == "table" and next(properties) ~= nil then
+		for _, propertyName in ipairs(defaults) do
+			resetProperty(instance, propertyName, change, ctx, stats, unreadableNames, true)
+		end
+	end
+	-- One can also bound another: what Studio did not keep is given once more.
+	for index = #stats.protectedWrites, firstRefused, -1 do
+		local row = stats.protectedWrites[index]
+		if row.kind == "property" and row.notKept ~= nil and not row.missing then
+			table.remove(stats.protectedWrites, index)
+			local given = if type(properties) == "table" then properties[row.name] else nil
+			if given ~= nil then
+				applyChangedProperty(instance, row.name, given, change, ctx, stats, unreadableNames, serviceName)
+			else
+				resetProperty(instance, row.name, change, ctx, stats, unreadableNames, true)
+			end
 		end
 	end
 
@@ -5120,23 +5165,39 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
+	-- One value can bound or change another, as the PressedThreshold of an
+	-- InputBinding does the ReleasedThreshold, so what differs still is written again.
+	local names: { [Instance]: { string } } = {}
 	for _, entry in ipairs(snapshot.properties) do
 		local instance = replacements[entry.instance] or entry.instance
-		local value = if typeof(entry.value) == "Instance"
-			then replacements[entry.value] or entry.value
-			else entry.value
-		local okRead, current = readProperty(instance, entry.name)
-		if typeof(value) == "Font" or not okRead or not propertyValuesEqual(instance, entry.name, current, value) then
-			local okWrite, writeError = writePropertyForSync(instance, entry.name, value, ctx)
-			if not okWrite then
-				-- A weld-held part keeps the engine's value; when that already is
-				-- the journaled value within tolerance, the restore is complete.
-				local okAgain, after = readProperty(instance, entry.name)
-				if typeof(value) == "Font"
-					or not (okAgain and propertyValuesEqual(instance, entry.name, after, value)) then
-					error(`Could not restore {instance:GetFullName()}.{entry.name}: {writeError}`)
+		names[instance] = names[instance] or {}
+		table.insert(names[instance], entry.name)
+	end
+	for pass = 1, 3 do
+		local isWritten = false
+		for _, entry in ipairs(snapshot.properties) do
+			local instance = replacements[entry.instance] or entry.instance
+			local value = if typeof(entry.value) == "Instance"
+				then replacements[entry.value] or entry.value
+				else entry.value
+			local isFont = pass == 1 and typeof(value) == "Font"
+			local okRead, current = readProperty(instance, entry.name)
+			if isFont or not okRead or not propertyValuesEqual(instance, entry.name, current, value) then
+				isWritten = true
+				ctx.givenRow = givenRow(instance, names[instance])
+				local okWrite, writeError = writePropertyForSync(instance, entry.name, value, ctx)
+				if not okWrite and (isFont or pass == 3) then
+					-- A weld-held part keeps the engine's value; when that already is
+					-- the journaled value within tolerance, the restore is complete.
+					local okAgain, after = readProperty(instance, entry.name)
+					if isFont or not (okAgain and propertyValuesEqual(instance, entry.name, after, value)) then
+						error(`Could not restore {instance:GetFullName()}.{entry.name}: {writeError}`)
+					end
 				end
 			end
+		end
+		if not isWritten then
+			break
 		end
 	end
 	local bulkProps = snapshot.bulkProperties
