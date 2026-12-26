@@ -2727,7 +2727,12 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    *learned = super::open_place::learn_studio(context, bridge, (&studio, &project), None)?;
+    let replaced = (push_args.replace_studio)
+        .then(|| super::open_place::replaced_in_studio([&project, &studio]));
+    let compared = replaced
+        .as_ref()
+        .map(|changes| (&source_paths[..], changes));
+    *learned = super::open_place::learn_studio(context, bridge, (&studio, &project), compared)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);

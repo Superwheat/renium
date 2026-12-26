@@ -20,9 +20,10 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
-    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
+    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet,
+    SnapshotEntry, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
+    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files,
+    pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;

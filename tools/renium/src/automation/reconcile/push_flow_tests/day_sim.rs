@@ -579,10 +579,16 @@ impl<'a> Day<'a> {
     /// and what the files have of it is to be sent again.
     fn reopen(&mut self) -> Result<()> {
         let [mut files, before] = self.marks()?;
-        files.extend(self.away_marks(true)?);
         *self.studio.borrow_mut() = self.saved.clone();
         self.bridge.verified_full_pushes.lock_recover().clear();
         let after = studio_marks(&self.studio.borrow());
+        // Studio gave these to the files without them, and does so again.
+        let away = self.away_marks(true)?;
+        let given = (away.keys()).filter(|mark| {
+            after.contains_key(*mark) && !before.contains_key(*mark) && !files.contains_key(*mark)
+        });
+        let given = given.cloned().collect::<Vec<_>>();
+        files.extend(away);
         let [gone, back] = [(&before, &after), (&after, &before)].map(|(had, has)| {
             let marks = had.keys().filter(|mark| !has.contains_key(*mark));
             let marks = marks.filter(|mark| !files.contains_key(*mark));
@@ -593,7 +599,7 @@ impl<'a> Day<'a> {
         self.dropped[1].extend(gone);
         let dropped = dropped.iter().filter(|mark| !after.contains_key(*mark));
         self.dropped[1].extend(dropped.cloned());
-        self.dropped[0].extend(back);
+        self.dropped[0].extend(back.into_iter().chain(given));
         for dropped in &mut self.dropped {
             dropped.retain(|mark| !self.saved_own.contains(mark) || !after.contains_key(mark));
         }
@@ -634,6 +640,9 @@ impl<'a> Day<'a> {
                     )?;
                 }
                 self.leave_fileless()?;
+                let back = self.file_marks(None)?;
+                let leaving = &self.leaving;
+                self.dropped[0].retain(|mark| !back.contains_key(mark) || leaving.contains(mark));
             }
             return Ok(format!("Git: {service} is back"));
         }
@@ -880,9 +889,13 @@ impl<'a> Day<'a> {
         let lost = (held.into_keys())
             .filter(|mark| !files.contains_key(mark) && !away.contains_key(mark))
             .collect::<BTreeSet<_>>();
-        let left = (lost.difference(&self.dropped[0]))
-            .filter(|mark| rows.contains_key(*mark) && studio.contains_key(*mark));
-        if let Some(mark) = left.min() {
+        let (left, lost) = (lost.into_iter())
+            .filter(|mark| !self.dropped[0].contains(mark))
+            .partition::<BTreeSet<_>, _>(|mark| {
+                rows.contains_key(mark) && studio.contains_key(mark)
+            });
+        // It may have come from another store that is still away.
+        if let Some(mark) = left.first().filter(|_| self.away.is_empty()) {
             bail!("{mark} is in Studio alone since its store was written again");
         }
         self.dropped[0].extend(lost);
@@ -1358,8 +1371,15 @@ impl<'a> Day<'a> {
                 op["op"] = json!("remove");
             }
             _ => {
-                rows.retain(|row| !subtree.contains(row));
-                let into = self.rng.pick(&rows).context("a store has its service")?;
+                // This Studio has siblings by their ids, not as they came.
+                let beside = |into: &usize| {
+                    let mut others = children[*into].iter().filter(|other| **other != row);
+                    others.any(|other| document.instances[*other].name == instance.name)
+                };
+                rows.retain(|row| !subtree.contains(row) && !beside(row));
+                let Some(into) = self.rng.pick(&rows) else {
+                    return Ok("files: each place has one of its name".into());
+                };
                 op["op"] = json!("move");
                 op["parent"] = json!(document.instances[into].settings_id);
             }
@@ -1841,13 +1861,9 @@ impl<'a> Day<'a> {
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
         {
             self.synced.insert(mark.clone());
+            self.saved_dropped.remove(mark);
             self.saved_own.remove(mark);
             self.saved_alone.remove(mark);
-            // What a decision brought back after the save may come back once
-            // more where Studio opens that place.
-            if self.saved_dropped.contains(mark) {
-                self.revived.insert(mark.clone());
-            }
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
             }
@@ -2167,6 +2183,37 @@ fn what_may_have_moved_into_a_lost_store_is_kept() -> Result<()> {
 }
 
 #[test]
+fn what_a_lost_store_had_below_one_that_moved_out_of_it_stays_in_studio() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "box"),
+                ("level", "Level", "StringValue", "tool"),
+                ("shelf", "Shelf", "Folder", "root2"),
+            ],
+        )?;
+        let text = day.studio.borrow().nodes["tool"].source.clone();
+        day.move_row("tool", ["ReplicatedStorage"; 2], "root")?;
+        day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "shelf")?;
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        fs::remove_dir_all(day.root.join("src/ReplicatedStorage"))?;
+        day.run(command)?;
+        let [_, studio] = day.stand()?;
+        assert!(
+            studio.contains("ServerStorage/Shelf/Box")
+                && studio.iter().any(|place| place.ends_with("/Tool/Level")),
+            "{command}: {studio:?}"
+        );
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["tool"].source, text, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -2262,9 +2309,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 16] = [
-        95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
-        996000210,
+    const FAILED: [u64; 24] = [
+        95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
+        6000119, 6000228, 6000538, 6001484, 996000210, 1000000704, 1001000270, 1002000305,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2273,7 +2320,13 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[9, 11, 202, 455, 588, 813, 1017], |seed, log| {
-        run_day(seed, true, log).map_err(|error| format!("{error:#}"))
-    });
+    run_seeds_and(
+        6,
+        &[
+            9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464,
+            6000589, 6000594, 6000769, 6000891, 6000900, 6000912, 6000934, 6001033, 6001276,
+            6001414, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130,
+        ],
+        |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
+    );
 }

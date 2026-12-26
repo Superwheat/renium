@@ -22,6 +22,9 @@ use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
 };
 use crate::project::storage;
+use crate::project::structural::{
+    MovedReference, moved_references_between_documents, rewrite_moved_references,
+};
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
@@ -1056,6 +1059,86 @@ pub(super) fn refer_to_moved(
         }
     }
     Ok(())
+}
+
+/// The places in Studio, once it took a merge, of the instances that the files
+/// moved.
+#[derive(Default)]
+pub(super) struct PlacesTaken {
+    moved: HashMap<String, MovedReference>,
+    services: HashSet<String>,
+}
+
+impl PlacesTaken {
+    pub(super) fn of(
+        root: &Path,
+        [studio, merged]: [&ProjectSnapshot; 2],
+        changes: &MergeChanges,
+    ) -> Result<Self> {
+        if !changes.editor.iter().any(|path| is_store_path(path)) {
+            return Ok(Self::default());
+        }
+        let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+        let (mut placed, mut services) = (None, HashSet::new());
+        for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+            let sides = [studio, merged].map(|side| side.entries.get(path));
+            let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = sides
+            else {
+                continue;
+            };
+            if same_structure_frame(was, is) {
+                continue;
+            }
+            let file = root.join(path);
+            let key = storage::store_key(&file).context("A store has no service name")?;
+            let was = match changes.aligned_studio.get(path) {
+                Some(aligned) => aligned.bare(),
+                None => SettingsBytecode::decode_structure(was)?,
+            };
+            before.insert(key.clone(), was);
+            after.insert(key, SettingsBytecode::decode_structure(is)?);
+            services.extend(storage::store_service_name(&file));
+            placed.get_or_insert_with(|| PlacedStores::beside(&file));
+        }
+        let moved =
+            moved_references_between_documents(&before, &after, &placed.unwrap_or_default());
+        Ok(Self { moved, services })
+    }
+
+    /// Has the stores of `project` at `paths` name those instances so.
+    pub(super) fn name_in(
+        &self,
+        project: &mut ProjectSnapshot,
+        paths: &HashSet<PathBuf>,
+    ) -> Result<()> {
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        let any = self.services.iter().map(|service| vec![service.clone()]);
+        let any = any.collect::<Vec<_>>();
+        for path in paths.iter().filter(|path| is_store_path(path)) {
+            let Some(SnapshotEntry::File(store)) = project.entries.get_mut(path) else {
+                continue;
+            };
+            if !holds_any_string_set(store, &any) {
+                continue;
+            }
+            let (mut document, mut stored) = decode_for_property_edit(store)?;
+            materialize_referrers(&mut document, &mut stored, &self.services)?;
+            let mut renamed = false;
+            for instance in &mut document.instances {
+                renamed |= rewrite_moved_references(&mut instance.properties, &self.moved);
+                renamed |= rewrite_moved_references(&mut instance.attributes, &self.moved);
+            }
+            if renamed {
+                *store = stored.encode(&document)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A store that a push sent parts of, as the files have it without those.
@@ -2499,15 +2582,25 @@ pub(super) fn with_ids_since(store: &[u8], other: &[u8]) -> Result<Option<Vec<u8
     (!same).then(|| with_ids(&store.bytes, &ids)).transpose()
 }
 
-/// Puts back into the stores of `files` what those had at the `last` sync and
+/// What `with_what_may_have_moved` put back.
+#[derive(Default)]
+pub(super) struct BackInFiles {
+    /// The stores and the ids of what is on top.
+    tops: Vec<(PathBuf, String)>,
+    /// The files it changed.
+    pub(super) paths: HashSet<PathBuf>,
+}
+
+/// Puts back into the stores of `files` what those `of` the `last` sync had and
 /// none has now: nothing tells whether it was deleted or moved into one that
-/// is `lost`. Returns the stores and the ids of what is on top.
-fn with_what_may_have_moved(
+/// is `lost`. The scripts of a lost one have their text back too.
+pub(super) fn with_what_may_have_moved(
     files: &mut ProjectSnapshot,
     last: &ProjectSnapshot,
     lost: &[PathBuf],
-) -> Result<Vec<(PathBuf, String)>> {
-    let mut back = Vec::new();
+    of: &dyn Fn(&PathBuf) -> bool,
+) -> Result<BackInFiles> {
+    let mut back = BackInFiles::default();
     if lost.is_empty() {
         return Ok(back);
     }
@@ -2525,7 +2618,7 @@ fn with_what_may_have_moved(
         stands.extend(ids.map(|id| (id.clone(), path.clone())));
     }
     let mut all = BTreeMap::<_, AHashSet<_>>::new();
-    for store in was.values() {
+    for (_, store) in was.iter().filter(|(path, _)| of(path)) {
         let rows = store.rows()?;
         let gone = rows.at.keys().filter(|id| !stands.contains_key(*id));
         let gone = gone.cloned().collect::<AHashSet<_>>();
@@ -2550,7 +2643,7 @@ fn with_what_may_have_moved(
                     let id = instance.settings_id.clone();
                     let parent = rows.parent(&id).context("A service is in each store")?;
                     if !gone.contains(parent) {
-                        back.push((path.clone(), id.clone()));
+                        back.tops.push((path.clone(), id.clone()));
                     }
                     all.entry(path.clone()).or_default().insert(id);
                     held.add(instance, parent);
@@ -2603,6 +2696,23 @@ fn with_what_may_have_moved(
         if named {
             let store = SnapshotEntry::File(encode_settings_bytecode(&document)?);
             files.entries.insert(path.clone(), store);
+            back.paths.insert(path.clone());
+        }
+    }
+    back.paths.extend(all.keys().cloned());
+    let mut texts = HashMap::new();
+    for store in lost.iter().filter(|_| !all.is_empty()) {
+        texts.extend(script_paths_by_settings_id(&last.entries, store)?);
+    }
+    for (path, ids) in &all {
+        for (id, script) in script_paths_by_settings_id(&files.entries, path)? {
+            let forms = [Some(script.clone()), other_file_form(&script)];
+            let stands = (forms.iter().flatten()).any(|form| files.entries.contains_key(form));
+            let text = texts.get(&id).filter(|_| ids.contains(&id) && !stands);
+            if let Some(text) = text.and_then(|was| last.entries.get(was)) {
+                files.entries.insert(script.clone(), text.clone());
+                back.paths.insert(script);
+            }
         }
     }
     Ok(back)
@@ -2610,8 +2720,8 @@ fn with_what_may_have_moved(
 
 /// Merges what the `project` files and Studio changed since the last sync
 /// under `scope`. `apart` has the stores of either whose same-named siblings
-/// Studio may have in another order. `None` where neither side can be kept
-/// without the other.
+/// Studio may have in another order. What is `lost` says nothing. `None` where
+/// neither side can be kept without the other.
 pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
@@ -2632,13 +2742,8 @@ pub(crate) fn pulled_edits(
     let (mut baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
     (baseline.entries).retain(|path, held| !lost(path) || !is_lost_text(held));
-    let mut stores = Vec::new();
-    for (path, held) in baseline.entries.iter().filter(|(path, _)| lost(path)) {
-        differences.insert(path.clone());
-        project.entries.insert(path.clone(), held.clone());
-        stores.extend(is_store_path(path).then(|| path.clone()));
-    }
-    for (path, held) in baseline.entries.iter_mut().filter(|_| !stores.is_empty()) {
+    let any_lost = baseline.entries.keys().any(|path| lost(path));
+    for (path, held) in baseline.entries.iter_mut().filter(|_| any_lost) {
         if is_store_path(path)
             && project.entries.get(path) != Some(held)
             && let (SnapshotEntry::File(store), Some(SnapshotEntry::File(studio))) =
@@ -2648,9 +2753,15 @@ pub(crate) fn pulled_edits(
             *held = SnapshotEntry::File(store);
         }
     }
+    let mut stores = Vec::new();
+    for (path, held) in baseline.entries.iter().filter(|(path, _)| lost(path)) {
+        differences.insert(path.clone());
+        project.entries.insert(path.clone(), held.clone());
+        stores.extend(is_store_path(path).then(|| path.clone()));
+    }
     super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
-    let put_back = with_what_may_have_moved(&mut project, &baseline, &stores)?;
-    differences.extend(put_back.iter().map(|(store, _)| store.clone()));
+    let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
+    differences.extend(put_back.paths);
     let [files, there] = apart;
     if !there.entries.is_empty() {
         for side in [&mut project, &mut baseline] {
@@ -2708,7 +2819,7 @@ pub(crate) fn pulled_edits(
         .filter(|path| !matches!(files.entries.get(path), Some(SnapshotEntry::Directory)))
         .collect();
     let mut back = Vec::new();
-    for (path, id) in put_back {
+    for (path, id) in put_back.tops {
         if let Some(SnapshotEntry::File(store)) = files.entries.get(&path) {
             let store = Store::of(store.clone());
             let rows = store.rows()?;
