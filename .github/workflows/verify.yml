@@ -156,6 +156,13 @@ jobs:
         with:
           tool: cargo-xwin@0.25.0
 
+      # Microsoft's headers and libraries, which take a quarter of an hour to download.
+      - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0
+
       # Verification builds use opt-level 1 without LTO; the integration tests
       # also build renium.exe, which they and the smoke tests start.
       - name: Build the CLI and its tests
