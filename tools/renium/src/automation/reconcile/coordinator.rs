@@ -1,6 +1,7 @@
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
+use crate::settings::bytecode::blocks::instance_count;
 
 /// A failed push can leave the pair record holding its conflicts; the next
 /// write names the ways out instead of stopping at the state.
@@ -1389,7 +1390,13 @@ pub(super) fn build_reconcile_push_plan(
     if !unprepared.is_empty() {
         if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
             unprepared.retain(|path| {
+                // An import is prepared from less than Studio holds.
+                let of_all = |change: &PreparedEditorSettingsChange| {
+                    matches!(studio.entries.get(path), Some(SnapshotEntry::File(held))
+                        if instance_count(held) == Some(change.previous.instances.len()))
+                };
                 if merged.entries.get(path) == editor.entries.get(path)
+                    && side_prepared.get(path).is_some_and(of_all)
                     && let Some(change) = side_prepared.remove(path)
                 {
                     prepared.insert(path.clone(), change);
@@ -1399,12 +1406,13 @@ pub(super) fn build_reconcile_push_plan(
             });
         }
         if !unprepared.is_empty() {
-            let unchanged = prepare_project_replacement_from(
+            let unchanged = prepare_project_replacement_importing(
                 merged,
                 studio,
                 &unprepared,
                 &mut prepared,
-                stores_read,
+                (stores_read, false),
+                None,
             )?;
             changes.studio.retain(|path| !unchanged.contains(path));
         }

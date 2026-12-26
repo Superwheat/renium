@@ -2614,14 +2614,14 @@ impl SyncedFiles {
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
-    /// is what they were before, and tells whether it was for each.
+    /// is what they were before, and gives the others, which held more.
     pub(crate) fn wrote(
         &self,
         root: &Path,
         stores: &[StoreWrite],
         settled: &mut SettledFiles,
-    ) -> bool {
-        let mut all = true;
+    ) -> BTreeSet<PathBuf> {
+        let mut others = BTreeSet::new();
         for store in stores {
             let Ok(path) = store.path.strip_prefix(root) else {
                 continue;
@@ -2631,10 +2631,10 @@ impl SyncedFiles {
             if held.unwrap_or_else(|| self.hashes.get(path)) == before.as_ref() {
                 settled.insert(path.to_path_buf(), after);
             } else {
-                all = false;
+                others.insert(path.to_path_buf());
             }
         }
-        all
+        others
     }
 
     fn copies(&self, path: &Path) -> PathBuf {
@@ -2661,8 +2661,12 @@ impl SyncedFiles {
 
     /// A store or a file that describes instances as the last sync left it.
     pub(crate) fn kept(&self, path: &Path) -> Option<Vec<u8>> {
-        let digest = self.digest(path)?;
-        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == *digest;
+        self.kept_as(path, self.digest(path)?)
+    }
+
+    /// The same as it was with this digest.
+    pub(crate) fn kept_as(&self, path: &Path, digest: &str) -> Option<Vec<u8>> {
+        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == digest;
         fs::read(self.copies(path).join(digest))
             .ok()
             .filter(intact)
@@ -6774,6 +6778,32 @@ mod publication_tests {
                 None,
             ),
             (
+                "renamed in Studio",
+                |studio, folder| {
+                    for (name, new, ending) in [
+                        ("Main", "Flat", ".luau"),
+                        ("init.story", "Tale", ".luau"),
+                        ("Sub", "Below", ""),
+                    ] {
+                        let named = studio.instances.iter_mut().find(|row| row.name == name);
+                        named.unwrap().name = new.into();
+                        let file = |name| folder.join(format!("Kit/{name}{ending}"));
+                        fs::rename(file(name), file(new)).unwrap();
+                    }
+                },
+                &[],
+                &[
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/Flat.meta.json", Some(META)),
+                    ("src/kit/init.story.meta.json", None),
+                    ("src/kit/Tale.meta.json", Some(META)),
+                    ("src/kit/Sub/init.meta.json", None),
+                    ("src/kit/Below/init.meta.json", Some(META)),
+                    ("src/kit/init.meta.json", Some(META)),
+                ],
+                None,
+            ),
+            (
                 "the mapped folder removed in Studio",
                 |studio, folder| {
                     fs::remove_dir_all(folder.join("Kit")).unwrap();
@@ -6913,6 +6943,10 @@ mod publication_tests {
                 ("src/kit/init.meta.json", META),
                 ("src/kit/Plain.luau", "return 2\n"),
                 ("src/kit/Extra.spec.luau", "return 5\n"),
+                ("src/kit/init.story.luau", "return 6\n"),
+                ("src/kit/init.story.meta.json", META),
+                ("src/kit/Sub/Own.luau", "return 7\n"),
+                ("src/kit/Sub/init.meta.json", META),
                 ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),

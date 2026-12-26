@@ -6819,7 +6819,10 @@ fn verify_in_place_editor_fields(
                 })
                 && !changes.instance_changes.iter().any(|change| {
                     change.service == *service
-                        && !matches!(change.mode.as_str(), "upsertInstances" | "deleteInstances")
+                        && !matches!(
+                            change.mode.as_str(),
+                            "upsertInstances" | "replaceInstances" | "deleteInstances"
+                        )
                 })
                 && !changes
                     .source_changes

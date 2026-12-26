@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::common_state::{part_of_change, studio_store_after};
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::held_structure;
@@ -27,7 +28,8 @@ pub(super) struct MergedEdits {
     unsent: Vec<PathBuf>,
     own: BTreeMap<PathBuf, String>,
     undecided: Vec<PathBuf>,
-    /// Edits of files that an `only_named` push does not name.
+    /// Edits of files that an `only_named` push does not name, and removals
+    /// of scripts that are no part of the push.
     unnamed: Vec<PathBuf>,
     /// The stores that both sides hold otherwise than the files after it.
     settled: BTreeMap<PathBuf, Vec<u8>>,
@@ -314,6 +316,31 @@ pub(super) fn edits_over_studio(
         }
         _ => BTreeMap::new(),
     };
+    let names = named_by(context, args)?;
+    let sends_parts = args.merged_from.is_none() && args.sends_parts_of_stores();
+    let mut stayed = Vec::new();
+    for path in differences {
+        if is_source_path(path) {
+            // The removal of a script is no part of the push.
+            let stays = args.upsert_instances_only || args.merged_from.is_some() && !names(path);
+            if stays
+                && !project.entries.contains_key(path)
+                && baseline.entries.remove(path).is_some()
+            {
+                kept.push(path.clone());
+                stayed.push(path.clone());
+            }
+            continue;
+        }
+        let last = baseline.entries.get(path).or(aligned.entries.get(path));
+        let sides = last.zip(project.entries.get(path));
+        let is_part = sends_parts && is_store_path(path) && names(path);
+        let part = sides.filter(|_| is_part);
+        let part = part.map(|sides| part_of_change(sides.into(), args));
+        if let Some(part) = part.transpose()?.flatten() {
+            settled.insert(path.clone(), part);
+        }
+    }
     settled.retain(|path, _| differences.contains(path));
     let mut both = Cow::Borrowed(project);
     for (path, store) in &settled {
@@ -321,7 +348,9 @@ pub(super) fn edits_over_studio(
         both.to_mut().entries.insert(path.clone(), store);
     }
     for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
-        let last = settled.contains_key(path).then(|| files.kept(path));
+        let edit = (args.sent_edit.as_ref()).filter(|_| settled.contains_key(path));
+        let last = edit.map(|edit| edit.held_before(Path::new(&context.root), &files, path));
+        let last = last.transpose()?;
         match last.as_ref().unwrap_or(held) {
             Some(bytes) => {
                 let held = SnapshotEntry::File(bytes.clone());
@@ -331,8 +360,8 @@ pub(super) fn edits_over_studio(
         };
     }
     let source = Path::new(&context.source);
-    let names = named_by(context, args)?;
-    let only_named = args.only_named || args.merged_from.is_some();
+    let only_named =
+        args.only_named || args.merged_from.is_some() || !args.target_properties.is_empty();
     let given = match replace {
         true => None,
         false => {
@@ -412,7 +441,7 @@ pub(super) fn edits_over_studio(
     undecided.sort();
     undecided.dedup();
     let is_given = |path: &PathBuf| given.iter().any(|(_, stores)| stores.contains(path));
-    let unnamed = (changes.studio.iter())
+    let mut unnamed = (changes.studio.iter())
         .filter(|path| only_named && !names(path) && !is_given(path))
         .cloned()
         .collect::<Vec<_>>();
@@ -426,6 +455,7 @@ pub(super) fn edits_over_studio(
         (merged, conflicts, changes) = merge(&baseline)?;
         kept.extend(undecided.iter().chain(&unnamed).cloned());
     }
+    unnamed.extend(stayed);
     if let Some(moved) = moved {
         (changes.aligned_studio).retain(|path, _| !moved.contains(path));
     }
@@ -442,6 +472,11 @@ pub(super) fn edits_over_studio(
     changes.editor.retain(|path| {
         let entry = merged.entries.get(path).or(project.entries.get(path));
         !matches!(entry, Some(SnapshotEntry::Directory))
+    });
+    // A folder that stays for what nobody sent is none that goes.
+    changes.studio.retain(|path| {
+        let stays = matches!(project.entries.get(path), Some(SnapshotEntry::Directory));
+        !stays || merged.entries.contains_key(path)
     });
     if changes.editor.is_empty() && settled.is_empty() {
         return Ok(None);
@@ -623,7 +658,16 @@ impl MergedEdits {
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.clone();
-        let before = as_synced(&mut kept)?;
+        let mut before = as_synced(&mut kept)?;
+        for (path, both) in settled.iter().filter(|_| args.sent_edit.is_none()) {
+            if let (Some(SnapshotEntry::File(now)), Some(SnapshotEntry::File(last))) =
+                (project.entries.get(path), before.entries.get(path))
+            {
+                let undone = studio_store_after(now, [both, last])?;
+                let undone = SnapshotEntry::File(undone);
+                before.to_mut().entries.insert(path.clone(), undone);
+            }
+        }
         let mut history =
             history::SyncHistory::begin_push(root, &source, &before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();

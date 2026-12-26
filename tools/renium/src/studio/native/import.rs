@@ -2449,7 +2449,8 @@ pub(crate) fn build_editor_binary_import_with_documents(
 /// proves that Studio has no more of that name than the ones they come behind,
 /// so every sibling is a fresh insertion.
 /// A root that takes in an instance Studio holds elsewhere is none: the import
-/// would insert a second one.
+/// would insert a second one. Neither is one below an instance that takes the
+/// place of another: it would go with that one.
 fn additive_native_roots(
     changes: &EditorChangeSet,
     replaced: &HashSet<String>,
@@ -2464,6 +2465,7 @@ fn additive_native_roots(
     };
     let upserts = (changes.instance_changes.iter())
         .filter(|change| change.mode == "upsertInstances" && !replaced.contains(&change.service))
+        .filter(|change| !changes.partly_sent.contains(&change.service))
         .collect::<Vec<_>>();
     let created = (upserts.iter())
         .flat_map(|change| change.instances.iter().map(move |row| (change, row)))
@@ -2478,6 +2480,10 @@ fn additive_native_roots(
         .map(|(_, row)| place(row, row.path_segments.len()))
         .filter(|place| missing.is_none_or(|missing| missing.contains(place)))
         .collect::<HashSet<_>>();
+    let deleted = (changes.instance_changes.iter())
+        .filter(|change| change.mode == "deleteInstances")
+        .flat_map(|change| change.instances.iter().map(|row| &*row.path_segments))
+        .collect::<HashSet<_>>();
     let mut above = BTreeMap::<_, NewRoots>::new();
     let mut roots = HashSet::new();
     let mut rejected = HashSet::new();
@@ -2491,7 +2497,9 @@ fn additive_native_roots(
                 .last();
             let at = place(row, depth);
             let is_created = created.contains(&at);
+            let goes = || (2..depth).any(|depth| deleted.contains(&row.path_segments[..depth]));
             match top {
+                None if is_created && goes() => {}
                 None if is_created && roots.insert(at) => {
                     let parent = place(row, depth - 1);
                     let group = above.entry(parent.clone()).or_insert_with(|| NewRoots {
@@ -2663,10 +2671,26 @@ mod additive_import_tests {
         };
         changes.instance_changes[0].instances = vec![root.clone(), moved_in];
         assert!(roots_of(&changes, &[]).is_empty());
+        let engine = EditorInstanceDescriptor {
+            path_segments: vec!["TestService".into(), "NewCar".into(), "Engine".into()],
+            path_ordinals: vec![1, 1, 1],
+            ..root.clone()
+        };
+        changes.instance_changes[0].instances = vec![root.clone(), engine];
+        let held: &[&[&str]] = &[&["TestService", "NewCar"]];
+        assert_eq!(roots_of(&changes, held), ["TestService.NewCar: Engine 1"]);
+        let mut deletes = changes.instance_changes[0].clone();
+        (deletes.mode, deletes.instances) = ("deleteInstances".into(), vec![root.clone()]);
+        changes.instance_changes.push(deletes);
+        assert!(roots_of(&changes, held).is_empty(), "what held it goes");
+        changes.instance_changes.pop();
         changes.instance_changes[0].instances = vec![root.clone()];
         let replaced = HashSet::from(["TestService".into()]);
         let missing = HashSet::from([(root.path_segments, root.path_ordinals)]);
         assert!(additive_native_roots(&changes, &replaced, Some(&missing)).is_empty());
+        changes.partly_sent = replaced;
+        assert!(roots_of(&changes, &[]).is_empty());
+        changes.partly_sent.clear();
         changes.files_to_studio_filters_active = true;
         assert!(roots_of(&changes, &[]).is_empty());
     }

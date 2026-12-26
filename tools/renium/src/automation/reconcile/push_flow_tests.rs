@@ -498,6 +498,11 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         synced()?.hashes[&store],
         crate::system::files::sha256_hex(b"manual")
     );
+    // What was sent is kept of a store that was edited before its push settled.
+    fs::write(root.join(&store), b"edited")?;
+    let sent = std::slice::from_ref(&store);
+    super::types::remember_beside_edits(context, bridge, sent, &snapshot(b"sent"))?;
+    assert_eq!(synced()?.kept(&store).as_deref(), Some(&b"sent"[..]));
     let mut live = StoredSnapshot::write(root, &key, &fixture.desired)?;
     live.replace_scopes(root, &key, std::slice::from_ref(&store), &snapshot(b"live"))?;
     remember_sent(
@@ -518,12 +523,16 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     Ok(())
 }
 
+/// The store may hold more than Studio when a script goes out by itself: work
+/// of the files' own, and that script already, of a push that was refused.
 #[test]
 fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not() -> Result<()> {
     use crate::editor::sync::{EditorSettingsTransaction, collect_editor_changes, store_writes};
+    use crate::editor::types::SentParts;
     use crate::snapshot::export::file_publish_state;
+    use crate::tests::support::settings_instance;
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
-    for edited in [false, true] {
+    for (edited, held) in [(false, false), (true, false), (true, true)] {
         let fixture = Fixture::new()?;
         let context = &fixture.context;
         let bridge = fixture.bridge.as_ref().unwrap();
@@ -533,33 +542,213 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         if edited {
             let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
             document.instances[1].name = "Renamed".into();
-            fs::write(root.join(&store), encode_settings_bytecode(&document)?)?;
+            if held {
+                let pets = settings_instance("editor:pets", "Pets", "ModuleScript", Some(0));
+                document.instances.push(pets);
+            }
+            let edit = encode_settings_bytecode(&document)?;
+            crate::system::files::atomic_write_note(&root.join(&store), &edit)?;
         }
         let script = root.join("src/ReplicatedStorage/Pets.luau");
         fs::write(&script, "return {}\n")?;
         let mut args = fixture.push_args();
-        args.changed_paths = vec![script];
+        args.changed_paths = vec![script.clone()];
         let mut changes = collect_editor_changes(&args)?;
+        let parts = SentParts {
+            instances: SentParts::instances_of(&changes, None),
+            ..SentParts::default()
+        };
+        let before = fs::read(root.join(&store))?;
         let paths = std::slice::from_ref(&store);
         let stamped = stamps(root, paths)?;
         let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
         EditorSettingsTransaction::apply(&mut changes)?.commit();
         let written = store_writes(&changes)?;
-        assert_eq!(written.len(), 1);
+        assert_eq!(written.len(), usize::from(!held));
         let holds = |written: &[_]| hold_what_was_sent((root, paths), (&stamped, &sent), written);
         assert!(holds(&written)?);
-        assert!(!holds(&[])?);
+        assert_eq!(holds(&[])?, held);
         let pushed = fs::read(root.join(&store))?;
         fs::write(root.join(&store), b"another program's")?;
         assert!(!holds(&written)?);
         fs::write(root.join(&store), pushed)?;
         let synced = synced_files(context, bridge)?;
         let mut settled = BTreeMap::new();
-        assert_eq!(synced.wrote(root, &written, &mut settled), !edited);
-        synced.advance(&[], &[], std::iter::empty(), settled)?;
+        let replaced = [(root.join(&store), Some(before))].into();
+        let sent = crate::snapshot::export::collect_publish_hashes(
+            root,
+            &[script.strip_prefix(root)?.to_path_buf()],
+        )?;
+        let writes = (&written[..], &replaced);
+        let own = common_state::settle_written((&synced, root), &sent, writes, &mut settled)?;
+        let own = own.context("what the push wrote is known")?;
+        assert_eq!(own.is_empty(), !edited);
+        common_state::settle_beside_work(&synced, own, &parts, &mut settled)?;
+        let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+        let both = decode_settings_bytecode(&synced.kept(&store).unwrap())?;
+        let names = both.instances[1..].iter().map(|instance| &*instance.name);
+        let names = names.collect::<Vec<_>>();
+        assert!(
+            names.contains(&"Pets") && !names.contains(&"Renamed"),
+            "{names:?}"
+        );
         let now = file_publish_state(&fs::read(root.join(&store))?);
         let guard = synced_files(context, bridge)?.guard();
         assert_eq!(guard.synced(&store, Some(&now)), !edited);
+    }
+    Ok(())
+}
+
+/// A push of single instances sends a part of a store that the files had as it
+/// is, beside work of theirs that stays.
+#[test]
+fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
+    use crate::editor::types::{FoundValues, SentParts};
+    use crate::tests::support::{settings_document, settings_instance};
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let held = |rows: &[(&str, usize, &str)]| {
+        let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let rows = rows.iter().map(|(name, parent, value)| {
+            let mut row = settings_instance(*name, *name, "StringValue", Some(*parent));
+            row.properties.insert("Value".into(), json!(value));
+            row
+        });
+        let rows = std::iter::once(service).chain(rows).collect();
+        encode_settings_bytecode(&settings_document(rows))
+    };
+    let named = |store: &[u8]| -> Result<String> {
+        let rows = decode_settings_bytecode(store)?.instances.into_iter();
+        let rows = rows.skip(1).map(|row| {
+            let value = row.properties.get("Value").and_then(Value::as_str);
+            row.name + value.unwrap_or_default()
+        });
+        Ok(rows
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" "))
+    };
+    let files = [
+        ("Old", 0, "2"),
+        ("Shop", 0, ""),
+        ("Main", 2, ""),
+        ("Other", 0, ""),
+    ];
+    let beside = [&files[..], &[("Frame", 2, "")]].concat();
+    let parts = || SentParts {
+        instances: ["Old", "Shop", "Main"]
+            .map(|id| (("ReplicatedStorage".into(), id.into()), None))
+            .into(),
+        ..SentParts::default()
+    };
+    let unchanged = [("Old", 0, "1")];
+    for (rows, is_synced, left) in [
+        (&files[..], true, "Old1 Other"),
+        (&beside, true, "Frame Old1 Other Shop"),
+        (&files, false, "Other"),
+        (&unchanged, true, "Old7"),
+    ] {
+        let studio_rows = [("Old", 0, "1")][..usize::from(is_synced)].to_vec();
+        let studio = ["", "Old1"][usize::from(is_synced)];
+        let fixture = Fixture::new()?;
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let last = held(&[("Old", 0, "1")])?;
+        let now = held(rows)?;
+        fs::write(root.join(&store), &now)?;
+        let know = |held: &[u8]| {
+            let synced = synced_files(context, bridge)?;
+            let digest = synced.keep(&store, held, None)?;
+            let settled = BTreeMap::from([(store.clone(), Some(digest))]);
+            synced.advance(&[], &[], std::iter::empty(), settled)
+        };
+        if is_synced {
+            know(&last)?;
+        }
+        let synced = synced_files(context, bridge)?;
+        // Studio gave Old another value itself.
+        let mut found = FoundValues::default();
+        if is_synced {
+            let at = ("Old".to_string(), "Value".to_string());
+            found.values.insert(at, Some(json!("7")));
+        }
+        let paths = std::slice::from_ref(&store);
+        let sent = crate::snapshot::export::collect_publish_hashes(root, paths)?;
+        let (tell, told) = std::sync::mpsc::channel();
+        tell.send(parts())?;
+        let push = common_state::SentPush::of((paths, &sent), paths, told);
+        let settled =
+            common_state::settled_by_edit(&synced, root, (None, Some(push)), BTreeMap::new())?;
+        let mut summary = Map::new();
+        let told = (&mut BTreeMap::new(), &mut summary);
+        let before = (settled.before, &found);
+        super::push_flow::keep_named_push(context, (None, before), told)?;
+        let mut id = summary["historyId"].as_str().unwrap().to_string();
+        let names_it =
+            |note: &str| note.starts_with("Studio had changed ReplicatedStorage.Old.Value itself");
+        assert_eq!(
+            summary
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(names_it),
+            is_synced
+        );
+        if rows == unchanged {
+            history::revert_sync(root, Path::new(&context.source), &id)?;
+            assert_eq!(named(&fs::read(root.join(&store))?)?, left);
+            continue;
+        }
+        let sent = held(&[("Old", 0, "2"), ("Shop", 0, ""), ("Main", 2, "")])?;
+        let undone = (left.to_owned(), studio, sent);
+        let all = named(&now)?;
+        let redone = (all, "Main Old2 Shop", held(&studio_rows)?);
+        let beside = left.replace("Old1", "Old7");
+        for ((files, studio, both), beside) in [(undone, Some(beside)), (redone, None)] {
+            let _command = crate::app::context::run_as("rev");
+            history::revert_sync(root, Path::new(&context.source), &id)?;
+            assert_eq!(named(&fs::read(root.join(&store))?)?, files);
+            let edit = common_state::SentEdit::of(&root.join(&store), &[]);
+            let edit = edit.context("it is an edit")?.merging();
+            let project = capture_snapshot(root, std::slice::from_ref(&store))?;
+            let synced = know(&both)?;
+            let settled = edit.settled_beside_work(root, &synced, &project)?;
+            assert_eq!(named(&settled[&store])?, studio);
+            let start = edit.held_before(root, &synced, &store)?;
+            let start = named(&start.context("a sync knows the store")?)?;
+            let own = ["", "Old7"][usize::from(is_synced)];
+            assert_eq!(
+                start,
+                ["Main Old2 Shop", own][usize::from(beside.is_none())]
+            );
+            let own = edit.with_own_values(root, &project)?;
+            let own = own.map(|(own, _)| match &own.entries[&store] {
+                SnapshotEntry::File(store) => named(store),
+                _ => bail!("a store is a file"),
+            });
+            assert_eq!(own.transpose()?, beside.filter(|_| is_synced));
+            id = edit.entry;
+        }
+    }
+    let changed = [
+        held(&[("Old", 0, "1"), ("Gone", 0, "")])?,
+        held(&[("Old", 0, "2"), ("New", 0, "3")])?,
+    ];
+    let changed = changed.map(SnapshotEntry::File);
+    let alone = [
+        held(&[("Old", 0, "1")])?,
+        held(&[("Old", 0, "2"), ("New", 0, "3")])?,
+        held(&[("Old", 0, "3"), ("New", 0, "3")])?,
+    ];
+    let alone = alone.map(SnapshotEntry::File);
+    let mut args = Fixture::new()?.push_args();
+    args.upsert_instances_only = true;
+    for (from, part) in [(0, "Gone New3 Old2"), (1, "Gone Old2")] {
+        let taken = common_state::part_of_change(changed.each_ref(), &args)?;
+        assert_eq!(named(&taken.context("the rest stays")?)?, part);
+        let all = common_state::part_of_change([&alone[from], &alone[from + 1]], &args)?;
+        assert!(all.is_none(), "nothing else changed from {from}");
+        args.target_properties = vec!["value".into()];
     }
     Ok(())
 }
@@ -4381,6 +4570,78 @@ fn sends_only_the_named(
     replace_capture(studio);
     push_project_delta(&fixture.context, bridge, services, args, None)?;
     assert_eq!(sent(), None);
+    Ok(())
+}
+
+/// The undo of a script that holds one nobody sent takes the first out of
+/// Studio, and makes no folder there for the other. Nor does it take out one
+/// whose file somebody removed.
+#[test]
+fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let kit = PathBuf::from("src/ReplicatedStorage/Kit/init.luau");
+    let removed = root.join("src/ReplicatedStorage/Removed.luau");
+    let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    let row =
+        |id, name| crate::tests::support::settings_instance(id, name, "ModuleScript", Some(0));
+    document.instances.push(row("removed", "Removed"));
+    let before = encode_settings_bytecode(&document)?;
+    document.instances.push(row("kit", "Kit"));
+    let pushed = encode_settings_bytecode(&document)?;
+    crate::system::files::atomic_write_file(&root.join(&store), &pushed)?;
+    crate::system::files::atomic_write_file(&root.join(&kit), b"return 1")?;
+    fs::write(&removed, "return 3")?;
+    let studio = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &studio)?;
+    fs::write(
+        root.join("src/ReplicatedStorage/Kit/Unsent.luau"),
+        "return 2",
+    )?;
+    fs::remove_file(&removed)?;
+    let replaced = [(root.join(&store), Some(before)), (root.join(&kit), None)].into();
+    let id = history::keep_pushed(root, Path::new(&context.source), None, &replaced)?;
+    let _command = crate::app::context::run_as("rev");
+    let id = id.context("the push has an entry")?;
+    history::revert_sync(root, Path::new(&context.source), &id)?;
+    let edit = common_state::SentEdit::of(&root.join(&store), &[]);
+    let edit = edit.context("the undo is an edit")?.merging();
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    args.merged_from = edit.merged_from(root)?.map(Arc::new);
+    args.sent_edit = Some(edit);
+    super::moved_files::follow_before_push(context, bridge, &mut args)?;
+    replace_capture(studio);
+    let sent = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&sent);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            *seen.lock().unwrap() = Some(input.plan.clone());
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    let services = std::slice::from_ref(&fixture.service);
+    push_project_replacement(context, bridge, services, args)?;
+    let plan = sent
+        .lock()
+        .unwrap()
+        .take()
+        .context("the undo sent nothing")?;
+    let deleted = plan
+        .instance_deletes
+        .iter()
+        .flat_map(|change| &change.instances);
+    let deleted = deleted.map(|row| row.path_segments.join("."));
+    assert_eq!(deleted.collect::<Vec<_>>(), ["ReplicatedStorage.Kit"]);
+    let made = (&plan.target_settings_ids, &plan.changed_paths);
+    assert_eq!(made, (&Vec::new(), &vec![kit]));
     Ok(())
 }
 
