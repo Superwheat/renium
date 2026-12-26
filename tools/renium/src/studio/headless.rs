@@ -266,7 +266,7 @@ impl Film {
             let over = self.drawing.is_over()?;
             self.read.extend(self.left.take()?);
             if self.read.is_empty() {
-                ensure!(!over, "Headless Studio ended the recording");
+                ensure!(!over, "Play ended");
                 if !wait {
                     return Ok(None);
                 }
@@ -1121,7 +1121,7 @@ mod tests {
             film
         };
         let error = after(5).next(true).unwrap_err().to_string();
-        assert!(error.contains("ended the recording"), "{error}");
+        assert!(error.contains("Play ended"), "{error}");
         let heard = after(2).sound().unwrap();
         assert_eq!(heard.iter().map(|packet| packet.frames).sum::<u32>(), 480);
         let sample = f32::from_le_bytes(heard[0].payload[..4].try_into().unwrap());
