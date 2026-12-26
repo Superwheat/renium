@@ -125,6 +125,7 @@ local panel = make("DockWidgetPluginGui", "FruitPanel", { Title = "Fruit Panel",
 	covered,
 	box("Frame", "Row1", 100, nil, { box("TextButton", "Eat", 100, "Eat Kiwi") }),
 	box("Frame", "Row2", 120, nil, { box("TextButton", "Eat", 120, "Eat Plum") }),
+	box("TextButton", "Edge", 155, "Cut off"),
 	box("TextButton", "Below", 200, "Out of view"),
 })
 grow.clicked:Connect(function()
@@ -212,9 +213,6 @@ local plugins = BridgePlugins.create({
 	end,
 	intoView = function() end,
 	move = moveTo,
-	onScreen = function(object, canvas)
-		return object.AbsolutePosition.Y < canvas.screen.Y
-	end,
 	path = function(_, object)
 		return object.Name
 	end,
@@ -270,7 +268,8 @@ same(
 		'Said "nothing yet"',
 		'Covered [button] "Under it"',
 		'Row1.Eat [button] "Eat Kiwi"',
-		'Row2.Eat [button] "Eat Plum"'
+		'Row2.Eat [button] "Eat Plum"',
+		'Edge [button] "Cut off"'
 	)
 )
 
@@ -285,6 +284,7 @@ clock = 95
 act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Plum" }, { type = "wait-for", path = "Plum is ripe and not grew Kiwi", ms = 20000 } })
 assert(clock < 105, "a wait ends with its condition")
 
+act("Fruit Panel", { { type = "click", path = "Edge" } })
 assert(string.find(refused("Fruit Panel", { { type = "click", path = "Covered" } }), "did not hear the click", 1, true))
 assert(string.find(refused("Fruit Panel", { { type = "click", path = "Pear" } }), 'shows no "Pear". It takes input at: Fruit, Grow', 1, true))
 assert(string.find(refused("Fruit Panel", { { type = "click", path = "Eat" } }), '2 are called "Eat"; name one: Row1.Eat, Row2.Eat', 1, true))

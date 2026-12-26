@@ -784,6 +784,14 @@ fn a_shot_needs_no_path_and_leaves_the_next_argument_alone() {
     let (_, input) = matches.subcommand().unwrap();
     let actions = input.get_many::<String>("actions").unwrap();
     assert!(actions.eq(["click", "Shop.Open", "--shot"]));
+    let line = [
+        "sp", "Fruit", "click", "Kind", "--shot", "text", "-5", "--all",
+    ];
+    let (_, matches) = parse(&line);
+    let (_, plugins) = matches.subcommand().unwrap();
+    let actions = plugins.get_many::<String>("actions").unwrap();
+    assert!(actions.eq(["click", "Kind", "text", "-5"]));
+    assert!(plugins.get_flag("all") && plugins.contains_id("shot"));
 }
 
 fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> {

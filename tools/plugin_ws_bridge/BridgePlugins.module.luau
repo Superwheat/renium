@@ -82,14 +82,23 @@ function BridgePlugins.create(context)
 		else
 			x, y, screen = context.area()
 		end
-		local inset = Vector2.new(x, y)
-		return {
-			inset = inset,
-			screen = screen,
-			show = function(point)
-				return point + inset, 1
-			end,
-		}
+		return { inset = Vector2.new(x, y), screen = screen }
+	end
+
+	-- The middle of what can be seen of an object: docks are often narrower
+	-- than what a plugin puts into them.
+	local function middleOf(object, panel, canvas): Vector2?
+		local low, high = object.AbsolutePosition, object.AbsolutePosition + object.AbsoluteSize
+		local around = object
+		repeat
+			around = around.Parent
+			if around == panel then
+				low, high = low:Max(-canvas.inset), high:Min(canvas.screen - canvas.inset)
+			elseif around:IsA("GuiObject") and around.ClipsDescendants then
+				low, high = low:Max(around.AbsolutePosition), high:Min(around.AbsolutePosition + around.AbsoluteSize)
+			end
+		until around == panel
+		return if high.X - low.X >= 1 and high.Y - low.Y >= 1 then (low + high) / 2 + canvas.inset else nil
 	end
 
 	local function itemsOf(panel)
@@ -105,7 +114,7 @@ function BridgePlugins.create(context)
 				elseif object:IsA("TextLabel") then object.ContentText
 				else ""
 			if takesInput(object) or text ~= "" and not object:FindFirstAncestorWhichIsA("GuiButton") then
-				table.insert(items, { object = object, top = object, text = text, inView = context.onScreen(object, canvas) })
+				table.insert(items, { object = object, top = object, text = text, inView = middleOf(object, panel, canvas) ~= nil })
 			end
 		end
 		nameItems(panel, items, function(object)
@@ -289,10 +298,10 @@ function BridgePlugins.create(context)
 				return nil
 			end
 			context.intoView(object)
-			if not context.onScreen(object, canvas) or not context.visible(object) then
+			at = middleOf(object, panel, canvas)
+			if not at or not context.visible(object) then
 				error(`"{wanted}" is there but not in view`, 0)
 			end
-			at = object.AbsolutePosition + object.AbsoluteSize / 2 + canvas.inset
 			return object
 		end
 

@@ -17,6 +17,7 @@
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 #include "renium_engine_allocator_windows.h"
 #include "renium_studio_history.h"
@@ -2189,6 +2190,8 @@ struct StudioUiCall
     void (*run)(void*);
     void* context;
     DWORD exceptionCode;
+    // The hooks of two callers at once both see each call.
+    bool begun;
 };
 
 static LRESULT CALLBACK RunOnStudioUiThread(int code, WPARAM hookParam, LPARAM messageParam)
@@ -2201,7 +2204,8 @@ static LRESULT CALLBACK RunOnStudioUiThread(int code, WPARAM hookParam, LPARAM m
             auto call = reinterpret_cast<StudioUiCall*>(message->lParam);
             __try
             {
-                call->run(call->context);
+                if (!std::exchange(call->begun, true))
+                    call->run(call->context);
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
@@ -2228,7 +2232,7 @@ static DWORD CallOnStudioUiThread(Params* params, void (*run)(void*))
         strcpy_s(params->error, "Studio window does not belong to this process");
         return params->status;
     }
-    StudioUiCall call{run, params, 0};
+    StudioUiCall call{run, params, 0, false};
     auto hook = SetWindowsHookExW(WH_CALLWNDPROC, RunOnStudioUiThread, nullptr, uiThreadId);
     if (!hook)
     {

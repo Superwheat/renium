@@ -3389,7 +3389,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		path = guiOrdinalPath,
 		resolve = resolveGui,
 		visible = isEffectivelyVisible,
-		onScreen = guiCenterOnScreen,
 		intoView = scrollGuiIntoView,
 		label = guiLabel,
 		texts = guiTexts,

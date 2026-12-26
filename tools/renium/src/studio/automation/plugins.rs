@@ -43,7 +43,7 @@ pub(crate) struct StudioPluginsArgs {
     #[arg(
         help = "look, close, or input for the panel as in `rbx inp`: click, text, key, scroll-down, drag, wait-for",
         value_name = "ACTIONS",
-        allow_hyphen_values = true
+        allow_negative_numbers = true
     )]
     actions: Vec<String>,
     #[arg(
@@ -136,6 +136,9 @@ fn words(result: &Value) -> String {
     };
     if let Some(pressed) = result["pressed"].as_str() {
         say(format!("Pressed {pressed}"));
+    }
+    if result["gave"].is_array() {
+        say(format!("Gave it {}", joined(&result["gave"])));
     }
     if let Some(buttons) = result["buttons"].as_object() {
         say("Buttons:".to_owned());
@@ -615,7 +618,8 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
         (None, true) => return Ok(listing(&before, problem, asked.all)),
         (None, false) => {
             host.with_files(&files, || Ok(()))?;
-            return told_after(&side, &before, &side.settled(&host)?, json!({ "ok": true }));
+            let done = json!({ "ok": true, "gave": files });
+            return told_after(&side, &before, &side.settled(&host)?, done);
         }
     };
     if asked.actions.is_empty() {
