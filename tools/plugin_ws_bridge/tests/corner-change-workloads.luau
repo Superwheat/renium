@@ -2516,7 +2516,7 @@ do
 		return scheduled(seconds)
 	end
 	for _, observation in { "native", "local" } do
-		for _, mode in { "stable", "terrain", "document", "wrong-id", "camera-attribute", "refused", "live" } do
+		for _, mode in { "stable", "nothing", "terrain", "document", "wrong-id", "camera-attribute", "refused", "live" } do
 			if observation == "native" and mode == "camera-attribute" then continue end
 			testGame.ItemChanged = signal()
 			workspace.CurrentCamera = camera
@@ -2566,11 +2566,11 @@ do
 				if mode == "terrain" then digest = "pushed voxels"
 				elseif mode == "document" then documents = { { instance = localScript, source = "typed" } }
 				elseif mode == "camera-attribute" then camera.AttributeChanged:Fire("Probe") end
-				local proof = assert(observer.capturePushProof())
+				local proof = if mode == "nothing" then held else assert(observer.capturePushProof())
 				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = proof,
 					continuesPushProof = if mode == "wrong-id" then held + 1 else held, retainSeconds = 90 })
-				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable" or mode == "live"),
-					`{observation} {mode}: continuation misjudged`)
+				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable" or mode == "nothing" or mode == "live"),
+					`{observation} {mode}: continuation misjudged ({released.pushProofMismatch})`)
 				fire(100)
 				assert(observer.getState({ start = false }).tracking, "the replaced proof's guard ended the new one's tracking")
 				assert(fire(90) == 1 and observer.getState({ start = false }).tracking == (mode == "live"), "the retained proof outlived its lifetime")

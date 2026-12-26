@@ -463,7 +463,9 @@ fn held_comparison_files(
 ) -> Result<std::result::Result<(ExportProjectStage, ProjectSnapshot), &'static str>> {
     let root = Path::new(&context.root);
     let enforcement = packing_link_enforcement(root, Path::new(&context.source))?;
-    let stage = project_comparison_stage(context, &sync_services())?;
+    // Nobody reads the project composed in it: the files are read themselves.
+    let source = bound_context::source_dir(context)?;
+    let stage = ExportProjectStage::create_for_comparison(root, &source, &sync_services())?;
     let sorted = |paths: &[PathBuf]| {
         let mut paths = paths
             .iter()
@@ -935,12 +937,11 @@ fn nothing_held(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let stage = project_comparison_stage(context, &sync_services())?;
     Ok(VerifiedFullPush {
         connections: bridge.runtime_connection_signature(runtime),
         input,
         project: ProjectSnapshot::default(),
-        paths: stage.publish_paths().to_vec(),
+        paths: project_compared_paths(context)?,
         proof: Value::Null,
         expires: Instant::now() + BASELINE_IDLE,
         sourcemap: None,
@@ -1664,13 +1665,10 @@ impl Coordinator {
             let phase = Instant::now();
             let read = match files {
                 Some(_) => None,
-                None => {
-                    let stage = project_comparison_stage(context, &sync_services())?;
-                    Some(capture_snapshot(
-                        Path::new(&context.root),
-                        stage.publish_paths(),
-                    )?)
-                }
+                None => Some(capture_snapshot(
+                    Path::new(&context.root),
+                    &project_compared_paths(context)?,
+                )?),
             };
             let editor = files.or(read.as_ref()).context("no read of the files")?;
             log_reconcile_timing("clean restart comparison", phase);
@@ -2592,8 +2590,7 @@ impl Coordinator {
         }
         let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
-        let stage = project_comparison_stage(context, &sync_services())?;
-        let scopes = stage.publish_paths().to_vec();
+        let scopes = project_compared_paths(context)?;
         let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
         let left = if baseline.matches(&current) {
@@ -2601,7 +2598,6 @@ impl Coordinator {
         } else {
             baseline.replace_pushed(root, key, &scopes, &current)?
         };
-        drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
@@ -2747,9 +2743,7 @@ impl Coordinator {
             // A replacement sends the service's unchanged scripts too and
             // rewrites every reference into it from any service, so it plans
             // against the whole project, not the pending scopes alone.
-            let stage = project_comparison_stage(context, &sync_services())?;
-            let full = stage.publish_paths().to_vec();
-            drop(stage);
+            let full = project_compared_paths(context)?;
             inputs = incremental_push_inputs(root, baseline, key, &full, false)?;
             promoted_services = promote_heavy_deltas_to_replacement(
                 context,

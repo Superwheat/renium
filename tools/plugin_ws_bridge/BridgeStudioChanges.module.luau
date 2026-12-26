@@ -6335,7 +6335,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if params.retainPushProof == params.verifyPushProof then
 				retainMatches = pushProofMatches == true
 			else
-				retainMatches = api.verifyPushProof(params.retainPushProof)
+				retainMatches, pushProofMismatch = api.verifyPushProof(params.retainPushProof)
 			end
 		end
 		if retainMatches then

@@ -296,6 +296,15 @@ pub(crate) fn apply_release_tracking_result(
         .filter(|value| !value.is_null())
         .cloned();
     release.retained_proof_local = result["retainedPushProofLocal"] == true;
+    if release.proof.is_some() && release.retained_proof.is_none() {
+        log_global(
+            5,
+            format_args!(
+                "[renium] tracking lease: its proof is not kept: {}",
+                result["pushProofMismatch"]
+            ),
+        );
+    }
     release.proof_continues = result["pushProofContinues"] == true;
     release.studio_unchanged = generations_held(guard, result);
 }
@@ -739,6 +748,13 @@ pub(crate) fn capture_changed_studio_services(
         format_args!("[renium] selective Studio capture: {}", services.join(",")),
     );
     Ok(Some((stage, studio, current_editor)))
+}
+
+/// Every path a comparison of the whole project reads.
+pub(crate) fn project_compared_paths(context: &BoundContext) -> Result<Vec<PathBuf>> {
+    let source = bound_context::source_dir(context)?;
+    let root = Path::new(&context.root);
+    crate::snapshot::export::stage_publish_paths(root, &source, &sync_services())
 }
 
 pub(crate) fn project_comparison_stage(

@@ -5226,13 +5226,23 @@ fn export_paths(
     Ok((loaded, clone_paths, publish_paths))
 }
 
+/// The publish paths of a stage for `services`, without the stage.
+pub(crate) fn stage_publish_paths(
+    project_root: &Path,
+    src_dir: &Path,
+    services: &[String],
+) -> Result<Vec<PathBuf>> {
+    let (_, _, paths) = export_paths(project_root, src_dir, services, false)?;
+    Ok(paths)
+}
+
 /// The paths under the project's root that hold `services`.
 pub(crate) fn service_publish_paths(
     project_root: &Path,
     src_dir: &Path,
     services: &[String],
 ) -> Result<Vec<PathBuf>> {
-    let (_, _, mut paths) = export_paths(project_root, src_dir, services, false)?;
+    let mut paths = stage_publish_paths(project_root, src_dir, services)?;
     paths.retain(|path| !crate::automation::reconcile::derived_project_path(path));
     Ok(paths)
 }
