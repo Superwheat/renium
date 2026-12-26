@@ -5630,7 +5630,9 @@ fn push_with_reader_platform(
             unstaged_replacements.join(", ")
         );
     }
-    let mut history_transaction = if binary_import.is_some() {
+    // What a staged push replaces is in the entry of its sync.
+    let is_staged = args.link_project_root.is_some();
+    let mut history_transaction = if binary_import.is_some() || is_staged {
         None
     } else {
         save_editor_history_entries(bridge, &args.project.project_root, &changes)?
