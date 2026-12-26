@@ -5383,8 +5383,8 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
         let scripts = scripts.into_iter().map(|(id, path)| (path, id)).collect();
         Ok((encode_settings_bytecode(&document)?, scripts))
     };
-    for case in 0..8 {
-        let [by_id, alike, studio_edits] = [1, 2, 4].map(|bit| case & bit != 0);
+    for case in (0..16).filter(|case| case & 9 != 8) {
+        let [by_id, alike, studio_edits, removes] = [1, 2, 4, 8].map(|bit| case & bit != 0);
         let text = |id: &str| match alike {
             true => "return 1\n".to_string(),
             false => format!("return '{id}'\n"),
@@ -5426,6 +5426,9 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
             args.only_named = true;
             args.target_settings_ids = vec!["a".into()];
             let script = root.join("src/ReplicatedStorage/Ren/Main.luau");
+            if removes {
+                fs::remove_file(&script)?;
+            }
             args.changed_paths = vec![root.join(&store), script];
         } else {
             let edit = json!({"entry": edit, "later": [], "taken_in": []});
@@ -5462,12 +5465,15 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
             }));
         });
         let services = std::slice::from_ref(&fixture.service);
-        let case = format!("by id {by_id}, alike {alike}, Studio's edit {studio_edits}");
+        let case = format!(
+            "by id {by_id}, alike {alike}, Studio's edit {studio_edits}, removes {removes}"
+        );
         let answer = push_project_delta(context, bridge, services, args, None)?;
         let sent = sent.lock().unwrap().take();
         let (targets, scripts) = sent.with_context(|| format!("{case}: {answer:?}"))?;
         assert_eq!(targets, ["ReplicatedStorage/a"], "{case}");
-        let (_, held) = hold(["Ren", "Car", "Car", "Car"])?;
+        let (_, mut held) = hold(["Ren", "Car", "Car", "Car"])?;
+        held.retain(|_, id| !(removes && id == "a-main"));
         for (path, staged) in scripts {
             let theirs = studio_edits && held.get(&path).is_some_and(|id| id == "d-main");
             let expected = held.get(&path).map(|id| match theirs {

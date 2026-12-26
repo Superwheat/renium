@@ -381,6 +381,8 @@ impl ScriptsBeside<'_> {
                         let digest = Some(sha256_hex(text));
                         Some((script.clone(), SnapshotEntry::File(text.clone()), digest))
                     }
+                    // The push takes its file away.
+                    (None, _) if sends(id) => None,
                     (_, Some(had)) => {
                         Some((script.clone(), had.clone(), synced.get(stood?).cloned()))
                     }
