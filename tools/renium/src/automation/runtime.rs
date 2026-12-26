@@ -6825,7 +6825,9 @@ mod tests {
         let folder = [PathBuf::from("src")];
         (last.advance(&folder, &[], synced.into_iter(), Default::default())).unwrap();
         name_places(&bridge, 7);
+        let told = crate::daemon::fixture_request_notices(Default::default());
         let now = bound();
+        assert!(told()[0].contains("open as place 7 of universe 10 now"));
         assert_eq!(
             (now.runtime_id.as_deref(), now.place_id),
             (Some("own"), Some(7))
