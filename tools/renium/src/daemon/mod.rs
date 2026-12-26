@@ -635,9 +635,9 @@ fn handle_daemon_control_connection(
     state: &automation::State,
     bridge_wait_seconds: f64,
 ) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let stream = crate::system::net::SharedTcpStream::from(stream);
+    stream.set_read_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let monitor_bridge = Arc::clone(bridge);
     let reader = control_reader::ControlReader::start(stream.clone(), move |lease| {
         let _ = monitor_bridge.cancel_request_lease(lease);
