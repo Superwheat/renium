@@ -13,7 +13,6 @@ local VIEW = "view"
 local STUDIOS_OWN = { RobloxGui = true, ViewSelectorScreenGui = true, ImageLoader = true }
 local APPEAR_SECONDS = 5
 local HEAR_SECONDS = 0.5
-local SETTLE_SECONDS = 1.5
 local MOST_LINES = 200
 local MOST_NAMED = 15
 local TEXT_CHARS = 120
@@ -206,27 +205,6 @@ function BridgePlugins.create(context)
 		local ok, object = pcall(context.resolve, panel, wanted)
 		object = if ok then object else panel:FindFirstChild(wanted, true)
 		return if object and object:IsA("GuiObject") then object else nil
-	end
-
-	local function changedLines(before: { string }, after: { string }): { string }
-		local changed, had, has = {}, {}, {}
-		for _, line in before do
-			had[line] = true
-		end
-		for _, line in after do
-			has[line] = true
-			if not had[line] then
-				table.insert(changed, line)
-			end
-		end
-		local shown = `\n{table.concat(after, "\n")}`
-		for _, line in before do
-			local name = string.match(line, "^(.-) [%[\"]") or line
-			if not has[line] and not string.find(shown, `\n{name} `, 1, true) then
-				table.insert(changed, `{name} is gone`)
-			end
-		end
-		return changed
 	end
 
 	local function play(panel, name: string, actions, hits: { string })
@@ -438,16 +416,17 @@ function BridgePlugins.create(context)
 		end
 	end
 
+	-- The panels there are, and what the open ones show.
 	function plugins.panels()
 		local panels = {}
 		for index, one in named() do
-			panels[index] = { name = one.name, open = one.panel.Enabled }
+			local shows = if one.panel.Enabled then linesOf(one.panel, true) else nil
+			panels[index] = { name = one.name, open = one.panel.Enabled, shows = shows }
 		end
 		return { ok = true, panels = panels }
 	end
 
-	-- Opens a panel, does what is asked in it and tells what it shows, or after
-	-- input what changed in it.
+	-- Opens a panel and does what is asked in it, or tells what it shows.
 	function plugins.panel(params)
 		if params.panel == VIEW and params.actions then
 			local hits = {}
@@ -465,17 +444,17 @@ function BridgePlugins.create(context)
 			answer.shows, answer.away = linesOf(panel, params.all)
 			return answer
 		end
-		local before = linesOf(panel, true)
 		local ok, why
 		if panel:IsA("ScreenGui") then
 			-- Studio takes no virtual input in CoreGui.
 			local player = Players.LocalPlayer
-			local order = panel.DisplayOrder
+			local order, takes = panel.DisplayOrder, StarterGui.ProcessUserInput
+			StarterGui.ProcessUserInput = true
 			context.move(panel, if player and RunService:IsRunning() then player.PlayerGui else StarterGui)
 			panel.DisplayOrder = 1000000
 			task.wait()
 			ok, why = pcall(play, panel, name, params.actions, {})
-			panel.DisplayOrder = order
+			panel.DisplayOrder, StarterGui.ProcessUserInput = order, takes
 			context.move(panel, CoreGui)
 		else
 			ok, why = pcall(play, panel, name, params.actions, {})
@@ -483,16 +462,6 @@ function BridgePlugins.create(context)
 		if not ok then
 			error(why, 0)
 		end
-		local after = linesOf(panel, true)
-		within(SETTLE_SECONDS, function()
-			task.wait(0.1)
-			local now = linesOf(panel, true)
-			local still = table.concat(now, "\n") == table.concat(after, "\n")
-			after = now
-			return still
-		end)
-		answer.open = panel.Enabled and panel.Parent ~= nil
-		answer.changed = changedLines(before, after)
 		return answer
 	end
 

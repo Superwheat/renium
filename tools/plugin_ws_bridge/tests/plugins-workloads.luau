@@ -136,7 +136,7 @@ local layer = make("ScreenGui", "FruitHud", { DisplayOrder = 3, AbsoluteSize = V
 local services = {
 	PluginGuiService = make("PluginGuiService", "PluginGuiService", nil, { panel }),
 	CoreGui = make("CoreGui", "CoreGui", nil, { make("ScreenGui", "RobloxGui", nil, { box("TextButton", "Own", 0, "Studio's own") }), layer }),
-	StarterGui = make("StarterGui", "StarterGui"),
+	StarterGui = make("StarterGui", "StarterGui", { ProcessUserInput = false }),
 	Players = {},
 	RunService = {
 		IsRunning = function()
@@ -147,7 +147,7 @@ local services = {
 }
 local stoodIn = nil
 harvest.clicked:Connect(function()
-	stoodIn = layer.Parent
+	stoodIn = services.StarterGui.ProcessUserInput and layer.Parent
 end)
 
 function services.UserInputService:CreateVirtualInput(target)
@@ -273,8 +273,9 @@ same(
 	)
 )
 
-local grew = act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Kiwi" }, { type = "click", path = "Grow it" } })
-same("what changed", table.concat(grew.changed, "\n"), lines('Fruit [box] "Kiwi"', 'Said "grew Kiwi"'))
+act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Kiwi" }, { type = "click", path = "Grow it" } })
+local open = plugins.panels().panels[1]
+assert(open.shows[2] == 'Fruit [box] "Kiwi"' and open.shows[4] == 'Said "grew Kiwi"', "the panels tell what the open ones show")
 assert(string.find(refused("Fruit Panel", { { type = "text", text = "s" } }), "No text box has the focus", 1, true))
 act("Fruit Panel", { { type = "click", path = "Fruit" } })
 act("Fruit Panel", { { type = "text", text = "s" } })
@@ -293,6 +294,6 @@ assert(string.find(refused("Nothing", {}), "There are: Fruit Panel, FruitHud", 1
 act("FruitHud", { { type = "click", path = "Harvest" } })
 assert(stoodIn == services.StarterGui, "Studio takes no virtual input in CoreGui")
 refused("FruitHud", { { type = "click", path = "Pear" } })
-assert(layer.Parent == services.CoreGui and layer.DisplayOrder == 3, "the layer is back as it was")
+assert(layer.Parent == services.CoreGui and layer.DisplayOrder == 3 and not services.StarterGui.ProcessUserInput, "the layer is back as it was")
 
 assert(plugins.panel({ panel = "Fruit Panel", close = true }).closed and not panel.Enabled)
