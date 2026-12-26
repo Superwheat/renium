@@ -4167,6 +4167,28 @@ fn without_ended(mut windows: Vec<u32>) -> Vec<u32> {
     windows
 }
 
+/// Windows of the last test that stand still. When its server ends between the
+/// request for a test and the start of the new server, Studio takes that for
+/// the end of the new test, whose server then never learns what it is to run.
+struct StandingStill(Vec<u32>);
+
+impl StandingStill {
+    fn new(windows: Vec<u32>) -> Self {
+        for pid in &windows {
+            crate::studio::input::hold_studio_process(*pid, true);
+        }
+        Self(windows)
+    }
+}
+
+impl Drop for StandingStill {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            crate::studio::input::hold_studio_process(*pid, false);
+        }
+    }
+}
+
 /// Closes the windows of a test whose server is frozen, and says for how long
 /// it had answered nothing.
 fn close_frozen_test(
@@ -4813,6 +4835,7 @@ struct LaunchWatch {
     looked: Instant,
     /// The windows of tests that ran before without an Edit window.
     left_before: HashSet<u32>,
+    last_test: Option<StandingStill>,
 }
 
 /// A window that opened just as its Edit window went has nobody else to end it.
@@ -4855,7 +4878,20 @@ impl LaunchWatch {
             windows: HashMap::new(),
             looked: Instant::now(),
             left_before: windows_left(&table),
+            last_test: None,
         }
+    }
+
+    /// Keeps the server of the last test from ending until Studio has started
+    /// that of this one.
+    fn hold_last_test(&mut self) {
+        let mut going = self
+            .edit_pid
+            .map(leftover_test_processes)
+            .unwrap_or_default();
+        let running = without_ended(going.clone());
+        going.retain(|pid| !running.contains(pid));
+        self.last_test = Some(StandingStill::new(going));
     }
 
     /// Whether the window of the test's server runs.
@@ -4885,6 +4921,10 @@ impl LaunchWatch {
             return Ok(());
         }
         self.looked = Instant::now();
+        // Studio has noted the server that the look before this one found.
+        if self.serves() {
+            self.last_test = None;
+        }
         self.look()
     }
 
@@ -5102,6 +5142,9 @@ fn launch_play_session(
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
+    if own_windows {
+        watch.hold_last_test();
+    }
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         plan.request(launch),
@@ -9421,6 +9464,23 @@ mod play_state_tests {
                 after(gives_up)
             );
         }
+    }
+
+    #[test]
+    fn a_window_of_the_last_test_ends_only_once_it_may_go_on() {
+        use std::io::Write;
+        let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+        let mut window = std::process::Command::new(shell)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let still = StandingStill::new(vec![window.id()]);
+        writeln!(window.stdin.take().unwrap(), "exit").unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(window.try_wait().unwrap().is_none());
+        drop(still);
+        assert!(window.wait().unwrap().success());
     }
 
     #[test]
