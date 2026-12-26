@@ -291,18 +291,28 @@ pub(crate) fn daemon_busy_error(waited: Duration) -> anyhow::Error {
     let active = daemon
         .as_ref()
         .and_then(|daemon| daemon["active"].as_array());
-    anyhow::anyhow!(daemon_busy_message(waited, active.map(Vec::as_slice)))
+    let overload = crate::studio::bridge::overload();
+    anyhow::anyhow!(daemon_busy_message(
+        waited,
+        active.map(Vec::as_slice),
+        overload
+    ))
 }
 
-fn daemon_busy_message(waited: Duration, active: Option<&[serde_json::Value]>) -> String {
-    let state = match active.map(serving) {
-        None => "It answers nothing else either: `rbx dm stop --force` ends it, and the next command starts a new one".to_string(),
-        Some(serving) if serving.is_empty() => {
-            "It serves nothing else, so run the command again; if that repeats, `rbx report` collects a bug report".to_string()
-        }
-        Some(serving) => format!(
+fn daemon_busy_message(
+    waited: Duration,
+    active: Option<&[serde_json::Value]>,
+    overload: Option<String>,
+) -> String {
+    let state = match (active.map(serving), overload) {
+        (Some(serving), _) if !serving.is_empty() => format!(
             "It is busy with {serving}: run the command again when that is done, which `rbx dm status` shows"
         ),
+        (_, Some(overload)) => format!("{overload}. Run the command again when it has less to do"),
+        (None, None) => "It answers nothing else either: `rbx dm stop --force` ends it, and the next command starts a new one".to_string(),
+        (Some(_), None) => {
+            "It serves nothing else, so run the command again; if that repeats, `rbx report` collects a bug report".to_string()
+        }
     };
     format!(
         "The Renium daemon has not answered for {} s. {state}",
@@ -348,9 +358,13 @@ fn an_unanswered_command_is_told_what_became_of_the_daemon() {
         (Some(busy), "for 5 s. It is busy with `l` (4 s): run"),
     ] {
         let active = active.map(|active| active.as_array().unwrap().clone());
-        let told = daemon_busy_message(Duration::from_secs(5), active.as_deref());
+        let told = daemon_busy_message(waited, active.as_deref(), None);
         assert!(told.contains(expected), "{told}");
     }
+    assert_eq!(
+        daemon_busy_message(waited, None, Some("Overloaded".to_owned())),
+        "The Renium daemon has not answered for 5 s. Overloaded. Run the command again when it has less to do"
+    );
 }
 
 fn forward_proxy_request(
