@@ -1250,24 +1250,32 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
         let hashes = sides.hashes()?;
         (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
         sides.baseline = None;
-        for op in [
-            Op::Rename(moved.clone(), "Renamed".into()),
-            Op::Move(moved, ROOT.into()),
+        sides.note_sources();
+        let link = |store: Option<&SnapshotEntry>| {
+            let mut rows = settings_document(store)?.instances.into_iter();
+            let link = rows.find(|row| row.settings_id == "link");
+            link.context("no link")
+        };
+        let beside_later = [root.join(&beside)];
+        for (op, sends_link) in [
+            (Op::Rename(moved.clone(), "Renamed".into()), false),
+            (Op::Move(moved.clone(), ROOT.into()), false),
+            (Op::Rename(moved, "Again".into()), true),
         ] {
+            let before = link(sides.last_sync()?.entries.get(&beside))?;
             op.apply(&mut files);
             sides.write(files.clone())?;
             let mut args = sides.push_args();
             args.changed_paths = vec![store_of(SERVICE)];
-            args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &[]);
+            let later = beside_later.iter().filter(|_| sends_link);
+            let later = later.map(PathBuf::as_path).collect::<Vec<_>>();
+            args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &later);
             sides.sent(&args)?;
-            let held = settings_document(sides.last_sync()?.entries.get(&beside))?;
-            let store = fs::read(root.join(&beside))?;
-            let file = settings_document(Some(&SnapshotEntry::File(store)))?;
-            let link = |store: &SettingsBytecode| {
-                let mut rows = store.instances.iter();
-                rows.find(|row| row.settings_id == "link").unwrap().clone()
-            };
-            assert_eq!(link(&held), link(&file), "{op:?}");
+            let held = link(sides.last_sync()?.entries.get(&beside))?;
+            let store = SnapshotEntry::File(fs::read(root.join(&beside))?);
+            let file = link(Some(&store))?;
+            assert_ne!(before, file, "{op:?}");
+            assert_eq!(held, if sends_link { before } else { file }, "{op:?}");
         }
         Ok(())
     })

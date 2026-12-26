@@ -774,7 +774,10 @@ pub(crate) fn settled_by_edit(
         }
     }
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
-    refer_to_moved((files, root), moved, |_| true, &mut settled)?;
+    // The command's next push finds what those held before the command.
+    let later = edit.map_or(&[][..], |edit| &edit.later);
+    let left = |path: &Path| !later.iter().any(|later| later == path);
+    refer_to_moved((files, root), moved, left, &mut settled)?;
     Ok(Settled {
         files: settled,
         order,
