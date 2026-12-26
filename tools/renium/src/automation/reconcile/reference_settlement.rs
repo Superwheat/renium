@@ -250,7 +250,7 @@ impl LostTargets {
     }
 
     fn label(&self, index: usize) -> String {
-        self.names.names(&self.base, index).join(".")
+        self.names.dotted(&self.base, index)
     }
 }
 
