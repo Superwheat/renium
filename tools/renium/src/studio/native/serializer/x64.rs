@@ -1,6 +1,7 @@
 //! Finds what Renium uses in Studio's x86-64 executable. Nothing here needs
 //! Windows or a running Studio.
 pub(super) mod accessors;
+pub(super) mod clock;
 pub(super) mod engine;
 pub(super) mod flags;
 pub(super) mod flow;

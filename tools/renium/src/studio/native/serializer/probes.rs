@@ -48,6 +48,7 @@ pub(crate) enum NativeOperation {
     SignIn,
     ShaderCache,
     MemoryAreas,
+    Pace,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -61,7 +62,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -91,6 +92,7 @@ impl NativeOperation {
         Self::SignIn,
         Self::ShaderCache,
         Self::MemoryAreas,
+        Self::Pace,
     ];
 
     fn fallback(self) -> &'static str {
@@ -139,6 +141,7 @@ impl NativeOperation {
             Self::MemoryAreas => {
                 "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
             }
+            Self::Pace => "commands wait in a test as long as the game takes",
         }
     }
 }
