@@ -4517,6 +4517,12 @@ impl PushEditorChangesArgs {
             || self.upsert_instances_only
     }
 
+    /// Whether the push is of instances that somebody chose by their ids, not
+    /// of what a command changed.
+    pub(crate) fn chooses_by_id(&self) -> bool {
+        self.sent_edit.is_none() && !self.target_settings_ids.is_empty()
+    }
+
     pub(super) fn new(project: ProjectSourceArgs, bridge: BridgeConnectionArgs) -> Self {
         Self {
             project,

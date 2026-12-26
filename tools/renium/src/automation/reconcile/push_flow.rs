@@ -181,7 +181,8 @@ fn named_push(
             })
         };
         let unchanged = !sent_again && same(&named)?;
-        let all_that_changed = !push_args.replace_studio && !push_args.only_named;
+        let names_part = push_args.only_named && !push_args.chooses_by_id();
+        let all_that_changed = !push_args.replace_studio && !names_part;
         let known = unchanged || all_that_changed && same(&others)?;
         if !known || !held_proof_matches(context, bridge, &cached)? {
             return Ok(NamedPush::Part);
@@ -3555,6 +3556,16 @@ fn push_named(
             found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
         }
     }
+    if sends_parts
+        && !args.replace_studio
+        && found.lock_recover().own_places.is_none()
+        && chose_namesakes(root, &args, &partly_sent)?
+    {
+        if let Some(leased) = leased {
+            leased.follow(context, bridge, (None, &Map::new()), None);
+        }
+        return Err(NamesakesNotPlaced.into());
+    }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, mut settled) =
@@ -3655,6 +3666,41 @@ fn push_named(
     Ok(summary)
 }
 
+/// The push chose instances of which several have the same name, and nothing
+/// says yet where Studio has them: only a comparison can send them.
+#[derive(Debug)]
+pub(crate) struct NamesakesNotPlaced;
+
+impl std::error::Error for NamesakesNotPlaced {}
+
+impl std::fmt::Display for NamesakesNotPlaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio may have the chosen instances at other places")
+    }
+}
+
+/// Whether the push `args` chose an instance of the `stores` by its id that has
+/// same-named siblings, or something in it or above it has.
+fn chose_namesakes(root: &Path, args: &PushEditorChangesArgs, stores: &[PathBuf]) -> Result<bool> {
+    use crate::editor::diff::expand_ambiguous_editor_siblings;
+    if !args.chooses_by_id() || args.exact_target_ids {
+        return Ok(false);
+    }
+    for store in stores.iter().map(|store| root.join(store)) {
+        if !store.is_file() {
+            continue;
+        }
+        let document = SettingsBytecode::read_structure_file(&store)?;
+        let [chosen, mut rows] = common_state::chosen_rows(&document, args)?;
+        rows.extend(chosen);
+        let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
+        if siblings.values().any(|siblings| siblings.len() > 1) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The stores a push sent parts of as they were before those, and what Studio
 /// held of them.
 type SentOfStores<'a> = (
@@ -3693,14 +3739,20 @@ pub(super) fn keep_named_push(
         history::SyncHistory::note_own(root, &id, &store, own)?;
     }
     summary.insert("historyId".into(), json!(id));
-    if !places.is_empty() {
-        let note = format!(
-            "Studio had changed {} itself; this push replaced that, and its undo brings it back.",
-            super::conflict::named_paths(&places)
-        );
+    if let Some(note) = replaced_note(&places) {
         super::add_note(summary, note);
     }
     Ok(())
+}
+
+/// Says that a push went over what Studio had changed itself at `places`.
+pub(super) fn replaced_note(places: &[String]) -> Option<String> {
+    (!places.is_empty()).then(|| {
+        format!(
+            "Studio had changed {} itself; this push replaced that, and its undo brings it back.",
+            super::conflict::named_paths(places)
+        )
+    })
 }
 
 /// Whether the files at `paths` hold what a push `sent`, which had these
