@@ -4226,6 +4226,46 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     Ok(())
 }
 
+/// No store of a project that was never pulled knows its scripts.
+#[test]
+fn a_replacing_push_keeps_every_script_that_has_a_file() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    for mounts in [
+        "",
+        r#","mounts":[{"source":"lib","target":"ServerStorage.Lib"}]"#,
+    ] {
+        let fixture = Fixture::new()?;
+        let root = Path::new(&fixture.context.root);
+        let store = root.join("instances/ReplicatedStorage.renium");
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let file = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+        for name in ["Kept", "Edited"] {
+            (document.instances).push(settings_instance(name, name, "ModuleScript", Some(0)));
+            fs::write(root.join(file(name)), "return 1")?;
+        }
+        document.write_file(&store)?;
+        crate::system::files::atomic_write_file(&root.join("lib/Tool.luau"), b"return 1")?;
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src"{mounts}}}"#);
+        fs::write(&fixture.context.project, project)?;
+        config::load_project(None, Some(root))?;
+        let studio = capture_snapshot(root, &["src".into(), "instances".into()])?;
+        fs::remove_file(&store)?;
+        fs::write(root.join(file("Edited")), "return 2")?;
+        replace_capture(studio);
+        let sent = next_push();
+        push_project_replacement(
+            &fixture.context,
+            fixture.bridge.as_ref().unwrap(),
+            std::slice::from_ref(&fixture.service),
+            fixture.push_args(),
+        )?;
+        let expected = (vec![file("Edited")], Vec::new());
+        assert_eq!(sent(), Some(expected), "{mounts}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> Result<()> {
     use crate::tests::support::settings_instance;

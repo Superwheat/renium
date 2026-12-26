@@ -296,7 +296,25 @@ pub(super) fn edits_over_studio(
     args: &PushEditorChangesArgs,
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
-    let whole = with_kept_scripts(project, prepared, &has_file)?;
+    let mut whole = with_kept_scripts(project, prepared, &has_file)?;
+    if replace {
+        // A comparison prepares no change for a store the files lack.
+        let lacks = |path: &&PathBuf| {
+            is_store_path(path) && !has_file(path) && !prepared.contains_key(*path)
+        };
+        let cleared = (differences.iter().filter(lacks))
+            .map(|path| {
+                let previous = settings_document(aligned.entries.get(path))?;
+                let current = settings_document(None)?;
+                Ok((
+                    path.clone(),
+                    PreparedEditorSettingsChange { previous, current },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let files = whole.as_ref().unwrap_or(project);
+        whole = with_kept_scripts(files, &cleared, &has_file)?.or(whole);
+    }
     let kept = |path: &&PathBuf| {
         (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
     };
