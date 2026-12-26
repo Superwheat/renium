@@ -1624,6 +1624,7 @@ impl ExportProjectStage {
             staged.remove(&studio);
             kept.push(studio);
         }
+        kept.extend(self.moved_beside(project_root, &kept, current, staged)?);
         let roots = self.source_roots(project_root)?;
         let synced = synced.into_iter();
         found.gone.extend(keep_scripts_of_kept_stores(
@@ -1637,6 +1638,46 @@ impl ExportProjectStage {
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
         Ok(found)
+    }
+
+    /// The stores and scripts to keep with those `kept` where Studio's store
+    /// has scripts in other files than the one here: a file goes by the place
+    /// of its script among namesakes, so one of Studio's put beside the others
+    /// here would hold the text of another script.
+    fn moved_beside(
+        &self,
+        project_root: &Path,
+        kept: &[PathBuf],
+        current: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &BTreeMap<PathBuf, PublishEntryState>,
+    ) -> Result<Vec<PathBuf>> {
+        use crate::automation::reconcile::{hold_same_scripts, is_source_path};
+        let mut moved = Vec::new();
+        if kept.is_empty() {
+            return Ok(moved);
+        }
+        let differs = |path: &&PathBuf| current.get(*path) != staged.get(*path);
+        for store in staged.keys().filter(|path| is_store_path(path)) {
+            let folder = crate::project::storage::source_directory(&project_root.join(store));
+            let is_of_it = |path: &PathBuf| {
+                is_source_path(path) && project_root.join(path).starts_with(&folder)
+            };
+            if !(current.contains_key(store) && differs(&store))
+                || !kept.iter().any(|path| path == store || is_of_it(path))
+            {
+                continue;
+            }
+            let [here, there] = [project_root, &self.project_root].map(|root| root.join(store));
+            if hold_same_scripts(&fs::read(here)?, &fs::read(there)?) {
+                continue;
+            }
+            let scripts = (current.keys())
+                .chain(staged.keys().filter(|path| !current.contains_key(*path)))
+                .filter(|path| is_of_it(path) && differs(path));
+            let all = scripts.chain([store]).filter(|path| !kept.contains(path));
+            moved.extend(all.cloned());
+        }
+        Ok(moved)
     }
 
     /// Merges the files under `scope` into what the stage holds of them: what
@@ -7274,6 +7315,74 @@ mod publication_tests {
             }
         }
         Ok(())
+    }
+
+    /// Beside an edit that waits to be sent, a pull takes no script of a
+    /// service in which Studio put same-named instances in another order.
+    #[test]
+    fn a_pull_puts_no_text_of_a_namesake_beside_an_edit() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let service = "ReplicatedStorage";
+        let folder = Path::new("src").join(service);
+        let scripts = ["Car/Main.luau", "Car_2/Main.luau"].map(|path| folder.join(path));
+        for (moved, edits_store) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let write = |root: &Path, order: [&str; 2], text: &str| {
+                let store = crate::system::files::service_settings_path(&root.join(&folder));
+                let mut rows = vec![settings_instance("root", service, service, None)];
+                for (id, script) in order.into_iter().zip(&scripts) {
+                    let parent = Some(rows.len());
+                    rows.push(settings_instance(id, "Car", "Folder", Some(0)));
+                    rows.push(settings_instance(
+                        format!("{id}-main"),
+                        "Main",
+                        "ModuleScript",
+                        parent,
+                    ));
+                    fs::create_dir_all(root.join(script).parent().unwrap()).unwrap();
+                    fs::write(root.join(script), format!("return '{id}{text}'\n")).unwrap();
+                }
+                settings_document(rows).write_file(&store).unwrap();
+                store.strip_prefix(root).unwrap().to_path_buf()
+            };
+            let store = write(&fixture.root, ["a", "b"], "");
+            let services = [service.to_string()];
+            let mut stage =
+                ExportProjectStage::create(&fixture.root, Path::new("src"), &services).unwrap();
+            let order = if moved { ["b", "a"] } else { ["a", "b"] };
+            write(
+                &stage.project_root,
+                order,
+                if moved { "" } else { " of Studio" },
+            );
+            let edited = if edits_store { &store } else { &scripts[1] };
+            if !edits_store {
+                fs::write(fixture.root.join(edited), "return 'edited'\n").unwrap();
+                stage.publish_baseline.extend(
+                    collect_publish_hashes(&fixture.root, std::slice::from_ref(edited)).unwrap(),
+                );
+            }
+            stage.pull_guard = Some(unsynced(edited));
+            let published = stage.publish(&fixture.root, false).unwrap();
+            let held = scripts
+                .each_ref()
+                .map(|script| fs::read_to_string(fixture.root.join(script)).unwrap());
+            let own = if edits_store { "b" } else { "edited" };
+            let expected = match (moved, edits_store) {
+                (true, _) => ["a", own],
+                (false, true) => ["a of Studio", "b of Studio"],
+                (false, false) => ["a of Studio", own],
+            };
+            let expected = expected.map(|text| format!("return '{text}'\n"));
+            assert_eq!(
+                held, expected,
+                "moved {moved}, edits the store {edits_store}"
+            );
+            for path in scripts.iter().chain([&store]).filter(|_| moved) {
+                assert!(published.preserved.contains(path), "{}", path.display());
+            }
+        }
     }
 
     #[test]
