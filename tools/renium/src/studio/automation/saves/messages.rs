@@ -2,7 +2,6 @@
 //! Studio connects to, answered here for the one server that plays with a copy.
 use std::collections::HashSet;
 use std::io::{ErrorKind, Write as _};
-use std::net::TcpStream;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -12,6 +11,7 @@ use tungstenite::protocol::Role;
 use tungstenite::{Error, Message, WebSocket};
 
 use super::http::Request;
+use crate::system::net::SharedTcpStream;
 
 const RECORD_END: char = '\u{1e}';
 /// Studio drops a hub that is silent for 30 seconds.
@@ -23,13 +23,13 @@ pub(super) fn key(request: &Request) -> Option<&str> {
         .filter(|_| request.target.starts_with("v1/router"))
 }
 
-pub(super) fn serve(mut stream: &TcpStream, key: &str) -> Result<()> {
+pub(super) fn serve(mut stream: SharedTcpStream, key: &str) -> Result<()> {
     let accepted = derive_accept_key(key.as_bytes());
     write!(
         stream,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accepted}\r\n\r\n"
     )?;
-    stream.set_read_timeout(Some(PING_AFTER))?;
+    stream.set_read_timeout(Some(PING_AFTER));
     let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
     let mut topics = HashSet::new();
     loop {

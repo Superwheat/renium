@@ -1,5 +1,5 @@
 use std::io::{self, BufReader, Read};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -17,68 +17,15 @@ struct PatientReader {
 
 impl Read for PatientReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
         loop {
-            match wait_for_input(&self.stream) {
-                Ok(()) => return self.stream.read(buffer),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            match self.stream.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error)
                     if error.kind() == io::ErrorKind::TimedOut
-                        && self.state.lock_recover().active.is_some() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+                        && self.state.lock_recover().active.is_some() => {}
+                read => return read,
             }
         }
-    }
-}
-
-fn wait_for_input(stream: &TcpStream) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{
-            POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
-        };
-        let mut socket = WSAPOLLFD {
-            fd: stream.as_raw_socket() as usize,
-            events: POLLRDNORM,
-            revents: 0,
-        };
-        let result = unsafe { WSAPoll(&mut socket, 1, 30_000) };
-        if result < 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Control connection idle",
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let mut socket = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut socket, 1, 30_000) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Control connection idle",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -183,19 +130,12 @@ impl Drop for ControlReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::support::tcp_pair;
     use std::io::Write;
-    use std::net::TcpListener;
-
-    fn pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_nodelay(true).unwrap();
-        (client, listener.accept().unwrap().0)
-    }
 
     #[test]
     fn disconnect_cancels_active_request_without_polling() {
-        let (mut client, server) = pair();
+        let (mut client, server) = tcp_pair();
         let reader = ControlReader::start(server.into(), |_| {
             panic!("pending lease has no Studio operation to cancel")
         })
@@ -209,7 +149,7 @@ mod tests {
         assert!(lease.is_cancelled());
         assert!(!reader.activate(Arc::new(BridgeRequestLease::new("late".into()))));
 
-        let (mut client, server) = pair();
+        let (mut client, server) = tcp_pair();
         drop(ControlReader::start(server.into(), |_| {}).unwrap());
         assert_eq!(client.read(&mut [0]).unwrap(), 0, "the peer sees the end");
     }

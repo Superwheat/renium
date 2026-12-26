@@ -408,15 +408,27 @@ pub(crate) fn note_use(pid: u32) {
 /// is told once.
 pub(crate) fn left_behind(target: &StudioReopenTarget) -> Option<String> {
     let sessions = folder().ok()?;
-    let left = [
-        crash_of(
-            sessions_in(&sessions).chain(super::renium::windows()),
-            target,
-        ),
-        unsaved_copy_in(&sessions, target),
-    ];
-    let left = left.into_iter().flatten().collect::<Vec<_>>();
-    (!left.is_empty()).then(|| left.join(" "))
+    let windows = sessions_in(&sessions).chain(super::renium::windows());
+    told_of(
+        crash_of(windows, target),
+        unsaved_copies_in(&sessions, target),
+    )
+}
+
+/// The engine that ended by itself names the copy it left in its own way.
+fn told_of(crash: Option<String>, copies: Vec<String>) -> Option<String> {
+    let named = |copy: &String| crash.as_ref().is_some_and(|crash| crash.contains(copy));
+    let (named, idle): (Vec<_>, Vec<_>) = copies.into_iter().partition(named);
+    let own =
+        |copy: &String| own_path(copy).map_or(copy.clone(), |path| path.display().to_string());
+    let crash = crash
+        .map(|crash| (named.iter()).fold(crash, |crash, copy| crash.replace(copy, &own(copy))));
+    let idle = (!idle.is_empty()).then(|| {
+        let copies = idle.iter().map(own).collect::<Vec<_>>().join(", ");
+        format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}.")
+    });
+    let told = [crash, idle].into_iter().flatten().collect::<Vec<_>>();
+    (!told.is_empty()).then(|| told.join(" "))
 }
 
 fn sessions_in(folder: &Path) -> impl Iterator<Item = Session> + use<> {
@@ -446,8 +458,8 @@ fn crash_of(
         .last()
 }
 
-fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
-    let copies = fs::read_dir(sessions).ok()?.flatten();
+fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<String> {
+    let copies = fs::read_dir(sessions).into_iter().flatten().flatten();
     copies
         .map(|entry| entry.path())
         .filter(|note| note.extension() == Some(OsStr::new("recovered")))
@@ -457,12 +469,9 @@ fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<Strin
                 return None;
             }
             fs::remove_file(note).ok()?;
-            Some(own_path(said["copy"].as_str()?)?.display().to_string())
+            Some(said["copy"].as_str()?.to_owned())
         })
-        .reduce(|copies, copy| format!("{copies}, {copy}"))
-        .map(|copies| {
-            format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}.")
-        })
+        .collect()
 }
 
 /// The session a process belongs to: its engine, or a server or client of its
@@ -868,9 +877,13 @@ impl Session {
 
     /// Whether it runs or ends a test. The processes of one outlive its
     /// DataModels, and the place takes no save until then.
-    pub(crate) fn in_test(&self) -> bool {
-        let play = self.status().map(|mut status| status["play"].take());
-        play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
+    pub(crate) fn in_test(&self) -> Option<bool> {
+        Some(self.status().ok()?["play"].as_str()? != "Stopped")
+    }
+
+    /// Why it ended its last test, where it did so for the memory that took.
+    pub(crate) fn why_test_ended(&self) -> Option<String> {
+        Some(self.status().ok()?["ended"].as_str()?.to_owned())
     }
 
     /// Whether its window waits for a person to sign in. The place opens then.
@@ -967,6 +980,7 @@ mod tests {
                         "signed_in": !place.with_file_name("signed-out").exists(),
                         "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                         "play": "Running(Solo)",
+                        "ended": "it took 9 GB",
                         "processes": [
                             { "name": "edit", "pid": 32, "unix_pid": engine },
                             { "name": "server", "pid": 36, "unix_pid": 7 },
@@ -1023,6 +1037,14 @@ mod tests {
         let pid = start(&mut |pid| told = Some(pid));
         assert_eq!(told, Some(pid));
         crate::studio::input::terminate_studio_process(pid).unwrap();
+    }
+
+    fn a_copy_is_told_once(copies: Vec<String>) {
+        let idle = told_of(None, copies.clone()).unwrap();
+        assert!(idle.starts_with("Nobody") && idle.contains("/copy.rbxl"));
+        let ended = told_of(Some(format!("It ended; a copy is {}.", copies[0])), copies).unwrap();
+        assert!(ended.ends_with("/copy.rbxl.") && !ended.contains("Nobody"));
+        assert_eq!(told_of(None, Vec::new()), None);
     }
 
     fn draws_until_dropped(view: &View) {
@@ -1086,6 +1108,7 @@ mod tests {
         let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
         assert_eq!(windows(), (vec![pid], vec![]));
         assert!(!session.is_signed_out());
+        assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));
         let signed_out = session.0.with_file_name("../signed-out");
         fs::write(&signed_out, "").unwrap();
         assert!(session.is_signed_out());
@@ -1136,7 +1159,7 @@ mod tests {
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
-        assert!(session.in_test());
+        assert_eq!(session.in_test(), Some(true));
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();
         for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {
@@ -1195,9 +1218,9 @@ mod tests {
         let named = |name: &str| engine_path(&home.0.join(name));
         let said = json!({ "place": named("My Game.rbxl"), "copy": named("copy.rbxl") });
         fs::write(&note, said.to_string()).unwrap();
-        let told = |file: &str| unsaved_copy_in(&sessions, &target(&home, file));
-        assert_eq!(told("copy.rbxl"), None);
-        assert!(told("My Game.rbxl").unwrap().contains("/copy.rbxl"));
+        let told = |file: &str| unsaved_copies_in(&sessions, &target(&home, file));
+        assert!(told("copy.rbxl").is_empty());
+        a_copy_is_told_once(told("My Game.rbxl"));
         assert!(!note.exists());
 
         let crashed = Session(sessions.join("1-1.json"));

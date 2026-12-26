@@ -6,15 +6,17 @@
 use std::ops::Bound;
 
 use super::merge::{script_paths_of, scripts_document};
-use super::unlike_rows::{ids_of, store_changed, under_ids_of, with_ids, with_the_files_ids};
+use super::unlike_rows::{
+    ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids,
+};
 use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::settings::bytecode::blocks::{
-    EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
+    EditedStore, decode_rows_with_structure, is_block_store, is_marker, same_structure_frame,
 };
 use crate::settings::bytecode::{
-    for_each_reference, for_each_reference_mut, settings_bytecode_from_service_state,
+    encode_service_settings_binary, for_each_reference, for_each_reference_mut,
 };
 use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
@@ -55,7 +57,7 @@ pub(crate) struct Places(ahash::AHashMap<(Vec<String>, Vec<usize>), Vec<usize>>)
 
 impl Places {
     /// Gives the instance at `segments` its other place.
-    fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
+    pub(crate) fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
         if !self.0.is_empty()
             && let Some(place) = (self.0).get(&(segments.to_vec(), ordinals.clone()))
         {
@@ -102,33 +104,43 @@ impl Places {
             .collect();
     }
 
+    /// The other place of the instance that `reference` names.
+    fn of(&self, reference: &Map<String, Value>) -> Option<&Vec<usize>> {
+        let segments = Vec::deserialize(reference.get("pathSegments")?).ok()?;
+        let ordinals = Vec::deserialize(reference.get("pathOrdinals")?).ok()?;
+        self.0.get(&(segments, ordinals))
+    }
+
     /// Has the references of `store` that lead to these places name the other
-    /// ones.
-    pub(crate) fn refer(&self, store: &mut Vec<u8>) -> Result<()> {
-        if !is_block_store(store) {
-            return Ok(());
+    /// ones, and answers whether it holds one.
+    pub(crate) fn refer(&self, store: &mut Vec<u8>) -> Result<bool> {
+        if self.0.is_empty() || !is_block_store(store) {
+            return Ok(false);
         }
-        let services = (self.0.keys())
-            .map(|(segments, _)| segments[0].as_str())
+        let names = (self.0.keys())
+            .filter_map(|(segments, _)| segments.last().map(String::as_str))
             .collect::<ahash::AHashSet<_>>();
         let into_them = |value: &Value| {
             let mut found = false;
             for_each_reference(value, &mut |reference| {
-                found |= (reference.get("pathSegments"))
-                    .and_then(|segments| segments[0].as_str())
-                    .is_some_and(|service| services.contains(service));
+                let segments = reference.get("pathSegments").and_then(Value::as_array);
+                let mut segments = segments.into_iter().flatten().filter_map(Value::as_str);
+                found |= self.of(reference).is_some() || segments.any(is_marker);
             });
             found
         };
         let (mut document, mut edited) = EditedStore::decode(store)?;
-        edited.materialize_where(&mut document, Some(&services), into_them)?;
+        edited.materialize_where(&mut document, Some(&names), into_them)?;
+        let mut refers = false;
         for instance in &mut document.instances {
             for value in instance.properties.values_mut() {
-                refer_by(value, self);
+                refers |= refer_by(value, self);
             }
         }
-        *store = edited.encode(&document)?;
-        Ok(())
+        if refers {
+            *store = edited.encode(&document)?;
+        }
+        Ok(refers)
     }
 }
 
@@ -500,16 +512,14 @@ fn refer_as_the_files(
         moved.extend(moves.iter().map(|(from, _)| from.clone()));
         move_files(studio, moves);
     }
-    if by_studio.0.is_empty() && by_held.0.is_empty() {
-        return Ok(None);
-    }
     let stores = (studio.entries.par_iter_mut()).filter(|(path, _)| is_store_path(path));
-    stores.try_for_each(|(path, entry)| match entry {
+    let referred = stores.map(|(path, entry)| match entry {
         SnapshotEntry::File(store) if captured(path) => by_studio.refer(store),
         SnapshotEntry::File(store) => by_held.refer(store),
-        _ => Ok(()),
-    })?;
-    Ok(Some(moved))
+        _ => Ok(false),
+    });
+    let refers = referred.try_reduce(|| false, |one, other| Ok(one | other))?;
+    Ok((refers || !moved.is_empty()).then_some(moved))
 }
 
 /// Has the `conflicts` that a merge met in the files as they are `standing` in
@@ -635,11 +645,8 @@ pub(super) fn as_last_synced(
             *store = in_order(store, &synced)?;
         }
     }
-    if places.0.is_empty() {
-        return Ok(Some(before));
-    }
     (before.entries.par_iter_mut()).try_for_each(|(path, entry)| match entry {
-        SnapshotEntry::File(store) if is_store_path(path) => places.refer(store),
+        SnapshotEntry::File(store) if is_store_path(path) => places.refer(store).map(drop),
         _ => Ok(()),
     })?;
     Ok(Some(before))
@@ -893,12 +900,16 @@ pub(crate) fn stage_by_contents(
     let Some(store) = read_file_if_present(&staged)?.filter(|_| !last.knows(path)) else {
         return Ok(false);
     };
-    let studio = encode_settings_bytecode(&settings_bytecode_from_service_state(studio)?)?;
-    let Some(told) = under_ids_of(&store, &studio)? else {
+    let studio = encode_service_settings_binary(studio)?;
+    let Some(ids) = ids_under(&store, &studio)? else {
         return Ok(false);
     };
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
-    let order = in_studios_order(&*read(&store)?, &*read(&told)?);
+    let mut told = Arc::unwrap_or_clone(read(&studio)?);
+    for (instance, id) in told.instances.iter_mut().zip(ids) {
+        instance.settings_id = id;
+    }
+    let order = in_studios_order(&*read(&store)?, &told);
     let Some(order) = order.filter(|order| order.apart.namesakes) else {
         return Ok(false);
     };
@@ -1066,18 +1077,17 @@ pub(super) fn refer_as_sent(
     Ok(())
 }
 
-fn refer_by(value: &mut Value, places: &Places) {
+/// Whether `value` refers to one of the `places`, whose other place it names
+/// from then on.
+fn refer_by(value: &mut Value, places: &Places) -> bool {
+    let mut refers = false;
     for_each_reference_mut(value, &mut |reference| {
-        let named = |key: &str| reference.get(key).cloned();
-        let place = named("pathSegments").zip(named("pathOrdinals"));
-        let place = place.and_then(|(segments, ordinals)| {
-            let segments = serde_json::from_value(segments).ok()?;
-            (places.0).get(&(segments, serde_json::from_value(ordinals).ok()?))
-        });
-        if let Some(place) = place {
+        if let Some(place) = places.of(reference) {
             reference.insert("pathOrdinals".into(), json!(place));
+            refers = true;
         }
     });
+    refers
 }
 
 /// Has `changes`, which the files made, name each instance by the place it has

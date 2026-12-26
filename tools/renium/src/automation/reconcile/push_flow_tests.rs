@@ -4679,9 +4679,6 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         let links = settings_document(side.entries.get(&paths[1]))?.instances;
         anyhow::Ok([1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone()))
     };
-    let SnapshotEntry::File(was) = &was.entries[&paths[0]] else {
-        unreachable!()
-    };
     let apart = studio_order::Apart {
         ids: ["item-1", "item-4", "item-3", "item-2"]
             .map(Into::into)
@@ -4689,10 +4686,24 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         namesakes: true,
     };
     studio_order::keep_new_order(&synced.path, vec![(paths[0].clone(), Some(apart))])?;
-    let digest = synced.keep(&paths[0], was, None)?;
+    let store = |side: &ProjectSnapshot| match &side.entries[&paths[0]] {
+        SnapshotEntry::File(store) => store.clone(),
+        _ => unreachable!(),
+    };
+    let digest = synced.keep(&paths[0], &store(&was), None)?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
+    };
+    let align = |[was, files]: [&ProjectSnapshot; 2],
+                 studio: &mut ProjectSnapshot,
+                 synced: &SyncedFiles| {
+        let held = |path: &Path| (*path == paths[0]).then(|| store(was));
+        let known = (|_: &Path| true, held);
+        let known = studio_order::ids_in_kept_order(files, studio, synced, known)?;
+        let kept = |path: &Path| known.get(path).cloned();
+        let named = (|_: &Path| true, &BTreeMap::new());
+        studio_order::aligned_as_the_files(files, studio, kept, held, named, &BTreeMap::new())
     };
     for (what, files) in [
         ("removed", side(&[1, 3, 4], [1, 1], false)),
@@ -4701,20 +4712,44 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         let studio = side(&[1, 4, 3, 2], [4, 3], true);
         // Without a sync, what they hold tells them from those of before.
         for synced in [&never, &synced] {
-            let held = |path: &Path| (*path == paths[0]).then(|| was.clone());
-            let known = (|_: &Path| true, held);
-            let known = studio_order::ids_in_kept_order(&files, &studio, synced, known)?;
             let mut studio = studio.clone();
-            studio_order::aligned_as_the_files(
-                &files,
-                &mut studio,
-                |path| known.get(path).cloned(),
-                held,
-                (|_| true, &BTreeMap::new()),
-                &BTreeMap::new(),
-            )?;
+            align([&was, &files], &mut studio, synced)?;
             assert_eq!(places(&studio)?, [json!([1, 2]), json!([1, 2])], "{what}");
         }
+    }
+    // Without scripts only a reference to one of them is named otherwise, also
+    // where the store keeps the name apart for its length.
+    for (name, links, refers) in [
+        ("Item".into(), [1, 1], false),
+        ("Item".into(), [4, 3], true),
+        ("Item".repeat(100), [4, 3], true),
+    ] {
+        let mut sides = [
+            side(&[1, 2, 3, 4], [1, 1], false),
+            side(&[1, 3, 4], [1, 1], false),
+            side(&[1, 4, 3, 2], links, true),
+        ];
+        for side in &mut sides {
+            (side.entries).retain(|path, _| !path.starts_with("src"));
+            for path in &paths {
+                let mut rows = settings_document(side.entries.get(path))?.instances;
+                rows.retain(|row| row.class_name != "Script");
+                for row in &mut rows {
+                    if row.name == "Item" {
+                        row.name.clone_from(&name);
+                    }
+                    if let Some(link) = row.properties.get_mut("Value") {
+                        link["pathSegments"][1] = json!(name);
+                    }
+                }
+                (side.entries).insert(path.clone(), SnapshotEntry::File(encode(rows)));
+            }
+        }
+        let [was, files, mut studio] = sides;
+        let named = align([&was, &files], &mut studio, &never)?.1;
+        assert_eq!(named.is_some(), refers, "{name}");
+        let place = if refers { 2 } else { 1 };
+        assert_eq!(places(&studio)?, [json!([1, place]), json!([1, place])]);
     }
     // The files renamed the last, which Studio has before the others.
     let files = renamed(7, [2, 3])?;

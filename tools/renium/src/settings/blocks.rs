@@ -171,6 +171,12 @@ fn marked(text: &str) -> Option<[u8; 16]> {
         .map(u128::to_be_bytes)
 }
 
+/// Whether `text` stands for a pool entry, as it does in the values that
+/// `materialize_where` shows.
+pub(crate) fn is_marker(text: &str) -> bool {
+    marked(text).is_some()
+}
+
 /// This writer's revision and the version of zstd it compresses with.
 fn writer() -> [u64; 2] {
     [

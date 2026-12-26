@@ -1855,6 +1855,8 @@ fn targeted_service_root_properties_survive_descendant_only_upsert_selection() {
             property_schema_by_class: &HashMap::new(),
             database: rbx_reflection_database::get().unwrap(),
             outside_references: None,
+            created: None,
+            untold: &[],
         },
     );
     assert!(

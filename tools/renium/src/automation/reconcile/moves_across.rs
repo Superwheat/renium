@@ -483,7 +483,7 @@ impl MovedAcross {
             merged.entries.retain(|path, _| stays(path));
             changes.editor.retain(stays);
             changes.studio.retain(stays);
-            for conflict in conflicts.iter_mut() {
+            for conflict in conflicts.iter_mut().chain(&mut changes.settled) {
                 conflict.stands_at(&[away.from.clone(), away.folder.clone()], &away.to);
                 conflict.stands_at(
                     std::slice::from_ref(&away.mark),

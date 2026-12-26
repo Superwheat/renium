@@ -270,11 +270,16 @@ fn a_conflict_tells_siblings_of_one_name_and_targets_apart() {
             "Workspace/Item[2]/Near: property Value: Studio has Workspace.Item[1].Body, the files have Workspace.Item[2].Body, the last sync had an instance that is gone (id gone)".into(),
         ])
     );
-    // The name of the target tells nothing about what the two sides hold.
-    let named = held(3, "trunk", "Trunk");
+    // The name of the target tells nothing about what the two sides hold, and
+    // is told to its end.
+    let long = "Trunk".repeat(12);
+    let named = held(3, "trunk", &long);
     let renamed = store_merge([&base, &files, &named], ConflictPreference::None.into()).1;
+    let renamed = renamed.unwrap();
     let ids = |open: &[Conflict]| open.iter().map(|one| one.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(&renamed.unwrap()), ids(&open));
+    assert_eq!(ids(&renamed), ids(&open));
+    let told = format!("Studio has Workspace.Item[1].{long}, the files have");
+    assert!(texts(&renamed).iter().any(|text| text.contains(&told)));
 
     // Studio holds the two the other way round.
     let mut opened = held(3, "debug:0_9", "Trunk");
