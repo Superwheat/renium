@@ -4624,7 +4624,7 @@ mod tests {
             written
         });
         let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
-        let mut quiet = Instant::now();
+        let (mut quiet, mut told) = (Instant::now(), false);
         while quiet.elapsed() < Duration::from_secs(1) {
             let event = receive_project_event(
                 &mut project,
@@ -4633,15 +4633,19 @@ mod tests {
                 &mut blocked,
                 &control,
                 Duration::from_millis(50),
-            );
-            if event.unwrap().changed || !writer.is_finished() {
+            )
+            .unwrap();
+            told |= event.rescan || project.watcher.take_overflowed();
+            if event.changed || !writer.is_finished() {
                 quiet = Instant::now();
             }
         }
         let written = writer.join().unwrap();
-        assert_eq!(
-            written.difference(&pending).collect::<Vec<_>>(),
-            Vec::<&PathBuf>::new()
+        // A Windows too busy to keep up says so, and Live Sync looks through all files.
+        let missing = written.difference(&pending).collect::<Vec<_>>();
+        assert!(
+            missing.is_empty() || cfg!(windows) && told,
+            "told: {told}, {missing:?}"
         );
         fs::remove_dir_all(root).unwrap();
     }
