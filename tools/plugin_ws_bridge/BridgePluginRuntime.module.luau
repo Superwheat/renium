@@ -469,8 +469,8 @@ function BridgePluginRuntime.start(context)
 		storedInstance = function(serviceName, settingsId, instance)
 			return editorSync.storedInstance(serviceName, settingsId, instance)
 		end,
-		expectedEdit = function()
-			return editorSync.ownEdit
+		ownEdit = function(expected)
+			return editorSync.ownEdit(expected)
 		end,
 		watchdog = Config.watchdog,
 		watchdogModule = WatchdogModule,
@@ -4719,6 +4719,10 @@ function BridgePluginRuntime.start(context)
 		assert(instance ~= nil and instance.ClassName == p.className, "Property sample target changed")
 		Config.studioChanges.samplePropertyChange(instance, p.property)
 		return { ok = true }
+	end
+
+	Config.bridgeMethodHandlers.getEditorNamesakes = function(p)
+		return { namesakes = editorSync.namesakes(p.parents) }
 	end
 
 	-- A capture leaves out of an instance the values a new instance of its

@@ -3155,12 +3155,13 @@ fn apply_captured_rebase(
     captured: CapturedState,
 ) {
     if captured.full {
-        *baseline = captured
+        let left = &captured.left;
+        baseline.retain(|path, _| left.contains(path));
+        let taken = captured
             .entries
             .into_iter()
-            .filter(|(path, _)| relevant(project, path))
-            .filter_map(|(path, stamp)| stamp.map(|stamp| (path, stamp)))
-            .collect();
+            .filter(|(path, _)| relevant(project, path) && !left.contains(path));
+        baseline.extend(taken.filter_map(|(path, stamp)| Some((path, stamp?))));
     } else {
         let candidates = baseline
             .keys()
@@ -4701,6 +4702,45 @@ mod tests {
             files: BTreeSet::new(),
             full_push: BTreeSet::new(),
         }
+    }
+
+    /// What a push left to be sent stays so, whether it was one of all files.
+    #[test]
+    fn files_that_a_push_did_not_send_stay_pending() {
+        let root = crate::tests::support::project_dir("live-left");
+        let project = project_at(&root);
+        let [sent, left, gone] = ["Sent", "Left", "Gone"]
+            .map(|name| root.join(format!("src/ReplicatedStorage/{name}.luau")));
+        let stamp = |hash| FileStamp {
+            directory: false,
+            link: false,
+            length: 1,
+            hash,
+        };
+        for full in [true, false] {
+            let snapshot = BTreeMap::from([(sent.clone(), stamp(2)), (left.clone(), stamp(2))]);
+            let before = [&sent, &left, &gone].map(|path| (path.clone(), stamp(1)));
+            let (mut baseline, mut pending) = (BTreeMap::from(before), BTreeSet::new());
+            let entries = snapshot
+                .iter()
+                .map(|(path, now)| (path.clone(), Some(*now)));
+            let captured = CapturedState {
+                full,
+                scopes: BTreeSet::from([root.join("src")]),
+                entries: entries.collect(),
+                left: BTreeSet::from([left.clone(), gone.clone()]),
+            };
+            apply_captured_rebase(
+                &project,
+                &mut baseline,
+                &snapshot,
+                &mut pending,
+                &mut BTreeMap::new(),
+                captured,
+            );
+            assert_eq!(pending, [&left, &gone].map(PathBuf::clone).into(), "{full}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

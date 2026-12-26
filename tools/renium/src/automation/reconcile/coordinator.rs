@@ -303,7 +303,7 @@ impl HeldFiles {
         let reason = if let Some(reason) = unusable {
             reason.to_string()
         } else {
-            let entry = take_baseline(context, bridge, &input)?;
+            let entry = take_baseline_as_held(context, bridge, &input)?;
             let phase = Instant::now();
             let sent = entry.sourcemap.is_none()
                 && !(entry.left.files.is_empty()
@@ -577,6 +577,8 @@ fn compared_capture(
                 ..
             } = *held;
             let mut studio = entry.project.clone();
+            let order = studio_order::stores_as_kept(&studio, &entry.left.stands)?;
+            studio_order::stand_in_order(&mut studio, &order)?;
             studio.exchange(&mut unkept::as_captured(context, bridge, &studio)?);
             let ancestor = if synced {
                 if let Some(runtime) = context.runtime_id.as_deref() {
@@ -814,7 +816,7 @@ fn moved_since_pull(
     } else {
         ProofScope::nowhere()
     };
-    moved_services(held.moved(context, bridge, scope)?, &held.project).map(Some)
+    moved_services(held.moved(context, scope)?, &held.project).map(Some)
 }
 
 /// Pulls what Studio moved since the held baseline into the files, which
@@ -1422,7 +1424,7 @@ pub(super) fn build_reconcile_push_plan(
         bulk_patches,
     )?;
     attach_capture_identities(&mut plan, captured, &prepared)?;
-    plan.order = studios_order(merged, studio, &prepared)?;
+    plan.order = plan.placed(context, studios_order(merged, studio, &prepared)?);
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
@@ -2000,8 +2002,14 @@ impl Coordinator {
             Some(&studio_guard),
         )?;
         drop(side_prepared);
+        let state = pull_state_path(root, &setup.key);
+        let order = match push_plan.is_empty() {
+            true => studios_order(&merged, &studio, &HashMap::new())?,
+            false => push_plan.order.clone(),
+        };
         log_reconcile_timing("push plan", phase);
         let readback = if push_plan.is_empty() {
+            studio_order::keep_order_taken(&state, order, [&merged, &studio], Took::PUSH)?;
             drop(prepared_documents);
             if changes.editor.is_empty() {
                 studio
@@ -2046,6 +2054,8 @@ impl Coordinator {
                     kept_stores: changes.editor.clone(),
                 },
             )?;
+            let took = Took::told(false, Some(&mut pushed.summary));
+            studio_order::keep_order_taken(&state, order, [&merged, &studio], &took)?;
             crate::editor::sync::finish_committed_saved_fields(
                 saved_fields.as_deref(),
                 Path::new(&context.root),
@@ -2442,7 +2452,7 @@ impl Coordinator {
         changes: &LiveChanges<'_>,
     ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
         let input = plain_push_input(&automation_push_args(context, &json!({}), false)?)?;
-        let mut held = match take_baseline(context, bridge, &input) {
+        let mut held = match take_baseline_as_held(context, bridge, &input) {
             Some(held) => held,
             None => nothing_held(context, bridge, input)?,
         };
@@ -2492,7 +2502,7 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let before = take_baseline(context, bridge, &input);
+        let before = take_baseline_as_held(context, bridge, &input);
         let known = before.is_some();
         let mut held = match before {
             Some(held) => held,
@@ -2535,7 +2545,9 @@ impl Coordinator {
                     return not_kept("no native attribute guard");
                 }
             }
-            hold_last_sync_in(&mut held, (Path::new(&context.root), key), baseline)?;
+            let root = Path::new(&context.root);
+            hold_last_sync_in(&mut held, (root, key), baseline)?;
+            held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
             held.proof = proof.clone();
             held.renew();
             Ok(true)
@@ -2801,12 +2813,30 @@ impl Coordinator {
                 drop_settings_documents(change.previous, change.current);
             }
         }
+        let state = pull_state_path(root, key);
+        let kept = studio_order::kept_order(&state)?;
         let mut plan = incremental_push_plan(
             (&previous, &current, &scopes),
             &in_rows,
             &mut prepared_settings,
-            !promoted_services.is_empty(),
+            (!promoted_services.is_empty(), &kept),
         )?;
+        let order = std::mem::take(&mut plan.order);
+        let order = plan.placed(context, order);
+        plan.order.clone_from(&order);
+        let mut beside = kept.clone();
+        beside.retain(|path, _| !in_rows.contains(path) && !prepared_settings.is_empty());
+        if !beside.is_empty() {
+            let paths = beside.keys().cloned().collect::<Vec<_>>();
+            let beside = baseline.load_scopes(root, key, &paths)?;
+            plan.order
+                .extend(studio_order::stores_as_kept(&beside, &kept)?);
+        }
+        let keep_order = |took: &Took| {
+            let order = (order.clone(), &kept);
+            let placed = |path: &Path| in_rows.contains(path);
+            studio_order::keep_order_pushed(&state, order, [&current, &previous], placed, took)
+        };
         for (path, patch) in patches {
             let paths = patch.iter().map(|_| path.clone());
             plan.bulk_property_paths.extend(paths);
@@ -2820,6 +2850,7 @@ impl Coordinator {
         )?;
         log_reconcile_timing("incremental push plan", phase);
         if plan.is_empty() {
+            keep_order(Took::PUSH)?;
             let baseline = record
                 .baseline
                 .as_mut()
@@ -2903,6 +2934,7 @@ impl Coordinator {
                 kept_stores: kept_stores.clone(),
             },
         )?;
+        keep_order(&Took::told(false, Some(&mut summary)))?;
         // The stores the push writes over stood beside the changed files.
         let mut left = supporting;
         left.entries

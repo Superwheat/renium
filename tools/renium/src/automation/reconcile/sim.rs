@@ -3590,13 +3590,13 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         let [was, now, held, both] = versions(class, was, now);
         let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
         let files = (side(&now), changed(&was, &now));
-        let mut studio = left.follow(&side(&held), files).unwrap();
+        let mut studio = left.follow(&side(&held), files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert_eq!(values(&studio), values(&side(&both)));
         assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
         let same = &studio.entries[&path];
         let files = (side(same), changed(&now, same));
-        let mut studio = left.follow(&studio, files).unwrap();
+        let mut studio = left.follow(&studio, files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert!(left.changed.is_empty() && left.files.is_empty());
     }
@@ -3612,7 +3612,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
     for edits in [&edits[..2], &edits[2..]] {
         for [was, now] in edits {
             let files = (side(now), changed(was, now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         let (mut left, mut studio) = (left.clone(), studio.clone());
         left.settle(&mut studio).unwrap();
@@ -3649,7 +3649,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         for edit in stand.windows(2) {
             let [was, now] = [edit[0], edit[1]].map(|rows| folders(rows, 0.0));
             let files = (side(&now), changed(&was, &now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         left.settle(&mut studio).unwrap();
         let store = settings_document(studio.entries.get(&path)).unwrap();
