@@ -305,7 +305,6 @@ fn align_settings_bytes_oracle(
             drop_settings_documents(reference, observed);
             return Ok(SettingsAlignment::Changed(aligned));
         }
-        ContiguousStructuralAlignment::PreparedMismatch => {}
         ContiguousStructuralAlignment::NotApplicable => {
             rayon::join(
                 || stabilize_settings_reference_ids(&mut reference),

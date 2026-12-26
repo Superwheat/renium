@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::common_state::{part_of_change, studio_store_after};
+use super::common_state::{ChosenPart, part_of_change, studio_store_after};
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::unlike_rows::held_structure;
@@ -33,10 +33,17 @@ pub(super) struct MergedEdits {
     unnamed: Vec<PathBuf>,
     /// The stores that both sides hold otherwise than the files after it.
     settled: BTreeMap<PathBuf, Vec<u8>>,
+    /// Where it goes over changes of Studio's own.
+    replaced: Vec<String>,
 }
 
 /// What Studio holds after a push, and which of it the push left alone.
 type Held = (LeftAlone, ProjectSnapshot);
+
+/// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
+/// of the files' in the stores of which a part goes.
+type AsSynced<'a> = dyn Fn(&mut HashSet<PathBuf>, &BTreeMap<PathBuf, Vec<u8>>) -> Result<Cow<'a, ProjectSnapshot>>
+    + 'a;
 
 pub(super) struct EditsPush<'a> {
     pub(super) stage: &'a ExportProjectStage,
@@ -49,8 +56,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) held: Option<&'a ProjectSnapshot>,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
-    /// What Studio held at some paths, for the undo (`as_last_synced`).
-    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Cow<'a, ProjectSnapshot>>,
+    pub(super) as_synced: &'a AsSynced<'a>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -318,7 +324,8 @@ pub(super) fn edits_over_studio(
     };
     let names = named_by(context, args)?;
     let sends_parts = args.merged_from.is_none() && args.sends_parts_of_stores();
-    let mut stayed = Vec::new();
+    let by_id = args.chooses_by_id();
+    let (mut stayed, mut replaced) = (Vec::new(), Vec::new());
     for path in differences {
         if is_source_path(path) {
             // The removal of a script is no part of the push.
@@ -330,14 +337,32 @@ pub(super) fn edits_over_studio(
                 kept.push(path.clone());
                 stayed.push(path.clone());
             }
+            // A chosen script that Studio removed comes back.
+            if by_id && names(path) && !studio.entries.contains_key(path) {
+                baseline.entries.remove(path);
+            }
             continue;
         }
         let last = baseline.entries.get(path).or(aligned.entries.get(path));
         let sides = last.zip(project.entries.get(path));
         let is_part = sends_parts && is_store_path(path) && names(path);
         let part = sides.filter(|_| is_part);
-        let part = part.map(|sides| part_of_change(sides.into(), args));
-        if let Some(part) = part.transpose()?.flatten() {
+        let there = aligned.entries.get(path).filter(|_| by_id);
+        let part = match (part, there) {
+            (
+                Some((SnapshotEntry::File(last), SnapshotEntry::File(now))),
+                Some(SnapshotEntry::File(there)),
+            ) => {
+                let mut part = ChosenPart::of([last, now, there], args)?;
+                replaced.append(&mut part.places);
+                let last = SnapshotEntry::File(part.last);
+                baseline.entries.insert(path.clone(), last);
+                part.both
+            }
+            (Some(sides), _) => part_of_change(sides.into(), args)?,
+            (None, _) => None,
+        };
+        if let Some(part) = part {
             settled.insert(path.clone(), part);
         }
     }
@@ -389,7 +414,8 @@ pub(super) fn edits_over_studio(
         (Some(_), Some(edit)) => edit.with_own_values(Path::new(&context.root), &both)?,
         _ => None,
     };
-    let is_all = is_all && own.is_none() && settled.is_empty();
+    let is_named = !only_named || differences.iter().all(|path| names(path));
+    let is_all = is_all && is_named && own.is_none() && settled.is_empty();
     // The files' edits of a store go beside what `left` says of it.
     let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));
     if studio_unchanged && is_all && kept.is_empty() && told.is_empty() {
@@ -519,6 +545,7 @@ pub(super) fn edits_over_studio(
         undecided,
         unnamed,
         settled,
+        replaced,
         ..Default::default()
     }))))
 }
@@ -577,6 +604,7 @@ impl MergedEdits {
             )
         });
         let sends_all = undecided.is_none() && self.unnamed.is_empty() && self.settled.is_empty();
+        let replaced = std::mem::take(&mut self.replaced);
         let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
         // The next push has to find the rest again.
         held = held.filter(|_| sends_all);
@@ -585,7 +613,9 @@ impl MergedEdits {
         if paths.1 && (own_note.is_some() || undecided.is_some()) {
             summary.insert(NOTHING_SENT.into(), json!(true));
         }
-        let notes = [undecided, own_note, links];
+        let replaced = Some(replaced).filter(|_| summary.contains_key("historyId"));
+        let replaced = replaced.and_then(|places| super::push_flow::replaced_note(&places));
+        let notes = [undecided, own_note, replaced, links];
         let note = notes.into_iter().flatten().collect::<Vec<_>>().join(" ");
         if !note.is_empty() {
             summary.insert("note".into(), json!(note));
@@ -658,7 +688,7 @@ impl MergedEdits {
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.clone();
-        let mut before = as_synced(&mut kept)?;
+        let mut before = as_synced(&mut kept, &settled)?;
         for (path, both) in settled.iter().filter(|_| args.sent_edit.is_none()) {
             if let (Some(SnapshotEntry::File(now)), Some(SnapshotEntry::File(last))) =
                 (project.entries.get(path), before.entries.get(path))
