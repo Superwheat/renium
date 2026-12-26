@@ -1287,7 +1287,8 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
         &[
-            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1022003934, 1032002767,
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1000018722, 1022003934,
+            1032002767,
         ],
         run_sync_seed,
     );

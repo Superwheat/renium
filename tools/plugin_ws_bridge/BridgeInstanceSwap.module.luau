@@ -108,6 +108,7 @@ end
 -- Where instances stood before a transaction first moved or renamed them. One
 -- without a parent was made by it. `named` is a child index of that time: the
 -- later requests of a push name what they move by its place before the first.
+-- `left` has the parents that one of those that came since may have left.
 function BridgeInstanceSwap.placements(): { [string]: any }
 	local before, children = {}, {}
 	local named = setmetatable({}, { __index = function(index, parent)
@@ -123,14 +124,17 @@ function BridgeInstanceSwap.placements(): { [string]: any }
 		index[parent] = byName
 		return byName
 	end })
-	return { order = {}, before = before, children = children, named = named, primaryParts = {} }
+	return { order = {}, before = before, children = children, named = named, left = {}, primaryParts = {} }
 end
 
 function BridgeInstanceSwap.remember(placements: { [string]: any }, instance: Instance)
-	if placements.before[instance] ~= nil then
+	local parent, stood = instance.Parent, placements.before[instance]
+	if stood ~= nil then
+		if parent ~= nil and parent ~= stood.parent then
+			placements.left[parent] = true
+		end
 		return
 	end
-	local parent = instance.Parent
 	placements.before[instance] = { parent = parent, name = instance.Name }
 	placements.order[#placements.order + 1] = instance
 	if parent ~= nil and placements.children[parent] == nil then
@@ -152,6 +156,168 @@ function BridgeInstanceSwap.leaves(placements: { [string]: any }, instance: Inst
 		current = current.Parent
 	end
 	return BridgeInstanceSwap.made(placements, current)
+end
+
+-- Studio puts the last of more than 20 children in the place of one that
+-- leaves. Gives the instances that stand before others of their name for that,
+-- those that came last where one may have left right before them, and those
+-- that got their name: each with its names and ordinals from before
+-- the first change, unless it was made since, with its id where `ids` has one,
+-- and its number among those of its name now.
+function BridgeInstanceSwap.jumped(placements: { [string]: any }, ids: () -> { [Instance]: string }): { any }?
+	local before, children = placements.before, placements.children
+	local numbers, paths = {}, {}
+	local function number(instance: Instance, parent: Instance): number?
+		if numbers[parent] == nil then
+			local counts, known = {}, {}
+			for _, child in children[parent] or parent:GetChildren() do
+				local name = if before[child] ~= nil then before[child].name else child.Name
+				counts[name] = (counts[name] or 0) + 1
+				known[child] = counts[name]
+			end
+			numbers[parent] = known
+		end
+		return numbers[parent][instance]
+	end
+	local function path(instance: Instance): any
+		if paths[instance] == nil then
+			local stood = before[instance]
+			local parent = if stood ~= nil then stood.parent else instance.Parent
+			local above = if parent == nil then false
+				elseif parent == game then { names = {}, ordinals = {} }
+				else path(parent)
+			local at = if parent == game then 1 elseif above then number(instance, parent) else nil
+			paths[instance] = if at == nil then false else {
+				names = table.clone(above.names),
+				ordinals = table.clone(above.ordinals),
+			}
+			if at ~= nil then
+				local name = if parent == game then instance.ClassName
+					elseif stood ~= nil then stood.name
+					else instance.Name
+				table.insert(paths[instance].names, name)
+				table.insert(paths[instance].ordinals, at)
+			end
+		end
+		return paths[instance]
+	end
+
+	local rows, known = {}, nil
+	for parent, was in children do
+		if not parent:IsDescendantOf(game) then
+			continue
+		end
+		local now = parent:GetChildren()
+		local least, places, jumpers = math.huge, nil, nil
+		local came, last = 0, {}
+		for at = #now, 1, -1 do
+			local child = now[at]
+			local stood = at
+			if was[at] ~= child then
+				if places == nil then
+					places = {}
+					for index, held in was do
+						places[held] = index
+					end
+				end
+				stood = places[child] or math.huge
+			end
+			local first = before[child]
+			if stood > least or first ~= nil and first.parent == parent and first.name ~= child.Name then
+				jumpers = jumpers or {}
+				jumpers[child] = true
+			end
+			least = math.min(least, stood)
+			if stood == math.huge then
+				came += 1
+				if least == math.huge then
+					table.insert(last, child)
+				end
+			end
+		end
+		if #last > 1 and #was + came > 20 and (placements.left[parent] or #now - came < #was) then
+			jumpers = jumpers or {}
+			for _, child in last do
+				jumpers[child] = true
+			end
+		end
+		if jumpers == nil then
+			continue
+		end
+		local counts = {}
+		for _, child in now do
+			local name = child.Name
+			counts[name] = (counts[name] or 0) + 1
+			if jumpers[child] then
+				jumpers[child] = counts[name]
+			end
+		end
+		known = known or ids()
+		for child, at in jumpers do
+			if counts[child.Name] > 1 then
+				local stood = path(child) or {}
+				rows[#rows + 1] = { names = stood.names, ordinals = stood.ordinals, id = known[child], now = at }
+			end
+		end
+	end
+	return if #rows > 0 then rows else nil
+end
+
+-- `edit`, which `jumped` tells what it put before others of their name.
+function BridgeInstanceSwap.watched(edit: { [string]: (...any) -> () }): { [string]: any }
+	local placements = BridgeInstanceSwap.placements()
+	local own = {
+		jumped = function(ids)
+			return BridgeInstanceSwap.jumped(placements, function()
+				return ids
+			end)
+		end,
+	}
+	for name, change in edit do
+		own[name] = function(instance, value)
+			BridgeInstanceSwap.remember(placements, instance)
+			change(instance, value)
+		end
+	end
+	return own
+end
+
+-- The children of each of `parents` that share their names with others, by
+-- their debug ids in Studio's order, or false for one that is not there.
+function BridgeInstanceSwap.namesakes(parents: { any }): { any }
+	local lists = {}
+	for index, parent in parents do
+		local segments = parent.pathSegments
+		local found = { game:FindService(segments[1]) }
+		for level = 2, #segments do
+			local below = {}
+			for _, above in found do
+				for _, child in above:GetChildren() do
+					if child.Name == segments[level] then
+						table.insert(below, child)
+					end
+				end
+			end
+			found = below
+		end
+		lists[index] = false
+		for _, instance in found do
+			if #segments == 1 or instance:GetDebugId(32) == parent.debugId then
+				local children, counts, ids = instance:GetChildren(), {}, {}
+				for _, child in children do
+					counts[child.Name] = (counts[child.Name] or 0) + 1
+				end
+				for _, child in children do
+					if counts[child.Name] > 1 then
+						table.insert(ids, child:GetDebugId(32))
+					end
+				end
+				lists[index] = ids
+				break
+			end
+		end
+	end
+	return lists
 end
 
 -- Puts everything back, the viewport apart, and returns what the transaction

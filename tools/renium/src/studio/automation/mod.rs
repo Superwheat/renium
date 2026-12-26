@@ -3376,10 +3376,10 @@ fn compact_live_daemon_status(value: &Value) -> Value {
         .unwrap_or_default();
     result.insert("pendingCount".to_string(), json!(pending));
     if pending > 0
-        && pending <= 8
-        && let Some(paths) = source.get("pendingPaths")
+        && let Some(paths) = source.get("pendingPaths").and_then(Value::as_array)
     {
-        result.insert("pendingPaths".to_string(), paths.clone());
+        let shown = json!(paths[..paths.len().min(8)]);
+        result.insert("pendingPaths".to_string(), shown);
     }
     if let Some(conflicts) = source
         .get("conflicts")
