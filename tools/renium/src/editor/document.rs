@@ -190,17 +190,35 @@ impl EditorDocumentIndex {
         Ok(added.index)
     }
 
+    /// The instance that holds the one `spec` names.
+    fn source_parent(
+        &self,
+        document: &SettingsBytecode,
+        spec: &EditorSourcePathSpec,
+    ) -> Option<usize> {
+        let root = editor_service_root_index(document, &spec.service)?;
+        (spec.parent_components.iter()).try_fold(root, |parent, component| {
+            self.child_by_stem(document, parent, component)
+        })
+    }
+
+    /// Whether the document holds what the instance `spec` names is in.
+    pub(crate) fn holds_parents(
+        &self,
+        document: &SettingsBytecode,
+        spec: &EditorSourcePathSpec,
+    ) -> bool {
+        spec.parent_components.is_empty() || self.source_parent(document, spec).is_some()
+    }
+
     /// The instance `spec` names where the document already holds it.
     pub(crate) fn source_target(
         &self,
         document: &SettingsBytecode,
         spec: &EditorSourcePathSpec,
     ) -> Option<usize> {
-        let mut index = editor_service_root_index(document, &spec.service)?;
-        for component in &spec.parent_components {
-            index = self.child_by_stem(document, index, component)?;
-        }
-        self.child_by_stem(document, index, &spec.instance_stem)
+        let parent = self.source_parent(document, spec)?;
+        self.child_by_stem(document, parent, &spec.instance_stem)
     }
 }
 

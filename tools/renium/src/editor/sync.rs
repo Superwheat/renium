@@ -39,7 +39,7 @@ use crate::editor::history::save_editor_history_entries;
 use crate::editor::paths::{
     EditorChildStemCache, build_editor_instance_paths, build_editor_instance_paths_for_indices,
     editor_directory_target, editor_run_context_value, infer_editor_source_path_spec,
-    infer_source_script, place_key, script_place, service_from_changed_path,
+    infer_source_script, place_key, script_of_folder, script_place, service_from_changed_path,
 };
 use crate::editor::review::{
     EditorReviewOutcome, OutsideReferencePaths, ProtectedPlaceCache,
@@ -84,7 +84,7 @@ use crate::studio::native::import::{
 use crate::system::LockRecover;
 use crate::system::files::{
     absolutize_under, canonical_path, fnv1a_hex, is_service_settings_file_name, path_key,
-    publish_temp, service_settings_path, strip_extended_prefix, temp_path_for,
+    publish_temp, sanitize_name, service_settings_path, strip_extended_prefix, temp_path_for,
     validate_filesystem_instance_name,
 };
 use crate::system::text::normalized_source_bytes;
@@ -710,6 +710,88 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    /// No store tells of the scripts of a project that was never pulled.
+    #[test]
+    fn a_new_script_goes_below_the_script_that_holds_it() {
+        let root = crate::tests::support::temp_dir("below-a-script");
+        let source = root.join("src/ReplicatedStorage");
+        let new = source.join("Kit/Deep/Plain.luau");
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&new, "return 1\n").unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        for (file, class) in [
+            ("Kit/init.luau", "ModuleScript"),
+            ("Kit.luau", "ModuleScript"),
+            ("Kit/init.server.luau", "Script"),
+        ] {
+            let kit = source.join(file);
+            let relative = kit.strip_prefix(&root).unwrap().to_path_buf();
+            fs::write(&kit, "return 2\n").unwrap();
+            let args = |paths: &[&PathBuf]| {
+                let project = crate::cli::ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                };
+                let mut args = PushEditorChangesArgs::new(
+                    project,
+                    crate::cli::BridgeConnectionArgs::local(0.1),
+                );
+                args.changed_paths = paths.iter().copied().cloned().collect();
+                args
+            };
+            for both in [false, true] {
+                let args = args(&[&new, &relative][..1 + usize::from(both)]);
+                let (changes, _) = collect_project_editor_changes(&args).unwrap();
+                let rows = (changes.instance_changes.iter())
+                    .inspect(|change| assert_eq!(change.mode, "upsertInstances"))
+                    .flat_map(|change| &change.instances)
+                    .filter(|row| row.path_segments.len() < 4)
+                    .map(|row| {
+                        (
+                            row.path_segments.last().unwrap().as_str(),
+                            &*row.class_name,
+                            row.anchor_only,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert!(
+                    rows.contains(&("Kit", class, !both)),
+                    "{file}, {both}: {rows:?}"
+                );
+                assert!(
+                    rows.iter().all(|row| row.1 == class || row.0 == "Deep"),
+                    "{rows:?}"
+                );
+            }
+            let lacking = json!({"ok": true, "result": {"packages": [], "missing": [1, 2, 3, 4]}});
+            for synced in [false, true] {
+                let mut answers = vec![
+                    (
+                        "getLiveSourceBatch",
+                        json!({"ok": true, "result": {"rows": []}}),
+                    ),
+                    ("getEditorMutationPackages", lacking.clone()),
+                ];
+                if synced {
+                    let refusal = json!({"ok": false, "error": "enough"});
+                    answers.push(("requestEditorPushReview", refusal));
+                }
+                let (bridge, peer) = scripted_bridge(answers);
+                let mut args = args(&[&new]);
+                args.last_sync =
+                    synced.then(|| Arc::new([(relative.clone(), String::new())].into()));
+                args.told = Some(std::sync::mpsc::channel().0);
+                let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+                let lacks = error.downcast_ref::<StudioLacks>();
+                let lacks = lacks.map(|lacks| (lacks.files.first(), lacks.ids.len()));
+                assert_eq!(lacks, (!synced).then_some((Some(&kit), 0)), "{error:#}");
+                peer.join().unwrap();
+            }
+            fs::remove_file(kit).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
@@ -989,7 +1071,7 @@ fn editor_mutation_package_targets(
 }
 
 /// The packages that the `targets` of the push `args` are in. The places that
-/// Studio lacks go to `missing`; what a command's edit goes into has to be there.
+/// Studio lacks go to `missing`; what holds what is sent has to be there.
 fn owners_of_targets(
     mut targets: Vec<Value>,
     changes: &EditorChangeSet,
@@ -998,7 +1080,11 @@ fn owners_of_targets(
     bridge: &BridgeServer,
 ) -> Result<Vec<EditorPackageTarget>> {
     let own = targets.len();
-    for change in (changes.instance_changes.iter()).filter(|_| sends_an_edit(args)) {
+    let edits = sends_an_edit(args);
+    let names_files = !edits
+        && args.told.is_some()
+        && (args.target_settings_ids.is_empty() || args.targets_extend_paths);
+    for change in (changes.instance_changes.iter()).filter(|_| edits || names_files) {
         let above = change.instances.iter().filter(|row| row.anchor_only);
         targets.extend(above.map(|row| {
             json!({
@@ -1011,17 +1097,29 @@ fn owners_of_targets(
     let timeout = Some(Duration::from_secs(20));
     let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
     let mut lacking = Vec::new();
+    let mut above = HashSet::new();
     for number in found.missing {
         let target = &targets[number - 1];
+        let path = EditorInstancePath::deserialize(target)?;
+        let place = (path.path_segments, path.path_ordinals);
         if number > own {
             lacking.extend(target["settingsId"].as_str().map(str::to_owned));
+            above.insert(place);
         } else {
-            let path = EditorInstancePath::deserialize(target)?;
-            missing.insert((path.path_segments, path.path_ordinals));
+            missing.insert(place);
         }
     }
     if synced_before(args, &lacking)? {
         return Err(EditedAreMissing(lacking).into());
+    }
+    if names_files {
+        let lacks = |path: &[String], ordinals: &[usize]| {
+            let place = (path.to_vec(), ordinals.to_vec());
+            above.contains(&place) || missing.contains(&place)
+        };
+        if let Some(lacks) = StudioLacks::of(args, changes, lacks) {
+            return Err(lacks.into());
+        }
     }
     Ok(found.packages)
 }
@@ -2883,6 +2981,107 @@ impl std::fmt::Display for EditedAreMissing {
 }
 impl std::error::Error for EditedAreMissing {}
 
+/// What Studio never had of what the push of a file needs, found before
+/// anything changed.
+#[derive(Debug, Default)]
+pub(crate) struct StudioLacks {
+    /// The files of scripts that hold what is sent, and the stores of `ids`.
+    pub(crate) files: BTreeSet<PathBuf>,
+    /// The instances that go with their values: those that hold what is sent,
+    /// and scripts that a store has.
+    pub(crate) ids: Vec<String>,
+    /// The places of those that hold what is sent.
+    pub(crate) holders: Vec<String>,
+}
+
+impl std::fmt::Display for StudioLacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Studio lacks {}", self.holders.join(", "))
+    }
+}
+impl std::error::Error for StudioLacks {}
+
+impl StudioLacks {
+    /// What the push `args` of files has to send as well where Studio lacks
+    /// the `missing` rows of `changes`, but for what it had at the last sync.
+    fn of(
+        args: &PushEditorChangesArgs,
+        changes: &EditorChangeSet,
+        missing: impl Fn(&[String], &[usize]) -> bool,
+    ) -> Option<Self> {
+        let root = &args.project.project_root;
+        let mut lacks = Self::default();
+        let mut scripts = HashSet::new();
+        for service in editor_change_services(changes) {
+            let store = service_settings_path(&root.join(&args.project.src_root).join(&service));
+            let last = std::cell::LazyCell::new(|| {
+                let state = &args.pair_state.as_ref()?.state;
+                let store = crate::automation::reconcile::last_synced_store(state, &service)?;
+                SettingsBytecode::decode_structure(&store).ok()
+            });
+            let had = |id: &str| {
+                (last.iter().flat_map(|store| &store.instances)).any(|row| row.settings_id == id)
+            };
+            let rows = (changes.instance_changes.iter())
+                .filter(|change| change.service == service)
+                .flat_map(|change| &change.instances)
+                .collect::<Vec<_>>();
+            let is_new = |row: &&&EditorInstanceDescriptor| {
+                row.anchor_only
+                    && missing(&row.path_segments, &row.path_ordinals)
+                    && !had(&row.settings_id)
+            };
+            let mut ids = Vec::new();
+            for row in rows.iter().filter(is_new) {
+                ids.push(row.settings_id.clone());
+                lacks.holders.push(row.path_segments.join("."));
+                if is_lua_source_class(&row.class_name) {
+                    scripts.extend(row.path_segments.last().map(|name| sanitize_name(name)));
+                }
+            }
+            let has_row = |id: &String| rows.iter().any(|row| row.settings_id == *id);
+            let lone = (changes.source_changes.iter())
+                .filter(|change| change.service == service && !change.deleted)
+                .filter(|change| missing(&change.path_segments, &change.path_ordinals))
+                .filter_map(|change| change.settings_id.clone())
+                .filter(|id| !has_row(id));
+            ids.extend(lone);
+            ids.retain(|id| !args.target_settings_ids.contains(id));
+            if !ids.is_empty() && store.is_file() {
+                lacks.files.insert(store);
+                lacks.ids.extend(ids);
+            }
+        }
+        lacks.files.extend(scripts_above(args, &scripts));
+        let named = |file: &PathBuf| {
+            (args.changed_paths.iter()).any(|path| absolutize_under(root, path) == *file)
+        };
+        let is_new = !lacks.ids.is_empty() || lacks.files.iter().any(|file| !named(file));
+        is_new.then_some(lacks)
+    }
+}
+
+/// The files of the scripts `lacking`, by name, above what `args` push, but
+/// for those that Studio had at the last sync.
+fn scripts_above(args: &PushEditorChangesArgs, lacking: &HashSet<String>) -> Vec<PathBuf> {
+    let root = &args.project.project_root;
+    let named = (args.changed_paths.iter()).map(|path| absolutize_under(root, path));
+    let named = named.collect::<Vec<_>>();
+    let folders = (named.iter())
+        .flat_map(|path| path.ancestors().skip(1).take_while(|above| *above != root))
+        .filter(|folder| {
+            (folder.file_name()).is_some_and(|name| lacking.contains(&*name.to_string_lossy()))
+        })
+        .collect::<BTreeSet<_>>();
+    let synced = |file: &Path| {
+        let file = file.strip_prefix(root).unwrap_or(file);
+        (args.last_sync.as_ref()).is_some_and(|files| files.contains_key(file))
+    };
+    (folders.into_iter().filter_map(script_of_folder))
+        .filter(|file| !synced(file))
+        .collect()
+}
+
 /// Whether `args` push what a command changed as it is, not by a merge.
 fn sends_an_edit(args: &PushEditorChangesArgs) -> bool {
     args.sent_edit.is_some() && args.merged_from.is_none()
@@ -3810,7 +4009,7 @@ fn named_file_instances(
             below
                 .iter()
                 .fold(projection.root().join(service), |path, name| {
-                    path.join(crate::system::files::sanitize_name(name))
+                    path.join(sanitize_name(name))
                 }),
         );
     }
@@ -7468,21 +7667,21 @@ pub(crate) fn expand_editor_changed_paths(args: &PushEditorChangesArgs) -> Resul
     Ok(expanded)
 }
 
-/// A directory's `init` script names the instance its sibling files live
-/// under, so it is collected before them. Collected after a sibling, the
-/// sibling has already created the directory's instance as a Folder and the
-/// init file then replaces an instance Studio does not hold yet.
-fn order_init_files_before_their_siblings(paths: &mut [PathBuf], src_root: &Path) {
+/// A script is collected before those that stand below it, wherever its file
+/// is: as `init` in the directory or beside it.
+fn order_scripts_before_those_below(paths: &mut [InspectedChangedPath], src_root: &Path) {
     let naming = config::cached_script_naming(src_root);
-    paths.sort_by_cached_key(|path| {
+    paths.sort_by_cached_key(|(path, ..)| {
         let mut key = path
             .components()
             .map(|component| (1u8, component.as_os_str().to_string_lossy().into_owned()))
             .collect::<Vec<_>>();
-        if let Some(last) = key.last_mut()
-            && matches!(infer_source_script(&last.1, &naming), Some((_, None, _)))
+        if let Some((_, name, _)) =
+            (key.last()).and_then(|(_, file)| infer_source_script(file, &naming))
         {
-            last.0 = 0;
+            key.pop();
+            key.extend(name.map(|name| (1, name)));
+            key.push((0, String::new()));
         }
         key
     });
@@ -8769,7 +8968,7 @@ fn inspect_enforced_changed_paths(
         apply_link_enforcement_to_changed_paths(project_root, link_enforcement, changed_paths)?;
     log_editor_collection_timing("changed paths", phase_started);
     let phase_started = Instant::now();
-    let mut enforced_changed_paths = filter_virtual_native_script_paths(
+    let enforced_changed_paths = filter_virtual_native_script_paths(
         project_root,
         src_root,
         link_enforcement,
@@ -8777,7 +8976,6 @@ fn inspect_enforced_changed_paths(
         prepared_documents,
         enforced_changed_paths,
     )?;
-    order_init_files_before_their_siblings(&mut enforced_changed_paths, src_root);
     log_editor_collection_timing("script paths held in stores", phase_started);
     let phase_started = Instant::now();
     let held_files = prepared_documents.virtual_files.as_deref();
@@ -8794,6 +8992,7 @@ fn inspect_enforced_changed_paths(
             )
         })
         .collect::<Vec<_>>();
+    order_scripts_before_those_below(&mut inspected_paths, src_root);
     if inspected_paths.iter().any(|(_, kind, _)| kind.is_none()) {
         // A script whose file took another name of the same script stays.
         let place = |path: &Path| script_place(src_root, path).map(|place| place_key(&place));
@@ -8810,6 +9009,32 @@ fn inspect_enforced_changed_paths(
 }
 
 type ServiceDocumentMap = HashMap<String, Option<Arc<SettingsBytecode>>>;
+
+/// Gives `document` the scripts it lacks above the one at `path`, for which
+/// the project has files: a project that never pulled a service has no store
+/// that knows them.
+fn ensure_scripts_above(
+    document: &mut SettingsBytecode,
+    (src_root, path): (&Path, &Path),
+    spec: &crate::editor::types::EditorSourcePathSpec,
+    reserved: &HashSet<String>,
+    index: &mut EditorDocumentIndex,
+) -> Result<()> {
+    if index.holds_parents(document, spec) {
+        return Ok(());
+    }
+    let service_dir = src_root.join(&spec.service);
+    let folders = (path.ancestors().skip(1)).take_while(|folder| **folder != *service_dir);
+    let scripts = folders.filter_map(script_of_folder).collect::<Vec<_>>();
+    for script in scripts.iter().rev().filter(|script| *script != path) {
+        if let Some(spec) = infer_editor_source_path_spec(src_root, &spec.service, script)
+            && index.source_target(document, &spec).is_none()
+        {
+            ensure_editor_source_target_with_index(document, &spec, reserved, index)?;
+        }
+    }
+    Ok(())
+}
 
 fn record_ensured_source_changes(
     service: &str,
@@ -9187,6 +9412,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             }));
             let reserved = retired_ids.entry(service.clone()).or_default();
             let added_from = document.instances.len();
+            ensure_scripts_above(document, (src_root, &absolute_path), spec, reserved, index)?;
             let ensured = ensure_editor_source_target_with_index(document, spec, reserved, index)?;
             let target = ensured.target;
             if ensured.changed {

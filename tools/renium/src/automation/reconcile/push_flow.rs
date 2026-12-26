@@ -3442,10 +3442,39 @@ pub(super) fn zero_capture_can_keep_pull_scope(
         && summary.get("exactRetained") != Some(&Value::Bool(false))
 }
 
-/// A push of chosen paths or instances. With a held baseline it runs under a
-/// lease that continues the baseline's observation, and keeps a baseline of
-/// the files where it can say Studio holds them after the push.
+/// A push of chosen paths or instances, and of what holds them where Studio
+/// never had that.
 pub(crate) fn push_targeted(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    mut args: PushEditorChangesArgs,
+) -> Result<Map<String, Value>> {
+    let mut holders = Vec::new();
+    loop {
+        let lacks = match push_named(context, bridge, args.clone()) {
+            Err(error) => error.downcast::<crate::editor::sync::StudioLacks>()?,
+            Ok(mut summary) => {
+                if !holders.is_empty() {
+                    let note = format!(
+                        "Studio did not have {}, which holds what was named, so that is part of this push.",
+                        super::conflict::named_paths(&holders)
+                    );
+                    super::add_note(&mut summary, note);
+                }
+                return Ok(summary);
+            }
+        };
+        args.changed_paths.extend(lacks.files);
+        args.target_settings_ids.extend(lacks.ids);
+        (args.exact_target_ids, args.targets_extend_paths) = (true, true);
+        holders.extend(lacks.holders);
+    }
+}
+
+/// One push of chosen paths or instances. With a held baseline it runs under
+/// a lease that continues the baseline's observation, and keeps a baseline of
+/// the files where it can say Studio holds them after the push.
+fn push_named(
     context: &BoundContext,
     bridge: &BridgeServer,
     mut args: PushEditorChangesArgs,

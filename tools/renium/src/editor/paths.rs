@@ -242,6 +242,19 @@ pub(crate) fn existing_script_path(
     alone.chain(in_folder).find(|path| is_file(path))
 }
 
+/// The file of the script that what is in `folder` stands below.
+pub(crate) fn script_of_folder(folder: &Path) -> Option<PathBuf> {
+    let (above, name) = (folder.parent()?, folder.file_name()?.to_str()?);
+    let contexts = [None, Some("Client"), Some("Plugin")];
+    let kinds = ["ModuleScript", "LocalScript"].map(|class| (class, None));
+    let kinds = (kinds.into_iter()).chain(contexts.map(|context| ("Script", context)));
+    kinds.into_iter().find_map(|(class_name, context)| {
+        let context = context.map(|name| (SOURCE_PATH_CONTEXT_PROPERTY.to_string(), json!(name)));
+        let properties = context.into_iter().collect();
+        existing_script_path(above, name, false, class_name, &properties, Path::is_file)
+    })
+}
+
 pub(crate) fn project_script_path(
     parent_dir: &Path,
     fs_stem: &str,
