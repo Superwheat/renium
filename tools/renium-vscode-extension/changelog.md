@@ -4,6 +4,7 @@
 
 ### Improvements
 
+- **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes about 15 s instead of two minutes. `rbx ps -i ID` of such a folder gains as much.
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 - **`rbx ps -u` of a whole service.** It sends only what Studio lacks or holds another way. In a place of 211,000 instances on Linux it takes 1.4 s after 20 values changed in the files, and 0.1 s when nothing did (was about two minutes).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
@@ -55,6 +56,13 @@
 - **An overloaded computer named as such.** When the Renium daemon runs but does not answer in time because the computer is overloaded, the message says so and no longer advises stopping it by force.
 - **Edits of an instance the other side has elsewhere.** When an instance was renamed, moved, or removed in Studio or in the files and that is not synced yet, `rbx bs`, `rn`, `mv`, `cp`, `ba`, and `br` with `--push` now change the instance they mean, say where Studio has it, and leave the rename or move unsent, or list the conflict. Before, they could make a second copy in Studio, leave the old one there, or stop with "Target instance was not found".
 - **Undo of an edit Studio alone needed.** When the files already had a value and the command only gave it to Studio, `rbx rev --sync latest --apply-studio` now takes back that command instead of an older one.
+- **Undo of a push by name.** The undo of `rbx ps FILE` and `rbx ps -i ID` takes back exactly what that push sent, and a redo sends it again. In 0.7.7 it could answer "unchanged" and leave the pushed scripts and instances in Studio, send scripts and renames that you had not pushed yet, or take back an older command because `ps -i` was not recorded.
+- **Values changed in Studio under a partial push.** `rbx ps STORE -u` and `-t PROPERTY` leave what Studio changed itself and list a conflict where both sides changed the same value. `-i ID` still replaces it, but says which values, and its undo brings them back. 0.7.7 replaced them without a word.
+- **`rbx ps FILE` below a script or window Studio never had.** The push takes along what holds the file, with its class and values, and nothing else from there. In 0.7.7 it failed with "Script was not found" or made a plain folder in its place.
+- **New instances inside one that changed its class.** They no longer stay out of Studio when Studio has changes of its own in the same service. In 0.7.7 the push said it was verified without them.
+- **Adding below a script that no store lists.** `rbx ba` adds to that script instead of making a second instance of the same name.
+- **`rbx ps -i ""`.** An empty ID is refused instead of sending the whole store.
+- **A module that becomes a folder.** `rbx ps FILE` says `verified:true` once Studio has the folder.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
 - **Way back for a mapped folder changed in Studio.** Where a mapped folder was deleted, renamed, or changed against `read-only` in Studio, the messages now name `rbx ps FOLDER --replace-studio`, which puts back that folder alone. The command they named before only repeated the message.
 - **Edits in a mapped folder that Studio renamed or deleted.** Files you change or add there meanwhile now reach Studio once it has the folder again, or once the project file maps it to the new name. Before, Studio's old scripts could overwrite them and delete the new files. Such an edit also no longer makes a partial copy of the folder in Studio, and `rbx ps` and `rbx lst` keep telling about it until it is settled.
