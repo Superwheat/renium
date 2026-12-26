@@ -810,9 +810,12 @@ impl<'a> Day<'a> {
         let unsaved = *self.studio.borrow() != self.saved;
         self.tracker.lock_recover().changed_at = Some(unsaved.into());
         note_studio(&self.tracker, &self.studio.borrow());
-        let (held, by_service, context) =
-            (self.studio.clone(), self.scopes.clone(), self.context.clone());
-        let in_parts = self.counter % 3 > 0;
+        let (held, by_service, context) = (
+            self.studio.clone(),
+            self.scopes.clone(),
+            self.context.clone(),
+        );
+        let in_parts = !self.counter.is_multiple_of(3);
         super::TOUCHED.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |files, moved| match in_parts {
                 true => touched(&context, &by_service, (files, &held.borrow()), moved),
@@ -855,15 +858,18 @@ impl<'a> Day<'a> {
         });
         self.sent.set(false);
         let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
+        let proved = !self.counter.is_multiple_of(4);
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 sent.set(true);
                 let generated = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
                 note_studio(&tracker, &studio.borrow());
-                Ok(StagedPushResult {
-                    generated,
-                    summary: summary(false),
-                })
+                let mut summary = summary(false);
+                if proved {
+                    let version = tracker.lock_recover().studio.len();
+                    summary.insert("verifiedPushProof".into(), json!({"version": version}));
+                }
+                Ok(StagedPushResult { generated, summary })
             }));
         });
     }
@@ -1000,8 +1006,6 @@ impl<'a> Day<'a> {
         clear_dangling_references(&mut tree);
         *self.studio.borrow_mut() = tree;
         self.note_dropped(Side::Studio, &before)?;
-        // A held baseline would answer for a Studio that never moved.
-        self.bridge.verified_full_pushes.lock_recover().clear();
         Ok(format!("Studio: {op:?}"))
     }
 
@@ -1506,6 +1510,11 @@ impl<'a> Day<'a> {
                     "pl{of_one}{}",
                     if replaces { " --replace-local" } else { "" }
                 ));
+                if self.rng.below(2) == 0 {
+                    crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
+                    let made = fs::read(self.root.join("sourcemap.json"))?;
+                    super::super::sourcemap_made_anew(&self.root, &made);
+                }
                 let exports = EXPORTS.with(Cell::get);
                 let (answer, _) = crate::automation::runtime::pull_into_files(
                     self.context,
@@ -1520,7 +1529,9 @@ impl<'a> Day<'a> {
                     for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
                         count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
                     }
-                    log.push(format!("  without a capture, unsent {unsent}, wrote {wrote}"));
+                    log.push(format!(
+                        "  without a capture, unsent {unsent}, wrote {wrote}"
+                    ));
                 }
                 Ok(Answer {
                     text: answer.to_string(),

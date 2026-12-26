@@ -209,23 +209,26 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
             )
         })
     });
+    let proof = match tracker.studio.len() {
+        0 => json!({"test": true}),
+        version => json!({"version": version}),
+    };
     let retain = &params["retainPushProof"];
     let retained = match params["keepCachedProof"] == true {
-        true => Some(json!({"test": true})),
+        true => Some(proof.clone()),
         false => (!retain.is_null() && !differs(retain)).then(|| retain.clone()),
     };
     let unmoved = || {
         let services = sync_services().into_iter();
-        services.map(|service| (service, json!(0))).collect::<Map<_, _>>()
+        services
+            .map(|service| (service, json!(0)))
+            .collect::<Map<_, _>>()
     };
     let mut reply = json!({
         "pushProofMatches": matches, "pushProofScope": scope,
         "retainedPushProof": retained, "retainedPushProofLocal": true,
         "pushProofContinues": !params["continuesPushProof"].is_null() && retained.is_some(),
-        "verifiedPushProof": match tracker.studio.len() {
-            0 => json!({"test": true}),
-            version => json!({"version": version}),
-        },
+        "verifiedPushProof": proof,
         "runtimeId": runtime,
         "seq": 0, "tracking": true,
         "serviceGenerations": match tracker.studio.is_empty() {
@@ -2015,6 +2018,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             proof: then,
             sourcemap: Box::default(),
             files: HeldEntries::new(),
+            captured: false,
         };
         bridge.verified_full_pushes.lock_recover().insert(
             "push-fixture".into(),

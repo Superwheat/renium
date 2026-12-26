@@ -15,7 +15,7 @@ use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{case_folded_path_key, read_file_if_present};
+use crate::system::files::{case_folded_path_key, create_new_directory, read_file_if_present};
 use crate::system::project_access;
 
 #[path = "older_history.rs"]
@@ -398,8 +398,13 @@ impl SyncHistory {
         } else {
             crate::project::version_control::ensure_renium_local_state_ignored(root)?;
         }
+        let now = current_millis();
+        let directory = create_new_directory(&folder, |number| match number {
+            0 => now.to_string(),
+            _ => format!("{now}-{number}"),
+        })?;
         Ok(Self {
-            directory: create_unique_directory(&folder, &format!("{}-", current_millis()))?,
+            directory,
             record: SyncHistoryRecord {
                 version: VERSION,
                 committed_at: None,
@@ -717,7 +722,7 @@ pub(crate) fn drop_oldest_entries(folder: &Path, kept: usize, large: bool) {
     let mut entries = entries
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let millis = name.split_once('-')?.0.parse::<u64>().ok()?;
+            let millis = name.split('-').next()?.parse::<u64>().ok()?;
             Some((millis, name))
         })
         .collect::<Vec<_>>();
@@ -1321,6 +1326,53 @@ pub(crate) fn history_list(root: &Path, source: &Path, limit: usize) -> Result<V
     Ok(output)
 }
 
+/// The answer of `history_list` as lines: each entry after its day.
+pub(crate) fn history_lines(list: &Value) -> String {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let words = |value: &Value| {
+        let words = value.as_array().into_iter().flatten().map(text);
+        words.collect::<Vec<_>>()
+    };
+    let (mut lines, mut today) = (Vec::new(), String::new());
+    let entries = list["entries"].as_array().into_iter().flatten();
+    for entry in entries.clone() {
+        let time = text(&entry["time"]);
+        let (day, time) = time.split_once('T').unwrap_or_default();
+        if day != today {
+            today = day.to_string();
+            lines.push(format!("{day} UTC"));
+        }
+        let mut files = words(&entry["files"]);
+        if let Some(count) = entry["fileCount"].as_u64() {
+            files.push(format!("{} more", count - files.len() as u64));
+        }
+        let mut line = vec![
+            text(&entry["id"]),
+            time.trim_end_matches('Z').to_string(),
+            text(&entry["command"]),
+            files.join(", "),
+        ];
+        line.retain(|part| !part.is_empty());
+        let mut line = line.join(" ");
+        if entry["undone"] == json!(true) {
+            line += " (undone)";
+        }
+        let undid = words(&entry["undid"]);
+        if !undid.is_empty() {
+            line += &format!(" (undid {})", undid.join(", "));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("the history holds nothing yet".into());
+    }
+    if let Some(next) = list["next"].as_str() {
+        let older = list["total"].as_u64().unwrap_or(0) - entries.count() as u64;
+        lines.push(format!("{older} older: {next}"));
+    }
+    lines.join("\n")
+}
+
 /// Checks the undo of every entry from the newest through `id` and, with
 /// `apply`, carries it out as one change.
 pub(crate) fn undo_through(
@@ -1911,6 +1963,39 @@ mod tests {
                 .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::file(bytes.to_vec())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_list_of_the_history_names_each_day_once() {
+        let entry = |id: &str, time: &str, files: Value| json!({"id": id, "time": time, "command": "ps", "files": files});
+        let mut many = entry(
+            "1766770000000",
+            "2026-12-26T18:00:01Z",
+            json!(["src/A.luau"]),
+        );
+        many["fileCount"] = json!(12);
+        many["undid"] = json!(["1766600000000"]);
+        let mut old = entry("1766600000000-2", "2026-12-24T18:13:20Z", json!([]));
+        old["undone"] = json!(true);
+        let same = entry("1766760000000", "2026-12-26T15:00:00Z", json!(["a", "b"]));
+        let list = json!({
+            "entries": [many, same, old],
+            "total": 40,
+            "next": "rbx rev --list --limit 40",
+        });
+        let lines = [
+            "2026-12-26 UTC",
+            "1766770000000 18:00:01 ps src/A.luau, 11 more (undid 1766600000000)",
+            "1766760000000 15:00:00 ps a, b",
+            "2026-12-24 UTC",
+            "1766600000000-2 18:13:20 ps (undone)",
+            "37 older: rbx rev --list --limit 40",
+        ];
+        assert_eq!(history_lines(&list), lines.join("\n"));
+        assert_eq!(
+            history_lines(&json!({"entries": []})),
+            "the history holds nothing yet"
+        );
     }
 
     #[test]

@@ -134,15 +134,32 @@ pub(crate) struct Pulled {
     pub(crate) sourcemap: Box<SourcemapState>,
     /// What the files held then wherever they hold another now.
     pub(crate) files: HeldEntries,
+    /// Whether it is a push's capture of all that Studio holds, which stands
+    /// for a pull: that took no change of Studio's that the push left alone,
+    /// and does not know the sourcemap.
+    pub(crate) captured: bool,
 }
 
 impl Pulled {
+    /// What a push captured of all that `studio` holds, before it sent the
+    /// `files`. Its proof is that of the baseline it first goes into.
+    pub(super) fn captured(studio: &ProjectSnapshot, files: &ProjectSnapshot) -> Self {
+        let captured = Self {
+            proof: Value::Null,
+            sourcemap: Box::default(),
+            files: HeldEntries::new(),
+            captured: true,
+        };
+        captured.follow(studio, files)
+    }
+
     /// Its proof and sourcemap alone.
     pub(super) fn without_files(&self) -> Self {
         Self {
             proof: self.proof.clone(),
             sourcemap: self.sourcemap.clone(),
             files: HeldEntries::new(),
+            captured: self.captured,
         }
     }
 
@@ -480,6 +497,7 @@ impl VerifiedFullPush {
                 proof: self.proof.clone(),
                 sourcemap: sourcemap.clone(),
                 files: HeldEntries::new(),
+                captured: false,
             }),
             None => before,
         }
@@ -531,6 +549,12 @@ impl VerifiedFullPush {
             let sent = before.keys().cloned().collect();
             (moved.services).extend(services_for_snapshot_paths(context, &sent));
         }
+        if self.pulled.as_ref().is_some_and(|pulled| pulled.captured) {
+            let left = self.left.files.keys().cloned().collect();
+            for service in services_for_snapshot_paths(context, &left) {
+                moved.as_a_whole(&service, true);
+            }
+        }
         // These take Studio's order of same-named siblings, which a capture of
         // the service gives.
         let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
@@ -575,10 +599,16 @@ impl VerifiedFullPush {
     fn unsent(&mut self, args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<PathBuf>>> {
         let root = &args.project_root;
         self.pulled = self.take_pulled();
-        let Some(pulled) = &self.pulled else {
+        let Some(pulled) = &mut self.pulled else {
             return Ok(None);
         };
-        if !sourcemap_state_as_left(root, &pulled.sourcemap)? {
+        let made = match pulled.captured {
+            true => sourcemap_as_made(root)?,
+            false => None,
+        };
+        if let Some(made) = made {
+            pulled.sourcemap = made;
+        } else if pulled.captured || !sourcemap_state_as_left(root, &pulled.sourcemap)? {
             log_global(
                 5,
                 format_args!(
@@ -967,6 +997,7 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
 }
 
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {
+    let _span = crate::app::profile::span("last sync read");
     let identity = PairIdentity::from_context(context, bridge)?;
     let last = super::open_place::follow_place(context, bridge, &identity)?;
     Ok(last.unwrap_or_else(|| SyncedFiles {
@@ -1176,6 +1207,24 @@ pub(crate) fn held_proof_matches(
     verified_full_push_proof_matches_with_options(context, bridge, &held.proof, false, retain)
 }
 
+/// Whether `state` answers that Studio holds the proof it was asked for.
+fn proof_matches(state: &Value) -> Result<bool> {
+    ensure_plugin_api_ok(state)?;
+    if state["pushProofMatches"] == true {
+        return Ok(true);
+    }
+    log_global(
+        5,
+        format_args!(
+            "[renium] full push cache miss: {}",
+            state["pushProofMismatch"]
+                .as_str()
+                .unwrap_or("Studio proof unavailable")
+        ),
+    );
+    Ok(false)
+}
+
 pub(crate) fn verified_full_push_proof_matches_with_options(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1200,20 +1249,7 @@ pub(crate) fn verified_full_push_proof_matches_with_options(
         runtime,
         Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&state)?;
-    if state["pushProofMatches"] == true {
-        return Ok(true);
-    }
-    log_global(
-        5,
-        format_args!(
-            "[renium] full push cache miss: {}",
-            state["pushProofMismatch"]
-                .as_str()
-                .unwrap_or("Studio proof unavailable")
-        ),
-    );
-    Ok(false)
+    proof_matches(&state)
 }
 
 pub(crate) fn capture_push_proof(
@@ -1257,9 +1293,16 @@ pub(crate) fn capture_push_proof_for_settlement(
 pub(crate) fn keep_baseline(
     bridge: &BridgeServer,
     runtime: &str,
-    entry: VerifiedFullPush,
+    mut entry: VerifiedFullPush,
     after: &str,
 ) {
+    if let Some(pulled) = entry
+        .pulled
+        .as_mut()
+        .filter(|pulled| pulled.proof.is_null())
+    {
+        pulled.proof = entry.proof.clone();
+    }
     log_global(
         5,
         format_args!(
@@ -1473,10 +1516,17 @@ pub(crate) fn sourcemap_state_as_left(root: &Path, left: &SourcemapState) -> Res
 /// The sourcemap of each project as it was last made anew from its files.
 static MADE_ANEW: Mutex<BTreeMap<PathBuf, SourcemapState>> = Mutex::new(BTreeMap::new());
 
-pub(crate) fn sourcemap_made_anew(root: &Path) -> Result<()> {
-    let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+pub(crate) fn sourcemap_made_anew(root: &Path, sourcemap: &[u8]) {
+    let state = crate::snapshot::export::file_publish_state(sourcemap);
+    let now = SourcemapState::from([(SOURCEMAP.into(), state)]);
     MADE_ANEW.lock_recover().insert(root.to_path_buf(), now);
-    Ok(())
+}
+
+/// The project's sourcemap where it is known for what the files make.
+fn sourcemap_as_made(root: &Path) -> Result<Option<Box<SourcemapState>>> {
+    let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
+    let is_made = MADE_ANEW.lock_recover().get(root) == Some(&now);
+    Ok(is_made.then(|| Box::new(now)))
 }
 
 /// A pull's use of the held baseline.
@@ -1524,6 +1574,7 @@ pub(crate) fn pull_baseline<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
     args: &crate::cli::PullArgs,
+    pending: &mut crate::automation::runtime::PendingChanges<'_>,
 ) -> Result<Option<PullBaseline<'a>>> {
     let Some(runtime) = context.runtime_id.as_deref() else {
         return Ok(None);
@@ -1545,7 +1596,16 @@ pub(crate) fn pull_baseline<'a>(
         let as_pulled = (held.as_ref())
             .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
         let unchanged = match as_pulled {
-            Some(entry) => held_proof_matches(context, bridge, entry)?,
+            Some(entry) => {
+                pin_edit_runtime(context, bridge)?;
+                let held = json!({
+                    "start": false,
+                    "verifyPushProof": entry.proof,
+                    "retainSeconds": BASELINE_IDLE.as_secs(),
+                    "recordSyncCompletion": true,
+                });
+                proof_matches(&pending.beside(bridge, held)?)?
+            }
             None => false,
         };
         if unchanged && let Some(mut entry) = held.take() {
@@ -1560,7 +1620,7 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged(unsent)));
         }
-        match plan_scoped_pull(context, bridge, &mut held, None) {
+        match plan_scoped_pull(context, bridge, &mut held, None, Some(pending)) {
             Ok(Some(mut scoped)) => {
                 scoped.unsent = unsent;
                 return Ok(Some(PullBaseline::Scoped(Box::new(scoped))));
@@ -2179,17 +2239,25 @@ pub(crate) fn plan_scoped_pull(
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
     live: Option<&LiveChanges<'_>>,
+    pending: Option<&mut crate::automation::runtime::PendingChanges<'_>>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
-        BridgeTarget::Edit,
-        runtime,
-        Some(Duration::from_secs(10)),
-    )?;
+    let asked = json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()});
+    let state = match pending {
+        Some(pending) => {
+            pin_edit_runtime(context, bridge)?;
+            pending.beside(bridge, asked)?
+        }
+        None => bridge.call_for_runtime_with_timeout(
+            "getStudioChangeState",
+            asked,
+            BridgeTarget::Edit,
+            runtime,
+            Some(Duration::from_secs(10)),
+        )?,
+    };
     ensure_plugin_api_ok(&state)?;
     let not_scoped = |reason: &str| {
         log_global(

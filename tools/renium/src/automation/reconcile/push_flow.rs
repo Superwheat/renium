@@ -2249,10 +2249,12 @@ fn push_edits_over_studio(
     let (guard, files) = (push.guard, push.project);
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
-    if let Some((mut left, mut project)) = held {
+    if let Some((mut left, mut project, has_more)) = held {
         project.exchange(&mut left.files);
         let pulled = pulled.map(|pulled| pulled.follow(files, &project));
         project.exchange(&mut left.files);
+        // The next push finds what this one did not send in all that differs.
+        let left = if has_more { LeftAlone::default() } else { left };
         hold_studio(
             (bridge, guard),
             tracking_release,
@@ -2481,6 +2483,36 @@ fn still_left<'a>(
     })
 }
 
+/// The held files as all that Studio holds, or as what holds where it did not
+/// move. The proof was checked inside the request that armed tracking, so a
+/// match means every later Studio edit is caught by the transaction's
+/// generation checks and the last verified files are a complete baseline.
+fn verified_or_scoped(
+    held: Option<ProjectSnapshot>,
+    state: &Value,
+) -> (Option<ProjectSnapshot>, Option<ProjectSnapshot>) {
+    if held.is_none() {
+        return (None, None);
+    }
+    if state["pushProofMatches"] == true {
+        log_global(
+            5,
+            format_args!("[renium] baseline: full push compared with the held files"),
+        );
+        return (held, None);
+    }
+    log_global(
+        5,
+        format_args!(
+            "[renium] full push cache miss: {}",
+            state["pushProofMismatch"]
+                .as_str()
+                .unwrap_or("Studio proof unavailable")
+        ),
+    );
+    (None, held)
+}
+
 /// Pushes what differs, also where the files are as held if values of them
 /// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
 /// of the project can say it, and `learned` what Studio held before.
@@ -2552,11 +2584,9 @@ fn push_compared_project(
         )?
     };
     log_reconcile_timing("full push guard", phase);
-    if initial_state["nativeRelayContinued"] == true {
-        native_relay = previous_attributes.take();
-    } else {
-        drop(previous_attributes.take());
-    }
+    let previous = previous_attributes.take();
+    native_relay =
+        (previous.filter(|_| initial_state["nativeRelayContinued"] == true)).or(native_relay);
     // The held proof the lease verified as it began, over files a pull wrote:
     // the import settlement may skip services only from such a baseline.
     let prior_proof = candidate_proof.clone();
@@ -2565,31 +2595,9 @@ fn push_compared_project(
     } else {
         (None, held_sourcemap)
     };
-    // The proof was checked inside the request that armed tracking, so a match
-    // means every later Studio edit is caught by the transaction's generation
-    // checks and the last verified files are a complete baseline.
-    let (mut verified_baseline, mut scoped_baseline) = match candidate_parts {
-        Some((_, project)) if initial_state["pushProofMatches"] == true => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: full push compared with the held files"),
-            );
-            (Some(project), None)
-        }
-        Some((_, project)) => {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] full push cache miss: {}",
-                    initial_state["pushProofMismatch"]
-                        .as_str()
-                        .unwrap_or("Studio proof unavailable")
-                ),
-            );
-            (None, Some(project))
-        }
-        None => (None, None),
-    };
+    let candidate = candidate_parts.map(|(_, project)| project);
+    let (mut verified_baseline, mut scoped_baseline) =
+        verified_or_scoped(candidate, &initial_state);
     let phase = Instant::now();
     // Declared before the tracking lease so unwinding releases Lua tracking
     // before native observation. On cancellation the native guard can promote
@@ -2715,6 +2723,7 @@ fn push_compared_project(
         })
     };
     let (mut stage, (mut studio, moved)) = captured?;
+    let captured_anew = moved.is_none();
     let (mut moved, captured_whole) = moved.unzip();
     let before = (!requires_stage).then(|| studio.entries.keys());
     let before = before.into_iter().flatten();
@@ -2795,6 +2804,10 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
+    let pulled = pulled.or_else(|| {
+        let whole = whole_project_push && captured_anew;
+        whole.then(|| Pulled::captured(&aligned, &project))
+    });
     let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
     left.files.retain(|path, _| !is_moved(path));
     let sides = (&*compared, &aligned);
@@ -3618,8 +3631,10 @@ fn push_named(
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
+    let sending = crate::app::profile::span("push sent");
     let (mut summary, mut settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    drop(sending);
     let _span = crate::app::profile::span("push recorded");
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
         let known = settled.as_mut();

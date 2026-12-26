@@ -20,7 +20,7 @@ pub(super) fn most_captured(count: usize) -> usize {
 
 /// The most stored instances under a touched one that a capture takes with it;
 /// past it the instance is read by itself.
-pub(super) const TAKEN_WITH: usize = if cfg!(test) { 8 } else { 1_024 };
+pub(crate) const TAKEN_WITH: usize = if cfg!(test) { 8 } else { 1_024 };
 
 /// The most touched instances one pull captures.
 const MOST_ROOTS: usize = 2_048;
@@ -268,7 +268,7 @@ impl StoreInstancePull {
                     };
                     for &row in &subtree {
                         let class = document.instances[row].class_name.as_str();
-                        if viewport == Some(row) || matches!(class, "Terrain" | "PackageLink") {
+                        if viewport == Some(row) || class == "PackageLink" {
                             return Err(format!("a {class} stands under a touched instance"));
                         }
                     }
@@ -568,14 +568,16 @@ impl StoreInstancePull {
     }
 }
 
+/// Script files, each with its text in Studio where it holds another.
+pub(super) type FilesOfTexts = Vec<(PathBuf, Option<Vec<u8>>)>;
+
 /// The files of `held` that hold the scripts at some rows of `document`, the
-/// store at `store`, whose text in Studio `texts` says, each with that text
-/// where it holds another.
+/// store at `store`, whose text in Studio `texts` says.
 pub(super) fn files_of_texts(
     document: &SettingsBytecode,
     (held, store): (&ProjectSnapshot, &Path),
     texts: Vec<(usize, String)>,
-) -> std::result::Result<Vec<(PathBuf, Option<Vec<u8>>)>, String> {
+) -> std::result::Result<FilesOfTexts, String> {
     use crate::system::text::normalized_source_bytes as normalized;
     let rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
     let paths = super::merge::source_paths_of_rows(document, store, &rows)
@@ -782,8 +784,8 @@ pub(super) fn accepted_row(
 
 /// Whether Studio, naming `fields`, said the property a store holds as
 /// `name` changed: under its name, its logical one or the one a file alone
-/// gives it, as the content its named id became, or as the mirror of a
-/// Decal's named texture.
+/// gives it, as the content its named id became, as the mirror of a Decal's
+/// named texture, or as the shapes Studio makes of a Terrain's named voxels.
 fn names_property(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class: &str,
@@ -793,7 +795,9 @@ fn names_property(
     use crate::rbx::encode::rbx_logical_property_name as logical;
     use crate::settings::equivalence::serialized_only_logical_name as file_only;
     let held = logical(database, class, name).unwrap_or(name);
+    let [voxels, shapes] = crate::editor::types::TERRAIN_GRIDS;
     name == "Tags" && fields.tags
+        || name == shapes && fields.properties.iter().any(|named| named == voxels)
         || fields.properties.iter().any(|named| {
             let named = match file_only(database, class, named) {
                 Some(logical) => logical,

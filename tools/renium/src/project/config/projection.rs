@@ -299,7 +299,10 @@ impl OwnFiles {
     /// The nodes of the tree that fill a service beside its own folder and
     /// store, unless anything else does.
     pub(crate) fn nodes_in(&self, service: &str) -> Option<&[(Vec<String>, ProjectNode)]> {
-        let nodes = self.nodes.get(service).filter(|_| !self.none && !self.filtered)?;
+        let nodes = self
+            .nodes
+            .get(service)
+            .filter(|_| !self.none && !self.filtered)?;
         Some(nodes)
     }
 }
@@ -1564,6 +1567,8 @@ fn merge_settings_document_at_target(stage: &Path, target: &[String], source: &P
         index_map.insert(source_index, destination_index);
         id_map.insert(source_instance.settings_id.clone(), output_id);
     }
+    // What the stage made before for the same instances, this store holds.
+    note_stage(|record| id_map.values().for_each(|id| _ = record.adopted.remove(id)));
     remap_mounted_document_references(
         &mounted,
         &mut destination,

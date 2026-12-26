@@ -4814,6 +4814,10 @@ function BridgePluginRuntime.start(context)
 		local copies = if type(p.copies) == "table" then editorSync.serializedCopies(p.copies) else nil
 		local changeState = Config.studioChanges.getState(p, leaseId)
 		changeState.copies = copies
+		-- A pull that finds all as it left it is done with that.
+		if p.recordSyncCompletion == true and changeState.pushProofMatches == true then
+			Config.recordSyncCompletion()
+		end
 		-- A pull of chosen instances converts them by the schema a capture of
 		-- their service reads.
 		if type(p.propertySchemaClasses) == "table" then

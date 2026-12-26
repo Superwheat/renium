@@ -863,7 +863,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None, None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -2452,7 +2452,7 @@ impl Coordinator {
         if !pull_is_whole(args)? {
             (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
         }
-        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes))?
+        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes), None)?
             .context("A live pull has no plan")?
             .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
             .context("A live pull published nothing")

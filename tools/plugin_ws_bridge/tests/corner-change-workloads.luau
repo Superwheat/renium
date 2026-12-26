@@ -2739,6 +2739,12 @@ do
 		.. "ReplicatedStorage.Left:subtree,ReplicatedStorage.LocalScript:values,ReplicatedStorage.Mesh:values,ReplicatedStorage:children",
 		"property, attribute, tag, rename and buffer: " .. touched(answer, "ReplicatedStorage"))
 	assert(touched(answer, "Workspace") == "Workspace.Terrain:values", "voxels belong to Workspace")
+	context.observer.stop()
+	function workspace.Terrain:GetDebugId() return "Terrain-id" end
+	context = start()
+	context.digest = "dug"
+	answer = scope(context).touched.Workspace[1]
+	assert(answer.debugId == "Terrain-id" and table.concat(answer.properties, ",") == "SmoothGrid", "changed voxels are named")
 	relocate(workspace.Terrain, nil)
 	workspace.Terrain = savedTerrain
 	context.observer.stop()

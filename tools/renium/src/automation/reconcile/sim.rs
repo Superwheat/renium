@@ -10,6 +10,7 @@
 //! `crate::tests::support::run_seeds` names the variables that run more
 //! seeds or replay one.
 
+use super::instance_pull::TAKEN_WITH;
 use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureRoot};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
@@ -1860,6 +1861,20 @@ impl ScopedStudio {
         self.changes.len() as u64
     }
 
+    /// The instance the plugin names for the change `at` that is laid to `id`:
+    /// of a parent that a pull may read without what stands under it, the
+    /// child that changed.
+    fn named_for(&self, proof: usize, at: usize, id: &str) -> String {
+        let trees = [&self.changes[proof].0, &self.changes[at].0, &self.tree];
+        let read_alone = trees.map(|tree| tree.subtree(id).len() > TAKEN_WITH);
+        let before = &self.changes[at].0;
+        let after = self.changes.get(at + 1).map_or(&self.tree, |(was, _)| was);
+        let changed = |id: &String| before.nodes.get(id) != after.nodes.get(id);
+        (after.children(id).into_iter())
+            .find(|child| read_alone.contains(&true) && !changed(&id.to_string()) && changed(child))
+            .unwrap_or_else(|| id.to_string())
+    }
+
     /// The plugin's answer for the proof taken at `proof`, as it sends it:
     /// an instance whose values it named stands where it stands now, and
     /// one that left its service since is left out.
@@ -1868,7 +1883,7 @@ impl ScopedStudio {
         let mut named = BTreeMap::<(String, String), BTreeSet<&str>>::new();
         let mut standing = BTreeMap::<(String, String), Option<usize>>::new();
         let mut arrived = 0;
-        for (_, change) in &self.changes[proof as usize..] {
+        for (at, (_, change)) in self.changes.iter().enumerate().skip(proof as usize) {
             let Some(touched) = change else {
                 return json!({"unknown": "no service answers for a change"});
             };
@@ -1883,7 +1898,7 @@ impl ScopedStudio {
                     }
                     Some((id, field)) => {
                         named
-                            .entry((service.clone(), id.clone()))
+                            .entry((service.clone(), self.named_for(proof as usize, at, id)))
                             .or_default()
                             .insert(*field);
                     }
@@ -2201,7 +2216,7 @@ fn try_scoped_edit(
             tree.nodes.get_mut("terrain")?.value = Some(format!("voxels{fresh}"));
             (
                 "Terrain voxels".to_string(),
-                laid(tree, "terrain", "values"),
+                named(tree, "terrain", "Value", false),
             )
         }
         6 | 7 => {
@@ -2306,7 +2321,8 @@ fn scoped_whole_pull(
     })
 }
 
-/// Pushes a value of the files, which Studio may keep otherwise or not name.
+/// Pushes a value of the files, which Studio may keep otherwise or not name,
+/// or the text of a script, which it keeps.
 fn push_value(
     rng: &mut Rng,
     (studio, files): (&mut ScopedStudio, &mut Tree),
@@ -2318,19 +2334,26 @@ fn push_value(
         })
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
-    let Some(id) = rng.pick(&movable) else {
+    let scripts = (movable.iter())
+        .filter(|id| files.nodes[*id].source.is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let script = rng.pick(&scripts).filter(|_| rng.below(2) == 0);
+    let Some(id) = script.or_else(|| rng.pick(&movable)) else {
         return;
     };
     *counter += 1;
     let was = studio.tree.clone();
     let field = match files.nodes[&id].class.as_str() {
         "StringValue" | "ObjectValue" if rng.below(3) > 0 => "Value",
+        _ if files.nodes[&id].source.is_some() && rng.below(3) > 0 => "Source",
         _ => "@attributes",
     };
     let refers = files.nodes[&id].class == "ObjectValue";
-    let kept = rng.below(3) > 0;
+    let kept = rng.below(3) > 0 || field == "Source";
     let (sent, made) = match (field, refers) {
         ("Value", true) => (rng.pick(&movable), was.nodes[&id].value.clone()),
+        ("Source", _) => (Some(format!("return {counter}\n")), None),
         _ => (Some(format!("p{counter}")), Some(format!("p{counter}~"))),
     };
     let made = if kept { sent.clone() } else { made };
@@ -2338,6 +2361,7 @@ fn push_value(
         let node = tree.nodes.get_mut(&id).unwrap();
         match field {
             "Value" => node.value = value,
+            "Source" => node.source = value,
             _ => drop(
                 node.attributes
                     .insert("A0".into(), value.unwrap_or_default()),
@@ -2397,11 +2421,15 @@ fn scoped_pull_step(
         proof: json!(held.version),
         sourcemap: Box::default(),
         files: HeldEntries::new(),
+        captured: false,
     };
     while rng.below(3) == 0 {
         match rng.below(2) {
             0 => push_value(rng, (studio, files), (counter, log)),
             _ => push_edit(rng, (studio, files), (counter, log)),
+        }
+        if rng.below(3) == 0 {
+            studio.edit(rng, counter, log);
         }
         let now = files.snapshot(None);
         pulled = pulled.follow(&held.project, &now);

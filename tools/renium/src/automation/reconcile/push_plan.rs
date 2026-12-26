@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(crate) struct StagedPushResult {
     pub(crate) generated: ProjectSnapshot,
@@ -479,6 +480,9 @@ pub(crate) fn redirect_staged_settings_writes(
         write.path = destination;
         write.expected_hash = expected_hash;
         let store = SnapshotEntry::file(write.store_bytes()?.into_owned());
+        if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
+            continue;
+        }
         if !kept_stores.contains(&relative) {
             changes.settings_writes.push(write);
         }
@@ -803,14 +807,14 @@ pub(crate) fn append_recreated_reference_pushes(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    recreated.extend(
-        plan.instance_deletes
-            .iter()
-            .flat_map(|change| change.instances.iter().map(|gone| (&change.service, gone)))
-            .map(|(service, gone)| (service, gone.settings_id.as_str()))
-            .filter(|(service, id)| targeted.contains(format!("{service}/{id}").as_str()))
-            .map(|(_, id)| id),
-    );
+    let replaced = plan
+        .instance_deletes
+        .iter()
+        .flat_map(|change| change.instances.iter().map(|gone| (&*change.service, gone)))
+        .map(|(service, gone)| (service, gone.settings_id.as_str()))
+        .filter(|(service, id)| targeted.contains(format!("{service}/{id}").as_str()))
+        .collect::<HashSet<_>>();
+    recreated.extend(replaced.iter().map(|(_, id)| *id));
     recreated.extend(
         plan.previous_class_names
             .keys()
@@ -849,7 +853,20 @@ pub(crate) fn append_recreated_reference_pushes(
         // the serializer's post-apply exceptions. Only incremental services need
         // additional referrer selections when an identity is recreated elsewhere.
         let service = settings_service_name(path, document, document)?;
-        if !plan.initial_native_services.contains(&service) {
+        // A store that holds an id names its own instance by it, whatever is
+        // made anew under the same one in another.
+        let stays = |id: &&str| {
+            recreated.contains(id)
+                && !plan.recreates(&service, id)
+                && !replaced.contains(&(&*service, *id))
+                && !(plan.previous_class_names).contains_key(&(service.clone(), id.to_string()))
+        };
+        let mut meant = Cow::Borrowed(&recreated);
+        let own = (document.instances.iter()).map(|instance| &*instance.settings_id);
+        for id in own.filter(stays) {
+            meant.to_mut().remove(id);
+        }
+        if !(meant.is_empty() || plan.initial_native_services.contains(&service)) {
             let ids = document
                 .instances
                 .par_iter()
@@ -859,7 +876,7 @@ pub(crate) fn append_recreated_reference_pushes(
                             .properties
                             .values()
                             .chain(instance.attributes.values())
-                            .any(|value| value_references_any(value, &recreated))
+                            .any(|value| value_references_any(value, &meant))
                 })
                 .map(|instance| instance.settings_id.clone())
                 .collect::<Vec<_>>();
@@ -958,12 +975,9 @@ const ABOVE_MAPPED: &str = "above:";
 
 /// A store's document as its service holds it: the one of a mapped folder
 /// under the instances its folder stands in.
-fn in_its_service<'a>(
-    path: &Path,
-    document: &'a SettingsBytecode,
-) -> std::borrow::Cow<'a, SettingsBytecode> {
+fn in_its_service<'a>(path: &Path, document: &'a SettingsBytecode) -> Cow<'a, SettingsBytecode> {
     let Some(target) = mapped_store_target(path) else {
-        return std::borrow::Cow::Borrowed(document);
+        return Cow::Borrowed(document);
     };
     let mut document = document.clone();
     let mapped = document.instances.len();
@@ -981,7 +995,7 @@ fn in_its_service<'a>(
     for instance in &mut document.instances[..mapped] {
         instance.parent_index = instance.parent_index.or(parent);
     }
-    std::borrow::Cow::Owned(document)
+    Cow::Owned(document)
 }
 
 pub(crate) fn settings_service_name(
@@ -1694,7 +1708,11 @@ pub(super) fn unlike_on_disk(
     if !unlike.is_empty() || named.clone().count() != found {
         let found = (standing.iter().map(|(path, _)| path)).chain(parts.keys());
         let found = found.collect::<HashSet<_>>();
-        unlike.extend(named.filter(|path| !found.contains(path)).map(|path| (path, None)));
+        unlike.extend(
+            named
+                .filter(|path| !found.contains(path))
+                .map(|path| (path, None)),
+        );
     }
     let unlike = unlike.into_iter();
     Ok(unlike.map(|(path, kind)| (path.clone(), kind)).collect())

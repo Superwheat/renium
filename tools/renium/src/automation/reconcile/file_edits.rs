@@ -44,8 +44,9 @@ impl MergedEdits {
     }
 }
 
-/// What Studio holds after a push, and which of it the push left alone.
-type Held = (LeftAlone, ProjectSnapshot);
+/// What Studio holds after a push, which of it the push left alone, and
+/// whether the files have more that it did not send.
+type Held = (LeftAlone, ProjectSnapshot, bool);
 
 /// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
 /// of the files' in the stores of which a part goes.
@@ -575,7 +576,8 @@ impl FileEdits {
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
                 let answer = unsent_answer((&conflicts, synced), &services);
-                Ok((answer, push.held.map(|studio| (push.left, studio.clone()))))
+                let held = push.held.map(|studio| (push.left, studio.clone(), false));
+                Ok((answer, held))
             }
         }
     }
@@ -612,9 +614,7 @@ impl MergedEdits {
         });
         let sends_all = undecided.is_none() && self.unnamed.is_empty() && self.settled.is_empty();
         let replaced = std::mem::take(&mut self.replaced);
-        let (mut summary, mut held) = self.send(context, bridge, push, tracking)?;
-        // The next push has to find the rest again.
-        held = held.filter(|_| sends_all);
+        let (mut summary, held) = self.send(context, bridge, push, tracking)?;
         let paths = (&*paths, summary.contains_key("unchanged"));
         let own_note = untold_changes(context, bridge, paths, &own)?;
         if paths.1 && (own_note.is_some() || undecided.is_some()) {
@@ -627,9 +627,10 @@ impl MergedEdits {
         if !note.is_empty() {
             summary.insert("note".into(), json!(note));
         }
-        if let Some((left, _)) = &mut held {
+        let held = held.map(|(mut left, studio)| {
             left.told = own;
-        }
+            (left, studio, !sends_all)
+        });
         Ok((summary, held))
     }
 
@@ -639,7 +640,7 @@ impl MergedEdits {
         bridge: &BridgeServer,
         push: EditsPush<'_>,
         tracking: &mut StudioTrackingGuardRelease<'_>,
-    ) -> Result<(Map<String, Value>, Option<Held>)> {
+    ) -> Result<(Map<String, Value>, Option<(LeftAlone, ProjectSnapshot)>)> {
         let Self {
             mut merged,
             mut changes,

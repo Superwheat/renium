@@ -1056,12 +1056,12 @@ fn follow_project_files(
 
 /// Keeps the sourcemap.json of a project the daemon works for as the files
 /// are, where there is one: a command or an editor that changes them without
-/// Studio, a Git checkout and a push write none. `rewritten` runs after each
-/// write, while no other command publishes files of the project.
+/// Studio, a Git checkout and a push write none. `as_made` takes what it holds
+/// each time that is what the files make.
 pub(crate) fn keep_project_sourcemap(
     project: PathBuf,
     root: PathBuf,
-    rewritten: impl Fn(&Path) -> Result<()> + Send + 'static,
+    as_made: impl Fn(&Path, &[u8]) + Send + 'static,
 ) {
     static KEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     if !KEPT.lock_recover().insert(root.clone()) {
@@ -1106,8 +1106,10 @@ pub(crate) fn keep_project_sourcemap(
                     || !held.starts_with(br#"{"name":"#)
                         && serde_json::from_slice::<SourcemapNode>(&held)
                             .is_ok_and(|held| held == built);
-                drop(held);
-                if !is_as_built {
+                if is_as_built {
+                    as_made(&root, &held);
+                } else {
+                    drop(held);
                     let Some(_project) = project_access::try_acquire(&root)? else {
                         continue;
                     };
@@ -1117,7 +1119,7 @@ pub(crate) fn keep_project_sourcemap(
                     }
                     atomic_write_file(&file, &text)?;
                     left = written_at(&file);
-                    rewritten(&root)?;
+                    as_made(&root, &text);
                 }
                 let scripts = Arc::new(mapped_files(&built, &root));
                 drop((built, text));
@@ -1210,9 +1212,11 @@ mod tests {
         std::fs::write(service.join("Old.luau"), "return 1").unwrap();
         std::fs::write(root.join("sourcemap.json"), "{}").unwrap();
         let (wrote, written) = std::sync::mpsc::channel();
-        keep_project_sourcemap(project, root.clone(), move |_| Ok(wrote.send(())?));
+        let as_made = move |_: &Path, made: &[u8]| drop(wrote.send(made.to_vec()));
+        keep_project_sourcemap(project, root.clone(), as_made);
         let names = || {
-            written.recv_timeout(Duration::from_secs(20)).unwrap();
+            let made = written.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(made, std::fs::read(root.join("sourcemap.json")).unwrap());
             let map = load_existing_sourcemap_root(&root).unwrap().unwrap();
             let scripts = &map.children[0].children;
             (scripts.iter().map(|script| script.name.clone())).collect::<Vec<_>>()

@@ -453,6 +453,28 @@ fn a_difference_studio_did_not_name_falls_back() {
 }
 
 #[test]
+fn voxels_are_pulled_with_the_shapes_studio_makes_of_them() {
+    let with_terrain = |voxels: &str, shapes: &str| {
+        edited(|place| {
+            let grid = |bytes: &str| json!({"_type": "BinaryString", "base64": bytes});
+            let grids = json!({"SmoothGrid": grid(voxels), "PhysicsGrid": grid(shapes)});
+            (place.instances).push(row("terrain", "Terrain", "Terrain", Some(0), grids));
+        })
+    };
+    let held = with_terrain("AQU=", "AgM=");
+    let of_terrain =
+        |properties: &[&str]| [touched("terrain", &["Workspace", "Terrain"], properties)];
+    let dug = with_terrain("AQUB", "AgMB");
+    let pulled = pull_over(&held, &dug, &of_terrain(&["SmoothGrid"]));
+    assert_eq!(pulled, Ok(Some(encoded(&dug))));
+    let shapes_alone = with_terrain("AQU=", "AgMB");
+    assert_eq!(
+        pull_over(&held, &shapes_alone, &of_terrain(&["WaterColor"])),
+        Err("PhysicsGrid differs where Studio named no change".into())
+    );
+}
+
+#[test]
 fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
     let roots = |held: &SettingsBytecode, entries: &[TouchedInstance]| {
         StoreInstancePull::plan(&["Workspace".into()], &encoded(held), entries)
@@ -473,7 +495,7 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
         ),
         (
             touched("ws", &["Workspace"], &["Gravity"]),
-            "the service itself changed",
+            "the instance of a store itself changed",
         ),
         (
             touched("x", &["Workspace", "Gone"], &["Value"]),
@@ -509,20 +531,6 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
     assert_eq!(
         roots(&camera_inside, &model),
         Err("a Camera stands under a touched instance".into())
-    );
-    let terrain = edited(|place| {
-        (place.instances).push(row("terrain", "Terrain", "Terrain", Some(0), json!({})));
-    });
-    assert_eq!(
-        roots(
-            &terrain,
-            &[touched(
-                "terrain",
-                &["Workspace", "Terrain"],
-                &["WaterColor"]
-            )]
-        ),
-        Err("a Terrain stands under a touched instance".into())
     );
     // One of two of a name that stands above more than the limit; one alone is
     // read by itself.
@@ -699,7 +707,7 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
     let module = scripted("ModuleScript", json!({}));
     assert_eq!(
         written(&files("src/Other.luau", "", &module), &module, Some("")),
-        Err("a script with another text has no file".into())
+        Err("a script has no file".into())
     );
     // Of two of one name the capture says which it is.
     let mut twins = scripted("ModuleScript", json!({"UniqueId": unique_id("u3")}));

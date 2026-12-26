@@ -638,7 +638,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if touched == nil then return end
 		if kind == "values" then
 			local touchedField = if field == "@terrain"
-				then nil
+				then "SmoothGrid"
 				elseif type(field) == "string" and string.sub(field, 1, 5) == "@tag:" then "@tags"
 				else field
 			local fields = touched.fields[instance]

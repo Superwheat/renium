@@ -1218,6 +1218,50 @@ impl StorePaths {
     }
 }
 
+/// The paths of the instances under the service of a document, each worked
+/// out when it is asked for, on any thread.
+pub(crate) struct TreePaths {
+    service: Option<usize>,
+    /// Which of its siblings with one name each instance is.
+    numbers: Vec<usize>,
+}
+
+impl TreePaths {
+    pub(crate) fn of(
+        document: &SettingsBytecode,
+        service: &str,
+        children_by_parent: &[Vec<usize>],
+    ) -> Self {
+        let mut numbers = vec![1; document.instances.len()];
+        for siblings in children_by_parent.iter().filter(|kids| kids.len() > 1) {
+            let mut counts = AHashMap::<&str, usize>::new();
+            for sibling in siblings {
+                let count = counts.entry(&document.instances[*sibling].name);
+                numbers[*sibling] = *count.and_modify(|count| *count += 1).or_insert(1);
+            }
+        }
+        Self {
+            service: editor_service_root_index(document, service),
+            numbers,
+        }
+    }
+
+    pub(crate) fn path(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+    ) -> Option<EditorInstancePath> {
+        let line = StorePaths::line(document, index);
+        (line.first() == self.service.as_ref()).then(|| EditorInstancePath {
+            path_segments: (line.iter())
+                .map(|index| document.instances[*index].name.clone())
+                .collect(),
+            path_ordinals: line.iter().map(|index| self.numbers[*index]).collect(),
+            ..Default::default()
+        })
+    }
+}
+
 pub(crate) fn build_editor_instance_path_parts(
     document: &SettingsBytecode,
     service: &str,
@@ -1235,20 +1279,6 @@ pub(crate) fn build_editor_instance_path_parts(
         }
     }
     (segments, ordinals)
-}
-
-/// The path at an index of what `build_editor_instance_path_parts` gives.
-pub(crate) fn path_of_parts(
-    segments: &[Option<Vec<String>>],
-    ordinals: &[Option<Vec<usize>>],
-) -> impl Fn(usize) -> Option<EditorInstancePath> {
-    |index| {
-        Some(EditorInstancePath {
-            path_segments: segments.get(index)?.clone()?,
-            path_ordinals: ordinals.get(index)?.clone()?,
-            ..Default::default()
-        })
-    }
 }
 
 pub(crate) fn build_editor_instance_paths(

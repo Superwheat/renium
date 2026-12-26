@@ -3215,6 +3215,38 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
 }
 
 #[test]
+fn a_store_means_its_own_instance_by_an_id_that_is_made_anew_in_another() {
+    let store = |service: &str, holds: bool| {
+        let row = reference_merge_instance;
+        let mut rows = vec![row("root", service, service, None, None)];
+        if holds {
+            rows.push(row("2", "Target", "Folder", Some(0), None));
+        }
+        let target = json!({"_type": "Ref", "settingsId": "2"});
+        rows.push(row("3", "Holder", "ObjectValue", Some(0), Some(&target)));
+        reference_merge_store(rows)
+    };
+    let [other, own, made] = ["Lighting", "ReplicatedStorage", "ServerStorage"];
+    let path = |service: &str| PathBuf::from(format!("instances/{service}.renium"));
+    let project = ProjectSnapshot {
+        entries: BTreeMap::from([
+            (path(other), store(other, false)),
+            (path(own), store(own, true)),
+            (path(made), store(made, true)),
+        ]),
+    };
+    let mut plan = ReconcilePushPlan {
+        recreated_settings_ids: HashSet::from(["2".to_string()]),
+        recreated_instances: HashMap::from([(made.to_string(), HashSet::from(["2".to_string()]))])
+            .into(),
+        ..Default::default()
+    };
+    append_recreated_reference_pushes(&project, &HashMap::new(), &mut plan).unwrap();
+    plan.target_settings_ids.sort();
+    assert_eq!(plan.target_settings_ids, ["Lighting/3", "ServerStorage/3"]);
+}
+
+#[test]
 fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
     let root = |service: &str| SettingsBytecodeInstance {
         settings_id: format!("{service}-root"),
@@ -6049,7 +6081,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     assert!(pulled(&published).is_none(), "a Studio override kept");
     fs::write(root.join(&sourcemap), b"{\"name\":\"edited\"}")?;
     assert!(!sourcemap_as_left(&root, &held)?);
-    sourcemap_made_anew(&root)?;
+    sourcemap_made_anew(&root, b"{\"name\":\"edited\"}");
     assert!(
         sourcemap_as_left(&root, &held)?,
         "Renium made it anew from the files"

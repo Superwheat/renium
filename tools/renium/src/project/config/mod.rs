@@ -46,13 +46,17 @@ pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_c
 use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
-    DescribedFiles, ProjectParts, is_described_json, only_gives_values, project_part,
-    note_some_services, remembered_files, services_given_values, syncs_parts, write_project_parts,
+    DescribedFiles, ProjectParts, is_described_json, note_some_services, only_gives_values,
+    project_part, remembered_files, services_given_values, syncs_parts, write_project_parts,
 };
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, retain_unmade, unheld_note,
 };
 
+pub(crate) use projection::{
+    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
+    projection_source_owner_paths, rewrite_staged_stores,
+};
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
     metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
@@ -63,10 +67,6 @@ pub use projection::{
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
     project_structural_store_path, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
-};
-pub(crate) use projection::{
-    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    projection_source_owner_paths, rewrite_staged_stores,
 };
 use syncback::{
     build_adapters, is_nested_project_path, plan_adapter_syncback, projection_instance_paths,

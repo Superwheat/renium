@@ -11176,6 +11176,52 @@ pub(crate) mod sync_tests {
     }
 
     #[test]
+    fn the_text_of_a_mapped_script_alone_writes_no_store() {
+        use crate::cli::ProjectSourceArgs;
+
+        let root = crate::tests::support::temp_dir("mapped-script-text");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let project = json!({
+            "schemaVersion": 1,
+            "tree": {"ReplicatedStorage": {"Shared": {"$path": "code/shared"}}},
+        });
+        write("renium.project.jsonc", &project.to_string());
+        write("src/ReplicatedStorage/Kit/Own.luau", "return 1\n");
+        write("code/shared/Part/Mapped.luau", "return 1\n");
+        let mut args = PushEditorChangesArgs::new(
+            ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            },
+            BridgeConnectionArgs::local(0.1),
+        );
+        let both = [
+            "src/ReplicatedStorage/Kit/Own.luau",
+            "code/shared/Part/Mapped.luau",
+        ];
+        args.changed_paths = both.map(|path| root.join(path)).to_vec();
+        let (made, _) = collect_project_editor_changes(&args).unwrap();
+        assert_eq!(made.settings_writes.len(), 2, "each store gets its script");
+        for write in made.settings_writes {
+            write.document.write_file(&write.path).unwrap();
+        }
+        write("code/shared/Part/Mapped.luau", "return 2\n");
+        for link_project_root in [None, Some(root.clone())] {
+            args.changed_paths = vec![root.join("code/shared/Part/Mapped.luau")];
+            args.link_project_root = link_project_root;
+            let (changes, _) = collect_project_editor_changes(&args).unwrap();
+            assert_eq!(changes.source_changes.len(), 1);
+            let stores = (changes.settings_writes.iter()).map(|write| &write.path);
+            assert_eq!(stores.collect::<Vec<_>>(), Vec::<&PathBuf>::new());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_named_mapped_folder_is_pushed_as_its_own_subtree() {
         use crate::cli::ProjectSourceArgs;
 

@@ -57,13 +57,13 @@ use crate::studio::bridge::{
 };
 use crate::studio::native::editor::{EditorBinaryExportFinishGuard, editor_binary_export_parts};
 use crate::system::LockRecover;
-use crate::system::listing::{Kind, standing_at};
 use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
     EXPORT_STAGE_PREFIX, OnDrop, create_unique_directory, exact_path_key, exchange,
     is_service_settings_file_name, read_file_if_present, resolve_existing_project_root,
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
+use crate::system::listing::{Kind, standing_at};
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
 pub(crate) const LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES: usize = 20_000;
@@ -2430,9 +2430,7 @@ fn own_entries<E>(
         let is_own = match kind(entry) {
             Kind::Link => true,
             Kind::File => !holds_instances(path) && !described(path),
-            Kind::Folder => {
-                (entries.peek()).is_none_or(|(next, _)| !next.starts_with(path))
-            }
+            Kind::Folder => (entries.peek()).is_none_or(|(next, _)| !next.starts_with(path)),
         };
         if is_own {
             let folders = path.ancestors().skip(1).map(Path::to_path_buf);
