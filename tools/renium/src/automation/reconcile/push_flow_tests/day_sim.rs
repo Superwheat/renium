@@ -795,6 +795,31 @@ impl<'a> Day<'a> {
         });
     }
 
+    fn dump(&self) -> Result<String> {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for script in self.scripts()? {
+            let text = fs::read_to_string(self.root.join(&script))?.replace("-- ", "").replace('\n', " ");
+            writeln!(out, "    F {} {text}", script.display())?;
+        }
+        for [store, _] in self.scopes.values() {
+            if !self.root.join(store).is_file() {
+                writeln!(out, "    no {}", store.display())?;
+                continue;
+            }
+            let document = SettingsBytecode::read_file(&self.root.join(store))?;
+            for row in 0..document.instances.len() {
+                let i = &document.instances[row];
+                writeln!(out, "    R {} {} {:?} {:?}", i.settings_id, names_down_to(&document, row).join("/"), i.properties.get("Value"), i.attributes)?;
+            }
+        }
+        let studio = self.studio.borrow();
+        for (id, node) in &studio.nodes {
+            writeln!(out, "    S {id} {} in {:?} {:?} {:?} {:?}", node.name, node.parent, node.value, node.attributes, node.source.as_deref().map(|s| s.replace("-- ", "").replace('\n', " ")))?;
+        }
+        Ok(out)
+    }
+
     fn files(&self) -> Result<ProjectSnapshot> {
         capture_snapshot(&self.root, &self.paths)
     }
@@ -1818,8 +1843,11 @@ impl<'a> Day<'a> {
             self.synced.insert(mark.clone());
             self.saved_own.remove(mark);
             self.saved_alone.remove(mark);
-            // A decision after the save brought it back.
-            self.saved_dropped.remove(mark);
+            // What a decision brought back after the save may come back once
+            // more where Studio opens that place.
+            if self.saved_dropped.contains(mark) {
+                self.revived.insert(mark.clone());
+            }
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
             }
@@ -2223,6 +2251,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
         let answer = day.command(log)?;
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
+        if std::env::var_os("RENIUM_SIM_DUMP").is_some() {
+            log.push(day.dump()?);
+        }
         day.check(&before, &answer)?;
         day.note_written_again()?;
     }

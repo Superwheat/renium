@@ -2494,7 +2494,9 @@ pub(super) fn with_ids_since(store: &[u8], other: &[u8]) -> Result<Option<Vec<u8
         });
         id.unwrap_or(&row.settings_id).clone()
     });
-    with_ids(&store.bytes, &ids.collect::<Vec<_>>()).map(Some)
+    let ids = ids.collect::<Vec<_>>();
+    let same = (rows.document.instances.iter().map(|row| &row.settings_id)).eq(&ids);
+    (!same).then(|| with_ids(&store.bytes, &ids)).transpose()
 }
 
 /// Puts back into the stores of `files` what those had at the `last` sync and
