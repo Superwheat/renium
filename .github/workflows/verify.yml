@@ -6,11 +6,13 @@ on:
     branches:
       - "**"
       - "!studio-patches"
-    # Nothing is built from the root readme, the images it shows or the website.
+    # Nothing is built from the root readme, the images it shows, the website or
+    # the published benchmarks.
     paths-ignore:
       - README.md
       - .github/assets/**
       - docs/**
+      - benchmarks/**
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -68,7 +70,7 @@ jobs:
     # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
     # requests, manual runs and the nightly schedule.
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       # The Mac keeps its target directory between runs; the checkout must not
       # clean it away.
@@ -104,21 +106,6 @@ jobs:
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
-      # Every run above takes the simulations through the same few seeds. The
-      # nightly run takes seeds no run before it had, so the search goes on
-      # between changes; a failure prints the seed that replays it.
-      - name: Run the simulations on new seeds
-        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && matrix.os == 'ubuntu-latest'
-        env:
-          RENIUM_SIM_FIRST: ${{ github.run_number }}000000
-        run: |
-          RENIUM_SIM_SEEDS=4000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- reconcile::sim
-          RENIUM_SIM_SEEDS=150 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- editor::stage_sim
-          RENIUM_SIM_SEEDS=1000 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim::store_documents_keep_the_codec_laws
-          RENIUM_SIM_SEEDS=100 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- settings::codec_sim::parallel_codec_keeps_serial_bytes_and_documents
-          RENIUM_SIM_SEEDS=120 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
-          RENIUM_SIM_SEEDS=100 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- project::view_sim::views_by_rows_print_what_the_whole_document_prints
-
       - name: Run plugin SDK tests
         run: cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
 
@@ -130,6 +117,24 @@ jobs:
 
       - name: Test the report store Worker
         run: node --test tools/renium-reports/test/*.test.mjs
+
+      # Every run above takes the simulations through the same few seeds. The
+      # nightly run takes seeds no run before it had, so the search goes on
+      # between changes; a failure prints the seed that replays it.
+      - name: Run the simulations on new seeds
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && matrix.os == 'ubuntu-latest'
+        env:
+          RENIUM_SIM_FIRST: ${{ github.run_number }}000000
+        run: |
+          failed=0
+          sims() { RENIUM_SIM_SEEDS=$1 cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml -- "$2" || failed=1; }
+          sims 4000 reconcile::sim
+          sims 150 editor::stage_sim
+          sims 1000 settings::codec_sim::store_documents_keep_the_codec_laws
+          sims 100 settings::codec_sim::parallel_codec_keeps_serial_bytes_and_documents
+          sims 120 tests::offline::row_edits_sim::query_edits_of_stores_in_blocks_match_whole_documents
+          sims 100 project::view_sim::views_by_rows_print_what_the_whole_document_prints
+          exit $failed
 
   windows-build:
     name: Build for Windows (${{ matrix.target }})
