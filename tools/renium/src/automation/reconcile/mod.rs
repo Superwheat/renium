@@ -58,7 +58,7 @@ use crate::snapshot::export::{
     ExportProjectStage, PublishEntryState, PullGuard, SyncedFiles, capture_exported_services,
     export_snapshots_with_warm_bridge, publish_digest,
 };
-use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
+use crate::snapshot::refs::{InstanceNames, remap_record_reference_ids, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
     OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,

@@ -170,6 +170,7 @@ fn merged_additions(
     let merged = merge_reconciliation_settings_documents(
         Path::new("instances/Workspace.renium"),
         [&store(Vec::new()), &store(editor), &store(studio)],
+        &Default::default(),
         &mut conflicts,
         &HashSet::new(),
         &HashSet::new(),
