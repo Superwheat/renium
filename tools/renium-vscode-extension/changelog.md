@@ -15,6 +15,7 @@
 - **Edits of instances in big places.** In a place of 222,000 instances on Linux, renaming, moving, or removing an instance and the `rbx ps` after it together take 0.9–1.2 s (was 1.3–1.7 s). In a project that was never pulled, undoing a move, copy, or removal there takes 3–5 s (was 11–13 s).
 - **First `rbx rm` in a big project.** With 2,000 folders it takes 0.4 s (was 2.6 s).
 - **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s). With Live Sync, a new folder of 2,000 scripts is in Studio after about 2.5 s, and 2,000 scripts edited at once are there after about 2.3 s.
+- **Pushes of a very large number of new instances.** They are about a quarter faster and need about a third less memory: 603,000 new parts take about 45 s (was 60 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Fast pulls after moving welded parts or a whole model.** `rbx pl` reads what moved along with them instead of the whole service. In a place of 211,000 instances on Linux it takes 1.1 s (was 4.1 s).
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
