@@ -48,6 +48,7 @@ impl Event {
 enum End {
     Command(&'static str, Event),
     StudioClosed,
+    NeverReady,
 }
 
 struct Session {
@@ -127,6 +128,13 @@ pub(super) fn ended(edit_runtime_id: &str, restarts: bool) {
     }
 }
 
+/// Notes that the session that began last was given up while it started.
+pub(super) fn failed(edit_runtime_id: &str) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.ended = Some(End::NeverReady);
+    }
+}
+
 /// Notes that a window is closed on request, which stops the Play in it.
 pub(crate) fn closed(edit_runtime_id: &str) {
     let runs = |session: &Session| session.ended.is_none();
@@ -141,6 +149,7 @@ impl Session {
         Some(match self.ended.as_ref()? {
             End::Command(how, event) => format!("Play was {how} {}", event.told()),
             End::StudioClosed => format!("The Play started {} {STUDIO_CLOSED}", self.began.told()),
+            End::NeverReady => format!("The Play started {} never got ready", self.began.told()),
         })
     }
 

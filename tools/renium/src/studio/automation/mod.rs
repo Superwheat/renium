@@ -4720,17 +4720,20 @@ fn start_attempt(
     });
     #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
+    let note = || {
+        let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
+        sessions::began(
+            requested,
+            studio.unwrap_or_default(),
+            &launch.edit_runtime_id,
+            plan,
+            saves,
+            launch.net,
+        );
+    };
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
-            let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
-            sessions::began(
-                requested,
-                studio.unwrap_or_default(),
-                &launch.edit_runtime_id,
-                plan,
-                saves,
-                launch.net,
-            );
+            note();
             #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
@@ -4763,6 +4766,8 @@ fn start_attempt(
         Err(error) => {
             if !format!("{error:#}").contains("A different Renium test session is already active") {
                 cancel_test_launch_best_effort(bridge, launch, wait);
+                note();
+                sessions::failed(&launch.edit_runtime_id);
             }
             Err(error)
         }
@@ -9372,6 +9377,38 @@ mod play_state_tests {
             let outcome = launch_status_outcome(&ended, &launch, plan, true, true);
             assert_eq!(matches!(outcome, Ok(None)), goes_on, "{nonce}");
         }
+    }
+
+    #[test]
+    fn a_failed_start_is_told_of_instead_of_the_stop_before_it() {
+        let window = "fails";
+        let bridge = fixture();
+        let looks = AtomicUsize::new(0);
+        data_model(&bridge, edit_info(window, 20), move |request| {
+            let starts = usize::from(request["start"] == true);
+            let seen = looks.load(Ordering::Relaxed);
+            looks.store(if seen == 0 { starts } else { seen + 1 }, Ordering::Relaxed);
+            let goes_on = starts == 1 || seen == 1;
+            json!({ "ok": true, "launchNonce": goes_on.then_some("late"), "engineStarted": goes_on, "running": false })
+        });
+        let saves = Saves {
+            mode: SavesMode::Real,
+            block_http: false,
+        };
+        sessions::began(Instant::now(), 0, window, PlayLaunchPlan::Run, saves, None);
+        sessions::ended(window, false);
+        let launch = TestLaunch {
+            nonce: "late".into(),
+            edit_runtime_id: window.into(),
+            net: None,
+        };
+        let error = start_fixture_launch(&bridge, &launch, &thread::sleep).unwrap_err();
+        assert!(
+            error.to_string().contains("ended while it was starting"),
+            "{error}"
+        );
+        let told = sessions::how_it_ended(&bridge, window).unwrap();
+        assert!(told.ends_with("never got ready"), "{told}");
     }
 
     #[test]
