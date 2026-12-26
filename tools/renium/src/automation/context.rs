@@ -87,13 +87,16 @@ fn ambiguous_studios(candidates: &[Value]) -> Failure {
                 _ => name.to_string(),
             }
         })
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    let choose = if names.windows(2).all(|pair| pair[0] == pair[1]) {
+        "`rbx so <file|placeId>` takes one of them for the commands that follow"
+    } else {
+        "Pass --place <placeId|window name> before the command (or set RENIUM_PLACE); --runtime-id does not choose"
+    };
+    let names = names.join(", ");
     Failure::new(
         "ambiguous_place",
-        format!(
-            "More than one Studio runtime matches this project: {names}. Pass --place <placeId|window name> before the command (or set RENIUM_PLACE); --runtime-id does not choose"
-        ),
+        format!("More than one Studio runtime matches this project: {names}. {choose}"),
         false,
         "studios",
     )
@@ -297,6 +300,33 @@ fn prefer_project_local_file(
         .into_iter()
         .find(|found| !found.is_empty())
         .unwrap_or_default()
+}
+
+/// Drops the other Studios on the place that the project opened, as long as the
+/// one that it opened there has it open: a person can open the place as well.
+fn stay_in_opened_studio(
+    bridge: &BridgeServer,
+    root: &Path,
+    candidates: &mut Vec<Value>,
+    known: bool,
+) {
+    let Some((place, pid)) = super::opened_studio(root).filter(|_| !candidates.is_empty()) else {
+        return;
+    };
+    let is_another = |entry: &Value| {
+        entry["pid"]
+            .as_u64()
+            .is_some_and(|other| other != u64::from(pid))
+            && client_matches_saved_target(bridge, entry, &place, known)
+    };
+    if candidates.iter().any(is_another)
+        && (candidates.iter().any(|entry| entry["pid"] == pid)
+            || workflows::place_windows(Some(&place), root, "", &bridge.list_bridge_clients())
+                .0
+                .contains(&pid))
+    {
+        candidates.retain(|entry| !is_another(entry));
+    }
 }
 
 pub(super) fn studio_candidates_from(clients: &[Value], selector: &str) -> Vec<Value> {
@@ -818,6 +848,9 @@ fn bind_with(
         {
             candidates.retain(|entry| client_matches_saved_target(bridge, entry, target, known));
         }
+        if let (Some(bridge), None) = (bridge, &requested_runtime) {
+            stay_in_opened_studio(bridge, &project_root, &mut candidates, known);
+        }
         // Older sessions may predate the persisted `rbx so` target. An OS-reported
         // absolute document path in this root still identifies its local project.
         if (candidates.len() > 1 || !names_place) && requested_runtime.is_none() {
@@ -1033,9 +1066,10 @@ fn own_project_candidates(
 ) -> std::result::Result<Vec<Value>, Failure> {
     by_known_windows(|known| {
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
+        let root = canonical_path(Path::new(&context.root))
+            .unwrap_or_else(|_| PathBuf::from(&context.root));
+        stay_in_opened_studio(bridge, &root, &mut candidates, known);
         if candidates.len() > 1 || context.selector.is_empty() {
-            let root = canonical_path(Path::new(&context.root))
-                .unwrap_or_else(|_| PathBuf::from(&context.root));
             candidates = prefer_project_local_file(
                 candidates,
                 &root,

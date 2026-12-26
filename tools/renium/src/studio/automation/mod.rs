@@ -3927,10 +3927,10 @@ fn attach_play_readiness(
         PLAYERS_READY_TIMEOUT
     };
     let started = Instant::now();
-    let caller_left = || {
-        bridge
-            .active_request_lease()
-            .is_some_and(|lease| lease.is_cancelled())
+    let given_up = || {
+        let lease = bridge.active_request_lease();
+        lease.is_some_and(|lease| lease.is_cancelled())
+            || sessions::over(bridge, edit_runtime_id).is_some()
     };
     let server = loop {
         let server = studio_play_clients(bridge, edit_runtime_id)
@@ -3941,7 +3941,7 @@ fn attach_play_readiness(
             .unwrap_or_default();
         if (server.running && server.names.len() + server.left.len() >= needed)
             || started.elapsed() >= limit
-            || caller_left()
+            || given_up()
         {
             break server;
         }
@@ -3965,7 +3965,10 @@ fn attach_play_readiness(
             unusable_player(bridge, edit_runtime_id, server.spawns, args.cover_seconds)
         };
         while let Some((reason, limit)) = unready() {
-            if joined_at.elapsed() >= limit || caller_left() {
+            if given_up() {
+                break;
+            }
+            if joined_at.elapsed() >= limit {
                 result["notReady"] = json!(format!(
                     "after {} s {reason}",
                     joined_at.elapsed().as_secs()
@@ -3976,6 +3979,10 @@ fn attach_play_readiness(
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
     } else if running && !server.left.is_empty() {
+        let left = Instant::now();
+        while left.elapsed() < PLAY_END && sessions::over(bridge, edit_runtime_id).is_none() {
+            wait(PLAY_POLL);
+        }
         result["readyError"] = json!(format!(
             "{} joined and left again; the console says why (a kick)",
             server.left.join(", ")
@@ -4475,6 +4482,13 @@ fn start_play_with_retries(
             }
         }
         attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+        if let Some(ended) = sessions::over(bridge, &edit_runtime_id) {
+            if result["alreadyRunning"] == true {
+                continue;
+            }
+            result["readyError"] = json!(ended);
+            result["clients"] = json!([]);
+        }
         if let Some(net) = args.net {
             result["net"] = json!(net);
         }
@@ -4734,6 +4748,14 @@ impl LaunchWatch {
         }
     }
 
+    /// Whether the window of the test's server runs.
+    fn serves(&self) -> bool {
+        let mut windows = self.windows.iter();
+        windows.any(|(pid, role)| {
+            *role == BRIDGE_ROLE_PLAY_SERVER && crate::daemon::is_process_alive(*pid)
+        })
+    }
+
     fn check_edit(&self) -> Result<()> {
         match self
             .edit_pid
@@ -4838,7 +4860,7 @@ fn launch_status_outcome(
     launch: &TestLaunch,
     plan: PlayLaunchPlan,
     begun: bool,
-    has_windows: bool,
+    serves: bool,
 ) -> Result<Option<LaunchOutcome>> {
     ensure_plugin_api_ok(status)?;
     if let Some(error) = status
@@ -4856,14 +4878,21 @@ fn launch_status_outcome(
             plan.session_kind()
         );
     }
+    let value = sessions::end_test_value(status);
     match status["launchNonce"].as_str() {
         Some(nonce) if nonce == launch.nonce => Ok(None),
         Some(_) => bail!(
             "Studio switched to a different {} session while starting",
             plan.session_kind()
         ),
-        // Its windows tell whether it ended or a test of another Studio did.
-        None if has_windows && status["endedLaunchNonce"] == launch.nonce => Ok(None),
+        // Its server tells whether it ended or a test of another Studio did.
+        None if serves && status["endedLaunchNonce"] == launch.nonce => Ok(None),
+        None if begun && status["executing"] == true => Ok(None),
+        None if value.is_some() => bail!(
+            "The {} session ended by itself while it was starting: `EndTest` was called with {}",
+            plan.session_kind(),
+            value.unwrap_or_default()
+        ),
         None if begun => bail!(
             "The {} session ended while it was starting. Run the command again{}.",
             plan.session_kind(),
@@ -4985,13 +5014,15 @@ fn launch_play_session(
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
         let last_status = match &status {
             Ok(status) => {
-                let has_windows = !watch.windows.is_empty();
-                match launch_status_outcome(status, launch, plan, watch.begun, has_windows) {
+                let serves = watch.serves();
+                match launch_status_outcome(status, launch, plan, watch.begun, serves) {
                     Ok(None) => {}
                     Ok(Some(outcome)) => return Ok(outcome),
                     Err(error) => {
                         // Studio ends a test once one of its windows crashed.
-                        watch.look()?;
+                        if sessions::end_test_value(status).is_none() {
+                            watch.look()?;
+                        }
                         return Err(error);
                     }
                 }
@@ -8323,6 +8354,28 @@ fn studio_play_status_for_runtime(
     Ok(status)
 }
 
+/// How long the players of a test that ends are gone before its server, and
+/// that before its Edit window knows.
+const PLAY_END: Duration = Duration::from_secs(1);
+
+/// What the Edit window tells of its last test once that has ended.
+fn ended_play_status(bridge: &BridgeServer, runtime_id: &str) -> Option<Value> {
+    let gone = Instant::now();
+    loop {
+        let status = studio_play_status_for_runtime(bridge, runtime_id, PLAY_POLL_LIMIT).ok()?;
+        if play_status_is_stopped(&status) {
+            return Some(status);
+        }
+        if status["starting"] == true
+            || gone.elapsed() >= PLAY_END
+            || sessions::has_server(bridge, runtime_id)
+        {
+            return None;
+        }
+        thread::sleep(PLAY_POLL);
+    }
+}
+
 /// Waits until Studio has ended the previous test. Returns the status of a
 /// session that is still active instead.
 fn wait_for_studio_play_ready(
@@ -9009,6 +9062,50 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_test_that_ended_by_itself_is_told_with_its_value_and_not_waited_for() {
+        let told = |last: Value| {
+            let bridge = fixture();
+            data_model(
+                &bridge,
+                edit_info("ends-itself", 20),
+                move |_| json!({ "ok": true, "running": false, "lastResult": last }),
+            );
+            let saves = Saves {
+                mode: SavesMode::Real,
+                block_http: false,
+            };
+            let plan = PlayLaunchPlan::Play;
+            sessions::began(Instant::now(), 0, "ends-itself", plan, saves, None);
+            let mut result = json!({ "mode": "play" });
+            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]);
+            let window = "ends-itself";
+            attach_play_readiness(
+                &bridge,
+                window,
+                plan,
+                &args.unwrap(),
+                &|_| panic!("it waited"),
+                &mut result,
+            );
+            let ended = sessions::over(&bridge, window).unwrap();
+            let _bound = crate::studio::bridge::bind_request_edit_runtime(window);
+            assert_eq!(
+                bridge.no_client(&[], Some("1")),
+                format!("{ended}. `rbx play -s` starts one")
+            );
+            ended.split_once(" by `rbx ` ").unwrap().1.to_string()
+        };
+        assert_eq!(
+            told(json!(3)),
+            "ended by itself: `EndTest` was called with 3"
+        );
+        assert_eq!(
+            told(json!({ "_type": "Nil" })),
+            "was ended in Studio, not by `EndTest`"
+        );
+    }
+
+    #[test]
     fn a_start_studio_returned_from_is_requested_again_and_an_ended_one_is_not() {
         let launch = TestLaunch {
             nonce: "launch".into(),
@@ -9026,7 +9123,16 @@ mod play_state_tests {
             outcome(json!({ "ok": true, "executing": false }), false),
             Ok(Some(LaunchOutcome::Ignored(_)))
         ));
+        assert!(matches!(
+            outcome(json!({ "ok": true, "executing": true }), true),
+            Ok(None)
+        ));
         assert!(outcome(json!({ "ok": true, "executing": false }), true).is_err());
+        let ended = outcome(json!({ "ok": true, "lastResult": "3 passed" }), false);
+        assert_eq!(
+            ended.err().unwrap().to_string(),
+            "The play session ended by itself while it was starting: `EndTest` was called with \"3 passed\""
+        );
         for (nonce, goes_on) in [("launch", true), ("an earlier one", false)] {
             let ended = json!({ "ok": true, "endedLaunchNonce": nonce });
             let plan = PlayLaunchPlan::Multi(2);

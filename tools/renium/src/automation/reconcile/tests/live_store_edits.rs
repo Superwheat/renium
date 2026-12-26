@@ -130,11 +130,6 @@ fn same_change(
             let mut expected = held.clone();
             if unread(read) {
                 expected = held.bare();
-                if let Some(unique_id) = held.properties.get("UniqueId") {
-                    expected
-                        .properties
-                        .insert("UniqueId".into(), unique_id.clone());
-                }
                 stand_unchanged(&mut expected.properties);
             }
             if *read != expected {
@@ -257,6 +252,12 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
     };
     let mut now = before.clone();
     edit(seed, &mut rng, &mut now);
+    // `rbx bs` leaves one spelling of the property it sets.
+    for instance in &mut now.instances {
+        if instance.properties.contains_key("Size") {
+            instance.properties.remove("size");
+        }
+    }
     // A file that states no camera of the viewport takes the earlier one.
     if rng.below(6) == 0 {
         now.instances[0].properties.remove("CurrentCamera");

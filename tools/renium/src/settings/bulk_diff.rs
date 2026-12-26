@@ -192,24 +192,33 @@ pub(crate) fn hold_trees_of(rows: usize) {
 }
 
 impl HeldTree {
+    fn key(store: &BlockStore<'_>) -> TreeKey {
+        (store.rows, store.structure.decoded, store.structure.digest)
+    }
+
+    /// The tree of `store`, where it is held.
+    fn held(store: &BlockStore<'_>) -> Option<Arc<Self>> {
+        let key = Self::key(store);
+        let mut held = HELD_TREES.lock_recover();
+        let at = held.iter().position(|tree| tree.key == key)?;
+        let tree = held.remove(at);
+        held.push(Arc::clone(&tree));
+        Some(tree)
+    }
+
     fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
         // Those that somebody still works with.
         static IN_USE: Mutex<Vec<(TreeKey, Weak<SettingsBytecode>)>> = Mutex::new(Vec::new());
         let in_use = || IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (store.rows, store.structure.decoded, store.structure.digest);
-        {
-            let mut held = HELD_TREES.lock_recover();
-            if let Some(at) = held.iter().position(|tree| tree.key == key) {
-                let tree = held.remove(at);
-                held.push(Arc::clone(&tree));
-                return Ok(tree);
-            }
+        if let Some(tree) = Self::held(store) {
+            return Ok(tree);
         }
+        let key = Self::key(store);
         let known = in_use().iter().find(|(of, _)| *of == key).cloned();
         let structure = match known.and_then(|(_, structure)| structure.upgrade()) {
             Some(structure) => structure,
             None => {
-                let structure = Arc::new(store.structure()?);
+                let structure = Arc::new(store.structure_of(store.structure_frame()?)?);
                 let mut in_use = in_use();
                 in_use.retain(|(_, structure)| structure.strong_count() > 0);
                 in_use.push((key, Arc::downgrade(&structure)));
@@ -234,6 +243,14 @@ impl HeldTree {
 }
 
 impl BlockStore<'_> {
+    /// Every instance with its id, name, class and parent, and no values.
+    pub(crate) fn structure(&self) -> Result<SettingsBytecode> {
+        match HeldTree::held(self) {
+            Some(tree) => Ok(tree.structure.bare()),
+            None => self.structure_of(self.structure_frame()?),
+        }
+    }
+
     /// `structure`, held for the next store that holds the same instances.
     pub(crate) fn held_structure(&self) -> Result<Arc<SettingsBytecode>> {
         Ok(Arc::clone(&HeldTree::of(self)?.structure))

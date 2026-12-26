@@ -8,7 +8,7 @@
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
 - **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
-- **Live Sync in big places.** `rbx lon` goes on from the last sync, and a change made in Studio is read alone instead of with its whole service. In a place of 211,000 instances on Linux, starting after 40 parts were changed in Studio takes 0.9 s (was 10.3 s), and a value changed in Studio is in the files after 0.8 s (was 3.9–4.6 s).
+- **Live Sync in big places.** `rbx lon` goes on from the last sync, and a change made in Studio is read alone instead of with its whole service. In a place of 211,000 instances on Linux, starting after 40 parts were changed in Studio takes 0.9 s (was 10.3 s), and a value changed in Studio is in the files after 0.8 s (was 3.9–4.6 s). Twenty values changed in the files during Live Sync are settled in Studio after 0.5–0.7 s (was 1.5–1.7 s), and starting after new instances or scripts on both sides takes about 5 s (was 7–8 s).
 - **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
@@ -25,6 +25,8 @@
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
 - **Working right after Studio opened.** On Windows and Linux, `rbx ps` and `rbx pl` no longer fail with "0 exact service roots" or "has 0 matches" until Studio is closed, which could happen when Renium looked at a place that was still loading.
 - **Choosing one of several open places by name.** `--place game` no longer means every open place file in a folder called `game`, which ended with "More than one Studio runtime matches", and the alias of a place that is not published also finds it when its file has another name. In a project with several places, a place file that was opened for one of them names that place. `rbx sx --pid PID` needs no `--place` there.
+- **The same place open in two Studios.** Commands stay in the Studio that `rbx so` opened when somebody opens the same place in another one too. Before, every command then failed with "More than one Studio runtime matches".
+- **Tests that end themselves.** When a game ends its test with `EndTest`, `rbx play -s`, `rbx test`, and the commands after them say at once that it ended and with which value. They waited 8 to 90 seconds before and then said that no Play session was running or that it never started.
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.

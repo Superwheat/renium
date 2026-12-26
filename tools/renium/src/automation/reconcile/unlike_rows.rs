@@ -64,7 +64,7 @@ pub(super) fn unlike_rows(
         Some(SnapshotEntry::File(aligned)) => aligned,
         _ => studio,
     };
-    let mut studio_in_place = in_place(studio);
+    let mut studio_told = in_place(studio) || pair_off(base, studio);
     if ![base, files, studio]
         .iter()
         .all(|bytes| is_block_store(bytes))
@@ -78,7 +78,7 @@ pub(super) fn unlike_rows(
     let (studio, files, mut rows) = loop {
         let (studio, files) = rayon::join(
             || match paired {
-                _ if studio_in_place => Ok(Some(studio.to_vec())),
+                _ if studio_told => Ok(Some(studio.to_vec())),
                 Some(change) => with_ids(studio, &ids_of(&change.previous)).map(Some),
                 None => under_ids_of(base, studio),
             },
@@ -91,17 +91,18 @@ pub(super) fn unlike_rows(
             return Ok(None);
         };
         let Some(rows) = rows_beside(base, &studio, &files)? else {
+            if std::mem::take(&mut studio_told) {
+                continue;
+            }
             return Ok(None);
         };
-        // With the UniqueIds at their places as well, the ids stand.
-        let [base_ids, studio_ids, files_ids] = rows.sides.each_ref().map(|side| &side.unique_ids);
-        if files_in_place && files_ids != base_ids {
+        if files_in_place && rows.sides[2].unique_ids != rows.sides[0].unique_ids {
             return Ok(None);
         }
-        if !studio_in_place || studio_ids == base_ids {
+        if !studio_told || ids_stand(&rows) {
             break (studio, files, rows);
         }
-        studio_in_place = false;
+        studio_told = false;
     };
     leave_other_spellings(&mut rows, base, &studio)?;
     read_what_places_them(&mut rows);
@@ -258,6 +259,52 @@ fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
     let ((base, base_ids), (copy, copy_ids)) = (base?, copy?);
     let told = settings_ids_told_alone_with_unique_ids(&base, &copy, &base_ids, &copy_ids);
     Ok(told.map(|(ids, _)| ids))
+}
+
+/// Whether one of two copies of a store holds no id the other lacks.
+fn pair_off(one: &[u8], other: &[u8]) -> bool {
+    let structure = |store| SettingsBytecode::held_structure(store).ok();
+    let Some((one, other)) = structure(one).zip(structure(other)) else {
+        return false;
+    };
+    fn ids(store: &SettingsBytecode) -> AHashSet<&str> {
+        let ids = store.instances.iter();
+        ids.map(|instance| instance.settings_id.as_str()).collect()
+    }
+    let (one, other) = rayon::join(|| ids(&one), || ids(&other));
+    one.is_subset(&other) || other.is_subset(&one)
+}
+
+/// Whether `merged`, which a merge made of `files`, holds each of their
+/// instances under its id there.
+pub(super) fn keeps_ids(files: Option<&SnapshotEntry>, merged: Option<&SnapshotEntry>) -> bool {
+    match (files, merged) {
+        (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(merged))) => {
+            pair_off(files, merged)
+        }
+        _ => false,
+    }
+}
+
+/// Whether each instance Studio's copy holds under an id of the last sync is
+/// the one that had it, by its UniqueId, or without one by its place.
+fn ids_stand(rows: &RowsBeside) -> bool {
+    let ([base, studio, _], in_base) = (&rows.sides, &rows.in_base[1]);
+    let stands = |(row, at): (usize, &Option<usize>)| {
+        let Some(at) = *at else {
+            return true;
+        };
+        let (was, now) = (
+            &base.structure.instances[at],
+            &studio.structure.instances[row],
+        );
+        base.unique_ids[at] == studio.unique_ids[row]
+            && was.class_name == now.class_name
+            && (base.unique_ids[at] != [0; 16]
+                || was.name == now.name
+                    && was.parent_index == now.parent_index.and_then(|parent| in_base[parent]))
+    };
+    in_base.par_iter().enumerate().all(stands)
 }
 
 pub(super) fn ids_of(document: &SettingsBytecode) -> Vec<String> {

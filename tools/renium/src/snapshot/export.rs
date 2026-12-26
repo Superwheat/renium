@@ -909,6 +909,11 @@ impl ExportProjectStage {
         apply_snapshot_paths(&self.project_root, &self.placed, stores)
     }
 
+    /// The stores at `paths` in the stage know the ids of the files' too.
+    pub(crate) fn note_placed<'a>(&mut self, paths: impl Iterator<Item = &'a PathBuf>) {
+        self.placed.extend(paths.cloned());
+    }
+
     /// Publishes these project paths too, which hold `current` now.
     pub(crate) fn publish_beside(
         &mut self,

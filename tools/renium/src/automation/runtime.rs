@@ -1383,6 +1383,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             closed.push(automation::OpenStudio {
                 target: studio.target,
                 studio: kind,
+                pid: None,
             });
         }
     }
@@ -1483,6 +1484,7 @@ fn close_studio_by_pid(
         let open = automation::OpenStudio {
             target: studio.target.clone(),
             studio: Kind::of(studio.pid),
+            pid: None,
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
@@ -1562,6 +1564,7 @@ fn close_studio(
     let open = automation::OpenStudio {
         target: studio.target.clone(),
         studio: Kind::of(pid),
+        pid: None,
     };
     state.remember_studio(context, open);
     state.clear_studio_launch(context);
@@ -1865,10 +1868,7 @@ fn open_studio_with(
     });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
-        let open = automation::OpenStudio {
-            target: target.clone(),
-            studio: Kind::that_opened(&result),
-        };
+        let open = automation::OpenStudio::that_opened(target.clone(), &result);
         state.remember_studio(context, open);
     }
     if let (false, "given", Some(game), Some(place)) =
@@ -1953,45 +1953,45 @@ fn reuse_or_launch(
     kind: Kind,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
+    let opened = automation::opened_studio(Path::new(&context.root))
+        .filter(|(place, _)| crate::studio::headless::same_place(place, &target))
+        .map(|(_, pid)| pid);
     // One that was just killed counts as connected until its memory is gone.
-    if let Some(studio) = (connected.iter())
-        .find(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+    let mut open = (connected.iter())
+        .filter(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+        .map(|studio| (studio.pid, target.clone()))
+        .collect::<Vec<_>>();
+    if let Some(target_file) = target.file.as_deref()
+        && !open.iter().any(|(pid, _)| Some(*pid) == opened)
     {
-        return Ok(json!({
-            "ok": true,
-            "alreadyOpen": true,
-            "pid": studio.pid,
-            "runtimeId": studio.runtime_id,
-            "target": target,
-        }));
-    }
-    if let Some(target_file) = target.file.as_deref() {
         let target_file =
             fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
         // Only Edit windows have a place open: the server and clients of an
         // orphaned test show the same file and must not pass for it.
-        if let Some((pid, file)) = crate::studio::automation::test_processes::edit_window_pids(
+        let windows = crate::studio::automation::test_processes::edit_window_pids(
             &crate::studio::automation::test_processes::studio_process_table(),
-        )
-        .into_iter()
-        .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
-        .find(|(_, file)| fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file)
-        {
-            let mut result = json!({
-                "ok": true,
-                "alreadyOpen": true,
-                "pid": pid,
-                "target": automation::StudioReopenTarget {
-                    file: Some(file),
-                    game_id: None,
-                    place_id: None,
-                },
-            });
-            if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
-                result["runtimeId"] = json!(studio.runtime_id);
-            }
-            return Ok(result);
+        );
+        open.extend(
+            (windows.into_iter())
+                .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
+                .filter(|(_, file)| {
+                    fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file
+                })
+                .map(|(pid, file)| (pid, workflows::file_target(&file))),
+        );
+    }
+    let is_other = |(pid, _): &(u32, _)| (Some(*pid) != opened, Kind::of(*pid) != kind);
+    if let Some((pid, target)) = open.into_iter().min_by_key(is_other) {
+        let mut result = json!({
+            "ok": true,
+            "alreadyOpen": true,
+            "pid": pid,
+            "target": target,
+        });
+        if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
+            result["runtimeId"] = json!(studio.runtime_id);
         }
+        return Ok(result);
     }
     if let Some(result) = state.recent_studio_launch(context, &target) {
         return Ok(result);
@@ -5969,7 +5969,7 @@ fn execute_gated(
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
     if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
         && !bridge.is_connected(runtime_id)
-        && let Some(ended) = sessions::how_it_ended(owner)
+        && let Some(ended) = sessions::how_it_ended(bridge, owner)
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
@@ -6232,7 +6232,7 @@ pub(crate) fn wait_for_play_target(
         }
     }
     let owner = request_edit_runtime();
-    let ended = owner.as_deref().and_then(sessions::how_it_ended);
+    let ended = owner.and_then(|owner| sessions::how_it_ended(bridge, &owner));
     let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
     bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")
 }
@@ -6771,6 +6771,58 @@ mod tests {
     }
 
     #[test]
+    fn commands_stay_in_the_studio_the_project_opened_when_a_person_opens_the_place_too() {
+        use crate::project::workflows::{StudioWindow, TEST_STUDIO_WINDOWS};
+        use crate::studio::bridge::routing_tests::{connect, connect_from, edit_info, fixture};
+        fn window_on(place: i64) -> Vec<StudioWindow> {
+            let line = format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            vec![(std::process::id(), line, Some(now))]
+        }
+        let root = reopen_project("person-opens-too", Some("published:10:5"));
+        let bridge = fixture();
+        let state = automation::State::default();
+        let bound = || {
+            let bound = try_bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+            bound.map(|context| context.runtime_id)
+        };
+        let runtime = |name: &str| Ok(Some(name.to_string()));
+        let mut persons = crate::tests::support::sleeper();
+        let _person = connect_from(persons.id(), &bridge, 0, edit_info("person", 5));
+        assert_eq!(bound(), runtime("person"));
+        let opened = |pid| {
+            let open = automation::OpenStudio {
+                target: published(10, 5),
+                studio: Kind::Headless,
+                pid,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+        };
+        opened(Some(std::process::id()));
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(5)));
+        assert_eq!(bound(), Ok(None), "its own is not connected yet");
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(6)));
+        assert_eq!(bound(), runtime("person"), "its own shows another place");
+        TEST_STUDIO_WINDOWS.set(None);
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        assert_eq!(bound(), runtime("own"));
+        let (_, answer) = ro((&state, &bridge), &root, (None, false), None);
+        assert_eq!(answer["runtimeId"], "own");
+        opened(None);
+        let several = bound().unwrap_err();
+        assert!(
+            several.ends_with(
+                "`rbx so <file|placeId>` takes one of them for the commands that follow"
+            )
+        );
+        ro((&state, &bridge), &root, (None, false), Some("10:5"));
+        assert!(matches!(bound(), Ok(Some(_))));
+        persons.kill().unwrap();
+        persons.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("given-pinned-place", Some("published:10:5"));
@@ -6859,6 +6911,7 @@ mod tests {
             let open = automation::OpenStudio {
                 target: last,
                 studio: Kind::Headless,
+                pid: None,
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
             let state = automation::State::default();
@@ -6867,6 +6920,7 @@ mod tests {
             let unsaved = automation::OpenStudio {
                 target: serde_json::from_value(json!({})).unwrap(),
                 studio: Kind::Usual,
+                pid: None,
             };
             let before = state.studio_target(&context);
             state.remember_studio(&context, unsaved);
