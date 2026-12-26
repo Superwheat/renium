@@ -1241,7 +1241,7 @@ local function resolveInstance(
 	end
 	if type(pathSegments) == "table" and ctx.resolveStagedPath ~= nil then
 		local staged = matchingChangeInstance(
-			ctx.resolveStagedPath(pathSegments, change.pathOrdinals),
+			ctx.resolveStagedPath(pathSegments, change.pathOrdinals, ctx.resolveChildIndex),
 			change,
 			allowClassMismatch
 		)
@@ -1568,7 +1568,7 @@ end
 
 local function assertChangeInstanceInService(instance, service, change, ctx)
 	local staged = if ctx.resolveStagedPath ~= nil
-		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals)
+		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals, ctx.resolveChildIndex)
 		else nil
 	if staged ~= instance then
 		assertInstanceInService(instance, service)
@@ -1594,7 +1594,7 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		then tostring(raw.pathSegments[1])
 		else serviceName
 	if ctx ~= nil and ctx.resolveStagedPath ~= nil and hasPath then
-		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals)
+		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals, ctx.resolveChildIndex)
 		if staged ~= nil then
 			return staged
 		end
@@ -10561,13 +10561,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				group.outgoingRootSet[instance] = true
 				group.outgoingRootPaths[instance] = { pathSegments = segments, pathOrdinals = ordinals }
 			end
-			local function resolveStagedPath(segments, ordinals)
+			local function resolveStagedPath(segments, ordinals, childIndex)
 				local bound = native.boundPaths[pathCacheKey(segments, ordinals)]
 				if bound ~= nil then return bound end
 				for _, group in ipairs(prepared) do
 					if pathKey(segments) == pathKey(group.targetPath) then return group.target end
 				end
-				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {})
+				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {}, childIndex)
 			end
 			local replacements = ReferenceOverlay.lazyReplacements(prepared, resolveStagedPath)
 			for instance in pairs(native.containers) do
