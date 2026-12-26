@@ -6471,6 +6471,62 @@ mod publication_tests {
     }
 
     #[test]
+    fn a_pull_with_conflicts_remembers_two_scripts_of_one_id() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        fs::remove_file(fixture.root.join(SOURCE))?;
+        let project = fixture.root.join("renium.project.jsonc");
+        let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+        let services = ["ReplicatedStorage", "ServerStorage"];
+        let paths = |script: &str| {
+            services.map(|service| {
+                ["instances/{}.renium", script]
+                    .map(|path| PathBuf::from(path.replace("{}", service)))
+            })
+        };
+        let write = |root: &Path, name: &str, text: &str| -> Result<()> {
+            let script = format!("src/{{}}/{name}.luau");
+            for (service, [store, script]) in services.into_iter().zip(paths(&script)) {
+                fs::create_dir_all(root.join("instances"))?;
+                settings_document(vec![
+                    settings_instance("root", service, service, None),
+                    settings_instance("one", name, "ModuleScript", Some(0)),
+                ])
+                .write_file(&root.join(store))?;
+                let script = root.join(script);
+                let _ = fs::remove_dir_all(script.with_file_name(""));
+                crate::system::files::atomic_write_file(&script, text.as_bytes())?;
+            }
+            Ok(())
+        };
+        write(&fixture.root, "Main", "return 1")?;
+        let scopes = paths("src/{}").concat();
+        let held = collect_publish_hashes(&fixture.root, &scopes)?;
+        let last_sync = SyncedFiles {
+            path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+            ..Default::default()
+        };
+        let last_sync = last_sync.remember(&scopes, &[], &held, SettledFiles::new())?;
+        write(&fixture.root, "Main", "return 2")?;
+        let mut stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &services.map(String::from),
+        )?;
+        write(&stage.project_root, "Renamed", "return 3")?;
+        stage.pull_guard = Some(last_sync.guard());
+        let published = stage.publish(&fixture.root, false)?;
+        let moved = paths("src/{}/Renamed.luau");
+        for ([_, was], [_, is]) in paths("src/{}/Main.luau").iter().zip(&moved) {
+            assert_eq!(fs::read(fixture.root.join(is))?, b"return 2");
+            let settled = published.both.get(is).and_then(Option::as_deref);
+            assert_eq!(settled, publish_digest(held.get(was)), "{is:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_pull_replaces_a_store_only_a_push_had_changed() -> Result<()> {
         use crate::editor::sync::settings_file_hash;
         use crate::tests::support::{settings_document, settings_instance};
