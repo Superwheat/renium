@@ -168,6 +168,9 @@ struct Instance {
     /// Whether `Deserializer::keep_below` leaves this instance its listed
     /// properties alone.
     bare: bool,
+
+    /// Whether the PRNT chunk has given this instance its parent.
+    placed: bool,
 }
 
 struct FlatPropChunk {
@@ -587,6 +590,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                 record_elided_defaults: self.deserializer.record_elided_defaults,
                 elided_defaults: Vec::new(),
                 bare: false,
+                placed: false,
             });
         }
         let end = self.instances.len();
@@ -2096,6 +2100,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 .get(&id)
                 .ok_or(InnerError::MissingReferent { referent: id })?
                 .key;
+            if std::mem::replace(&mut self.instances[child_key].placed, true) {
+                return Err(InnerError::DuplicateReferent { referent: id });
+            }
             if parent_ref == -1 {
                 self.root_instances.push((id, child_key));
             } else {
@@ -2196,6 +2203,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 record_elided_defaults: false,
                 elided_defaults: Vec::new(),
                 bare: false,
+                placed: false,
             };
             let instance = core::mem::replace(&mut self.instances[instance_key], impostor);
             let id = self.tree.insert(parent_ref, instance.builder);
@@ -2234,6 +2242,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     record_elided_defaults: false,
                     elided_defaults: Vec::new(),
                     bare: false,
+                    placed: false,
                 },
             );
             let index = instances.len();

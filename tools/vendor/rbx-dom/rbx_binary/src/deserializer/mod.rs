@@ -341,6 +341,30 @@ mod structure_tests {
     use std::io::Write;
 
     #[test]
+    fn a_file_that_places_an_instance_twice_is_refused() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let folder = InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("Part"));
+        dom.insert(dom.root_ref(), folder);
+        let mut bytes = Vec::new();
+        crate::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let at = |name: &[u8]| bytes.windows(4).rposition(|window| window == name).unwrap();
+        let (places, end) = (at(b"PRNT"), at(b"END\0"));
+        let twice = [&bytes[..end], &bytes[places..]].concat();
+
+        let reader = Deserializer::new();
+        assert!(reader.deserialize(bytes.as_slice()).is_ok());
+        let refused = [
+            reader.deserialize(twice.as_slice()).err(),
+            reader.deserialize_sparse(twice.as_slice()).err(),
+            reader.deserialize_flat_structure(twice.as_slice()).err(),
+        ];
+        for error in refused {
+            let error = error.expect("the file was read").to_string();
+            assert!(error.contains("has already appeared"), "{error}");
+        }
+    }
+
+    #[test]
     fn deserialize_flat_structure_rejects_unknown_prop_type_id() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
