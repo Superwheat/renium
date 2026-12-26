@@ -126,16 +126,17 @@ function BridgeFollowers.beforeWrite(
 	return false
 end
 
--- Names in `named` what Studio may have changed along with `instance`, of which
--- it says that `names` changed: the parts joined to it, the joints it fits to
--- them, and the pivots of the models they are primary parts of. False where
--- that is not all, or more than `limit` parts.
+-- Names in `followed` what Studio may have changed along with `instance`, of
+-- which it says that `names` changed: the parts joined to it, the joints it fits
+-- to them, and the pivots of the models they are primary parts of. False where
+-- that is not all, or once `followed` would hold more than `limit` parts.
 function BridgeFollowers.name(
-	named: { [Instance]: { [string]: boolean } },
+	followed: { parts: number, named: { [Instance]: { [string]: boolean } } },
 	instance: any,
 	names: { [string]: boolean },
 	limit: number
 ): boolean
+	local named = followed.named
 	local leads = { instance }
 	if instance:IsA("WeldConstraint") or instance:IsA("JointInstance") then
 		leads = { instance.Part0, instance.Part1 }
@@ -151,8 +152,10 @@ function BridgeFollowers.name(
 		return true
 	end
 	for _, lead in leads do
-		local connected = lead:GetConnectedParts(true)
-		if #connected > limit then
+		-- One that an earlier part named has all of its own named too.
+		local connected = if named[lead] or followed.parts > limit then {} else lead:GetConnectedParts(true)
+		followed.parts += #connected
+		if followed.parts > limit then
 			return false
 		end
 		table.insert(connected, lead)

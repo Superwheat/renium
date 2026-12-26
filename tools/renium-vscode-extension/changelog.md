@@ -15,7 +15,7 @@
 - **First `rbx rm` in a big project.** With 2,000 folders it takes 0.4 s (was 2.6 s).
 - **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s). With Live Sync, a new folder of 2,000 scripts is in Studio after about 2.5 s (was 6 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
-- **Fast pulls after moving welded parts or a whole model.** `rbx pl` reads what moved along with them instead of the whole service. In a place of 211,000 instances on Linux it takes 1.0 s (was 3.7 s).
+- **Fast pulls after moving welded parts or a whole model.** `rbx pl` reads what moved along with them instead of the whole service. In a place of 211,000 instances on Linux it takes 1.1 s (was 4.1 s).
 - **Faster builds of places with many meshes.** `rbx bep` takes 0.83 s instead of 0.89 in a place of 200,000 instances with 60,000 meshes and unions on macOS.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 - **Clearer conflicts.** A conflict says which of several instances with the same name it is about, where Studio has that instance if it is another place, and what a reference points to on each side. `rbx vcm` names the targets of references by their place too, no longer by an ID.

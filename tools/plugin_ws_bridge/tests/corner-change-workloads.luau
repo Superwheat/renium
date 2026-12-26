@@ -3310,6 +3310,24 @@ do
 	expiryObserver.stop()
 	testGame.ItemChanged = savedItemChanged
 end
+-- However many parts of an assembly changed, Studio is asked once for all of it.
+for _, size in { 200, 300 } do
+	local parts, asked = {}, 0
+	for index = 1, size do
+		local part = instance("Part", `Joined{index}`)
+		function part:GetConnectedParts()
+			asked += 1
+			return table.clone(parts)
+		end
+		parts[index] = part
+	end
+	local followed = { parts = 0, named = {} }
+	for _, part in parts do
+		local all = dependencies.BridgeFollowers.name(followed, part, { CFrame = true }, 256)
+		assert(all == (size == 200), `{size} joined parts are {if all then "" else "not "}named`)
+	end
+	assert(asked == 1, `{size} joined parts were listed {asked} times`)
+end
 -- Studio says nothing of a Position written to a part that a Weld holds.
 do
 	local watch = dependencies.BridgeFollowers.watchPositions

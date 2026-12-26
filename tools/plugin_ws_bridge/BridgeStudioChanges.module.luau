@@ -1142,7 +1142,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			-- What changed of an instance, by name. The look of a part changes
 			-- nothing else; what follows anything else, or a joint that is gone,
 			-- is named beside it.
-			local named, followed = {}, {}
+			local named, followed = {}, { parts = 0, named = {} }
 			for instance, kind in pairs(kinds) do
 				local fields = if kind == "values" then entries.fields[instance] else nil
 				local sure = fields and select(2, pcall(scaled, instance, fields)) == false
@@ -1159,11 +1159,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			for part in pairs(if type(entries) == "table" then entries.parted else {}) do
 				if proofServiceOf(part) == service and not BridgeFollowers.name(followed, part, {}, PROOF_TOUCHED_LIMIT) then
+					-- One that names nothing already stands for the whole service.
 					kinds[part] = kinds[part] or "values"
 					named[part] = nil
+					break
 				end
 			end
-			for instance, names in pairs(followed) do
+			for instance, names in pairs(followed.named) do
 				if kinds[instance] == nil then
 					kinds[instance] = "values"
 					named[instance] = table.clone(names)
