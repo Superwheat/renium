@@ -8,6 +8,9 @@ export type Followers = { instances: { Instance }, before: { [Instance]: { [stri
 
 local PLACE = { "CFrame" }
 local JOINT = { "C0", "C1" }
+local MOVED = { CFrame = true }
+local JOINED = { C0 = true, C1 = true, CFrame0 = true, State = true }
+local PIVOTED = { WorldPivot = true }
 local JOINT_WRITES = { C0 = true, C1 = true, Part0 = true, Part1 = true, Enabled = true }
 local SCALED_TYPES = {
 	number = true,
@@ -121,6 +124,83 @@ function BridgeFollowers.beforeWrite(
 		end
 	end
 	return false
+end
+
+-- Names in `named` what Studio may have changed along with `instance`, of which
+-- it says that `names` changed: the parts joined to it, the joints it fits to
+-- them, and the pivots of the models they are primary parts of. False where
+-- that is not all, or more than `limit` parts.
+function BridgeFollowers.name(
+	named: { [Instance]: { [string]: boolean } },
+	instance: any,
+	names: { [string]: boolean },
+	limit: number
+): boolean
+	local leads = { instance }
+	if instance:IsA("WeldConstraint") or instance:IsA("JointInstance") then
+		leads = { instance.Part0, instance.Part1 }
+		if names.Part0 or names.Part1 or leads[1] == nil or leads[2] == nil then
+			return false
+		end
+		named[instance] = JOINED
+	elseif instance:IsA("Constraint") or instance:IsA("NoCollisionConstraint") then
+		return false
+	elseif instance:IsA("Attachment") and instance.Parent:IsA("BasePart") then
+		return #instance.Parent:GetConnectedParts() < 2
+	elseif not instance:IsA("BasePart") then
+		return true
+	end
+	for _, lead in leads do
+		local connected = lead:GetConnectedParts(true)
+		if #connected > limit then
+			return false
+		end
+		table.insert(connected, lead)
+		for _, part in connected do
+			if named[part] == nil then
+				named[part] = MOVED
+				for _, joint in part:GetJoints() do
+					if joint:IsA("WeldConstraint") or joint:IsA("JointInstance") then
+						named[joint] = JOINED
+					end
+				end
+				local above = part.Parent
+				while above ~= nil and above ~= game do
+					if above:IsA("Model") and above.PrimaryPart == part then
+						named[above] = PIVOTED
+					end
+					above = above.Parent
+				end
+			end
+		end
+	end
+	return true
+end
+
+-- Studio raises no event for a Position written to a part that a Weld or a
+-- Motor6D holds, and fits the joints to it. Called ahead of `code`, where that
+-- writes one; what it returns then tells `note` of each part moved so.
+function BridgeFollowers.watchPositions(code: string): ((note: (Instance, string) -> ()) -> ())?
+	if not string.find(code, "Position[\"'%]]*%s*[%+%-%*/]?=[^=]") then
+		return nil
+	end
+	local joints: { any } = workspace:QueryDescendants("JointInstance")
+	local before = { C0 = table.create(#joints), C1 = table.create(#joints) }
+	for index, joint in joints do
+		before.C0[index], before.C1[index] = joint.C0, joint.C1
+	end
+	return function(note)
+		for index, joint in joints do
+			for side, part in { C0 = "Part0", C1 = "Part1" } do
+				if joint[side] ~= before[side][index] then
+					note(joint, side)
+					if joint[part] ~= nil then
+						note(joint[part], "CFrame")
+					end
+				end
+			end
+		end
+	end
 end
 
 -- Tells the tracker that what `model` holds changed with its scale.

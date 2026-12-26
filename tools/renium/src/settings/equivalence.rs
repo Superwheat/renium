@@ -9898,13 +9898,15 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     class_name: &str,
     name: &str,
 ) -> bool {
-    // Every capture and store spells a script's Disabled flag as Enabled and
-    // carries it only for a disabled script, so a record without it says the
-    // script is enabled; reflection alone would call the field unserialized.
+    // Every capture and store spells a script's Disabled flag and a weld's
+    // State of 0 as Enabled and carries it only for a disabled one, so a record
+    // without it says it is enabled; reflection alone would call the field
+    // unserialized.
     if name == "Enabled"
-        && database.is_some_and(|database| {
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-        })
+        && (class_name == "WeldConstraint"
+            || database.is_some_and(|database| {
+                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
+            }))
     {
         return false;
     }

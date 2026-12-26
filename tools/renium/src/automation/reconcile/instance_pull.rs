@@ -517,8 +517,8 @@ fn accepted_row(
     (fields, sent): (Option<&TouchedFields>, Option<&BTreeSet<String>>),
 ) -> std::result::Result<SettingsBytecodeInstance, String> {
     use crate::settings::equivalence::{
-        pull_leaves_value, reconciliation_store_values_map_equal,
-        reconciliation_value_contains_reference as refers,
+        pull_leaves_value, reconciliation_property_is_always_engine_state as is_engine_state,
+        reconciliation_store_values_map_equal, reconciliation_value_contains_reference as refers,
     };
     let class = held.class_name.as_str();
     let named =
@@ -545,10 +545,15 @@ fn accepted_row(
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());
         if name == "UniqueId" || carried && !named {
-            if name == "UniqueId" || !pull_leaves_value(Some(service), class, name, (was, now)) {
+            if name != "UniqueId" && pull_leaves_value(Some(service), class, name, (was, now)) {
+                continue;
+            }
+            // Studio keeps some values up to date itself, such as the bounds
+            // of the meshes in a model that moved, and says nothing of them.
+            if name == "UniqueId" || now.is_none() || !is_engine_state(Some(database), class, name)
+            {
                 return Err(format!("{name} differs where Studio named no change"));
             }
-            continue;
         }
         if !carried {
             if named {

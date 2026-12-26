@@ -398,6 +398,12 @@ fn a_difference_studio_did_not_name_falls_back() {
         pull(&studio, &p1),
         Err("Value differs where Studio named no change".into())
     );
+    // The bounds of the meshes in a model are Studio's to keep up to date.
+    let studio = edited(|place| {
+        set(place, "p1", "Transparency", json!(0.5));
+        set(place, "p1", "ModelMeshSize", json!([4.0, 1.0, 2.0]));
+    });
+    assert_eq!(pull(&studio, &p1), Ok(Some(encoded(&studio))));
     // A UniqueId is never Studio's to change.
     let studio = edited(|place| set(place, "p1", "UniqueId", unique_id("u9")));
     assert_eq!(

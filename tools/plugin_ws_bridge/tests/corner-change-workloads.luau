@@ -153,6 +153,8 @@ local dependencies = { BridgeScriptDocuments = { readSource = function(instance)
 		findCanonicalPropertyDescriptor = function(_, property)
 			return { dataType = "UDim", serialization = if property == "AbsoluteSize" then "DoesNotSerialize" else nil }
 		end } }
+dependencies.BridgeFollowers = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeFollowers.module.luau"),
+	{ environment = { game = testGame, workspace = workspace, script = { Parent = dependencies }, require = function(module) return module end } })()
 local deferred = nil
 local capturedDelays = nil
 local function flushDeferred()
@@ -2770,45 +2772,71 @@ do
 	context.observer.stop()
 	for _, item in { corner, beam, mesh, localScript } do item.GetDebugId = nil end
 
-	-- Studio moves what a joint holds, a model's pivot with its primary part
-	-- and a package's link with no event: such an entry names nothing, while
-	-- an unjoined part and its attachment outside any package keep theirs.
+	-- Studio moves what a joint holds, fits the joint and moves a model's pivot
+	-- with its primary part with no event: these are named with the entry they
+	-- follow. A package's link moves the same way, and what a constraint, an
+	-- attachment of a joined part or a joint with another part moves is unknown.
 	local rig = instance("Model", "Rig", storage)
 	local loose, hub = instance("Part", "Loose", rig), instance("Part", "Hub", rig)
-	local joints = { instance("Motor6D", "Motor", rig), instance("WeldConstraint", "Weld", rig),
-		instance("RigidConstraint", "Rigid", rig), instance("NoCollisionConstraint", "Apart", rig) }
+	local joints = { motor = instance("Motor6D", "Motor", rig), weld = instance("WeldConstraint", "Weld", rig),
+		rigid = instance("RigidConstraint", "Rigid", rig), apart = instance("NoCollisionConstraint", "Apart", rig),
+		group = "Hub:CFrame Loose:CFrame Weld:C0,C1,CFrame0,State" }
 	local free = instance("Part", "Free", storage)
 	local kit = instance("Model", "Kit", storage)
 	instance("PackageLink", "PackageLink", kit)
 	local car = instance("Model", "Car", storage)
 	car.PrimaryPart = instance("Part", "Body", instance("Folder", "Frame", car))
-	loose.joints = { joints[2] }
+	for _, joint in { joints.motor, joints.weld } do joint.Part0, joint.Part1 = loose, hub end
+	loose.joints, loose.connected = { joints.rigid, joints.weld }, { hub }
 	hub.connected = { loose }
 	local function names(item, property: string?)
-		function item:GetDebugId(scope) return if scope == 32 then `{self.Name}-id` else nil end
+		local items = table.clone(storage:GetDescendants())
+		for index, item in items do
+			function item:GetDebugId() return `0_{index}` end
+		end
 		context = start()
-		testGame.ItemChanged:Fire(item, property or "CFrame")
-		local entries = scope(context).touched.ReplicatedStorage
+		if type(item) == "function" then
+			item()
+		else
+			testGame.ItemChanged:Fire(item, property or "CFrame")
+		end
+		local found = {}
+		for _, entry in scope(context).touched.ReplicatedStorage do
+			if entry.kind == "values" then
+				found[#found + 1] = entry.pathSegments[#entry.pathSegments] .. ":"
+					.. if entry.debugId == nil then "?" else table.concat(entry.properties, ",")
+			end
+		end
 		context.observer.stop()
-		item.GetDebugId = nil
-		return #entries == 1 and entries[1].kind == "values" and entries[1].debugId ~= nil
+		for _, item in items do item.GetDebugId = nil end
+		table.sort(found)
+		return table.concat(found, " ")
 	end
-	for _, item in { loose, hub, instance("Attachment", "Socket", hub), kit, instance("Part", "Packed", instance("Folder", "Inside", kit)),
-		car.PrimaryPart, table.unpack(joints) } do
-		assert(not names(item), `{item.Name} names nothing`)
+	assert(names(loose) == joints.group and names(hub) == joints.group, "a moved part names those joined to it and their joints")
+	assert(names(joints.weld, "Enabled") == "Hub:CFrame Loose:CFrame Weld:C0,C1,CFrame0,Enabled,State", "a joint names what it joins")
+	assert(names(joints.motor, "C0") == "Hub:CFrame Loose:CFrame Motor:C0,C1,CFrame0,State Weld:C0,C1,CFrame0,State", "and the other joints of that")
+	assert(names(car.PrimaryPart) == "Body:CFrame Car:WorldPivot", "a primary part names its model's pivot")
+	assert(names(joints.weld, "Part1") == "Weld:?", "a joint does not tell the part it had")
+	for _, item in { instance("Attachment", "Socket", hub), joints.rigid, joints.apart, kit, instance("Part", "Packed", instance("Folder", "Inside", kit)) } do
+		assert(string.find(names(item), `{item.Name}:?`, 1, true), `{item.Name} names nothing`)
 	end
-	assert(names(free) and names(instance("Attachment", "Held", free)), "an unjoined part and its attachment keep their names")
+	assert(names(free) == "Free:CFrame" and names(instance("Attachment", "Held", free)) == "Held:CFrame", "an unjoined part and its attachment name themselves")
 	for _, item in { loose, hub, car.PrimaryPart } do
-		assert(names(item, "Transparency"), `the look of {item.Name} moves nothing it is joined to`)
+		assert(names(item, "Transparency") == `{item.Name}:Transparency`, `the look of {item.Name} moves nothing it is joined to`)
 	end
-	assert(not names(kit.children[2], "Transparency"), "what a package holds names nothing of its look either")
+	assert(names(kit.children[2], "Transparency") == "Inside:?", "what a package holds names nothing of its look either")
+	-- A joint that is gone may have moved its parts before.
+	assert(names(function()
+		storage.DescendantRemoving:Fire(joints.motor)
+		relocate(joints.motor, nil)
+	end) == joints.group, "a joint that left names what it joined")
 	-- Scaling a model resizes its parts and changes its stored scale with no
 	-- event on the model: a size named under a model names nothing.
 	local crate = instance("Model", "Crate", storage)
 	local plank = instance("Part", "Plank", instance("Folder", "Sides", crate))
-	assert(not names(plank, "Size"), "a part resized under a model names nothing")
-	assert(names(plank, "Transparency") and names(plank), "its other values keep their names")
-	assert(names(free, "Size"), "a part resized outside any model keeps its names")
+	assert(names(plank, "Size") == "Plank:?", "a part resized under a model names nothing")
+	assert(names(plank, "Transparency") == "Plank:Transparency" and names(plank) == "Plank:CFrame", "its other values keep their names")
+	assert(names(free, "Size") == "Free:CFrame,Size", "a part resized outside any model keeps its names")
 	-- The rule's cost at the most entries a service answers with, each part
 	-- eight folders deep, against the same answer without the rule.
 	local deep = instance("Folder", "Level1", storage)
@@ -2831,7 +2859,7 @@ do
 		if folder.ClassName == "Folder" then counted(folder, "FindFirstChildOfClass") end
 	end
 	counted(deep, "FindFirstChildOfClass")
-	local unruledSource, rules = trackerSource:gsub("select%(2, pcall%(joined, instance, fields%)%) == false", "true")
+	local unruledSource, rules = trackerSource:gsub("pcall%(BridgeFollowers%.name, [^)]*%)", "true, true")
 	assert(rules == 1, "the rule stands where the test takes it out")
 	local unruled = luau.load(unruledSource, { environment = environment })()
 	local function answered(module)
@@ -3281,5 +3309,25 @@ do
 	remove(holder)
 	expiryObserver.stop()
 	testGame.ItemChanged = savedItemChanged
+end
+-- Studio says nothing of a Position written to a part that a Weld holds.
+do
+	local watch = dependencies.BridgeFollowers.watchPositions
+	local arm, post = instance("Part", "Arm"), instance("Part", "Post")
+	local moved, still = instance("Weld", "Moved"), instance("Motor6D", "Still")
+	for _, joint in { moved, still } do
+		joint.Part0, joint.Part1, joint.C0, joint.C1 = post, arm, 1, 1
+	end
+	function workspace:QueryDescendants(class) return if class == "JointInstance" then { moved, still } else {} end
+	for _, code in { "p.CFrame += v", "print(p.Position)", "if p.Position == v then end", "local Positions = {}" } do
+		assert(watch(code) == nil, `{code} writes no Position`)
+	end
+	for _, code in { "p.Position = v", "p.Position += v", 'p["Position"] = v' } do
+		local tell, told = watch(code), {}
+		moved.C1 += 1
+		tell(function(item, name) table.insert(told, `{item.Name}.{name}`) end)
+		assert(table.concat(told, " ") == "Moved.C1 Arm.CFrame", `{code}: {table.concat(told, " ")}`)
+	end
+	workspace.QueryDescendants = nil
 end
 print("Lock-time engine mutation receipt (unlisted class/name + user edit rejection) and cached relay expiry without promotion passed")
