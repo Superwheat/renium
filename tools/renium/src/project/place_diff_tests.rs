@@ -135,11 +135,15 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         "PhysicalConfigData": {"_type": "BinaryString", "base64": "Q1NHUEhTAAAAAEJMT0NL"},
     }))
     .unwrap();
-    assert_eq!(
-        changed_fields_of(Some("MeshPart"), &placeholder, &Map::new(), false).len(),
-        1,
-        "a box placeholder is reported even if a default happened to match"
-    );
+    // A box placeholder is reported even if a default happened to match, but
+    // stands for nothing where there is no mesh.
+    for (mesh, changed) in [("MeshContent", 1), ("CanCollide", 0)] {
+        let bare = Map::from_iter([(mesh.to_string(), json!("rbxassetid://1"))]);
+        let mut saved = placeholder.clone();
+        saved.extend(bare.clone());
+        let changes = changed_fields_of(Some("MeshPart"), &saved, &bare, false);
+        assert_eq!(changes.len(), changed, "{mesh}");
+    }
     for (fidelity, changed) in [("Box", 0), ("Hull", 1)] {
         let mut pulled = placeholder.clone();
         let fidelity =

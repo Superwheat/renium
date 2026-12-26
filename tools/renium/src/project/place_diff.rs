@@ -1417,6 +1417,11 @@ fn changed_fields_of(
         None => (fields.get("PhysicalConfigData")).is_some_and(is_block_physics_placeholder_json),
     };
     let same_box = is_box(before) && is_box(after);
+    // Without a mesh there is no hull that a placeholder could stand for.
+    let no_mesh = class_name == Some("MeshPart")
+        && ![before, after]
+            .iter()
+            .any(|fields| fields.contains_key("MeshContent") || fields.contains_key("MeshId"));
     let noise = |name: &str, before: Option<&Value>, after: Option<&Value>| {
         field_noise(before, after)
                 // The game's settings give it, and no push does.
@@ -1424,6 +1429,7 @@ fn changed_fields_of(
                     && before.is_some() != after.is_some()
                     && externally_managed_property_group(name).is_some()
                 || same_box && name == "CollisionFidelity"
+                || no_mesh && name == "PhysicalConfigData"
                 || class_name == Some("Terrain")
                     && name == "SmoothGrid"
                     && crate::settings::equivalence::terrain_grids_match(before, after)
