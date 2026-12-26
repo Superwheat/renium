@@ -20,9 +20,10 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
-    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
+    KeptOrder, KnownUnkept, LastSync, Lost, MovedOut, ProjectSnapshot, PulledEdits, ScopeSet,
+    SnapshotEntry, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
+    entry_publish_state, keep_order, kept_order, last_synced_store, moved_out, places_in_files,
+    pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1574,10 +1575,15 @@ impl ExportProjectStage {
             .as_ref()
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
-        if let Some(files) = guard.last_sync.as_ref().filter(|_| !conflicts.is_empty()) {
+        let moved = guard.moved_out(project_root, current, staged)?;
+        let merges = !conflicts.is_empty() || !moved.is_empty();
+        if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
-            let edited = kept.iter().chain(studio).cloned().collect();
+            let across = (moved.iter())
+                .flat_map(|moved| [&moved.from, &moved.to])
+                .filter(|store| current.contains_key(*store) || staged.contains_key(*store));
+            let edited = kept.iter().chain(studio).chain(across).cloned().collect();
             let left = |store: &Path| {
                 guard.leaves_missing_stores
                     && files.hashes.contains_key(store)
@@ -1586,7 +1592,7 @@ impl ExportProjectStage {
             let scope = edited_services(project_root, edited, (current, staged), left);
             if let Some((pulled, held)) = self.merge_edits(
                 guard,
-                files,
+                (files, &moved),
                 (&scope, &forms),
                 (project_root, current),
                 staged,
@@ -1644,7 +1650,7 @@ impl ExportProjectStage {
     fn merge_edits(
         &self,
         guard: &PullGuard,
-        files: &SyncedFiles,
+        (files, moved): (&SyncedFiles, &[MovedOut]),
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
@@ -1652,7 +1658,10 @@ impl ExportProjectStage {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
-        let lost = |path: &Path| guard.is_lost(path, current);
+        let lost = Lost {
+            is: &|path: &Path| guard.is_lost(path, current),
+            moved,
+        };
         let apart = self.order.iter().filter(|(_, apart)| apart.namesakes);
         let apart = ScopeSet::new(apart.map(|(path, _)| path));
         let here = held_snapshot(current, &apart, [project_root, project_root])?;
@@ -2418,6 +2427,38 @@ impl PullGuard {
         !self.leaves_missing_stores
             && !local.contains_key(path)
             && (is_store_path(path) || self.gone_with_stores.contains(path))
+    }
+
+    /// What the files moved out of the stores that they lost and the pull
+    /// writes again.
+    fn moved_out(
+        &self,
+        project_root: &Path,
+        current: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &BTreeMap<PathBuf, PublishEntryState>,
+    ) -> Result<Vec<MovedOut>> {
+        let Some(files) = &self.last_sync else {
+            return Ok(Vec::new());
+        };
+        let lost = (files.hashes.keys())
+            .filter(|path| is_store_path(path) && staged.contains_key(*path))
+            .filter(|path| self.is_lost(path, current))
+            .cloned()
+            .collect::<Vec<_>>();
+        if lost.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut changed = Vec::new();
+        for file in crate::project::storage::store_files(project_root)? {
+            let Ok(path) = file.strip_prefix(project_root).map(Path::to_path_buf) else {
+                continue;
+            };
+            let store = fs::read(&file)?;
+            if files.digest(&path) != Some(sha256_hex(&store).as_str()) {
+                changed.push((path, store));
+            }
+        }
+        moved_out(&lost, |path| files.kept(path), changed)
     }
 
     /// Keeps the files' values in the staged stores where Studio holds what

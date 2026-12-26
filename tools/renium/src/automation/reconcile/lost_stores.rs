@@ -6,6 +6,8 @@
 
 use super::moved_files::left_by_a_move;
 use super::*;
+use crate::bytecode::references::{PlacedStores, follow_edited_references};
+use crate::project::storage::store_key;
 use crate::snapshot::export::is_store_path;
 use std::ops::Bound;
 
@@ -138,12 +140,122 @@ pub(crate) fn gone_with_their_stores(
         .collect()
 }
 
+fn project_folder() -> PathBuf {
+    let project = crate::app::context::project_override().unwrap_or_default();
+    project.parent().map_or(project.clone(), Path::to_path_buf)
+}
+
 /// The folders of the scripts of the `lost` stores.
 fn folders_of(lost: &[PathBuf]) -> ScopeSet {
-    let project = crate::app::context::project_override().unwrap_or_default();
-    let root = project.parent().unwrap_or(&project);
-    let folders = script_folders(root, lost).into_iter();
+    let folders = script_folders(&project_folder(), lost).into_iter();
     ScopeSet::new(&folders.map(|(_, folder)| folder).collect::<Vec<_>>())
+}
+
+/// What the files moved out of a store before they lost it, since the last
+/// sync.
+pub(crate) struct MovedOut {
+    pub(crate) from: PathBuf,
+    pub(crate) to: PathBuf,
+    ids: HashSet<String>,
+    /// The store they are in, at that sync and now.
+    other: [SettingsBytecode; 2],
+}
+
+/// `MovedOut` of the stores that are `lost`. `last` has a store as the last
+/// sync left it, and `now` the others that the files changed since.
+pub(crate) fn moved_out(
+    lost: &[PathBuf],
+    last: impl Fn(&Path) -> Option<Vec<u8>>,
+    now: Vec<(PathBuf, Vec<u8>)>,
+) -> Result<Vec<MovedOut>> {
+    let read = |path: &Path| match last(path) {
+        Some(store) => SettingsBytecode::decode_structure(&store),
+        None => Ok(SettingsBytecode::default()),
+    };
+    let known = |store: &SettingsBytecode| {
+        let below = (store.instances.iter()).filter(|row| row.parent_index.is_some());
+        let known = below.map(|row| (row.settings_id.clone(), row.class_name.clone()));
+        known.collect::<HashSet<_>>()
+    };
+    let lost = (lost.iter())
+        .map(|path| Ok((path, known(&read(path)?))))
+        .collect::<Result<Vec<_>>>()?;
+    let mut moved = Vec::new();
+    for (to, now) in now {
+        let other = [read(&to)?, SettingsBytecode::decode_structure(&now)?];
+        let [had, has] = other.each_ref().map(known);
+        for (from, held) in &lost {
+            let came = (has.difference(&had)).filter(|instance| held.contains(*instance));
+            let ids = came.map(|(id, _)| id.clone()).collect::<HashSet<_>>();
+            if !ids.is_empty() {
+                moved.push(MovedOut {
+                    from: (*from).clone(),
+                    to: to.clone(),
+                    ids,
+                    other: other.clone(),
+                });
+            }
+        }
+    }
+    Ok(moved)
+}
+
+/// What the files lost, and what they moved out of there before.
+pub(crate) struct Lost<'a> {
+    pub(crate) is: &'a dyn Fn(&Path) -> bool,
+    pub(crate) moved: &'a [MovedOut],
+}
+
+/// Takes what was moved out of the lost stores of `files`, which stand there
+/// as the last sync left them, with its scripts as far as those are lost.
+pub(super) fn leave_out_moved(files: &mut ProjectSnapshot, lost: &Lost<'_>) -> Result<()> {
+    let root = project_folder();
+    let key = |path: &Path| store_key(&root.join(path)).context("A store has no service name");
+    let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+    let mut left = BTreeMap::new();
+    for MovedOut {
+        from,
+        to,
+        ids,
+        other: [was, is],
+    } in lost.moved
+    {
+        before.insert(key(to)?, was.clone());
+        after.insert(key(to)?, is.clone());
+        left.entry(from).or_insert_with(HashSet::new).extend(ids);
+    }
+    for (path, ids) in &left {
+        let mut store = settings_document(files.entries.get(*path))?;
+        before.insert(key(path)?, store.clone());
+        let scripts = source_paths_by_settings_index(&store, path)?;
+        let rows = (store.instances.iter().enumerate())
+            .filter(|(_, instance)| ids.contains(&instance.settings_id))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        let gone = crate::settings::instance::remove_instances_at_indices(&mut store, &rows, true)?;
+        for script in gone.iter().filter_map(|row| scripts[*row].as_ref()) {
+            for file in std::iter::once(script.clone()).chain(other_file_form(script)) {
+                if (lost.is)(&file) {
+                    files.entries.remove(&file);
+                }
+            }
+        }
+        after.insert(key(path)?, store);
+    }
+    let Some(beside) = left.keys().next() else {
+        return Ok(());
+    };
+    let edited = (before.iter()).map(|(key, store)| (key.clone(), store));
+    follow_edited_references(
+        &edited.collect(),
+        &mut after,
+        &PlacedStores::beside(&root.join(beside)),
+    );
+    for path in left.keys() {
+        let store = encode_settings_bytecode(&after[&key(path)?])?;
+        (files.entries).insert((*path).clone(), SnapshotEntry::File(store));
+    }
+    Ok(())
 }
 
 /// Which of the `scripts` of the `lost` stores go by the other form of their

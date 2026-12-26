@@ -632,6 +632,20 @@ impl Learned {
     }
 }
 
+/// What differs between the sides of a push that has Studio hold the files
+/// alone, each as Studio's own change too.
+pub(super) fn replaced_in_studio([files, studio]: [&ProjectSnapshot; 2]) -> MergeChanges {
+    let differing = (files.entries.keys().chain(studio.entries.keys()))
+        .filter(|path| files.entries.get(*path) != studio.entries.get(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    MergeChanges {
+        editor: differing.clone(),
+        studio: differing,
+        ..Default::default()
+    }
+}
+
 /// What a sync that leaves `files` in the project learns of the place file
 /// from what `studio` holds before it. One that `compared` paths left the files
 /// with all that Studio has there, as the merge says. Of another, only what it
@@ -643,19 +657,15 @@ pub(super) fn learn_studio(
     compared: Option<(&[PathBuf], &MergeChanges)>,
 ) -> Result<Learned> {
     let identity = PairIdentity::from_context(context, bridge)?;
-    let mut state = state_of(context, &identity)?;
-    if state.as_ref().is_some_and(|state| state.known.is_none()) {
-        follow_place(context, bridge, &identity)?;
-        state = state_of(context, &identity)?;
-    }
-    let Some(mut state) = state else {
+    let last = follow_place(context, bridge, &identity)?.unwrap_or_default();
+    let Some(mut state) = state_of(context, &identity)? else {
         return Ok(Learned::default());
     };
     state.leave_found(studio, files)?;
-    let last = last_synced(context, &identity.pair_key())?.unwrap_or_default();
     let known = ScopeSet::new(state.known.iter().flat_map(|open| &open.scopes));
+    let within = ScopeSet::new(compared.map_or(&[][..], |(paths, _)| paths));
     let gone = (last.hashes.keys())
-        .filter(|path| compared.is_some() && !files.entries.contains_key(*path));
+        .filter(|path| within.contains(path) && !files.entries.contains_key(*path));
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -682,12 +692,12 @@ pub(super) fn learn_studio(
                 Some(SnapshotEntry::File(bytes)) => Some(bytes),
                 _ => None,
             };
-            if now.as_ref() == was || was.is_none() && held.is_none() {
-                return None;
-            }
             let same = compared.is_some_and(|(_, by)| {
                 ![&by.editor, &by.studio].iter().any(|by| by.contains(*path))
             });
+            if same && now.as_ref() == was || was.is_none() && held.is_none() {
+                return None;
+            }
             Some(match (held, same || held == file) {
                 (Some(held), false) if is_store_path(path) => ((*path).clone(), Err(held.clone())),
                 (Some(held), false) => ((*path).clone(), Ok(digest(held))),

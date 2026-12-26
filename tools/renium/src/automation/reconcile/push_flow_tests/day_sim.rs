@@ -1334,8 +1334,15 @@ impl<'a> Day<'a> {
                 op["op"] = json!("remove");
             }
             _ => {
-                rows.retain(|row| !subtree.contains(row));
-                let into = self.rng.pick(&rows).context("a store has its service")?;
+                // This Studio has siblings by their ids, not as they came.
+                let beside = |into: &usize| {
+                    let mut others = children[*into].iter().filter(|other| **other != row);
+                    others.any(|other| document.instances[*other].name == instance.name)
+                };
+                rows.retain(|row| !subtree.contains(row) && !beside(row));
+                let Some(into) = self.rng.pick(&rows) else {
+                    return Ok("files: each place has one of its name".into());
+                };
                 op["op"] = json!("move");
                 op["parent"] = json!(document.instances[into].settings_id);
             }
@@ -2038,9 +2045,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 16] = [
+    const FAILED: [u64; 19] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
-        996000210,
+        996000210, 1000000704, 1001000270, 1002000305,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2051,7 +2058,9 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
     run_seeds_and(
         6,
-        &[9, 11, 202, 455, 588, 813, 1017, 999000819],
+        &[
+            9, 11, 202, 455, 588, 813, 1017, 999000325, 999000677, 999000819, 1000001130,
+        ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );
 }

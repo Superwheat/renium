@@ -226,6 +226,10 @@ struct Stores<'a> {
     read: HashMap<String, Store>,
     last: HashMap<String, Store>,
     followed: Vec<Followed>,
+    /// The places of the script files, and of those whose instance stood there
+    /// before this moved any.
+    files: HashSet<String>,
+    stood: HashSet<String>,
     /// The instances this moved, from where to where, in order.
     went: Vec<[Place; 2]>,
 }
@@ -504,6 +508,8 @@ fn follow_moves(
         read: HashMap::new(),
         last: HashMap::new(),
         followed: Vec::new(),
+        files: HashSet::new(),
+        stood: HashSet::new(),
         went: Vec::new(),
     };
     let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
@@ -1214,6 +1220,7 @@ impl Stores<'_> {
             let Some(at) = self.folders.place(path) else {
                 continue;
             };
+            self.files.insert(place_key(&at));
             let synced = self.is_synced(path);
             let synced_as = || other_file_form(path).is_some_and(|other| self.is_synced(&other));
             if self.away.contains(&at[0]) && (synced || synced_as()) {
@@ -1333,6 +1340,7 @@ impl Stores<'_> {
             left.retain(|script| known.insert(named(script)));
             scripts.extend(left);
         }
+        self.stood = places.into_keys().collect();
         // A store that is gone may hold those that no other does.
         let (held, mut files) =
             (files.into_iter()).partition::<Vec<_>, _>(|file| self.away.contains(&file.at[0]));
@@ -1462,7 +1470,8 @@ impl Stores<'_> {
 
     /// Refuses a push that would take from Studio what a store that is gone may
     /// hold now: an instance no store has that one of the `changed` had at the
-    /// last sync, or a script whose file is `gone`.
+    /// last sync, or a script whose file is `gone` or that an edit since made a
+    /// folder for that.
     fn refuse_taken_along(&mut self, gone: &[Script], changed: &BTreeSet<String>) -> Result<()> {
         for service in self.folders.list() {
             self.store(&service)?;
@@ -1472,8 +1481,14 @@ impl Stores<'_> {
         for service in changed {
             self.last(service)?;
             let last = &self.last[service].document;
-            let has = |id| self.read.values().any(|store| store.rows.contains_key(id));
-            let row = (last.instances.iter()).position(|row| !has(&row.settings_id));
+            let has = |instance: &SettingsBytecodeInstance| {
+                let script = is_lua_source_class(&instance.class_name);
+                self.read.values().any(|store| {
+                    let row = store.rows.get(&instance.settings_id);
+                    row.is_some_and(|row| !script || store.is_script(*row))
+                })
+            };
+            let row = (last.instances.iter()).position(|instance| !has(instance));
             left = left.or(row.map(|row| names_to(last, row)));
         }
         let Some(left) = left else {
@@ -1868,7 +1883,6 @@ impl Stores<'_> {
     /// first whose place no other move makes. Whether anything moved.
     fn follow(&mut self, moves: &mut Vec<Move>, tried: &mut HashSet<[String; 3]>) -> Result<bool> {
         let mut ways = BTreeMap::<[String; 2], (usize, Step)>::new();
-        let scripts = (moves.iter().map(|moving| place_key(&moving.to))).collect::<HashSet<_>>();
         for moving in std::mem::take(moves) {
             if self.store(&moving.to[0])?.at(&moving.to).is_some() {
                 continue;
@@ -1879,7 +1893,7 @@ impl Stores<'_> {
                 continue;
             };
             let id = store.id(row).to_string();
-            let step = match self.moved_folder(row, (&from, &moving.to), &scripts)? {
+            let step = match self.moved_folder(row, (&from, &moving.to))? {
                 Some(folder) => folder,
                 None => Step {
                     id,
@@ -1921,28 +1935,23 @@ impl Stores<'_> {
     fn stayed(&self, files: &[PathBuf]) -> Vec<Move> {
         let left = (self.went.iter()).map(|[from, _]| self.folders.path(from));
         let left = left.filter(|folder| folder.is_dir()).collect::<Vec<_>>();
-        let stayed = files.iter().filter(|file| {
-            left.iter().any(|folder| file.starts_with(folder)) && self.is_synced(file)
-        });
-        (stayed.filter_map(|file| self.folders.place(file)))
-            .map(|at| Move { to: at.clone(), at })
+        (files.iter())
+            .filter(|file| left.iter().any(|folder| file.starts_with(folder)))
+            .filter_map(|file| Some((file, self.folders.place(file)?)))
+            .filter(|(file, at)| self.is_synced(file) || self.stood.contains(&place_key(at)))
+            .map(|(_, at)| Move { to: at.clone(), at })
             .collect()
     }
 
     /// The highest folder above the script at `row` that went as a whole:
-    /// its directory is gone, nothing stands at its new place and the names
-    /// below are the same.
-    fn moved_folder(
-        &mut self,
-        row: usize,
-        (from, to): (&Place, &Place),
-        scripts: &HashSet<String>,
-    ) -> Result<Option<Step>> {
+    /// its directory is gone, nothing stands at its new place, where no script
+    /// has its file either, and the names below are the same.
+    fn moved_folder(&mut self, row: usize, (from, to): (&Place, &Place)) -> Result<Option<Step>> {
         let most = same_ends(from, to).0.min(from.len().min(to.len()) - 2);
         for levels in (1..=most).rev() {
             let (from, to) = (&from[..from.len() - levels], &to[..to.len() - levels]);
             if self.folders.path(from).is_dir()
-                || scripts.contains(&place_key(to))
+                || self.files.contains(&place_key(to))
                 || self.store(&to[0])?.at(to).is_some()
             {
                 continue;

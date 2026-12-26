@@ -4872,7 +4872,8 @@ fn resolve_ref_index(
 ) -> Result<Option<usize>> {
     // A path into another service names an outside instance; a settings id or
     // index that happens to exist in this store must not capture it.
-    if let Some((segments, _)) = strict_reference_path(ref_value)?
+    let path = strict_reference_path(ref_value)?;
+    if let Some((segments, _)) = &path
         && let Some(root_service) = lookup.root_service.as_deref()
         && segments
             .first()
@@ -4880,6 +4881,10 @@ fn resolve_ref_index(
     {
         return Ok(None);
     }
+    let at_path = match &path {
+        Some((segments, ordinals)) => lookup.at_path(segments, ordinals.as_deref())?,
+        None => None,
+    };
     let mut resolved = None;
     let mut unresolved = false;
     let mut explicit_instance_index = None;
@@ -4922,10 +4927,11 @@ fn resolve_ref_index(
         let settings_id = raw_settings_id
             .as_str()
             .context("Ref settingsId must be a string")?;
-        accept_stable(
-            "settingsId",
-            lookup.at_settings_id(settings_id, explicit_instance_index),
-        )?;
+        let held = lookup.at_settings_id(settings_id, explicit_instance_index);
+        // What went and came back at the same path has another id.
+        if held.is_some() || at_path.is_none() || explicit_instance_index.is_some() {
+            accept_stable("settingsId", held)?;
+        }
     }
     if let Some(raw_instance_id) = ref_value.get("instanceId") {
         let instance_id = raw_instance_id
@@ -4950,11 +4956,8 @@ fn resolve_ref_index(
             .context("Ref debugId must be a string")?;
         accept_stable("debugId", lookup.by_debug_id.get(debug_id).copied())?;
     }
-    if let Some((segments, ordinals)) = strict_reference_path(ref_value)? {
-        accept_stable(
-            "pathSegments",
-            lookup.at_path(&segments, ordinals.as_deref())?,
-        )?;
+    if path.is_some() {
+        accept_stable("pathSegments", at_path)?;
     }
     if let Some(raw_path) = ref_value.get("path") {
         let path = raw_path.as_str().context("Ref path must be a string")?;
