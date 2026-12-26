@@ -5050,7 +5050,11 @@ impl BridgeServer {
                 }
                 Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                 Message::Close(frame) => {
-                    bail!("Bridge closed while waiting for {method}: {frame:?}");
+                    let why = frame.map_or_else(
+                        || "Studio was closed or restarted, or loaded its plugins again".into(),
+                        |frame| frame.to_string(),
+                    );
+                    bail!("Bridge closed while waiting for {method}: {why}");
                 }
             }
         }
