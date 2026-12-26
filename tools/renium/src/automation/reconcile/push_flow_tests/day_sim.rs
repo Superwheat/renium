@@ -579,10 +579,16 @@ impl<'a> Day<'a> {
     /// and what the files have of it is to be sent again.
     fn reopen(&mut self) -> Result<()> {
         let [mut files, before] = self.marks()?;
-        files.extend(self.away_marks()?);
         *self.studio.borrow_mut() = self.saved.clone();
         self.bridge.verified_full_pushes.lock_recover().clear();
         let after = studio_marks(&self.studio.borrow());
+        // Studio gave these to the files without them, and does so again.
+        let away = self.away_marks()?;
+        let given = (away.keys()).filter(|mark| {
+            after.contains_key(*mark) && !before.contains_key(*mark) && !files.contains_key(*mark)
+        });
+        let given = given.cloned().collect::<Vec<_>>();
+        files.extend(away);
         let [gone, back] = [(&before, &after), (&after, &before)].map(|(had, has)| {
             let marks = had.keys().filter(|mark| !has.contains_key(*mark));
             let marks = marks.filter(|mark| !files.contains_key(*mark));
@@ -593,7 +599,7 @@ impl<'a> Day<'a> {
         self.dropped[1].extend(gone);
         let dropped = dropped.iter().filter(|mark| !after.contains_key(*mark));
         self.dropped[1].extend(dropped.cloned());
-        self.dropped[0].extend(back);
+        self.dropped[0].extend(back.into_iter().chain(given));
         for dropped in &mut self.dropped {
             dropped.retain(|mark| !self.saved_own.contains(mark) || !after.contains_key(mark));
         }
@@ -634,6 +640,9 @@ impl<'a> Day<'a> {
                     )?;
                 }
                 self.leave_fileless()?;
+                let back = self.file_marks(None)?;
+                let leaving = &self.leaving;
+                self.dropped[0].retain(|mark| !back.contains_key(mark) || leaving.contains(mark));
             }
             return Ok(format!("Git: {service} is back"));
         }
@@ -1602,6 +1611,18 @@ impl<'a> Day<'a> {
         studio_marks(&twins).into_keys().collect()
     }
 
+    /// What the saved place has in the services of a pull without a conflict.
+    fn saved_of_pull(&self, answer: &Answer) -> Marks {
+        let pulled =
+            answer.text.contains("\"services\":") && !answer.text.contains("\"conflicts\":");
+        let mut saved = self.saved.clone();
+        (saved.nodes).retain(|id, _| {
+            let within = |one| self.saved.service_of(id) == Some(one);
+            pulled && answer.one.is_none_or(within)
+        });
+        studio_marks(&saved)
+    }
+
     fn check(&mut self, before: &[Marks; 2], answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -1781,13 +1802,11 @@ impl<'a> Day<'a> {
         self.dropped[0].extend(self.leaving.iter().cloned());
         // What Studio gave up to the files, or was without in a sync or a pull of
         // all, stays gone when it opens its place.
-        let pulled = answer.text.contains("\"services\":")
-            && !answer.text.contains("\"conflicts\":")
-            && answer.one.is_none();
+        let pulled = self.saved_of_pull(answer);
         let gone = self.saved_own.iter().filter(|mark| {
             on(&after, mark) == [false; 2]
                 && (live && !answer.held
-                    || pulled
+                    || pulled.contains_key(*mark)
                     || answer.yields[1] && before[1].contains_key(*mark))
         });
         for mark in gone.cloned().collect::<Vec<_>>() {
@@ -1799,6 +1818,7 @@ impl<'a> Day<'a> {
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
         {
             self.synced.insert(mark.clone());
+            self.saved_dropped.remove(mark);
             self.saved_own.remove(mark);
             self.saved_alone.remove(mark);
             for dropped in &mut self.dropped {
@@ -2029,7 +2049,9 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[9, 11, 202, 455, 588, 813, 1017], |seed, log| {
-        run_day(seed, true, log).map_err(|error| format!("{error:#}"))
-    });
+    run_seeds_and(
+        6,
+        &[9, 11, 202, 455, 588, 813, 1017, 999000819],
+        |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
+    );
 }

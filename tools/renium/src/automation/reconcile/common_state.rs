@@ -18,6 +18,9 @@ use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
 };
 use crate::project::storage;
+use crate::project::structural::{
+    MovedReference, moved_references_between_documents, rewrite_moved_references,
+};
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
@@ -1035,6 +1038,86 @@ pub(super) fn refer_to_moved(
         }
     }
     Ok(())
+}
+
+/// The places in Studio, once it took a merge, of the instances that the files
+/// moved.
+#[derive(Default)]
+pub(super) struct PlacesTaken {
+    moved: HashMap<String, MovedReference>,
+    services: HashSet<String>,
+}
+
+impl PlacesTaken {
+    pub(super) fn of(
+        root: &Path,
+        [studio, merged]: [&ProjectSnapshot; 2],
+        changes: &MergeChanges,
+    ) -> Result<Self> {
+        if !changes.editor.iter().any(|path| is_store_path(path)) {
+            return Ok(Self::default());
+        }
+        let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+        let (mut placed, mut services) = (None, HashSet::new());
+        for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+            let sides = [studio, merged].map(|side| side.entries.get(path));
+            let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = sides
+            else {
+                continue;
+            };
+            if same_structure_frame(was, is) {
+                continue;
+            }
+            let file = root.join(path);
+            let key = storage::store_key(&file).context("A store has no service name")?;
+            let was = match changes.aligned_studio.get(path) {
+                Some(aligned) => aligned.bare(),
+                None => SettingsBytecode::decode_structure(was)?,
+            };
+            before.insert(key.clone(), was);
+            after.insert(key, SettingsBytecode::decode_structure(is)?);
+            services.extend(storage::store_service_name(&file));
+            placed.get_or_insert_with(|| PlacedStores::beside(&file));
+        }
+        let moved =
+            moved_references_between_documents(&before, &after, &placed.unwrap_or_default());
+        Ok(Self { moved, services })
+    }
+
+    /// Has the stores of `project` at `paths` name those instances so.
+    pub(super) fn name_in(
+        &self,
+        project: &mut ProjectSnapshot,
+        paths: &HashSet<PathBuf>,
+    ) -> Result<()> {
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        let any = self.services.iter().map(|service| vec![service.clone()]);
+        let any = any.collect::<Vec<_>>();
+        for path in paths.iter().filter(|path| is_store_path(path)) {
+            let Some(SnapshotEntry::File(store)) = project.entries.get_mut(path) else {
+                continue;
+            };
+            if !holds_any_string_set(store, &any) {
+                continue;
+            }
+            let (mut document, mut stored) = decode_for_property_edit(store)?;
+            materialize_referrers(&mut document, &mut stored, &self.services)?;
+            let mut renamed = false;
+            for instance in &mut document.instances {
+                renamed |= rewrite_moved_references(&mut instance.properties, &self.moved);
+                renamed |= rewrite_moved_references(&mut instance.attributes, &self.moved);
+            }
+            if renamed {
+                *store = stored.encode(&document)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A store that a push sent parts of, as the files have it without those.
