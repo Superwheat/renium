@@ -13,8 +13,8 @@
 #include "renium_players_macos.h"
 
 // Studio's calls of Qt, which this library is not linked with.
-extern "C" int studioLoop(void* loop, int events)
-    __asm__("__ZN10QEventLoop4execE6QFlagsINS_17ProcessEventsFlagEE") __attribute__((weak_import));
+extern "C" bool studioRead(void* stream)
+    __asm__("__ZN11QDataStream17commitTransactionEv") __attribute__((weak_import));
 extern "C" void studioConnect(void* socket, const void* name, int mode)
     __asm__("__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE") __attribute__((weak_import));
 
@@ -53,7 +53,7 @@ void configurePlayArguments()
 
 void startPlayers()
 {
-    if (!studioLoop || !studioConnect) return;
+    if (!studioRead || !studioConnect) return;
     renium_players::Arguments server;
     @autoreleasepool {
         for (NSString* argument in NSProcessInfo.processInfo.arguments)
@@ -316,11 +316,11 @@ static void playerConnect(void* socket, const void* name, int mode)
     renium_players::onMessage(name);
     studioConnect(socket, name, mode);
 }
-static int playerLoop(void* loop, int events)
+static bool playerRead(void* stream)
 {
-    const int result = studioLoop(loop, events);
-    renium_players::onAnswer();
-    return result;
+    const bool whole = studioRead(stream);
+    renium_players::onRead(whole);
+    return whole;
 }
 
 // dyld interposition applies to callers outside this image; calls above reach
@@ -333,7 +333,7 @@ static const struct { const void* replacement; const void* original; } spawnInte
     { reinterpret_cast<const void*>(renium_players::bindTo), reinterpret_cast<const void*>(bind) },
     { reinterpret_cast<const void*>(playerSocket), reinterpret_cast<const void*>(socket) },
     { reinterpret_cast<const void*>(playerConnect), reinterpret_cast<const void*>(studioConnect) },
-    { reinterpret_cast<const void*>(playerLoop), reinterpret_cast<const void*>(studioLoop) },
+    { reinterpret_cast<const void*>(playerRead), reinterpret_cast<const void*>(studioRead) },
     { reinterpret_cast<const void*>(pointerWarp), reinterpret_cast<const void*>(CGWarpMouseCursorPosition) },
     { reinterpret_cast<const void*>(pointerMove), reinterpret_cast<const void*>(CGDisplayMoveCursorToPoint) },
     { reinterpret_cast<const void*>(pointerAssociate), reinterpret_cast<const void*>(CGAssociateMouseAndMouseCursorPosition) },

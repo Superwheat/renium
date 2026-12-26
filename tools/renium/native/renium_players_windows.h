@@ -18,7 +18,7 @@ static std::vector<Player> players;
 static decltype(&CreateProcessW) create = nullptr;
 static decltype(&::socket) realSocket = nullptr;
 static void (*realConnect)(void*, const void*, int) = nullptr;
-static int (*realLoop)(void*, int) = nullptr;
+static bool (*realRead)(void*) = nullptr;
 static HANDLE stages[kLaunched]{};
 
 static std::string narrow(std::wstring_view text)
@@ -97,11 +97,11 @@ static void onConnect(void* self, const void* name, int mode)
     realConnect(self, name, mode);
 }
 
-static int onLoop(void* self, int events)
+static bool onCommit(void* self)
 {
-    const int result = realLoop(self, events);
-    onAnswer();
-    return result;
+    const bool whole = realRead(self);
+    onRead(whole);
+    return whole;
 }
 
 static int WINAPI onBind(SOCKET socket, const sockaddr* address, int size) { return bindTo(socket, address, size); }
@@ -190,7 +190,7 @@ static void start()
     parent = value(own, "-parentPid");
     if (hook("socket", realSocket, onOpen)
         && hook("?connectToServer@QLocalSocket@@QEAAXAEBVQString@@V?$QFlags@W4OpenModeFlag@QIODevice@@@@@Z", realConnect, onConnect)
-        && hook("?exec@QEventLoop@@QEAAHV?$QFlags@W4ProcessEventsFlag@QEventLoop@@@@@Z", realLoop, onLoop)
+        && hook("?commitTransaction@QDataStream@@QEAA_NXZ", realRead, onCommit)
         && task == "StartServer")
         serve(own);
 }

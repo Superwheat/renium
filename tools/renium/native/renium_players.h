@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -64,12 +65,25 @@ static Port ports[2]{};
 static std::atomic<unsigned> opened = 0;
 static decltype(&::bind) realBind = ::bind;
 
+// How far this server is itself. One that misses a stage, as in a Studio that
+// asks or listens in another way, remembers no arguments, so that no player
+// ever waits for it.
+static std::atomic<char> arrived = kStarted;
+
+static void arrive(Stage stage)
+{
+    if (arrived == stage - 1)
+        arrived = stage;
+    reach(stage);
+}
+
 // The file with the arguments of that player, a line each, and what it held.
-// An empty line stands before them when the player started with the ones before
-// could not be handed over. After two such in a row it only names the program,
-// and this Studio starts none early any more.
+// They begin with the Studio they are from: its program, and when that was
+// written. An empty line stands before them when the player started with the
+// ones before could not be handed over. After two such in a row only the
+// Studio is left, and it starts none early any more.
 static std::filesystem::path file();
-static std::string program;
+static std::string program, studio;
 static Arguments last;
 static bool changed = false;
 
@@ -94,9 +108,9 @@ static void remember(const Arguments& player, bool changes = false)
     next += std::to_string(self());
     {
         std::ofstream text(next, std::ios::binary);
-        text << (changes ? "\n" : "");
-        for (const auto& argument : player)
-            text << argument << '\n';
+        text << (changes ? "\n" : "") << studio << '\n';
+        for (size_t at = 1; at < player.size(); ++at)
+            text << player[at] << '\n';
     }
     std::filesystem::rename(next, file(), error);
 }
@@ -104,17 +118,21 @@ static void remember(const Arguments& player, bool changes = false)
 // Whether this Studio may start players early, or learn how.
 static bool recall()
 {
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time(reinterpret_cast<const char8_t*>(program.c_str()), error).time_since_epoch();
+    studio = program + ' ' + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(written).count());
     std::ifstream text(file(), std::ios::binary);
     for (std::string line; std::getline(text, line);)
         last.push_back(line);
-    if (last == Arguments{program})
-        return false;
     changed = !last.empty() && last[0].empty();
     if (changed)
         last.erase(last.begin());
-    if (value(last, "-task") != "StartClient")
+    if (last.empty() || last[0] != studio)
+    {
         last.clear();
-    return true;
+        changed = false;
+    }
+    return last.size() != 1;
 }
 
 // The process that started this one, which a server and a player ask for the
@@ -139,11 +157,12 @@ static void onMessage(const void* name)
     asked = true;
 }
 
-// After an event loop, in which Studio waits for the answer to a message.
-static void onAnswer()
+// After Studio looked whether a message is there as a whole. The first one
+// after a question is its answer, which Studio takes in before anything else.
+static void onRead(bool whole)
 {
-    if (std::exchange(asked, false))
-        reach(kArguments);
+    if (whole && std::exchange(asked, false))
+        arrive(kArguments);
 }
 
 static void onSocket(int family, int kind)
@@ -180,7 +199,7 @@ static int bindTo(Socket socket, const sockaddr* address, Length size)
             chosen.sin_port = htons(ports[at].number);
             const int failed = realBind(socket, reinterpret_cast<sockaddr*>(&chosen), size) && realBind(socket, address, size);
             if (at + 1 == std::size(ports))
-                reach(kListens);
+                arrive(kListens);
             return failed;
         }
     return realBind(socket, address, size);
@@ -190,7 +209,7 @@ static int bindTo(Socket socket, const sockaddr* address, Length size)
 static std::vector<Arguments> early(const Arguments& server)
 {
     std::vector<Arguments> players;
-    if (last.empty() || !hold(ports[0]) || !hold(ports[1]))
+    if (!hold(ports[0]) || !hold(ports[1]) || last.empty())
         return players;
     const int count = std::atoi(value(server, "-numTestServerPlayersUponStartup").c_str());
     for (int number = 0; number < count; ++number)
@@ -216,7 +235,7 @@ static bool take(std::vector<Player>& players, const Arguments& asked, Player& f
 {
     if (value(asked, "-task") != "StartClient")
         return false;
-    if (last.empty())
+    if (last.empty() && arrived == kListens)
         remember(asked);
     const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
         return value(player.arguments, kInstance) == value(asked, kInstance);

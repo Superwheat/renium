@@ -155,9 +155,10 @@ static int plays(const Arguments& server)
     const auto before = players.size();
     if (value(server, "-ends") == "early")
         return static_cast<int>(before);
-    takesTo(server, "arguments");
     asks(parent);
-    onAnswer();
+    onRead(false);
+    takesTo(server, "arguments");
+    onRead(value(server, "-answers") != "unseen");
     takesTo(server, "listens");
     const std::string port = opens(), transport = opens();
     int early = 0;
@@ -189,6 +190,7 @@ struct Case
 };
 
 static const Case cases[] = {
+    {"a Studio that reads its answers in another way", {"-token", "0", "-emulated", "1", "-answers", "unseen"}, true, 0},
     {"the first ever", {"-token", "1", "-emulated", "1"}, true, 0},
     {"like the one before", {"-token", "2", "-emulated", "1"}, true, 2},
     {"not while Renium starts a test", {"-token", "3", "-emulated", "1"}, false, 0},
@@ -198,6 +200,8 @@ static const Case cases[] = {
     {"one change", {"-token", "7", "-emulated", "3"}, true, 0},
     {"and another at once", {"-token", "8", "-emulated", "4"}, true, 0},
     {"none early any more", {"-token", "9", "-emulated", "4"}, true, 0},
+    {"the first of an updated Studio", {"-token", "10", "-emulated", "4", "-updated", "now"}, true, 0},
+    {"the next of an updated Studio", {"-token", "11", "-emulated", "4"}, true, 2},
 };
 
 int main(int count, char** texts)
@@ -231,6 +235,8 @@ int main(int count, char** texts)
 #endif
         Arguments server{"-task", "StartServer", "-numTestServerPlayersUponStartup", std::to_string(kPlayers), "-parentPid", std::to_string(self()), kSession, "edit"};
         server.insert(server.end(), test.server.begin(), test.server.end());
+        if (!value(server, "-updated").empty())
+            std::filesystem::last_write_time(texts[0], std::filesystem::file_time_type::clock::now() + std::chrono::minutes(1));
         const int early = wait(run(server, &group));
         bool left = true;
         for (int tries = 0; left && tries < 500; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
