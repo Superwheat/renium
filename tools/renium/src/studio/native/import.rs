@@ -2479,6 +2479,7 @@ fn additive_native_roots(
         .filter(|place| missing.is_none_or(|missing| missing.contains(place)))
         .collect::<HashSet<_>>();
     let mut above = BTreeMap::<_, NewRoots>::new();
+    let mut roots = HashSet::new();
     let mut rejected = HashSet::new();
     for change in upserts {
         for row in &change.instances {
@@ -2488,9 +2489,10 @@ fn additive_native_roots(
                 .map(|depth| place(row, depth))
                 .take_while(|place| created.contains(place))
                 .last();
-            let is_created = created.contains(&place(row, depth));
+            let at = place(row, depth);
+            let is_created = created.contains(&at);
             match top {
-                None if is_created => {
+                None if is_created && roots.insert(at) => {
                     let parent = place(row, depth - 1);
                     let group = above.entry(parent.clone()).or_insert_with(|| NewRoots {
                         service: change.service.clone(),
@@ -2613,6 +2615,19 @@ mod additive_import_tests {
             ],
             "a root that holds an instance Studio has is none"
         );
+        let mut beside = changes.instance_changes[0].clone();
+        beside.instances = vec![
+            below(&["TestService", "Table"]),
+            below(&["TestService", "Table", "Top"]),
+        ];
+        (changes.instance_changes[0].instances).push(below(&["TestService", "Table"]));
+        changes.instance_changes.push(beside);
+        assert_eq!(
+            roots_of(&changes, &[&["TestService", "Shelf"]]),
+            ["TestService: Table 1", "TestService.Shelf: Box 1"],
+            "a new root is one, however many changes bring what is below it"
+        );
+        changes.instance_changes.truncate(1);
         let second = EditorInstanceDescriptor {
             path_ordinals: vec![1, 2],
             ambiguous_siblings: true,

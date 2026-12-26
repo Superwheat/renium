@@ -10,7 +10,7 @@ use crate::studio::bridge::BridgeServer;
 mod access;
 #[path = "native_root_writer.rs"]
 mod writer;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub(super) use access::{TEST_ACCESS, TestAccess};
 pub(crate) use writer::held_fields;
 pub(super) use writer::set_native_fields;

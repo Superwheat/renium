@@ -1849,8 +1849,8 @@ fn with_change(
         true => Arc::clone(base).without(&lost),
         false => Ok(Arc::clone(base)),
     };
-    let (base, ids) = rayon::join(cut, || edited_between([before, after]));
-    let (base, mut ids) = (base?, ids?);
+    let (cut, ids) = rayon::join(cut, || edited_between([before, after]));
+    let mut ids = ids?;
     let sent_row = |id: &String| sent.and_then(|sent| sent.get(id));
     ids.extend(
         sent.iter()
@@ -1859,6 +1859,17 @@ fn with_change(
     );
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
     let held = &base.rows()?.at;
+    // The command's next push takes that back, so `base` says it until then.
+    let names_lost = |instance: &SettingsBytecodeInstance| {
+        let mut found = false;
+        for value in instance.properties.values() {
+            for_each_reference(value, &mut |reference| {
+                let target = reference.get("settingsId").and_then(Value::as_str);
+                found |= target.is_some_and(|id| lost.contains(id));
+            });
+        }
+        found
+    };
     is.retain(|id, instance| {
         // What `base` lacks is no change for a value that one side alone gives.
         let stands = then.place(id) == now.place(id)
@@ -1866,8 +1877,15 @@ fn with_change(
                 true => gives_the_same(was, instance),
                 false => instance_values_equal(None, was, instance),
             });
-        (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
+        (!stands || sent_row(id).is_some() || names_lost(instance))
+            && !lost.contains(id)
+            && !unsent.contains(id)
     });
+    whole &= !is.values().any(names_lost);
+    let base = match whole {
+        true => cut?,
+        false => Arc::clone(base),
+    };
     if whole {
         lost.clear();
     }

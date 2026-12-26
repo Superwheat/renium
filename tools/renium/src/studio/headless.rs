@@ -49,6 +49,8 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
+/// The renderer stays this long after a picture: a new one takes 1 to 3 s.
+const RENDERER_SECONDS: &str = "60";
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -694,6 +696,8 @@ impl Session {
             &listen,
             "--idle",
             IDLE_SECONDS,
+            "--linger",
+            RENDERER_SECONDS,
             "--plugin",
             &plugin,
         ];

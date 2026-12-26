@@ -140,10 +140,11 @@ pub fn open_behind(program: &'static str) -> Result<()> {
                 // Wine names the class of a window after its program.
                 let class =
                     x.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?;
-                let is_new = !before.contains(&window);
-                if is_new && class.reply()?.value.starts_with(program.as_bytes()) {
+                let class = class.reply().map(|class| class.value).unwrap_or_default();
+                if !before.contains(&window) && class.starts_with(program.as_bytes()) {
                     put_behind(&x, root, window)?;
-                    return anyhow::Ok(x.flush()?);
+                    // The X server drops what a client asked just before it left.
+                    return anyhow::Ok(x.sync()?);
                 }
             }
             x.wait_for_event()?;
