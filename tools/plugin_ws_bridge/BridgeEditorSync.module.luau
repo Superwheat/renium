@@ -2257,6 +2257,9 @@ local function writePropertyForSync(
 	if instance:IsA("PackageLink") then
 		return false, "PackageLink properties are read-only"
 	end
+	if propertyName == "ColorMapContent" and instance:IsA("Decal") then
+		propertyName = "TextureContent" -- the name Studio saves it under
+	end
 	if typeof(value) == "Font" then
 		local okRead, current = readProperty(instance, propertyName)
 		if okRead and valuesEqual(current, value) then
