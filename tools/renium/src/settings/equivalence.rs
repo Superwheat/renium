@@ -11473,7 +11473,7 @@ mod tests {
         let reference = held("editor", [1, 7, 7, 4, 5], 4);
         for light in [[1, 9, 9, 4, 5], [1, 9, 9, 4, 8], [1, 9, 9, 8, 5]] {
             let mut observed = held("debug", light, 5);
-            let stores = [&reference, &observed].map(|side| encode_settings_bytecode(side));
+            let stores = [&reference, &observed].map(encode_settings_bytecode);
             let [one, other] = stores.map(Result::unwrap);
             let (ids, _) = match_block_stores_compact(&one, &other).unwrap().unwrap();
             assert!(align_settings_ids_to_reference(&reference, &mut observed));
