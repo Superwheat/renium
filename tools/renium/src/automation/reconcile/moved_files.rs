@@ -1889,10 +1889,14 @@ impl Stores<'_> {
     fn follow(&mut self, moves: &mut Vec<Move>, tried: &mut HashSet<[String; 3]>) -> Result<bool> {
         let mut ways = BTreeMap::<[String; 2], (usize, Step)>::new();
         for moving in std::mem::take(moves) {
+            let from = self.gone_to(&moving.at);
             if self.store(&moving.to[0])?.at(&moving.to).is_some() {
+                // One above it can still take it along from there.
+                if place_key(&from) == place_key(&moving.to) {
+                    moves.push(moving);
+                }
                 continue;
             }
-            let from = self.gone_to(&moving.at);
             let store = self.store(&from[0])?;
             let Some(row) = store.at(&from) else {
                 continue;
