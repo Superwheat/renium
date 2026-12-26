@@ -180,16 +180,14 @@ do
 	assert(native.readerFinished and h.api.getTransactionState({ transactionId = s.transactionId }).rolledBack)
 end
 
--- A killed daemon before invoke leaves proof nothing ran. At the inclusive
--- deadline prepare is disarmed and normal rollback can release the lock.
+-- A daemon killed before invoke leaves proof nothing ran, so its push is rolled
+-- back at once and nothing can invoke it later.
 do
 	local h = harness(); local s, native, import = prepared(h, "not-invoked")
 	h.api.cancelRequestLease("owner"); h.api.finishRequestLeaseCancellation("owner"); h.api.cleanup()
-	h.advance(119.999)
-	assert(s.activeOperations == 1 and not native.readerFinished)
-	h.advance(120)
 	assert(native.readerFinished and s.activeOperations == 0 and import.activeOperations == 0)
 	assert(h.api.getTransactionState({transactionId=s.transactionId}).state == "rolledBack", tostring(s.rollbackFailed))
+	h.advance(121)
 	h.begin("unblocked")
 	assert(not pcall(h.api.withRequestLease,"new-daemon",false,h.api.finishBinaryImport,{importId="import",nativePhase="invoke"}))
 end
@@ -228,9 +226,42 @@ for _, kind in { "insertion", "root" } do
 	if import then assert(h.r.imports.import == import and import.activeOperations == 1 and not native.readerFinished) end
 end
 
--- After invoke, daemon loss is NOT evidence of native completion. Only a
--- verified receipt delivered by the current Studio owner (new lease) releases
--- the operation. Invalid receipts and revoked owners cannot release it.
+-- After invoke the helper in Studio ends the read and tells what it made, all of
+-- which leaves with the rollback, whether the daemon is gone or asks for it.
+for _, by in { "lost daemon", "rollback" } do
+	local h = harness(); local s, native, import = prepared(h, "ended-read")
+	h.api.withRequestLease("owner", false, h.api.finishBinaryImport, { importId = "import", nativePhase = "invoke" })
+	local target, made = {}, {}
+	s.nativeUndo.prepared = { { target = target, incoming = {}, outgoing = {} } }
+	h.made = "cid1 Part\ncid2 Model\nrid2 \neid3 \n"
+	local told
+	h.ctx.finishNativeImportObservations = function(id, created, removed, engineCreated)
+		assert(id == "ended-read" and created.id1 == "Part" and created.id2 == "Model" and created.id3 == nil)
+		assert(removed.id2 and not removed.id1 and engineCreated.id3 and not engineCreated.id1)
+		told = true
+		return { Workspace = { [made] = target } }
+	end
+	local attempts = 0
+	h.r.state.rollbackSession = function()
+		attempts += 1
+		assert(native.readerFinished and s.nativeUndo.prepared[1].incoming[1] == made)
+		return {}
+	end
+	if by == "rollback" then
+		h.api.withRequestLease("owner", false, h.api.rollbackTransaction, { transactionId = s.transactionId })
+	else
+		h.api.cancelRequestLease("owner"); h.api.finishRequestLeaseCancellation("owner")
+	end
+	h.advance(1)
+	assert(told and attempts == 1 and s.activeOperations == 0 and import.activeOperations == 0, by)
+	assert(h.api.getTransactionState({ transactionId = s.transactionId }).state == "rolledBack", by)
+	h.advance(121)
+	h.begin("after-ended-read")
+end
+
+-- Where the helper cannot answer, daemon loss is NOT evidence of native
+-- completion. Only a verified receipt delivered by the current Studio owner (new
+-- lease) releases the operation. Invalid receipts and revoked owners cannot.
 do
 	local h = harness(); local s, native, import = prepared(h, "invoked")
 	h.api.withRequestLease("owner",false,h.api.finishBinaryImport,{importId="import",nativePhase="invoke"})
@@ -265,13 +296,13 @@ do
 	h.ctx.finishNativeImportObservations=function() error("observation unavailable",0) end
 	h.advance(120)
 	assert(native.readerFinished and s.activeOperations==0 and import.activeOperations==0)
-	assert(attempts==0 and s.rollbackFailed and s.finishUninvokedNative)
+	assert(attempts==0 and s.rollbackFailed and s.takeEndedRead)
 	h.advance(360)
 	assert(h.api.getTransactionState({transactionId=s.transactionId}).state=="abandoned")
-	assert(attempts==0 and s.finishUninvokedNative)
+	assert(attempts==0 and s.takeEndedRead)
 	h.ctx.finishNativeImportObservations=function() return {} end
 	h.advance(480)
-	assert(s.finishUninvokedNative==nil and attempts==0)
+	assert(s.takeEndedRead==nil and attempts==0)
 end
 
 -- The two previously surviving source mutations must now fail behavior tests.

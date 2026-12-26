@@ -103,6 +103,11 @@ local function harness(mutate, trackJournalOwnership, enumOverride)
 			if recording == "__ReniumPause" or recording == "__ReniumResume" then
 				return
 			end
+			local offset = string.match(tostring(recording), "^__ReniumEndRead:__RTx:%S+:(%d+)$")
+			if offset and h.made then
+				-- Studio passes on so much of an error at once.
+				error("ReniumRead:" .. string.sub(h.made, tonumber(offset) + 1, tonumber(offset) + 7), 0)
+			end
 			table.insert(h.history, { recording = recording, operation = operation })
 			if h.failHistory then error("engine FinishRecording rejected", 0) end
 		end,
