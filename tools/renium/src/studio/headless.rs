@@ -49,8 +49,6 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
-/// The renderer stays this long after a picture: a new one takes 1 to 3 s.
-const RENDERER_SECONDS: f64 = 60.0;
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -81,6 +79,18 @@ fn connect(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit)
 }
 
+/// How many seconds the renderer stays after a picture that came `gap` after
+/// the one before it. A new one takes 1 to 7 s, and one that stays holds
+/// hundreds of MB: so it waits only for pictures that follow each other.
+fn stays_after(gap: Option<Duration>) -> u64 {
+    let gap = gap.map_or(0, |gap| gap.as_secs());
+    if gap < 60 {
+        (2 * gap).clamp(10, 60)
+    } else {
+        10
+    }
+}
+
 fn read_picture(file: &Path) -> Result<Picture> {
     let (pixels, (width, height)) = crate::system::picture::rgba(&fs::read(file)?)?;
     Ok((width as u32, height as u32, pixels))
@@ -101,7 +111,13 @@ impl View {
         let _taken = OnDrop::new(|| {
             let _ = fs::remove_file(&file);
         });
-        let mut parameters = json!({ "on": self.on, "path": engine_path(&file) });
+        static LAST: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+        let last = (LAST.lock_recover()).insert(self.session.0.clone(), Instant::now());
+        let mut parameters = json!({
+            "on": self.on,
+            "path": engine_path(&file),
+            "linger": stays_after(last.map(|last| last.elapsed())),
+        });
         if let Some((width, height)) = size {
             parameters["width"] = json!(width);
             parameters["height"] = json!(height);
@@ -142,7 +158,7 @@ impl View {
     /// Loads what is on view, so that a picture is quick that is asked for
     /// within `seconds`.
     pub(crate) fn load(&self, seconds: f64) -> Result<()> {
-        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + RENDERER_SECONDS });
+        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + 10.0 });
         self.session.call("draw", stays, CAPTURE_LIMIT).map(drop)
     }
 
@@ -734,14 +750,11 @@ impl Session {
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
-        let stays = RENDERER_SECONDS.to_string();
         let arguments = [
             "--listen",
             &listen,
             "--idle",
             IDLE_SECONDS,
-            "--linger",
-            &stays,
             "--plugin",
             &plugin,
         ];
@@ -1110,6 +1123,8 @@ mod tests {
     }
 
     fn draws_until_dropped(view: &View) {
+        let gaps = [0, 3, 20, 40, 90].map(|gap| stays_after(Some(Duration::from_secs(gap))));
+        assert_eq!((stays_after(None), gaps), (10, [10, 10, 40, 60, 10]));
         assert!(view.has_graphics_card().unwrap());
         view.load(5.0).unwrap();
         drop(view.draw(5.0).unwrap());
@@ -1118,7 +1133,7 @@ mod tests {
         assert_eq!(
             drawn,
             [
-                r#"draw {"linger":65.0,"on":"client","seconds":0.0}"#,
+                r#"draw {"linger":15.0,"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":5.0}"#,
                 r#"finish {"on":"client"}"#,
