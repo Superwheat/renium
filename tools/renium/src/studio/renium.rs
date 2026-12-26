@@ -56,9 +56,9 @@ impl Kind {
 
     /// The one that a launch, or a Studio that was open, answered with.
     pub(crate) fn that_opened(result: &Value) -> Self {
-        let pid = result["pid"].as_u64().and_then(|pid| pid.try_into().ok());
-        pid.map(Self::of)
-            .or_else(|| Self::named(result))
+        let pid = || result["pid"].as_u64()?.try_into().ok();
+        Self::named(result)
+            .or_else(|| pid().map(Self::of))
             .unwrap_or_default()
     }
 

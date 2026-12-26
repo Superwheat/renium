@@ -2852,6 +2852,7 @@ fn push_editor_changes_via(
     resolve_cli_push_paths(&mut args, &invocation_root)?;
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
     add_service_store_paths(&mut args)?;
+    add_stores_of_targets(&mut args)?;
     add_scripts_of_targets(&mut args)?;
     let mut parameters = push_request_parameters(&args, named_scripts);
     let disable = parameters["disableServiceReader"] == true;
@@ -3012,6 +3013,23 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
         }
         *asked = service.to_owned();
         args.changed_paths.extend(paths);
+    }
+    Ok(())
+}
+
+/// `-i ID` alone names the stores that have the instance.
+fn add_stores_of_targets(args: &mut PushEditorChangesArgs) -> Result<()> {
+    if args.target_settings_ids.is_empty() || !args.changed_paths.is_empty() {
+        return Ok(());
+    }
+    let targets = EditorPropertyFilter::from_args(args)?;
+    let source = absolutize_under(&args.project.project_root, &args.project.src_root);
+    for (key, store) in crate::project::structural::store_paths(&source)? {
+        let service = key.split('/').next().unwrap_or(&key);
+        let rows = SettingsBytecode::read_structure_file(&store)?.instances;
+        if (rows.iter()).any(|row| targets.includes_instance_in(service, &row.settings_id)) {
+            args.changed_paths.push(store);
+        }
     }
     Ok(())
 }
@@ -3201,7 +3219,8 @@ fn sends_an_edit(args: &PushEditorChangesArgs) -> bool {
 /// Whether the last sync had one of the instances `ids` in the stores that
 /// the push of an edit names: one side then moved, renamed or removed it.
 fn synced_before(args: &PushEditorChangesArgs, ids: &[String]) -> Result<bool> {
-    let last = (args.pair_state.as_ref()).filter(|_| sends_an_edit(args) && !ids.is_empty());
+    let edits = sends_an_edit(args) || !args.edited_values.is_empty();
+    let last = (args.pair_state.as_ref()).filter(|_| edits && !ids.is_empty());
     let files = last.and_then(|last| crate::automation::reconcile::last_synced_files(&last.state));
     let root = &args.project.project_root;
     let mut stores = (args.changed_paths.iter()).filter_map(|path| {
@@ -12694,6 +12713,52 @@ mod saved_field_review_tests {
                 ),
                 None => assert!(result.get("importOptionWarning").is_none()),
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_push_of_ids_alone_names_their_stores_and_scripts() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = project_with_threshold_zero("push-ids-alone");
+        let src = root.join("src");
+        for service in ["ReplicatedStorage", "ServerStorage", "Workspace"] {
+            let store = service_settings_path(&src.join(service));
+            fs::create_dir_all(store.parent().unwrap()).unwrap();
+            let mut rows = vec![settings_instance("0", service, service, None)];
+            if service != "Workspace" {
+                rows.push(settings_instance("7", "Kit", "Folder", Some(0)));
+                rows.push(settings_instance("8", "Main", "ModuleScript", Some(1)));
+                fs::create_dir_all(src.join(service).join("Kit")).unwrap();
+                fs::write(src.join(service).join("Kit/Main.luau"), "return 1").unwrap();
+            }
+            settings_document(rows).write_file(&store).unwrap();
+        }
+        for (id, services) in [
+            ("7", &["ReplicatedStorage", "ServerStorage"][..]),
+            ("ServerStorage/7", &["ServerStorage"]),
+            ("9", &[]),
+        ] {
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: "src".into(),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.target_settings_ids = vec![id.into()];
+            let mut named = BTreeSet::new();
+            push_editor_changes_via(args, |_, _, params, _| {
+                let paths = params["changedPaths"].as_array().unwrap().iter();
+                named.extend(paths.map(|path| PathBuf::from(path.as_str().unwrap())));
+                Ok(json!({"unchanged": true}))
+            })
+            .unwrap();
+            let files = services.iter().flat_map(|service| {
+                let folder = src.join(service);
+                [service_settings_path(&folder), folder.join("Kit/Main.luau")]
+            });
+            assert_eq!(named, files.collect(), "{id}");
         }
         fs::remove_dir_all(root).unwrap();
     }

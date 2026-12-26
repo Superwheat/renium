@@ -2095,15 +2095,16 @@ impl Coordinator {
                     || (link_enforcement.as_ref())
                         .is_some_and(|e| e.touches_services(std::slice::from_ref(service)))
             });
-            // Studio holds what the stage does: the capture the push was
-            // guarded by, with what it sent. Only what Studio did not verify
-            // of that is read back.
+            // Studio holds the merge: what the capture that guarded the push
+            // had, with what was sent. Only what Studio did not verify of that
+            // is read back.
+            let synced = changes.studio.union(&changes.editor).cloned().collect();
+            apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
             if services.is_empty() {
-                overlay_snapshot_paths(&mut readback, &merged, &changes.studio);
+                overlay_snapshot_paths(&mut readback, &merged, &synced);
             } else {
-                let synced = changes.studio.union(&changes.editor).cloned().collect();
                 let (captured_stage, mut captured) =
                     capture_sent_services(context, bridge, &services, (&synced, &merged))?;
                 if let Some(enforcement) = &link_enforcement {
@@ -2123,7 +2124,7 @@ impl Coordinator {
                     &pending,
                 )?;
                 unkept::settle(context, bridge, &mut pushed.summary, unkept)?;
-                overlay_snapshot_paths(&mut readback, &merged, &changes.studio);
+                overlay_snapshot_paths(&mut readback, &merged, &synced);
                 let read = within(&synced);
                 overlay_snapshot_paths(&mut readback, &captured, &read);
                 apply_snapshot_paths(&stage.project_root, &read, &captured)?;

@@ -2306,11 +2306,8 @@ mod platform {
             }
             bail!("Could not end process {pid}: {error}");
         }
-        if unsafe { TerminateProcess(handle, 0) } == 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe { CloseHandle(handle) };
-            bail!("Could not end process {pid}: {error}");
-        }
+        // Windows refuses it for a process that is already ending.
+        unsafe { TerminateProcess(handle, 0) };
         if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
             bail!("Process {pid} is still ending after 30 seconds");

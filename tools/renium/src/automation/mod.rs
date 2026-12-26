@@ -587,6 +587,12 @@ impl State {
         !met.contains(runtime_id) && met.insert(runtime_id.to_string())
     }
 
+    /// Whether nothing told yet what the place of this Studio lost.
+    pub(crate) fn first_told_lost(&self, context: &BoundContext) -> bool {
+        let studio = context.runtime_id.as_deref().unwrap_or_default();
+        self.first_request_to(&format!("{studio} lost"))
+    }
+
     pub fn insert_context(&self, mut context: BoundContext) -> BoundContext {
         let mut contexts = self.contexts.lock_recover();
         if let Some((id, existing)) = contexts
@@ -793,8 +799,11 @@ impl State {
         );
     }
 
-    pub fn clear_studio_launch(&self, context: &BoundContext) {
-        self.studio_launches.lock_recover().remove(&context.project);
+    /// The Studio `pid` closes: it opens nothing any more, though its process
+    /// is there for a moment yet.
+    pub fn clear_studio_launch(&self, pid: u32) {
+        let mut launches = self.studio_launches.lock_recover();
+        launches.retain(|_, launch| launch.result["pid"] != pid);
     }
 
     pub fn remove_context(&self, id: u64) -> bool {

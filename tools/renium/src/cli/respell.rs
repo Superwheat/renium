@@ -60,6 +60,7 @@ const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("re", "start", "rs"),
     ("ps", "dry-run", "cmp studio"),
     ("ps", "check", "cmp studio"),
+    ("sc", "device", "dev set --shot"),
 ];
 
 /// Parses a command line by the commands `commands_for` gives for it and gives
@@ -280,6 +281,15 @@ impl<'a> Line<'a> {
                 None => &[name?],
             };
             again.splice(at..=at, meant.iter().map(OsString::from));
+            return Some(again);
+        }
+        // `ba -` reads its edits as `ba --batch -` does.
+        let reads_edits = |arg: &Arg| arg.get_long() == Some("batch");
+        if let Some(at) = again.iter().position(|word| word == "-")
+            && again[at - 1] != "--batch"
+            && self.command.get_arguments().any(reads_edits)
+        {
+            again.insert(at, "--batch".into());
             return Some(again);
         }
         if let Some(at) = self.value_alone() {
@@ -795,6 +805,24 @@ mod tests {
             (
                 &["rf", "--file", "a.mp4", "--frames", "1"],
                 &["rf", "a.mp4", "--frames", "1"],
+            ),
+            (&["ba", "-", "--push"], &["ba", "--batch", "-", "--push"]),
+            (
+                &[
+                    "sc",
+                    "--preview",
+                    "StarterGui.Shop",
+                    "--device",
+                    "iPhone SE",
+                ],
+                &[
+                    "dev",
+                    "set",
+                    "--shot",
+                    "--preview",
+                    "StarterGui.Shop",
+                    "iPhone SE",
+                ],
             ),
             (&["play", "start"], &["play", "--start"]),
             (&["play", "stop"], &["play", "--stop"]),
