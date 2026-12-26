@@ -35,7 +35,7 @@ use crate::roblox::schema::{
     MATERIAL_SERVICE_CLASS, PropertySchemaEntry, PropertySchemaMap, TEXTURE_PACK_PROPERTY,
     USE_2022_MATERIALS_PROPERTY, has_protected_texture_pack,
 };
-use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::studio::bridge::BridgeServer;
 use crate::studio::bridge::BridgeTarget;
 #[cfg(any(windows, target_os = "macos"))]
@@ -738,11 +738,46 @@ fn append_editor_review_entry<'a>(
     row
 }
 
+fn is_marked(folder: &SettingsBytecodeInstance) -> bool {
+    !folder.attributes.is_empty() || folder.properties.contains_key("Tags")
+}
+
+/// By service, the new folders with attributes or tags among those that
+/// `changes` left in the store files.
+pub(crate) fn marked_folders(
+    changes: &EditorChangeSet,
+    stores_root: &Path,
+) -> Result<HashMap<String, HashSet<String>>> {
+    let created = (changes.created.stores.iter()).map(|store| (&store.service, &store.document));
+    let mut marked = HashMap::<_, HashSet<_>>::new();
+    for (service, document) in created.chain(whole_services(changes)) {
+        let instances = &document.instances;
+        let folders = (instances.iter().enumerate())
+            .filter(|(_, row)| {
+                row.class_name == "Folder"
+                    && crate::settings::held::stands_unchanged(&row.properties)
+            })
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        if folders.is_empty() {
+            continue;
+        }
+        let store = crate::editor::sync::store_bytes(stores_root, service)?;
+        let read = crate::automation::reconcile::instances_at(&store, instances, &folders)?;
+        let ids = (folders.into_iter().zip(&read))
+            .filter(|(_, folder)| is_marked(folder))
+            .map(|(row, _)| instances[row].settings_id.clone());
+        marked.entry(service.clone()).or_default().extend(ids);
+    }
+    Ok(marked)
+}
+
 /// For each of the new instances of `document` that `has_row`, how many come
 /// in it and how many of all these a push waits for: scripts and the folders
 /// around them need no approval.
 fn arrivals(
     document: &SettingsBytecode,
+    marked: Option<&HashSet<String>>,
     is_new: impl Fn(usize) -> bool,
     has_row: impl Fn(usize) -> bool,
 ) -> BTreeMap<usize, (u64, u64)> {
@@ -759,8 +794,8 @@ fn arrivals(
             told = above;
         }
         let plain = row.class_name == "Folder"
-            && row.attributes.is_empty()
-            && !row.properties.contains_key("Tags");
+            && !is_marked(row)
+            && !marked.is_some_and(|marked| marked.contains(&row.settings_id));
         let (inside, counted): &mut (u64, u64) = arrivals.entry(told).or_default();
         *inside += u64::from(told != index);
         *counted += u64::from(!plain && !is_lua_source_class(&row.class_name));
@@ -799,6 +834,7 @@ fn append_whole_services(
         let is_kept = |row| is_kept_by_engine(document, row);
         let arrivals = arrivals(
             document,
+            changes.marked_folders.get(service),
             |row| !is_kept(row),
             |row| instances[row].parent_index.is_none_or(is_kept),
         );
@@ -831,9 +867,10 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
     for store in &changes.created.stores {
         let rows = &store.document.instances;
         let ids = changes.created.ids.get(&store.service);
+        let marked = changes.marked_folders.get(&store.service);
         let is_new = |row: usize| ids.is_some_and(|ids| ids.contains(&rows[row].settings_id));
         let is_new = |row| store.untold[row] || is_new(row);
-        for (row, counts) in arrivals(&store.document, is_new, |row| !store.untold[row]) {
+        for (row, counts) in arrivals(&store.document, marked, is_new, |row| !store.untold[row]) {
             arrived.insert((&*store.service, &*rows[row].settings_id), counts);
         }
     }
@@ -2116,7 +2153,7 @@ mod review_threshold_tests {
             class_name: "Folder".into(),
             ..Default::default()
         };
-        let changes = EditorChangeSet {
+        let mut changes = EditorChangeSet {
             instance_changes: vec![
                 EditorInstanceChange {
                     service: "Workspace".into(),
@@ -2154,6 +2191,8 @@ mod review_threshold_tests {
             json!([[null, null], [3, 2], [1, 0], [0, 1], [1, 2]])
         );
         assert_eq!(rows[4]["pathOrdinals"], json!([1, 2]));
+        changes.marked_folders = [("Workspace".into(), ["code".into()].into())].into();
+        assert_eq!(editor_review_payload(&changes).1[2]["counted"], 1);
     }
 
     #[test]

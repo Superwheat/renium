@@ -9,15 +9,15 @@ use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 
 /// A small subtree is indivisible in both payload routes. With no retained live
 /// packages, a reference inside it cannot become a post-import write. The
-/// viewport and service/container anchors are excluded because they stay live.
+/// viewport and service/container anchors are excluded because they stay live,
+/// and so is all but the `imported` rows where only those are imported.
 pub(crate) fn reference_scopes(
     document: &SettingsBytecode,
     service: &str,
     root: usize,
     children: &[Vec<usize>],
     refs: &crate::rbx::model::BytecodeModelExportRefs<'_>,
-    limit: usize,
-    viewport: Option<Ref>,
+    (limit, viewport, imported): (usize, Option<Ref>, Option<&HashSet<usize>>),
 ) -> HashMap<Ref, usize> {
     let mut order = Vec::new();
     crate::bytecode::edit::collect_settings_subtree_preorder(children, root, &mut order);
@@ -41,6 +41,7 @@ pub(crate) fn reference_scopes(
                 .is_some_and(|parent| below_viewport[parent]);
         if below_viewport[index]
             || index == root
+            || imported.is_some_and(|imported| !imported.contains(&index))
             || row.parent_index == Some(root)
                 && crate::roblox::services::is_engine_managed_container(service, &row.class_name)
         {

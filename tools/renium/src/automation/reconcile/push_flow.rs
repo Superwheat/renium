@@ -453,17 +453,26 @@ pub(super) fn plan_from_whole_stores_with(
     differences: &HashSet<PathBuf>,
     prepared_settings: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<ReconcilePushPlan> {
+    let service_of = |path: &Path, change: &PreparedEditorSettingsChange| {
+        settings_service_name(path, &change.current, &change.previous).ok()
+    };
+    // The values of a new instance are the import's to read, and those that it
+    // does not bring are read once it is built.
+    let lacks_values = |path: &Path, change: &PreparedEditorSettingsChange| {
+        let service = service_of(path, change);
+        let created = service.and_then(|service| plan.recreated_instances.get(&service));
+        crate::settings::equivalence::unread_ids(&change.current)
+            .any(|id| !created.is_some_and(|created| created.contains(id)))
+    };
     let has_unread_replacement = prepared_settings.iter().any(|(path, change)| {
-        crate::settings::equivalence::holds_unread_instances(&change.current)
+        lacks_values(path, change)
             && !crate::settings::equivalence::holds_unread_instances(&change.previous)
             && (!service_has_only_native_containers(&change.previous)
-                || !settings_service_name(path, &change.current, &change.previous)
-                    .ok()
+                || !service_of(path, change)
                     .is_some_and(|service| plan.initial_native_services.contains(&service)))
     });
-    let has_sparse_current = prepared_settings
-        .values()
-        .any(|change| crate::settings::equivalence::holds_unread_instances(&change.current));
+    let has_sparse_current =
+        (prepared_settings.iter()).any(|(path, change)| lacks_values(path, change));
     if ((stores_read != StoresRead::ChangedOfBoth && !has_sparse_current)
         || plan_reads_changed_alone(&plan))
         && !has_unread_replacement
@@ -473,9 +482,8 @@ pub(super) fn plan_from_whole_stores_with(
     let moved = super::replacement::moved_between_stores(&plan);
     let mut read_whole = Vec::new();
     for (path, change) in prepared_settings.iter() {
-        let unread = crate::settings::equivalence::holds_unread_instances(&change.current);
-        let in_native = settings_service_name(path, &change.current, &change.previous)
-            .ok()
+        let unread = lacks_values(path, change);
+        let in_native = service_of(path, change)
             .is_some_and(|service| plan.initial_native_services.contains(&service));
         let whole = match &moved {
             Some(ids) => {
