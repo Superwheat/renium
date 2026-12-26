@@ -75,7 +75,7 @@ A Renium build restores all 208,921 instances of the public place and every prop
 
 ### Built for AI agents and efficient playtests
 
-<img src=".github/assets/benchmarks/ai-tasks-speed.png" width="100%" alt="Making and fixing games with Renium 0.7.7 vs Roblox Studio MCP across 8 prompts, 3 runs each per tool with Claude Opus 5.6. All 48 runs passed every check. Renium took 27.4 min vs 35.0 min (28% faster) and used 79.5k vs 207k tool tokens (2.6x more token efficient).">
+<img src=".github/assets/benchmarks/ai-tasks-speed.png" width="100%" alt="Making and fixing games with Renium 0.7.7 vs Roblox Studio MCP across 8 prompts, 3 runs each per tool with Claude Opus 5.6 at high effort. All 48 runs passed every check. Renium took 27.4 min vs 35.0 min (28% faster) and used 79.5k vs 207k tool tokens (2.6x more token efficient).">
 
 <div align="left">
 
@@ -109,7 +109,7 @@ Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studi
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
-In December 2026, we ran Claude Opus 5.6 on the same 8 prompts three times per tool; all 48 finished games passed every check. Across all 8 prompts, Renium finished in **27.4 minutes** with **79.5k tool tokens**, while Studio MCP took **35.0 minutes** and **207k tool tokens**. Renium ran slower on two prompts (Sword and Trading). It also starts with local script files and its own guides, whereas Studio MCP starts with only the place file. See [every prompt, check, result, and exception](benchmarks/ai-tasks/README.md).
+In December 2026, we ran Claude Opus 5.6 at high effort on the same 8 prompts three times per tool; all 48 finished games passed every check. Across all 8 prompts, Renium finished in **27.4 minutes** with **79.5k tool tokens**, while Studio MCP took **35.0 minutes** and **207k tool tokens**. Renium ran slower on two prompts (Sword and Trading). It also starts with local script files and its own guides, whereas Studio MCP starts with only the place file. See [every prompt, check, result, and exception](benchmarks/ai-tasks/README.md).
 
 <details>
 <summary>Tool tokens, calls, and cost per prompt</summary>
