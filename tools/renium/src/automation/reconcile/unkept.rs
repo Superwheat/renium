@@ -411,10 +411,9 @@ impl Known {
 pub(super) fn before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
-    services: &[String],
+    (key, services): (&str, &[String]),
 ) -> Result<Option<PathBuf>> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
+    let mut known = Known::read(unkept_path(Path::new(&context.root), key))?;
     if !known.rows.iter().any(|row| row.is_of(services)) {
         return Ok(None);
     }

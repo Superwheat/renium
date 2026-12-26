@@ -935,7 +935,8 @@ pub(crate) fn pull_into_files(
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        refuse_unmapped(context, bridge, &parsed_services)?;
+        let root = Path::new(&context.root);
+        refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
@@ -958,7 +959,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    remember_mapped(context, bridge, &parsed_services)?;
+    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);

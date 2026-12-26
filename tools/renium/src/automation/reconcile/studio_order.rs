@@ -20,7 +20,7 @@ use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
 use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
-use crate::settings::tree::settings_children_by_parent;
+use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::is_store_path;
 use crate::snapshot::types::ServiceState;
 use crate::system::files::{read_file_if_present, write_bytes_if_changed};
@@ -138,6 +138,15 @@ fn told_by_studio(((segments, files), studio): Place) -> Place {
 }
 
 fn places_apart(from: &SettingsBytecode, to: &SettingsBytecode) -> Vec<Place> {
+    places_apart_of(from, to, |_| true)
+}
+
+/// Those of the instances at the rows of `from` that `wanted` takes.
+fn places_apart_of(
+    from: &SettingsBytecode,
+    to: &SettingsBytecode,
+    wanted: impl Fn(usize) -> bool + Sync,
+) -> Vec<Place> {
     let (here, there) = (&from.instances, &to.instances);
     let stood = rows_by_id(here, there);
     // Siblings that both have under their names in one order have the ordinals
@@ -189,6 +198,7 @@ fn places_apart(from: &SettingsBytecode, to: &SettingsBytecode) -> Vec<Place> {
     };
     let rows = (0..here.len())
         .into_par_iter()
+        .filter(|row| wanted(*row))
         .filter(|row| std::iter::successors(Some(*row), |row| parent(*row)).any(apart));
     let rows = rows.collect::<Vec<_>>();
     let paths = |store: &SettingsBytecode, rows: &[usize]| {
@@ -758,6 +768,34 @@ pub(super) fn stand_as_studio(
     Ok(())
 }
 
+/// The row of `here` at the place of each row of `there`, where both have the
+/// same places with an instance of one class at each.
+fn rows_in_place(here: &SettingsBytecode, there: &SettingsBytecode) -> Option<Vec<usize>> {
+    let [ours, theirs] = [here, there].map(settings_children_by_parent);
+    let root = |store: &SettingsBytecode| editor_service_root_index(store, store_service(store)?);
+    let mut rows = vec![None; there.instances.len()];
+    let mut pairs = vec![(root(here)?, root(there)?)];
+    while let Some((row, at)) = pairs.pop() {
+        let (held, stands) = (&here.instances[row], &there.instances[at]);
+        if (&held.name, &held.class_name) != (&stands.name, &stands.class_name)
+            || ours[row].len() != theirs[at].len()
+        {
+            return None;
+        }
+        rows[at] = Some(row);
+        let mut named = ahash::AHashMap::<_, Vec<_>>::new();
+        for row in ours[row].iter().rev() {
+            let name = here.instances[*row].name.as_str();
+            named.entry(name).or_default().push(*row);
+        }
+        for at in &theirs[at] {
+            let row = named.get_mut(there.instances[*at].name.as_str())?.pop()?;
+            pairs.push((row, *at));
+        }
+    }
+    rows.into_iter().collect()
+}
+
 /// The ids of the files' for the instances of Studio's store `there`, whose
 /// rows `read` gives, by the order kept of those that stand `apart`, and
 /// whether what they hold does not speak for the files' own order. `None`
@@ -772,30 +810,17 @@ fn ids_as_kept(
 ) -> Result<Option<(bool, Vec<String>)>> {
     let here = SettingsBytecode::held_structure(files)?;
     let service = store_service(&here).unwrap_or_default();
-    let places = |store: &SettingsBytecode| {
-        let rows = (0..store.instances.len()).collect::<Vec<_>>();
-        let paths = build_editor_instance_paths_for_indices(store, service, &rows);
-        let paths = paths.into_iter();
-        paths.map(|(row, path)| ((path.path_segments, path.path_ordinals), row))
-    };
-    let rows_there = places(there).collect::<ahash::AHashMap<_, _>>();
-    let row_of = (here.instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.as_str(), row))
-        .collect::<ahash::AHashMap<_, _>>();
-    // The instances of the files at each row of Studio's store.
-    let stand = |store: &SettingsBytecode| {
-        let mut stand = vec![None; there.instances.len()];
-        for (place, row) in places(store) {
-            let at = *rows_there.get(&place)?;
-            let row = *row_of.get(store.instances[row].settings_id.as_str())?;
-            let same_class = here.instances[row].class_name == there.instances[at].class_name;
-            stand[at] = same_class.then_some(row);
-        }
-        stand.into_iter().collect::<Option<Vec<_>>>()
-    };
-    let (Some(in_place), Some(as_kept)) = (stand(&here), stand(&as_kept(&here, apart))) else {
+    let kept = as_kept(&here, apart);
+    let (in_place, stands) = rayon::join(
+        || rows_in_place(&here, there),
+        || rows_in_place(&kept, there),
+    );
+    let (Some(in_place), Some(stands)) = (in_place, stands) else {
         return Ok(None);
     };
+    let row_of = rows_by_id(&kept.instances, &here.instances);
+    let as_kept = stands.into_iter().filter_map(|row| row_of[row]);
+    let as_kept = as_kept.collect::<Vec<_>>();
     let moved = (0..in_place.len()).filter(|at| in_place[*at] != as_kept[*at]);
     let moved = moved.collect::<Vec<_>>();
     let mut rows = moved.iter().map(|at| as_kept[*at]).collect::<Vec<_>>();
@@ -948,18 +973,7 @@ fn places_of_the_gone(
             continue;
         }
         let left = left.into_iter().collect::<ahash::AHashSet<_>>();
-        let staying = (0..studio.instances.len()).filter(|row| !left.contains(row));
-        let staying = staying.collect::<Vec<_>>();
-        let mut moved = places_apart(&studio, &synced)
-            .into_iter()
-            .collect::<ahash::AHashMap<_, _>>();
-        let service = store_service(&studio).unwrap_or_default();
-        for path in
-            build_editor_instance_paths_for_indices(&studio, service, &staying).into_values()
-        {
-            moved.remove(&(path.path_segments, path.path_ordinals));
-        }
-        places.0.extend(moved);
+        (places.0).extend(places_apart_of(&studio, &synced, |row| left.contains(&row)));
     }
     Ok(places)
 }
