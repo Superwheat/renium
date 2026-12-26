@@ -1666,7 +1666,7 @@ fn ask_daemon(
                 let place = place.get_or_insert_with(|| presence::known_place(project_root));
                 let (found, seen) = presence::find_studio(project_root, place)?;
                 diagnosis = seen;
-                next_look = Instant::now() + presence::LOOK_EVERY;
+                next_look = Instant::now() + presence::look_after(&found);
                 if ends_studio && let Some(pid) = presence::unconnected_studio(&diagnosis)? {
                     parameters["pid"] = json!(pid);
                     return ask_daemon(operation, project_root, parameters, approved, required);

@@ -110,35 +110,51 @@ fn process_list(titles: bool) -> Vec<StudioProcess> {
     processes
 }
 
+/// The processes that run, and whether each is Studio.
+#[cfg(target_os = "macos")]
+pub(crate) fn running_processes() -> Vec<(u32, bool)> {
+    // SAFETY: without a buffer the call only counts.
+    let running = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // More may start before the next call.
+    let mut pids = vec![0; usize::try_from(running).unwrap_or(0) + 64];
+    let size = size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: at most `size` bytes are written, which `pids` has.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(listed).unwrap_or(0));
+    pids.sort_unstable();
+    pids.into_iter()
+        .map(|pid| {
+            let program = crate::studio::native::serializer::process_executable_path(pid);
+            let studio = program.is_ok_and(|program| {
+                program.ends_with("RobloxStudio") || program.ends_with("RobloxStudio.bin")
+            });
+            (pid, studio && runs_a_program_of_its_own(pid))
+        })
+        .collect()
+}
+
+/// False for the copy of a process that one program starts another from: it
+/// looks like the process itself for a moment.
+#[cfg(target_os = "macos")]
+pub(crate) fn runs_a_program_of_its_own(pid: u32) -> bool {
+    /// "process has called exec" in `sys/proc_info.h`.
+    const PROC_FLAG_EXEC: u32 = 0x4000;
+    crate::daemon::process_info(pid).is_some_and(|info| info.pbi_flags & PROC_FLAG_EXEC != 0)
+}
+
 #[cfg(target_os = "macos")]
 fn process_list(titles: bool) -> Vec<StudioProcess> {
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,comm="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut processes = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
-            continue;
-        };
-        let command = parts.collect::<Vec<_>>().join(" ");
-        if matches!(
-            command.rsplit('/').next(),
-            Some("RobloxStudio" | "RobloxStudio.bin")
-        ) {
-            processes.push(StudioProcess {
-                pid,
-                started_unix: studio_process_started_unix(pid),
-                title: titles
-                    .then(|| crate::studio::input::studio_window_title(pid).ok())
-                    .flatten(),
-            });
-        }
-    }
-    processes
+    running_processes()
+        .into_iter()
+        .filter(|(_, studio)| *studio)
+        .map(|(pid, _)| StudioProcess {
+            pid,
+            started_unix: studio_process_started_unix(pid),
+            title: titles
+                .then(|| crate::studio::input::studio_window_title(pid).ok())
+                .flatten(),
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
