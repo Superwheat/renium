@@ -243,6 +243,9 @@ pub(super) fn leave_what_moved(
             }
         }
     }
+    if stood.is_empty() {
+        return Ok(());
+    }
     let mut stand = HashMap::new();
     for (path, now) in &files.entries {
         let was = last.entries.get(path);
