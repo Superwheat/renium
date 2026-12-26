@@ -4018,6 +4018,60 @@ fn a_script_without_children_stays_in_the_folder_both_sides_have() {
     }
 }
 
+/// Each side moved an instance into a script, and the decisions take both out
+/// of it again.
+#[test]
+fn a_script_that_loses_what_both_sides_put_into_it_has_its_plain_file() {
+    let side = |file: &str, one: usize, other: usize| {
+        let rows = [
+            ("a", "A", "ModuleScript"),
+            ("there", "There", "Folder"),
+            ("one", "One", "Folder"),
+            ("other", "Other", "Folder"),
+        ];
+        let mut side = scripts_snapshot(&rows, &[(file, "return 1")]);
+        let store = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+        let mut document = settings_document(side.entries.get(store)).unwrap();
+        document.instances[3].parent_index = Some(one);
+        document.instances[4].parent_index = Some(other);
+        let store_now = SnapshotEntry::File(encode_settings_bytecode(&document).unwrap());
+        side.entries.insert(store.into(), store_now);
+        side
+    };
+    let last = side("A.luau", 0, 0);
+    let (files, studio) = (side("A/init.luau", 1, 2), side("A/init.luau", 2, 1));
+    for last in [Some(&last), None] {
+        let merge = |by_id: BTreeMap<String, ConflictSide>| {
+            let decisions = ConflictDecisions {
+                preference: ConflictPreference::None,
+                by_id,
+            };
+            merge_snapshots_with_changes(last, &files, &studio, decisions, None).unwrap()
+        };
+        let first = last.is_none();
+        let sides = (merge(BTreeMap::new()).1.into_iter()).map(|conflict| {
+            let side = match conflict.instance.unwrap().id.as_str() {
+                "one" => ConflictSide::Studio,
+                _ => ConflictSide::Editor,
+            };
+            (conflict.id, side)
+        });
+        let sides = sides.collect::<BTreeMap<_, _>>();
+        assert_eq!(sides.len(), 2, "first pairing: {first}");
+        let (merged, conflicts, _) = merge(sides);
+        assert!(
+            conflicts.is_empty(),
+            "first pairing: {first}: {conflicts:?}"
+        );
+        let texts = ["A/init.luau", "A.luau"].map(|file| script_text(&merged, file));
+        assert_eq!(
+            texts,
+            [None, Some("return 1".into())],
+            "first pairing: {first}"
+        );
+    }
+}
+
 /// A store for `a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it`:
 /// a Workspace with a camera and parts of a few classes, some of them
 /// namesakes, most with a UniqueId, some holding a shared payload, a
