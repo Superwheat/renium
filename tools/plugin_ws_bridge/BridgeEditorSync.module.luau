@@ -2338,7 +2338,9 @@ local function writePropertyForSync(
 	end
 	markLiveMutation(ctx, instance)
 	local okRead, current = readProperty(instance, propertyName)
-	if propertyName == "CollisionFidelity" and instance:IsA("TriangleMeshPart") then
+	local isCooked = (propertyName == "CollisionFidelity" or propertyName == "FluidFidelity")
+		and instance:IsA("TriangleMeshPart")
+	if isCooked then
 		-- Collision geometry is cooked asynchronously for MeshParts and Unions,
 		-- even when assignment succeeds, and a Union recook queues behind the
 		-- other cooks of a large push. Keep its expected event alive until the
@@ -2383,7 +2385,7 @@ local function writePropertyForSync(
 		end
 		return false, `Roblox did not retain {propertyName} ({detail})`
 	end
-	if propertyName == "CollisionFidelity" and instance:IsA("TriangleMeshPart") and ctx ~= nil then
+	if isCooked and ctx ~= nil then
 		-- Cooking may finish after the deferred pre-write signal, with no final
 		-- signal. Consume our exact expectation before its settle window expires.
 		ctx.samplePropertyChange(instance, propertyName)
