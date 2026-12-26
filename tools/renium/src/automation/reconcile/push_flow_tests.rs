@@ -4205,6 +4205,60 @@ fn a_file_that_is_back_where_a_script_moved_from_is_sent() -> Result<()> {
     Ok(())
 }
 
+/// A copy that stands where a script moved from has the text of the last sync,
+/// so nothing tells Live Sync of it. Studio gets it as the text of a new script.
+#[test]
+fn live_sync_sends_a_file_that_a_moved_script_left() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let [store, old, new] = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/Old.luau",
+        "src/ReplicatedStorage/New.luau",
+    ]
+    .map(PathBuf::from);
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    (document.instances).push(settings_instance("Main", "Old", "ModuleScript", Some(0)));
+    document.write_file(&root.join(&store))?;
+    crate::system::files::atomic_write_file(&root.join(&old), b"return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    document.instances.last_mut().unwrap().name = "New".into();
+    document.write_file(&root.join(&store))?;
+    fs::copy(root.join(&old), root.join(&new))?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+            let sent = (changes.source_changes.iter())
+                .map(|script| (&*script.path_segments[1], script.source.as_deref()));
+            let text = Some("return 1");
+            assert_eq!(
+                sent.collect::<BTreeMap<_, _>>(),
+                [("New", text), ("Old", text)].into()
+            );
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &[store, new], None)?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    Ok(())
+}
+
 /// Files that are gone for a moment take their scripts out of the store. One
 /// that is there gives its script back, or Studio would keep that for good, and
 /// one that is not is sent when it comes.
