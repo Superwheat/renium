@@ -3377,7 +3377,7 @@ fn automation_dispatch_managed(
     // A direct edit arrives on a context of its own; only a context attached
     // to the running session can pause it and pull the edit into the files.
     if writes_studio_directly {
-        let _ = state.live_sync().attach(context, bridge);
+        let _ = state.live_sync().attach(context);
     }
     if pauses_file_watcher {
         state.live_sync().pause(context.id);
@@ -4120,7 +4120,7 @@ fn automation_live_operation_result(
     let attached_session = if options.manage_files {
         state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     } else {
         false
@@ -4455,7 +4455,7 @@ fn restore_persisted_live_sync(
             .map_err(automation_failure)?
         || state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     {
         return Ok(());
@@ -6802,6 +6802,41 @@ mod tests {
         assert!(matches!(bound(), Ok(Some(_))));
         persons.kill().unwrap();
         persons.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_goes_on_with_its_open_place_under_another_name() {
+        use crate::automation::reconcile::synced_files;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
+        let root = reopen_project("renamed-place", Some("published:10:5"));
+        let (bridge, state) = (fixture(), automation::State::default());
+        let bound = || bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        let open = automation::OpenStudio {
+            target: published(10, 5),
+            studio: Kind::Headless,
+            pid: None,
+        };
+        automation::write_studio_target_for_root(&root, &open).unwrap();
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        let last = synced_files(&bound(), &bridge).unwrap();
+        let file = PathBuf::from("src/Main.luau");
+        let synced = [(file.clone(), "what both sides held".to_owned())];
+        let folder = [PathBuf::from("src")];
+        (last.advance(&folder, &[], synced.into_iter(), Default::default())).unwrap();
+        name_places(&bridge, 7);
+        let now = bound();
+        assert_eq!(
+            (now.runtime_id.as_deref(), now.place_id),
+            (Some("own"), Some(7))
+        );
+        let last = synced_files(&now, &bridge).unwrap();
+        assert_eq!(last.digest(&file), Some("what both sides held"));
+        assert!(state.live_sync().enabled(&now, &bridge).unwrap());
+        assert_eq!(
+            automation::studio_target_for_root(&root),
+            Some(published(10, 7))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

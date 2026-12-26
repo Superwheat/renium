@@ -15,8 +15,8 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairMode, PairSetup, deferred_fields_error, edited_aside, held_pull_proof, lost_with_a_store,
-    push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
+    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, held_pull_proof,
+    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
     studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
@@ -35,7 +35,9 @@ use crate::snapshot::export::{
 use crate::studio::automation::sessions;
 use crate::studio::bridge::{BridgeRequestLease, BridgeServer, BridgeTarget};
 use crate::system::LockRecover;
-use crate::system::files::{OnDrop, atomic_write_file, sha256_hex, unless_gone};
+use crate::system::files::{
+    OnDrop, atomic_write_file, read_file_if_present, sha256_hex, unless_gone,
+};
 use crate::system::watch::{FileWatcher, watch_error};
 
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -1108,19 +1110,19 @@ impl Manager {
     pub(crate) fn note_restore_failure(&self, context: &BoundContext, message: String) {
         self.restore_failures
             .lock_recover()
-            .insert(enabled_path(context), message);
+            .insert(enabled_path(Path::new(&context.root)), message);
     }
 
     pub(crate) fn clear_restore_failure(&self, context: &BoundContext) {
         self.restore_failures
             .lock_recover()
-            .remove(&enabled_path(context));
+            .remove(&enabled_path(Path::new(&context.root)));
     }
 
     pub(crate) fn restore_failure(&self, context: &BoundContext) -> Option<String> {
         self.restore_failures
             .lock_recover()
-            .get(&enabled_path(context))
+            .get(&enabled_path(Path::new(&context.root)))
             .cloned()
     }
 
@@ -1182,19 +1184,47 @@ impl Manager {
             .map(|session| Arc::clone(&session.control))
     }
 
-    pub(crate) fn attach(&self, context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
-        crate::plugins::verify_place_lease(context.place_id, context.resource_lease.as_ref())?;
-        let key = self.coordinator.pair_key(context, bridge)?;
-        let alias = self.sessions.lock_recover().get(&key).and_then(|session| {
-            let running = session.control.status.lock_recover().running;
-            (running
+    /// The session that runs for `root` with the Studio `runtime`, whatever its
+    /// place was called as it began.
+    fn running(&self, root: &Path, runtime: Option<&str>) -> Option<SessionAlias> {
+        let sessions = self.sessions.lock_recover();
+        let session = sessions.iter().find(|(_, session)| {
+            session.control.root == root
+                && session.runtime_id.as_deref() == runtime
+                && session.control.status.lock_recover().running
                 && !session.control.stop.load(Ordering::Acquire)
-                && session.runtime_id == context.runtime_id)
-                .then(|| SessionAlias {
-                    key: key.clone(),
-                    session_id: session.id,
-                })
         });
+        session.map(|(key, session)| SessionAlias {
+            key: key.clone(),
+            session_id: session.id,
+        })
+    }
+
+    /// Ends the session with the Studio `runtime`, whose place `was` is `now`.
+    /// One that is to run again is restored for that.
+    pub(crate) fn leave_name(
+        &self,
+        root: &Path,
+        runtime: &str,
+        [was, now]: [&PairIdentity; 2],
+    ) -> Result<()> {
+        let transition = self.transition_lock();
+        let _transition = transition.lock_recover();
+        if let Some(alias) = self.running(root, Some(runtime)) {
+            self.stop_session(&alias);
+        }
+        let path = enabled_path(root);
+        match read_file_if_present(&path)? {
+            Some(bytes) if enabled_marker_matches(&bytes, &was.target_key()) => {
+                write_enabled(&path, now.target_key())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn attach(&self, context: &BoundContext) -> Result<bool> {
+        crate::plugins::verify_place_lease(context.place_id, context.resource_lease.as_ref())?;
+        let alias = self.running(Path::new(&context.root), context.runtime_id.as_deref());
         if let Some(alias) = alias {
             self.aliases.lock_recover().insert(context.id, alias);
             return Ok(true);
@@ -1212,7 +1242,7 @@ impl Manager {
         configuration: PairConfiguration,
     ) -> Result<StartResult> {
         let phase = Instant::now();
-        if !configuration.decisions.is_empty() && self.attach(&context, &bridge)? {
+        if !configuration.decisions.is_empty() && self.attach(&context)? {
             let key = self.coordinator.pair_key(&context, &bridge)?;
             Coordinator::refuse_stale_decisions(&context, &key, &configuration.decisions)?;
         }
@@ -1526,13 +1556,9 @@ impl Manager {
         bridge: &BridgeServer,
         enabled: bool,
     ) -> Result<()> {
-        let path = enabled_path(context);
+        let path = enabled_path(Path::new(&context.root));
         if enabled {
-            let marker = EnabledMarker {
-                version: ENABLED_MARKER_VERSION,
-                target: self.coordinator.target_key(context, bridge)?,
-            };
-            atomic_write_file(&path, &serde_json::to_vec(&marker)?)
+            write_enabled(&path, self.coordinator.target_key(context, bridge)?)
         } else {
             match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -1545,7 +1571,7 @@ impl Manager {
     }
 
     pub(crate) fn enabled(&self, context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
-        let bytes = match fs::read(enabled_path(context)) {
+        let bytes = match fs::read(enabled_path(Path::new(&context.root))) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error).context("Failed to read persisted Live Sync state"),
@@ -1900,12 +1926,20 @@ impl Manager {
     }
 }
 
-fn enabled_path(context: &BoundContext) -> PathBuf {
-    Path::new(&context.root).join(".renium").join(ENABLED_FILE)
+fn enabled_path(root: &Path) -> PathBuf {
+    root.join(".renium").join(ENABLED_FILE)
+}
+
+fn write_enabled(path: &Path, target: String) -> Result<()> {
+    let marker = EnabledMarker {
+        version: ENABLED_MARKER_VERSION,
+        target,
+    };
+    atomic_write_file(path, &serde_json::to_vec(&marker)?)
 }
 
 pub(crate) fn saved_studio_target_for_root(root: &Path) -> Result<Option<StudioReopenTarget>> {
-    let path = root.join(".renium").join(ENABLED_FILE);
+    let path = enabled_path(root);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
