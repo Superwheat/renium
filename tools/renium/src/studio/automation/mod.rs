@@ -24,7 +24,7 @@ use crate::cli::{
     SavesMode, ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs,
     UiArgs, WaitUntilArgs,
 };
-use crate::daemon::{daemon_control_request, try_daemon_control_request};
+use crate::daemon::{can_ask_daemon, daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
@@ -6279,15 +6279,17 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
 /// time in which this process sleeps.
 fn fixed_wait_result(condition: &str, seconds: f64, bridge: &BridgeConnectionArgs) -> Value {
     let started = Instant::now();
-    let passed = daemon_result(
-        op::WAIT,
-        None,
-        json!({ "condition": condition, "timeout": seconds }),
-        false,
-        Some(bridge),
-    );
-    let passed = passed
-        .ok()
+    let passed = can_ask_daemon(false)
+        .then(|| {
+            daemon_result(
+                op::WAIT,
+                None,
+                json!({ "condition": condition, "timeout": seconds }),
+                false,
+                Some(bridge),
+            )
+        })
+        .and_then(Result::ok)
         .and_then(|passed| passed["waitedSeconds"].as_f64());
     let mut waited = passed.unwrap_or(0.0).max(started.elapsed().as_secs_f64());
     if waited < seconds {

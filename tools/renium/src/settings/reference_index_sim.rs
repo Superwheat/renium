@@ -58,11 +58,14 @@ fn a_reference_finds_the_instance_each_of_its_selectors_names() {
         for (row, (names, ordinals)) in paths.collect::<Vec<_>>() {
             let id = &document.instances[row].settings_id;
             let exact = json!({"pathSegments": names, "pathOrdinals": ordinals});
+            let anew =
+                json!({"settingsId": "gone", "pathSegments": names, "pathOrdinals": ordinals});
             let all = json!({"instanceIndex": row + 1, "settingsId": id, "pathSegments": names, "pathOrdinals": ordinals});
             for reference in [
                 json!({ "settingsId": id }),
                 json!({ "ref": id }),
                 exact,
+                anew,
                 all,
             ] {
                 assert_eq!(

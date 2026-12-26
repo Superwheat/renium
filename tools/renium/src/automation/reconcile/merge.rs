@@ -1,7 +1,8 @@
+use super::common_state::with_ids_since;
 use super::file_edits::is_lost_text;
 use super::kept_scripts::{with_kept_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
-use super::moves_across::MovedAcross;
+use super::moves_across::{MovedAcross, studio_moved_what_the_files_removed};
 use super::unlike_rows::unlike_rows;
 use super::*;
 use crate::snapshot::export::is_store_path;
@@ -37,6 +38,7 @@ pub(crate) fn merge_snapshots_with_changes(
         studio,
         paired: None,
         aligned: None,
+        lost: &[],
     };
     merge_snapshot_sides(&sides, decisions.into(), known_differences)
 }
@@ -64,7 +66,13 @@ pub(crate) fn merge_snapshot_sides(
         return Ok(merge);
     }
     let mut prepared = HashMap::new();
-    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+    // A store that the files lost would hold those scripts alone.
+    let is_lost = |path: &PathBuf| {
+        let held = sides.baseline.map(|last| &last.entries);
+        !files.contains_key(path) && held.is_some_and(|held| held.contains_key(path))
+    };
+    let stores = changes.studio.iter().filter(|path| is_store_path(path));
+    for path in stores.filter(|path| !is_lost(path)) {
         let current = settings_document(files.get(path))?;
         let mut previous = settings_document(studio.get(path))?;
         align_settings_ids_to_reference(&current, &mut previous);
@@ -90,19 +98,89 @@ fn merge_sides_with_scripts(
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
     let Some(lost) = LostFiles::find(sides)? else {
-        return merge_sides_across(sides, decisions, known_differences);
+        return merge_sides_with_stores(sides, decisions, known_differences);
     };
     let before = SnapshotSides {
         editor: &lost.files,
         ..*sides
     };
     let (mut merged, conflicts, mut changes) =
-        merge_sides_across(&before, decisions, known_differences)?;
+        merge_sides_with_stores(&before, decisions, known_differences)?;
     lost.settle(sides, &mut merged, &mut changes)?;
     Ok((merged, conflicts, changes))
 }
 
+fn merge_sides_with_stores(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let Some(WithLostStores {
+        baseline,
+        files,
+        lost,
+        given,
+    }) = with_lost_stores(sides)?
+    else {
+        return merge_sides_across(sides, decisions, known_differences);
+    };
+    let differences =
+        known_differences.map(|paths| paths.union(&given).cloned().collect::<HashSet<_>>());
+    let with_lost = SnapshotSides {
+        baseline: Some(&baseline),
+        editor: &files,
+        paired: None,
+        aligned: None,
+        lost: &lost,
+        ..*sides
+    };
+    let (merged, conflicts, mut changes) =
+        merge_sides_across(&with_lost, decisions, differences.as_ref())?;
+    for path in given {
+        let [is, was] = [&merged, sides.editor].map(|side| side.entries.get(&path));
+        if entries_equivalent(&path, was, is) {
+            changes.editor.remove(&path);
+        } else {
+            changes.editor.insert(path);
+        }
+    }
+    Ok((merged, conflicts, changes))
+}
+
 fn merge_sides_across(
+    sides: &SnapshotSides<'_>,
+    decisions: ConflictDecisions,
+    known_differences: Option<&HashSet<PathBuf>>,
+) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    if !studio_moved_what_the_files_removed(sides)? {
+        return merge_files_across(sides, decisions, known_differences);
+    }
+    let turned = SnapshotSides {
+        editor: sides.studio,
+        studio: sides.editor,
+        paired: None,
+        aligned: None,
+        ..*sides
+    };
+    let Some(moved) = MovedAcross::find(&turned, known_differences)? else {
+        return merge_files_across(sides, decisions, known_differences);
+    };
+    let before = SnapshotSides {
+        studio: &moved.files,
+        paired: None,
+        aligned: None,
+        ..*sides
+    };
+    let (mut merged, mut conflicts, mut changes) =
+        merge_files_across(&before, decisions, moved.differences.as_ref())?;
+    std::mem::swap(&mut changes.editor, &mut changes.studio);
+    moved.settle(&turned, &mut merged, &mut conflicts, &mut changes)?;
+    std::mem::swap(&mut changes.editor, &mut changes.studio);
+    changes.aligned_studio.clear();
+    Ok((merged, conflicts, changes))
+}
+
+fn merge_files_across(
     sides: &SnapshotSides<'_>,
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
@@ -275,44 +353,30 @@ fn merge_sides(
     conflicts: &mut ConflictLog,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, MergeChanges)> {
-    let Some((baseline, files, given)) = with_lost_stores(sides, conflicts)? else {
-        return merge_each_path(sides, conflicts, known_differences);
-    };
-    let differences = known_differences.map(|paths| paths.union(&given).cloned().collect());
-    let with_lost = SnapshotSides {
-        baseline: Some(&baseline),
-        editor: &files,
-        paired: None,
-        aligned: None,
-        ..*sides
-    };
-    let (merged, mut changes) = merge_each_path(&with_lost, conflicts, differences.as_ref())?;
-    for path in given {
-        let [is, was] = [&merged, sides.editor].map(|side| side.entries.get(&path));
-        if entries_equivalent(&path, was, is) {
-            changes.editor.remove(&path);
-        } else {
-            changes.editor.insert(path);
-        }
+    // Only Studio's store may stand, never an empty service, so that is asked.
+    for store in sides.lost {
+        let message = missing_store_message(&[store]);
+        let mut conflict =
+            Conflict::new(ConflictKind::Store, store, message).only(ConflictSide::Studio);
+        conflict.absent = vec!["files".to_string()];
+        conflicts.settle(conflict);
     }
-    Ok((merged, changes))
+    merge_each_path(sides, conflicts, known_differences)
 }
 
-type WithLostStores<'a> = (
-    std::borrow::Cow<'a, ProjectSnapshot>,
-    ProjectSnapshot,
-    HashSet<PathBuf>,
-);
+struct WithLostStores<'a> {
+    baseline: std::borrow::Cow<'a, ProjectSnapshot>,
+    files: ProjectSnapshot,
+    lost: Vec<PathBuf>,
+    /// The paths where these files are not as they are.
+    given: HashSet<PathBuf>,
+}
 
 /// The last sync, and the files with each store they lost and what is gone
-/// with it as that sync left them: they say nothing of the service. The other
-/// scripts there go by the form of file that Studio's side has. Also gives
-/// the paths where the files are then not as they are. Only Studio's store may
-/// stand, never an empty service, so that is asked.
-fn with_lost_stores<'a>(
-    sides: &SnapshotSides<'a>,
-    conflicts: &mut ConflictLog,
-) -> Result<Option<WithLostStores<'a>>> {
+/// with it as that sync left them, but for what moved to another store: they
+/// say nothing of the service. The other scripts there go by the form of file
+/// that Studio's side has.
+fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStores<'a>>> {
     let Some(baseline) = sides.baseline else {
         return Ok(None);
     };
@@ -328,18 +392,22 @@ fn with_lost_stores<'a>(
     if lost.is_empty() {
         return Ok(None);
     }
-    for store in &lost {
-        let message = missing_store_message(&[store]);
-        let mut conflict =
-            Conflict::new(ConflictKind::Store, store, message).only(ConflictSide::Studio);
-        conflict.absent = vec!["files".to_string()];
-        conflicts.settle(conflict);
-    }
     let mut baseline = std::borrow::Cow::Borrowed(baseline);
     for [from, to] in scripts_in_other_form(&baseline, &lost, &[sides.studio], false) {
         let entries = &mut baseline.to_mut().entries;
         let text = entries.remove(&from);
         entries.extend(text.map(|text| (to, text)));
+    }
+    for store in &lost {
+        let sides = [&*baseline, sides.studio].map(|side| side.entries.get(store));
+        if let [
+            Some(SnapshotEntry::File(held)),
+            Some(SnapshotEntry::File(studio)),
+        ] = sides
+            && let Some(held) = with_ids_since(held, studio)?
+        {
+            (baseline.to_mut().entries).insert(store.clone(), SnapshotEntry::File(held));
+        }
     }
     let last = (baseline.entries.iter())
         .filter(|(_, entry)| !matches!(entry, SnapshotEntry::Directory))
@@ -348,9 +416,10 @@ fn with_lost_stores<'a>(
         .cloned()
         .collect::<HashSet<_>>();
     given.extend(lost.iter().cloned());
-    let unknown = given.extract_if(|path| is_lost_text(&baseline.entries[path]));
-    for path in unknown.collect::<Vec<_>>() {
-        baseline.to_mut().entries.remove(&path);
+    let lost_texts = given.extract_if(|path| is_lost_text(&baseline.entries[path]));
+    let mut unknown = BTreeMap::new();
+    for path in lost_texts.collect::<Vec<_>>() {
+        unknown.extend(baseline.to_mut().entries.remove_entry(&path));
     }
     let mut files = sides.editor.clone();
     for path in &given {
@@ -358,13 +427,27 @@ fn with_lost_stores<'a>(
             .entries
             .insert(path.clone(), baseline.entries[path].clone());
     }
+    let went = leave_what_moved(&mut files, &baseline, &lost, &|path| given.contains(path))?;
+    for path in &went {
+        if let Some((path, text)) = unknown.remove_entry(path) {
+            baseline.to_mut().entries.insert(path, text);
+        }
+    }
+    given.retain(|path| files.entries.contains_key(path));
+    let of = |store: &PathBuf| lost.contains(store);
+    given.extend(with_what_may_have_moved(&mut files, &baseline, &lost, &of)?.paths);
     let known = [sides.studio, &*baseline];
     for [from, to] in scripts_in_other_form(&files, &lost, &known, true) {
         let text = files.entries.remove(&from);
         files.entries.extend(text.map(|text| (to.clone(), text)));
         given.extend([from, to]);
     }
-    Ok(Some((baseline, files, given)))
+    Ok(Some(WithLostStores {
+        baseline,
+        files,
+        lost,
+        given,
+    }))
 }
 
 fn merge_each_path(
@@ -691,6 +774,18 @@ pub(super) fn script_entry<'a>(
     entry.or_else(|| entries.get(&other_file_form(path)?))
 }
 
+/// The file the `files` have for the script at `desired` where that is in its
+/// other form and their store, whose scripts are `named`, has no script there.
+fn unnamed_script(
+    files: &ProjectSnapshot,
+    desired: &Path,
+    named: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    let file = other_file_form(desired).filter(|file| files.entries.contains_key(file))?;
+    let is_named = files.entries.contains_key(desired) || named.values().any(|path| *path == file);
+    (!is_named).then_some(file)
+}
+
 pub(crate) fn changed_script_source_ids(
     settings_path: &Path,
     baseline: &SettingsBytecode,
@@ -991,22 +1086,27 @@ pub(crate) fn settle_script_paths(
             |path| studio.entries.contains_key(path),
         );
         let mut one_sided = Vec::new();
+        let mut unnamed = Vec::new();
         let names = InstanceNames::default();
         for (id, desired) in &merged_paths {
-            let (editor_path, studio_path) =
-                match (editor_by_merged_id.get(id), studio_by_merged_id.get(id)) {
-                    (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
-                    (Some(path), None) => {
-                        one_sided.push((desired, editor.entries.get(path)));
-                        continue;
-                    }
-                    (None, Some(path)) => {
-                        one_sided.push((desired, studio.entries.get(path)));
-                        continue;
-                    }
-                    (None, None) => continue,
-                };
-            let baseline_path = baseline_paths.get(id);
+            let found = match (editor_by_merged_id.get(id), studio_by_merged_id.get(id)) {
+                (None, Some(_)) => unnamed_script(editor, desired, &editor_by_merged_id),
+                _ => None,
+            };
+            let editor_path = editor_by_merged_id.get(id).or(found.as_ref());
+            let (editor_path, studio_path) = match (editor_path, studio_by_merged_id.get(id)) {
+                (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
+                (Some(path), None) => {
+                    one_sided.push((desired, editor.entries.get(path)));
+                    continue;
+                }
+                (None, Some(path)) => {
+                    one_sided.push((desired, studio.entries.get(path)));
+                    continue;
+                }
+                (None, None) => continue,
+            };
+            let baseline_path = baseline_paths.get(id).or(found.as_ref());
             if editor_path == desired
                 && studio_path == desired
                 && baseline_path.is_none_or(|path| path == desired)
@@ -1014,7 +1114,7 @@ pub(crate) fn settle_script_paths(
                 continue;
             }
             let base = baseline_path
-                .and_then(|path| baseline.and_then(|snapshot| snapshot.entries.get(path)));
+                .and_then(|path| baseline.and_then(|side| script_entry(&side.entries, path)));
             // The files moved it to where Studio did, and lost its store.
             let moved = || {
                 let file = script_entry(&editor.entries, desired);
@@ -1057,6 +1157,7 @@ pub(crate) fn settle_script_paths(
                 }
                 None => removed.push((desired.clone(), base, sources)),
             }
+            unnamed.extend(found);
         }
         // A script only one side has takes its text from that side: where a
         // preference brought it back against the other side's removal, and
@@ -1080,6 +1181,7 @@ pub(crate) fn settle_script_paths(
             .values()
             .chain(editor_paths.values())
             .chain(studio_paths.values())
+            .chain(&unnamed)
             .filter(|path| !desired_paths.contains(path) && !renamed.contains(path))
             .cloned()
             .collect::<BTreeSet<_>>();
