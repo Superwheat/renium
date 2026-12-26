@@ -846,7 +846,7 @@ fn a_kept_check_runs_by_name_and_tells_only_what_changed() {
     let said = text(&result);
     assert_eq!(result["isError"], false, "{said}");
     assert!(
-        said.contains(r#"coins: kept (2 steps). Next time: ["ps"],["do","coins"]"#),
+        said.contains("coins: kept (2 steps). Next time: ps, then do coins"),
         "{said}"
     );
     assert!(said.contains("\nLeft out: steps 1, 2\n"), "{said}");

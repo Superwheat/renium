@@ -139,15 +139,10 @@ pub(crate) fn run_checks(args: DoArgs) -> Result<()> {
 const QUICK_START: &str = concat!(
     "Renium ",
     env!("CARGO_PKG_VERSION"),
-    " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
-    "sr A B:20-45 or sg TEXT --fn reads local scripts. ",
-    "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (not on a Mac). ",
-    "RENIUM/map.md lists the checks kept so far: do NAME runs one again. ",
-    "For interactive Play use play -s (--net high for lag), lc CODE (--times 3 at once, --server LUAU read before and after) or l --server CODE, then play -x. ",
-    "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
-    "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
-    "wait -p 1 'Shop.Window and me@Coins>0' --shot. ",
-    "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui --lit), its moments or those of --run LUAU with --frames-ms 0,100,250. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names what limits the frame, slowest scripts and memory; perf scene|assets|network -p 1 what costs drawing, memory, traffic; perf -p 1 --repeat 300 CODE what every run leaves behind. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
+    " for Roblox Studio: reads and edits scripts and instances, runs Luau, plays and tests the game as a player, takes pictures, measures. ",
+    "The project's RENIUM.md is the guide to it: where it is not in your context, read it with your first look (docs RENIUM prints it, init makes it in a new folder). ",
+    "A first look, all in one call: docs best-practices/ui (or world, gameplay, saves, security, debugging, performance, refactoring, effects) for the kind of work, sg TEXT --fn or sr A B:20-45 for scripts, tr Workspace.Map or ui StarterGui.Shop for instances. ",
+    "docs undo a change names the command for a job. Errors name the choices: skip status, version and help."
 );
 
 const RUN: &str = "Commands without rbx in front, one to a line, quoted as in bash. Long text, such as a new script, Luau or the instances of ba, stands below its command as it is:
@@ -1576,7 +1571,11 @@ fn extract_step_images(
         let sheet = full
             .parent()
             .is_some_and(|folder| folder.extension().is_some_and(|name| name == "review"));
-        blocks.push(replies::capture(&full, mime, limit, detail || sheet));
+        let mut image = replies::capture(&full, mime, limit, detail || sheet);
+        if option_value(args, &["--output-mode"]) == "json" {
+            image.own_path = None;
+        }
+        blocks.push(image);
     }
     blocks
 }
@@ -2151,6 +2150,26 @@ mod tests {
             assert_eq!(shown.info().width, width, "{cmd}");
             let expected = text.replace("2199", &width.to_string());
             assert_eq!(result["content"][1]["text"], expected);
+        }
+        let own = crate::system::captures::new_file("shot_inline.png").unwrap();
+        std::fs::copy(root.join("shot.png"), &own).unwrap();
+        for (text, kept) in [
+            (
+                json!({"ok": true, "path": own, "view": 1}),
+                r#"{"ok":true,"view":1}"#,
+            ),
+            (json!({"changed": [], "shot": own}), r#"{"changed":[]}"#),
+        ] {
+            let images = extract_step_images(
+                &["sc".into()],
+                &text.to_string(),
+                &root,
+                MAX_INLINE_IMAGE_BYTES,
+                false,
+            );
+            let content = vec![text_content(text.to_string())];
+            let result = replies::Replies::default().finish(content, images, &[]);
+            assert_eq!(result["content"][0]["text"], kept);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

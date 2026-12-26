@@ -16,11 +16,34 @@ pub(super) const FORMS: &str =
 /// Commands that read their text from stdin where a `-` stands for it.
 const TAKE_INPUT: [&str; 5] = ["l", "lc", "ba", "ck", "terrain"];
 
+/// Whether the last word is an option that still needs its value.
+fn awaits_value(args: &[String]) -> bool {
+    let args = match args {
+        [first, rest @ ..] if first == "rbx" => rest,
+        args => args,
+    };
+    let option = args.last().and_then(|word| word.strip_prefix("--"));
+    let Some(((_, name), option)) = step_subcommand(args).zip(option) else {
+        return false;
+    };
+    let line = std::iter::once("rbx").chain(args.iter().map(String::as_str));
+    let line = line.map(std::ffi::OsString::from).collect::<Vec<_>>();
+    let commands = crate::cli::commands_for(&line);
+    let mut options = (commands.find_subcommand(name).into_iter())
+        .flat_map(|command| command.get_arguments())
+        .filter(|arg| arg.get_action().takes_values());
+    options.any(|arg| {
+        let aliases = arg.get_all_aliases().unwrap_or_default();
+        (arg.get_long() == Some(option) || aliases.contains(&option))
+            && (arg.get_num_args()).is_none_or(|words| words.min_values() > 0)
+    })
+}
+
 /// The commands of `text`, each with the text of its heredoc.
 fn lines(text: &str) -> Result<Vec<Command>, String> {
     let text = text.replace("\r\n", "\n");
     let mut commands: Vec<Command> = vec![Command::default()];
-    let mut heredocs = Vec::<(usize, String)>::new();
+    let mut heredocs = Vec::<(usize, Option<usize>, String)>::new();
     let mut in_pipe = false;
     let mut rest = text.as_str();
     while !rest.is_empty() {
@@ -33,9 +56,12 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
         let mut ends = true;
         if let Some(after) = rest.strip_prefix('\n') {
             rest = after;
-            for (at, mark) in heredocs.drain(..) {
+            for (at, value, mark) in heredocs.drain(..) {
                 let (input, after) = heredoc(rest, mark)?;
-                commands[at].1 = Some(input.to_owned());
+                match value {
+                    Some(value) => commands[at].0[value] = input.to_owned(),
+                    None => commands[at].1 = Some(input.to_owned()),
+                }
                 rest = after;
             }
         } else if let Some(after) = alone("&&").or_else(|| alone(";")) {
@@ -45,7 +71,13 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             ends = false;
         } else if let Some(after) = rest.strip_prefix("<<") {
             let (mark, after) = checks::next_word(after.strip_prefix('-').unwrap_or(after))?;
-            heredocs.push((at, mark.ok_or("<< needs the word that ends its text")?));
+            let args = &mut commands[at].0;
+            let value = awaits_value(args).then(|| {
+                args.push(String::new());
+                args.len() - 1
+            });
+            let mark = mark.ok_or("<< needs the word that ends its text")?;
+            heredocs.push((at, value, mark));
             rest = after;
             ends = false;
         } else {
@@ -71,7 +103,7 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
             in_pipe = false;
         }
     }
-    if let Some((_, mark)) = heredocs.first() {
+    if let Some((.., mark)) = heredocs.first() {
         heredoc(rest, mark)?;
     }
     for (args, input) in &mut commands {
@@ -183,13 +215,13 @@ pub(super) fn shell_line(args: &[String]) -> Option<String> {
         });
         let run = lines.collect::<Vec<_>>().join("\n");
         return Some(format!(
-            "args is one command, not a shell line. Send {}",
+            "That is no single command. Send {}",
             serde_json::json!({ "run": run })
         ));
     }
     let extra = args[at..].join(" ");
     Some(format!(
-        "args is one command, not a shell line. Leave out `{extra}`; --limit N shortens a list"
+        "That is no single command. Leave out `{extra}`; --limit N shortens a list"
     ))
 }
 
@@ -263,6 +295,10 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
         (
             json!({"run": "se A.luau --new <<'EOF'\r\nprint(\"it's\")\n\n  -- <<X\r\nEOF\r\nl --server <<-X && ba - <<\"Y Z\"\n1\n  X\nPad Part\nY Z\nps"}),
             "se|A.luau|--new < print(\"it's\")\n\n  -- <<X\n; l|--server|- < 1\n; ba|- < Pad Part\n; ps",
+        ),
+        (
+            json!({"run": "rbx test --push A --server <<'EOF' --shot\nlocal a = 1\nreturn a\nEOF\nbs A -p <<B\nx\nB"}),
+            "test|--push|A|--server|local a = 1\nreturn a\n|--shot; bs|A|-p < x\n",
         ),
         (
             json!({"run": "l --server \"return `\\`{me.Name}\\`, \\$ \\n`\" 'a\n  b'"}),
