@@ -34,7 +34,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 
 ## Calling rbx
 
-- `run` takes one command to a line. Code, sources and lists of instances stand below their command between `<<'EOF'` and `EOF`, just as they are.
+- `run` takes one command to a line. Code, sources and lists of instances stand below their command between `<<'EOF'` and `EOF`, just as they are, also as the value of an option (`rbx test --server <<'EOF'`).
 - Edits, then `play -s` (or `play -r`, `test --push --keep-open`) and the checks as separate calls in the same message: calls for one place run in the order sent, and the last check ends with `play -x`. The shell does not wait for them: what it edits is pushed in the next message.
 - Steps that prove something: add `"keep":"shop: buying takes the price"`. After a later change `rbx ps` and `rbx do shop` run them again and tell only what changed; `RENIUM/map.md` lists the kept ones.
 - Pictures come inline and clean up after themselves; name a file only when the user should have it. `--crop PATH` shows a part at every pixel.
