@@ -460,6 +460,7 @@ mod tests {
     #[cfg(windows)]
     fn a_panel_that_opens_during_a_capture_is_never_in_the_picture() {
         use std::ptr::null_mut;
+        use std::sync::atomic::AtomicI32;
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, MoveWindow, SW_HIDE, SW_SHOWNA, ShowWindow, WS_CHILD,
@@ -541,12 +542,21 @@ mod tests {
         );
         assert!(started.elapsed() >= STANDS_UNASKED);
 
+        static SEEN: AtomicI32 = AtomicI32::new(0);
+        fn place_of(pid: u32, id: i64) -> Result<Option<Place>> {
+            let place = platform::place_of(pid, id)?;
+            SEEN.store(place.map_or(0, |place| place.size.1), Ordering::Release);
+            Ok(place)
+        }
         let flips = std::cell::Cell::new(0);
-        let flipped = fresh.clone().picture(
+        let flipped = View { place_of, ..fresh }.picture(
             &|| {
                 if flips.get() < 2 {
+                    SEEN.store(200, Ordering::Release);
                     unsafe { MoveWindow(view, 0, 0, 400, 100, 0) };
-                    std::thread::sleep(Duration::from_millis(30));
+                    while SEEN.load(Ordering::Acquire) == 200 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     unsafe { MoveWindow(view, 0, 0, 400, 200, 0) };
                     flips.set(flips.get() + 1);
                 }
