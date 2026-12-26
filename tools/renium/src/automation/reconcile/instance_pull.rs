@@ -1137,7 +1137,8 @@ pub(crate) fn taken_in_parts(
         match take(&named)? {
             Ok(mut taken) => {
                 whole.append(&mut taken.whole);
-                for store in &mut taken.stores {
+                let stores = (taken.stores.iter_mut()).filter(|store| is_store_path(&store.path));
+                for store in stores {
                     if let Some(SnapshotEntry::File(before)) = held.entries.get(&store.path)
                         && !settles_weld_states(before, store)?
                     {
