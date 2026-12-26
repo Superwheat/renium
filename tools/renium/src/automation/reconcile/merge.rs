@@ -717,6 +717,18 @@ pub(super) fn script_entry<'a>(
     entry.or_else(|| entries.get(&other_file_form(path)?))
 }
 
+/// The file the `files` have for the script at `desired` where that is in its
+/// other form and their store, whose scripts are `named`, has no script there.
+fn unnamed_script(
+    files: &ProjectSnapshot,
+    desired: &Path,
+    named: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    let file = other_file_form(desired).filter(|file| files.entries.contains_key(file))?;
+    let is_named = files.entries.contains_key(desired) || named.values().any(|path| *path == file);
+    (!is_named).then_some(file)
+}
+
 pub(crate) fn changed_script_source_ids(
     settings_path: &Path,
     baseline: &SettingsBytecode,
@@ -1011,22 +1023,27 @@ pub(crate) fn settle_script_paths(
             |path| studio.entries.contains_key(path),
         );
         let mut one_sided = Vec::new();
+        let mut unnamed = Vec::new();
         let names = InstanceNames::default();
         for (id, desired) in &merged_paths {
-            let (editor_path, studio_path) =
-                match (editor_by_merged_id.get(id), studio_by_merged_id.get(id)) {
-                    (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
-                    (Some(path), None) => {
-                        one_sided.push((desired, editor.entries.get(path)));
-                        continue;
-                    }
-                    (None, Some(path)) => {
-                        one_sided.push((desired, studio.entries.get(path)));
-                        continue;
-                    }
-                    (None, None) => continue,
-                };
-            let baseline_path = baseline_paths.get(id);
+            let found = match (editor_by_merged_id.get(id), studio_by_merged_id.get(id)) {
+                (None, Some(_)) => unnamed_script(editor, desired, &editor_by_merged_id),
+                _ => None,
+            };
+            let editor_path = editor_by_merged_id.get(id).or(found.as_ref());
+            let (editor_path, studio_path) = match (editor_path, studio_by_merged_id.get(id)) {
+                (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
+                (Some(path), None) => {
+                    one_sided.push((desired, editor.entries.get(path)));
+                    continue;
+                }
+                (None, Some(path)) => {
+                    one_sided.push((desired, studio.entries.get(path)));
+                    continue;
+                }
+                (None, None) => continue,
+            };
+            let baseline_path = baseline_paths.get(id).or(found.as_ref());
             if editor_path == desired
                 && studio_path == desired
                 && baseline_path.is_none_or(|path| path == desired)
@@ -1034,7 +1051,7 @@ pub(crate) fn settle_script_paths(
                 continue;
             }
             let base = baseline_path
-                .and_then(|path| baseline.and_then(|snapshot| snapshot.entries.get(path)));
+                .and_then(|path| baseline.and_then(|side| script_entry(&side.entries, path)));
             // The files moved it to where Studio did, and lost its store.
             let moved = || {
                 let file = script_entry(&editor.entries, desired);
@@ -1077,6 +1094,7 @@ pub(crate) fn settle_script_paths(
                 }
                 None => removed.push((desired.clone(), base, sources)),
             }
+            unnamed.extend(found);
         }
         // A script only one side has takes its text from that side: where a
         // preference brought it back against the other side's removal, and
@@ -1100,6 +1118,7 @@ pub(crate) fn settle_script_paths(
             .values()
             .chain(editor_paths.values())
             .chain(studio_paths.values())
+            .chain(&unnamed)
             .filter(|path| !desired_paths.contains(path) && !renamed.contains(path))
             .cloned()
             .collect::<BTreeSet<_>>();

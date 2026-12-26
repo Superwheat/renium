@@ -2307,6 +2307,47 @@ fn a_pull_leaves_no_old_file_of_a_script_that_studio_moved_from_a_lost_store() -
 }
 
 #[test]
+fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_below_it()
+-> Result<()> {
+    for edit in ["", "return 'edited'\n"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("box", "Box", "Folder", "root2")])?;
+        let [store, folder] = day.scopes["ServerStorage"].clone();
+        let store = day.root.join(store);
+        let had = fs::read(&store)?;
+        let file = day.root.join(&folder).join("Tool.luau");
+        crate::system::files::atomic_write_file(&file, b"return 1\n")?;
+        fs::remove_file(&store)?;
+        day.run("ps")?;
+        fs::write(&store, had)?;
+        let text = format!("return 1\n{edit}");
+        fs::write(&file, &text)?;
+        let tool = {
+            let studio = day.studio.borrow();
+            let mut tools = studio.nodes.iter().filter(|(_, node)| node.name == "Tool");
+            tools.next().context("Studio has the script")?.0.clone()
+        };
+        let below = Node {
+            name: "Below".into(),
+            class: "Folder".into(),
+            parent: Some(tool.clone()),
+            source: None,
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        day.studio.borrow_mut().nodes.insert("below".into(), below);
+        day.run("lon")?;
+        let script = folder.join("Tool/init.luau");
+        assert_eq!(day.scripts()?, [script.clone()], "{edit:?}");
+        assert_eq!(fs::read_to_string(day.root.join(script))?, text);
+        let studio = day.studio.borrow();
+        let sources = studio.nodes.values().filter_map(|node| node.source.clone());
+        assert_eq!(sources.collect::<Vec<_>>(), [text]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -2418,8 +2459,8 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
         6,
         &[
             9, 11, 202, 455, 588, 813, 1017, 5000084, 5000089, 5000485, 6000107, 6000285, 6000464,
-            6000589, 6000594, 6000769, 6000891, 6000900, 6000912, 6000934, 6001033, 6001276,
-            6001414, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1003001062,
+            6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
+            997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1003001062,
             1003002068,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
