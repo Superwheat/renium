@@ -2122,6 +2122,11 @@ mod review_threshold_tests {
                         "rows": [{ "index": 0, "source": "return 1", "className": "Script" }]
                     }),
                     "getEditorMutationPackages" => json!({ "packages": [] }),
+                    "getEditorServiceChangeGenerations" => json!({
+                        "generations": { "ServerScriptService": 1 },
+                        "hasPackageLinks": { "ServerScriptService": false },
+                        "absentRoots": [],
+                    }),
                     "requestEditorPushReview" => {
                         seen.lock().unwrap().push(request["params"].clone());
                         json!({ "required": true, "reviewId": "studio-1" })
@@ -2165,7 +2170,7 @@ mod review_threshold_tests {
         let Err(skipped) = skipped else {
             panic!("a skipped review must not apply the staged push")
         };
-        assert!(skipped.is::<SkippedPushReview>());
+        assert!(skipped.is::<SkippedPushReview>(), "{skipped:#}");
         assert!(
             format!("{skipped:#}").contains("skipped at the Studio review"),
             "{skipped:#}"
