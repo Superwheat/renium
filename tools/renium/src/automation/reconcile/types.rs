@@ -3,7 +3,7 @@ use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
 use crate::settings::bytecode::blocks::same_structure_frame;
-use crate::snapshot::export::is_store_path;
+use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SnapshotEntry {
@@ -939,7 +939,8 @@ pub(super) fn remember_pushed(
     paths: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
+    let settled = (&BTreeMap::new(), SettledFiles::new());
+    remember_sent(context, bridge, (paths, &[]), project, settled)
 }
 
 /// `remember_pushed` where the files may have been edited since: what the
@@ -959,17 +960,18 @@ pub(super) fn remember_beside_edits(
             is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
         is_edited.then(|| (path.clone(), sent.clone()))
     });
-    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
+    let edited = (&edited.collect(), SettledFiles::new());
+    remember_sent(context, bridge, (paths, &[]), project, edited)
 }
 
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
-/// the stores that they hold as they were `settled`.
+/// the stores that they hold as they were `settled`, with the `scripts` of these.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
     (paths, unsent): (&[PathBuf], &[PathBuf]),
     project: &ProjectSnapshot,
-    settled: &BTreeMap<PathBuf, Vec<u8>>,
+    (settled, settled_scripts): (&BTreeMap<PathBuf, Vec<u8>>, SettledFiles),
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
@@ -1010,6 +1012,7 @@ pub(super) fn remember_sent(
         }
         super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
     }
+    both.extend(settled_scripts);
     files.advance(paths, unsent, digests, both).map(drop)
 }
 

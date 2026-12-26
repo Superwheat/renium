@@ -555,7 +555,7 @@ pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<Settings
 
 /// Whether two stores hold the same instances and each script of them the
 /// same way, but for its text: they have them in the same files.
-fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
     use crate::settings::bytecode::blocks::BlockStore;
     let same = || {
         let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
