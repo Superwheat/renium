@@ -8586,6 +8586,7 @@ fn finish_editor_change_collection(
                 changes.created.stores.push(CreatedStore {
                     service,
                     document: Arc::clone(document),
+                    below: untold.clone(),
                     untold,
                 });
             }
@@ -8841,6 +8842,7 @@ pub(crate) fn tell_of_created(
         service,
         document,
         untold,
+        ..
     } in &mut stores
     {
         let brought = (changes.instance_changes.iter())
