@@ -1744,7 +1744,7 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
     auto task = std::make_shared<PropertyCallTask>();
     const auto queue = payload.substr(0, sizeof(task->queue));
     payload.remove_prefix(queue.size());
-    if (prepareOnly ? payload.size() != 20 : payload.size() < sizeof(PropertyCallParams) || payload.size() > sizeof(PropertyCallParams) + 128 * 1024 * 1024)
+    if (prepareOnly ? payload.size() != 20 : payload.size() < sizeof(PropertyCallParams) || payload.size() > sizeof(PropertyCallParams) + renium_terrain::MostInput)
         throw std::runtime_error("Invalid protected-property request size");
     std::memcpy(&task->queue, queue.data(), queue.size());
     task->permit = permit;
@@ -2362,7 +2362,7 @@ static bool HandleClient(int client)
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
         request.command < 1 || request.command == 2 || request.command > 9 ||
         (request.command < 4 && request.pathLength == 0) ||
-        request.pathLength >= (request.command == 3 ? 128u * 1024 * 1024 + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
+        request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
         SetError(response, "invalid serializer request");
         WriteExact(client, &response, sizeof(response));
