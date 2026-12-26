@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -4181,25 +4181,33 @@ fn automation_live_operation_result(
         let key = state.live_sync().session_key(context.id);
         let persisted = state.live_sync().set_enabled(context, bridge, false);
         let daemon = state.live_sync().stop(context.id);
-        let plugin = {
+        let mut plugin = {
             let _gate = acquire_context_gate(bridge, context, operation);
+            let stop = || {
+                automation_dispatch_with_retry(
+                    operation,
+                    context,
+                    parameters,
+                    bridge,
+                    bridge_wait_seconds,
+                    false,
+                )
+            };
+            let mut stopped = None;
             if let Some(key) = &key {
-                state.live_sync().hold_last_sync(context, key, bridge);
+                (state.live_sync()).hold_last_sync(context, key, bridge, &mut || {
+                    let answer = stopped.insert(stop()).as_ref();
+                    answer
+                        .cloned()
+                        .map_err(|failure| anyhow!(failure.0.m.clone()))
+                });
             }
-            automation_dispatch_with_retry(
-                operation,
-                context,
-                parameters,
-                bridge,
-                bridge_wait_seconds,
-                false,
-            )?
+            stopped.unwrap_or_else(stop)?
         };
         persisted.map_err(automation_failure)?;
-        // The worker's final report can contain its historical error. Publish the
-        // explicit stopped state after it has joined, even if no worker survived.
-        if let Some(runtime_id) = context.runtime_id.as_deref() {
-            super::live::report_plugin_stopped(bridge, runtime_id).map_err(automation_failure)?;
+        if let Some(answer) = plugin.as_object_mut() {
+            answer.remove("retainedPushProof");
+            answer.remove("retainedPushProofLocal");
         }
         return Ok(merge_live_status(plugin, daemon, options.compact));
     }

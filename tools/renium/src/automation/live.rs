@@ -138,9 +138,9 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginLiveStatus {
+pub(crate) struct PluginLiveStatus {
     running: bool,
     paused: bool,
     read_only: bool,
@@ -291,20 +291,6 @@ pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
             format_args!("[renium] live sync claim release failed: {error:#}"),
         );
     }
-}
-
-pub(super) fn report_plugin_stopped(bridge: &BridgeServer, runtime_id: &str) -> Result<()> {
-    send_plugin_live_status(
-        bridge,
-        runtime_id,
-        &PluginLiveStatus {
-            running: false,
-            paused: false,
-            read_only: false,
-            resolution_required: false,
-            error: None,
-        },
-    )
 }
 
 #[derive(Default)]
@@ -1852,9 +1838,16 @@ impl Manager {
     }
 
     /// Keeps the last sync of the stopped session `key` as the baseline for
-    /// the commands after it, where Studio and the files still hold it.
-    pub(crate) fn hold_last_sync(&self, context: &BoundContext, key: &str, bridge: &BridgeServer) {
-        hold_last_sync(&self.coordinator, (context, bridge), key, true);
+    /// the commands after it, where Studio and the files still hold it. `stop`
+    /// ends Studio's tracking, and is not called where nothing can be kept.
+    pub(crate) fn hold_last_sync(
+        &self,
+        context: &BoundContext,
+        key: &str,
+        bridge: &BridgeServer,
+        stop: &mut dyn FnMut() -> Result<Value>,
+    ) {
+        hold_last_sync(&self.coordinator, (context, bridge), key, Some(stop));
     }
 
     pub(crate) fn stop(&self, context_id: u64) -> Value {
@@ -2445,9 +2438,9 @@ fn hold_last_sync(
     coordinator: &Coordinator,
     (context, bridge): (&BoundContext, &BridgeServer),
     key: &str,
-    stopped: bool,
+    stop: Option<&mut dyn FnMut() -> Result<Value>>,
 ) {
-    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stopped) {
+    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stop) {
         log_global(
             5,
             format_args!("[renium] baseline: not kept as Live Sync leaves it: {error:#}"),
@@ -3819,7 +3812,7 @@ impl LiveLoop {
         };
         if result.is_ok() && !push.refresh_project {
             let studio = (&self.context, &*self.bridge);
-            hold_last_sync(&self.coordinator, studio, &self.pair_key, false);
+            hold_last_sync(&self.coordinator, studio, &self.pair_key, None);
         }
         drop(gate);
         log_global(
