@@ -50,6 +50,7 @@
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
 - **Many scripts renamed while Live Sync runs.** Renaming hundreds of scripts or their folder no longer leaves old copies in Studio or scripts missing there, and 2,000 scripts renamed at once arrive in about 4 s. In 0.7.7 the next `rbx pl` could then delete those script files; `rbx rev --list` and `rbx rev --sync ID` bring them back.
+- **Pulling while both sides changed the same service.** When the files and Studio each had new changes in one service, `rbx pl` beside Live Sync kept those of the files, but `rbx ps` then called them Studio's own and did not send them, and a later pull could take them out of the files. They are sent now, and conflicts such a pull leaves stay listed until you decide them.
 - **`rbx ps` beside Live Sync.** It no longer says that changes wait for approval when the running Live Sync sends them anyway.
 - **Scripts renamed or deleted after a push by name.** In a project that was built and never pulled, `rbx ps FILE` or Live Sync could send one new or renamed script and then leave other scripts that were renamed or deleted in the files under their old names in Studio for good, while both sides were called equal. Deleting their folder ended in conflicts.
 - **Attributes that only Studio writes.** `rbx ps`, `rbx pl`, Live Sync, and merges no longer list attributes such as `RBX_OriginalTechnologyOnFileLoad`, which Studio sets itself when it loads a place, as conflicts for you to decide.
@@ -74,7 +75,7 @@
 - **Many folders removed at once.** Live Sync reads the project once for such a removal instead of once for each folder.
 - **Pushes while another program reads the project.** On Windows, `rbx ps` no longer stops with "Access is denied" when a virus scanner or indexer has a file of the edit history open for a moment.
 - **Updates beside an editor that is not on PATH.** On macOS and Windows, automatic updates and `rbx upd apply` find VS Code, Cursor, Windsurf, and VSCodium where the installer does. Before, they stopped with "No editor command was found" when the Renium extension was installed. To leave such a version, update once with `Renium: Check for Updates` in the editor or with the installer.
-- **Updates that open Studio again on Linux.** When 0.7.8 or later is updated with `--local-places save-and-close`, Renium keeps full access to the Studio it opens afterwards. Before, it warned that `renium.exe` is missing.
+- **Updates that open Studio again on Linux.** When 0.7.8 or later is updated with `--local-places save-and-close`, Renium keeps full access to the Studio it opens afterwards. Before, it warned that `renium.exe` is missing or that the daemon could not be told about that Studio.
 - **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
 
 ## 0.7.7 - 2026-12-25
