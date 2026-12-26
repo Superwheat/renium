@@ -3705,9 +3705,11 @@ pub(crate) fn import_rbx_dom_into_document(
     }
 
     let instances_before = document.instances.len();
-    let mut target_child_indices = (0..instances_before)
-        .filter(|index| document.instances[*index].parent_index == target_parent_index)
-        .collect::<Vec<_>>();
+    let siblings =
+        (document.instances.iter()).filter(|instance| instance.parent_index == target_parent_index);
+    let mut sibling_names =
+        (siblings.map(|instance| instance.name.clone())).collect::<HashSet<_>>();
+    let mut copies = HashMap::<_, usize>::new();
     let root_ref_set = root_refs.iter().copied().collect::<HashSet<_>>();
     let mut existing_settings_ids = document
         .instances
@@ -3735,23 +3737,25 @@ pub(crate) fn import_rbx_dom_into_document(
                 })?)
             };
         let name = if is_root {
-            unique_editor_child_name(document, &target_child_indices, &rbx_instance.name)
+            let copies = copies.entry(rbx_instance.name.trim()).or_default();
+            let taken = |name: &str| sibling_names.contains(name);
+            unique_editor_child_name(&rbx_instance.name, copies, taken)
         } else {
             rbx_instance.name.clone()
         };
         let settings_id =
             next_editor_settings_id_fast(&mut existing_settings_ids, &mut next_settings_id_seed);
         let new_index = document.instances.len();
+        if is_root {
+            sibling_names.insert(name.clone());
+            root_settings_ids.push(settings_id.clone());
+        }
         document.instances.push(SettingsBytecodeInstance::new(
             settings_id.clone(),
             name,
             rbx_instance.class.to_string(),
             parent_index,
         ));
-        if is_root {
-            target_child_indices.push(new_index);
-            root_settings_ids.push(settings_id.clone());
-        }
         imported_settings_ids.push(settings_id.clone());
         new_index_by_ref.insert(referent, new_index);
         settings_id_by_ref.insert(referent, settings_id);
