@@ -331,11 +331,8 @@ pub(crate) fn read_service_payload(
     for (index, unit) in path.iter().enumerate() {
         parameters[392 + index * 2..394 + index * 2].copy_from_slice(&unit.to_le_bytes());
     }
-    put_u32(
-        &mut parameters,
-        112,
-        capture_remaining_ms(started, timeout)?.min(20_000),
-    );
+    let batch_ms = u32::try_from(timeout.as_millis())?;
+    put_u32(&mut parameters, 112, batch_ms);
     put_u32(
         &mut parameters,
         1436,
@@ -349,7 +346,9 @@ pub(crate) fn read_service_payload(
     let helper_profile = crate::app::profile::span("native import helper round trip");
     let clock = super::super::super::timing::CounterAnchor::now();
     *invoked = true;
-    let exit = remote.run_owned(entry, capture_remaining_ms(started, timeout)?)?;
+    // The helper ends by itself once Studio takes no batch for that long.
+    let batches = u32::try_from(replacement.batches.len())?;
+    let exit = remote.run_owned(entry, batch_ms.saturating_mul(batches + 1))?;
     let helper_finished = Instant::now();
     drop(helper_profile);
     let _receipt_profile = crate::app::profile::span("native import receive and validate receipt");
