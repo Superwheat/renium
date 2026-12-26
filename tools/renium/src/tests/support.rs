@@ -51,6 +51,25 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// A process that outlives the test unless something stops it.
+pub(crate) fn sleeper() -> std::process::Child {
+    let mut command = if cfg!(windows) {
+        let mut command = crate::system::tools::hidden_command("ping");
+        command.args(["-n", "60", "127.0.0.1"]);
+        command
+    } else {
+        let mut command = crate::system::tools::hidden_command("sleep");
+        command.arg("60");
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 /// An empty project whose stores already have their place below `instances`.
 pub(crate) fn project_dir(tag: &str) -> PathBuf {
     let path = temp_dir(tag);
