@@ -65,7 +65,7 @@ Live sync numbers above are from November 2026 on Windows x64 with Studio 0.750.
 | Import `.rbxl` | ✅ 1.21 s · 0.68 GiB | ❌ No import | ⚠️ Failed in 2.46 s as is; 3.59 s · 2.47 GiB with 2,480 names changed | ❌ No import |
 | Build `.rbxl` | ✅ 0.80 s · 0.90 GiB | ⚠️ 3.23 s · 2.17 GiB from Rojo's project (part references missing) | ✅ 1.68 s · 2.18 GiB (from the renamed copy) | ❌ No build |
 
-Renium’s build brings back all 208,921 instances of the public place and all but 10 of its 7.1 million property values. `Chat`, `HttpService`, and `InsertService` come from the imported `.rbxl`, so a build without that file leaves them out. When we pushed the 202,552-instance place from a Mac with Renium 0.7.7, 482 properties were not written, and Renium reported it.
+A Renium build restores all 208,921 instances of the public place and every property value except 10 out of 7.1 million. Because `Chat`, `HttpService`, and `InsertService` are read from the original `.rbxl`, building without that file omits them. In a December 2026 Mac push of the 202,552-instance place, Renium 0.7.7 left 482 properties unwritten and flagged them in its output.
 
 </details>
 
@@ -109,7 +109,7 @@ Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studi
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
-In December 2026, Claude Opus 5.6 got the same 8 prompts three times with each tool, and all 48 finished games passed every check. For all 8 prompts, Renium took **27.4 minutes** and **79.5k tokens**, compared with **35.0 minutes** and **207k tokens** for Studio MCP. Renium was slower on two prompts, the sword and trading. Its agents start with the place’s scripts as files and Renium’s guides, while Studio MCP’s start with the place alone. [Every prompt, check, result, and exception](benchmarks/ai-tasks/README.md) is published.
+In December 2026, we ran Claude Opus 5.6 on the same 8 prompts three times per tool; all 48 finished games passed every check. Across all 8 prompts, Renium finished in **27.4 minutes** with **79.5k tool tokens**, while Studio MCP took **35.0 minutes** and **207k tool tokens**. Renium ran slower on two prompts (Sword and Trading). It also starts with local script files and its own guides, whereas Studio MCP starts with only the place file. See [every prompt, check, result, and exception](benchmarks/ai-tasks/README.md).
 
 <details>
 <summary>Tool tokens, calls, and cost per prompt</summary>
@@ -126,11 +126,11 @@ In December 2026, Claude Opus 5.6 got the same 8 prompts three times with each t
 
 ### Sync everything Studio actually saves
 
-<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 used 27.45 MB (18 stores and 684 scripts, excluding its 9.67 MB editor sourcemap). Rojo 7.8.1 used 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. Azul 2.7.0 used 371 MB including its 366.87 MB sourcemap and 681 scripts (no Terrain voxels or union geometry). Argon 2.0.29 stopped after 9,952 files in November 2026.">
+<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 took 27.45 MB (18 stores and 684 scripts, excluding its regenerated 9.67 MB editor sourcemap). Rojo 7.8.1 took 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. Azul 2.7.0 took 371 MB including its 366.87 MB sourcemap and 681 scripts (no Terrain voxels or union geometry). In November 2026, Argon 2.0.29 stopped after 9,952 files.">
 
 </div>
 
-Scripts stay in plain `.luau` files. Renium packs the rest of the place into compressed stores that you can diff and merge in Git. Our 37.09 MB place fits in **27.45 MB** across **18 stores** and **684 scripts**. That’s **0.74× the source size**, without the 9.67 MB `sourcemap.json` that Renium makes anew for editors. Another 58 scripts sit in `Chat` and `HttpService`, which stay in the imported `.rbxl`.
+Scripts remain plain `.luau` files, while compressed stores hold the rest of the place for Git diffs and merges. Our 37.09 MB place drops to **27.45 MB** (**0.74×**) across **18 stores** and **684 scripts**, leaving out the regenerated 9.67 MB editor `sourcemap.json`. The remaining 58 scripts sit in `Chat` and `HttpService`, which stay inside the imported `.rbxl`.
 
 | Capability | Renium | Rojo | Argon | Azul | Studio MCP |
 |---|---|---|---|---|---|
@@ -138,7 +138,7 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 | Protected properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ⚠️ Files → Studio & offline only | ⚠️ `MeshId` only (`CollisionFidelity` resets to Box) | ⚠️ `MeshId` via pack/build only (`CollisionFidelity` resets to Default) | ❌ |
 | Terrain voxels, collision hulls & unions | ✅ Full two-way | ⚠️ Hulls & unions files → Studio; voxels offline only | ❌ `MaterialColors` only | ❌ | ❌ |
 | Whole-place sync (202k instances, Nov 2026) | ✅ 2.27 s pull, 7.39 s push (0.6.18) | ❌ Out of memory (7.7.1) | ❌ Stopped / out of memory | ⚠️ 16.1 s scripts, 31.0 s pack; ~26 min projected push (2.5.0) | ❌ |
-| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped after 9,952 files (Nov 2026) | ⚠️ 371 MB packed (includes sourcemap) | ❌ |
+| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped at 9,952 files (November 2026) | ⚠️ 371 MB packed (includes sourcemap) | ❌ |
 | Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ | ❌ Needs Studio open |
 | Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard, mouse & nav only |
 | 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only; no audio control |
