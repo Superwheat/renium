@@ -281,8 +281,8 @@ fn push(
         let bytes = std::fs::read(root.join(&store))?;
         let read = document_of_targets(&bytes, chosen, false, || Some(held.clone()))?;
         if let Some((mut read, new)) = read {
-            // A plan names the properties as Roblox does, the store as it was
-            // written.
+            // The names and references of a plan's document, not the store's.
+            crate::settings::equivalence::stabilize_settings_reference_ids(&mut read);
             crate::settings::equivalence::canonicalize_settings_property_names(&mut read)?;
             document = read;
             created = Arc::new([("Workspace".to_string(), new)].into());
