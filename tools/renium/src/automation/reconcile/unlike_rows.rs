@@ -7,13 +7,14 @@ use crate::project::version_control::{RowsBeside, StoreSide, rows_apart, rows_be
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
-    same_structure_frame,
+    rows_referring, same_structure_frame,
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
     align_instance_values, canonicalize_instances, match_block_stores_compact,
     settings_ids_told_alone_with_unique_ids,
 };
+use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::store_service;
 
 const COMPARED_AT_ONCE: usize = 4_096;
@@ -44,17 +45,19 @@ pub(super) struct UnlikeRows {
 /// hold an id of the last sync for an instance of another class, or nothing
 /// pairs the instances of two copies. `paired` is the change a push found
 /// between the files and Studio, of all Studio holds or of what an import
-/// keeps of it, and `aligned` Studio's copy with the ids of the files'.
+/// keeps of it, and `aligned` Studio's copy with the ids of the files'. Without
+/// a last sync the files' copy stands for its.
 pub(super) fn unlike_rows(
     [base, files, studio]: [Option<&SnapshotEntry>; 3],
     paired: Option<&PreparedEditorSettingsChange>,
     aligned: Option<&SnapshotEntry>,
 ) -> Result<Option<([SettingsBytecode; 3], UnlikeRows)>> {
+    let first_pairing = base.is_none();
     let (
         Some(SnapshotEntry::File(base)),
         Some(SnapshotEntry::File(files)),
         Some(SnapshotEntry::File(studio)),
-    ) = (base, files, studio)
+    ) = (base.or(files), files, studio)
     else {
         return Ok(None);
     };
@@ -106,6 +109,9 @@ pub(super) fn unlike_rows(
     };
     leave_other_spellings(&mut rows, base, &studio)?;
     read_what_places_them(&mut rows);
+    if first_pairing {
+        read_what_tells_them(&mut rows, [base, &studio])?;
+    }
     let (stands, read) = (rows_that_stand(&rows), rows.read());
     // A row of a block all three hold is read of the first alone.
     let shared = &rows.shared;
@@ -437,6 +443,64 @@ fn read_what_places_them(rows: &mut RowsBeside) {
     }
 }
 
+/// Has the instances read whose place does not tell them without a last sync,
+/// but what they hold: with all below them those that are named or placed
+/// another way in Studio, and same-named siblings where one of them or an
+/// instance below it differs or they stand in another order, and what refers to
+/// one of those by its place.
+fn read_what_tells_them(rows: &mut RowsBeside, stores: [&[u8]; 2]) -> Result<()> {
+    let mut told = Vec::new();
+    let base = &rows.sides[0].structure.instances;
+    let sides = rows.sides.iter().zip(&rows.in_base).zip(stores);
+    for ((side, in_base), store) in sides {
+        let instances = &side.structure.instances;
+        let elsewhere = |row: usize| {
+            let (now, was) = (&instances[row], in_base[row].map(|row| &base[row]));
+            was.is_some_and(|was| {
+                let parent = now.parent_index.and_then(|parent| in_base[parent]);
+                (&was.name, was.parent_index) != (&now.name, parent)
+            })
+        };
+        let mut unlike = vec![false; instances.len()];
+        for row in 0..instances.len() {
+            let mut at = Some(row).filter(|_| in_base[row].is_none_or(|row| !rows.alike[row]));
+            while let Some(row) = at.filter(|row| !std::mem::replace(&mut unlike[*row], true)) {
+                at = instances[row].parent_index;
+            }
+        }
+        let name = |row: usize| (instances[row].parent_index, instances[row].name.as_str());
+        let mut of_name = AHashMap::<_, (usize, bool, Option<usize>)>::new();
+        for (row, unlike) in unlike.iter().enumerate() {
+            let (count, differs, before) = of_name.entry(name(row)).or_default();
+            *count += 1;
+            *differs |= unlike | (in_base[row] < *before);
+            *before = in_base[row];
+        }
+        let children = settings_children_by_parent(&side.structure);
+        let mut read = vec![false; instances.len()];
+        let mut below = (0..instances.len())
+            .filter(|row| elsewhere(*row) || matches!(of_name[&name(*row)], (2.., true, _)))
+            .collect::<Vec<_>>();
+        while let Some(row) = below.pop() {
+            if !std::mem::replace(&mut read[row], true) {
+                told.extend(in_base[row]);
+                below.extend(&children[row]);
+            }
+        }
+        if read.contains(&true) {
+            let leads = |_: Option<&str>, place: Option<usize>, _: &[String]| {
+                place.is_some_and(|row| read.get(row) == Some(&true))
+            };
+            let referring = rows_referring(store, leads)?;
+            told.extend(referring.into_iter().filter_map(|row| in_base[row]));
+        }
+    }
+    for row in told {
+        rows.same[row] = false;
+    }
+    Ok(())
+}
+
 impl CopyRead {
     pub(super) fn store(&self) -> &[u8] {
         &self.store
@@ -457,10 +521,12 @@ impl CopyRead {
         read.retain(|row| {
             let at = self.stands.binary_search(row).unwrap_or_default();
             let alike = alike.next() == Some(&true);
-            let left = merged
-                .instances
-                .get_mut(at)
-                .filter(|merged| alike && own.is_none_or(|own| own.instances[at] == **merged));
+            let id = &self.structure.instances[*row].settings_id;
+            let left = merged.instances.get_mut(at).filter(|merged| {
+                alike
+                    && merged.settings_id == *id
+                    && own.is_none_or(|own| own.instances[at] == **merged)
+            });
             let changed = left.is_none();
             if let Some(left) = left {
                 left.properties.clear();
