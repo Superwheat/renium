@@ -3559,12 +3559,14 @@ fn push_named(
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
     let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
+    let mut is_known = false;
     if let Some(leased) = &mut leased
         && (sends_parts || is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH)
     {
         leased.wait_for_files();
         if sends_parts {
             found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
+            is_known = is_unchanged && leased.hold_last_sync(&synced, &partly_sent);
         }
     }
     let unplaced = match &edit {
@@ -3572,7 +3574,7 @@ fn push_named(
             .names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?
             .then(NamesakesNotPlaced::default),
         None if args.replace_studio || found.lock_recover().own_places.is_some() => None,
-        None => chose_unplaced(root, &args, (&partly_sent, &synced))?,
+        None => chose_unplaced(root, &args, (&partly_sent, &synced), is_known)?,
     };
     if let Some(unplaced) = unplaced {
         if let Some(leased) = leased {
@@ -3703,11 +3705,13 @@ impl std::fmt::Display for NamesakesNotPlaced {
 
 /// Those that the push `args` chose of the `stores` by their ids, where one has
 /// same-named siblings or another name, parent or service than at the last
-/// sync, or something in it or above it has.
+/// sync, or something in it or above it has. New ones come behind their
+/// siblings where `is_known` that Studio holds the last sync.
 fn chose_unplaced(
     root: &Path,
     args: &PushEditorChangesArgs,
     (stores, synced): (&[PathBuf], &SyncedFiles),
+    is_known: bool,
 ) -> Result<Option<NamesakesNotPlaced>> {
     use crate::editor::diff::expand_ambiguous_editor_siblings;
     use crate::settings::bytecode::blocks::{decode_rows_with_structure, same_structure_frame};
@@ -3741,6 +3745,9 @@ fn chose_unplaced(
             unplaced |= rows.iter().any(is_moved);
             let new = (chosen.into_iter()).filter(|row| was[*row].is_none());
             let new = new.collect::<Vec<_>>();
+            if is_known {
+                rows.retain(|row| was[*row].is_some());
+            }
             came.extend(decode_rows_with_structure(
                 &store,
                 &document.instances,
@@ -3758,7 +3765,7 @@ fn chose_unplaced(
 
 /// What the last sync had of the instances that `came` to a store since, in
 /// the services that the files moved them from.
-fn left_behind(
+pub(super) fn left_behind(
     root: &Path,
     came: &[SettingsBytecodeInstance],
     synced: &SyncedFiles,
@@ -4245,19 +4252,12 @@ impl<'a> LeasedBaseline<'a> {
         stores: &[PathBuf],
     ) -> Option<HashSet<Vec<String>>> {
         use crate::settings::bytecode::blocks::same_structure_frame;
-        let is_synced = |path: &PathBuf| {
-            self.store(path)
-                .is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
-        };
         let is_placed_alike = |path: &PathBuf| {
             let file = fs::read(root.join(path)).ok();
-            let sides = self.store(path).zip(file.as_deref());
+            let sides = self.store_of_files(path).zip(file.as_deref());
             sides.is_some_and(|(held, file)| same_structure_frame(held, file))
         };
-        if !stores
-            .iter()
-            .all(|path| is_placed_alike(path) && is_synced(path))
-        {
+        if !stores.iter().all(is_placed_alike) || !self.hold_last_sync(synced, stores) {
             return None;
         }
         let (services, touched) = match &self.lease {
@@ -4276,6 +4276,26 @@ impl<'a> LeasedBaseline<'a> {
             places.extend(touched.iter().map(|at| at.path_segments.clone()));
         }
         Some(places)
+    }
+
+    /// Whether the `stores` are those of the last sync `synced`, which Studio may
+    /// hold in another order.
+    fn hold_last_sync(&self, synced: &SyncedFiles, stores: &[PathBuf]) -> bool {
+        stores.iter().all(|path| {
+            let held = self.store_of_files(path);
+            held.is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
+        })
+    }
+
+    /// The store at `path` as the files had it, where Studio holds no values of
+    /// its own there.
+    fn store_of_files(&self, path: &Path) -> Option<&[u8]> {
+        let studio = self.store(path)?;
+        let left = &self.followed.held.left;
+        match left.files.get(path) {
+            Some(Some(SnapshotEntry::File(files))) if !left.changed.contains(path) => Some(files),
+            _ => Some(studio),
+        }
     }
 
     /// Waits for its files, as Studio holds them, where they are known. The

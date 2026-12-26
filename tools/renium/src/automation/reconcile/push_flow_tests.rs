@@ -2200,12 +2200,15 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
                 kept.proof = json!({"expired": true});
                 kept.pulled = None;
             }
+            // This Studio does not tell the order of same-named siblings.
+            let asks =
+                !studio_order::kept_namesakes(&pull_state_path(root, &setup.key))?.is_empty();
             let mut again = coordinator.prepare(context, bridge, writing_pair())?;
             coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
             anyhow::ensure!(
                 again.error.is_none()
                     && again.unsynced_paths.is_empty()
-                    && (capture_requests(), exports.get()) == read,
+                    && (asks || (capture_requests(), exports.get()) == read),
                 "{kind:?}, held {hold:?}, Studio moved {studio_moved}: the start after a stop reads Studio again: {}",
                 started.describe()
             );
@@ -4736,7 +4739,8 @@ fn takes_an_edit_beside_studios_own_back(
 }
 
 /// What the files moved to another service leaves the one it was in with the
-/// push of its id, also where it has another id now, and nothing else does.
+/// push of its id, also where it has another id now, and nothing else does. An
+/// edit of it is such a push.
 #[test]
 fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
@@ -4786,6 +4790,36 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
         (args.yes, args.replace_studio) = (true, false);
         args.target_settings_ids = vec![now[0].into()];
         args.changed_paths = [&stores[1], &scripts[1]].map(|path| root.join(path)).into();
+        let edited = |id: &str| -> Result<Option<NamesakesNotPlaced>> {
+            let was = fs::read(root.join(&stores[1]))?;
+            let before = capture_snapshot(root, &scopes)?;
+            let paths = [stores[1].clone()].into();
+            let mut entry = history::SyncHistory::begin(root, Path::new("src"), &before, &paths)?;
+            let mut store = SettingsBytecode::read_file(&root.join(&stores[1]))?;
+            let mut rows = store.instances.iter_mut();
+            let row = rows.find(|row| row.settings_id == id).context("no row")?;
+            row.attributes.insert("Edited".into(), json!(true));
+            write(&stores[1], &encode_settings_bytecode(&store)?)?;
+            let after = capture_snapshot(root, &scopes)?;
+            let entry = entry.commit(&after, &ProjectSnapshot::default())?;
+            write(&stores[1], &was)?;
+            let edit = json!({"entry": entry, "later": [], "taken_in": []});
+            let edit = serde_json::from_value::<SentEdit>(edit)?;
+            edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)
+        };
+        assert!(edited(there[0])?.is_none());
+        let sent = edited("main")?.context("the edit goes alone")?;
+        let mut ids = sent.ids;
+        ids.sort_unstable();
+        let there_now = [now[0], "main"].map(|id| format!("ServerStorage/{id}"));
+        let mut wanted = ["ReplicatedStorage/kit", "ReplicatedStorage/main"]
+            .map(String::from)
+            .to_vec();
+        wanted.extend(there_now);
+        wanted.sort_unstable();
+        assert_eq!(ids, wanted);
+        let files = [&stores[1], &scripts[1], &stores[0], &scripts[0]];
+        assert_eq!(sent.files, files.map(|path| root.join(path)));
         let refused = push_targeted(context, bridge, args.clone()).unwrap_err();
         let left = refused.downcast::<NamesakesNotPlaced>()?;
         assert_eq!(
@@ -4825,7 +4859,8 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
 }
 
 /// An edit of one of same-named siblings goes by a merge only below a parent
-/// whose children Studio may have in another order.
+/// whose children Studio may have in another order, or where a sync sent it
+/// before.
 #[test]
 fn an_edit_among_moved_namesakes_goes_by_a_merge() -> Result<()> {
     use crate::tests::support::settings_instance;
@@ -4882,7 +4917,10 @@ fn an_edit_among_moved_namesakes_goes_by_a_merge() -> Result<()> {
             let untold = edit.names_untold(root, &synced, |_| reordered.clone())?;
             assert_eq!(untold, merges, "{edited}, {reordered:?}");
         }
-        assert!(!edit.merging().names_untold(root, &synced, |_| None)?);
+        remember_pushed(context, bridge, &stores, &after)?;
+        let sent = synced_files(context, bridge)?;
+        assert!(edit.names_untold(root, &sent, |_| Some(Vec::new()))?);
+        assert!(!edit.merging().names_untold(root, &sent, |_| None)?);
     }
     Ok(())
 }

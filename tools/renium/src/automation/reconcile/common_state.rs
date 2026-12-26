@@ -20,7 +20,9 @@ use crate::editor::types::{
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    decode_rows_with_structure, is_block_store, same_structure_frame,
+};
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{for_each_reference, holds_any_string_set, reference_leads_out_of};
 use crate::settings::equivalence::{
@@ -99,7 +101,8 @@ impl SentEdit {
     /// Whether the edit names or makes one of same-named siblings where Studio
     /// may have them in another order, and only what they hold tells: in a
     /// store that no sync of `files` knows, or as children of what `reordered`
-    /// gives.
+    /// gives. Or that sync sent the edit already, as Live Sync may, and what
+    /// has the place of an instance by now is another one.
     pub(crate) fn names_untold(
         &self,
         root: &Path,
@@ -112,9 +115,12 @@ impl SentEdit {
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let kept = KeptPieces::of(&entry);
         for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let last = files.kept(path);
+            let last = last.filter(|last| sides[0].as_ref() != Some(&held(last).0));
             let known = files.hashes.contains_key(path);
             let reordered = known.then(|| reordered(path)).flatten();
-            if reordered.as_ref().is_some_and(Vec::is_empty) {
+            let is_in_order = reordered.as_ref().is_some_and(Vec::is_empty);
+            if is_in_order && last.is_none() {
                 continue;
             }
             let now = read_file_if_present(&root.join(path))?;
@@ -122,9 +128,26 @@ impl SentEdit {
             let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
                 continue;
             };
+            let last = last.filter(|_| !same_structure_frame(&before, &after));
+            if is_in_order && last.is_none() {
+                continue;
+            }
             let [before, after] = [before, after].map(Store::of);
             let edited = edited_between([&before, &after])?;
             let [then, stands] = [before.rows()?, after.rows()?];
+            if let Some(last) = last.map(Store::of) {
+                let last = last.rows()?;
+                let is_sent = |id: &String| {
+                    let place = stands.place(id);
+                    then.place(id) != place && last.place(id) == place
+                };
+                if edited.iter().any(is_sent) {
+                    return Ok(true);
+                }
+            }
+            if is_in_order {
+                continue;
+            }
             let gone = |id: &String| !stands.at.contains_key(id);
             let mut named = Vec::new();
             for id in edited
@@ -177,6 +200,69 @@ impl SentEdit {
             }
         }
         Ok(false)
+    }
+
+    /// What to send by its id where the edit is one of instances that the files
+    /// moved from another service since the last sync of `files`: Studio would
+    /// make those anew for it and keep the ones it has.
+    pub(crate) fn moved_from_elsewhere(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+    ) -> Result<Option<NamesakesNotPlaced>> {
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let kept = KeptPieces::of(&entry);
+        let (mut chosen, mut left_any) = (NamesakesNotPlaced::default(), false);
+        for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let last = files.kept(path);
+            if last.as_ref().map(|last| held(last).0) == sides[0] {
+                continue;
+            }
+            let store = root.join(path);
+            let now = read_file_if_present(&store)?;
+            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
+            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+                continue;
+            };
+            if (last.as_ref()).is_some_and(|last| same_structure_frame(last, &before)) {
+                continue;
+            }
+            let last = last.map(Store::of);
+            let [before, after] = [before, after].map(Store::of);
+            let edited = edited_between([&before, &after])?;
+            let [then, stands] = [before.rows()?, after.rows()?];
+            let last = last.as_ref().map(|last| last.rows()).transpose()?;
+            let is_new = |id: &&String| last.is_none_or(|last| !last.at.contains_key(*id));
+            let topmost = |id: &String| {
+                let side = if then.at.contains_key(id) {
+                    then
+                } else {
+                    stands
+                };
+                let above = std::iter::successors(Some(id), |id| side.parent(id));
+                let moved = above
+                    .take_while(is_new)
+                    .filter(|id| then.parent(id).is_some());
+                moved.last().cloned()
+            };
+            let came = edited.iter().filter_map(topmost).collect::<BTreeSet<_>>();
+            let rows = then.at_ids(&came);
+            let rows = decode_rows_with_structure(&before.bytes, &then.document.instances, &rows)?;
+            let left = super::push_flow::left_behind(root, &rows, files)?;
+            left_any |= !left.ids.is_empty();
+            let ids = edited.into_iter().chain(came).collect::<Vec<_>>();
+            chosen.files.push(store.clone());
+            (chosen.files).extend(crate::bytecode::edit::pushed_script_files(
+                &store,
+                &ids,
+                &[],
+            )?);
+            let service = bytecode_service_name(&stands.document, path, "");
+            let ids = ids.iter().map(|id| format!("{service}/{id}"));
+            chosen.ids.extend(ids.chain(left.ids));
+            chosen.files.extend(left.files);
+        }
+        Ok(left_any.then_some(chosen))
     }
 
     /// The edit as one that Studio takes by a merge.

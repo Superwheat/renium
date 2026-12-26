@@ -2569,8 +2569,10 @@ fn luau_operation(
         let goes = held.map(|held| held.studio_changed_what_goes(context, edit));
         let synced = synced_files(context, bridge)?;
         let reordered = |path: &Path| held?.reordered(path);
+        let root = Path::new(&context.root);
         if goes.transpose()? == Some(true)
-            || edit.names_untold(Path::new(&context.root), &synced, reordered)?
+            || edit.names_untold(root, &synced, reordered)?
+            || edit.moved_from_elsewhere(root, &synced)?.is_some()
         {
             if let Some(held) = leased.take() {
                 held.follow(context, bridge, (None, &Map::new()), None);
@@ -2666,6 +2668,17 @@ fn push_operation(
         automation_push_args(context, parameters, reviewed)?
     };
     let root = Path::new(&context.root);
+    let mut by_id = None;
+    if let Some(edit) = &args.sent_edit {
+        by_id = edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)?;
+    }
+    let is_by_id = by_id.is_some();
+    if let Some(NamesakesNotPlaced { files, ids }) = by_id {
+        (args.changed_paths, args.target_settings_ids) = (files, ids);
+        (args.only_named, args.exact_target_ids) = (true, false);
+        args.edited_values.clear();
+        args.sent_edit = None;
+    }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
@@ -2675,9 +2688,11 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = !is_by_id && !push_is_filtered(parameters);
     let delta_services = if whole {
         None
+    } else if is_by_id {
+        Some(automation::reconcile::services_named(context, &args)?)
     } else {
         let _span = crate::app::profile::span("push delta services");
         selected_push_delta_services(context, &args)?
