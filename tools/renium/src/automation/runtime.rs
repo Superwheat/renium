@@ -981,7 +981,7 @@ pub(crate) fn pull_into_files(
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
-        Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
         with_edited_beside_lost,
     };
     let mut args = automation_pull_args(context, parameters)?;
@@ -993,9 +993,10 @@ pub(crate) fn pull_into_files(
         args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
-        followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
+        let apart;
+        (followed, apart) = follow_before_pull(context, bridge, &synced)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
-        args.guard = Some(synced.guard().writing_again(gone));
+        args.guard = Some(synced.guard().writing_again(gone).beside_moves(apart));
     }
     args.pair_state = Some(crate::automation::reconcile::LastSync::with(
         synced.path.clone(),
