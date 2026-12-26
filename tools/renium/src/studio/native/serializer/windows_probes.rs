@@ -172,7 +172,7 @@ fn check_locators(
 /// Studio's own flags that Renium raises before it starts another window.
 fn instance_limit_probe(studio: &ModuleEntry) -> Result<Value> {
     static KNOWN: PerBuild<()> = PerBuild::new();
-    let flags = crate::studio::native::patches::INSTANCE_LIMIT_FLAGS.map(|(name, _)| name);
+    let flags = crate::studio::native::patches::STUDIO_FLAGS.map(|(name, _)| name);
     KNOWN.get(&studio.path, |image| {
         for flag in flags {
             let name = flag.trim_start_matches("FInt");

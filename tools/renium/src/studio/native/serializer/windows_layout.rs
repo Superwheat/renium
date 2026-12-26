@@ -280,9 +280,9 @@ pub(crate) fn note_settings_change(pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn lift_instance_limit(pid: u32) -> Result<()> {
+pub(crate) fn set_studio_flags(pid: u32) -> Result<()> {
     let studio = crate::studio::input::process_executable_path(pid)?;
-    crate::studio::native::patches::lift_instance_limit(&studio);
+    crate::studio::native::patches::set_studio_flags(&studio);
     Ok(())
 }
 

@@ -490,26 +490,48 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
     read_installed_patch_in(&root, &version)
 }
 
-#[cfg(windows)]
-pub(crate) const INSTANCE_LIMIT_FLAGS: [(&str, &str); 2] = [
+#[cfg(not(target_os = "linux"))]
+pub(crate) const STUDIO_FLAGS: [(&str, &str); 3] = [
+    // Studio 0.750 refuses a new window once the open ones pass a count it
+    // derives from the machine's memory, which a test with several clients
+    // beside other open places reaches.
     ("FIntStudioMaxInstanceCount", "100000"),
     ("FIntStudioPerInstanceMemoryMB", "1"),
+    // Each window of a test asks the one that started it for the arguments,
+    // and runs without them when a busy computer needs more than 4 s for that.
+    (
+        "FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs",
+        "30000",
+    ),
 ];
 
-/// Studio 0.750 refuses a new window once the open ones pass a count it
-/// derives from the machine's memory, which a test with several clients
-/// beside other open places reaches. Studio reads local flag values from
-/// this file beside its executable; a value the user set there stays.
-#[cfg(windows)]
-pub(crate) fn lift_instance_limit(executable: &Path) {
-    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
+/// Studio reads local flag values from the folder of its user, and where there
+/// are none from the one beside its program, the only one that an older Studio
+/// knows.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_studio_flags(executable: &Path) {
+    const FILE: &str = "ClientSettings/ClientAppSettings.json";
+    let name = executable.file_name().unwrap_or_default().to_string_lossy();
+    if !name.starts_with("RobloxStudio")
+        || env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1")
+    {
         return;
     }
-    let Some(directory) = executable.parent() else {
+    let Some(settings) = crate::app::setup::studio_settings_file() else {
         return;
     };
-    let file = directory.join("ClientSettings/ClientAppSettings.json");
-    let mut flags = match fs::read(&file) {
+    let own = settings.with_file_name(FILE);
+    if own.exists() || cfg!(target_os = "macos") {
+        add_studio_flags(&own);
+    } else {
+        add_studio_flags(&executable.with_file_name(FILE));
+    }
+}
+
+/// A value the user set there stays.
+#[cfg(not(target_os = "linux"))]
+fn add_studio_flags(file: &Path) {
+    let mut flags = match fs::read(file) {
         Ok(bytes) => {
             match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
                 Ok(flags) => flags,
@@ -519,17 +541,16 @@ pub(crate) fn lift_instance_limit(executable: &Path) {
         Err(_) => Default::default(),
     };
     let known = flags.len();
-    for (name, value) in [
-        ("FIntStudioMaxInstanceCount", "100000"),
-        ("FIntStudioPerInstanceMemoryMB", "1"),
-    ] {
+    for (name, value) in STUDIO_FLAGS {
         flags.entry(name).or_insert_with(|| json!(value));
     }
     if flags.len() != known
         && let Ok(bytes) = serde_json::to_vec_pretty(&flags)
-        && fs::create_dir_all(file.parent().unwrap_or(directory)).is_ok()
+        && file
+            .parent()
+            .is_some_and(|folder| fs::create_dir_all(folder).is_ok())
     {
-        let _ = atomic_write_file(&file, &bytes);
+        let _ = atomic_write_file(file, &bytes);
     }
 }
 
@@ -812,30 +833,31 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn instance_limit_flags_keep_what_the_user_set() {
-        let root = crate::tests::support::temp_dir("instance-limit");
+    fn studio_flags_keep_what_the_user_set() {
+        const ANSWER: &str = "FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs";
+        let root = crate::tests::support::temp_dir("studio-flags");
         let file = root.join("ClientSettings/ClientAppSettings.json");
         let flags =
             || -> serde_json::Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        add_studio_flags(&file);
         assert_eq!(
             flags(),
-            json!({"FIntStudioMaxInstanceCount": "100000", "FIntStudioPerInstanceMemoryMB": "1"})
+            json!({"FIntStudioMaxInstanceCount": "100000", "FIntStudioPerInstanceMemoryMB": "1", ANSWER: "30000"})
         );
         fs::write(
             &file,
             r#"{"FIntStudioMaxInstanceCount":"4","FFlagOther":"True"}"#,
         )
         .unwrap();
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        add_studio_flags(&file);
         assert_eq!(
             flags(),
-            json!({"FIntStudioMaxInstanceCount": "4", "FFlagOther": "True", "FIntStudioPerInstanceMemoryMB": "1"})
+            json!({"FIntStudioMaxInstanceCount": "4", "FFlagOther": "True", "FIntStudioPerInstanceMemoryMB": "1", ANSWER: "30000"})
         );
         fs::write(&file, "{ not json").unwrap();
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
+        add_studio_flags(&file);
         assert_eq!(fs::read(&file).unwrap(), b"{ not json");
         let _ = fs::remove_dir_all(root);
     }

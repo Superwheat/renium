@@ -206,7 +206,7 @@ macro_rules! calls {
             watch_auto_recovery_dialog() -> () = watch_auto_recovery_dialog;
             suppress_package_notices() -> () = super::suppress_package_notices;
             keep_selection_across_undo() -> () = super::keep_selection_across_undo;
-            lift_instance_limit() -> () = super::lift_instance_limit;
+            set_studio_flags() -> () = super::set_studio_flags;
             set_permission(from: u8, to: u8) -> () = super::windows::set_permission;
             separate_saves_port() -> Option<u16> = super::separate_saves_port;
             separate_saves(test: Option<u32>, port: u16, token: &str, closed: Option<i64>) -> () = super::separate_saves;

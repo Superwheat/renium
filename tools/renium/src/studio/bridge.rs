@@ -798,10 +798,8 @@ impl NativeConnectionPreparation {
             return;
         }
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (self.patch_notices)(pid);
-            let _ = crate::studio::native::serializer::lift_instance_limit(pid);
-        }
+        let _ = (self.patch_notices)(pid);
+        let _ = crate::studio::native::serializer::set_studio_flags(pid);
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
         let started = Instant::now();

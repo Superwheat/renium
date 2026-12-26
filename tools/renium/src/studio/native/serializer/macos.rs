@@ -369,6 +369,11 @@ unsafe extern "C" {
     fn proc_pidpath(pid: i32, buffer: *mut c_void, buffer_size: u32) -> i32;
 }
 
+pub(crate) fn set_studio_flags(pid: u32) -> Result<()> {
+    crate::studio::native::patches::set_studio_flags(&process_executable_path(pid)?);
+    Ok(())
+}
+
 pub(crate) fn process_executable_path(pid: u32) -> Result<PathBuf> {
     let mut bytes = vec![0u8; 4096];
     let length = unsafe { proc_pidpath(pid as i32, bytes.as_mut_ptr().cast(), bytes.len() as u32) };

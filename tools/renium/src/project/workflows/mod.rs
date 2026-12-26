@@ -2359,7 +2359,7 @@ pub(crate) fn spawn_studio(
     let _turn = launch_turn()?;
     #[cfg(windows)]
     {
-        crate::studio::native::patches::lift_instance_limit(executable);
+        crate::studio::native::patches::set_studio_flags(executable);
         let pid = windows_launch::spawn(executable, arguments)?;
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)

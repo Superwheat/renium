@@ -131,7 +131,9 @@ impl NativeOperation {
             Self::BackgroundLaunch => {
                 "Studio may take the focus when it starts, and the mouse for a game in the background"
             }
-            Self::InstanceLimit => "Studio refuses another window once enough are open",
+            Self::InstanceLimit => {
+                "Studio refuses another window once enough are open, and a test on a busy computer can start without its arguments"
+            }
             Self::SignIn => {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
