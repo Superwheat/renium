@@ -7380,8 +7380,9 @@ mod tests {
                 "v": 1, "id": 90, "op": operation, "cx": self.a, "p": {}
             }))
             .unwrap();
-            let _gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
+            let gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
                 .map_err(|failure| failure.0.m)?;
+            assert_eq!(gates.window.as_deref(), Some("gate-a"));
             let context = resolve_connected_context(&self.state, &self.bridge, self.a, 0.1)
                 .map_err(|failure| failure.0.m)?;
             let _selection = select_bridge_context(&context, &self.bridge);
