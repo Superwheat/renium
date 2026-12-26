@@ -131,7 +131,7 @@ grow.clicked:Connect(function()
 	grown.Text = `grew {fruit.Text}`
 end)
 local harvest = box("TextButton", "Harvest", 0, "Harvest")
-local layer = make("ScreenGui", "FruitHud", { DisplayOrder = 3 }, { harvest })
+local layer = make("ScreenGui", "FruitHud", { DisplayOrder = 3, AbsoluteSize = Vector2.new(800, 600) }, { harvest })
 local services = {
 	PluginGuiService = make("PluginGuiService", "PluginGuiService", nil, { panel }),
 	CoreGui = make("CoreGui", "CoreGui", nil, { make("ScreenGui", "RobloxGui", nil, { box("TextButton", "Own", 0, "Studio's own") }), layer }),
