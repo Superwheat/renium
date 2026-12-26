@@ -14,7 +14,9 @@ use serde_json::{Map, Value, json};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
-use crate::automation::reconcile::{LastSync, stage_by_contents, stage_in_kept_order};
+use crate::automation::reconcile::{
+    LastSync, stage_as_synced, stage_by_contents, stage_in_kept_order,
+};
 use crate::bytecode::acquire_settings_file_lock;
 use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
 use crate::project::sourcemap::{
@@ -283,13 +285,16 @@ pub(crate) struct StoreImport<'a> {
 
 impl StoreImport<'_> {
     /// Has the stored file of a service that no sync knows hold same-named
-    /// siblings in the order of `state`, and answers whether it did not.
-    fn stand_as_studio(&self, settings_path: &Path, state: &ServiceState) -> Result<bool> {
+    /// siblings in the order of `state`, and that of one it knows, where
+    /// `whole` documents would be aligned, what its instances held then.
+    /// Answers whether it did not.
+    fn stand_as_studio(&self, path: &Path, state: &ServiceState, whole: bool) -> Result<bool> {
         let Some((last, root)) = self.last else {
             return Ok(false);
         };
         let _encoding = self.gate.map(LockRecover::lock_recover);
-        stage_by_contents(last, (root, settings_path.strip_prefix(root)?), state)
+        let path = (root, path.strip_prefix(root)?);
+        Ok(stage_by_contents(last, path, state)? || whole && stage_as_synced(last, path)?)
     }
 }
 
@@ -618,7 +623,8 @@ impl DirectImportDispatcher {
         let mut workers = Vec::with_capacity(worker_count);
         for worker_index in 0..worker_count {
             let worker = worker.clone();
-            workers.push(thread::spawn(move || worker.run(worker_index)));
+            let work = crate::studio::bridge::for_request(move || worker.run(worker_index));
+            workers.push(thread::spawn(work));
         }
 
         Ok(Self {
@@ -880,11 +886,13 @@ pub(crate) fn fetch_script_sources(
             .num_threads(source_worker_count)
             .build()
             .context("Failed to create script source worker pool")?;
+        let request = crate::studio::bridge::RequestBinding::of_this_thread();
         let fetched = pool.install(|| {
             source_batches
                 .par_iter()
                 .enumerate()
                 .map(|(index, (start_index, batch_len))| -> Result<(SourceBatchMap, ChunkFetchMetrics)> {
+                    let _request = request.enter();
                     let progress_scripts = ((index + 1) * SOURCE_BATCH_SIZE).min(script_count);
                     if verbose_timing_logs()
                         && (index == 0 || progress_scripts == script_count || (index + 1) % 2 == 0)
@@ -1633,7 +1641,7 @@ fn import_service_tree_with_store_gate(
         vs.record_service_root(&service_dir);
     }
     thread::scope(|scope| -> Result<SourcemapNode> {
-        let settings_task = scope.spawn(|| {
+        let settings_task = scope.spawn(crate::studio::bridge::for_request(|| {
             write_service_settings_file_owned(
                 service,
                 None,
@@ -1643,7 +1651,7 @@ fn import_service_tree_with_store_gate(
                 fresh_service_dir,
                 stores,
             )
-        });
+        }));
 
         let has_scripts = state
             .source_in_subtree
@@ -2019,7 +2027,11 @@ fn write_service_settings_file_owned(
         };
         let in_place = unchanged_again
             || matches!(&changed_values, Some((_, _, beside)) if *beside != Beside::Unsure);
-        if has_stored_file && !in_place && stores.stand_as_studio(&settings_path, state_to_write)? {
+        let whole = !unchanged_again && changed_values.is_none();
+        if has_stored_file
+            && !in_place
+            && stores.stand_as_studio(&settings_path, state_to_write, whole)?
+        {
             drop(lock);
             return write_service_settings_file_owned(
                 service,
@@ -2034,7 +2046,7 @@ fn write_service_settings_file_owned(
                 },
             );
         }
-        let streamed_alignment = if !unchanged_again && changed_values.is_none() {
+        let streamed_alignment = if whole {
             try_streamed_alignment(
                 state_to_write,
                 &settings_path,
@@ -2046,12 +2058,11 @@ fn write_service_settings_file_owned(
         } else {
             None
         };
-        let _store_guard =
-            if !unchanged_again && changed_values.is_none() && streamed_alignment.is_none() {
-                store_gate.map(LockRecover::lock_recover)
-            } else {
-                None
-            };
+        let _store_guard = if whole && streamed_alignment.is_none() {
+            store_gate.map(LockRecover::lock_recover)
+        } else {
+            None
+        };
         let can_drop_state_before_reference = owned_state.is_some()
             && instance_count >= 4_096
             && matches!(&stored_file, Ok(Some(_)))
@@ -3284,6 +3295,105 @@ mod projection_tests {
             json!(0.875)
         );
         assert!(WHOLLY_ALIGNED.lock_recover().contains(&store));
+        Ok(())
+    }
+
+    /// Studio lost some of several instances of one name while the files had an
+    /// edit it never got: which are left is told by what both last held.
+    #[test]
+    fn the_namesakes_studio_has_left_are_told_by_the_last_sync() -> Result<()> {
+        use crate::settings::bytecode::{
+            SETTINGS_BINARY_VERSION, SettingsBytecodeInstance, decode_settings_bytecode,
+            encode_settings_bytecode,
+        };
+        use crate::snapshot::export::{SettledFiles, SyncedFiles, collect_publish_hashes};
+        const SERVICE: &str = "ReplicatedStorage";
+        let root = crate::tests::support::temp_dir("told-by-the-last-sync");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let source = root.join("src");
+        let store = service_settings_path(&source.join(SERVICE));
+        fs::create_dir_all(store.parent().context("no folder")?)?;
+        let write = |cars: &[(&str, i64)]| -> Result<()> {
+            let instance = |id: &str, name: &str, class: &str, parent| {
+                SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+            };
+            let mut instances = vec![instance("1", SERVICE, SERVICE, None)];
+            instances.extend(cars.iter().map(|(id, value)| {
+                let mut car = instance(id, "Car", "IntValue", Some(0));
+                car.properties.insert("Value".into(), json!(value));
+                car
+            }));
+            let version = SETTINGS_BINARY_VERSION;
+            let store_bytes = encode_settings_bytecode(&SettingsBytecode { version, instances })?;
+            Ok(fs::write(&store, store_bytes)?)
+        };
+        let synced = [("3", 1), ("4", 2), ("5", 3), ("6", 4)];
+        write(&synced)?;
+        let state = root.join(".renium/reconcile/one.pull.rmp");
+        let files = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let known = [store.strip_prefix(&root)?.to_path_buf()];
+        let hashes = collect_publish_hashes(&root, &known)?;
+        files.remember(&known, &[], &hashes, SettledFiles::new())?;
+        let last = LastSync {
+            state,
+            place: Arc::new(|| None),
+            files: Arc::default(),
+            sent: false,
+        };
+        let edited = [("3", 1), ("4", 77), ("5", 3), ("6", 4)];
+        let with_another = [("3", 1), ("4", 77), ("6", 4), ("editor:9", 9)];
+        for (files, studio, told) in [
+            (&synced[..], &[2, 4][..], &[("4", 2), ("6", 4)][..]),
+            (&edited, &[2, 4], &[("4", 2), ("6", 4)]),
+            (&edited, &[1, 2, 3, 4], &synced),
+            (
+                &with_another,
+                &[2, 4, 9],
+                &[("4", 2), ("6", 4), ("editor:9", 9)],
+            ),
+        ] {
+            write(files)?;
+            let instance = |index: usize, name: &str, class: &str| SnapshotInstance {
+                name: name.into(),
+                class_name: class.into(),
+                instance_index: Some(index + 1),
+                parent_index: (index > 0).then_some(1),
+                debug_id: (index > 0).then(|| format!("0_{}", 90 + index)),
+                ..Default::default()
+            };
+            let mut instances = vec![instance(0, SERVICE, SERVICE)];
+            instances.extend(studio.iter().enumerate().map(|(index, value)| {
+                let mut car = instance(index + 1, "Car", "IntValue");
+                car.properties.insert("Value".into(), json!(value));
+                car
+            }));
+            import_service_state_with_sourcemap_virtual(
+                build_service_state_from_instances(SERVICE, None, instances, HashMap::new(), true)?,
+                &root,
+                &source,
+                None,
+                SERVICE,
+                StoreImport {
+                    gate: None,
+                    last: Some((&last, &root)),
+                },
+                None,
+            )?;
+            let held = decode_settings_bytecode(&fs::read(&store)?)?.instances;
+            let held = (held[1..].iter())
+                .map(|car| (car.settings_id.as_str(), &car.properties["Value"]))
+                .collect::<Vec<_>>();
+            let told = told.iter().map(|(id, value)| (*id, json!(value)));
+            assert!(
+                (held.iter().map(|(id, value)| (*id, (*value).clone()))).eq(told),
+                "{files:?} beside {studio:?}: {held:?}"
+            );
+        }
         Ok(())
     }
 

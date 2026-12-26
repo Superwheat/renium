@@ -42,6 +42,7 @@ use std::collections::VecDeque;
 use std::collections::btree_map::Entry;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
 
 /// What a running command changed in the project's files, for the request that
 /// has Studio take it: all of its history entry but the stores that a `later`
@@ -690,8 +691,9 @@ pub(crate) fn settled_while<T>(
 }
 
 /// The threads of `settle_beside`, by the last sync each is at.
-static SETTLING: Mutex<BTreeMap<PathBuf, std::thread::JoinHandle<()>>> =
-    Mutex::new(BTreeMap::new());
+static SETTLING: Mutex<BTreeMap<PathBuf, Settling>> = Mutex::new(BTreeMap::new());
+
+type Settling = Arc<Mutex<Option<JoinHandle<()>>>>;
 
 /// Has `files`, the last sync, know that Studio took `edit`, and gives it as
 /// `settle_beside` does.
@@ -741,14 +743,26 @@ pub(super) fn settle_beside(
         Ok(after) => _ = after.map(|after| tell.send(after)),
         Err(error) => log_global(3, format_args!("[renium] what both sides hold: {error:#}")),
     });
+    let settling = Arc::new(Mutex::new(Some(settling)));
     SETTLING.lock_recover().insert(at, settling);
     told
 }
 
 pub(super) fn wait_until_settled(files: &Path) {
-    let mut settling = SETTLING.lock_recover();
-    if let Some(settling) = settling.remove(files) {
-        _ = settling.join();
+    let settling = SETTLING.lock_recover().get(files).cloned();
+    let Some(settling) = settling else {
+        return;
+    };
+    // Held over the join, so that everyone who waits for these files does.
+    if let Some(thread) = settling.lock_recover().take() {
+        _ = thread.join();
+    }
+    let mut all = SETTLING.lock_recover();
+    if all
+        .get(files)
+        .is_some_and(|now| Arc::ptr_eq(now, &settling))
+    {
+        all.remove(files);
     }
 }
 

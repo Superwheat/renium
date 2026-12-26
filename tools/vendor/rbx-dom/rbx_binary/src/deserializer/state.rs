@@ -88,8 +88,9 @@ struct TypeInfo<'db> {
     /// is a known class.
     class_descriptor: Option<&'db ClassDescriptor<'db>>,
 
-    /// The canonical properties whose values are skipped.
-    left_out: std::collections::HashSet<String>,
+    /// The canonical properties, in lower case, whose values are read, or all
+    /// of them.
+    wanted: Option<std::collections::HashSet<String>>,
 }
 
 /// A key into an array of instances which also contains the instance ref
@@ -207,6 +208,7 @@ struct FlatTypeDecodeJob<'db> {
 #[derive(Debug)]
 struct CanonicalProperty<'db> {
     name: Ustr,
+    is_known: bool,
     ty: VariantType,
     migration: Option<&'db PropertySerialization<'db>>,
     default_value: Option<&'db Variant>,
@@ -265,6 +267,7 @@ fn find_canonical_property<'de>(
 
             Some(CanonicalProperty {
                 name: canonical_name.into(),
+                is_known: true,
                 ty: canonical_type,
                 migration,
                 default_value: None,
@@ -285,6 +288,7 @@ fn find_canonical_property<'de>(
 
             Some(CanonicalProperty {
                 name: prop_name.into(),
+                is_known: false,
                 ty: canonical_type,
                 migration: None,
                 default_value: None,
@@ -532,7 +536,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     pub(super) fn decode_inst_chunk(
         &mut self,
         mut chunk: &[u8],
-        left_out: &dyn Fn(&str) -> std::collections::HashSet<String>,
+        wanted: &dyn Fn(&str) -> Option<std::collections::HashSet<String>>,
     ) -> Result<(), InnerError> {
         let type_id = chunk.read_le_u32()?;
         let type_name = chunk.read_string()?;
@@ -620,7 +624,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         let replaced_type_info = self.type_infos.insert(
             type_id,
             TypeInfo {
-                left_out: left_out(&type_name),
+                wanted: wanted(&type_name),
                 type_name: type_name.into(),
                 instances: start..end,
                 class_descriptor,
@@ -644,7 +648,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             type_name,
             ref instances,
             class_descriptor,
-            ref left_out,
+            ref wanted,
         } = self
             .type_infos
             .get(&type_id)
@@ -789,14 +793,15 @@ This may cause unexpected or broken behavior in your final results if you rely o
         {
             return Ok(());
         }
-        if !left_out.is_empty() {
-            let is_left_out = match property.migration {
+        if let Some(wanted) = wanted.as_ref().filter(|_| property.is_known) {
+            let is_wanted = |name: &str| wanted.contains(&name.to_ascii_lowercase());
+            let is_read = match property.migration {
                 Some(PropertySerialization::Migrate(migration)) => (migration.new_property_names())
                     .iter()
-                    .all(|name| left_out.contains(*name)),
-                _ => left_out.contains(property.name.as_str()),
+                    .any(|name| is_wanted(name)),
+                _ => is_wanted(&property.name),
             };
-            if is_left_out {
+            if !is_read {
                 return Ok(());
             }
         }

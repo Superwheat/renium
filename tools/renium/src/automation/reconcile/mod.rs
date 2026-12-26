@@ -139,7 +139,7 @@ pub(crate) use staging::*;
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
-    stage_by_contents, stage_in_kept_order,
+    stage_as_synced, stage_by_contents, stage_in_kept_order,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;
@@ -147,6 +147,7 @@ pub(crate) use unkept::{
     Known as KnownUnkept, Unkept, UnkeptValues, note_not_taken, settle as settle_unkept,
     unkept_note, unkept_path,
 };
+pub(crate) use unlike_rows::instances_at;
 pub(crate) use unlike_rows::under_ids_of;
 #[cfg(test)]
 pub(crate) use unlike_rows::with_ids;

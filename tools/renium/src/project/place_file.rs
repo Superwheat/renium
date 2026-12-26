@@ -3,14 +3,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ahash::AHashMap;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
 use rbx_dom_weak::{Instance as RbxInstance, InstanceBuilder, Ustr, WeakDom as RbxWeakDom};
-use rbx_reflection::ReflectionDatabase;
+use rbx_reflection::{PropertyDescriptor, ReflectionDatabase};
 use serde_json::{Map, Value, json};
 
 use crate::app::output::print_json_output;
@@ -110,9 +112,9 @@ fn file_format(path: &Path) -> Result<RbxPlaceFormat> {
 /// `place_dom` as `RbxPlaceFormat::read_sparse` reads it.
 pub(super) fn sparse_place_dom(
     path: &Path,
-    left_out: &dyn Fn(&str) -> HashSet<String>,
+    wanted: &dyn Fn(&str) -> Option<HashSet<String>>,
 ) -> Result<rbx_binary::SparseDom> {
-    file_format(path)?.read_sparse(path, left_out)
+    file_format(path)?.read_sparse(path, wanted)
 }
 
 fn is_model(path: &Path) -> bool {
@@ -253,7 +255,20 @@ fn query_result(dom: &RbxWeakDom, paths: &mut RbxDomPaths<'_>, referent: RbxRef)
 
 enum PropertyRequest<'a> {
     All,
-    Named(Vec<&'a str>),
+    Named(PropertyNames<'a>),
+}
+
+struct PropertyNames<'a> {
+    names: Vec<&'a str>,
+    classes: RefCell<AHashMap<(Ustr, &'a str), Rc<ClassProperty>>>,
+}
+
+impl<'a> PropertyNames<'a> {
+    fn of_class(&self, class: Ustr, name: &'a str) -> Rc<ClassProperty> {
+        let mut classes = self.classes.borrow_mut();
+        let known = classes.entry((class, name));
+        Rc::clone(known.or_insert_with(|| Rc::new(ClassProperty::of(&class, name))))
+    }
 }
 
 impl<'a> PropertyRequest<'a> {
@@ -272,7 +287,10 @@ impl<'a> PropertyRequest<'a> {
         if names.iter().any(|name| name.eq_ignore_ascii_case("all")) {
             return Ok(Some(Self::All));
         }
-        Ok(Some(Self::Named(names)))
+        Ok(Some(Self::Named(PropertyNames {
+            names,
+            classes: RefCell::default(),
+        })))
     }
 
     /// The properties of a class its names are answered from, in lower case.
@@ -281,35 +299,12 @@ impl<'a> PropertyRequest<'a> {
             return Vec::new();
         };
         let mut names = vec!["attributes".to_string()];
-        for name in asked {
+        for name in &asked.names {
             let base = name.split('.').next().unwrap_or(name);
-            names.extend(ClassProperty::of(class_name, base).sources());
+            names.extend(asked.of_class(class_name.into(), base).sources());
         }
         names
     }
-}
-
-/// The properties of a class that are none of those a query `reads`, given in
-/// lower case.
-fn left_out_of(
-    database: &ReflectionDatabase<'_>,
-    class_name: &str,
-    mut reads: HashSet<String>,
-) -> HashSet<String> {
-    // The pivot of a Model is worked out from the parts in it.
-    if reads.iter().any(|name| place_name(name).is_some()) {
-        let placed_by = PLACED_BY.map(str::to_ascii_lowercase);
-        reads.extend(placed_by.iter().map(|name| format!("{name}data")));
-        reads.extend(placed_by);
-    }
-    let class = database.classes.get(class_name).into_iter();
-    let names = class
-        .flat_map(|class| database.superclasses_iter(class))
-        .flat_map(|class| class.properties.keys());
-    names
-        .filter(|name| !reads.contains(&name.to_ascii_lowercase()))
-        .map(|name| name.to_string())
-        .collect()
 }
 
 /// A value as a record names it: an enum item as `Enum.Type.Item` and a
@@ -326,6 +321,13 @@ fn named_value(value: Value) -> Value {
     }
 }
 
+/// What Roblox says of a property of a class.
+#[derive(Clone, Copy)]
+struct KnownProperty<'a> {
+    descriptor: Option<&'a PropertyDescriptor<'a>>,
+    default: Option<&'a RbxVariant>,
+}
+
 /// One instance of a place file as a search reads it.
 struct PlaceInstance<'a> {
     dom: &'a RbxWeakDom,
@@ -335,33 +337,42 @@ struct PlaceInstance<'a> {
     /// The properties each instance holds the class default of.
     defaults: &'a HashMap<RbxRef, Vec<Ustr>>,
     database: &'a ReflectionDatabase<'a>,
+    /// By class and name, those looked up so far.
+    known: &'a RefCell<AHashMap<(Ustr, Ustr), KnownProperty<'a>>>,
 }
 
 impl<'a> PlaceInstance<'a> {
-    fn saved(&self) -> impl Iterator<Item = (&'a str, &'a RbxVariant)> + use<'a> {
-        let database = self.database;
-        let classes = &database.classes;
-        let class = classes.get(self.instance.class.as_str());
-        let class = class.or_else(|| classes.get("Instance"));
+    fn known(&self, name: Ustr) -> KnownProperty<'a> {
+        let (database, class) = (self.database, self.instance.class);
+        let mut known = self.known.borrow_mut();
+        *known.entry((class, name)).or_insert_with(|| {
+            let classes = &database.classes;
+            let held_by = classes.get(class.as_str());
+            let held_by = held_by.or_else(|| classes.get("Instance"));
+            KnownProperty {
+                descriptor: rbx_property_descriptor(database, &class, &name),
+                default: held_by.and_then(|class| database.find_default_property(class, &name)),
+            }
+        })
+    }
+
+    /// Those of its properties whose name `is` one looked for.
+    fn saved(&self, is: impl Fn(&str) -> bool) -> impl Iterator<Item = (Ustr, &'a RbxVariant)> {
         let defaults = self.defaults.get(&self.referent).into_iter().flatten();
-        let defaults = defaults.filter_map(move |name| {
-            let value = database.find_default_property(class?, name.as_str())?;
-            Some((name.as_str(), value))
-        });
-        let held = self.instance.properties.iter();
-        held.map(|(name, value)| (name.as_str(), value))
-            .chain(defaults)
+        let defaults = defaults.map(|name| (*name, None));
+        let held = (self.instance.properties.iter()).map(|(name, value)| (*name, Some(value)));
+        held.chain(defaults)
+            .filter(move |(name, _)| is(name))
+            .filter_map(|(name, value)| Some((name, value.or_else(|| self.known(name).default)?)))
     }
 
-    fn saved_property(&self, name: &str) -> Option<(&'a str, &'a RbxVariant)> {
+    fn saved_property(&self, name: &str) -> Option<(Ustr, &'a RbxVariant)> {
         let exact = self.instance.properties.get_key_value(&Ustr::from(name));
-        let any_case = || (self.saved()).find(|(held, _)| held.eq_ignore_ascii_case(name));
-        exact
-            .map(|(name, value)| (name.as_str(), value))
-            .or_else(any_case)
+        let exact = exact.map(|(name, value)| (*name, value));
+        exact.or_else(|| (self.saved(|held| held.eq_ignore_ascii_case(name))).next())
     }
 
-    fn value(&self, name: &str, value: &RbxVariant) -> Value {
+    fn value(&self, name: Ustr, value: &RbxVariant) -> Value {
         if let RbxVariant::Ref(target) = value {
             if *target == self.dom.root_ref() || self.dom.get_by_ref(*target).is_none() {
                 return Value::Null;
@@ -369,8 +380,7 @@ impl<'a> PlaceInstance<'a> {
             let (path, ordinals) = self.paths.borrow_mut().parts(*target);
             return search::reference_to(&path, &ordinals);
         }
-        let class_name = self.instance.class.as_str();
-        let descriptor = rbx_property_descriptor(self.database, class_name, name);
+        let descriptor = self.known(name).descriptor;
         let refs = BytecodeModelImportRefs::default();
         rbx_variant_to_settings_json(value, descriptor, self.database, &refs)
             .or_else(|| serde_json::to_value(value).ok())
@@ -403,7 +413,7 @@ impl<'a> PlaceInstance<'a> {
                     Some((_, RbxVariant::Ref(part))) => {
                         json!({ "_type": "Ref", "instanceIndex": row_of.get(part) })
                     }
-                    Some((_, value)) => self.value(name, value),
+                    Some((_, value)) => self.value(name.into(), value),
                     None => continue,
                 };
                 row.properties.insert(name.to_string(), value);
@@ -464,9 +474,10 @@ impl Searched for PlaceInstance<'_> {
             RbxVariant::BinaryString(text) => std::str::from_utf8(text.as_ref()).ok(),
             _ => None,
         };
-        Some(Cow::Owned(
-            text.map_or_else(|| self.value(name, value), Value::from),
-        ))
+        Some(Cow::Owned(text.map_or_else(
+            || self.value(name.as_str().into(), value),
+            Value::from,
+        )))
     }
 
     fn attribute_names(&self) -> Vec<String> {
@@ -474,8 +485,8 @@ impl Searched for PlaceInstance<'_> {
     }
 
     fn uses(&self, id: &str) -> bool {
-        let mut held = self.saved().filter(|(name, value)| {
-            let holds = matches!(
+        let mut held = self.saved(|name| name != "Source").filter(|(_, value)| {
+            matches!(
                 value,
                 RbxVariant::String(_)
                     | RbxVariant::Content(_)
@@ -483,8 +494,7 @@ impl Searched for PlaceInstance<'_> {
                     | RbxVariant::Int64(_)
                     | RbxVariant::Float64(_)
                     | RbxVariant::Font(_)
-            );
-            holds && *name != "Source"
+            )
         });
         held.any(|(name, value)| names_asset(&self.value(name, value), id))
             || (self.attribute_names().iter())
@@ -530,21 +540,21 @@ fn insert_property_values<'a>(
     let mut unknown = Vec::new();
     match request {
         PropertyRequest::All => {
-            let mut properties = of.saved().collect::<Vec<_>>();
-            properties.sort_unstable_by_key(|(name, _)| *name);
+            let mut properties = of.saved(|_| true).collect::<Vec<_>>();
+            properties.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
             for (name, value) in properties {
                 values.insert(name.to_string(), of.value(name, value));
             }
         }
-        PropertyRequest::Named(names) => {
+        PropertyRequest::Named(asked_for) => {
             let mut attributes = Map::new();
-            for requested in names {
+            for requested in &asked_for.names {
                 let metadata = match requested.to_ascii_lowercase().as_str() {
                     "name" => Some(("Name", json!(instance.name))),
                     "classname" => Some(("ClassName", json!(class_name))),
                     "parent" => {
                         let parent = RbxVariant::Ref(instance.parent());
-                        Some(("Parent", of.value("Parent", &parent)))
+                        Some(("Parent", of.value("Parent".into(), &parent)))
                     }
                     _ => None,
                 };
@@ -560,7 +570,7 @@ fn insert_property_values<'a>(
                     _ => (*requested, None),
                 };
                 let attribute = without_at(asked);
-                let property = ClassProperty::of(class_name, asked);
+                let property = asked_for.of_class(instance.class, asked);
                 let name = property.name.unwrap_or(asked);
                 let named = |name: &str, value: Cow<'_, Value>| match part {
                     None => Some((name.to_string(), value.into_owned())),
@@ -636,9 +646,11 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         query => tests.extend(query),
     }
     let search = Search::new(tests);
-    let left_out = |class_name: &str| {
-        if let Some(PropertyRequest::All) = properties {
-            return HashSet::new();
+    let wanted = |class_name: &str| {
+        if matches!(properties, Some(PropertyRequest::All))
+            || !database.classes.contains_key(class_name)
+        {
+            return None;
         }
         let classes = HashSet::from([class_name]);
         let counted = counts.as_ref().map_or(&[][..], |counts| &counts.fields);
@@ -649,15 +661,22 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
         if let Some(properties) = &properties {
             reads.extend(properties.reads(class_name));
         }
-        left_out_of(database, class_name, reads)
+        // The pivot of a Model is worked out from the parts in it.
+        if reads.iter().any(|name| place_name(name).is_some()) {
+            let placed_by = PLACED_BY.map(str::to_ascii_lowercase);
+            reads.extend(placed_by.iter().map(|name| format!("{name}data")));
+            reads.extend(placed_by);
+        }
+        Some(reads)
     };
-    let read = sparse_place_dom(&args.input, &left_out)?;
+    let read = sparse_place_dom(&args.input, &wanted)?;
     let (dom, defaults) = (read.dom, read.elided_defaults);
     let limit = match args.search.limit {
         limit if limit > 0 && !args.search.all => limit,
         _ => usize::MAX,
     };
     let paths = RefCell::new(RbxDomPaths::new(&dom));
+    let known = RefCell::default();
     let instance_at = |referent| {
         Some(PlaceInstance {
             dom: &dom,
@@ -666,6 +685,7 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
             instance: dom.get_by_ref(referent)?,
             defaults: &defaults,
             database,
+            known: &known,
         })
     };
     let mut within = descendants(&dom);

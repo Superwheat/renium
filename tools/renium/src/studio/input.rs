@@ -1474,16 +1474,17 @@ mod platform {
         let mut named = false;
         let candidates = capture_candidates(top);
         let tree = handles(&candidates);
-        type Verified = (u32, isize, String, Vec<isize>, isize);
-        static LAST: std::sync::Mutex<Option<Verified>> = std::sync::Mutex::new(None);
+        type Verified = (isize, String, Vec<isize>, isize);
+        static LAST: std::sync::Mutex<std::collections::BTreeMap<u32, Verified>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
         let identity = crate::app::update::process_start_identity(pid);
         let known = LAST.lock().ok().and_then(|cached| {
             cached
-                .as_ref()
-                .filter(|(p, root, start, known, _)| {
-                    *p == pid && *root == top && Some(start) == identity.as_ref() && *known == tree
+                .get(&pid)
+                .filter(|(root, start, known, _)| {
+                    *root == top && Some(start) == identity.as_ref() && *known == tree
                 })
-                .and_then(|v| candidates.iter().find(|c| c.hwnd == v.4).copied())
+                .and_then(|v| candidates.iter().find(|c| c.hwnd == v.3).copied())
         });
         // Studio answers each question between two frames of a running game,
         // so all of them go into one.
@@ -1558,7 +1559,7 @@ mod platform {
                 if let Some(start) = identity
                     && let Ok(mut cache) = LAST.lock()
                 {
-                    *cache = Some((pid, top, start, tree, candidate.hwnd));
+                    cache.insert(pid, (top, start, tree, candidate.hwnd));
                 }
                 Ok(Some(*candidate))
             }
@@ -2306,11 +2307,8 @@ mod platform {
             }
             bail!("Could not end process {pid}: {error}");
         }
-        if unsafe { TerminateProcess(handle, 0) } == 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe { CloseHandle(handle) };
-            bail!("Could not end process {pid}: {error}");
-        }
+        // Windows refuses it for a process that is already ending.
+        unsafe { TerminateProcess(handle, 0) };
         if unsafe { WaitForSingleObject(handle, 30_000) } != 0 {
             unsafe { CloseHandle(handle) };
             bail!("Process {pid} is still ending after 30 seconds");
@@ -2346,12 +2344,13 @@ mod platform {
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
         type Probe = (String, String, String, Vec<isize>, CaptureCandidate);
-        static LAST_PROBE: std::sync::Mutex<Option<Probe>> = std::sync::Mutex::new(None);
+        static LAST_PROBE: std::sync::Mutex<std::collections::BTreeMap<u32, Probe>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
         let identity = crate::app::update::process_start_identity(pid);
         let layout = handles(&capture_candidates(hwnd));
         let cached = LAST_PROBE.lock().ok().and_then(|entry| {
             entry
-                .as_ref()
+                .get(&pid)
                 .filter(|(start, session, name, tree, candidate)| {
                     let mut owner = 0;
                     unsafe { GetWindowThreadProcessId(candidate.hwnd as HWND, &mut owner) };
@@ -2445,7 +2444,10 @@ mod platform {
             && layout.contains(&candidate.hwnd)
             && let Ok(mut entry) = LAST_PROBE.lock()
         {
-            *entry = Some((start, runtime.to_owned(), title.clone(), layout, candidate));
+            entry.insert(
+                pid,
+                (start, runtime.to_owned(), title.clone(), layout, candidate),
+            );
         }
         let label = format!("verified viewport for pid {pid}: {title}");
         Ok((label, verified_handle(pid, candidate)).into())
