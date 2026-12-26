@@ -403,14 +403,7 @@ fn block(value: &Value) -> Option<String> {
 /// The lines a run prints around its values. A returned string that starts
 /// like one is quoted.
 const LINE_MARKS: [&str; 8] = [
-    "[print] ",
-    "[warn] ",
-    "[error] ",
-    "[info] ",
-    "note: ",
-    "hint: ",
-    "error: ",
-    "... (cut: ",
+    "[print] ", "[warn] ", "[error] ", "[info] ", "note: ", "hint: ", "error: ", "... (",
 ];
 
 /// Whether a returned string, printed as it is, would read as something

@@ -105,8 +105,7 @@ const char* NamedBy(const char* instruction) {
     std::uint32_t words[2];
     std::memcpy(words, instruction, sizeof(words));
     const auto [adrp, add] = words;
-    const auto into = adrp & 31;
-    if ((adrp & 0x9f000000) != 0x90000000 || (add & 0xffc003ff) != (0x91000000 | into << 5 | into)) return nullptr;
+    if ((adrp & 0x9f000000) != 0x90000000 || (add & 0xffc003e0) != (0x91000000 | (adrp & 31) << 5)) return nullptr;
     const auto pages = static_cast<std::int32_t>((adrp & 0xffffe0) << 8 | (adrp >> 29 & 3) << 11) >> 11;
     return reinterpret_cast<const char*>((reinterpret_cast<std::uintptr_t>(instruction) & ~0xfffull) + pages * 4096ll + (add >> 10 & 0xfff));
 }
