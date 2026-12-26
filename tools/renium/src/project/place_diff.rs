@@ -1094,7 +1094,7 @@ impl<'a> Named<'a> {
         }
         let id = value["settingsId"].as_str();
         if let Some(row) = id.and_then(|id| self.names.row(self.document, id)) {
-            *value = json!(self.path(row).join("."));
+            *value = json!(self.names.dotted(self.document, row));
         }
     }
 }

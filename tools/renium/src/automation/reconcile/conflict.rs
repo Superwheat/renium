@@ -369,14 +369,17 @@ impl Conflict {
             .collect();
         self.held = digest_of([base, files, studio].map(|value| {
             let value = crate::settings::held::resolve(value?);
-            let mut text = value.to_string();
             // Where a reference's target stands is not what the place holds.
-            if value["_type"] == "Ref"
-                && let Some(mut reference) = value.as_object().cloned()
-                && reference.remove("path").is_some()
-            {
-                text = Value::Object(reference).to_string();
-            }
+            let reference = value.as_object().filter(|value| {
+                value.contains_key("path") && value.get("_type").is_some_and(|kind| kind == "Ref")
+            });
+            let text = match reference.cloned() {
+                Some(mut reference) => {
+                    reference.remove("path");
+                    Value::Object(reference).to_string()
+                }
+                None => value.to_string(),
+            };
             Some(text.into_bytes())
         }));
         self
@@ -580,7 +583,8 @@ fn entry_description(entry: &SnapshotEntry) -> String {
     }
 }
 
-/// A value as a sentence quotes it: short, `no value` for none.
+/// A value as a sentence quotes it: `no value` for none, and short unless it
+/// is the place of an instance.
 pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     let Some(value) = value else {
         return "no value".to_string();
@@ -588,16 +592,18 @@ pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     let text = match value {
         Value::String(text) => format!("{text:?}"),
         Value::Object(reference)
-            if reference.contains_key("settingsId")
-                && !reference.contains_key("pathSegments")
-                && !reference.contains_key("path") =>
+            if reference.contains_key("settingsId") && !reference.contains_key("pathSegments") =>
         {
             let id = reference["settingsId"].as_str().unwrap_or_default();
-            format!("an instance that is gone (id {id})")
+            let path = reference.get("path").and_then(Value::as_str);
+            return path.map_or_else(
+                || format!("an instance that is gone (id {id})"),
+                str::to_string,
+            );
         }
         other => value_text(&crate::settings::held::resolve(other), Place::Line),
     };
-    if text.chars().count() > 60 {
+    if value["_type"] != "Ref" && text.chars().count() > 60 {
         format!("{}…", text.chars().take(59).collect::<String>())
     } else {
         text
