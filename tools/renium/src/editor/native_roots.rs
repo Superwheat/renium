@@ -250,10 +250,12 @@ pub(crate) fn default_value(class: &str, name: &str) -> Result<Value> {
     let saved_name =
         crate::rbx::encode::rbx_serialized_property_name_for_logical(database, class, name)
             .unwrap_or(name);
-    let value = database
-        .classes
-        .get(class)
-        .and_then(|class| database.find_default_property(class, saved_name))
+    let default = |class| {
+        let default = database.find_default_property(class, saved_name);
+        default.or_else(|| database.find_default_property(class, name))
+    };
+    let value = (database.classes.get(class))
+        .and_then(default)
         .with_context(|| format!("No saved default is available for {class}.{name}"))?;
     crate::rbx::decode::rbx_variant_to_settings_json(
         value,
@@ -1261,6 +1263,12 @@ mod tests {
         assert!(write.text().is_err());
         assert!(!is_property("MaterialService", "Use2022MaterialsXml"));
         assert!(!is_property("Folder", "Use2022Materials"));
+    }
+
+    #[test]
+    fn a_mesh_gets_its_fluid_fidelity_back_by_its_default() {
+        let default = default_value("MeshPart", "FluidFidelity").unwrap();
+        assert_eq!(default["name"], "Automatic");
     }
 
     #[test]
