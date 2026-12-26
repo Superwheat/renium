@@ -2739,12 +2739,17 @@ fn push_operation(
             push_project_delta(context, bridge, services, args, None)
         } else {
             let mut merged = args.clone();
+            let has_entry = args.sent_edit.is_some();
+            let is_compared = |error: &anyhow::Error| {
+                error.is::<StudioChangedScripts>()
+                    || error.is::<NamesakesNotPlaced>()
+                    || !has_entry && error.is::<EditedAreMissing>()
+            };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
-                Err(error)
-                    if error.is::<StudioChangedScripts>() || error.is::<NamesakesNotPlaced>() =>
-                {
+                Err(error) if is_compared(&error) => {
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
+                    merged.edited_values.clear();
                     push_project_delta(context, bridge, &services, merged, None)
                 }
                 sent => sent,

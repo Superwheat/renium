@@ -7,7 +7,7 @@ use std::ops::Bound;
 
 use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{
-    ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids,
+    ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids, with_values_of,
 };
 use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
@@ -921,6 +921,25 @@ pub(crate) fn stage_by_contents(
     Ok(true)
 }
 
+/// Gives the instances of the store at `path` in the stage at `root` what they
+/// held at the `last` sync, by which Studio's are told however the files edited
+/// theirs since. Answers whether the files had.
+pub(crate) fn stage_as_synced(last: &LastSync, (root, path): (&Path, &Path)) -> Result<bool> {
+    let staged = root.join(path);
+    let Some(store) = read_file_if_present(&staged)? else {
+        return Ok(false);
+    };
+    let Some(as_synced) = (last.store_at(path))
+        .map(|synced| with_values_of(&synced, &store))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(false);
+    };
+    write_bytes_if_changed(&staged, &as_synced)?;
+    Ok(true)
+}
+
 /// `studio` with the ids of the files', once it names its instances as those
 /// do, and the script files that this moved, or `None` where it named all so
 /// before (`refer_as_the_files`).
@@ -948,7 +967,7 @@ pub(super) fn aligned_as_the_files(
 }
 
 /// The name of the instance at `row`, and the id of the one that holds it.
-fn named_in(store: &SettingsBytecode, row: usize) -> (&str, Option<&str>) {
+pub(super) fn named_in(store: &SettingsBytecode, row: usize) -> (&str, Option<&str>) {
     let row = &store.instances[row];
     let holder = row.parent_index.map(|holder| &store.instances[holder]);
     (&row.name, holder.map(|row| row.settings_id.as_str()))
