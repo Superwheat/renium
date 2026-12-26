@@ -13,7 +13,7 @@
 
 using namespace renium_players;
 
-constexpr int kPlayers = 2, kFailed = 100;
+constexpr int kPlayers = 2, kFailed = 100, kSeconds = 60;
 
 #ifdef _WIN32
 using Process = HANDLE;
@@ -36,7 +36,7 @@ static bool runs(Process process) { return WaitForSingleObject(process, 0) == WA
 static int wait(Process process)
 {
     DWORD status = 0;
-    WaitForSingleObject(process, INFINITE);
+    WaitForSingleObject(process, kSeconds * 1000);
     GetExitCodeProcess(process, &status);
     return static_cast<int>(status);
 }
@@ -46,6 +46,8 @@ static bool anyLeft(HANDLE group)
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION left{};
     return !QueryInformationJobObject(group, JobObjectBasicAccountingInformation, &left, sizeof(left), nullptr) || left.ActiveProcesses;
 }
+
+static void end(HANDLE group) { TerminateJobObject(group, kFailed); }
 
 static bool serverRuns(int server) { return WaitForSingleObject(OpenProcess(SYNCHRONIZE, FALSE, server), 100) == WAIT_TIMEOUT; }
 
@@ -99,6 +101,8 @@ static int wait(Process process)
 
 static bool anyLeft(pid_t group) { return !kill(-group, 0); }
 
+static void end(pid_t group) { kill(-group, SIGKILL); }
+
 static bool serverRuns(int server)
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -126,6 +130,19 @@ static void asks(const std::string& process)
 
 static std::filesystem::path mark(const Arguments& own, const char* stage) { return file().parent_path() / (value(own, "-token") + stage); }
 
+static bool allPassed(const Arguments& server)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(kSeconds / 2);
+    for (int number = 0; number < kPlayers; ++number)
+        while (!std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number)).c_str())))
+        {
+            if (std::chrono::steady_clock::now() > until)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    return true;
+}
+
 static void takesTo(const Arguments& server, const char* stage)
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -148,7 +165,8 @@ static std::string opens()
     return std::to_string(ntohs(address.sin_port));
 }
 
-// Answers how many of its players had started before it launched them.
+// Answers how many of its players had started before it launched them, once
+// none of them waits for it any more.
 static int plays(const Arguments& server)
 {
     begins(server);
@@ -178,7 +196,7 @@ static int plays(const Arguments& server)
 #endif
         });
     }
-    return early;
+    return allPassed(server) ? early : kFailed;
 }
 
 struct Case
@@ -215,6 +233,7 @@ int main(int count, char** texts)
         onSocket(AF_INET, SOCK_DGRAM);
         if (!answers || !std::filesystem::exists(mark(own, "listens")))
             return 1;
+        std::ofstream(mark(own, value(own, kInstance).c_str())) << "passed";
         while (serverRuns(std::atoi(value(own, "-parentPid").c_str()))) {}
         return 0;
     }
@@ -241,6 +260,8 @@ int main(int count, char** texts)
         bool left = true;
         for (int tries = 0; left && tries < 500; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
             left = anyLeft(group);
+        if (left)
+            end(group);
 #ifdef _WIN32
         if (allows)
             CloseHandle(allows);
