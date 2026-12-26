@@ -422,6 +422,7 @@ pub(super) fn omit_unsaved_service_properties(
             let read = crate::editor::native_roots::capture_properties(&class_name);
             let logical = rbx_logical_property_name(database, &class_name, name.as_str());
             let unsaved = !read.contains(&logical.unwrap_or(name.as_str()))
+                && (class_name.as_str(), name.as_str()) != ("Workspace", "CollisionGroupData")
                 && crate::rbx::decode::is_unexposed_service_property(
                     database,
                     &class_name,
@@ -1805,9 +1806,12 @@ fn left_out(
         !class.tags.contains(&rbx_reflection::ClassTag::Service)
             && has_no_default(database, class, class_name, name)
     });
-    // A project has the voxels of a Terrain wherever it has any.
-    let never_captured = !matches!(name, "PhysicalConfigData" | "SmoothGrid")
-        && rbx_property_descriptor(database, class_name, name).is_some()
+    // A project has the voxels of a Terrain and the collision groups wherever
+    // there are any.
+    let never_captured = !matches!(
+        name,
+        "PhysicalConfigData" | "SmoothGrid" | "CollisionGroupData"
+    ) && rbx_property_descriptor(database, class_name, name).is_some()
         && CAPTURED.with_borrow_mut(|captured| {
             if !captured.contains_key(class_name) {
                 let of_class = native_property_filter(database, class_name).allowed;
