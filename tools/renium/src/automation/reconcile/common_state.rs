@@ -1914,6 +1914,8 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
             let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
             if !rows.is_empty() || !unmade.is_empty() {
                 store.on_disk = false;
+                // One that holds the new ones alone is held without any.
+                store.moves_scripts |= !unmade.is_empty();
                 store.after = Some(after.changed(&rows, |store| {
                     for row in &rows {
                         let instance = &mut store.document_mut().instances[*row];
