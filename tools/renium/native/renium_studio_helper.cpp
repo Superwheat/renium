@@ -2005,6 +2005,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumReadProperty(PropertyReadPar
 }
 
 #include "renium_studio_reader.h"
+#include "renium_studio_plugins.h"
 
 // Studio's menu and ribbon commands are QActions owned by the main window.
 // Triggering one by object name runs the same code as the user's click, which
@@ -2034,7 +2035,6 @@ using QtObjectInherits = bool(__fastcall*)(const void*, const char*);
 using QtStringDestructor = void(__fastcall*)(void*);
 using QtWidgetFind = void*(__fastcall*)(std::uint64_t);
 using QtWidgetWinId = std::uint64_t(__fastcall*)(const void*);
-using QtActionActivate = void(__fastcall*)(void*, int);
 using QtActionIsEnabled = bool(__fastcall*)(void*);
 
 struct QtObjectListData
@@ -2117,13 +2117,6 @@ static std::vector<void*> FindQtByName(
     return found;
 }
 
-static QtActionActivate StudioActionActivate()
-{
-    auto qtWidgets = GetModuleHandleW(L"Qt5Widgets.dll");
-    return qtWidgets ? reinterpret_cast<QtActionActivate>(
-        GetProcAddress(qtWidgets, "?activate@QAction@@QEAAXW4ActionEvent@1@@Z")) : nullptr;
-}
-
 static void* EnabledStudioAction(StudioActionParams* params)
 {
     auto qtCore = GetModuleHandleW(L"Qt5Core.dll");
@@ -2140,8 +2133,7 @@ static void* EnabledStudioAction(StudioActionParams* params)
         GetProcAddress(qtCore, "?inherits@QObject@@QEBA_NPEBD@Z")) : nullptr;
     auto isEnabled = qtWidgets ? reinterpret_cast<QtActionIsEnabled>(
         GetProcAddress(qtWidgets, "?isEnabled@QAction@@QEBA_NXZ")) : nullptr;
-    if (!findWidget || !children || !objectName || !destroyString || !inherits ||
-        !StudioActionActivate() || !isEnabled)
+    if (!findWidget || !children || !objectName || !destroyString || !inherits || !isEnabled)
     {
         params->status = 0xE903;
         strcpy_s(params->error, "required Qt action path is unavailable");
@@ -2190,62 +2182,54 @@ static void* EnabledStudioAction(StudioActionParams* params)
     return action;
 }
 
-static LRESULT CALLBACK TriggerStudioActionOnUiThread(int code, WPARAM hookParam, LPARAM messageParam)
+// A call for the thread of Studio's windows, which answers its caller before
+// that one goes on.
+struct StudioUiCall
+{
+    void (*run)(void*);
+    void* context;
+    DWORD exceptionCode;
+};
+
+static LRESULT CALLBACK RunOnStudioUiThread(int code, WPARAM hookParam, LPARAM messageParam)
 {
     if (code >= 0)
     {
         auto message = reinterpret_cast<CWPSTRUCT*>(messageParam);
         if (message->message == StudioActionMessage && message->wParam == StudioActionMarker)
         {
-            auto params = reinterpret_cast<StudioActionParams*>(message->lParam);
-            void* action = nullptr;
+            auto call = reinterpret_cast<StudioUiCall*>(message->lParam);
             __try
             {
-                action = EnabledStudioAction(params);
+                call->run(call->context);
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
-                params->status = 0xE908;
-                params->exceptionCode = GetExceptionCode();
-                strcpy_s(params->error, "Studio action raised an exception");
-            }
-            if (action)
-            {
-                // Studio saves inside its action, for seconds in a large place,
-                // so the caller has its answer first and `params` with it.
-                ReplyMessage(0);
-                __try
-                {
-                    StudioActionActivate()(action, 0);
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
-                {
-                }
+                call->exceptionCode = GetExceptionCode();
             }
         }
     }
     return CallNextHookEx(nullptr, code, hookParam, messageParam);
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI ReniumTriggerStudioAction(StudioActionParams* params)
+// `params` tells the window and takes the outcome.
+template <typename Params>
+static DWORD CallOnStudioUiThread(Params* params, void (*run)(void*))
 {
-    if (!params || !params->window || !params->actionName[0])
-        return ERROR_INVALID_PARAMETER;
     params->status = 1;
     params->exceptionCode = 0;
-    params->found = 0;
-    params->enabled = 0;
     params->error[0] = '\0';
+    const auto window = reinterpret_cast<HWND>(params->window);
     DWORD processId = 0;
-    auto uiThreadId = GetWindowThreadProcessId(reinterpret_cast<HWND>(params->window), &processId);
+    const auto uiThreadId = GetWindowThreadProcessId(window, &processId);
     if (!uiThreadId || processId != GetCurrentProcessId())
     {
         params->status = 0xE901;
         strcpy_s(params->error, "Studio window does not belong to this process");
         return params->status;
     }
-    params->uiThreadId = uiThreadId;
-    auto hook = SetWindowsHookExW(WH_CALLWNDPROC, TriggerStudioActionOnUiThread, nullptr, uiThreadId);
+    StudioUiCall call{run, params, 0};
+    auto hook = SetWindowsHookExW(WH_CALLWNDPROC, RunOnStudioUiThread, nullptr, uiThreadId);
     if (!hook)
     {
         params->status = 0xE902;
@@ -2255,19 +2239,84 @@ extern "C" __declspec(dllexport) DWORD WINAPI ReniumTriggerStudioAction(StudioAc
     }
     DWORD_PTR ignored = 0;
     auto sent = SendMessageTimeoutW(
-        reinterpret_cast<HWND>(params->window),
+        window,
         StudioActionMessage,
         StudioActionMarker,
-        reinterpret_cast<LPARAM>(params),
+        reinterpret_cast<LPARAM>(&call),
         SMTO_ABORTIFHUNG | SMTO_BLOCK,
         15000,
         &ignored);
+    const auto failure = GetLastError();
     UnhookWindowsHookEx(hook);
-    if (!sent && params->status == 1)
+    if (call.exceptionCode)
+    {
+        params->status = 0xE908;
+        params->exceptionCode = call.exceptionCode;
+        strcpy_s(params->error, "Studio's window raised an exception");
+    }
+    else if (!sent && params->status == 1)
     {
         params->status = 0xE909;
-        params->exceptionCode = GetLastError();
-        strcpy_s(params->error, "Studio UI thread did not process the action request");
+        params->exceptionCode = failure;
+        strcpy_s(params->error, "Studio UI thread did not process the request");
     }
     return params->status == 4 ? 0 : params->status;
+}
+
+extern "C" __declspec(dllexport) DWORD WINAPI ReniumTriggerStudioAction(StudioActionParams* params)
+{
+    if (!params || !params->window || !params->actionName[0])
+        return ERROR_INVALID_PARAMETER;
+    params->found = 0;
+    params->enabled = 0;
+    return CallOnStudioUiThread(params, [](void* context) {
+        auto params = static_cast<StudioActionParams*>(context);
+        try
+        {
+            if (auto action = EnabledStudioAction(params))
+                renium_plugins::Later(action, "trigger");
+        }
+        catch (const std::exception& error)
+        {
+            params->status = 0xE903;
+            strncpy_s(params->error, error.what(), _TRUNCATE);
+        }
+    });
+}
+
+struct StudioPluginsParams
+{
+    std::uint32_t status;
+    std::uint32_t exceptionCode;
+    std::uint64_t window;
+    // Of the request and then of the answer.
+    std::uint32_t length;
+    std::uint32_t capacity;
+    char error[232];
+    char text[1];
+};
+
+static_assert(offsetof(StudioPluginsParams, text) == 256);
+
+extern "C" __declspec(dllexport) DWORD WINAPI ReniumStudioPlugins(StudioPluginsParams* params)
+{
+    if (!params || !params->window || params->length > params->capacity)
+        return ERROR_INVALID_PARAMETER;
+    return CallOnStudioUiThread(params, [](void* context) {
+        auto params = static_cast<StudioPluginsParams*>(context);
+        try
+        {
+            const auto answer = renium_plugins::ReniumStudioPlugins(std::string(params->text, params->length));
+            if (answer.size() > params->capacity)
+                throw std::length_error("Studio's plugins have too many buttons to list");
+            memcpy(params->text, answer.data(), answer.size());
+            params->length = static_cast<std::uint32_t>(answer.size());
+            params->status = 4;
+        }
+        catch (const std::exception& error)
+        {
+            params->status = 0xE90A;
+            strncpy_s(params->error, error.what(), _TRUNCATE);
+        }
+    });
 }

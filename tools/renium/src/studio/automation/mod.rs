@@ -49,6 +49,7 @@ mod movers;
 pub(crate) mod network;
 mod own_lines;
 mod play_names;
+pub(crate) mod plugins;
 pub(crate) mod property_access;
 mod pushed;
 mod recording;

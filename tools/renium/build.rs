@@ -627,6 +627,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
         "native/renium_studio_reader.h".to_string(),
+        "native/renium_studio_plugins.h".to_string(),
         "native/renium_studio_observation.h".to_string(),
         "native/renium_studio_history.h".to_string(),
         "native/renium_studio_terrain.h".to_string(),
@@ -746,6 +747,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_film_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_studio_plugins.h");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
     println!("cargo:rerun-if-changed={}", launcher_source.display());
     println!("cargo:rerun-if-changed={}", shield_source.display());

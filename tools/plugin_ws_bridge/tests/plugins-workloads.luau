@@ -1,0 +1,298 @@
+-- A plugin's panel and one it puts over the 3D view, read and used through
+-- BridgePlugins.
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local roblox = require("@lune/roblox")
+
+local Vector2 = roblox.Vector2
+local clock = 0
+local focus = nil
+local SUPERCLASS = {
+	TextButton = "GuiButton",
+	GuiButton = "GuiObject",
+	TextBox = "GuiObject",
+	TextLabel = "GuiObject",
+	Frame = "GuiObject",
+	DockWidgetPluginGui = "PluginGui",
+}
+
+local function signal()
+	local listeners = {}
+	return {
+		Connect = function(_, listener)
+			listeners[listener] = true
+			return {
+				Disconnect = function()
+					listeners[listener] = nil
+				end,
+			}
+		end,
+		Fire = function()
+			for listener in table.clone(listeners) do
+				listener()
+			end
+		end,
+	}
+end
+
+local Object = {}
+Object.__index = function(object, key)
+	if key == "ContentText" then
+		return object.Text
+	end
+	return Object[key]
+end
+
+function Object:IsA(className)
+	local current = self.ClassName
+	while current and current ~= className do
+		current = SUPERCLASS[current]
+	end
+	return current ~= nil
+end
+
+function Object:GetChildren()
+	return table.clone(self.children)
+end
+
+function Object:GetDescendants()
+	local found = {}
+	for _, child in self.children do
+		table.insert(found, child)
+		table.move(child:GetDescendants(), 1, #child:GetDescendants(), #found + 1, found)
+	end
+	return found
+end
+
+function Object:FindFirstChild(name)
+	for _, object in self:GetDescendants() do
+		if object.Name == name then
+			return object
+		end
+	end
+	return nil
+end
+
+function Object:FindFirstAncestorWhichIsA(className)
+	local parent = self.Parent
+	while parent and not parent:IsA(className) do
+		parent = parent.Parent
+	end
+	return parent
+end
+
+function Object:IsFocused()
+	return focus == self
+end
+
+function Object:GetPropertyChangedSignal()
+	return self.changed
+end
+
+local function make(className, name, fields, children)
+	local object = setmetatable({ ClassName = className, Name = name, Enabled = true, children = children or {} }, Object)
+	object.changed, object.MouseButton1Down, object.clicked = signal(), signal(), signal()
+	for key, value in fields or {} do
+		object[key] = value
+	end
+	for _, child in object.children do
+		child.Parent = object
+	end
+	return object
+end
+
+local function box(className, name, y, text, children)
+	local fields = { AbsolutePosition = Vector2.new(0, y), AbsoluteSize = Vector2.new(100, 20), Text = text, PlaceholderText = "" }
+	return make(className, name, fields, children)
+end
+
+local function moveTo(object, parent)
+	table.remove(object.Parent.children, table.find(object.Parent.children, object))
+	table.insert(parent.children, object)
+	object.Parent = parent
+end
+
+local grown = box("TextLabel", "Said", 60, "nothing yet")
+local fruit = box("TextBox", "Fruit", 20, "Apple")
+local grow = box("TextButton", "Grow", 40, "Grow it")
+local covered = box("TextButton", "Covered", 80, "Under it")
+covered.deaf = true
+local panel = make("DockWidgetPluginGui", "FruitPanel", { Title = "Fruit Panel", Enabled = false, AbsoluteSize = Vector2.new(100, 160) }, {
+	box("TextLabel", "Heading", 0, "What to grow"),
+	fruit,
+	grow,
+	grown,
+	covered,
+	box("Frame", "Row1", 100, nil, { box("TextButton", "Eat", 100, "Eat Kiwi") }),
+	box("Frame", "Row2", 120, nil, { box("TextButton", "Eat", 120, "Eat Plum") }),
+	box("TextButton", "Below", 200, "Out of view"),
+})
+grow.clicked:Connect(function()
+	grown.Text = `grew {fruit.Text}`
+end)
+local harvest = box("TextButton", "Harvest", 0, "Harvest")
+local layer = make("ScreenGui", "FruitHud", { DisplayOrder = 3 }, { harvest })
+local services = {
+	PluginGuiService = make("PluginGuiService", "PluginGuiService", nil, { panel }),
+	CoreGui = make("CoreGui", "CoreGui", nil, { make("ScreenGui", "RobloxGui", nil, { box("TextButton", "Own", 0, "Studio's own") }), layer }),
+	StarterGui = make("StarterGui", "StarterGui"),
+	Players = {},
+	RunService = {
+		IsRunning = function()
+			return false
+		end,
+	},
+	UserInputService = {},
+}
+local stoodIn = nil
+harvest.clicked:Connect(function()
+	stoodIn = layer.Parent
+end)
+
+function services.UserInputService:CreateVirtualInput(target)
+	local input = {}
+	local function under(at)
+		for _, object in (target or layer):GetDescendants() do
+			local from = object.AbsolutePosition
+			if (object:IsA("GuiButton") or object:IsA("TextBox")) and at.Y >= from.Y and at.Y < from.Y + 20 then
+				return object
+			end
+		end
+		return nil
+	end
+	function input:SendMousePosition() end
+	function input:SendMouseButton(at, _, down)
+		local object = under(at)
+		if not object or object.deaf then
+			return
+		elseif down then
+			focus = if object:IsA("TextBox") then object else nil
+			object.MouseButton1Down:Fire()
+		else
+			object.clicked:Fire()
+		end
+	end
+	function input:SendTextInput(text)
+		focus.Text = if focus.SelectionStart == 1 and focus.CursorPosition == #focus.Text + 1 then text else focus.Text .. text
+		focus.SelectionStart = nil
+		focus.changed:Fire()
+	end
+	return input
+end
+
+local BridgePlugins = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgePlugins.module.luau"), {
+	debugName = "BridgePlugins",
+	environment = {
+		Enum = roblox.Enum,
+		Vector2 = Vector2,
+		game = {
+			GetService = function(_, name)
+				return services[name]
+			end,
+		},
+		os = {
+			clock = function()
+				return clock
+			end,
+		},
+		task = {
+			wait = function(seconds)
+				clock += seconds or 1 / 60
+				if clock > 100 and fruit.Text == "Plum" then
+					grown.Text = "Plum is ripe"
+				end
+			end,
+		},
+	},
+})()
+
+local plugins = BridgePlugins.create({
+	area = function()
+		return 0, 0, Vector2.new(800, 600)
+	end,
+	intoView = function() end,
+	move = moveTo,
+	onScreen = function(object, canvas)
+		return object.AbsolutePosition.Y < canvas.screen.Y
+	end,
+	path = function(_, object)
+		return object.Name
+	end,
+	resolve = function()
+		error("not a path")
+	end,
+	texts = function(object)
+		return { object.Text }
+	end,
+	visible = function()
+		return true
+	end,
+})
+
+local function lines(...)
+	return table.concat({ ... }, "\n")
+end
+
+local function same(what, got, expected)
+	if got ~= expected then
+		error(`{what}:\n{got}\ninstead of:\n{expected}`)
+	end
+end
+
+local function act(name, actions)
+	for step, action in actions do
+		action.step, action.button = step, action.button or "left"
+	end
+	return plugins.panel({ panel = name, actions = actions })
+end
+
+local function refused(name, actions)
+	local ok, why = pcall(act, name, actions)
+	assert(not ok, `{name} took it`)
+	return why
+end
+
+local listed = {}
+for _, one in plugins.panels().panels do
+	table.insert(listed, `{one.name} {one.open}`)
+end
+same("the panels", table.concat(listed, ", "), "Fruit Panel false, FruitHud true")
+
+local shown = plugins.panel({ panel = "fruit panel" })
+assert(panel.Enabled and shown.away == 1, "a look opens the panel and counts what is out of view")
+same(
+	"what the panel shows",
+	table.concat(shown.shows, "\n"),
+	lines(
+		'Heading "What to grow"',
+		'Fruit [box] "Apple"',
+		'Grow [button] "Grow it"',
+		'Said "nothing yet"',
+		'Covered [button] "Under it"',
+		'Row1.Eat [button] "Eat Kiwi"',
+		'Row2.Eat [button] "Eat Plum"'
+	)
+)
+
+local grew = act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Kiwi" }, { type = "click", path = "Grow it" } })
+same("what changed", table.concat(grew.changed, "\n"), lines('Fruit [box] "Kiwi"', 'Said "grew Kiwi"'))
+assert(string.find(refused("Fruit Panel", { { type = "text", text = "s" } }), "No text box has the focus", 1, true))
+act("Fruit Panel", { { type = "click", path = "Fruit" } })
+act("Fruit Panel", { { type = "text", text = "s" } })
+same("text in a box clicked before", fruit.Text, "Kiwis")
+
+clock = 95
+act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Plum" }, { type = "wait-for", path = "Plum is ripe and not grew Kiwi", ms = 20000 } })
+assert(clock < 105, "a wait ends with its condition")
+
+assert(string.find(refused("Fruit Panel", { { type = "click", path = "Covered" } }), "did not hear the click", 1, true))
+assert(string.find(refused("Fruit Panel", { { type = "click", path = "Pear" } }), 'shows no "Pear". It takes input at: Fruit, Grow', 1, true))
+assert(string.find(refused("Fruit Panel", { { type = "click", path = "Eat" } }), '2 are called "Eat"; name one: Row1.Eat, Row2.Eat', 1, true))
+assert(string.find(refused("Nothing", {}), "There are: Fruit Panel, FruitHud", 1, true))
+
+act("FruitHud", { { type = "click", path = "Harvest" } })
+assert(stoodIn == services.StarterGui, "Studio takes no virtual input in CoreGui")
+refused("FruitHud", { { type = "click", path = "Pear" } })
+assert(layer.Parent == services.CoreGui and layer.DisplayOrder == 3, "the layer is back as it was")
+
+assert(plugins.panel({ panel = "Fruit Panel", close = true }).closed and not panel.Enabled)

@@ -151,6 +151,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Goto(args) => goto_command(args),
         Commands::Shot(args) => shot_command(args),
         Commands::Input(args) => commands::input(args, project),
+        Commands::StudioPlugins(args) => crate::studio::automation::plugins::command(args, project),
         Commands::RecordStart(args) => record_start_command(args),
         Commands::RecordEnd(args) => record_end_command(args),
         Commands::RecordReview(args) => crate::studio::automation::record_review_command(args),

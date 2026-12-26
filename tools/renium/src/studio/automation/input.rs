@@ -432,6 +432,43 @@ fn virtual_input_commands(
     Ok(commands)
 }
 
+/// The commands for a plugin's panel, whose `width` is asked for where a point
+/// was read off a picture of it.
+pub(super) fn panel_commands(
+    actions: &[Value],
+    width: impl FnOnce() -> Result<f64>,
+) -> Result<Vec<Value>> {
+    const TAKEN: [&str; 10] = [
+        "click",
+        "right-click",
+        "move",
+        "button",
+        "scroll",
+        "drag",
+        "key",
+        "text",
+        "wait",
+        "wait-for",
+    ];
+    let mut actions: Vec<InputAction> = serde_json::from_value(json!(actions))?;
+    let off_a_picture = |action: &InputAction| action.of_width.or(action.to_of_width).is_some();
+    if actions.iter().any(off_a_picture) {
+        let width = width()?;
+        actions
+            .iter_mut()
+            .for_each(|action| action.put_on_screen(width));
+    }
+    let commands = virtual_input_commands(&actions, 0, false)?;
+    for command in &commands {
+        let kind = command["type"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            TAKEN.contains(&kind),
+            "The panels of plugins take mouse and keyboard, not `{kind}`"
+        );
+    }
+    Ok(commands)
+}
+
 fn action_label(action: &InputAction) -> String {
     let name = match action.action {
         InputActionKind::Click => "click",

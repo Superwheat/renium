@@ -800,7 +800,19 @@ fn optional_value_in_the_way(arguments: &[std::ffi::OsString]) -> Option<usize> 
             Some("--shot" | "--failure-shot") => {
                 !image
                     && !next.starts_with('-')
-                    && named(i, &["wait", "wait-until", "inp", "input", "dev", "device"])
+                    && named(
+                        i,
+                        &[
+                            "wait",
+                            "wait-until",
+                            "inp",
+                            "input",
+                            "dev",
+                            "device",
+                            "sp",
+                            "studio-plugins",
+                        ],
+                    )
             }
             _ => false,
         }

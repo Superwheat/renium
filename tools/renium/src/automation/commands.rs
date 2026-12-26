@@ -1111,7 +1111,7 @@ fn stands_alone(kind: &str, next: Option<&String>) -> bool {
     }
 }
 
-fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
+pub(crate) fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
     let mut actions = Vec::new();
     let mut index = 0;
     while index < tokens.len() {

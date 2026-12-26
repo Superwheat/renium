@@ -1105,6 +1105,12 @@ pub(super) enum Commands {
     )]
     Input(InputArgs),
     #[command(
+        name = "sp",
+        alias = "studio-plugins",
+        about = "List and use what Studio's plugins show: press their buttons and menu items, type and click in their panels, answer their questions and file dialogs"
+    )]
+    StudioPlugins(crate::studio::automation::plugins::StudioPluginsArgs),
+    #[command(
         name = "rs",
         alias = "record-start",
         about = "Start recording a window; without a path the video stays out of the project"

@@ -340,6 +340,12 @@ pub(crate) fn trigger_studio_action(
     platform_trigger_studio_action(pid, studio_title, action)
 }
 
+/// Lists or uses the buttons, menus and questions of the plugins in the Studio
+/// window titled `studio_title`, as `renium_studio_plugins.h` takes it.
+pub(crate) fn studio_plugins(pid: u32, studio_title: &str, request: &str) -> Result<String> {
+    platform_studio_plugins(pid, studio_title, request)
+}
+
 /// Hidden diagnostic: runs one package action against a Studio process from
 /// this CLI process, without the daemon, naming the step that failed.
 pub(crate) fn native_package_command(args: crate::cli::NativePackageArgs) -> anyhow::Result<()> {

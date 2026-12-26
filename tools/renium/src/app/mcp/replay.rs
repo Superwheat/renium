@@ -255,6 +255,7 @@ fn plays(args: &[String]) -> bool {
             console.client || console.server || console.player.is_some()
         }
         Ok(Commands::Ui(ui)) => ui.player.is_some() || ui.target.is_empty(),
+        Ok(Commands::StudioPlugins(plugins)) => plugins.player.is_some(),
         _ => false,
     }
 }

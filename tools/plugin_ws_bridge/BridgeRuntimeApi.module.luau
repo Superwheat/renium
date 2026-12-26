@@ -2918,7 +2918,26 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			local player = if RunService:IsRunning() then game:GetService("Players").LocalPlayer else nil
 			local root = if player then player:FindFirstChildOfClass("PlayerGui") else game:GetService("StarterGui")
 			local opened = {}
-			if params.preview then
+			local function show(clone)
+				token = game:GetService("HttpService"):GenerateGUID(false)
+				previews[token] = clone
+				task.delay(75, function()
+					remove(token)
+				end)
+				for _, child in clone:GetDescendants() do
+					if child:IsA("LuaSourceContainer") then
+						child:Destroy()
+					end
+				end
+			end
+			local panel = params.preview and string.match(params.preview, "^PluginGuiService%.(.+)$")
+			if panel then
+				root = runtimeContext.copyOfPanel(panel)
+				show(root)
+				root.Parent = game:GetService("CoreGui")
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+			elseif params.preview then
 				local asked = if player then (string.gsub(params.preview, "^StarterGui%.", "")) else params.preview
 				local found, target = pcall(resolveGui, root, asked)
 				if not found then
@@ -2936,16 +2955,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				for _, index in way do
 					window = window:GetChildren()[index]
 				end
-				token = game:GetService("HttpService"):GenerateGUID(false)
-				previews[token] = clone
-				task.delay(75, function()
-					remove(token)
-				end)
-				for _, child in clone:GetDescendants() do
-					if child:IsA("LuaSourceContainer") then
-						child:Destroy()
-					end
-				end
+				show(clone)
 				clone.Enabled = true
 				if not player then
 					clone.DisplayOrder = 1000000
@@ -3384,7 +3394,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		inWorld = standsInWorld,
 		layerOf = layerOf,
 		pathOf = pathOf,
+		path = guiOrdinalPath,
+		resolve = resolveGui,
+		visible = isEffectivelyVisible,
+		onScreen = guiCenterOnScreen,
+		intoView = scrollGuiIntoView,
 		label = guiLabel,
+		texts = guiTexts,
 		imageState = imageState,
 		find = findTarget,
 		read = read,

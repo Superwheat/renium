@@ -15,6 +15,7 @@
 #include <vector>
 #include <atomic>
 #include <dlfcn.h>
+#include "renium_studio_plugins.h"
 
 // Qt's Cocoa event source can keep servicing render events without draining
 // libdispatch's main queue. Run-loop blocks run between those source batches,
@@ -188,6 +189,12 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
         }
     });
     output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));
+}
+
+void ReniumStudioPluginsRequest(const std::string& payload, std::vector<unsigned char>& output) {
+    auto answer = std::make_shared<std::string>();
+    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); });
+    output.assign(answer->begin(), answer->end());
 }
 
 namespace {

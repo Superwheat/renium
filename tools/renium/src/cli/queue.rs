@@ -137,7 +137,7 @@ pub(crate) fn usual_kind(command: &str) -> StepKind {
         "ck" | "pv" => Check,
         "sc" | "rs" | "re" | "rf" | "co" | "perf" | "pf" => Look,
         "l" | "lc" | "wait" | "inp" | "pr" | "ty" | "go" | "dev" | "audio" | "fps" | "gfx"
-        | "net" | "so" => Session,
+        | "net" | "so" | "sp" => Session,
         "play" | "test" | "do" => Start,
         "ps" | "se" | "me" | "prop" | "del" | "rv" | "rp" | "lon" | "st" | "collab" | "publish"
         | "save" | "pd" | "pp" | "pu" | "oc" | "iu" | "access" => Push,

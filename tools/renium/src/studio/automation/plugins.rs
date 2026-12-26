@@ -1,0 +1,855 @@
+//! `rbx sp`: what the plugins in Studio show, and the use of it. Their buttons,
+//! menus and questions belong to the window or to the engine that has none, and
+//! their panels to Renium's own plugin.
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::input::panel_commands;
+use super::{absolute_from_cwd, compact_input_result, wait_for_player_bridge};
+use crate::app::output;
+use crate::automation::commands::{daemon_result, input_actions};
+use crate::automation::op;
+use crate::cli::BridgeConnectionArgs;
+use crate::studio::bridge::{BridgeServer, BridgeTarget};
+use crate::studio::headless::{self, Session};
+use crate::studio::native::serializer;
+use crate::system::LockRecover;
+
+/// What the 3D view is called, where the tools of plugins take their clicks.
+const VIEW: &str = "view";
+const POLL: Duration = Duration::from_millis(100);
+/// A press is over once nothing has changed for this long.
+const QUIET: Duration = Duration::from_millis(300);
+const SETTLE_LIMIT: Duration = Duration::from_secs(3);
+const FILE_LIMIT: Duration = Duration::from_secs(10);
+const PANEL_LIMIT: Duration = Duration::from_secs(30);
+const MOST_NAMED: usize = 30;
+
+#[derive(Args)]
+pub(crate) struct StudioPluginsArgs {
+    #[arg(
+        help = "Press the button, menu item or answer with this text, or open this panel; with ACTIONS the panel they are for, or `view` for the 3D view. Without it: list all of them",
+        value_name = "NAME"
+    )]
+    name: Option<String>,
+    #[arg(
+        help = "look, close, or input for the panel as in `rbx inp`: click, text, key, scroll-down, drag, wait-for",
+        value_name = "ACTIONS",
+        allow_hyphen_values = true
+    )]
+    actions: Vec<String>,
+    #[arg(
+        help = "File for the dialog that this opens; repeat it for several",
+        long,
+        value_name = "PATH"
+    )]
+    file: Vec<PathBuf>,
+    #[arg(
+        help = "Picture of the panel afterwards; pass FILE.png only to keep it",
+        long,
+        value_name = "FILE.png"
+    )]
+    shot: Option<Option<PathBuf>>,
+    #[arg(
+        help = "The plugins in this play client: its name, index or runtimeId",
+        short,
+        long,
+        value_name = "NAME|N"
+    )]
+    pub(crate) player: Option<String>,
+    #[arg(
+        help = "Also Studio's own buttons, and what a panel has scrolled out of view",
+        long
+    )]
+    all: bool,
+    #[command(flatten)]
+    bridge: BridgeConnectionArgs,
+}
+
+pub(crate) fn command(args: StudioPluginsArgs, project: Option<&Path>) -> Result<()> {
+    let word = match args.actions.as_slice() {
+        [word] => word.as_str(),
+        _ => "",
+    };
+    let mut actions = match word {
+        "look" | "close" => Vec::new(),
+        _ => input_actions(&args.actions)?,
+    };
+    for action in actions.iter_mut().filter_map(Value::as_object_mut) {
+        action.remove("warning");
+    }
+    let asked = json!({
+        "name": args.name,
+        "look": word == "look",
+        "close": word == "close",
+        "actions": actions,
+        "files": args.file.into_iter().map(absolute_from_cwd).collect::<Vec<_>>(),
+        "player": args.player,
+        "all": args.all,
+    });
+    let mut result = daemon_result(
+        op::STUDIO_PLUGINS,
+        project,
+        asked,
+        false,
+        Some(&args.bridge),
+    )?;
+    let mut text = words(&result);
+    if let Some(file) = args.shot {
+        let panel = (result["opened"].as_array())
+            .and_then(|opened| opened.first())
+            .unwrap_or(&result)["panel"]
+            .as_str()
+            .filter(|panel| *panel != VIEW);
+        let picture = json!({
+            "output": file.map(absolute_from_cwd),
+            "player": args.player,
+            "studio": args.player.is_none(),
+            "preview": panel.map(|panel| format!("PluginGuiService.{panel}")),
+            "crop": panel.map(|_| "Panel"),
+        });
+        let mut shot = daemon_result(op::SHOT, project, picture, false, Some(&args.bridge))
+            .context("The rest is done; only the picture failed")?;
+        compact_input_result(op::SHOT, &mut shot, None);
+        let _ = write!(text, "\n{}", json!({ "shot": shot["path"] }));
+        result["shot"] = shot["path"].take();
+    }
+    output::emit_global_output(&result, &text)
+}
+
+/// The answer in words, a line for each thing.
+fn words(result: &Value) -> String {
+    let mut text = String::new();
+    let mut say = |line: String| {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    };
+    if let Some(pressed) = result["pressed"].as_str() {
+        say(format!("Pressed {pressed}"));
+    }
+    if let Some(buttons) = result["buttons"].as_object() {
+        say("Buttons:".to_owned());
+        for (plugin, buttons) in buttons {
+            say(format!("  {plugin}: {}", joined(buttons)));
+        }
+    }
+    if result["panels"].is_array() {
+        say(format!("Panels: {}", joined(&result["panels"])));
+    }
+    if let Some(panel) = result["panel"].as_str() {
+        let size = match (&result["width"], &result["height"]) {
+            (Value::Null, _) => String::new(),
+            (width, height) => format!(" ({width}x{height})"),
+        };
+        let (lines, what) = match (&result["shows"], &result["changed"]) {
+            (Value::Null, Value::Null) => (&Value::Null, ""),
+            (Value::Null, changed) if changed == &json!([]) => (changed, ": nothing changed"),
+            (Value::Null, changed) => (changed, " changed:"),
+            (shows, _) if shows == &json!([]) => (shows, ": empty"),
+            (shows, _) => (shows, ":"),
+        };
+        if result["closed"] != true && !(panel == VIEW && what.is_empty()) {
+            say(format!("{panel}{size}{what}"));
+        }
+        for line in lines.as_array().into_iter().flatten() {
+            say(format!("  {}", line.as_str().unwrap_or_default()));
+        }
+        if let Some(away) = result["away"].as_u64().filter(|away| *away > 0) {
+            say(format!("  {away} more out of view: scroll, or --all"));
+        }
+        if result["closed"] == true || result["open"] == false {
+            say(format!("Closed {panel}"));
+        }
+    }
+    if result["hits"].is_array() {
+        say(format!("Clicked {}", joined(&result["hits"])));
+    }
+    for panel in result["opened"].as_array().into_iter().flatten() {
+        say(format!("Opened {}", words(panel)));
+    }
+    if result["nowClosed"].is_array() {
+        say(format!("Closed {}", joined(&result["nowClosed"])));
+    }
+    if result["now"].is_array() {
+        say(format!("Now: {}", joined(&result["now"])));
+    }
+    if result["menu"].is_array() {
+        say(format!("Menu: {}", joined(&result["menu"])));
+    }
+    if let Some(question) = result["question"].as_str() {
+        say(format!("Studio asks: {question}"));
+        say(format!("Answers: {}", joined(&result["answers"])));
+    }
+    if let Some(note) = result["note"].as_str() {
+        say(note.to_owned());
+    }
+    text
+}
+
+fn joined(items: &Value) -> String {
+    let items = items.as_array().into_iter().flatten();
+    items
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct Item {
+    id: String,
+    text: String,
+    enabled: Option<bool>,
+    checked: bool,
+    items: Vec<Item>,
+}
+
+impl Item {
+    fn named(&self) -> &str {
+        if self.text.is_empty() {
+            &self.id
+        } else {
+            &self.text
+        }
+    }
+
+    fn told(&self) -> String {
+        let state = match (self.enabled, self.checked) {
+            (Some(false), _) => " (disabled)",
+            (_, true) => " (on)",
+            _ => "",
+        };
+        let below = match self.items.as_slice() {
+            [] => String::new(),
+            items => format!(" > ({})", told(items).join(", ")),
+        };
+        format!("{}{state}{below}", self.named())
+    }
+
+    /// Qt marks a letter of a text for the keyboard, and some texts are HTML.
+    fn make_plain(&mut self) {
+        self.text = plain(&self.text);
+        self.items.iter_mut().for_each(Self::make_plain);
+    }
+
+    /// The items that can be pressed: those with others below only open them.
+    fn pressable(&self) -> Vec<&Self> {
+        match self.items.as_slice() {
+            [] => vec![self],
+            items => items.iter().flat_map(Self::pressable).collect(),
+        }
+    }
+
+    /// The plugin a button of Studio's window is of: its file, or its number
+    /// and toolbar. Studio's own buttons have none.
+    fn plugin(&self) -> Option<String> {
+        if let Some(own) = self.id.strip_prefix("user_") {
+            let ends = [".lua_", ".luau_", ".rbxm_", ".rbxmx_"];
+            let end = ends
+                .iter()
+                .filter_map(|end| Some(own.find(end)? + end.len() - 1));
+            return Some(own[..end.min().unwrap_or(own.len())].to_owned());
+        }
+        let mut parts = self.id.strip_prefix("cloud_")?.splitn(3, '_');
+        let number = parts.next()?.to_owned();
+        Some(match (parts.next(), parts.next()) {
+            (Some(toolbar), Some(_)) => format!("{toolbar} ({number})"),
+            _ => number,
+        })
+    }
+}
+
+fn plain(text: &str) -> String {
+    let mut told = String::new();
+    let mut in_tag = false;
+    let html = text.starts_with('<');
+    let mut letters = text.chars().peekable();
+    while let Some(letter) = letters.next() {
+        match letter {
+            '<' if html => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                told.push(' ');
+            }
+            _ if in_tag => {}
+            '&' if !html => match letters.peek() {
+                Some(next) if next.is_alphanumeric() => {}
+                _ => {
+                    letters.next_if_eq(&'&');
+                    told.push('&');
+                }
+            },
+            _ => told.push(letter),
+        }
+    }
+    told.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn told(items: &[Item]) -> Vec<String> {
+    let shown = items.iter().filter(|item| !item.named().is_empty());
+    shown.map(Item::told).collect()
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct Question {
+    /// Whether it is a file dialog.
+    file: bool,
+    title: String,
+    text: String,
+    texts: Vec<String>,
+    answers: Vec<Item>,
+}
+
+impl Question {
+    fn told(&self) -> String {
+        if self.file {
+            return format!("{}. Give it with --file PATH", self.title);
+        }
+        let mut parts = vec![plain(&self.title), plain(&self.text)];
+        parts.extend(self.texts.iter().map(|text| plain(text)));
+        parts.retain(|part| !part.is_empty());
+        parts.dedup();
+        parts.join(": ")
+    }
+}
+
+/// What the window or the engine shows of its plugins.
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct Shown {
+    buttons: Vec<Item>,
+    menu: Vec<Item>,
+    question: Option<Question>,
+}
+
+impl Shown {
+    fn made_plain(mut self) -> Self {
+        let items = self.buttons.iter_mut().chain(&mut self.menu);
+        items.for_each(Item::make_plain);
+        if let Some(question) = &mut self.question {
+            question.answers.iter_mut().for_each(Item::make_plain);
+            if question.file {
+                question.answers = vec![Item {
+                    id: "cancel".to_owned(),
+                    text: "Cancel".to_owned(),
+                    ..Item::default()
+                }];
+            }
+        }
+        self
+    }
+}
+
+/// Where the buttons of the plugins are.
+enum Host {
+    Window(u32, String),
+    Engine(Session),
+}
+
+impl Host {
+    fn of(bridge: &BridgeServer, target: BridgeTarget, player: Option<&str>) -> Result<Self> {
+        let pid = bridge.studio_pid_for_selector(target, player)?;
+        Ok(match headless::of(pid) {
+            Some(session) => Self::Engine(session),
+            None => Self::Window(pid, serializer::target_name(pid, "")?),
+        })
+    }
+
+    /// Has Studio's window do this request about its plugins.
+    fn window(&self, request: &str) -> Result<String> {
+        match self {
+            Self::Window(pid, title) => serializer::studio_plugins(*pid, title, request),
+            Self::Engine(_) => Ok(String::new()),
+        }
+    }
+
+    fn shown(&self) -> Result<Shown> {
+        let shown: Shown = match self {
+            Self::Window(..) => serde_json::from_str(&self.window("list")?)?,
+            Self::Engine(session) => {
+                serde_json::from_value(session.plugins("plugins", json!({}))?)?
+            }
+        };
+        Ok(shown.made_plain())
+    }
+
+    /// Does `act` and gives `files` to the file dialog that comes of it. In a
+    /// window it is Qt's own dialog, which takes them from here.
+    fn with_files<T>(&self, files: &[String], act: impl FnOnce() -> Result<T>) -> Result<T> {
+        if let Self::Engine(session) = self {
+            if files.is_empty() {
+                return act();
+            }
+            session.plugins("run", json!({ "code": "return", "files": files }))?;
+            let done = act();
+            session.plugins("run", json!({ "code": "return" }))?;
+            return done;
+        }
+        self.window("files\nown")?;
+        let until = Mutex::new(None);
+        let done = thread::scope(|scope| {
+            let filling = (!files.is_empty()).then(|| scope.spawn(|| self.fill(files, &until)));
+            let done = act();
+            let wait = if done.is_ok() {
+                FILE_LIMIT
+            } else {
+                Duration::ZERO
+            };
+            *until.lock_recover() = Some(Instant::now() + wait);
+            let filled = filling.map(|filling| filling.join().expect("the file dialog's thread"));
+            let done = done?;
+            filled.transpose().map(|_| done)
+        });
+        self.window("files\nsystem")?;
+        done
+    }
+
+    fn fill(&self, files: &[String], until: &Mutex<Option<Instant>>) -> Result<()> {
+        loop {
+            let question = self.shown()?.question;
+            if question.as_ref().is_some_and(|question| question.file) {
+                let names = match files {
+                    [file] => file.clone(),
+                    files => format!("\"{}\"", files.join("\" \"")),
+                };
+                return self.window(&format!("fill\n{names}")).map(drop);
+            }
+            if until
+                .lock_recover()
+                .is_some_and(|until| Instant::now() >= until)
+            {
+                let instead =
+                    question.map(|question| format!(". Studio asks: {}", question.told()));
+                bail!("Nothing asked for a file{}", instead.unwrap_or_default());
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Asked {
+    name: Option<String>,
+    look: bool,
+    close: bool,
+    actions: Vec<Value>,
+    files: Vec<PathBuf>,
+    player: Option<String>,
+    all: bool,
+}
+
+/// The plugins of one side of Studio: of the edited place or a play client.
+struct Side<'a> {
+    bridge: &'a BridgeServer,
+    target: BridgeTarget,
+    player: Option<&'a str>,
+}
+
+#[derive(Clone, PartialEq)]
+struct State {
+    shown: Option<Shown>,
+    panels: Vec<(String, bool)>,
+}
+
+impl State {
+    fn is_open(&self, name: &str) -> bool {
+        self.panels
+            .iter()
+            .any(|(panel, open)| *open && panel == name)
+    }
+}
+
+impl Side<'_> {
+    fn call(&self, method: &str, parameters: Value, limit: Duration) -> Result<Value> {
+        let result = self.bridge.call_for_selector_with_timeout(
+            method,
+            parameters,
+            self.target,
+            self.player,
+            Some(limit),
+        )?;
+        output::ensure_plugin_api_ok(&result)?;
+        Ok(result)
+    }
+
+    fn panels(&self) -> Result<Vec<(String, bool)>> {
+        let told = self.call("pluginPanels", json!({}), PANEL_LIMIT)?;
+        let panels = told["panels"].as_array().into_iter().flatten();
+        Ok(panels
+            .map(|panel| {
+                let name = panel["name"].as_str().unwrap_or_default();
+                (name.to_owned(), panel["open"] == true)
+            })
+            .collect())
+    }
+
+    /// What `panel` shows, which it opens.
+    fn look(&self, panel: &str, all: bool) -> Result<Value> {
+        let look = json!({ "panel": panel, "all": all });
+        self.call("pluginPanel", look, PANEL_LIMIT)
+    }
+
+    fn act(&self, panel: &str, actions: &[Value]) -> Result<Value> {
+        let width = || {
+            let shown = self.look(panel, false)?;
+            shown["width"].as_f64().context("The panel has no width")
+        };
+        let commands = panel_commands(actions, width)?;
+        let waits = commands.iter().filter_map(|command| command["ms"].as_u64());
+        let limit = PANEL_LIMIT + Duration::from_millis(waits.sum());
+        let act = json!({ "panel": panel, "actions": commands });
+        self.call("pluginPanel", act, limit)
+    }
+
+    fn state(&self, host: &Host) -> Result<State> {
+        Ok(State {
+            shown: Some(host.shown()?),
+            panels: self.panels()?,
+        })
+    }
+
+    /// The state once nothing has changed for a moment.
+    fn settled(&self, host: &Host) -> Result<State> {
+        let started = Instant::now();
+        let mut last = self.state(host)?;
+        let mut since = Instant::now();
+        while since.elapsed() < QUIET && started.elapsed() < SETTLE_LIMIT {
+            thread::sleep(POLL);
+            let now = self.state(host)?;
+            if now != last {
+                last = now;
+                since = Instant::now();
+            }
+        }
+        Ok(last)
+    }
+}
+
+/// What `name` stands for, in the order in which a person sees it: an answer to
+/// the question on top, an item of the menu, a button of a plugin, and last one
+/// of Studio's own.
+fn find<'a>(shown: &'a Shown, name: &str) -> Result<Option<&'a Item>> {
+    let answers = shown.question.iter().flat_map(|asked| &asked.answers);
+    let menu = shown.menu.iter().flat_map(Item::pressable);
+    let (plugins, own): (Vec<_>, Vec<_>) =
+        (shown.buttons.iter()).partition(|button| button.plugin().is_some());
+    for items in [answers.collect(), menu.collect(), plugins, own] {
+        let alike = |same: &dyn Fn(&str) -> bool| {
+            let mut found: Vec<&Item> = items.clone();
+            found.retain(|item| same(&item.id) || same(&item.text));
+            if found.iter().any(|item| item.enabled != Some(false)) {
+                found.retain(|item| item.enabled != Some(false));
+            }
+            found
+        };
+        let mut found = alike(&|text| text == name);
+        if found.is_empty() {
+            found = alike(&|text| text.eq_ignore_ascii_case(name));
+        }
+        match found.as_slice() {
+            [] => {}
+            [item] => return Ok(Some(item)),
+            [first, rest @ ..] if rest.iter().all(|item| item.id == first.id) => {
+                return Ok(Some(first));
+            }
+            found => {
+                let ids = found.iter().map(|item| item.id.as_str());
+                bail!(
+                    "{} are called \"{name}\"; press one by its ID: {}",
+                    found.len(),
+                    ids.collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Result<Value> {
+    let asked: Asked = serde_json::from_value(parameters.clone())?;
+    let player = asked.player.as_deref();
+    if let Some(player) = player {
+        wait_for_player_bridge(bridge, player, 8.0)?;
+    }
+    let side = Side {
+        bridge,
+        target: match player {
+            Some(_) => BridgeTarget::Client,
+            None => BridgeTarget::Edit,
+        },
+        player,
+    };
+    if let Some(name) = &asked.name {
+        if asked.look {
+            return side.look(name, asked.all);
+        }
+        if asked.close {
+            let close = json!({ "panel": name, "close": true });
+            return side.call("pluginPanel", close, PANEL_LIMIT);
+        }
+    }
+    let host = Host::of(bridge, side.target, player)?;
+    let (shown, problem) = match host.shown() {
+        Ok(shown) => (Some(shown), None),
+        Err(problem) => (None, Some(problem)),
+    };
+    let before = State {
+        shown,
+        panels: side.panels()?,
+    };
+    let files: Vec<_> = asked.files.iter().map(|file| file_name(file)).collect();
+    let name = match (&asked.name, files.is_empty()) {
+        (Some(name), _) => name,
+        (None, true) => return Ok(listing(&before, problem, asked.all)),
+        (None, false) => {
+            host.with_files(&files, || Ok(()))?;
+            return told_after(&side, &before, &side.settled(&host)?, json!({ "ok": true }));
+        }
+    };
+    if asked.actions.is_empty() {
+        if let Some(item) = before
+            .shown
+            .as_ref()
+            .map(|shown| find(shown, name))
+            .transpose()?
+            .flatten()
+        {
+            return press(&side, &host, &before, item, &files);
+        }
+        ensure!(
+            name != VIEW,
+            "Say what to do in the 3D view: `rbx sp view click Workspace.Part`"
+        );
+        ensure_known(&before, problem, name)?;
+        return side.look(name, asked.all);
+    }
+    let act = || side.act(name, &asked.actions);
+    if problem.is_some() && files.is_empty() {
+        return act();
+    }
+    let (done, after) = host.with_files(&files, || Ok((act()?, side.settled(&host)?)))?;
+    let after = if files.is_empty() {
+        after
+    } else {
+        side.settled(&host)?
+    };
+    told_after(&side, &before, &after, done)
+}
+
+fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]) -> Result<Value> {
+    ensure!(
+        item.enabled != Some(false),
+        "\"{}\" is disabled right now",
+        item.named()
+    );
+    let after = match host {
+        Host::Engine(session) => {
+            let mut press = json!({ "id": item.id });
+            if !files.is_empty() {
+                press["files"] = json!(files);
+            }
+            session.plugins("press", press)?;
+            side.settled(host)?
+        }
+        Host::Window(..) => {
+            let after = host.with_files(files, || {
+                host.window(&format!("press\n{}", item.id))?;
+                side.settled(host)
+            })?;
+            if files.is_empty() {
+                after
+            } else {
+                side.settled(host)?
+            }
+        }
+    };
+    let done = json!({ "ok": true, "pressed": item.named() });
+    told_after(side, before, &after, done)
+}
+
+fn ensure_known(state: &State, problem: Option<anyhow::Error>, name: &str) -> Result<()> {
+    if state
+        .panels
+        .iter()
+        .any(|(panel, _)| panel.eq_ignore_ascii_case(name))
+    {
+        return Ok(());
+    }
+    if let Some(problem) = problem {
+        return Err(problem.context(format!(
+            "No plugin has a panel \"{name}\", and the buttons cannot be read"
+        )));
+    }
+    let shown = state.shown.iter().flat_map(|shown| {
+        let answers = shown.question.iter().flat_map(|asked| &asked.answers);
+        let buttons = shown
+            .buttons
+            .iter()
+            .filter(|button| button.plugin().is_some());
+        answers.chain(&shown.menu).chain(buttons)
+    });
+    let names = shown
+        .map(|item| item.named().to_owned())
+        .chain(state.panels.iter().map(|(panel, _)| panel.clone()));
+    bail!(
+        "No plugin shows a button, menu item or panel \"{name}\". There are: {}",
+        names.take(MOST_NAMED).collect::<Vec<_>>().join(", ")
+    );
+}
+
+/// `done` with what came of it: the panels, menu and question, and the buttons
+/// that look different.
+fn told_after(side: &Side, before: &State, after: &State, mut done: Value) -> Result<Value> {
+    let own = done["panel"].as_str().map(str::to_owned);
+    let mut others = after
+        .panels
+        .iter()
+        .filter(|(panel, _)| Some(panel) != own.as_ref());
+    let opened = (others.clone())
+        .filter(|(panel, open)| *open && !before.is_open(panel))
+        .map(|(panel, _)| side.look(panel, false))
+        .collect::<Result<Vec<_>>>()?;
+    if !opened.is_empty() {
+        done["opened"] = json!(opened);
+    }
+    let closed = before
+        .panels
+        .iter()
+        .filter(|(panel, open)| *open && Some(panel) != own.as_ref() && !after.is_open(panel));
+    let closed: Vec<_> = closed.map(|(panel, _)| panel).collect();
+    if !closed.is_empty() {
+        done["nowClosed"] = json!(closed);
+    }
+    let empty = Shown::default();
+    let was = before.shown.as_ref().unwrap_or(&empty);
+    let is = after.shown.as_ref().unwrap_or(&empty);
+    let changed = is
+        .buttons
+        .iter()
+        .filter(|button| button.plugin().is_some() && !was.buttons.contains(button));
+    let changed: Vec<_> = changed.map(Item::told).collect();
+    if !changed.is_empty() {
+        done["now"] = json!(changed);
+    }
+    add_open(&mut done, is);
+    let quiet = done["panel"].is_null()
+        && others.all(|(panel, open)| *open == before.is_open(panel))
+        && ["now", "menu", "question"]
+            .iter()
+            .all(|key| done[*key].is_null());
+    if quiet && !done["pressed"].is_null() {
+        done["note"] = json!("It opened and changed no panel, button, menu or question");
+    }
+    Ok(done)
+}
+
+fn add_open(result: &mut Value, shown: &Shown) {
+    if !shown.menu.is_empty() {
+        result["menu"] = json!(told(&shown.menu));
+    }
+    if let Some(question) = &shown.question {
+        result["question"] = json!(question.told());
+        result["answers"] = json!(told(&question.answers));
+    }
+}
+
+fn listing(state: &State, problem: Option<anyhow::Error>, all: bool) -> Value {
+    let mut result = json!({ "ok": true, "buttons": {} });
+    let shown = state.shown.clone().unwrap_or_default();
+    for button in &shown.buttons {
+        let plugin = match button.plugin() {
+            Some(plugin) => plugin,
+            None if all => "Studio".to_owned(),
+            None => continue,
+        };
+        match &mut result["buttons"][plugin] {
+            Value::Array(buttons) => buttons.push(json!(button.told())),
+            none => *none = json!([button.told()]),
+        }
+    }
+    let panels = state.panels.iter().map(|(panel, open)| {
+        let open = if *open { " (open)" } else { "" };
+        format!("{panel}{open}")
+    });
+    result["panels"] = json!(panels.collect::<Vec<_>>());
+    add_open(&mut result, &shown);
+    if let Some(problem) = problem {
+        result["note"] = json!(format!("The buttons cannot be read: {problem:#}"));
+    }
+    result
+}
+
+/// A file as the dialogs of Studio name it, which runs in Wine on Linux.
+fn file_name(file: &Path) -> String {
+    headless::engine_path(file).replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_what_a_person_sees_of_it_first() {
+        let shown = json!({
+            "buttons": [
+                { "id": "user_Fruit.v2.lua_Tools_open", "text": "&Fruit" },
+                { "id": "user_Fruit.v2.lua_Tools_off", "text": "Cut & pack", "enabled": false },
+                { "id": "user_Fruit.v2.lua_Tools_a", "text": "Twin" },
+                { "id": "user_Fruit.v2.lua_Tools_b", "text": "Twin" },
+                { "id": "cloud_123_Tags_show", "text": "Tags", "checked": true },
+                { "id": "fileSaveAction", "text": "Save to File" },
+            ],
+            "menu": [
+                { "id": "menu:0", "text": "Sort", "items": [{ "id": "menu:0:1", "text": "Fruit" }] },
+            ],
+            "question": {
+                "text": "<p>Delete it?</p><p>It is gone then.</p>",
+                "answers": [{ "id": "answer:1", "text": "&Yes" }],
+            },
+        });
+        let mut shown = serde_json::from_value::<Shown>(shown).unwrap().made_plain();
+        let found = |shown: &Shown, name: &str| {
+            let item = find(shown, name).unwrap()?;
+            Some(item.id.clone())
+        };
+        for (name, id) in [
+            ("yes", "answer:1"),
+            ("Fruit", "menu:0:1"),
+            ("Cut & pack", "user_Fruit.v2.lua_Tools_off"),
+            ("cloud_123_Tags_show", "cloud_123_Tags_show"),
+            ("save to file", "fileSaveAction"),
+        ] {
+            assert_eq!(found(&shown, name).as_deref(), Some(id), "{name}");
+        }
+        assert_eq!(found(&shown, "Sort"), None);
+        let twins = find(&shown, "Twin").err().unwrap().to_string();
+        assert!(twins.ends_with("lua_Tools_a, user_Fruit.v2.lua_Tools_b"));
+
+        let state = |shown: &Shown| State {
+            shown: Some(shown.clone()),
+            panels: vec![("Tags".into(), true), ("Fruit".into(), false)],
+        };
+        assert_eq!(
+            words(&listing(&state(&shown), None, false)),
+            "Buttons:\n  Fruit.v2.lua: Fruit, Cut & pack (disabled), Twin, Twin\n  Tags (123): Tags (on)\nPanels: Tags (open), Fruit\nMenu: Sort > (Fruit)\nStudio asks: Delete it? It is gone then.\nAnswers: Yes"
+        );
+        shown.menu.clear();
+        let id = found(&shown, "Fruit");
+        assert_eq!(id.as_deref(), Some("user_Fruit.v2.lua_Tools_open"));
+        shown.question = serde_json::from_value(json!({ "file": true, "title": "Open" })).unwrap();
+        shown = shown.made_plain();
+        assert_eq!(found(&shown, "cancel").as_deref(), Some("cancel"));
+    }
+}
