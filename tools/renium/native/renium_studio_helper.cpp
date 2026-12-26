@@ -1880,7 +1880,7 @@ static bool ValidPropertyRead(PropertyReadParams* params, bool& flag)
         return reject("Missing property identity binding");
     if (params->operation > 3 && (params->operation < 6 || params->operation > 11))
         return reject("Unknown property operation");
-    if (params->inputSize > sizeof(params->input) || params->extraInputSize > 128 * 1024 * 1024 ||
+    if (params->inputSize > sizeof(params->input) || params->extraInputSize > renium_terrain::MostInput ||
         (params->operation == 7 || params->operation == 11 || posts ? (!params->extraInput || !params->extraInputSize) : params->extraInputSize != 0))
         return reject("Invalid property input size or extra input");
     if (params->classOffset > 0x100 || params->parentOffset > 0x200 || params->selfOffset > 0x80)

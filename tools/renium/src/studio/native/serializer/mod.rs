@@ -450,11 +450,10 @@ fn terrain_payload(
     };
     let smooth = smooth.unwrap_or_default();
     let physics = physics.unwrap_or_default();
-    anyhow::ensure!(
-        256 + token.len() + smooth.len() + physics.len() <= 128 * 1024 * 1024,
-        "Terrain transfer exceeds 128 MiB"
-    );
-    let mut payload = bindings.to_vec();
+    let size = bindings.len() + 80 + token.len() + smooth.len() + physics.len();
+    anyhow::ensure!(size <= 1 << 30, "Terrain transfer exceeds 1 GiB");
+    let mut payload = Vec::with_capacity(size);
+    payload.extend_from_slice(bindings);
     payload.extend_from_slice(fingerprint);
     for size in [token.len(), smooth.len(), physics.len(), flags] {
         payload.extend_from_slice(&(size as u32).to_le_bytes());

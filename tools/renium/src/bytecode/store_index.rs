@@ -130,10 +130,6 @@ impl StoreIndex {
         self.removed.iter().copied().collect()
     }
 
-    pub(crate) fn children(&self, row: usize) -> &[usize] {
-        &self.children[row]
-    }
-
     /// The instance at `row` and those below it, as the edits left them.
     pub(crate) fn subtree(&self, row: usize) -> Vec<usize> {
         let mut rows = Vec::new();
