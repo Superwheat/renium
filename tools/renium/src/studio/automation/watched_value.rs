@@ -3,9 +3,10 @@ use super::*;
 
 /// How long a value that stays as it was is given to change, and one that
 /// keeps changing to come to rest.
-const UNCHANGED: Duration = Duration::from_secs(1);
-const CHANGING: Duration = Duration::from_secs(5);
-const READ_PAUSE: Duration = Duration::from_millis(100);
+const UNCHANGED: usize = 10;
+const CHANGING: usize = 50;
+/// The test itself waits, so that this takes no longer than its frames.
+const READ_PAUSE: &str = "task.wait(0.1) ";
 
 pub(super) struct Watched<'a> {
     parameters: Value,
@@ -26,33 +27,34 @@ impl<'a> Watched<'a> {
             bridge: &args.bridge,
             before: Value::Null,
         };
-        watched.before = watched.read()?;
+        watched.before = watched.read("")?;
         Ok(watched)
     }
 
-    fn read(&self) -> Result<Value> {
-        let parameters = self.parameters.clone();
+    fn read(&self, pause: &str) -> Result<Value> {
+        let mut parameters = self.parameters.clone();
+        let code = self.parameters["code"].as_str().unwrap_or_default();
+        parameters["code"] = json!(format!("{pause}{code}"));
         daemon_result(op::LUAU, None, parameters, false, Some(self.bridge))
             .map(|run| result_text::compact_value(&returned_value(&run)))
             .context("--server")
     }
 
     pub(super) fn after(self) -> Result<Value> {
-        let started = Instant::now();
-        let mut last = self.read()?;
-        loop {
-            thread::sleep(READ_PAUSE);
-            let now = self.read()?;
+        let mut last = self.read("")?;
+        for reads in 1.. {
+            let now = self.read(READ_PAUSE)?;
             let limit = match (now == last, now == self.before) {
-                (true, false) => Duration::ZERO,
+                (true, false) => 0,
                 (true, true) => UNCHANGED,
                 _ => CHANGING,
             };
             last = now;
-            if started.elapsed() >= limit {
-                return Ok(json!({"before": self.before, "after": last}));
+            if reads >= limit {
+                break;
             }
         }
+        Ok(json!({"before": self.before, "after": last}))
     }
 }
 

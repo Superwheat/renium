@@ -5882,6 +5882,9 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			undoTokens = TransactionState.expectSnapshotUndo(session.snapshot, ctx)
 			finishHistoryRecording(session.historyRecording, Enum.FinishRecordingOperation.Cancel)
 			session.historyRecording = nil
+			if ctx.forgetTerrainProof then
+				ctx.forgetTerrainProof()
+			end
 		elseif session.mutated ~= true then
 			finishHistoryRecording(session.historyRecording)
 			session.historyRecording = nil
@@ -7475,6 +7478,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local yieldForBudget = BridgeParallel.newWorkBudget()
 		for _, write in ipairs(pending) do
 			yieldForBudget()
+			if ctx.forgetTerrainProof and write.instance:IsA("Terrain") then
+				ctx.forgetTerrainProof()
+			end
 			if changed[write.index] then
 				-- Some setters finish after their only pre-write signal.
 				ctx.samplePropertyChange(write.instance, write.name)

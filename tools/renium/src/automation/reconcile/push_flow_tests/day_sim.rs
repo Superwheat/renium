@@ -319,24 +319,11 @@ fn take_push(
     studio: &mut Tree,
     input: &MutationInput<'_>,
 ) -> Result<ProjectSnapshot> {
-    let project = &input.args.project;
-    let stage = &project.project_root;
+    let stage = &input.args.project.project_root;
     let selects =
         !input.args.changed_paths.is_empty() || !input.args.target_settings_ids.is_empty();
-    let mut prepared = crate::editor::types::PreparedEditorDocuments {
-        documents: input.prepared.clone(),
-        native_services: input.plan.initial_native_services.clone(),
-        virtual_files: input.virtual_files.clone(),
-        ..Default::default()
-    };
     let mut changes = if selects {
-        crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
-            input.args,
-            stage,
-            &project.src_root,
-            &Default::default(),
-            &mut prepared,
-        )?
+        input.collected()?
     } else {
         Default::default()
     };

@@ -19,6 +19,82 @@ struct MutationInput<'a> {
     kept_stores: &'a HashSet<PathBuf>,
     virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
+impl MutationInput<'_> {
+    /// What the push sends at the paths it changed, from its stage and from memory.
+    fn sent(&self) -> Result<ProjectSnapshot> {
+        let stage = &self.args.project.project_root;
+        let mut sent = capture_snapshot(stage, &self.plan.changed_paths)?;
+        for path in &self.plan.changed_paths {
+            let held = self.virtual_files.as_ref();
+            let held = held.and_then(|files| files.file_bytes(&stage.join(path)));
+            let held = held.map(|bytes| SnapshotEntry::File(bytes.to_vec()));
+            sent.entries.extend(held.map(|entry| (path.clone(), entry)));
+        }
+        Ok(sent)
+    }
+
+    /// The changes the push finds in it.
+    fn collected(&self) -> Result<EditorChangeSet> {
+        let project = &self.args.project;
+        crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
+            self.args,
+            &project.project_root,
+            &project.src_root,
+            &Default::default(),
+            &mut PreparedEditorDocuments {
+                documents: self.prepared.clone(),
+                native_services: self.plan.initial_native_services.clone(),
+                virtual_files: self.virtual_files.clone(),
+                ..Default::default()
+            },
+        )
+    }
+}
+#[test]
+fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = Path::new(&fixture.context.root);
+    let [new, lua, store] = [
+        "New.server.luau",
+        "Old.lua",
+        "__roblox_sync_settings.renium",
+    ]
+    .map(|name| Path::new("src/ReplicatedStorage").join(name));
+    let file = |path: &PathBuf| (path.clone(), SnapshotEntry::File(b"return 1".to_vec()));
+    let project = ProjectSnapshot {
+        entries: [&new, &lua, &store].map(file).into(),
+    };
+    for composed in [false, true] {
+        let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
+        let paths = project.entries.keys().cloned().collect();
+        let held = push_flow::stage_sent_paths(&stage, paths, &project, composed)?;
+        let written = |path: &PathBuf| stage.project_root.join(path).is_file();
+        assert_eq!([&new, &lua, &store].map(written), [composed, true, true]);
+        let held = held.map(|files| files.file_bytes(&stage.project_root.join(&new)).is_some());
+        assert_eq!(held, (!composed).then_some(true));
+    }
+    let bare = PathBuf::from("src/ServerStorage/Bare.luau");
+    let project = ProjectSnapshot {
+        entries: [&new, &store, &bare].map(file).into(),
+    };
+    let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
+    let plan = ReconcilePushPlan {
+        changed_paths: project.entries.keys().cloned().collect(),
+        ..Default::default()
+    };
+    push_flow::stage_replace_push_paths(
+        (root, &stage, false),
+        &root.join("src"),
+        &plan,
+        &HashMap::new(),
+        &project,
+        &ProjectSnapshot::default(),
+    )?;
+    let written = |path: &PathBuf| stage.project_root.join(path).is_file();
+    assert_eq!([&new, &store, &bare].map(written), [false, true, true]);
+    Ok(())
+}
+
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
 type Export = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Published>>;
@@ -1571,7 +1647,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             let after_push = capture_snapshot(&project.0, &project.1)?;
             let changed = input.plan.changed_paths.clone();
-            let mut staged = capture_snapshot(&input.args.project.project_root, &changed)?;
+            let mut staged = input.sent()?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
             let deletes = (input.plan.instance_deletes.iter())
                 .map(serde_json::to_string)
@@ -2031,7 +2107,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             at_push.set(Some((capture_requests(), exported.get())));
             let changed = input.plan.changed_paths.clone();
-            let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
+            let staged = input.sent()?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
             let mut deleted_in = BTreeSet::new();
             let mut deletes = BTreeSet::new();
@@ -3942,7 +4018,7 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 assert!(input.plan.instance_deletes.is_empty());
-                let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                let changes = input.collected()?;
                 assert_eq!(input.kept_stores.len(), kept);
                 let sent = (changes.source_changes.iter())
                     .map(|change| (change.settings_id.as_deref(), change.source.as_deref()))
@@ -4336,7 +4412,7 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
             *slot.borrow_mut() = Some(Box::new(|_, input| {
                 let sent = [PathBuf::from("src/ReplicatedStorage/Main.luau")];
                 assert_eq!(input.plan.changed_paths, sent);
-                let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                let changes = input.collected()?;
                 assert!(changes.settings_writes.is_empty());
                 assert_eq!(changes.source_changes.len(), 1);
                 let source = &changes.source_changes[0];
@@ -4370,6 +4446,46 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
         note.starts_with("instances/ReplicatedStorage.renium is missing."),
         "{note}"
     );
+    Ok(())
+}
+
+/// No store of a project that was never pulled knows its scripts.
+#[test]
+fn a_replacing_push_keeps_every_script_that_has_a_file() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    for mounts in [
+        "",
+        r#","mounts":[{"source":"lib","target":"ServerStorage.Lib"}]"#,
+    ] {
+        let fixture = Fixture::new()?;
+        let root = Path::new(&fixture.context.root);
+        let store = root.join("instances/ReplicatedStorage.renium");
+        let mut document = SettingsBytecode::read_file(&store)?;
+        let file = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+        for name in ["Kept", "Edited"] {
+            (document.instances).push(settings_instance(name, name, "ModuleScript", Some(0)));
+            fs::write(root.join(file(name)), "return 1")?;
+        }
+        document.write_file(&store)?;
+        crate::system::files::atomic_write_file(&root.join("lib/Tool.luau"), b"return 1")?;
+        let project = format!(r#"{{"schemaVersion":1,"sourceRoot":"src"{mounts}}}"#);
+        fs::write(&fixture.context.project, project)?;
+        config::load_project(None, Some(root))?;
+        let studio = capture_snapshot(root, &["src".into(), "instances".into()])?;
+        fs::remove_file(&store)?;
+        fs::write(root.join(file("Edited")), "return 2")?;
+        replace_capture(studio);
+        let sent = next_push();
+        push_project_replacement(
+            &fixture.context,
+            fixture.bridge.as_ref().unwrap(),
+            std::slice::from_ref(&fixture.service),
+            fixture.push_args(),
+        )?;
+        let expected = (vec![file("Edited")], Vec::new());
+        assert_eq!(sent(), Some(expected), "{mounts}");
+    }
     Ok(())
 }
 

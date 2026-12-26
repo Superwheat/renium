@@ -244,14 +244,8 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     }
     let out = match args.out.clone() {
         Some(path) => Some(std::path::absolute(path)?),
-        None if heap => Some(captures::new_file(&format!(
-            "{}.json",
-            automation_token("heap")
-        ))?),
-        None if stops => Some(captures::new_file(&format!(
-            "{}.gprx",
-            automation_token("perf")
-        ))?),
+        None if heap => Some(captures::new_file("heap", "json")?),
+        None if stops => Some(captures::new_file("perf", "gprx")?),
         None => None,
     };
     let mut parameters = Parameters {
@@ -342,7 +336,7 @@ pub(super) fn end_join(bridge: &BridgeConnectionArgs, is_ready: bool) -> Result<
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let parameters = Parameters {
         action: "stop".into(),
-        output_path: Some(captures::new_file("join.gprx")?),
+        output_path: Some(captures::file("join.gprx")?),
         join: true,
         ..Default::default()
     };
@@ -372,7 +366,7 @@ fn other_rate(fps: f64) -> Option<String> {
     let times = LIVE / fps;
     (!(0.83..1.2).contains(&times)).then(|| {
         format!(
-            "{fps:.0} heartbeats a second here, {LIVE} on a live server: there what runs or is sent in every heartbeat comes {times:.2} times as often, and each holds {:.2} times the calls and the physics",
+            "{fps:.0} heartbeats a second here, {LIVE} on a live server: what every heartbeat runs or sends comes {times:.2}x as often there, with {:.2}x the calls and the physics in each",
             1.0 / times
         )
     })
@@ -513,7 +507,7 @@ fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
     let timed = ask("start", Some(120.0), None)?["undrawn"].is_null();
     let code = format!("local TOP, SECONDS, TIMED = {top}, {seconds}, {timed} {SCENE}");
     let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
-    let recorded = ask("stop", None, Some(captures::new_file("scene.gprx")?))?;
+    let recorded = ask("stop", None, Some(captures::file("scene.gprx")?))?;
     let mut drawing = returned_value(&seen?);
     let recording = timed.then(|| recorded_path(&recorded)).transpose()?;
     super::microprofiler::add_costs(recording, &mut drawing)?;
@@ -835,14 +829,8 @@ mod tests {
     fn a_server_that_is_faster_or_slower_than_a_live_one_says_so() {
         assert_eq!(other_rate(59.8), None);
         for (fps, said) in [
-            (
-                240.0,
-                "comes 0.25 times as often, and each holds 4.00 times the calls",
-            ),
-            (
-                30.0,
-                "comes 2.00 times as often, and each holds 0.50 times the calls",
-            ),
+            (240.0, "comes 0.25x as often there, with 4.00x the calls"),
+            (30.0, "comes 2.00x as often there, with 0.50x the calls"),
         ] {
             let rate = other_rate(fps).unwrap();
             assert!(rate.contains(said), "{rate}");

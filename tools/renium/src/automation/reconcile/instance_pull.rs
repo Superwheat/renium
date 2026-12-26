@@ -1250,16 +1250,12 @@ fn stores_of_touched(
     let classes = (subtrees.iter().flatten().flatten())
         .map(|(instance, _)| instance.class.as_str())
         .collect::<BTreeSet<_>>();
-    let state = bridge
-        .call_for_runtime_with_timeout(
-            "getStudioChangeState",
-            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-                "propertySchemaClasses": classes}),
-            BridgeTarget::Edit,
-            runtime,
-            Some(Duration::from_secs(10)),
-        )
-        .and_then(|state| ensure_plugin_api_ok(&state).map(|()| state));
+    let state = studio_change_state(
+        bridge,
+        runtime,
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+            "propertySchemaClasses": classes}),
+    );
     let Ok(state) = state else {
         return refused("Studio's state did not read");
     };

@@ -1259,7 +1259,7 @@ impl ExportProjectStage {
         log_phase("settings alignment", phase);
         let phase = Instant::now();
         let same_text: Vec<PathBuf> = current
-            .iter()
+            .par_iter()
             .filter(|(path, state)| {
                 matches!(state, PublishEntryState::File { .. })
                     && staged.get(*path).is_some_and(|other| {

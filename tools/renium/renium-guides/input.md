@@ -15,7 +15,7 @@ rbx inp -p 1 click-if-visible Popup::Close click Main.Play wait-for Main.Lobby 5
 - `changed` tells the effect: windows that opened and closed, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
 - The first action that fails ends the list, and `--read`, `--result` and `--shot` do not run then. `--failure-shot` takes a picture of that moment.
 - `--read PATH...`, `--result LUAU` (on the same client) and `--shot` are options. They run once, after the last action.
-- `verifiedClicks` counts clicks that a button took, `hits` names what was under the pointer. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
+- A click that a button took needs no word. `hits` names what was under the pointer of any other. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
 
 ## The actions
 
@@ -79,6 +79,7 @@ While the game holds the mouse (first person, or a camera turned with the right 
 ```powershell
 rbx go Workspace.Shop.Door -p 1
 rbx go Obby.Stage1 Obby.Stage2 Obby.Finish -p 1   # a course, in order
+rbx go Coins.Coin Coins.Coin Coins.Coin -p 1     # of several with one name the nearest, each once
 rbx go 745,40,510 -p 1                            # X,Y,Z; 1500,900 is X,Z on the ground there
 rbx go Obby.Stage1 Obby.Finish                    # without Play: the way as planned in Edit
 ```

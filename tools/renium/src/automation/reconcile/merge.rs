@@ -949,6 +949,12 @@ pub(crate) fn settle_script_paths(
             .collect::<Result<Vec<_>>>()?;
         let [baseline_paths, editor_paths, studio_paths, merged_paths] =
             first.map(|at| paths[at].clone());
+        // A script whose form did not change stays in the file both sides have.
+        let had = (baseline_paths.values().map(PathBuf::as_path)).collect::<HashSet<_>>();
+        let merged_paths = paths_as_held(merged_paths, |path| {
+            let on_both = [editor, studio].map(|side| side.entries.contains_key(path));
+            on_both == [true; 2] && !had.contains(path)
+        });
         let merged_store =
             (read[first[3]].as_ref()).context("The merge holds each store it settles")?;
         let baseline_paths = match baseline {

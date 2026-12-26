@@ -217,6 +217,12 @@ pub(crate) fn normalize_resets(changes: &mut super::types::EditorChangeSet) -> R
                     &name,
                 )
             {
+                let value = super::review::normalize_editor_bridge_value(
+                    &value,
+                    None,
+                    &[],
+                    &super::review::EditorReferenceIds::default(),
+                );
                 change.properties.entry(name.clone()).or_insert(value);
                 change.reset_properties.retain(|other| other != &name);
             }
@@ -1299,7 +1305,9 @@ mod tests {
                     path_ordinals: vec![1, 1],
                     class_name: "Terrain".into(),
                     properties: Map::new(),
-                    reset_properties: vec!["WaterWaveSize".into(), "Tags".into()],
+                    reset_properties: ["WaterWaveSize", "MaterialColors", "Tags"]
+                        .map(String::from)
+                        .into(),
                     attributes: Map::new(),
                     deleted_attributes: vec![],
                     attributes_complete: false,
@@ -1351,6 +1359,7 @@ mod tests {
                 .properties
                 .contains_key("WaterWaveSize")
         );
+        assert!(changes.property_changes[0].properties["MaterialColors"]["colors"].is_object());
         assert_eq!(changes.property_changes[0].reset_properties, vec!["Tags"]);
         assert!(
             changes.property_changes[1]
