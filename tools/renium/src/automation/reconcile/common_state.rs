@@ -2257,11 +2257,7 @@ pub(crate) fn leave_held_values(
             row.attributes.clear();
             row.attributes_complete = false;
         }
-        row.attributes_complete
-            || !(row.properties.is_empty()
-                && row.reset_properties.is_empty()
-                && row.attributes.is_empty()
-                && row.deleted_attributes.is_empty())
+        row.attributes_complete || !row.is_empty()
     });
     Ok(())
 }

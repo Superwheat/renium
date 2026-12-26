@@ -654,6 +654,14 @@ impl EditorPropertyChange {
         }
     }
 
+    /// Whether it gives and takes no value by its name.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.properties.is_empty()
+            && self.reset_properties.is_empty()
+            && self.attributes.is_empty()
+            && self.deleted_attributes.is_empty()
+    }
+
     /// Drops the values `names` lists, but what a mesh is cooked into anew
     /// when another value of the row cooks it.
     fn leave_out(&mut self, names: &[String]) {
@@ -728,12 +736,7 @@ impl EditorChangeSet {
     }
 
     pub(crate) fn drop_empty_rows(&mut self) {
-        self.property_changes.retain(|change| {
-            !change.properties.is_empty()
-                || !change.reset_properties.is_empty()
-                || !change.attributes.is_empty()
-                || !change.deleted_attributes.is_empty()
-        });
+        self.property_changes.retain(|change| !change.is_empty());
     }
 
     /// Leaves of the rows of `edited` instances the values the edit gave
@@ -786,7 +789,8 @@ impl EditorChangeSet {
                 }
             }
         }
-        self.drop_empty_rows();
+        // A whole row takes Studio's attributes away, also without a value.
+        (self.property_changes).retain(|change| change.attributes_complete || !change.is_empty());
     }
 
     /// Makes each `edited` instance a mere lookup.
