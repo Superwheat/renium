@@ -1,6 +1,7 @@
-//! The commands of a call, read from the JSON a client sent. A number, a
-//! switch or an object stands for its text, and a whole command line for its
-//! words; anything else is answered with the form that works.
+//! The commands of a call: `run`, lines as a shell reads them, or the lists of
+//! words that `args` and `steps` hold. In a list a number, a switch or an
+//! object stands for its text, and a whole command line for its words;
+//! anything else is answered with the form that works.
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -9,7 +10,97 @@ use crate::cli::queue::names_a_command;
 
 pub(super) type Command = (Vec<String>, Option<String>);
 
-pub(super) const FORMS: &str = r#"Give args for one command, {"args":["sg","TEXT"]}, or steps for several, {"steps":[["sg","TEXT"],{"args":["l","-"],"stdin":"CODE"}]}"#;
+pub(super) const FORMS: &str =
+    "Give run: one command to a line, long text below it as in `l - <<'EOF'`, its lines and EOF";
+
+/// Commands that read their text from stdin where a `-` stands for it.
+const TAKE_INPUT: [&str; 5] = ["l", "lc", "ba", "ck", "terrain"];
+
+/// The commands of `text`, each with the text of its heredoc.
+fn lines(text: &str) -> Result<Vec<Command>, String> {
+    let text = text.replace("\r\n", "\n");
+    let mut commands: Vec<Command> = vec![Command::default()];
+    let mut heredocs = Vec::<(usize, String)>::new();
+    let mut in_pipe = false;
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let at = commands.len() - 1;
+        let alone = |mark| {
+            let after = rest.strip_prefix(mark)?;
+            (after.is_empty() || after.starts_with(char::is_whitespace)).then_some(after)
+        };
+        let mut ends = true;
+        if let Some(after) = rest.strip_prefix('\n') {
+            rest = after;
+            for (at, mark) in heredocs.drain(..) {
+                let (input, after) = heredoc(rest, mark)?;
+                commands[at].1 = Some(input.to_owned());
+                rest = after;
+            }
+        } else if let Some(after) = alone("&&").or_else(|| alone(";")) {
+            rest = after;
+        } else if commands[at].0.is_empty() && rest.starts_with('#') || alone("#").is_some() {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+            ends = false;
+        } else if let Some(after) = rest.strip_prefix("<<") {
+            let (mark, after) = checks::next_word(after.strip_prefix('-').unwrap_or(after))?;
+            heredocs.push((at, mark.ok_or("<< needs the word that ends its text")?));
+            rest = after;
+            ends = false;
+        } else {
+            let line = rest.lines().next().unwrap_or_default();
+            let (word, after) = checks::next_word(rest)
+                .map_err(|wrong| format!("{wrong}, from `{}` on", checks::cut(line, 60)))?;
+            let typed = &rest[..rest.len() - after.len()];
+            ends = typed.ends_with(';') && !typed.ends_with("\\;");
+            in_pipe |= typed == "|"
+                && matches!(
+                    checks::next_word(after)?.0.as_deref(),
+                    Some("head" | "tail")
+                );
+            let mut word = word.filter(|_| !in_pipe && !matches!(typed, "2>&1" | "2>/dev/null"));
+            if let Some(word) = word.as_mut().filter(|_| ends) {
+                word.pop();
+            }
+            commands[at].0.extend(word);
+            rest = after;
+        }
+        if ends {
+            commands.push(Command::default());
+            in_pipe = false;
+        }
+    }
+    if let Some((_, mark)) = heredocs.first() {
+        heredoc(rest, mark)?;
+    }
+    for (args, input) in &mut commands {
+        if args.first().is_some_and(|word| word == "rbx") {
+            args.remove(0);
+        }
+        let named = step_subcommand(args).is_some_and(|(_, name)| TAKE_INPUT.contains(&name));
+        if named && input.is_some() && !args.iter().any(|word| word == "-" || word == "--batch") {
+            args.push("-".into());
+        }
+    }
+    commands.retain(|(args, _)| !args.is_empty());
+    Ok(commands)
+}
+
+/// The text up to the line that is `mark` alone, and what follows that line.
+fn heredoc(text: &str, mark: impl AsRef<str>) -> Result<(&str, &str), String> {
+    let mark = mark.as_ref();
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == mark {
+            return Ok((&text[..end], &text[end + line.len()..]));
+        }
+        end += line.len();
+    }
+    Err(format!(
+        "the text of <<{mark} has no line {mark} at its end"
+    ))
+}
 
 fn text(given: &Value) -> Option<String> {
     match given {
@@ -41,11 +132,10 @@ fn words(given: &Value) -> Result<Vec<String>, String> {
         && line.contains(char::is_whitespace)
         && !line.starts_with('-')
     {
-        let mut lines = checks::read_steps(line)?.steps;
-        if lines.len() != 1 {
+        let Ok([(args, None)]) = <[Command; 1]>::try_from(lines(line)?) else {
             return Err(format!("{line:?} is not one command"));
-        }
-        words.splice(..1, lines.remove(0).args);
+        };
+        words.splice(..1, args);
     }
     if words.first().is_some_and(|word| word == "rbx") {
         words.remove(0);
@@ -87,9 +177,14 @@ pub(super) fn shell_line(args: &[String]) -> Option<String> {
     });
     let commands = commands.collect::<Vec<_>>();
     if commands.len() > 1 && commands.iter().all(|line| names_a_command(line)) {
-        let steps = serde_json::json!({ "steps": commands });
+        let lines = commands.iter().map(|line| {
+            let words = line.iter().map(|word| checks::quoted(word));
+            words.collect::<Vec<_>>().join(" ")
+        });
+        let run = lines.collect::<Vec<_>>().join("\n");
         return Some(format!(
-            "args is one command, not a shell line. Send {steps}"
+            "args is one command, not a shell line. Send {}",
+            serde_json::json!({ "run": run })
         ));
     }
     let extra = args[at..].join(" ");
@@ -99,17 +194,21 @@ pub(super) fn shell_line(args: &[String]) -> Option<String> {
 }
 
 pub(super) fn commands(
+    run: Option<&Value>,
     args: Option<&Value>,
     steps: Option<&Value>,
 ) -> Result<Vec<Command>, String> {
-    match (args, steps) {
+    let told = |wrong| format!("{wrong}. {FORMS}");
+    match (run.or(steps), args) {
         (None, None) => Ok(Vec::new()),
-        (Some(args), None) => words(args)
-            .map(|args| vec![(args, None)])
-            .map_err(|wrong| format!("args: {wrong}. {FORMS}")),
-        (None, Some(Value::Array(steps))) => {
+        _ if run.is_some() && steps.is_some() => Err(FORMS.into()),
+        (Some(Value::String(text)), None) | (None, Some(Value::String(text))) => {
+            lines(text).map_err(told)
+        }
+        (None, Some(args)) => words(args).map(|args| vec![(args, None)]).map_err(told),
+        (Some(Value::Array(steps)), None) => {
             let numbered = steps.iter().enumerate().map(|(index, step)| {
-                command(step).map_err(|wrong| format!("step {}: {wrong}. {FORMS}", index + 1))
+                command(step).map_err(|wrong| told(format!("step {}: {wrong}", index + 1)))
             });
             numbered.collect()
         }
@@ -121,7 +220,7 @@ pub(super) fn commands(
 fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
     use serde_json::json;
 
-    let read = |given: Value| commands(given.get("args"), given.get("steps"));
+    let read = |given: Value| commands(given.get("run"), given.get("args"), given.get("steps"));
     let shown = |commands: Vec<Command>| {
         let shown = commands.into_iter().map(|(args, stdin)| {
             args.join("|") + &stdin.map_or(String::new(), |stdin| format!(" < {stdin}"))
@@ -153,6 +252,24 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             "ba|--batch|- < {\"ops\":[]}; co",
         ),
         (json!({"steps": []}), ""),
+        (
+            json!({"run": "rbx sg CashEvent -c\n\n# the shop\nlc 'return \"a\\n\"' # once\nplay -x"}),
+            "sg|CashEvent|-c; lc|return \"a\\n\"; play|-x",
+        ),
+        (
+            json!({"run": "ps && play -s; co 2>&1 | tail -5\nbs A -p CFrame=1,2,3;0,90,0 -p 'Text=a && b;'"}),
+            "ps; play|-s; co; bs|A|-p|CFrame=1,2,3;0,90,0|-p|Text=a && b;",
+        ),
+        (
+            json!({"run": "se A.luau --new <<'EOF'\r\nprint(\"it's\")\n\n  -- <<X\r\nEOF\r\nl --server <<-X && ba - <<\"Y Z\"\n1\n  X\nPad Part\nY Z\nps"}),
+            "se|A.luau|--new < print(\"it's\")\n\n  -- <<X\n; l|--server|- < 1\n; ba|- < Pad Part\n; ps",
+        ),
+        (
+            json!({"run": "l --server \"return `\\`{me.Name}\\`, \\$ \\n`\" 'a\n  b'"}),
+            "l|--server|return ``{me.Name}`, $ \\n`|a\n  b",
+        ),
+        (json!({"run": [["co"], "ps"]}), "co; ps"),
+        (json!({"steps": "sg A\nco"}), "sg|A; co"),
     ] {
         assert_eq!(
             read(given.clone()).map(shown).as_deref(),
@@ -165,7 +282,7 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
         ("sr A:1-2 2>&1", "Leave out `2>&1`"),
         (
             "sr A:1-2 && rbx sg A -c ; co",
-            r#"Send {"steps":[["sr","A:1-2"],["sg","A","-c"],["co"]]}"#,
+            r#"Send {"run":"sr A:1-2\nsg A -c\nco"}"#,
         ),
         ("sr A && echo done", "Leave out `&& echo done`"),
         ("se A && and", ""),
@@ -194,19 +311,29 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
             "step 1: args is missing",
         ),
         (json!({"steps": [["co"], []]}), "step 2: no command"),
-        (json!({"args": [""]}), "args: no command"),
+        (json!({"args": [""]}), "no command"),
         (json!({"steps": [null]}), "step 1: null is not a word"),
-        (json!({"steps": "sg A"}), "Give args for"),
-        (json!({"args": ["co"], "steps": [["co"]]}), "Give args for"),
+        (json!({"steps": 3}), "Give run"),
+        (json!({"args": ["co"], "steps": [["co"]]}), "Give run"),
+        (json!({"run": "co", "steps": [["co"]]}), "Give run"),
+        (
+            json!({"run": "ps\nlc 'return 1\nps"}),
+            "a ' is never closed, from `'return 1` on. ",
+        ),
+        (
+            json!({"run": "l - <<'EOF'\nreturn 1\nps"}),
+            "the text of <<EOF has no line EOF at its end. ",
+        ),
+        (json!({"run": "l - <<EOF"}), "the text of <<EOF has no"),
         (
             json!({"args": ["sg A\nsg B"]}),
-            "args: \"sg A\\nsg B\" is not one command",
+            "\"sg A\\nsg B\" is not one command",
         ),
-        (json!({"args": ["sg 'A"]}), "args: a ' is never closed"),
+        (json!({"args": ["sg 'A"]}), "a ' is never closed"),
     ] {
         let error = read(given.clone()).unwrap_err();
         assert!(
-            error.starts_with(wrong) && error.contains("{\"steps\":[["),
+            error.starts_with(wrong) && error.ends_with(FORMS),
             "{given}: {error}"
         );
     }

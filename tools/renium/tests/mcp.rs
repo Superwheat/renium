@@ -164,12 +164,12 @@ fn a_client_initializes_lists_the_tool_and_runs_rbx() {
             "a server no call reached yet: {kilobytes} KB, {threads} threads, {workers} workers"
         );
     }
-    let steps = &tools[0]["inputSchema"]["properties"]["steps"]["items"]["anyOf"];
-    assert_eq!(steps[0]["type"], "array");
-    assert_eq!(steps[1]["properties"]["stdin"]["type"], "string");
-    assert_eq!(steps[1]["required"], json!(["args"]));
     assert_eq!(
-        server.call(json!({"args": ["--version"]})),
+        tools[0]["inputSchema"]["properties"]["run"]["type"],
+        "string"
+    );
+    assert_eq!(
+        server.call(json!({"run": "rbx --version"})),
         json!({"content": [{"type": "text", "text": format!("renium {VERSION}")}], "isError": false})
     );
     fs::remove_file(scratch.0.join("renium.project.jsonc")).unwrap();
@@ -526,25 +526,24 @@ fn texts(result: &Value) -> Vec<&str> {
 
 fn batch_token(result: &Value) -> String {
     let last = *texts(result).last().unwrap();
-    let (_, token) = last.split_once("{\"resume\":\"").expect(last);
+    let (_, token) = last.split_once("\"resume\":\"").expect(last);
     token.split('"').next().unwrap().to_string()
 }
 
 #[test]
 fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
-    for (index, failing) in [
-        json!({"args": ["ck", "-"], "stdin": "local = 1\n"}),
-        json!(["ck", "missing.luau"]),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, failing) in ["ck - <<'EOF'\nlocal = 1\nEOF", "ck missing.luau"]
+        .into_iter()
+        .enumerate()
     {
         let scratch = Scratch::new(&format!("stopped-{index}"));
         let publish = dry_publish(&scratch);
+        let publish = publish.as_array().unwrap().iter().filter_map(Value::as_str);
+        let publish = publish.collect::<Vec<_>>().join(" ");
+        let check = "ck <<EOF\nreturn 1\nEOF";
         let mut server = Server::start(&scratch);
         let result = server.call(json!({
-            "steps": [["ck", "-"], failing, publish, ["init"], ["ps", "--help"], ["ck", "-"]],
-            "stdin": "return 1\n",
+            "run": format!("{check}\n{failing}\n{publish}\ninit\nps --help\n{check}"),
         }));
         assert_eq!(result["isError"], true, "{result}");
         let shown = texts(&result);
@@ -557,7 +556,8 @@ fn a_stopped_batch_goes_on_with_only_the_corrected_step() {
             "{result}"
         );
 
-        let resume = json!({"resume": batch_token(&result), "steps": [["ck", "-"], publish]});
+        let run = format!("{check}\n{publish}");
+        let resume = json!({"resume": batch_token(&result), "run": run});
         let resumed = server.call(resume.clone());
         assert_eq!(resumed["isError"], false, "{resumed}");
         let shown = texts(&resumed);

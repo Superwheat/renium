@@ -140,15 +140,23 @@ const QUICK_START: &str = concat!(
     "Renium ",
     env!("CARGO_PKG_VERSION"),
     " for Roblox Studio. Start with the work. Target errors name the choices. Skip status/cs/lst and version checks. ",
-    "Use steps, place and outputMode once. sr A B:20-45 or sg TEXT --fn reads local scripts. ",
+    "sr A B:20-45 or sg TEXT --fn reads local scripts. ",
     "To check behavior in Play use test --push FILE... --until EXPR --server LUAU --shot: one call, one session. If a test can change player data add --saves copy (not on a Mac). ",
-    "RENIUM/map.md lists the checks kept so far: [\"do\",\"NAME\"] runs one again. ",
+    "RENIUM/map.md lists the checks kept so far: do NAME runs one again. ",
     "For interactive Play use play -s (--net high for lag), lc CODE (--times 3 at once, --server LUAU read before and after) or l --server CODE, then play -x. ",
     "Send play -s, play -r or test --push (--keep-open if checks follow) as its own call and the checks as the next call in the same message: calls for one place run in order. ",
     "inp -p 1 click Shop.Buy says what changed; it, --read Shop.Title.Text me@Coins, --result and --shot wait for a still screen, so write no wait before them. ",
     "wait -p 1 'Shop.Window and me@Coins>0' --shot. ",
     "sc [-p 1|--studio], or one thing filling the picture with --look-at Workspace.Dummy (--from X,Y,Z --fov N --no-ui --lit), its moments or those of --run LUAU with --frames-ms 0,100,250. Captures need no path or cleanup; name a file only when the user wants it. gm PROMPT --name NAME --wait-job. perf -p 1 --seconds 5 (or --server) names what limits the frame, slowest scripts and memory; perf scene|assets|network -p 1 what costs drawing, memory, traffic; perf -p 1 --repeat 300 CODE what every run leaves behind. oc CATEGORY ACTION, oc routes for discovery. See RENIUM.md."
 );
+
+const RUN: &str = "Commands without rbx in front, one to a line, quoted as in bash. Long text, such as a new script, Luau or the instances of ba, stands below its command as it is:
+sg CashEvent --fn
+se src/ServerScriptService/Pay.server.luau --new <<'EOF'
+print(\"paid\")
+EOF
+l --server 'return #workspace:GetChildren()'
+After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
 
 fn tool(base: &Path) -> Value {
     let mut place = String::from(
@@ -161,7 +169,6 @@ fn tool(base: &Path) -> Value {
             place.push_str(&format!(". Current folder belongs to {:?}", here.alias));
         }
     }
-    let arguments = json!({"type": "array", "items": {"type": "string"}});
     json!({
         "name": "rbx",
         "description": QUICK_START,
@@ -173,32 +180,17 @@ fn tool(base: &Path) -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "args": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "One command after rbx, a word each and no shell line, e.g. [\"sr\",\"Main\",\"--fn\",\"start\"]",
-                },
-                "steps": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {"anyOf": [arguments, {
-                        "type":"object", "required":["args"],
-                        "properties":{"args":arguments, "stdin":{"type":"string"}},
-                        "additionalProperties":false
-                    }]},
-                    "description": "Ordered commands, e.g. [[\"lc\",\"return game:IsLoaded()\"],[\"sc\",\"-p\",\"1\"],[\"play\",\"-x\"]]. After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup or picture holds nothing back. Each answer starts with its step's number",
+                "run": {
+                    "type": "string",
+                    "description": RUN,
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Go on with a stopped batch: its token, with steps holding only the corrected step. The skipped steps, and file reads made without the missing edit, follow as first written",
+                    "description": "Go on with a stopped batch: its token, with run holding only the corrected step. The skipped steps, and file reads made without the missing edit, follow as first written",
                 },
                 "keep": {
                     "type": "string",
-                    "description": "Keep these steps as a check of the project once they pass: a name and what it proves, e.g. \"shop: buying takes the price\". [\"do\",\"shop\"] runs them again and tells only what changed. \"buy item=Dog: ...\" fills {item} in the steps, and [\"do\",\"buy\",\"item=Cat\"] runs them with another",
-                },
-                "stdin": {
-                    "type": "string",
-                    "description": "Text fed to each command's stdin, for l -, lc -, se --new and --batch -",
+                    "description": "Keep these steps as a check of the project once they pass: a name and what it proves, e.g. \"shop: buying takes the price\". do shop runs them again and tells only what changed. \"buy item=Dog: ...\" fills {item} in the steps, and do buy item=Cat runs them with another",
                 },
                 "images":{"type":"string","enum":["all","full","last","none"],"description":"Inline captures at a size that keeps small text readable (all, the default), at every pixel (full), only the last, or only their paths"},
                 "outputMode":{"type":"string","enum":["text","json","pretty"],"description":"Default --output-mode across steps"},
@@ -359,6 +351,7 @@ struct CallArguments {
     output_mode: Option<String>,
     #[serde(default)]
     timing: bool,
+    run: Option<Value>,
     args: Option<Value>,
     steps: Option<Value>,
     #[serde(default, deserialize_with = "given::optional_text")]
@@ -674,7 +667,7 @@ impl Server {
         }
         let arguments: CallArguments =
             serde_json::from_value(Value::Object(options.clone())).map_err(invalid)?;
-        options.retain(|name, _| !matches!(name.as_str(), "args" | "steps" | "resume"));
+        options.retain(|name, _| !matches!(name.as_str(), "run" | "args" | "steps" | "resume"));
         Ok((arguments, options))
     }
 
@@ -682,16 +675,21 @@ impl Server {
         let refuse = |message: String| -> Reply { Err((INVALID_PARAMS, message)) };
         let (mut arguments, options) = self.call_arguments(params).map_err(Err)?;
         if let Some(token) = &arguments.more {
-            if arguments.steps.is_some() || arguments.args.is_some() || arguments.resume.is_some() {
+            let given = [&arguments.run, &arguments.args, &arguments.steps];
+            if given.iter().any(|given| given.is_some()) || arguments.resume.is_some() {
                 return Err(refuse(
                     "Pass more alone to continue a previous reply".into(),
                 ));
             }
             return Err(Ok(self.replies.next(token)));
         }
-        let batch = arguments.steps.is_some() || arguments.resume.is_some();
-        let given =
-            given::commands(arguments.args.as_ref(), arguments.steps.as_ref()).map_err(refuse)?;
+        let batch = arguments.args.is_none() || arguments.resume.is_some();
+        let given = given::commands(
+            arguments.run.as_ref(),
+            arguments.args.as_ref(),
+            arguments.steps.as_ref(),
+        )
+        .map_err(refuse)?;
         let cwd = match arguments.cwd.take() {
             Some(folder) => match folder.strip_prefix("~").ok().zip(home_directory()) {
                 Some((below, home)) => home.join(below),
@@ -1364,7 +1362,8 @@ fn reason(number: usize, answer: &str) -> String {
 
 /// Whether a refused call may have held a write that later calls build on.
 fn meant_to_write(arguments: &Value) -> bool {
-    let steps = given::commands(arguments.get("args"), arguments.get("steps"));
+    let given = |name| arguments.get(name);
+    let steps = given::commands(given("run"), given("args"), given("steps"));
     arguments["resume"].is_string()
         || steps.map_or(true, |steps| {
             steps.iter().any(|(args, _)| step_kind(args).writes())
@@ -1928,7 +1927,7 @@ fn record_single_step_streak(
     state.0 += 1;
     if state.0 == 4 {
         Some(
-            "hint: 4 consecutive single-step rbx calls; queue multi-step work in one call with `steps` + `place` instead of one command per turn",
+            "hint: 4 consecutive single-step rbx calls; send several in one `run` instead of one command per turn",
         )
     } else {
         None
