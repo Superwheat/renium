@@ -1,7 +1,5 @@
 use std::io::{self, BufRead, Read};
 use std::net::{IpAddr, SocketAddr};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -150,43 +148,68 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
     }
 }
 
+/// The TCP sockets a process holds: their own port, that of the other end, and
+/// whether they are connected.
 #[cfg(target_os = "macos")]
-pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args([
-            "-nP",
-            "-a",
-            &format!("-iTCP:{port}"),
-            "-sTCP:ESTABLISHED",
-            "-Fpcn",
-        ])
-        .output()
-        .context("Failed to run lsof while mapping the Studio bridge")?;
-    if !output.status.success() && output.status.code() != Some(1) {
-        bail!("lsof failed while mapping the Studio bridge");
-    }
-    let (mut current_pid, mut studio) = (None, None);
-    let mut matches = Vec::new();
-    let ours = ["127.0.0.1", "[::1]"].map(|own| format!("{own}:{port}->"));
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(value) = line.strip_prefix('p') {
-            current_pid = value.parse::<u32>().ok();
-        } else if let Some(command) = line.strip_prefix('c') {
-            studio = current_pid
-                .filter(|_| command.contains("RobloxStudio") || command.contains("ReniumStudio"));
-        } else if let Some(ends) = line.strip_prefix('n')
-            && ours.iter().any(|own| ends.starts_with(own))
-        {
-            matches.extend(studio);
-        }
-    }
-    matches.sort_unstable();
-    matches.dedup();
-    match matches.as_slice() {
+fn sockets_of(pid: u32) -> Vec<(u16, u16, bool)> {
+    use libc::{c_int, proc_fdinfo};
+    // From <sys/proc_info.h>, which `libc` does not have in full: the size of
+    // `socket_fdinfo`, and where it holds what as numbers of 4 bytes.
+    const SOCKET_INFO: c_int = 3;
+    const NUMBERS: usize = 792 / 4;
+    const KIND: usize = 256 / 4;
+    const OTHER_PORT: usize = 264 / 4;
+    const OWN_PORT: usize = 268 / 4;
+    const STATE: usize = 344 / 4;
+    const TCP: u32 = 2;
+    const CONNECTED: u32 = 4;
+
+    let pid = pid as c_int;
+    let list = |files: &mut Vec<proc_fdinfo>| {
+        let bytes = files.capacity() * size_of::<proc_fdinfo>();
+        let out = if bytes == 0 {
+            std::ptr::null_mut()
+        } else {
+            files.as_mut_ptr().cast()
+        };
+        // SAFETY: at most `bytes` are written, which `files` has room for.
+        let used =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, out, bytes as c_int) };
+        usize::try_from(used).unwrap_or(0) / size_of::<proc_fdinfo>()
+    };
+    let mut files = Vec::new();
+    let open = list(&mut files);
+    files.reserve_exact(open);
+    let held = list(&mut files);
+    // SAFETY: the call above filled this many of them.
+    unsafe { files.set_len(held.min(files.capacity())) };
+    let sockets = files
+        .iter()
+        .filter(|file| file.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
+    sockets
+        .filter_map(|file| {
+            let mut info = [0u32; NUMBERS];
+            let size = size_of_val(&info) as c_int;
+            let out = info.as_mut_ptr().cast();
+            // SAFETY: at most `size` bytes are written, which `info` has.
+            let written =
+                unsafe { libc::proc_pidfdinfo(pid, file.proc_fd, SOCKET_INFO, out, size) };
+            let port = |at: usize| u16::from_be(info[at] as u16);
+            (written == size && info[KIND] == TCP)
+                .then(|| (port(OWN_PORT), port(OTHER_PORT), info[STATE] == CONNECTED))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
+    let mut studios = crate::studio::diagnosis::studio_process_ids();
+    studios.retain(|pid| sockets_of(*pid).contains(&(port, to, true)));
+    match studios.as_slice() {
         [pid] => Ok(*pid),
         _ => bail!(
             "Bridge port {port} mapped to {} Studio processes",
-            matches.len()
+            studios.len()
         ),
     }
 }
@@ -279,27 +302,8 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
-    let Ok(output) = Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-a", "-p"])
-        .arg(pid.to_string())
-        .args(["-iTCP", "-F", "n"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let mut ports = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .filter_map(|endpoint| endpoint.split("->").next())
-        .filter_map(|endpoint| endpoint.rsplit(':').next())
-        .filter_map(|port| port.parse::<u16>().ok())
-        .collect::<Vec<_>>();
-    ports.sort_unstable();
-    ports.dedup();
-    ports
+    let ports = sockets_of(pid).into_iter().map(|(own, ..)| own);
+    ports.filter(|port| *port != 0).collect()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -364,5 +368,31 @@ mod linux_tests {
         assert_eq!(alone.unwrap(), std::process::id());
         assert_eq!(shared.unwrap(), std::process::id());
         assert_eq!(left.unwrap(), others[1].id());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::{local_tcp_ports_owned_by_pid, pid_for_tcp_connection, sockets_of};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn a_process_shows_its_sockets_and_where_they_lead() {
+        let own = std::process::id();
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(host).unwrap();
+            let to = listener.local_addr().unwrap().port();
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let accepted = listener.accept().unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let held = sockets_of(own);
+            assert!(held.contains(&(port, to, true)) && held.contains(&(to, port, true)));
+            assert!(held.contains(&(to, 0, false)));
+            let ports = local_tcp_ports_owned_by_pid(own);
+            assert!(ports.contains(&port) && ports.contains(&to) && !ports.contains(&0));
+            assert!(pid_for_tcp_connection(port, to).is_err());
+            drop((socket, accepted));
+        }
+        assert!(sockets_of(u32::MAX).is_empty());
     }
 }

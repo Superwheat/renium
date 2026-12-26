@@ -6,6 +6,7 @@ use super::history::{
     Held, KeptPieces, OwnOfStore, Sides, SyncHistory, committed_entries, entry_id, held,
 };
 use super::lost_files::LostFiles;
+use super::lost_stores::stands_for_script;
 use super::open_place::OPENED_ID;
 use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids};
@@ -19,6 +20,7 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::store_index::StoreIndex;
 use crate::editor::diff::editor_target_indices;
+use crate::editor::document::restore_script;
 use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
@@ -29,7 +31,9 @@ use crate::project::structural::{
 };
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
-use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    decode_rows_with_structure, is_block_store, same_structure_frame,
+};
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{
     for_each_reference, holds_any_string_set, reference_leads_out_of, visit_reference_objects_mut,
@@ -84,6 +88,17 @@ impl SentEdit {
         })
     }
 
+    /// The files that the command changed.
+    pub(crate) fn files(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let entry = SyncHistory::of_id(root, &self.entry)?;
+        Ok(entry.changed().map(|(path, _)| root.join(path)).collect())
+    }
+
+    /// Whether another request sends the rest of what the command changed.
+    pub(crate) fn goes_in_parts(&self) -> bool {
+        !self.later.is_empty()
+    }
+
     /// Notes what the request before answered, which was to rename, move and
     /// remove instances.
     pub(crate) fn follows(&mut self, applied: &Value) {
@@ -109,25 +124,56 @@ impl SentEdit {
         )?))
     }
 
-    /// Whether the edit names one of same-named siblings by its place in a
-    /// store that no sync of `files` knows: Studio may have them in another
-    /// order, and only what they hold tells.
-    pub(crate) fn names_untold(&self, root: &Path, files: &SyncedFiles) -> Result<bool> {
+    /// Whether the edit names or makes one of same-named siblings where Studio
+    /// may have them in another order, and only what they hold tells: in a
+    /// store that no sync of `files` knows, or as children of what `reordered`
+    /// gives. Or that sync sent the edit already, as Live Sync may, and what
+    /// has the place of an instance by now is another one.
+    pub(crate) fn names_untold(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+        reordered: impl Fn(&Path) -> Reordered,
+    ) -> Result<bool> {
         if self.merged {
             return Ok(false);
         }
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let kept = KeptPieces::of(&entry);
-        let untold = |path: &Path| is_store_path(path) && !files.hashes.contains_key(path);
-        for (path, sides) in entry[0].changed().filter(|(path, _)| untold(path)) {
+        for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let last = files.kept(path);
+            let last = last.filter(|last| sides[0].as_ref() != Some(&held(last).0));
+            let known = files.hashes.contains_key(path);
+            let reordered = known.then(|| reordered(path)).flatten();
+            let is_in_order = reordered.as_ref().is_some_and(Vec::is_empty);
+            if is_in_order && last.is_none() {
+                continue;
+            }
             let now = read_file_if_present(&root.join(path))?;
             let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
             let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
                 continue;
             };
+            let last = last.filter(|_| !same_structure_frame(&before, &after));
+            if is_in_order && last.is_none() {
+                continue;
+            }
             let [before, after] = [before, after].map(Store::of);
             let edited = edited_between([&before, &after])?;
             let [then, stands] = [before.rows()?, after.rows()?];
+            if let Some(last) = last.map(Store::of) {
+                let last = last.rows()?;
+                let is_sent = |id: &String| {
+                    let place = stands.place(id);
+                    then.place(id) != place && last.place(id) == place
+                };
+                if edited.iter().any(is_sent) {
+                    return Ok(true);
+                }
+            }
+            if is_in_order {
+                continue;
+            }
             let gone = |id: &String| !stands.at.contains_key(id);
             let mut named = Vec::new();
             for id in edited
@@ -157,11 +203,92 @@ impl SentEdit {
                     });
                 }
             }
-            if leads_out || among_namesakes(&then.document, &then.at_ids(&named)) {
+            leads_out &= !known;
+            let target = storage::store_target(path).unwrap_or_default();
+            let may_be_apart = |parent: &String| {
+                reordered.as_ref().is_none_or(|parents| {
+                    let below = then.names(parent).into_iter().skip(1);
+                    let names = target.iter().map(String::as_str).chain(below);
+                    let names = names.collect::<Vec<_>>();
+                    parents.iter().any(|parent| *parent == names)
+                })
+            };
+            let named = then.at_ids(&named);
+            let made = edited.iter().filter(|id| {
+                let parent = stands.parent(id).filter(|_| !then.at.contains_key(*id));
+                parent.is_some_and(|parent| then.at.contains_key(parent))
+            });
+            if leads_out
+                || among_namesakes(&then.document, &named, may_be_apart)
+                || among_namesakes(&stands.document, &stands.at_ids(made), may_be_apart)
+            {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// What to send by its id where the edit is one of instances that the files
+    /// moved from another service since the last sync of `files`: Studio would
+    /// make those anew for it and keep the ones it has.
+    pub(crate) fn moved_from_elsewhere(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+    ) -> Result<Option<NamesakesNotPlaced>> {
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let kept = KeptPieces::of(&entry);
+        let (mut chosen, mut left_any) = (NamesakesNotPlaced::default(), false);
+        for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let last = files.kept(path);
+            if last.as_ref().map(|last| held(last).0) == sides[0] {
+                continue;
+            }
+            let store = root.join(path);
+            let now = read_file_if_present(&store)?;
+            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
+            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+                continue;
+            };
+            if (last.as_ref()).is_some_and(|last| same_structure_frame(last, &before)) {
+                continue;
+            }
+            let last = last.map(Store::of);
+            let [before, after] = [before, after].map(Store::of);
+            let edited = edited_between([&before, &after])?;
+            let [then, stands] = [before.rows()?, after.rows()?];
+            let last = last.as_ref().map(|last| last.rows()).transpose()?;
+            let is_new = |id: &&String| last.is_none_or(|last| !last.at.contains_key(*id));
+            let topmost = |id: &String| {
+                let side = if then.at.contains_key(id) {
+                    then
+                } else {
+                    stands
+                };
+                let above = std::iter::successors(Some(id), |id| side.parent(id));
+                let moved = above
+                    .take_while(is_new)
+                    .filter(|id| then.parent(id).is_some());
+                moved.last().cloned()
+            };
+            let came = edited.iter().filter_map(topmost).collect::<BTreeSet<_>>();
+            let rows = then.at_ids(&came);
+            let rows = decode_rows_with_structure(&before.bytes, &then.document.instances, &rows)?;
+            let left = super::push_flow::left_behind(root, &rows, files)?;
+            left_any |= !left.ids.is_empty();
+            let ids = edited.into_iter().chain(came).collect::<Vec<_>>();
+            chosen.files.push(store.clone());
+            (chosen.files).extend(crate::bytecode::edit::pushed_script_files(
+                &store,
+                &ids,
+                &[],
+            )?);
+            let service = bytecode_service_name(&stands.document, path, "");
+            let ids = ids.iter().map(|id| format!("{service}/{id}"));
+            chosen.ids.extend(ids.chain(left.ids));
+            chosen.files.extend(left.files);
+        }
+        Ok(left_any.then_some(chosen))
     }
 
     /// The edit as one that Studio takes by a merge.
@@ -281,7 +408,7 @@ impl SentEdit {
                 anyhow::Ok(left)
             };
             let sides = [as_in_studio(&lacked, &before)?, as_in_studio(&own, now)?];
-            let mut both = store_after(&last, sides.each_ref(), &unsent)?;
+            let mut both = store_after(&last, sides.each_ref(), &unsent, None)?;
             if let Some(synced) = synced {
                 both = with_values(&both, synced)?;
             }
@@ -338,9 +465,17 @@ impl SentEdit {
     }
 }
 
+/// The instances whose children Studio may have in another order than the last
+/// sync, each by the names from its service down. `None` where any may be one.
+pub(crate) type Reordered = Option<Vec<Vec<String>>>;
+
 /// Whether one of the instances at `rows`, or one that holds it, has same-named
-/// siblings.
-fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
+/// siblings in a parent whose children `may_be_apart`.
+fn among_namesakes(
+    store: &SettingsBytecode,
+    rows: &[usize],
+    may_be_apart: impl Fn(&String) -> bool + Copy,
+) -> bool {
     if rows.is_empty() {
         return false;
     }
@@ -354,7 +489,11 @@ fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
     }
     let way =
         |row: &usize| std::iter::successors(Some(*row), |row| store.instances[*row].parent_index);
-    (rows.iter().flat_map(way)).any(|row| counts[&named(row)] > 1)
+    (rows.iter().flat_map(way)).any(|row| {
+        let parent = store.instances[row].parent_index;
+        let parent = parent.map(|parent| &store.instances[parent].settings_id);
+        counts[&named(row)] > 1 && parent.is_some_and(may_be_apart)
+    })
 }
 
 /// The value that `row` holds under `name`, an attribute's with `@` before it.
@@ -581,7 +720,8 @@ fn give(
 /// What both sides hold of the files that a request touched.
 pub(crate) struct Settled {
     pub(crate) files: SettledFiles,
-    pub(super) order: studio_order::NewOrder,
+    /// The stores of which it changed the instances.
+    pub(super) order: studio_order::Changed,
     /// Whether Studio took something of a store that cannot be told.
     pub(crate) untold: bool,
     /// What a push sent.
@@ -706,7 +846,7 @@ type Settling = Arc<Mutex<Option<JoinHandle<()>>>>;
 pub(crate) fn settle_edit_beside(
     context: &BoundContext,
     files: SyncedFiles,
-    edit: SentEdit,
+    (edit, took): (SentEdit, studio_order::Took),
 ) -> Receiver<SyncedFiles> {
     let context = context.clone();
     // Read before the answer goes out: somebody may write them after it.
@@ -719,7 +859,7 @@ pub(crate) fn settle_edit_beside(
             untold,
             ..
         } = settled_by_edit(&files, Path::new(&context.root), (Some(&edit), None), left)?;
-        studio_order::keep_new_order(&files.path, order)?;
+        studio_order::keep_order_after(&files.path, &order, &took)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
         Ok((!untold).then_some(after))
     })
@@ -886,9 +1026,7 @@ pub(crate) fn settled_by_edit(
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let rows = sides.map(|rows| &**rows);
-            let apart = studio_order::new_order((&files.path, path), rows, edit.is_some())?;
-            order.push((path.clone(), apart));
+            order.push((path.clone(), sides.map(Arc::clone)));
             moved.insert(root.join(path), sides.map(Arc::clone));
         }
         let base = base.filter(|_| may_move_scripts);
@@ -1549,11 +1687,15 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 }
 
 /// The store `held`, which Studio had for the files' `was`, with what made
-/// `now` of that, in the order Studio has then.
-pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u8>> {
+/// `now` of that, in the order Studio has once it `took` it.
+pub(super) fn studio_store_after(
+    held: &[u8],
+    sides: [&[u8]; 2],
+    took: (&Path, &studio_order::Took),
+) -> Result<Vec<u8>> {
     let [was, now] = &store_sides(sides);
     let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
-    store_after(&held, [was, now], &AHashSet::new())
+    store_after(&held, [was, now], &AHashSet::new(), Some(took))
 }
 
 /// What both sides hold of a store once Studio took of its change from `last` to
@@ -1571,7 +1713,7 @@ pub(super) fn part_of_change(
         let sides = store_sides([held, edited]);
         let gone = gone_between(sides[0].rows()?, sides[1].rows()?);
         return (!gone.is_empty())
-            .then(|| store_after(&sides[0], sides.each_ref(), &gone))
+            .then(|| store_after(&sides[0], sides.each_ref(), &gone, None))
             .transpose();
     }
     let database = rbx_reflection_database::get()?;
@@ -1639,12 +1781,18 @@ impl ChosenPart {
         let studio = Store::beside(studio.to_vec(), std::slice::from_ref(&last));
         let [then, is, has] = [last.rows()?, now.rows()?, studio.rows()?];
         let id = |row: usize| &is.document.instances[row].settings_id;
+        let filter = EditorPropertyFilter::from_args(args)?;
+        let service = bytecode_service_name(&is.document, Path::new(""), "");
         let [chosen, above] = chosen_rows(&is.document, args)?;
         // One goes with what holds it where a side lacks that.
         let lacks = |row: &usize| [then, has].iter().any(|side| side.get(id(*row)).is_none());
         let chosen = chosen.into_iter().chain(above.into_iter().filter(lacks));
-        let chosen = chosen.map(|row| id(row).clone()).collect::<AHashSet<_>>();
-        let named = EditorPropertyFilter::from_args(args)?.property_names;
+        // What the files moved to another service is no longer in their store.
+        let left = (then.at.keys())
+            .filter(|id| is.get(id).is_none() && filter.includes_instance_in(&service, id));
+        let chosen = chosen.map(|row| id(row).clone()).chain(left.cloned());
+        let chosen = chosen.collect::<AHashSet<_>>();
+        let named = filter.property_names;
         let of_side = |side: &Arc<Store>| {
             let (mine, others) = edited_between([&last, side])?
                 .into_iter()
@@ -1654,7 +1802,7 @@ impl ChosenPart {
         };
         let (_, others, values) = of_side(&now)?;
         let both = match named.is_empty() {
-            true => store_after(&last, [&last, &now], &others)?,
+            true => store_after(&last, [&last, &now], &others, None)?,
             false => with_values(&last.bytes, &values)?,
         };
         let both = Store::beside(both, std::slice::from_ref(&now));
@@ -1732,9 +1880,12 @@ fn store_after(
     held: &Arc<Store>,
     sides: [&Arc<Store>; 2],
     unsent: &AHashSet<String>,
+    took: Option<(&Path, &studio_order::Took)>,
 ) -> Result<Vec<u8>> {
     let after = with_change(held, sides, (None, unsent))?;
-    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes])?;
+    let took = took.unwrap_or((Path::new(""), studio_order::Took::PUSH));
+    let stores = [held, &after, sides[1]].map(|store| store.bytes.as_slice());
+    let ordered = studio_order::stood_behind(stores, took)?;
     Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 
@@ -1854,6 +2005,16 @@ pub(super) struct Store {
     bytes: Vec<u8>,
     rows: OnceLock<Rows>,
     like: Vec<Arc<Store>>,
+}
+
+/// The files that the scripts of a store go by, by their ids, where it is the
+/// one at `path` of the project at `root`.
+pub(crate) fn script_paths_in(
+    store: Vec<u8>,
+    root: &Path,
+    path: &Path,
+) -> Result<HashMap<String, PathBuf>> {
+    Store::of(store).scripts(root, path)
 }
 
 impl Store {
@@ -2666,7 +2827,8 @@ pub(super) struct BackInFiles {
 
 /// Puts back into the stores of `files` what those `of` the `last` sync had and
 /// none has now: nothing tells whether it was deleted or moved into one that
-/// is `lost`. The scripts of a lost one have their text back too.
+/// is `lost`. The scripts of a lost one have their text back too, and are
+/// scripts again where another store has a folder in the place of one.
 pub(super) fn with_what_may_have_moved(
     files: &mut ProjectSnapshot,
     last: &ProjectSnapshot,
@@ -2726,6 +2888,35 @@ pub(super) fn with_what_may_have_moved(
             let entry = SnapshotEntry::File(store.bytes.clone());
             files.entries.insert(path.clone(), entry);
             now.insert(path, store);
+        }
+    }
+    for store in lost.iter().filter_map(|path| was.get(path)) {
+        let mut folders = BTreeMap::<_, AHashSet<_>>::new();
+        for script in &store.rows()?.document.instances {
+            let id = &script.settings_id;
+            let Some(path) = stands.get(id) else {
+                continue;
+            };
+            let folder = now[path].rows()?.get(id);
+            if folder.is_some_and(|folder| stands_for_script(folder, script)) {
+                (folders.entry(path.clone()).or_default()).insert(id.clone());
+            }
+        }
+        for (path, ids) in folders {
+            let scripts = store.values_of(&ids)?;
+            let rows = now[&path].rows()?.at_ids(&ids);
+            let store = now[&path].changed(&rows, |held| {
+                for (id, script) in &scripts {
+                    let row = held.at[id];
+                    restore_script(&mut held.document_mut().instances[row], script);
+                }
+                Ok(())
+            })?;
+            let entry = SnapshotEntry::File(store.bytes.clone());
+            files.entries.insert(path.clone(), entry);
+            now.insert(path.clone(), store);
+            (back.tops).extend(ids.iter().map(|id| (path.clone(), id.clone())));
+            all.entry(path).or_default().extend(ids);
         }
     }
     let mut places = HashMap::new();
@@ -3017,7 +3208,10 @@ fn settled_beside(
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
-    let none = (None, &AHashSet::new());
-    let with_own = with_change(&base, [&studio, &files], none)?;
-    with_change(&base, [&with_own, &files], none)
+    let with_own = with_change(&base, [&studio, &files], (None, &AHashSet::new()))?;
+    // Those below an instance that is new on both sides found no parent there.
+    let mut own = gone_between(files.rows()?, studio.rows()?);
+    let had = base.rows()?;
+    own.retain(|id| had.get(id).is_none());
+    with_change(&base, [&with_own, &files], (None, &own))
 }

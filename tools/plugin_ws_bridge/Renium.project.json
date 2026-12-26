@@ -7,6 +7,9 @@
       "BridgeMotion": {
         "$path": "BridgeMotion.module.luau"
       },
+      "BridgePace": {
+        "$path": "BridgePace.module.luau"
+      },
       "BridgeSettings": {
         "$path": "BridgeSettings.module.luau"
       },
@@ -42,6 +45,9 @@
       },
       "BridgeScriptDocuments": {
         "$path": "BridgeScriptDocuments.module.luau"
+      },
+      "BridgeTerrainProof": {
+        "$path": "BridgeTerrainProof.module.luau"
       },
       "BridgeContent": {
         "$path": "BridgeContent.module.luau"
@@ -181,7 +187,7 @@
           "$path": "rbx_dom_lua/base64.module.luau"
         },
         "database": {
-          "$path": "../vendor/rbx-dom/rbx_dom_lua/src/database.json"
+          "$path": "../vendor/rbx-dom/rbx_dom_lua/src/database.project.json"
         }
       }
     }

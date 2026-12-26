@@ -10,7 +10,7 @@ use openh264::formats::YUVSource;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
-use crate::app::output::{automation_token, print_tables};
+use crate::app::output::print_tables;
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::files::{canonical_path, publish_temp, temp_path_for};
@@ -552,7 +552,7 @@ pub(crate) fn review_selected(
     };
     let output = match output {
         Some(output) => std::path::absolute(output)?,
-        None => captures::new_file(&format!("{}.png", automation_token(mode)))?,
+        None => captures::new_file(mode, "png")?,
     };
     if !output
         .extension()

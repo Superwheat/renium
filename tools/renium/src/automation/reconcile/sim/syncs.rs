@@ -8,6 +8,7 @@ use crate::automation::reconcile::history::{keep_files, record_published_files, 
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
 use crate::editor::sync::{collect_editor_changes, send_as_new};
 use crate::editor::types::{EditedValues, EditorChangeSet, SentParts};
+use crate::settings::EXTERNAL_SOURCE_MARKER;
 use crate::snapshot::export::{collect_publish_hashes, is_store_path};
 use crate::system::files::{OnDrop, sha256_hex, write_bytes_if_changed};
 use anyhow::ensure;
@@ -779,6 +780,7 @@ impl Sides {
         args.target_settings_ids = pushed.iter().map(|(id, _)| id.clone()).collect();
         args.exact_target_ids = pushed.iter().all(|(_, op)| op.is_some());
         let paths = script_paths(&self.files);
+        let edits = pushed.iter().any(|(_, op)| op.is_some());
         for (id, op) in pushed {
             let sent = match op {
                 Some(_) => vec![id.clone()],
@@ -804,8 +806,15 @@ impl Sides {
                 }
                 if op.is_none() && !pushed.iter().any(|(id, op)| *id == sent && op.is_some()) {
                     args.changed_paths.extend(paths.get(&sent).cloned());
+                    // Beside edited values a push says nothing of a script
+                    // without values, whose last attribute then stays.
+                    let is_bare = wanted.source.is_some() && wanted.attributes.is_empty();
                     for side in &mut sides {
-                        side.nodes.insert(sent.clone(), wanted.clone());
+                        let mut node = wanted.clone();
+                        if let Some(held) = side.nodes.get(&sent).filter(|_| edits && is_bare) {
+                            node.attributes.clone_from(&held.attributes);
+                        }
+                        side.nodes.insert(sent.clone(), node);
                     }
                 }
             }
@@ -1150,9 +1159,10 @@ fn held_rows(
     Ok(by_id.collect())
 }
 
-/// Whether the last sync knows the files as they are, to the byte. Of a script
-/// that a push of named values made, it may lack the `UniqueId`, which such a
-/// push does not send.
+/// Whether the last sync knows the files as they are, whatever the order of a
+/// store's instances. Of an instance that a push of named values made, it may
+/// lack the `UniqueId` and what only folders have, which such a push does not
+/// send, and any script may say that its source is in a file.
 fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
     for path in known.entries.keys().chain(files.entries.keys()) {
         let [known, files] = [known, files].map(|side| side.entries.get(path));
@@ -1162,14 +1172,21 @@ fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
         if !is_store_path(path) || known.is_none() || files.is_none() {
             return Ok(false);
         }
-        let (known, mut files) = (held_rows(known)?, held_rows(files)?);
-        let mut unsent = false;
-        for (id, (_, row)) in &mut files {
-            if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key("UniqueId")) {
-                unsent |= row.properties.remove("UniqueId").is_some();
+        let (mut known, mut files) = (held_rows(known)?, held_rows(files)?);
+        for (_, row) in known.values_mut().chain(files.values_mut()) {
+            let marker = |source: &Value| source == EXTERNAL_SOURCE_MARKER;
+            if row.properties.get("Source").is_some_and(marker) {
+                row.properties.remove("Source");
             }
         }
-        if !unsent || known != files {
+        for (id, (_, row)) in &mut files {
+            for name in ["UniqueId", FOLDER_ONLY] {
+                if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key(name)) {
+                    row.properties.remove(name);
+                }
+            }
+        }
+        if known != files {
             return Ok(false);
         }
     }
@@ -1264,12 +1281,15 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// The last sync is, at every instance and value, what both sides last held
 /// alike by a command, whatever else either of them changed since: so a pull
 /// and a push find exactly the values both changed to be decided. The files as
-/// Studio holds them are known after most requests, to the byte.
+/// Studio holds them are known after most requests.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
-        &[90, 147, 4505, 4559, 995003702, 996020969, 998028104],
+        &[
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1000018722, 1022003934,
+            1032002767,
+        ],
         run_sync_seed,
     );
     let [lost, followed, alike] =

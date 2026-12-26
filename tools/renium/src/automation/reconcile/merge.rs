@@ -66,7 +66,13 @@ pub(crate) fn merge_snapshot_sides(
         return Ok(merge);
     }
     let mut prepared = HashMap::new();
-    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+    // A store that the files lost would hold those scripts alone.
+    let is_lost = |path: &PathBuf| {
+        let held = sides.baseline.map(|last| &last.entries);
+        !files.contains_key(path) && held.is_some_and(|held| held.contains_key(path))
+    };
+    let stores = changes.studio.iter().filter(|path| is_store_path(path));
+    for path in stores.filter(|path| !is_lost(path)) {
         let current = settings_document(files.get(path))?;
         let mut previous = settings_document(studio.get(path))?;
         align_settings_ids_to_reference(&current, &mut previous);
@@ -632,7 +638,7 @@ pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<Settings
 
 /// Whether two stores hold the same instances and each script of them the
 /// same way, but for its text: they have them in the same files.
-fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
     use crate::settings::bytecode::blocks::BlockStore;
     let same = || {
         let (left, right) = (BlockStore::open(left)?, BlockStore::open(right)?);
@@ -1038,6 +1044,15 @@ pub(crate) fn settle_script_paths(
             .collect::<Result<Vec<_>>>()?;
         let [baseline_paths, editor_paths, studio_paths, merged_paths] =
             first.map(|at| paths[at].clone());
+        // A script whose form did not change stays in the file both sides have,
+        // but not one that held instances at the last sync or on both sides.
+        let [had, files_name, studio_names] = [&baseline_paths, &editor_paths, &studio_paths]
+            .map(|paths| paths.values().map(PathBuf::as_path).collect::<HashSet<_>>());
+        let merged_paths = paths_as_held(merged_paths, |path| {
+            let on_both = [editor, studio].map(|side| side.entries.contains_key(path));
+            let named = files_name.contains(path) && studio_names.contains(path);
+            on_both == [true; 2] && !had.contains(path) && !named
+        });
         let merged_store =
             (read[first[3]].as_ref()).context("The merge holds each store it settles")?;
         let baseline_paths = match baseline {

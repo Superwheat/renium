@@ -43,15 +43,18 @@ pub(super) fn probe_operation(
         | NativeOperation::Terrain
         | NativeOperation::TerrainObservation
         | NativeOperation::AttributeObservation
-        | NativeOperation::UndoSelection
         | NativeOperation::TextureMemory
-        | NativeOperation::FpsUnlock
-        | NativeOperation::PackageNotices => {
+        | NativeOperation::FpsUnlock => {
             let resolved = match title {
                 "" => super::target_name(pid, title).unwrap_or_default(),
                 title => title.to_owned(),
             };
             properties::probe_operation(pid, &resolved, operation, Duration::from_secs(10))
+        }
+        // The executable alone tells. A Studio that still opens its place takes
+        // long to name it, and connects only after these two.
+        NativeOperation::UndoSelection | NativeOperation::PackageNotices => {
+            probe_file(&process_executable_path(pid)?, operation)
         }
         NativeOperation::AudioGate => {
             let status = studio_audio(pid, crate::studio::audio::Action::Status)?;
@@ -76,6 +79,7 @@ pub(super) fn probe_operation(
             properties::studio_action::NativeMacStudioAction::probe(pid)
         }
         NativeOperation::Recording => film::probe(pid),
+        NativeOperation::Pace => pace::probe(pid),
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
@@ -85,6 +89,7 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -97,6 +102,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         NativeOperation::ViewportCapture => Err(Unjudged::RunningOnly("its windows").into()),
         NativeOperation::Recording => Err(Unjudged::RunningOnly("what it draws with").into()),
+        NativeOperation::Pace => Err(Unjudged::RunningOnly("how it reads its clock").into()),
         NativeOperation::BackgroundLaunch => {
             Err(Unjudged::RunningOnly("whether it stays in the background").into())
         }
@@ -104,6 +110,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             sign_in_names(path)?;
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -121,13 +128,21 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             let build = lookup::Build::of(path)?;
             let (mut readings, _) =
                 build.examine(operation, &mut |class, name| build.member(class, name))?;
-            if operation != NativeOperation::UndoSelection {
+            if !matches!(
+                operation,
+                NativeOperation::UndoSelection | NativeOperation::PackageNotices
+            ) {
                 readings["runningOnly"] = "its open place".into();
             }
             Ok(readings)
         }
         _ => Err(unsupported(operation).into()),
     }
+}
+
+fn instance_limit(path: &Path) -> Result<serde_json::Value> {
+    let build = lookup::Build::of(path)?;
+    super::probes::instance_limit(|name| !build.image.strings(name).is_empty())
 }
 
 fn sign_in_names(path: &Path) -> Result<()> {
@@ -216,12 +231,15 @@ mod fps;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
+#[path = "macos_pace.rs"]
+mod pace;
 #[path = "macos_properties.rs"]
 mod properties;
 #[path = "macos_undo_selection.rs"]
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use pace::skip_waits;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;
 pub(crate) use properties::{
@@ -271,6 +289,19 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         bytes.get(offset..offset + 8)?.try_into().ok()?,
     ))
+}
+
+/// Searches the program file for what the first commands need of it, while its
+/// Studio still starts.
+pub(crate) fn search_ahead(pid: u32) -> Result<()> {
+    let engine = process_executable_path(pid)?.with_file_name("RobloxStudio.bin");
+    let build = lookup::Build::of(&engine)?;
+    build.package_flag()?;
+    build.undo_selection()?;
+    build.observation()?;
+    build.serializer()?;
+    build.history_rule()?;
+    Ok(())
 }
 
 // Disable Studio's package-modification popup for the connected process

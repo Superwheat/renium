@@ -566,7 +566,7 @@ pub(crate) fn studio_reopen(args: StudioReopenArgs, project: Option<&Path>) -> R
         wait_for_launched_studio(project, &mut result, args.bridge.wait_seconds)?;
         send_lost_work(project, &mut result);
     }
-    app::output::print_json_output(&result, false)
+    app::output::emit_global_output(&result, &opened_text(&result))
 }
 
 /// What `ro --check` answers: a running daemon's answer, else what `ro`
@@ -647,6 +647,29 @@ pub(crate) fn target_name(target: &Value) -> String {
         (Some(file), _) => file.to_string(),
         (None, Some(place)) => format!("place {place} of universe {}", target["gameId"]),
         (None, None) => "a place built from the project".to_string(),
+    }
+}
+
+/// What a command that opened a place answers.
+pub(crate) fn opened_text(result: &Value) -> String {
+    use crate::studio::renium::Kind;
+    let file = match result["file"].as_str() {
+        Some(file) => file.to_string(),
+        None => target_name(result.get("target").unwrap_or(result)),
+    };
+    let text = if result["alreadyOpen"] == true {
+        format!("Studio already has {file} open")
+    } else {
+        let studio = match Kind::named(result) {
+            Some(Kind::Headless) => "Studio without a window",
+            Some(Kind::Renium) => "Renium Studio",
+            _ => "Studio",
+        };
+        format!("Opened {file} in {studio}")
+    };
+    match result["note"].as_str() {
+        Some(note) => format!("{text}\n{note}"),
+        None => text,
     }
 }
 
@@ -1893,7 +1916,7 @@ mod open_check_tests {
         assert_eq!(
             after,
             json!({
-                "actions": 1, "shot": "a.png", "clickAs": "X,Y@2199",
+                "shot": "a.png", "clickAs": "X,Y@2199",
                 "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         );
@@ -1902,8 +1925,7 @@ mod open_check_tests {
             json!({
                 "ok": false, "actions": 1,
                 "shot": {
-                    "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                    "target": "play-client", "clickAs": "X,Y@2199",
+                    "path": "a.png", "clickAs": "X,Y@2199",
                     "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
                 },
             })
@@ -2005,9 +2027,9 @@ mod open_check_tests {
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(
             looked,
-            json!({ "actions": 0, "read": { "Trade.Ask.Text": "Accept?" }, "result": 7 })
+            json!({ "read": { "Trade.Ask.Text": "Accept?" }, "result": 7 })
         );
-        assert_eq!(clicked, json!({ "actions": 1, "changed": "nothing" }));
+        assert_eq!(clicked, json!({ "changed": "nothing" }));
     }
 
     fn words(line: &str) -> Vec<String> {

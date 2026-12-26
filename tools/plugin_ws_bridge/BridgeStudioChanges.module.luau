@@ -865,6 +865,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
 			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
 			terrain = terrain, terrainPending = if terrainPending then true else nil,
+			terrainColors = config.terrainProof.colors(),
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
 			attributeServices = table.clone(proofLedger.attributes), tagServices = table.clone(proofLedger.tags),
 			unplaced = proofLedger.unplaced }
@@ -1044,6 +1045,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if Workspace.Terrain ~= nil then
 				laid[Workspace.Terrain] = "Workspace"
 			end
+		end
+		if terrainDiffers and config.terrainProof.colors() ~= proof.terrainColors then
+			noteTouched(proof, "Workspace", Workspace.Terrain, "values", "MaterialColors")
 		end
 		return differs, laid, nonProp, terrainDiffers
 	end
@@ -2674,6 +2678,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local relay = nativeTerrainRelay
 		if relay == nil then return end
 		nativeTerrainRelay = nil
+		if relay.attached then
+			config.terrainProof.observe(nil)
+		end
 		relay.connection:Disconnect()
 		relay.ancestryConnection:Disconnect()
 		relay.notify:Destroy()
@@ -2700,6 +2707,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		nativeTerrainRelay = relay
 		relay.connection = notify:GetPropertyChangedSignal("Value"):Connect(function()
 			if nativeTerrainRelay ~= relay or not notify.Value then return end
+			config.terrainProof.forget()
 			if suppressingTerrainRelay then
 				notify.Value = false
 				return
@@ -2710,6 +2718,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			task.defer(function()
 				if nativeTerrainRelay == relay then
+					config.terrainProof.forget()
 					notify.Value = false
 				end
 			end)
@@ -5690,7 +5699,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if state.changeJournal ~= nil and not force then
 			return
 		end
-		releaseNativeTerrainRelay()
+		if force or nativeTerrainRelay == nil or not nativeTerrainRelay.attached then
+			releaseNativeTerrainRelay()
+		end
 		releaseLocalPushObservation()
 		localPushProofRequested = false
 		state.started = false
@@ -6265,6 +6276,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.getState(params: { [string]: any }, leaseId: string?): { [string]: any }
+		if params.terrainRelayAttached ~= nil then
+			local relay = nativeTerrainRelay
+			if relay ~= nil and relay.notify.Name == params.terrainRelayAttached and not relay.attached then
+				relay.attached = true
+				config.terrainProof.observe(function(): boolean
+					return nativeTerrainRelay ~= relay or relay.notify.Value
+				end)
+			end
+			return { ok = true }
+		end
 		-- Verifying inside the request that starts tracking leaves no gap in
 		-- which an edit could slip between the proof check and the new lease.
 		local pushProofMatches, pushProofMismatch, pushProofScope = nil, nil, nil
@@ -6468,7 +6489,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			if retainedProofLocal then
 				-- The next lease continues the proof's listeners, as after a pull.
-				releaseNativeTerrainRelay()
+				if nativeTerrainRelay ~= nil and not nativeTerrainRelay.attached then
+					releaseNativeTerrainRelay()
+				end
 				localPushObservation.cached, localPushObservation.stopped = true, true
 				acquireTrackingGuard(localPushObservation.guardId, tonumber(params.retainSeconds) or 60)
 				api.cancelWait()
@@ -6583,6 +6606,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		if params.nativeTerrainRelay == true and state.started then
 			response.nativeTerrainRelay = prepareNativeTerrainRelay()
+		elseif params.attachTerrainRelay == true and config.terrainProof.wantsObserver() then
+			response.terrainRelay = prepareNativeTerrainRelay()
 		end
 		response.trackingStarted = not wasTracking and state.started
 		if params.nativeAttributeRelay == true and type(params.trackingGuardId) == "string" then

@@ -89,6 +89,7 @@ fn check_locators(
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::Recording => return film::probe(loaded, from_file),
+        NativeOperation::Pace => return pace::probe(studio),
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
@@ -169,21 +170,11 @@ fn check_locators(
     }))
 }
 
-/// Studio's own flags that Renium raises before it starts another window.
 fn instance_limit_probe(studio: &ModuleEntry) -> Result<Value> {
-    static KNOWN: PerBuild<()> = PerBuild::new();
-    let flags = crate::studio::native::patches::INSTANCE_LIMIT_FLAGS.map(|(name, _)| name);
+    static KNOWN: PerBuild<Value> = PerBuild::new();
     KNOWN.get(&studio.path, |image| {
-        for flag in flags {
-            let name = flag.trim_start_matches("FInt");
-            anyhow::ensure!(
-                !image.text(name).is_empty(),
-                "This Studio build no longer has the flag {flag}"
-            );
-        }
-        Ok(())
-    })?;
-    Ok(json!({"flags": flags, "contract": "Studio's local flag file; no engine offsets"}))
+        super::super::probes::instance_limit(|name| !image.text(name).is_empty())
+    })
 }
 
 fn engine_probe(

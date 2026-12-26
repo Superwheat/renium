@@ -187,6 +187,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
     let film_source = PathBuf::from("native/renium_film_windows.cpp");
     let fps_source = PathBuf::from("native/renium_fps_windows.cpp");
     let fps_test = PathBuf::from("native/tests/fps_windows.cpp");
+    let pace_source = PathBuf::from("native/renium_pace_windows.cpp");
+    let pace_test = PathBuf::from("native/tests/pace_windows.cpp");
     let saves_source = PathBuf::from("native/renium_saves_windows.cpp");
     let saves_test = PathBuf::from("native/tests/saves_windows.cpp");
     let launch_test = PathBuf::from("native/tests/launch_policy_windows.cpp");
@@ -347,6 +349,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                 "ws2_32.lib",
             ),
             ("film", "Recording Helper", &film_source, "user32.lib"),
+            ("pace", "Test Clock Helper", &pace_source, "user32.lib"),
         ] {
             let (compiler, digest) = (&compiler, &versioned_digest);
             scope.spawn(move || {
@@ -437,6 +440,22 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
                 command.arg(format!("/Fe{}", output.display()));
                 command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
                 run(&mut command, "Windows Studio FPS test build");
+            });
+        });
+
+        scope.spawn(|| {
+            let output = out_dir.join("renium-pace-test.exe");
+            cached_native_step(out_dir, "win-pace-test", native_digest, &[&output], || {
+                let mut command = compiler.to_command();
+                command.args(["/nologo", "/O2", "/EHs", "/EHc-", "/std:c++20", "/MD"]);
+                command.arg(&pace_test);
+                command.arg(format!(
+                    "/Fo{}",
+                    out_dir.join("renium_pace_test.obj").display()
+                ));
+                command.arg(format!("/Fe{}", output.display()));
+                command.args(["/link", "/INCREMENTAL:NO", "/Brepro", "user32.lib"]);
+                run(&mut command, "Windows test clock test build");
             });
         });
 
@@ -604,6 +623,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         fps_source.display().to_string(),
         fps_test.display().to_string(),
         "native/renium_fps_policy.h".to_string(),
+        pace_source.display().to_string(),
+        pace_test.display().to_string(),
         saves_source.display().to_string(),
         saves_test.display().to_string(),
         launch_test.display().to_string(),
@@ -623,6 +644,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
         "native/renium_memory_areas_windows.h".to_string(),
+        "native/renium_players.h".to_string(),
+        "native/renium_players_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
@@ -685,6 +708,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     "-framework",
                     "QuartzCore",
                     "-Wl,-dead_strip",
+                    "-Wl,-U,__ZN11QDataStream17commitTransactionEv",
+                    "-Wl,-U,__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE",
                     "-o",
                 ]);
                 helper_command
@@ -694,7 +719,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     .arg("native/renium_sign_in_macos.mm")
                     .arg("native/renium_studio_window_macos.mm")
                     .arg("native/renium_audio_macos.mm")
-                    .arg("native/renium_film_macos.mm");
+                    .arg("native/renium_film_macos.mm")
+                    .arg("native/renium_pace_macos.mm");
                 run(&mut helper_command, "macOS Studio helper build");
             });
         });
@@ -744,6 +770,9 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_film_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_players.h");
+    println!("cargo:rerun-if-changed=native/renium_players_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
@@ -1036,7 +1065,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 command.args(["-O2", "-std=c++20", "-pthread"]);
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
-                    command.args(["-framework", "AppKit"]);
+                    command.args(["-framework", "AppKit", "-framework", "QuartzCore"]);
                 }
                 command.arg(source).arg("-o").arg(&output);
             }
@@ -1058,6 +1087,9 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
     println!("cargo:rerun-if-changed=native/renium_batch_pacer.h");
+    println!("cargo:rerun-if-changed=native/renium_pace.h");
+    println!("cargo:rerun-if-changed=native/renium_pace_process.h");
+    println!("cargo:rerun-if-changed=native/tests/pace.h");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     emit_build_metadata();
@@ -1108,6 +1140,8 @@ fn main() {
         }
         if target_os == "macos" {
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
+            tests.push(("players", Path::new("native/tests/players.cpp")));
+            tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push((
@@ -1131,6 +1165,8 @@ fn main() {
             build_native_test(&out_dir, "sign-in", sign_in, &native_digest);
             let shader_cache = Path::new("native/tests/shader_cache_windows.cpp");
             build_native_test(&out_dir, "shader-cache", shader_cache, &native_digest);
+            let players = Path::new("native/tests/players.cpp");
+            build_native_test(&out_dir, "players", players, &native_digest);
             build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }

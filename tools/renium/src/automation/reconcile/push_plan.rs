@@ -742,11 +742,11 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
     Ok(plan)
 }
 
-/// The files of the scripts that `plan`, from its target `from` on, moves or
-/// renames in the store at `path`, itself or with what they are in, and that
-/// hold another text than the script has in Studio: where one goes, Studio
-/// can hold another script with the same text, and the path alone does not
-/// tell.
+/// The files of the scripts that `plan`, from its target `from` on, makes,
+/// moves or renames in the store at `path`, itself or with what they are in,
+/// and that hold another text than the script has in Studio, and the files that
+/// still stand where one of them was: where one goes or comes, Studio can hold
+/// another script with the same text, and the path alone does not tell.
 fn moved_script_texts(
     path: &Path,
     change: &PreparedEditorSettingsChange,
@@ -759,10 +759,7 @@ fn moved_script_texts(
     }
     let moved = (plan.target_settings_ids[from..].iter())
         .filter_map(|target| Some(target.split_once('/')?.1))
-        .filter(|id| {
-            !plan.recreates(&service, id)
-                && !(plan.in_place_instances).contains(&(service.clone(), id.to_string()))
-        })
+        .filter(|id| !(plan.in_place_instances).contains(&(service.clone(), id.to_string())))
         .collect::<HashSet<_>>();
     let instances = &change.current.instances;
     let goes = |script: &SettingsBytecodeInstance| {
@@ -773,25 +770,34 @@ fn moved_script_texts(
     let scripts = (instances.iter())
         .filter(|instance| !moved.is_empty() && is_lua_source_class(&instance.class_name))
         .filter(|script| goes(script))
-        .collect::<Vec<_>>();
+        .map(|script| script.settings_id.as_str())
+        .collect::<HashSet<_>>();
     if scripts.is_empty() {
         return Ok(Vec::new());
     }
     let paths = |store: &SettingsBytecode, holds: &ProjectSnapshot| {
-        let paths = script_paths_of(store, path)?;
-        Ok::<_, anyhow::Error>(paths_as_held(paths, |path| {
+        let rows = (store.instances.iter().enumerate())
+            .filter(|(_, instance)| scripts.contains(instance.settings_id.as_str()))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        let paths = source_paths_of_rows(store, path, &rows)?.into_iter();
+        let paths = (rows.iter().zip(paths))
+            .filter_map(|(row, path)| Some((store.instances[*row].settings_id.clone(), path?)));
+        Ok::<_, anyhow::Error>(paths_as_held(paths.collect(), |path| {
             holds.entries.contains_key(path)
         }))
     };
     let was = paths(&change.previous, studio)?;
-    let mut now = paths(&change.current, merged)?;
-    let differ = scripts.into_iter().filter_map(|script| {
-        let now = now.remove(&script.settings_id)?;
-        let held = studio.entries.get(was.get(&script.settings_id)?);
-        let text = merged.entries.get(&now)?;
-        (!entries_equivalent(&now, held, Some(text))).then_some(now)
+    let now = paths(&change.current, merged)?;
+    let taken = now.values().collect::<HashSet<_>>();
+    let stays = |path: &&PathBuf| !taken.contains(path) && merged.entries.contains_key(*path);
+    let stay = was.values().filter(stays).cloned();
+    let differ = now.iter().filter_map(|(script, now)| {
+        let held = was.get(script).and_then(|was| studio.entries.get(was));
+        let text = merged.entries.get(now)?;
+        (!entries_equivalent(now, held, Some(text))).then(|| now.clone())
     });
-    Ok(differ.collect())
+    Ok(differ.chain(stay).collect())
 }
 
 pub(crate) fn value_references_any<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(

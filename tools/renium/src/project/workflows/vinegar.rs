@@ -16,8 +16,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::app::mcp::register::toml_header;
 use crate::automation::presence::WaitNote;
 use crate::studio::headless;
+use crate::studio::native::patches;
 use crate::system::LockRecover;
 
 const FLATPAK_APP: &str = "org.vinegarhq.Vinegar";
@@ -63,7 +65,70 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
             offer_to_the_browser()?;
         }
     }
+    set_studio_flags();
     start(launcher, arguments, &cache.join("logs"))
+}
+
+/// Sets the flags that Renium gives Studio. When no window is open yet, Vinegar
+/// writes the file beside Studio anew, from the flags in its own configuration.
+pub(crate) fn set_studio_flags() {
+    if patches::leaves_studio_flags() {
+        return;
+    }
+    let homes = [DATA, CONFIG].map(|place| homes(place).into_iter().flatten());
+    let [vinegars, configs] = homes;
+    for (vinegar, config) in vinegars.zip(configs).filter(|(folder, _)| folder.is_dir()) {
+        let shared = vinegar.join("appdata/Roblox").join(patches::FLAG_FILE);
+        let versions = fs::read_dir(vinegar.join("versions"));
+        for version in versions.into_iter().flatten().flatten() {
+            patches::place_studio_flags(&shared, &version.path().join(patches::FLAG_FILE), false);
+        }
+        let file = config.join("config.toml");
+        // It may be a link to where the user keeps such files.
+        let file = fs::canonicalize(&file).unwrap_or(file);
+        let text = match fs::read_to_string(&file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(_) => continue,
+            Ok(text) => text,
+        };
+        if let Some(text) = with_studio_flags(&text) {
+            let _ = crate::system::files::atomic_write_file(&file, text.as_bytes());
+        }
+    }
+}
+
+/// Vinegar's configuration with those of the flags it does not set.
+fn with_studio_flags(text: &str) -> Option<String> {
+    let mut wanted: toml::Table = toml::from_str(text).ok()?;
+    let mut flags = &mut wanted;
+    for table in ["studio", "fflags"] {
+        let table = flags.entry(table).or_insert(toml::Table::new().into());
+        flags = table.as_table_mut()?;
+    }
+    let mut missing = Vec::new();
+    for (name, value) in patches::STUDIO_FLAGS {
+        if !flags.contains_key(name) {
+            flags.insert(name.into(), value.into());
+            missing.push(format!("{name} = \"{value}\""));
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+    let header = lines
+        .iter()
+        .position(|line| toml_header(line).is_some_and(|path| path == ["studio", "fflags"]));
+    let header = header.unwrap_or_else(|| {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("[studio.fflags]".into());
+        lines.len() - 1
+    });
+    lines.splice(header + 1..header + 1, missing);
+    let text = lines.join("\n") + "\n";
+    (toml::from_str::<toml::Table>(&text).ok()? == wanted).then_some(text)
 }
 
 /// A desktop session older than its first Flatpak does not look where those
@@ -673,6 +738,7 @@ pub(super) fn folders() -> impl Iterator<Item = PathBuf> {
 
 const DATA: [&str; 3] = ["XDG_DATA_HOME", ".local/share", "data"];
 const CACHE: [&str; 3] = ["XDG_CACHE_HOME", ".cache", "cache"];
+const CONFIG: [&str; 3] = ["XDG_CONFIG_HOME", ".config", "config"];
 
 fn homes([variable, own, flatpak]: [&str; 3]) -> Option<[PathBuf; 2]> {
     let home = PathBuf::from(env::var_os("HOME")?);
@@ -730,6 +796,39 @@ pub(crate) mod tests {
     }
 
     const STUDIO: &str = r#"[ -e "${0%/*}/ending" ] && exit 1; [ -e "${0%/*}/setup" ] && rm "${0%/*}/setup" && echo "WRN Bootstrapper currently in setup, ignoring run request" >> "${0%/*}/a.log" && exit 0; "${0%/*}/RobloxStudioBeta.exe" -c 'while :; do sleep 0.2; done' "$@" &"#;
+
+    #[test]
+    fn vinegars_configuration_gets_the_flags_and_keeps_the_rest() {
+        const COUNT: &str = "FIntStudioMaxInstanceCount = \"100000\"\n";
+        const OTHERS: &str = "FIntStudioPerInstanceMemoryMB = \"1\"\nFIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs = \"10000\"\n";
+        let table = format!("[studio.fflags]\n{COUNT}{OTHERS}");
+        for (before, after) in [
+            ("", Some(table.clone())),
+            (
+                "# mine\n[studio]\nrenderer = \"Vulkan\"",
+                Some(format!(
+                    "# mine\n[studio]\nrenderer = \"Vulkan\"\n\n{table}"
+                )),
+            ),
+            (
+                "[ studio.fflags ] # mine\nFFlagOther = true\n\n[env]\nA = \"1\"\n",
+                Some(format!(
+                    "[ studio.fflags ] # mine\n{COUNT}{OTHERS}FFlagOther = true\n\n[env]\nA = \"1\"\n"
+                )),
+            ),
+            (
+                "[studio.fflags]\nFIntStudioMaxInstanceCount = 4\n",
+                Some(format!(
+                    "[studio.fflags]\n{OTHERS}FIntStudioMaxInstanceCount = 4\n"
+                )),
+            ),
+            (table.as_str(), None),
+            ("[studio]\nfflags = { FFlagOther = true }\n", None),
+            ("not toml", None),
+        ] {
+            assert_eq!(with_studio_flags(before), after, "{before}");
+        }
+    }
 
     #[test]
     fn vinegar_opens_a_place_and_its_studio_is_found_and_closed() {
@@ -900,7 +999,10 @@ pub(crate) mod tests {
             "{error}"
         );
         let [flatpak, logs] = ["flatpak", "logs"].map(|name| home.0.join(name));
-        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
+        // Studios of tests beside this one have other places.
+        let place = home.0.join("My Game.rbxl");
+        let place = [place.as_os_str()];
+        let error = start(&flatpak, &place, &logs).unwrap_err().to_string();
         assert!(
             error.contains("flatpak run org.vinegarhq.Vinegar"),
             "{error}"
@@ -920,7 +1022,7 @@ sleep 5
 "#,
         )
         .unwrap();
-        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
+        let error = start(&flatpak, &place, &logs).unwrap_err().to_string();
         assert_eq!(
             error,
             "Vinegar could not start Studio: setup: Get \"https://a.b\": no route"

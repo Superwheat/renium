@@ -48,6 +48,7 @@ pub(crate) enum NativeOperation {
     SignIn,
     ShaderCache,
     MemoryAreas,
+    Pace,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -61,7 +62,7 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
 ];
 
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -91,6 +92,7 @@ impl NativeOperation {
         Self::SignIn,
         Self::ShaderCache,
         Self::MemoryAreas,
+        Self::Pace,
     ];
 
     fn fallback(self) -> &'static str {
@@ -131,7 +133,9 @@ impl NativeOperation {
             Self::BackgroundLaunch => {
                 "Studio may take the focus when it starts, and the mouse for a game in the background"
             }
-            Self::InstanceLimit => "Studio refuses another window once enough are open",
+            Self::InstanceLimit => {
+                "Studio refuses another window once enough are open, and a test on a busy computer can start without its arguments"
+            }
             Self::SignIn => {
                 "Studio's own lock; Studios that start together can still sign the user out"
             }
@@ -139,8 +143,22 @@ impl NativeOperation {
             Self::MemoryAreas => {
                 "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
             }
+            Self::Pace => "commands wait in a test as long as the game takes",
         }
     }
+}
+
+/// Studio's own flags that Renium sets before it starts another window.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn instance_limit(names: impl Fn(&str) -> bool) -> Result<Value> {
+    let flags = crate::studio::native::patches::STUDIO_FLAGS.map(|(name, _)| name);
+    for flag in flags {
+        anyhow::ensure!(
+            names(flag.trim_start_matches("FInt")),
+            "This Studio build no longer has the flag {flag}"
+        );
+    }
+    Ok(json!({"flags": flags, "contract": "Studio's local flag file; no engine offsets"}))
 }
 
 /// Why an operation has no verdict about this Studio build.

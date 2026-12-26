@@ -13,7 +13,8 @@
 use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureRoot};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
-use crate::tests::support::{SimRng as Rng, run_seeds, settings_instance};
+use crate::settings::bytecode::visit_reference_objects_mut;
+use crate::tests::support::{SimRng as Rng, run_seeds, run_seeds_and, settings_instance};
 
 mod syncs;
 
@@ -1573,7 +1574,7 @@ fn run_decision_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn seeded_decisions_by_id_keep_the_laws_of_a_conflict_record() {
-    run_seeds(80, run_decision_seed);
+    run_seeds_and(80, &[1030002900], run_decision_seed);
 }
 
 /// The files the daemon holds as what Studio holds, at the Studio version
@@ -3592,13 +3593,13 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         let [was, now, held, both] = versions(class, was, now);
         let mut left = LeftAlone::of(&side(&was), &side(&held), [path.clone()].into());
         let files = (side(&now), changed(&was, &now));
-        let mut studio = left.follow(&side(&held), files).unwrap();
+        let mut studio = left.follow(&side(&held), files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert_eq!(values(&studio), values(&side(&both)));
         assert!(left.changed.contains(&path) && left.files[&path].as_ref() == Some(&now));
         let same = &studio.entries[&path];
         let files = (side(same), changed(&now, same));
-        let mut studio = left.follow(&studio, files).unwrap();
+        let mut studio = left.follow(&studio, files, Took::PUSH).unwrap();
         left.settle(&mut studio).unwrap();
         assert!(left.changed.is_empty() && left.files.is_empty());
     }
@@ -3614,7 +3615,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
     for edits in [&edits[..2], &edits[2..]] {
         for [was, now] in edits {
             let files = (side(now), changed(was, now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         let (mut left, mut studio) = (left.clone(), studio.clone());
         left.settle(&mut studio).unwrap();
@@ -3651,7 +3652,7 @@ fn a_baseline_goes_over_only_what_a_push_sends() {
         for edit in stand.windows(2) {
             let [was, now] = [edit[0], edit[1]].map(|rows| folders(rows, 0.0));
             let files = (side(&now), changed(&was, &now));
-            studio = left.follow(&studio, files).unwrap();
+            studio = left.follow(&studio, files, Took::PUSH).unwrap();
         }
         left.settle(&mut studio).unwrap();
         let store = settings_document(studio.entries.get(&path)).unwrap();
@@ -3869,14 +3870,40 @@ pub(super) fn unique_id(id: &str) -> Value {
 }
 
 /// `snapshot` without the UniqueIds in its stores: Studio gives one to what
-/// the files made, and the next pull adds it there.
-fn without_unique_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+/// the files made, and the next pull adds it there. A reference into another
+/// service whose store does not have its id gets that of the instance at its
+/// path, which is the one it names.
+fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
     let mut snapshot = snapshot.clone();
+    let is_store = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
+        crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_))
+    };
+    let (mut held, mut ids) = (HashMap::new(), HashSet::new());
+    for (_, entry) in snapshot.entries.iter().filter(is_store) {
+        let document = settings_document(Some(entry))?;
+        for (row, instance) in document.instances.iter().enumerate() {
+            let place = super::moves_across::names_to(&document, row);
+            held.entry(place)
+                .or_insert_with(|| instance.settings_id.clone());
+            ids.insert(instance.settings_id.clone());
+        }
+    }
     for (path, entry) in &mut snapshot.entries {
-        if crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_)) {
+        if is_store(&(path, &*entry)) {
             let mut document = settings_document(Some(entry))?;
             for instance in &mut document.instances {
                 instance.properties.remove("UniqueId");
+                visit_reference_objects_mut(&mut instance.properties, |reference| {
+                    let id = reference.get("settingsId").and_then(Value::as_str);
+                    let names = reference.get("pathSegments").and_then(Value::as_array);
+                    let names = names.into_iter().flatten().filter_map(Value::as_str);
+                    let place = names.map(str::to_string).collect::<Vec<_>>();
+                    if id.is_some_and(|id| !ids.contains(id))
+                        && let Some(there) = held.get(&place)
+                    {
+                        reference.insert("settingsId".into(), json!(there));
+                    }
+                });
             }
             *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
         }
@@ -3891,9 +3918,9 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
-    let files = &without_unique_ids(files)?;
+    let files = &without_idle_ids(files)?;
     // A script that holds nothing may stand in the files as `Name/init.luau`.
-    let mut studio = without_unique_ids(studio)?;
+    let mut studio = without_idle_ids(studio)?;
     for path in files.entries.keys() {
         if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
             && !files.entries.contains_key(&other)

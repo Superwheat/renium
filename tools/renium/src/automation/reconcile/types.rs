@@ -3,7 +3,7 @@ use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
 use crate::settings::bytecode::blocks::same_structure_frame;
-use crate::snapshot::export::is_store_path;
+use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SnapshotEntry {
@@ -209,6 +209,9 @@ pub(crate) struct LeftAlone {
     pub(crate) told: BTreeMap<PathBuf, String>,
     /// Those of `changed` that Studio changed again since they were told.
     pub(crate) new: HashSet<PathBuf>,
+    /// The order Studio has same-named siblings in of the stores whose copy has
+    /// yet to stand so.
+    pub(super) stands: KeptOrder,
     due: HashMap<PathBuf, Due>,
 }
 
@@ -220,9 +223,9 @@ struct Due {
     since: Vec<u8>,
     /// The instances they changed.
     edited: AHashSet<String>,
-    /// Whether they are one that moved some among siblings: where Studio puts
-    /// them depends on what it has by then.
-    moves: bool,
+    /// How Studio took them where they are one that moved some among siblings:
+    /// where it puts them depends on what it has by then.
+    moves: Option<Took>,
 }
 
 impl LeftAlone {
@@ -336,13 +339,14 @@ impl LeftAlone {
         was.is_some_and(|was| held_at_last_sync(files, path, was.as_ref()))
     }
 
-    /// What Studio holds once it took what the files did since: they are
+    /// What Studio holds once it `took` what the files did since: they are
     /// `files` now, of which `stores` changed, and `studio` is what it held for
     /// the ones before. Its copies of these stores have that after `settle`.
     pub(super) fn follow(
         &mut self,
         studio: &ProjectSnapshot,
         (mut files, stores): (ProjectSnapshot, StoreSides),
+        took: &Took,
     ) -> Result<ProjectSnapshot> {
         let mut apart = Vec::new();
         for (path, was) in &mut self.files {
@@ -359,21 +363,23 @@ impl LeftAlone {
                     let mut due = self.due.remove(path).unwrap_or_else(|| Due {
                         since: was.clone(),
                         edited: AHashSet::new(),
-                        moves: false,
+                        moves: None,
                     });
-                    let moves = moves_among_siblings([before, after], &edited)?;
+                    let moves =
+                        !took.jumps.is_empty() || moves_among_siblings([before, after], &edited)?;
                     let again = due.edited.intersection(&edited).cloned().collect();
                     if !due.edited.is_empty()
                         && (moves
-                            || due.moves
+                            || due.moves.is_some()
                             || !shows_all_edits(&due.since, [before, after], &again)?)
                     {
-                        *held = studio_store_after(held, [&due.since, was])?;
+                        let took = due.moves.take().unwrap_or_default();
+                        *held = studio_store_after(held, [&due.since, was], (path, &took))?;
                         due.since.clone_from(was);
                         due.edited.clear();
                     }
                     due.edited.extend(edited);
-                    due.moves = moves;
+                    due.moves = moves.then(|| took.clone());
                     self.due.insert(path.clone(), due);
                 }
                 _ if self.changed.contains(path) => {
@@ -393,7 +399,7 @@ impl LeftAlone {
         for path in stores.keys().filter(|path| !self.files.contains_key(*path)) {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
                 (studio.entries.get(path), files.entries.get(path))
-                && let Some(stands) = studio_order::stood_behind([was, now])?
+                && let Some(stands) = studio_order::stood_behind([was, now, now], (path, took))?
             {
                 let now = files
                     .entries
@@ -406,15 +412,20 @@ impl LeftAlone {
         Ok(files)
     }
 
-    /// Has `studio` take the edits its copies of stores lack.
+    /// Has `studio` take the edits its copies of stores lack, and their order.
     pub(super) fn settle(&mut self, studio: &mut ProjectSnapshot) -> Result<()> {
         let _span = crate::app::profile::span("held state: Studio's copies written");
         for (path, due) in std::mem::take(&mut self.due) {
             if let (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(now)))) =
                 (studio.entries.get_mut(&path), self.files.get(&path))
             {
-                *held = studio_store_after(held, [&due.since, now])?;
+                let took = due.moves.unwrap_or_default();
+                *held = studio_store_after(held, [&due.since, now], (&path, &took))?;
             }
+        }
+        let order = studio_order::stores_as_kept(studio, &std::mem::take(&mut self.stands))?;
+        for (path, file) in studio_order::stand_in_order(studio, &order)? {
+            self.files.entry(path).or_insert(file);
         }
         self.keep_apart(studio);
         Ok(())
@@ -514,7 +525,6 @@ impl VerifiedFullPush {
     pub(super) fn moved(
         &self,
         context: &BoundContext,
-        bridge: &BridgeServer,
         scope: ProofScope,
     ) -> Result<std::result::Result<StudioMoved, String>> {
         let mut moved = match StudioMoved::of(scope) {
@@ -524,13 +534,6 @@ impl VerifiedFullPush {
         if let Some(before) = self.before_pushes() {
             let sent = before.keys().cloned().collect();
             (moved.services).extend(services_for_snapshot_paths(context, &sent));
-        }
-        // These take Studio's order of same-named siblings, which a capture of
-        // the service gives.
-        let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
-        ordered.retain(|_, apart| apart.namesakes);
-        for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
-            moved.as_a_whole(&service, true);
         }
         Ok(Ok(moved))
     }
@@ -551,6 +554,26 @@ impl VerifiedFullPush {
         }
         for service in services_for_snapshot_paths(context, &sent.files) {
             moved.touched.insert(service, None);
+        }
+        // The files take Studio's order of same-named siblings: a pull of the
+        // instances that pushes changed asks for it, and a capture has it.
+        let mut whole = false;
+        let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+        for (path, apart) in ordered.into_iter().filter(|(_, apart)| apart.namesakes) {
+            let target = crate::project::storage::store_target(&path).unwrap_or_default();
+            match target.as_slice() {
+                [service] if sent.stores.contains_key(service) => {
+                    sent.order.insert(service.clone(), apart);
+                }
+                [service, ..] => {
+                    moved.as_a_whole(service, true);
+                    whole = true;
+                }
+                [] => {}
+            }
+        }
+        if whole {
+            *moved = std::mem::take(moved).referred_in(&self.project)?;
         }
         let studio = (!captured.is_empty()).then(|| {
             let mut studio = self.project.clone();
@@ -916,7 +939,8 @@ pub(super) fn remember_pushed(
     paths: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
+    let settled = (&BTreeMap::new(), SettledFiles::new());
+    remember_sent(context, bridge, (paths, &[]), project, settled)
 }
 
 /// `remember_pushed` where the files may have been edited since: what the
@@ -936,17 +960,18 @@ pub(super) fn remember_beside_edits(
             is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
         is_edited.then(|| (path.clone(), sent.clone()))
     });
-    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
+    let edited = (&edited.collect(), SettledFiles::new());
+    remember_sent(context, bridge, (paths, &[]), project, edited)
 }
 
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
-/// the stores that they hold as they were `settled`.
+/// the stores that they hold as they were `settled`, with the `scripts` of these.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
     (paths, unsent): (&[PathBuf], &[PathBuf]),
     project: &ProjectSnapshot,
-    settled: &BTreeMap<PathBuf, Vec<u8>>,
+    (settled, settled_scripts): (&BTreeMap<PathBuf, Vec<u8>>, SettledFiles),
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
@@ -987,6 +1012,7 @@ pub(super) fn remember_sent(
         }
         super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
     }
+    both.extend(settled_scripts);
     files.advance(paths, unsent, digests, both).map(drop)
 }
 
@@ -1011,6 +1037,20 @@ pub(crate) fn take_baseline(
     take_followed_baseline(context, bridge, input)?
         .with_files()?
         .settled()
+}
+
+/// `take_baseline` for Live Sync, whose own last sync takes the place of the
+/// files there: they need not stand in Studio's order before.
+pub(super) fn take_baseline_as_held(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: &Value,
+) -> Option<VerifiedFullPush> {
+    let mut held = take_followed_baseline(context, bridge, input)?.with_files()?;
+    let stands = std::mem::take(&mut held.left.stands);
+    held = held.settled()?;
+    held.left.stands = stands;
+    Some(held)
 }
 
 /// `take_baseline` for a request that needs none of the files.
@@ -1101,19 +1141,16 @@ pub(crate) fn verified_full_push_proof_matches_with_options(
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
     pin_edit_runtime(context, bridge)?;
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
+    let state = studio_change_state(
+        bridge,
+        runtime,
         json!({
             "start": false,
             "verifyPushProof": proof,
             "deferTerrainProof": defer_terrain_proof,
             "retainSeconds": retain.map(|retain| retain.as_secs()),
         }),
-        BridgeTarget::Edit,
-        runtime,
-        Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&state)?;
     if state["pushProofMatches"] == true {
         return Ok(true);
     }
@@ -1133,14 +1170,11 @@ pub(crate) fn capture_push_proof(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
 ) -> Result<Option<Value>> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({ "start": false, "capturePushProof": true }),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         &guard.runtime_id,
-        Some(Duration::from_secs(10)),
+        json!({ "start": false, "capturePushProof": true }),
     )?;
-    ensure_plugin_api_ok(&state)?;
     Ok(state
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
@@ -1151,14 +1185,11 @@ pub(crate) fn capture_push_proof_for_settlement(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
 ) -> Result<Option<Value>> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         &guard.runtime_id,
-        Some(Duration::from_secs(10)),
+        json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
     )?;
-    ensure_plugin_api_ok(&state)?;
     Ok(state
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
@@ -1781,7 +1812,7 @@ fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
 }
 
 /// A list of strings; Studio writes an empty one as an empty table.
-fn string_list(list: &Value) -> Option<Vec<String>> {
+pub(super) fn string_list(list: &Value) -> Option<Vec<String>> {
     match list {
         Value::Object(empty) if empty.is_empty() => Some(Vec::new()),
         list => serde_json::from_value(list.clone()).ok(),
@@ -2097,14 +2128,11 @@ pub(crate) fn plan_scoped_pull(
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         runtime,
-        Some(Duration::from_secs(10)),
+        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
     )?;
-    ensure_plugin_api_ok(&state)?;
     let not_scoped = |reason: &str| {
         log_global(
             5,
@@ -2112,14 +2140,14 @@ pub(crate) fn plan_scoped_pull(
         );
     };
     let scope = ProofScope::parse(&state["pushProofScope"]);
-    let mut moved = match entry.moved(context, bridge, scope)? {
+    let mut moved = match entry.moved(context, scope)? {
         Ok(moved) => moved,
         Err(reason) => {
             not_scoped(&reason);
             if live.is_none() {
                 return Ok(None);
             }
-            (entry.moved(context, bridge, ProofScope::nowhere())?).map_err(anyhow::Error::msg)?
+            (entry.moved(context, ProofScope::nowhere())?).map_err(anyhow::Error::msg)?
         }
     };
     if let Some(live) = live {
@@ -2198,13 +2226,19 @@ impl ScopedPull {
             .runtime_id
             .as_deref()
             .context("Studio context has no edit-mode runtime")?;
+        self.held.exchange_left();
+        let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
         let pulled = crate::snapshot::export::service_publish_paths(
             Path::new(&context.root),
             &bound_context::source_dir(context)?,
             &self.moved.captured().into_iter().collect::<Vec<_>>(),
         )?;
-        self.held.exchange_left();
-        let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
+        let state = pair_state(context, bridge)?.state;
+        let in_studios_order = |stores: &[TouchedStore]| {
+            keep_order(&state, &BTreeMap::new(), |path| {
+                stores.iter().any(|store| store.path == path)
+            })
+        };
         if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))? {
             for service in config::services_of_more_files(&loaded, &self.moved.services)? {
                 self.moved.touched.insert(service, None);
@@ -2220,6 +2254,7 @@ impl ScopedPull {
         if taken.whole.is_empty() {
             match pull_instance_stores(args, &self.held.project, &taken.stores, bridge)? {
                 Some(published) => {
+                    in_studios_order(&taken.stores)?;
                     let (premise, root) = (taken.premise, &args.project_root);
                     drop(taken);
                     if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
@@ -2242,14 +2277,11 @@ impl ScopedPull {
                 premise = ScopedPremise::Held;
                 return files_held(&pulled);
             }
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
-                BridgeTarget::Edit,
+            let state = studio_change_state(
+                bridge,
                 runtime,
-                Some(Duration::from_secs(10)),
+                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
             )?;
-            ensure_plugin_api_ok(&state)?;
             premise = if state["pushProofMatches"] == true {
                 ScopedPremise::Held
             } else {
@@ -2282,6 +2314,7 @@ impl ScopedPull {
             }
             result => result?,
         };
+        in_studios_order(&stores)?;
         if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise) {
             log_global(
                 5,
@@ -2326,14 +2359,11 @@ impl ScopedPull {
             if live {
                 return Ok(None);
             }
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-                BridgeTarget::Edit,
+            let state = studio_change_state(
+                bridge,
                 runtime,
-                Some(Duration::from_secs(10)),
+                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
             )?;
-            ensure_plugin_api_ok(&state)?;
             if state.get("retainedPushProof") != Some(proof) {
                 return Ok(Some("Studio changed during the pull"));
             }
@@ -2484,6 +2514,17 @@ impl PairRecord {
 }
 
 impl ReconcilePushPlan {
+    /// `order` but for the services that it imports: an import puts every
+    /// instance of a service where the files have it.
+    pub(super) fn placed(&self, context: &BoundContext, mut order: StudiosOrder) -> StudiosOrder {
+        order.retain(|path, _| {
+            !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
+                .iter()
+                .any(|service| self.initial_native_services.contains(service))
+        });
+        order
+    }
+
     /// Adds what files that describe instances change. An instance both plans
     /// name takes only the shortcuts both allow it; one that only `other` has
     /// is made as a named file makes it.
