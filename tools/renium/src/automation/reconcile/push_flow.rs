@@ -3568,18 +3568,17 @@ fn push_named(
         }
     }
     let unplaced = match &edit {
-        Some(edit) => edit.names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?,
-        None => {
-            !args.replace_studio
-                && found.lock_recover().own_places.is_none()
-                && chose_unplaced(root, &args, (&partly_sent, &synced))?
-        }
+        Some(edit) => edit
+            .names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?
+            .then(NamesakesNotPlaced::default),
+        None if args.replace_studio || found.lock_recover().own_places.is_some() => None,
+        None => chose_unplaced(root, &args, (&partly_sent, &synced))?,
     };
-    if unplaced {
+    if let Some(unplaced) = unplaced {
         if let Some(leased) = leased {
             leased.follow(context, bridge, (None, &Map::new()), None);
         }
-        return Err(NamesakesNotPlaced.into());
+        return Err(unplaced.into());
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
@@ -3686,8 +3685,13 @@ fn push_named(
 /// The push chose instances of which several have the same name, or that the
 /// files moved, and nothing says yet where Studio has them: only a comparison
 /// can send them.
-#[derive(Debug)]
-pub(crate) struct NamesakesNotPlaced;
+#[derive(Debug, Default)]
+pub(crate) struct NamesakesNotPlaced {
+    /// The files that the last sync had for those that came from another
+    /// service, and their ids with that service.
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) ids: Vec<String>,
+}
 
 impl std::error::Error for NamesakesNotPlaced {}
 
@@ -3697,54 +3701,127 @@ impl std::fmt::Display for NamesakesNotPlaced {
     }
 }
 
-/// Whether the push `args` chose an instance of the `stores` by its id that has
-/// same-named siblings or another name or parent than at the last sync, or
-/// something in it or above it has.
+/// Those that the push `args` chose of the `stores` by their ids, where one has
+/// same-named siblings or another name, parent or service than at the last
+/// sync, or something in it or above it has.
 fn chose_unplaced(
     root: &Path,
     args: &PushEditorChangesArgs,
     (stores, synced): (&[PathBuf], &SyncedFiles),
-) -> Result<bool> {
+) -> Result<Option<NamesakesNotPlaced>> {
     use crate::editor::diff::expand_ambiguous_editor_siblings;
-    use crate::settings::bytecode::blocks::same_structure_frame;
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, same_structure_frame};
     use crate::settings::instance::rows_by_id;
     let edits = !args.edited_values.is_empty();
     if !args.chooses_by_id() || args.exact_target_ids && !edits {
-        return Ok(false);
+        return Ok(None);
     }
+    let (mut unplaced, mut came) = (false, Vec::new());
     for path in stores {
         let Ok(store) = fs::read(root.join(path)) else {
             continue;
         };
         let last = synced.kept(path);
-        let last = last.filter(|last| !same_structure_frame(last, &store));
+        let is_alike = (last.as_ref()).is_some_and(|last| same_structure_frame(last, &store));
         // An edit finds its instance among the namesakes itself.
-        if edits && last.is_none() {
+        if edits && is_alike {
             continue;
         }
         let document = SettingsBytecode::decode_structure(&store)?;
         let [chosen, mut rows] = common_state::chosen_rows(&document, args)?;
-        rows.extend(chosen);
-        if let Some(last) = last {
-            let last = SettingsBytecode::held_structure(&last)?;
+        rows.extend(&chosen);
+        if !is_alike {
+            let last = last.map(|last| SettingsBytecode::held_structure(&last));
+            let last = last.transpose()?.unwrap_or_default();
             let was = rows_by_id(&document.instances, &last.instances);
             let is_moved = |row: &usize| {
                 let named = |was| studio_order::named_in(&last, was);
                 was[*row].is_some_and(|was| named(was) != studio_order::named_in(&document, *row))
             };
-            if rows.iter().any(is_moved) {
-                return Ok(true);
-            }
+            unplaced |= rows.iter().any(is_moved);
+            let new = (chosen.into_iter()).filter(|row| was[*row].is_none());
+            let new = new.collect::<Vec<_>>();
+            came.extend(decode_rows_with_structure(
+                &store,
+                &document.instances,
+                &new,
+            )?);
         }
-        if edits {
-            continue;
-        }
-        let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
-        if siblings.values().any(|siblings| siblings.len() > 1) {
-            return Ok(true);
+        if !unplaced && !edits {
+            let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
+            unplaced = siblings.values().any(|siblings| siblings.len() > 1);
         }
     }
-    Ok(false)
+    let left = left_behind(root, &came, synced)?;
+    Ok((unplaced || !left.ids.is_empty()).then_some(left))
+}
+
+/// What the last sync had of the instances that `came` to a store since, in
+/// the services that the files moved them from.
+fn left_behind(
+    root: &Path,
+    came: &[SettingsBytecodeInstance],
+    synced: &SyncedFiles,
+) -> Result<NamesakesNotPlaced> {
+    use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, same_structure_frame};
+    use crate::settings::instance::rows_by_id;
+    use crate::settings::tree::settings_children_by_parent;
+    let mut left = NamesakesNotPlaced::default();
+    if came.is_empty() {
+        return Ok(left);
+    }
+    // One whose id the other store had taken is told by its UniqueId.
+    let told = |row: &SettingsBytecodeInstance| {
+        let own = row.properties.get("UniqueId").map(Value::to_string);
+        [Some(row.settings_id.clone()), own].map(|id| Some((row.class_name.clone(), id?)))
+    };
+    let came = came.iter().flat_map(told).flatten().collect::<HashSet<_>>();
+    let changed = (synced.hashes.par_iter())
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, digest)| {
+            let now = fs::read(root.join(path)).ok()?;
+            let is_changed = crate::system::files::sha256_hex(&now) != *digest;
+            is_changed.then_some((path, now))
+        })
+        .collect::<Vec<_>>();
+    for (path, now) in changed {
+        let last = synced.kept(path);
+        let Some(last) = last.filter(|last| !same_structure_frame(last, &now)) else {
+            continue;
+        };
+        let was = SettingsBytecode::held_structure(&last)?;
+        let now = SettingsBytecode::held_structure(&now)?;
+        let stays = rows_by_id(&was.instances, &now.instances);
+        let gone = (0..stays.len()).filter(|row| stays[*row].is_none());
+        let gone = gone.collect::<Vec<_>>();
+        let rows = decode_rows_with_structure(&last, &was.instances, &gone)?;
+        let children = settings_children_by_parent(&was);
+        let mut below = Vec::new();
+        for (row, _) in (gone.iter().zip(&rows))
+            .filter(|(_, held)| told(held).iter().flatten().any(|id| came.contains(id)))
+        {
+            collect_settings_subtree_preorder(&children, *row, &mut below);
+        }
+        below.retain(|row| stays[*row].is_none());
+        below.sort_unstable();
+        below.dedup();
+        if below.is_empty() {
+            continue;
+        }
+        let service = bytecode_service_name(&was, path, "");
+        let id = |row: &usize| format!("{service}/{}", was.instances[*row].settings_id);
+        left.ids.extend(below.iter().map(id));
+        let scripts = scripts_document(Some(&SnapshotEntry::File(last)))?;
+        let files = source_paths_by_settings_index(&scripts, path)?;
+        let files = below.iter().filter_map(|row| files[*row].as_ref());
+        let files = files
+            .map(|file| root.join(file))
+            .filter(|file| !file.exists());
+        left.files
+            .extend(std::iter::once(root.join(path)).chain(files));
+    }
+    Ok(left)
 }
 
 /// The stores a push sent parts of as they were before those, and what Studio

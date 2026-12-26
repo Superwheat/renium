@@ -2699,6 +2699,10 @@ fn push_operation(
             };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
                 Err(error) if is_compared(&error) => {
+                    if let Ok(left) = error.downcast::<NamesakesNotPlaced>() {
+                        merged.changed_paths.extend(left.files);
+                        merged.target_settings_ids.extend(left.ids);
+                    }
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
                     merged.edited_values.clear();

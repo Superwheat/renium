@@ -1519,12 +1519,18 @@ impl ChosenPart {
         let studio = Store::beside(studio.to_vec(), std::slice::from_ref(&last));
         let [then, is, has] = [last.rows()?, now.rows()?, studio.rows()?];
         let id = |row: usize| &is.document.instances[row].settings_id;
+        let filter = EditorPropertyFilter::from_args(args)?;
+        let service = bytecode_service_name(&is.document, Path::new(""), "");
         let [chosen, above] = chosen_rows(&is.document, args)?;
         // One goes with what holds it where a side lacks that.
         let lacks = |row: &usize| [then, has].iter().any(|side| side.get(id(*row)).is_none());
         let chosen = chosen.into_iter().chain(above.into_iter().filter(lacks));
-        let chosen = chosen.map(|row| id(row).clone()).collect::<AHashSet<_>>();
-        let named = EditorPropertyFilter::from_args(args)?.property_names;
+        // What the files moved to another service is no longer in their store.
+        let left = (then.at.keys())
+            .filter(|id| is.get(id).is_none() && filter.includes_instance_in(&service, id));
+        let chosen = chosen.map(|row| id(row).clone()).chain(left.cloned());
+        let chosen = chosen.collect::<AHashSet<_>>();
+        let named = filter.property_names;
         let of_side = |side: &Arc<Store>| {
             let (mine, others) = edited_between([&last, side])?
                 .into_iter()
