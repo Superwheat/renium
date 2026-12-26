@@ -423,7 +423,7 @@ pub(super) fn error_key(error: &str) -> Option<String> {
 pub(super) fn facts(args: &[String], text: &str) -> String {
     let command = step_subcommand(args).map_or("", |(_, command)| command);
     let (_, rest) = split_errors(text);
-    let label = |line: &str| line.ends_with(" console:");
+    let label = |line: &str| line.ends_with(" console:") || line == "while the game closed:";
     let lines = rest.iter().enumerate().filter(|(index, line)| {
         let empty = || rest.get(index + 1).is_none_or(|next| label(next));
         let own = ["hint:", "[renium]", "[player]", "[ended]"];

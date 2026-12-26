@@ -713,7 +713,7 @@ fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer
     if args.untold
         && let Some(window) = &owner
     {
-        let earlier = play_news::split_told(window, &mut consoles);
+        let earlier = play_news::split_told(window, &mut consoles, |id| bridge.is_connected(id));
         if !earlier.is_empty() {
             consoles["earlier"] = json!(earlier);
         }

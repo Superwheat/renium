@@ -8473,7 +8473,9 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let launch = launch_nonce.unwrap_or_default();
+    play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
         result["waitedFor"] = json!(format!(
             "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",

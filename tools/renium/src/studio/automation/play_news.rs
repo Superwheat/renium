@@ -96,6 +96,8 @@ impl Item {
 struct Runtime {
     id: String,
     window: String,
+    /// Which Play of the window it belongs to, empty for one started by hand.
+    launch: String,
     server: bool,
     player: String,
     items: Vec<Item>,
@@ -118,6 +120,7 @@ pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
         runtimes.push(Runtime {
             id: info.runtime_id.clone(),
             window: window.to_string(),
+            launch: info.launch_nonce.clone(),
             server: info.bridge_role == BRIDGE_ROLE_PLAY_SERVER,
             player: String::new(),
             items: Vec::new(),
@@ -205,22 +208,22 @@ fn untold(
             &failure
         }
     };
-    let (mut servers, others): (Vec<_>, Vec<_>) = heard
-        .iter_mut()
-        .filter(|runtime| runtime.window == window)
-        .partition(|runtime| runtime.server);
-    let clients = others.iter().filter(|client| runs(&client.id)).count();
+    let of_window = heard.iter_mut().filter(|runtime| runtime.window == window);
+    let mut runtimes = of_window
+        .map(|runtime| (runs(&runtime.id), runtime))
+        .collect::<Vec<_>>();
+    runtimes.sort_by_key(|(_, runtime)| !runtime.server);
+    let clients = runtimes.iter().filter(|(live, side)| *live && !side.server);
+    let clients = clients.count();
     // Studio logs what one side raised in the console of the other as well.
     let mut seen = HashSet::new();
-    servers.extend(others);
-    let earlier = servers
-        .iter()
-        .flat_map(|runtime| &runtime.items)
-        .filter(|item| item.told(agent) > 0)
-        .map(|item| item.message.clone())
-        .collect::<HashSet<_>>();
-    for runtime in servers {
-        let live = runs(&runtime.id);
+    let mut earlier = HashSet::new();
+    for (live, runtime) in &runtimes {
+        for item in runtime.items.iter().filter(|item| item.told(agent) > 0) {
+            earlier.insert((*live, runtime.launch.clone(), item.message.clone()));
+        }
+    }
+    for (live, runtime) in runtimes {
         if live && plays {
             runtime.agents.insert(agent.to_string());
         } else if !runtime.agents.contains(agent) {
@@ -253,11 +256,11 @@ fn untold(
                     let raw = item.first_line();
                     let shown = own_lines::console_line(raw);
                     let own = own_lines::own_lines(raw);
-                    let known = told == 0 && earlier.contains(&item.message);
-                    if !seen.insert(item.message.clone())
+                    let play = (live, runtime.launch.clone(), item.message.clone());
+                    let known = told == 0 && earlier.contains(&play);
+                    if !seen.insert(play)
                         || known
-                        || [raw, &shown, &own].iter().any(|text| says(answer, text))
-                    {
+                        || [raw, &shown, &own].iter().any(|text| says(answer, text)) {
                         continue;
                     }
                     let sender = item.sender(agent);
@@ -320,39 +323,69 @@ fn whole(fresh: Vec<(String, Value)>, project: Option<&Path>) -> Vec<String> {
     lines
 }
 
-/// Takes the errors the agent of this request has heard of out of the consoles
-/// of `window`, and gives the most frequent of them in one line each.
-pub(super) fn split_told(window: &str, consoles: &mut Value) -> Vec<String> {
+/// The errors the agent of this request has heard of in the runtimes that
+/// `belongs` picks.
+fn told_errors(heard: &[Runtime], belongs: impl Fn(&Runtime) -> bool) -> Vec<&Item> {
     let agent = request_caller().unwrap_or_default().agent;
-    let heard = HEARD.lock_recover();
-    let mut told = heard
-        .iter()
-        .filter(|runtime| runtime.window == window)
-        .flat_map(|runtime| &runtime.items)
+    let of_play = heard.iter().filter(|runtime| belongs(runtime));
+    let items = of_play.flat_map(|runtime| &runtime.items);
+    items
         .filter(|item| item.kind == Kind::Error && item.told(&agent) > 0)
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Takes the errors in `told` out of the entries of a console.
+fn take_told(told: &[&Item], entries: &mut Vec<Value>) {
     let known = told
         .iter()
         .map(|item| console::digit_pattern(item.first_line()))
         .collect::<HashSet<_>>();
+    entries.retain(|entry| {
+        let message = entry["message"].as_str().unwrap_or_default();
+        let line = message.lines().next().unwrap_or_default().trim_end();
+        console::console_level(entry) != "error" || !known.contains(&console::digit_pattern(line))
+    });
+}
+
+/// Leaves of the errors a Play raised while it closed those that the agent of
+/// this request has not heard of.
+pub(super) fn drop_told(window: &str, launch: &str, errors: &mut Vec<Value>) {
+    let heard = HEARD.lock_recover();
+    let told = told_errors(&heard, |runtime| {
+        runtime.window == window && runtime.launch == launch
+    });
+    take_told(&told, errors);
+}
+
+/// Takes the errors the agent of this request has heard of out of the consoles
+/// of the Play that runs in `window`, and gives the most frequent of them in
+/// one line each.
+pub(super) fn split_told(
+    window: &str,
+    consoles: &mut Value,
+    runs: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let heard = HEARD.lock_recover();
+    let mut told = told_errors(&heard, |runtime| {
+        runtime.window == window && runs(&runtime.id)
+    });
     let take = |side: &mut Value| {
         let Some(entries) = side["entries"].as_array_mut() else {
             return;
         };
-        entries.retain(|entry| {
-            let message = entry["message"].as_str().unwrap_or_default();
-            let line = message.lines().next().unwrap_or_default().trim_end();
-            console::console_level(entry) != "error"
-                || !known.contains(&console::digit_pattern(line))
-        });
-        side["count"] = json!(side["entries"].as_array().map_or(0, Vec::len));
+        take_told(&told, entries);
+        let count = entries.len();
+        side["count"] = json!(count);
+        // What the limit left out is told on its own.
+        side["leftOut"].take();
     };
     take(&mut consoles["server"]);
     if let Some(clients) = consoles["clients"].as_array_mut() {
         clients.iter_mut().for_each(take);
     }
     told.sort_by_key(|item| std::cmp::Reverse(item.count));
-    told.dedup_by(|one, other| one.message == other.message);
+    let mut named = HashSet::new();
+    told.retain(|item| named.insert(&item.message));
     let more = told.len().saturating_sub(TOLD_AGAIN);
     let mut lines = told
         .iter()
@@ -499,7 +532,7 @@ mod tests {
             "server": { "entries": [entry("Main:2: broken"), entry("Main:9: new")] },
         });
         assert_eq!(
-            split_told(window, &mut consoles),
+            split_told(window, &mut consoles, |_| true),
             [
                 "Main:5: broken (x5)",
                 "Main:4: broken (x4)",
@@ -509,5 +542,39 @@ mod tests {
         );
         assert_eq!(consoles["server"]["entries"], json!([entry("Main:9: new")]));
         assert_eq!(consoles["server"]["count"], 1);
+        let mut closing = vec![entry("Main:3: broken"), entry("Main:9: new")];
+        drop_told(window, "another", &mut closing);
+        assert_eq!(closing.len(), 2);
+        drop_told(window, "", &mut closing);
+        assert_eq!(closing, [entry("Main:9: new")]);
+    }
+
+    #[test]
+    fn an_error_that_comes_back_in_the_next_play_is_told_again() {
+        let window = "news-again";
+        let play = |launch: &str| {
+            let info = BridgeInfoPayload {
+                runtime_id: format!("{window}-{launch}"),
+                launch_nonce: launch.to_string(),
+                bridge_role: BRIDGE_ROLE_PLAY_SERVER.to_string(),
+                ..BridgeInfoPayload::default()
+            };
+            note(window, &info, &json!([error(1, "Main:3: broken", 1)]));
+        };
+        let line = "[error] server: Main:3: broken";
+        play("one");
+        assert_eq!(hears(window, "a"), [line]);
+        // Somebody else worked in it and has not heard of its end.
+        HEARD.lock_recover().iter_mut().for_each(|runtime| {
+            if runtime.window == window {
+                runtime.agents.insert("b".to_string());
+            }
+        });
+        play("two");
+        let second = |id: &str| !id.ends_with("-one");
+        let after = untold(window, true, None, &Ok(Value::Null), "a", second);
+        assert_eq!(after, [line]);
+        let mut consoles = json!({ "server": { "entries": [] } });
+        assert!(split_told(window, &mut consoles, second).is_empty());
     }
 }

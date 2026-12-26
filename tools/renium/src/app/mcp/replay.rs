@@ -107,7 +107,7 @@ struct Round {
 
 struct Settled {
     round: Round,
-    /// The errors of the runs, also of one before the last.
+    /// The errors of the runs, also of one before the last, each once.
     errors: Vec<String>,
     differences: Vec<(usize, String)>,
     varied: Vec<String>,
@@ -646,6 +646,8 @@ fn settled(
             }
         }
     }
+    let mut keys = HashSet::new();
+    errors.retain(|error| checks::error_key(error).is_some_and(|key| keys.insert(key)));
     let mut settled = Settled {
         round,
         errors,
@@ -747,6 +749,7 @@ pub(super) fn keep(mut check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path)
         check, root, left, ..
     } = prepared(check, &ran, open, cwd)?;
     check.save(&root)?;
+    note_pass(cwd, &check.steps, &check.name);
     let mut text = format!(
         "{}: kept ({}). Next time: ps, then do {}",
         check.name,
@@ -961,6 +964,7 @@ impl Server {
                 .zip(&steps)
                 .all(|(a, b)| (&a.args, &a.stdin) == (&b.args, &b.stdin))
         {
+            note_pass(&cwd, &steps, &name);
             return match keep_answers(&seen, Some(&errors)) {
                 Ok(()) => Replayed {
                     text: format!("{name}: its last result is the right one now"),
@@ -1299,6 +1303,7 @@ mod tests {
         outdated: bool,
         broken: bool,
         separate: bool,
+        raises: bool,
         log: Vec<String>,
     }
 
@@ -1316,7 +1321,12 @@ mod tests {
                 ),
                 "play" if args.contains(&"-x".to_string()) => {
                     self.running = false;
-                    r#"{"ok":true,"stopped":true}"#.into()
+                    let stopped = r#"{"ok":true,"stopped":true}"#;
+                    let error = "[error] Main:5: no Price (x2)\n  Script 'Main', Line 5";
+                    match self.raises {
+                        true => format!("{stopped}\nserver console:\n{error}"),
+                        false => stopped.into(),
+                    }
                 }
                 "play" | "test" if self.running && !args.contains(&"-r".to_string()) => {
                     r#"{"ok":true,"alreadyRunning":true}"#.into()
@@ -1329,7 +1339,8 @@ mod tests {
                 "inp" if self.broken => "Shop.Buy is not visible".into(),
                 "inp" => {
                     self.coins -= self.price;
-                    "{}".into()
+                    let error = "{}\n[error] server: Main:5: no Price\n  -> Main.luau:5 | x";
+                    if self.raises { error } else { "{}" }.into()
                 }
                 "sc" => r#"{"path":"a.png"}"#.into(),
                 "l" => format!(r#"{{"Coins":{},"at":{}}}"#, self.coins, self.clock),
@@ -1394,6 +1405,11 @@ mod tests {
         assert_eq!(differences(&changed), ["Coins 40 -> 0"]);
         assert_eq!(changed.kept, kept.seen);
         assert_eq!((game.starts(), game.running), (2, false));
+
+        game.raises = true;
+        let raised = game.settled(&changed.seen, false).unwrap();
+        assert!(raised.differences.is_empty(), "{:?}", raised.differences);
+        assert_eq!(raised.errors.len(), 1, "{:?}", raised.errors);
     }
 
     #[test]
