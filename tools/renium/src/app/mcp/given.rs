@@ -200,7 +200,7 @@ pub(super) fn shell_line(args: &[String]) -> Option<String> {
     let joins = |word: &String| matches!(word.as_str(), "&&" | "||" | ";" | "&");
     let shell = |word: &String| matches!(word.as_str(), "|" | ">" | ">>" | "2>&1") || joins(word);
     let at = args.iter().position(shell)?;
-    if matches!(step_subcommand(args), Some((_, "se" | "me" | "inp"))) {
+    if matches!(step_subcommand(args), Some((_, "se" | "me" | "inp" | "sp"))) {
         return None;
     }
     let commands = args.split(joins).map(|line| match line {
