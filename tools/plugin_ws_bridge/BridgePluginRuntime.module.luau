@@ -4909,6 +4909,8 @@ function BridgePluginRuntime.start(context)
 	end
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy)
+		ownPlayer.tellTo(RuntimeApi.news)
+		Config.looks.watchLight()
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -5190,6 +5192,7 @@ function BridgePluginRuntime.start(context)
 			return not not Config.bridgeReplayProtectedMethods[method]
 		end,
 		handleMethod = Config.handleMethod,
+		news = RuntimeApi.news,
 		updateStatusText = Config.updateStatusText,
 		onRuntimeSettingsChanged = Config.applyBridgeRuntimeSettings,
 		onRequestLeaseDisconnected = cancelRequestLeaseResources,

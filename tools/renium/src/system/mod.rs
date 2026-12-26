@@ -63,6 +63,34 @@ fn the_free_memory_is_known() {
     assert!(free_memory() > 1 << 20);
 }
 
+/// Whether what this process writes to its error stream reaches nobody.
+#[cfg(windows)]
+pub(crate) fn is_stderr_discarded() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE};
+    let mut mode = 0;
+    // SAFETY: the handle belongs to this process, and only `mode` is written.
+    unsafe {
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        stderr.is_null()
+            || stderr == INVALID_HANDLE_VALUE
+            || GetFileType(stderr) == FILE_TYPE_CHAR && GetConsoleMode(stderr, &mut mode) == 0
+    }
+}
+
+/// Whether what this process writes to its error stream reaches nobody.
+#[cfg(unix)]
+pub(crate) fn is_stderr_discarded() -> bool {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    let stderr = std::io::stderr().as_fd().try_clone_to_owned();
+    let device = |file: std::fs::File| Some(file.metadata().ok()?.rdev());
+    let stderr = stderr.map(|fd: OwnedFd| std::fs::File::from(fd));
+    let null = std::fs::metadata("/dev/null").map(|null| null.rdev());
+    stderr.map_or(true, |stderr| device(stderr) == null.ok())
+}
+
 // A poisoned lock still guards valid data here: every holder either finished
 // its update or left state a later request re-validates, so waiting callers
 // recover the guard instead of propagating the panic.

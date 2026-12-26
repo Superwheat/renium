@@ -43,9 +43,9 @@ use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
     get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
-    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
-    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
-    type_result, ui_result, wait_until_result,
+    orphan_summaries, play_news, press_result, record_end_result, record_start_result,
+    screen_condition, screen_result, sessions, shot_result, start_stop_play_result,
+    studio_change_state_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
@@ -2637,12 +2637,6 @@ fn luau_operation(
     }
     if step {
         crate::studio::automation::attach_script_notes(&mut answer, Path::new(&context.root));
-        crate::studio::automation::attach_step_errors(
-            &mut answer,
-            bridge,
-            parameters["player"].as_str(),
-            Path::new(&context.root),
-        );
     }
     Ok(answer)
 }
@@ -3024,14 +3018,7 @@ fn automation_dispatch_operation(
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
             }
             let run = |code: &Value| luau_operation(context, code, bridge, bridge_wait_seconds);
-            let mut answer = input_result(parameters, bridge, &run)?;
-            crate::studio::automation::attach_step_errors(
-                &mut answer,
-                bridge,
-                parameters["player"].as_str(),
-                Path::new(&context.root),
-            );
-            Ok(answer)
+            input_result(parameters, bridge, &run)
         }
         op::RECORD_START => {
             let target = if parameters.get("studio").and_then(Value::as_bool) == Some(true) {
@@ -5889,6 +5876,21 @@ fn name_studio_to_end(
     Ok(())
 }
 
+/// Whether an operation that takes the gate of the Edit window films, draws or
+/// measures the Play in it.
+fn acts_in_play(operation: u16) -> bool {
+    matches!(
+        operation,
+        op::RECORD_START
+            | op::RECORD_END
+            | op::RENDER_QUALITY
+            | op::PERFORMANCE_MONITOR
+            | op::NETWORK_SIMULATION
+            | op::PLAY_START
+            | op::PLAY_STOP
+    )
+}
+
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
 /// behind the Edit gate and `Some(Some(gate))` behind that play gate.
 fn execute_gated(
@@ -5943,6 +5945,7 @@ fn execute_gated(
         })) => Some((runtime_id.clone(), owner.clone())),
         _ => None,
     };
+    let in_play = matches!(gate, Some(Some(_)));
     let _request_guard = match gate {
         None => None,
         // A play request holds the gate of its play runtime, so it runs beside
@@ -5990,6 +5993,7 @@ fn execute_gated(
         )?),
     };
     drop(gate_wait);
+    let window = crate::studio::bridge::request_edit_runtime();
     if let Some((_, owner)) = &play {
         for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);
@@ -6014,6 +6018,12 @@ fn execute_gated(
         && let Some(ended) = sessions::how_it_ended(bridge, owner)
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
+    }
+    if let Some(window) = &window {
+        let plays = in_play || acts_in_play(request.op);
+        let project = request.cx.and_then(|id| state.context(id));
+        let project = project.as_ref().map(|context| Path::new(&context.root));
+        play_news::tell(bridge, window, plays, project, &result);
     }
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -19,9 +19,11 @@ use super::{
 use crate::cli::queue::{self, StepKind, step_kind};
 use crate::cli::{Commands, DoArgs};
 use crate::project::experience::resolve_experience_place;
+use crate::project::version_control::ensure_renium_local_state_ignored;
 use crate::project::workflows::project_scripts;
 use crate::system::LockRecover;
 use crate::system::captures::is_image_file_name;
+use crate::system::files::atomic_write_file;
 
 const PLAYERS: [&str; 4] = ["-p", "--players", "-n", "--clients"];
 
@@ -39,14 +41,19 @@ pub(super) struct Session {
 pub(super) struct Memory {
     open: Mutex<Open>,
     /// What each check answered in a run that differed, for `--accept`.
-    seen: Mutex<HashMap<PathBuf, Vec<Line>>>,
+    seen: Mutex<HashMap<PathBuf, Seen>>,
 }
+
+/// The answers of a run and the errors it raised.
+type Seen = (Vec<Line>, Vec<String>);
 
 /// A step of a call and what it answered.
 #[derive(Clone)]
 pub(super) struct Ran {
     pub(super) number: usize,
     pub(super) line: Line,
+    /// The errors its answer told.
+    pub(super) errors: Vec<String>,
 }
 
 #[derive(Default)]
@@ -100,6 +107,8 @@ struct Round {
 
 struct Settled {
     round: Round,
+    /// The errors of the runs, also of one before the last.
+    errors: Vec<String>,
     differences: Vec<(usize, String)>,
     varied: Vec<String>,
     /// The kept answers and the new ones, each open where the runs varied.
@@ -337,6 +346,7 @@ fn repeatables(ran: &[Ran], mut open: Open, cwd: &Path) -> (Vec<Ran>, Vec<usize>
                 kept.push(Ran {
                     number: step.number,
                     line,
+                    errors: Vec::new(),
                 });
             }
             None => left.push(step.number),
@@ -577,6 +587,23 @@ impl Round {
         let facts = self.answers.iter().take(steps);
         facts.map(|answer| answer.facts.clone()).collect()
     }
+
+    fn errors(&self) -> Vec<String> {
+        let answers = self.answers.iter();
+        answers
+            .flat_map(|answer| checks::errors(&answer.text))
+            .collect()
+    }
+}
+
+fn error_keys(errors: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for key in errors.iter().filter_map(|error| checks::error_key(error)) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 fn differs(steps: &[Line], facts: &[Option<String>]) -> bool {
@@ -605,9 +632,11 @@ fn settled(
         round = play_round(steps, true, exec, owned)?;
     }
     let mut facts = round.facts(steps.len());
+    let mut errors = round.errors();
     if round.failed.is_none() && differs(steps, &facts) {
         let first = facts;
         round = play_round(steps, true, exec, owned)?;
+        errors.extend(round.errors());
         facts = round.facts(steps.len());
         if round.failed.is_none() {
             for (fact, first) in facts.iter_mut().zip(first) {
@@ -619,6 +648,7 @@ fn settled(
     }
     let mut settled = Settled {
         round,
+        errors,
         differences: Vec::new(),
         varied: Vec::new(),
         kept: steps.to_vec(),
@@ -709,8 +739,10 @@ fn has_answers(steps: &[Line]) -> bool {
 
 /// Keeps the steps of a call that worked, with what they answered where they
 /// had a session of their own.
-pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> Result<String> {
+pub(super) fn keep(mut check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> Result<String> {
     ran.sort_by_key(|ran| ran.number);
+    let errors = ran.iter().flat_map(|ran| ran.errors.iter().cloned());
+    check.errors = error_keys(&errors.collect::<Vec<_>>());
     let Prepared {
         check, root, left, ..
     } = prepared(check, &ran, open, cwd)?;
@@ -723,6 +755,12 @@ pub(super) fn keep(check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path) -> 
     );
     if !has_answers(&check.steps) {
         text += ", which keeps its answers: other steps ran before these in the session";
+    } else if !check.errors.is_empty() {
+        text += &format!(
+            "\nIt counts {} as normal, so repair and keep it again if that is wrong: {}",
+            counted(check.errors.len(), "error"),
+            check.errors.join("; ")
+        );
     }
     Ok(text + &left_out(&left))
 }
@@ -858,11 +896,7 @@ impl Server {
             return String::new();
         };
         let place = place_of(&start.args);
-        let root = match resolve_experience_place(cwd, Some(&place)) {
-            Ok(Some(place)) => Some(place.root),
-            _ => checks::root(cwd),
-        };
-        let Some(root) = root else {
+        let Some(root) = place_root(steps, cwd) else {
             return String::new();
         };
         let written = |file: &String| {
@@ -905,8 +939,12 @@ impl Server {
         } = asked;
         let name = check.name.clone();
         let path = root.as_ref().map(|root| root.join(&name));
-        let mut keep_answers = |answers: &[Line]| match &root {
+        let expected = check.errors.clone();
+        let mut keep_answers = |answers: &[Line], errors: Option<&[String]>| match &root {
             Some(root) => {
+                if let Some(errors) = errors {
+                    check.errors = error_keys(errors);
+                }
                 for (step, answered) in check.steps.iter_mut().zip(answers) {
                     step.answer.clone_from(&answered.answer);
                 }
@@ -916,14 +954,14 @@ impl Server {
         };
         if accept
             && let Some(path) = &path
-            && let Some(seen) = self.memory.seen.lock_recover().remove(path)
+            && let Some((seen, errors)) = self.memory.seen.lock_recover().remove(path)
             && seen.len() == steps.len()
             && seen
                 .iter()
                 .zip(&steps)
                 .all(|(a, b)| (&a.args, &a.stdin) == (&b.args, &b.stdin))
         {
-            return match keep_answers(&seen) {
+            return match keep_answers(&seen, Some(&errors)) {
                 Ok(()) => Replayed {
                     text: format!("{name}: its last result is the right one now"),
                     lines: seen,
@@ -949,7 +987,15 @@ impl Server {
             }
         );
         let answers = &settled.round.answers;
+        let new = |error: &&String| {
+            let key = checks::error_key(error);
+            known && key.is_some_and(|key| !expected.contains(&key))
+        };
+        let changed = || changed_since_pass(&cwd, &steps, &name);
         if let Some(index) = settled.round.failed {
+            let before = answers[..index].iter();
+            let before = before.flat_map(|answer| checks::errors(&answer.text));
+            let before = before.map(|error| format!("\n{error}")).collect::<String>();
             let told = answers[index..].iter().map(|answer| answer.text.as_str());
             let alone = if known || root.is_none() {
                 ""
@@ -958,11 +1004,12 @@ impl Server {
             };
             return Replayed {
                 text: format!(
-                    "{name}: step {} of {} failed ({took})\n> {}\n{}{alone}{unpushed}",
+                    "{name}: step {} of {} failed ({took}){before}\n> {}\n{}{alone}{unpushed}{}",
                     index + 1,
                     steps.len(),
                     steps[index].shown(),
-                    told.collect::<Vec<_>>().join("\n")
+                    told.collect::<Vec<_>>().join("\n"),
+                    changed(),
                 ),
                 failed: true,
                 images: self.images(&answers[index..], &cwd, running),
@@ -979,9 +1026,13 @@ impl Server {
             replayed.images = self.images(answers, &cwd, running);
         }
         let count = counted(steps.len(), "step");
-        if !settled.differences.is_empty() && !accept {
+        let errors = settled.errors.iter().filter(new).collect::<Vec<_>>();
+        let same = settled.differences.is_empty() && errors.is_empty();
+        if !same && !accept {
             replayed.failed = true;
-            replayed.text = told_differences(&name, &steps, &settled.differences, &count, &took);
+            let ran = format!("({count}, {took})");
+            replayed.text = told_differences(&name, &steps, &settled.differences, &errors, &ran);
+            replayed.text += &changed();
             let mut pictures = Vec::new();
             for answer in answers {
                 if let Some(value) = step_output(&answer.text) {
@@ -991,7 +1042,7 @@ impl Server {
             if !pictures.is_empty() {
                 replayed.text += &format!("\npictures: {}", pictures.join(", "));
             }
-            let seen = path.map(|path| (path, settled.seen.clone()));
+            let seen = path.map(|path| (path, (settled.seen.clone(), settled.errors.clone())));
             self.memory.seen.lock_recover().extend(seen);
         } else if root.is_some() {
             let verdict = if known && !accept {
@@ -1003,12 +1054,14 @@ impl Server {
                 replayed.text.push('\n');
             }
             replayed.text += &format!("{name}: {verdict} ({count}, {took})");
+            note_pass(&cwd, &steps, &name);
         }
         replayed.text += &unpushed;
         replayed.text += &varying_note(&settled.varied, &steps);
         let kept = if accept { &settled.seen } else { &settled.kept };
-        if *kept != steps
-            && let Err(error) = keep_answers(kept)
+        let errors = (accept || !known).then_some(&*settled.errors);
+        if (*kept != steps || accept)
+            && let Err(error) = keep_answers(kept, errors)
         {
             return refused(format!("{}\n{error:#}", replayed.text));
         }
@@ -1020,6 +1073,67 @@ impl Server {
         }
         replayed
     }
+}
+
+/// The folder of the place that the steps run in.
+fn place_root(steps: &[Line], cwd: &Path) -> Option<PathBuf> {
+    let place = place_of(&steps.first()?.args);
+    match resolve_experience_place(cwd, Some(&place)) {
+        Ok(Some(place)) => Some(place.root),
+        _ => checks::root(cwd),
+    }
+}
+
+/// When each check last passed on this machine, by name.
+const PASSED: &str = ".renium/checks-passed.json";
+
+fn passes(root: &Path) -> HashMap<String, SystemTime> {
+    let kept = std::fs::read(root.join(PASSED)).ok();
+    kept.and_then(|kept| serde_json::from_slice(&kept).ok())
+        .unwrap_or_default()
+}
+
+fn note_pass(cwd: &Path, steps: &[Line], name: &str) {
+    let Some(root) = place_root(steps, cwd) else {
+        return;
+    };
+    let mut passes = passes(&root);
+    passes.insert(name.to_owned(), SystemTime::now());
+    let kept = serde_json::to_vec(&passes).unwrap_or_default();
+    let _ = ensure_renium_local_state_ignored(&root)
+        .and_then(|()| atomic_write_file(&root.join(PASSED), &kept));
+}
+
+/// Names the scripts written since a check that fails now last passed.
+fn changed_since_pass(cwd: &Path, steps: &[Line], name: &str) -> String {
+    const NAMED: usize = 6;
+    let since = place_root(steps, cwd).and_then(|root| {
+        let passed = *passes(&root).get(name)?;
+        Some((root, passed))
+    });
+    let Some((root, passed)) = since else {
+        return String::new();
+    };
+    let written = |file: &String| {
+        let file = root.join(file).metadata();
+        file.and_then(|file| file.modified())
+            .is_ok_and(|at| at > passed)
+    };
+    let mut files = project_scripts(&root).into_iter().collect::<Vec<_>>();
+    files.retain(written);
+    let minutes = passed.elapsed().unwrap_or_default().as_secs() / 60;
+    let ago = match minutes {
+        0..120 => format!("{minutes} min"),
+        _ => format!("{} h", minutes / 60),
+    };
+    let more = files.len().saturating_sub(NAMED);
+    files.truncate(NAMED);
+    let files = match (files.is_empty(), more) {
+        (true, _) => "no script".to_owned(),
+        (false, 0) => files.join(", "),
+        (false, more) => format!("{} and {more} more", files.join(", ")),
+    };
+    format!("\nChanged since it last passed {ago} ago: {files}")
 }
 
 impl Asked {
@@ -1053,6 +1167,7 @@ fn typed(text: &str, step: &Queued, place: &str, left: &mut Vec<usize>) -> Resul
             args: with_step_place(&line.args, Some(place)),
             ..line
         },
+        errors: Vec::new(),
     });
     let made = prepared(check, &ran.collect::<Vec<_>>(), &Open::new(), &step.cwd)
         .map_err(|error| format!("{error:#}"))?;
@@ -1065,13 +1180,16 @@ fn told_differences(
     name: &str,
     steps: &[Line],
     differences: &[(usize, String)],
-    count: &str,
-    took: &str,
+    errors: &[&String],
+    ran: &str,
 ) -> String {
-    let mut told = format!(
-        "{name}: {} changed, the same in two runs ({count}, {took})",
-        differences.len()
-    );
+    let mut told = match differences.len() {
+        0 => format!("{name}: its answers are the same, but the game raised new errors {ran}"),
+        count => format!("{name}: {count} changed, the same in two runs {ran}"),
+    };
+    for error in errors {
+        told += &format!("\n{error}");
+    }
     let mut last = None;
     for (index, text) in differences.iter().take(8) {
         if last.replace(index) == Some(index) {
@@ -1379,6 +1497,7 @@ mod tests {
         .map(|(index, command)| Ran {
             number: index + 1,
             line: line(command, None),
+            errors: Vec::new(),
         })
         .collect::<Vec<_>>();
         let (kept, left) = repeatables(&ran, Open::new(), Path::new("."));
@@ -1485,10 +1604,11 @@ mod tests {
                 1,
             ),
         ] {
-            let ran = steps
-                .into_iter()
-                .enumerate()
-                .map(|(number, line)| Ran { number, line });
+            let ran = steps.into_iter().enumerate().map(|(number, line)| Ran {
+                number,
+                line,
+                errors: Vec::new(),
+            });
             let check = checks::read_keep(name).unwrap();
             let told = keep(check, ran.collect(), open, &root).unwrap();
             assert_eq!(told.contains("ran before"), answers == 0, "{told}");

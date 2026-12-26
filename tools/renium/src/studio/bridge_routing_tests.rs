@@ -352,6 +352,7 @@ pub(crate) fn connect_from(
             bridge_info: info,
             request_session_id: "routing-test".into(),
             pending_player_identity: None,
+            news: Vec::new(),
             active_request_lease: None,
             cancel_request_id: None,
             socket: WebSocket::from_raw_socket(

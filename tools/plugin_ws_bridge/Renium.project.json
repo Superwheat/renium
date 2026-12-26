@@ -133,6 +133,9 @@
       "BridgeScreen": {
         "$path": "BridgeScreen.module.luau"
       },
+      "BridgeNews": {
+        "$path": "BridgeNews.module.luau"
+      },
       "BridgePlayer": {
         "$path": "BridgePlayer.module.luau"
       },

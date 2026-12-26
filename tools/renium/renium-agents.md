@@ -30,7 +30,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
-"No errors" proves nothing else, and errors come with every reply. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list, no closing question.
+"No errors" proves nothing else. After its answer every command that touches a Play tells what you have not heard yet: `[error]` lines of the server and all clients, also from your own chunks, and `[player]` lines when the character was hurt, fell or died. A test in which one of them came proves nothing until you know why. They go to stderr: in a shell never send it to `/dev/null` or through `head` and `grep`. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list, no closing question.
 
 ## Calling rbx
 

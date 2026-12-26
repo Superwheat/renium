@@ -168,6 +168,12 @@ fn send_on_stream_with_timeout(
             serde_json::from_str(line.trim()).context("Invalid Renium daemon response")?;
         // A notice tells the caller what the request waits for (a Studio
         // review); the answer follows on its own line.
+        if response.is_notice() && response.is_last_notice() {
+            if let Some(text) = response.notice_text() {
+                crate::daemon::say_last(text);
+            }
+            continue;
+        }
         if response.is_notice() {
             if let Some(text) = response
                 .notice_text()

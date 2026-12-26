@@ -375,6 +375,7 @@ mod tests {
             agent: agent.to_string(),
             process,
             command: command.to_string(),
+            hears: true,
         });
         let result = act();
         done();

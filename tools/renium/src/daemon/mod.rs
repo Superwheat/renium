@@ -396,9 +396,39 @@ pub(crate) struct Caller {
     pub(crate) agent: String,
     pub(crate) process: u32,
     pub(crate) command: String,
+    /// Whether it passes on what is told beside the answer.
+    #[serde(default)]
+    pub(crate) hears: bool,
 }
 
 static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
+
+/// What the command tells after its answer.
+static LAST_WORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static HEARS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the requests of this thread are told what is new in a Play, for as
+/// long as the returned guard lives.
+pub(crate) fn hears(hears: bool) -> impl Drop {
+    let before = HEARS.replace(hears);
+    crate::system::files::OnDrop::new(move || HEARS.set(before))
+}
+
+pub(crate) fn say_last(text: &str) {
+    LAST_WORDS.lock_recover().push(text.to_string());
+}
+
+/// Tells what `say_last` kept, once the command has printed its answer.
+pub(crate) fn tell_last() {
+    let words = std::mem::take(&mut *LAST_WORDS.lock_recover());
+    if !words.is_empty() {
+        let _ = io::stdout().flush();
+        eprintln!("{}", words.join("\n"));
+    }
+}
 
 /// Keeps the command line this process runs, to name it to other callers.
 pub(crate) fn runs_command(arguments: &[std::ffi::OsString]) {
@@ -420,6 +450,7 @@ fn this_caller() -> Caller {
             .unwrap_or_default(),
         process: std::process::id(),
         command: COMMAND_LINE.lock_recover().clone(),
+        hears: HEARS.get() && !crate::system::is_stderr_discarded(),
     }
 }
 
@@ -523,11 +554,20 @@ pub(crate) fn respond_before_settle(result: Value) {
 /// serving, when that caller asked for notices (`p.notices`); a request
 /// served without one, or outside the daemon, gets nothing.
 pub(crate) fn emit_request_notice(text: &str) {
+    send_notice(|id| automation::Response::notice(id, text));
+}
+
+/// Sends a notice that the caller tells after the answer.
+pub(crate) fn emit_last_notice(text: &str) {
+    send_notice(|id| automation::Response::last_notice(id, text));
+}
+
+fn send_notice(notice: impl FnOnce(u64) -> automation::Response) {
     let sink = REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone());
     let Some(NoticeSink { mut stream, id, .. }) = sink else {
         return;
     };
-    let Ok(line) = serde_json::to_string(&automation::Response::notice(id, text)) else {
+    let Ok(line) = serde_json::to_string(&notice(id)) else {
         return;
     };
     let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());

@@ -38,6 +38,8 @@ pub(super) struct Check {
     /// The alias and the place id, for the day the alias is another one.
     pub(super) place: String,
     pub(super) folder: String,
+    /// The errors that came with the kept answers, by `error_key`.
+    pub(super) errors: Vec<String>,
     pub(super) steps: Vec<Line>,
 }
 
@@ -221,6 +223,7 @@ pub(super) fn read_steps(text: &str) -> Result<Check, String> {
                 "proves" => check.proves = value.to_owned(),
                 "place" => check.place = value.to_owned(),
                 "folder" => check.folder = value.to_owned(),
+                "error" => check.errors.push(value.to_owned()),
                 "values" => {
                     let mut left = value;
                     while let (Some(word), after) = next_word(left)? {
@@ -285,6 +288,9 @@ impl Check {
             if !value.is_empty() {
                 out.push_str(&format!("# {key}: {value}\n"));
             }
+        }
+        for error in &self.errors {
+            out.push_str(&format!("# error: {error}\n"));
         }
         for step in &self.steps {
             let words = step.args.iter().map(|word| quoted(word));
@@ -367,15 +373,62 @@ pub(super) fn find(root: Option<&Path>, name: &str) -> Result<Check, String> {
     ))
 }
 
-/// What an answer says about the game, without the times, paths and session
-/// ids Renium adds to it.
+/// The errors an answer tells, each with its stack, and the lines around them.
+fn split_errors(text: &str) -> (Vec<String>, Vec<&str>) {
+    let (mut errors, mut rest) = (Vec::<String>::new(), Vec::new());
+    let mut inside = false;
+    for line in text.lines().map(str::trim_end) {
+        inside = line.starts_with("[error] ") || inside && line.starts_with("  ");
+        if !inside {
+            rest.push(line);
+        } else if let Some(error) = errors.last_mut().filter(|_| line.starts_with("  ")) {
+            error.push('\n');
+            error.push_str(line);
+        } else {
+            errors.push(line.to_owned());
+        }
+    }
+    (errors, rest)
+}
+
+pub(super) fn errors(text: &str) -> Vec<String> {
+    split_errors(text).0
+}
+
+/// What an error is known by from run to run: its message without the side it
+/// came from, how often it came and the ids in it. Nothing for one that is only
+/// told again.
+pub(super) fn error_key(error: &str) -> Option<String> {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^\[error\] (?:(?:server|client)([^:]*): )?(.*?)(?: \(x\d+\))?(?: \(\+\d+ .*\))?$",
+        )
+        .unwrap()
+    });
+    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{6,}").unwrap());
+    let key = KEY.captures(error.lines().next()?)?;
+    let again = key
+        .get(1)
+        .is_some_and(|from| from.as_str().ends_with(", again"));
+    (!again).then(|| ID.replace_all(key[2].trim(), "0").into_owned())
+}
+
+/// What an answer says about the game, without its errors and without the
+/// times, paths and session ids Renium adds to it.
 pub(super) fn facts(args: &[String], text: &str) -> String {
     let command = step_subcommand(args).map_or("", |(_, command)| command);
-    let lines = text.lines().map(str::trim_end).filter(|line| {
-        !line.starts_with("hint:")
-            && !line.starts_with("[renium]")
-            && !line.ends_with(" console: empty")
+    let (_, rest) = split_errors(text);
+    let label = |line: &str| line.ends_with(" console:");
+    let lines = rest.iter().enumerate().filter(|(index, line)| {
+        let empty = || rest.get(index + 1).is_none_or(|next| label(next));
+        let own = ["hint:", "[renium]", "[player]", "[ended]"];
+        let same = [" console: empty", " console: the same as the server's"];
+        let left_out = own.iter().any(|own| line.starts_with(own))
+            || same.iter().any(|same| line.ends_with(same))
+            || label(line) && empty();
+        !left_out
     });
+    let lines = lines.map(|(_, line)| *line);
     let text = lines.collect::<Vec<_>>().join("\n");
     let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
     let read = match command {
@@ -587,6 +640,7 @@ mod tests {
             ],
             place: "lobby 42".into(),
             folder: "places/lobby".into(),
+            errors: vec!["Shop:12: no `Coins`: nil".into()],
             steps: vec![
                 line(&["play", "-s"], None, Some("")),
                 line(
@@ -633,6 +687,21 @@ mod tests {
             ]
         );
         assert!(read_steps("l 'return 1").unwrap_err().contains("closed"));
+    }
+
+    #[test]
+    fn an_error_is_known_by_its_message() {
+        let text = "3\n[error] server: Shop:12: no pet 1234567 (x5)\n  Script 'Shop', Line 9\n[error] client, your a.luau: a.luau:3: no\n[error] server, again: Shop:12: no pet 1234567 (x50)\n[error] Shop:12: no pet 7654321 (x2) (+3 similar: 1, 2)\nend";
+        let keys = errors(text);
+        assert_eq!(keys.len(), 4);
+        assert!(keys[0].ends_with("Line 9"));
+        let keys = keys.iter().map(|error| error_key(error));
+        let shop = || Some("Shop:12: no pet 0".to_owned());
+        assert_eq!(
+            keys.collect::<Vec<_>>(),
+            [shop(), Some("a.luau:3: no".into()), None, shop()]
+        );
+        assert_eq!(facts(&words("l x"), text), "3\nend");
     }
 
     #[test]
@@ -750,8 +819,8 @@ mod tests {
             ),
             (
                 "play -s --until X",
-                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console: empty\nclient console:\n[error] no",
-                "{\"until\":\"true\"}\nclient console:\n[error] no",
+                "{\"clients\":1,\"launchNonce\":\"play-1\",\"ok\":true,\"until\":\"true\",\"untilSeconds\":0.5}\nserver console:\n[error] no\n  at Shop:3\nclient console:\n[print] hi\n[player] Ann died",
+                "{\"until\":\"true\"}\nclient console:\n[print] hi",
             ),
             (
                 "ui -p 1",

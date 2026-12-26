@@ -36,6 +36,20 @@ local CONTENTS = {
 	Beam = { "Texture" },
 	Trail = { "Texture" },
 }
+-- What of Lighting a game fades. Its clock always runs, so it counts only
+-- where a night falls within some seconds.
+local LIGHT = {
+	Ambient = true,
+	OutdoorAmbient = true,
+	Brightness = true,
+	ExposureCompensation = true,
+	EnvironmentDiffuseScale = true,
+	EnvironmentSpecularScale = true,
+	FogColor = true,
+	FogEnd = true,
+	FogStart = true,
+}
+local HOURS_A_SECOND = 0.2
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
 
@@ -1733,6 +1747,58 @@ function BridgeLooks.create(context)
 		return withSquares(linesFor(things, onlySpawn()), emittersIn(things), 1)
 	end
 
+	-- What of the light changed last, each with the two last moments.
+	local fades = {}
+	function api.watchLight()
+		local Lighting = game:GetService("Lighting")
+		local hour, hourAt = Lighting.ClockTime, os.clock()
+		local function note(name)
+			local fade, now = fades[name], os.clock()
+			fades[name] = { at = now, before = if fade then fade.at else 0 }
+		end
+		Lighting.Changed:Connect(function(property)
+			if LIGHT[property] then
+				note(property)
+			elseif property == "ClockTime" then
+				local now = os.clock()
+				if math.abs(Lighting.ClockTime - hour) > HOURS_A_SECOND * math.max(now - hourAt, 0.001) then
+					note(property)
+				end
+				hour, hourAt = Lighting.ClockTime, now
+			end
+		end)
+		local function follow(effect)
+			effect.Changed:Connect(function(property)
+				note(`{effect.Name}.{property}`)
+			end)
+		end
+		Lighting.ChildAdded:Connect(follow)
+		for _, effect in Lighting:GetChildren() do
+			follow(effect)
+		end
+	end
+
+	-- What makes a picture of a running game show something else than it seems.
+	local function sayView(lines)
+		local names, now = {}, os.clock()
+		for name, fade in fades do
+			if now - fade.at < 0.15 and fade.at - fade.before < 0.2 then
+				table.insert(names, name)
+			end
+		end
+		if #names > 0 then
+			table.sort(names)
+			table.insert(lines, { w = 87, t = `the light: {table.concat(names, ", ")} still changing, so take the picture again once it has settled` })
+		end
+		local eye = workspace.CurrentCamera.CFrame.Position
+		for _, part in workspace:GetPartBoundsInRadius(eye, 0.05) do
+			if part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.5 and part.LocalTransparencyModifier < 0.5 then
+				table.insert(lines, { w = 89, t = `the camera: it is inside {context.pathOf(part)}` })
+				break
+			end
+		end
+	end
+
 	-- Both halves for a picture that was just taken, with the size of the screen
 	-- in the units a click takes. A fault in the looking never fails a picture.
 	function api.looks(params)
@@ -1757,6 +1823,9 @@ function BridgeLooks.create(context)
 			end)
 			begin()
 			if ok then
+				if params.target == nil and RunService:IsRunning() and RunService:IsClient() then
+					sayView(lines)
+				end
 				result.world, result.looked = lines, rest
 			else
 				result.problem = tostring(lines)

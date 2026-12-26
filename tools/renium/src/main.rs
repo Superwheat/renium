@@ -1134,6 +1134,7 @@ fn run_cli_from_args(
     let dispatched = app::profile::span("command");
     let running = context::run_as(running);
     let result = cli::dispatch::dispatch(cli.command, project.as_deref());
+    daemon::tell_last();
     drop(running);
     drop(dispatched);
     match session {
