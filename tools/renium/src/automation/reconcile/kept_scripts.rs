@@ -2,8 +2,10 @@
 //! there: Git can bring a store back from before they were synced. A script
 //! goes with its file, so a push and a merge read the store with them.
 
+use super::lost_stores::gone_with_stores;
 use super::merge::source_paths_by_settings_index;
 use super::*;
+use crate::snapshot::export::is_store_path;
 
 /// The scripts `change` would remove whose files are there, by their rows in
 /// `previous`.
@@ -62,6 +64,42 @@ pub(super) fn with_kept_scripts(
     Ok(whole)
 }
 
+/// The last sync with the scripts whose files it had and the files lack in its
+/// stores, as Studio holds them: one that a push made has no instance in the
+/// files' store until a pull. `None` where its stores have them all.
+pub(super) fn with_synced_scripts(sides: &SnapshotSides<'_>) -> Result<Option<ProjectSnapshot>> {
+    let Some(last) = sides.baseline else {
+        return Ok(None);
+    };
+    let is_gone = |path: &Path| {
+        let holds = |side: &ProjectSnapshot| side.entries.contains_key(path);
+        is_source_path(path) && holds(last) && !holds(sides.editor) && holds(sides.studio)
+    };
+    let gone = last.entries.keys().filter(|path| is_gone(path));
+    let gone = gone.collect::<Vec<_>>();
+    let stores = (last.entries.iter()).filter(|(path, _)| !gone.is_empty() && is_store_path(path));
+    let mut prepared = HashMap::new();
+    for (store, held) in stores {
+        let of_it = std::slice::from_ref(store);
+        let mut gone = gone_with_stores(of_it, gone.iter().copied(), &|_| false).peekable();
+        let studio = sides.aligned.unwrap_or(sides.studio).entries.get(store);
+        let Some(studio) = studio.filter(|_| gone.peek().is_some()) else {
+            continue;
+        };
+        let named = script_paths_by_settings_id(&last.entries, store)?;
+        let named = named.values().collect::<HashSet<_>>();
+        if gone.all(|path| named.contains(path)) {
+            continue;
+        }
+        let current = settings_document(Some(held))?;
+        let mut previous = settings_document(Some(studio))?;
+        align_settings_ids_to_reference(&current, &mut previous);
+        let change = PreparedEditorSettingsChange { previous, current };
+        prepared.insert(store.clone(), change);
+    }
+    with_kept_scripts(last, &prepared, &is_gone)
+}
+
 /// Adds the instance `from` has at `row`, below what holds it there.
 pub(super) fn give_instance(
     store: &mut SettingsBytecode,
@@ -100,6 +138,10 @@ mod tests {
         const STORE: &str = "src/ReplicatedStorage/__roblox_sync_settings.renium";
         const NESTED: &str = "src/ReplicatedStorage/Folder/Nested.luau";
         const PLAIN: &str = "src/ReplicatedStorage/Plain.luau";
+        let root = crate::tests::support::project_dir("kept-scripts");
+        let _cleanup = OnDrop::new(|| _ = fs::remove_dir_all(&root));
+        let file = root.join("renium.project.jsonc");
+        let _selection = crate::app::context::select_automation_for_thread(None, file, None);
         let project = |rows: &[&str], files: &[&str]| -> Result<ProjectSnapshot> {
             let instance = |(id, class, parent): (&str, &str, Option<usize>)| {
                 SettingsBytecodeInstance::new(id.into(), id.into(), class.into(), parent)
@@ -125,16 +167,25 @@ mod tests {
         };
         let rows = ["ReplicatedStorage", "Folder", "Nested", "Plain"];
         let synced = project(&rows, &[NESTED, PLAIN])?;
-        for (held, files, removed) in [
+        let cases = [
             (&rows[..1], &[NESTED, PLAIN][..], &[][..]),
             (&rows[..2], &[NESTED, PLAIN], &[]),
             (&rows[..3], &[NESTED, PLAIN], &[]),
             (&rows[..1], &[PLAIN], &[NESTED, STORE]),
+            (&rows[..1], &[NESTED], &[PLAIN, STORE]),
             (&rows[..1], &[], &[NESTED, PLAIN, STORE]),
-        ] {
+        ];
+        // A push made them, and no pull gave their instances to the store.
+        for ((held, files, removed), pulled) in
+            (cases.into_iter()).flat_map(|case| [(case, true), (case, false)])
+        {
             let editor = project(held, files)?;
+            let last = match pulled {
+                true => synced.clone(),
+                false => project(held, &[NESTED, PLAIN])?,
+            };
             let (merged, conflicts, changes) = merge_snapshots_with_changes(
-                Some(&synced),
+                Some(&last),
                 &editor,
                 &synced,
                 ConflictPreference::None,
@@ -144,12 +195,13 @@ mod tests {
             let kept = |file: &&str| merged.entries.contains_key(Path::new(file));
             assert_eq!(
                 [NESTED, PLAIN].into_iter().filter(kept).collect::<Vec<_>>(),
-                files
+                files,
+                "{held:?} {pulled}"
             );
             let mut sent = changes.studio.into_iter().collect::<Vec<_>>();
             sent.sort_by_key(|path| (path == Path::new(STORE), path.clone()));
             let removed = removed.iter().map(PathBuf::from).collect::<Vec<_>>();
-            assert_eq!(sent, removed, "{held:?} {files:?}");
+            assert_eq!(sent, removed, "{held:?} {files:?} {pulled}");
         }
         Ok(())
     }
