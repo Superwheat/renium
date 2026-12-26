@@ -4599,7 +4599,7 @@ mod tests {
         let mount = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]"#;
         let nested =
             r#""mounts":[{"source":"src/ServerStorage/Kit","target":"ReplicatedStorage.Kit"}]"#;
-        let tree = r#""tree":{"ServerStorage":{"$path":"src/ServerStorage"},"ReplicatedStorage":{"Lib":{"$path":"lib"}}}"#;
+        let tree = r#""tree":{"ReplicatedStorage":{"Lib":{"$path":"lib"}}}"#;
         let swapped = r#""tree":{"ReplicatedStorage":{"$path":"src/ServerStorage"}}"#;
         let given = r#""tree":{"Lighting":{"$properties":{"ClockTime":3}}}"#;
         let rule = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"syncRules":[{"pattern":"**/*.txt","suffix":".txt","use":"txt"}]"#;

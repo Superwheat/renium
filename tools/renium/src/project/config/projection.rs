@@ -190,13 +190,10 @@ pub(crate) fn services_of_more_files(
             more.extend(service_of_root_file(loaded, &entry?.path())?);
         }
     }
-    let mut mapping = loaded.clone();
-    let tree = &mut mapping.project.tree;
-    tree.retain(|service, node| node_requires_stage(loaded, service, node));
-    let mapped = projection_source_owner_paths(&mapping);
+    let mapped = projection_source_owner_paths(loaded);
     for service in services {
         let folder = source_root.join(service);
-        if maps_into_service(&mapping, service)
+        if maps_into_service(loaded, service)
             || (mapped.iter()).any(|path| path.starts_with(&folder) || folder.starts_with(path))
             || contains_metadata_sidecars(&folder)?
             || source_files_require_stage(loaded, &source_root, &folder)?
@@ -209,16 +206,12 @@ pub(crate) fn services_of_more_files(
 }
 
 pub(super) fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
-    let mut tree = loaded.project.tree.iter();
-    tree.any(|(service, node)| node_requires_stage(loaded, service, node))
-}
-
-fn node_requires_stage(loaded: &LoadedProject, service: &str, node: &ProjectNode) -> bool {
-    let direct_source = loaded.root.join(&loaded.project.source_root).join(service);
-    node.path
-        .as_deref()
-        .is_some_and(|path| absolute_path(&loaded.root.join(path)) != absolute_path(&direct_source))
-        || node_declares_more_than_a_path(node)
+    loaded.project.tree.iter().any(|(service, node)| {
+        let direct_source = loaded.root.join(&loaded.project.source_root).join(service);
+        node.path.as_deref().is_some_and(|path| {
+            absolute_path(&loaded.root.join(path)) != absolute_path(&direct_source)
+        }) || node_declares_more_than_a_path(node)
+    })
 }
 
 fn source_files_require_stage(
