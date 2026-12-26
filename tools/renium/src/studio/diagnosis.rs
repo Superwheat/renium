@@ -460,6 +460,10 @@ pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
     studio_log_startup(pid, started_unix).is_some_and(|text| signed_out_in_log(&text))
 }
 
+pub(crate) fn studio_process_signed_out(pid: u32) -> bool {
+    studio_signed_out(pid, studio_process_started_unix(pid))
+}
+
 /// Whether a Studio that has just started has yet to log in.
 #[cfg(target_os = "linux")]
 pub(crate) fn is_logging_in(pid: u32) -> bool {

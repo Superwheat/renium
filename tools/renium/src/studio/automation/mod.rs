@@ -4953,7 +4953,16 @@ impl LaunchWatch {
                 test_processes::end_with_its_edit(test.pid);
             }
         }
-        lost_window(&self.windows, &table, edit)
+        lost_window(&self.windows, &table, edit)?;
+        // All windows of a test use one sign-in, so any of them tells. The Edit
+        // window works on with the one it began with.
+        let window = self.windows.keys().next();
+        if window.is_some_and(|pid| crate::studio::diagnosis::studio_process_signed_out(*pid)) {
+            bail!(
+                "Studio is signed out: the windows of the test showed the Roblox sign-in instead of the place. Save and reopen Studio with `rbx ro`, sign in there, then run the command again."
+            );
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
