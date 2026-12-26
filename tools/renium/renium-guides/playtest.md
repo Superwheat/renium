@@ -118,13 +118,12 @@ All four run on the server, and `verify` must return true. `test` runs teardown 
 Give steps that prove something a name, and run it after every later change:
 
 ```json
-{"steps":[["play","-s"],["inp","-p","1","click","Main.HUD.Shop","--read","Main.Shop"],["play","-x"]],"keep":"shop: the button opens the shop"}
-{"steps":[["ps"],["do","shop"]]}
+{"run":"play -s\ninp -p 1 click Main.HUD.Shop --read Main.Shop\nplay -x","keep":"shop: the button opens the shop"}
 ```
 
 ```powershell
 rbx do                                       # list the kept checks
-rbx do shop trade                            # one after the other, each in its own session
+rbx do shop trade                            # one after the other, each in its own session; what you changed goes first with rbx ps
 rbx do shop --accept                         # what it answers now is right
 rbx do --keep 'buy item=Dog price=50: buying takes the price'   # stdin: a command per line, with {item} and {price} in it
 rbx do buy item=Cat price=80                 # with other values

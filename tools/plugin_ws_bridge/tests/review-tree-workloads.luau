@@ -213,6 +213,39 @@ for _, order in { { gone, new, inNew }, { new, inNew, gone } } do
 	)
 end
 
+-- What comes in a new one is told by its number, and only what waits for approval is counted.
+local map, code = group("Folder", { "Map" }, added), group("Folder", { "Code" }, added)
+map.inside, map.counted, code.inside, code.counted = 9, 7, 4, 0
+for threshold, expected in { [0] = "15|15|+ Workspace.Code Folder with 4 inside\n+ Workspace.Map Folder with 9 inside", [6] = "7|7|+ Workspace.Map Folder with 9 inside" } do
+	held = ui.requestEditorPushReview({ changeCount = 15, changesThreshold = threshold, rows = { map, code }, report = true }, {}, helpers)
+	local told = `{held.effectiveCount}|{held.instanceCount}|{table.concat(held.lines, "\n")}`
+	assert(told == expected, told)
+end
+assert(not ui.requestEditorPushReview({ changeCount = 15, changesThreshold = 7, rows = { map, code }, report = true }, {}, helpers).required)
+local unlisted = { rows = 3, changes = 9, counted = 5, scriptRows = 2, scriptChanges = 4 }
+for threshold, expected in { [0] = "28|28|5", [6] = "12|12|3" } do
+	held = ui.requestEditorPushReview(
+		{ changeCount = 28, changesThreshold = threshold, rows = { map, code }, unlisted = unlisted, report = true },
+		{},
+		helpers
+	)
+	local told = `{held.effectiveCount}|{held.instanceCount}|{held.moreLines}`
+	assert(told == expected, told)
+end
+
+-- Names stand by their letters and then by the number they end with.
+local names = { "Q", "P1x", "P10", "p2", "P1", "a" }
+local mixed = {}
+for index, name in names do
+	mixed[index] = group("Part", { name }, added)
+	mixed[index].recreate = true
+end
+held = ui.requestEditorPushReview({ changeCount = 6, changesThreshold = 0, rows = mixed, report = true }, {}, helpers)
+assert(
+	table.concat(held.lines, " ") == "+ Workspace.a Part + Workspace.P1 Part + Workspace.p2 Part + Workspace.P10 Part + Workspace.P1x Part + Workspace.Q Part",
+	table.concat(held.lines, " ")
+)
+
 print("review tree workloads passed")
 
 -- New and edited scripts and the folders around them need no approval; what else a row holds does.

@@ -3603,6 +3603,7 @@ function BridgePluginRuntime.start(context)
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
 			manyAtOnce = true,
+			countsCreated = true,
 		}
 	end
 
@@ -4488,6 +4489,7 @@ function BridgePluginRuntime.start(context)
 			changeCount = changeCount,
 			changesThreshold = changesThreshold,
 			report = p.report == true,
+			unlisted = p.unlisted,
 			rowCount = rowCount,
 			totalChunks = totalChunks,
 			chunks = table.create(totalChunks),
@@ -4545,6 +4547,7 @@ function BridgePluginRuntime.start(context)
 				changeCount = upload.changeCount,
 				changesThreshold = upload.changesThreshold,
 				report = upload.report,
+				unlisted = upload.unlisted,
 				rows = rows,
 			},
 			Config.getBridgeSettings(),

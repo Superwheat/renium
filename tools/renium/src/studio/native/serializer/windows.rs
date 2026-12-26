@@ -1367,8 +1367,9 @@ fn active_data_model_for_path(
         return Ok(data_model);
     }
     // Whoever asks meanwhile gets what this search finds.
-    static SEARCH: Mutex<()> = Mutex::new(());
-    let _searching = SEARCH.lock_recover();
+    static SEARCHES: Mutex<BTreeMap<u32, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let search = Arc::clone(SEARCHES.lock_recover().entry(pid).or_default());
+    let _searching = search.lock_recover();
     memory.look_again();
     if let Some(data_model) = known() {
         return Ok(data_model);

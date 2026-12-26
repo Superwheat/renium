@@ -1525,8 +1525,8 @@ fn the_project_map_lists_the_scripts_again_only_after_a_folder_changed() {
         map()
     };
     fs::write(folder.join("First.luau"), "return 1\n").unwrap();
-    assert!(map().contains("First.luau"));
-    assert!(settled().contains("First.luau"));
+    assert!(map().contains("Er: First\n"));
+    assert!(settled().contains("Er: First\n"));
     let mut cache = serde_json::from_slice::<Value>(&fs::read(&cache_path).unwrap()).unwrap();
     let places = cache["scripts"].as_object_mut().unwrap().values_mut();
     for place in places {
@@ -1536,19 +1536,16 @@ fn the_project_map_lists_the_scripts_again_only_after_a_folder_changed() {
     assert!(map().contains("- kept lines"));
     fs::write(folder.join("Second.luau"), "return 2\n").unwrap();
     let after = map();
-    assert!(
-        after.contains("First.luau") && after.contains("Second.luau"),
-        "{after}"
-    );
+    assert!(after.contains("Er: First, Second\n"), "{after}");
     settled();
     fs::rename(folder.join("Second.luau"), folder.join("Third.luau")).unwrap();
     let after = settled();
     assert!(
-        after.contains("Third.luau") && !after.contains("Second.luau"),
+        after.contains("Third") && !after.contains("Second"),
         "{after}"
     );
     fs::remove_dir_all(&folder).unwrap();
-    assert!(!map().contains("First.luau"));
+    assert!(!map().contains("Er: First"));
 }
 
 #[test]
@@ -1575,8 +1572,12 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     let ignored = fs::read_to_string(map_path.with_file_name(".gitignore")).unwrap();
     assert_eq!(ignored.trim(), "map.md");
     let first = map();
-    for service in ["Workspace", "ReplicatedStorage", "ServerScriptService"] {
-        assert!(first.contains(&format!("- **{service}** (")), "{first}");
+    for line in [
+        "\nWorkspace (",
+        "\nReplicatedStorage (",
+        "\nEmpty: ServerScriptService\n",
+    ] {
+        assert!(first.contains(line), "{first}");
     }
     assert!(first.contains("StarterGui"), "{first}");
     assert!(!first.contains("MapProbe"), "{first}");
@@ -1607,10 +1608,10 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
         cache["stores"][key]["settled"].clone()
     };
 
-    let kept_line = "- **ReplicatedStorage** kept line";
+    let kept_line = "ReplicatedStorage kept line";
     stamp_store(60);
     refresh();
-    assert_eq!(replace_cached("instances", kept_line), json!(false));
+    assert_eq!(replace_cached("line", kept_line), json!(false));
     refresh();
     assert!(map().contains("kept line"), "{}", map());
     assert_eq!(replace_cached("digest", "of other contents"), json!(false));
@@ -1619,7 +1620,7 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
 
     stamp_store(-1);
     refresh();
-    assert_eq!(replace_cached("instances", kept_line), json!(true));
+    assert_eq!(replace_cached("line", kept_line), json!(true));
     refresh();
     assert!(map().contains("kept line"), "{}", map());
 
@@ -1698,16 +1699,24 @@ fn the_project_map_names_every_script_file_at_any_depth() {
     write_script(&fx.root, "src/Workspace/Coins/Coin_4/Glow.server.luau");
 
     let map = project_map(&fx.root);
+    let expected = "
+src
+ ReplicatedStorage/Shared: Config
+ ServerStorage/Tools: Unpushed
+ StarterPlayer/Scripts
+  Boot: init.client
+  Client: Hud.client
+   Menus/Shop: Tabs, init.client
+ Workspace: Spawner.server
+  Coins
+   Coin x3: Spin.server
+   Coin_4: Glow.server
+  Lobby: Helper.client
+";
+    assert!(map.contains(expected), "{map}");
     for line in [
-        "- src/ReplicatedStorage/Shared: Config.luau",
-        "- src/ServerStorage/Tools: Unpushed.luau",
-        "- src/StarterPlayer/Scripts/Boot: init.client.luau",
-        "- src/StarterPlayer/Scripts/Client: Hud.client.luau",
-        "- src/StarterPlayer/Scripts/Client/Menus/Shop: Tabs.luau, init.client.luau",
-        "- src/Workspace/Coins/Coin x3: Spin.server.luau",
-        "- src/Workspace/Coins/Coin_4: Glow.server.luau",
-        "- **ReplicatedStorage** (3 instances): Shared Folder{+1}, Link ObjectValue",
-        "- **StarterPlayer** (8 instances): Scripts StarterPlayerScripts{Client Folder{+2}, Boot LocalScript{+1}}",
+        "ReplicatedStorage (3): Shared Folder{+1}, Link ObjectValue",
+        "StarterPlayer (8): Scripts StarterPlayerScripts{Client Folder{+2}, Boot LocalScript{+1}}",
     ] {
         assert!(map.lines().any(|found| found == line), "{line}\n\n{map}");
     }
@@ -1738,7 +1747,7 @@ fn the_project_map_cuts_other_instances_before_scripts_and_counts_the_scripts_it
     }
     let workspace_line = |map: &str| {
         map.lines()
-            .find(|line| line.starts_with("- **Workspace**"))
+            .find(|line| line.starts_with("Workspace ("))
             .unwrap()
             .to_string()
     };
@@ -1746,7 +1755,7 @@ fn the_project_map_cuts_other_instances_before_scripts_and_counts_the_scripts_it
     let line = workspace_line(&map);
     assert!((3_000..=4_000).contains(&line.len()), "{}", line.len());
     assert!(line.ends_with(" Model, ..."), "{line}");
-    assert!(map.contains("Round299.luau"), "{map}");
+    assert!(map.contains("Round299"), "{map}");
 
     for index in 0..400 {
         write_script(
@@ -1755,14 +1764,16 @@ fn the_project_map_cuts_other_instances_before_scripts_and_counts_the_scripts_it
         );
     }
     let map = project_map(&fx.root);
-    assert!(map.len() < 18_000, "{}", map.len());
+    assert!(map.len() < 11_500, "{}", map.len());
     for index in 0..300 {
-        assert!(map.contains(&format!("Round{index}.luau")), "{map}");
+        assert!(map.contains(&format!("Round{index}")), "{map}");
     }
     assert!(workspace_line(&map).len() < 100, "{map}");
     let scripts = map
         .lines()
-        .filter_map(|line| line.strip_prefix("- src/")?.split_once(": "))
+        .skip_while(|line| *line != "src")
+        .take_while(|line| line.starts_with(['s', ' ']))
+        .filter_map(|line| line.split_once(": "))
         .flat_map(|(_, files)| files.split(", "))
         .map(|file| {
             file.strip_prefix('+')
@@ -1797,11 +1808,11 @@ fn the_project_map_of_an_experience_lists_the_scripts_of_each_place() {
     let (arena, lobby) = map.split_once("## lobby (places/lobby)").expect(&map);
     assert!(arena.contains("## arena (places/arena)"), "{map}");
     assert!(
-        arena.contains("- scripts/ServerScriptService: arena.luau\n"),
+        arena.contains("\nscripts/ServerScriptService: arena\n"),
         "{map}"
     );
     assert!(
-        lobby.contains("- scripts/ServerScriptService: lobby.luau\n"),
+        lobby.contains("\nscripts/ServerScriptService: lobby\n"),
         "{map}"
     );
 }
@@ -1845,7 +1856,7 @@ fn the_project_map_says_what_place_it_is_and_where_its_ground_and_spawns_are() {
     };
     fx.write_store("Workspace", &workspace(512));
     let ground = "baseplate 512,20,512 at 0,-10,0; spawn Lobby.Pad 12,1,12 at 0,.5,30\n";
-    assert!(project_map(&fx.root).contains(&format!("- **Place**: {ground}")));
+    assert!(project_map(&fx.root).contains(&format!("Place: {ground}")));
 
     let mut client = json!({
         "placeName": "Start.rbxl", "placeId": 20, "gameId": 10,
@@ -1855,7 +1866,7 @@ fn the_project_map_says_what_place_it_is_and_where_its_ground_and_spawns_are() {
     let map = project_map(&fx.root);
     assert!(
         map.contains(&format!(
-            "- **Place**: Start.rbxl, a local file with place 20 of universe 10; streaming on; max players 8; {ground}"
+            "Place: Start.rbxl, a local file with place 20 of universe 10; streaming on; max players 8; {ground}"
         )),
         "{map}"
     );
@@ -1870,7 +1881,7 @@ fn the_project_map_says_what_place_it_is_and_where_its_ground_and_spawns_are() {
     );
     assert!(map.contains("baseplate 64,20,64"), "{map}");
     assert!(
-        map.contains("- **Start condition** (RENIUM/start.luau): every start and test waits for `workspace.Ready`\n"),
+        map.contains("Start condition (RENIUM/start.luau): every start and test waits for `workspace.Ready`\n"),
         "{map}"
     );
 }

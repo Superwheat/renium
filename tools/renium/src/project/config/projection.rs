@@ -196,13 +196,17 @@ pub(crate) struct OwnFiles {
     nodes: BTreeMap<String, Vec<(Vec<String>, ProjectNode)>>,
     /// The project maps the folder of all services.
     none: bool,
+    /// The project says of whole classes or names that they do not sync.
+    filtered: bool,
 }
 
 impl OwnFiles {
     pub(crate) fn of(loaded: &LoadedProject) -> Result<Self> {
         let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
+        let ignores_unknown = loaded.project.root.ignore_unknown_instances == Some(true);
         let mut own = Self {
             none: false,
+            filtered: ignores_unknown || !loaded.project.filters.is_empty(),
             mapped: BTreeSet::new(),
             nodes: BTreeMap::new(),
             source_root,
@@ -288,13 +292,14 @@ impl OwnFiles {
     }
 
     pub(crate) fn hold(&self, service: &str) -> bool {
-        !self.none && !self.mapped.contains(service)
+        let filtered = self.filtered && !self.mapped.is_empty();
+        !self.none && !filtered && !self.mapped.contains(service)
     }
 
     /// The nodes of the tree that fill a service beside its own folder and
     /// store, unless anything else does.
     pub(crate) fn nodes_in(&self, service: &str) -> Option<&[(Vec<String>, ProjectNode)]> {
-        let nodes = self.nodes.get(service).filter(|_| !self.none)?;
+        let nodes = self.nodes.get(service).filter(|_| !self.none && !self.filtered)?;
         Some(nodes)
     }
 }

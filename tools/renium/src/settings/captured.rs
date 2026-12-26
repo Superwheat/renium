@@ -1,5 +1,7 @@
 use super::*;
-use crate::settings::equivalence::{CanonicalizeCache, DigestSink, SettingsAlignment};
+use crate::settings::equivalence::{
+    CanonicalizeCache, DigestSink, SettingsAlignment, ids_of_added,
+};
 use crate::snapshot::types::NativeSettingsProperty;
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, Hasher};
@@ -358,6 +360,11 @@ fn told_alone_with_reference(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Option<(Moved, Vec<String>)> {
+    use crate::settings::equivalence::{
+        keep_reference_viewport_camera, reference_viewport_camera, settings_ids_told_alone,
+        settings_topology_matches,
+    };
+
     let mut observed = skeleton(state, records, lookup).ok()?;
     for (index, instance) in observed.instances.iter_mut().enumerate() {
         if !instance.properties.contains_key(UNIQUE_ID)
@@ -368,8 +375,14 @@ fn told_alone_with_reference(
                 .insert(UNIQUE_ID.into(), json!({"_type": "UniqueId", "value": id}));
         }
     }
-    let (ids, in_store) =
-        crate::settings::equivalence::settings_ids_told_alone(reference, &observed)?;
+    // Over the same instances in one order the alignment puts the stored
+    // viewport camera back, its UniqueId with it, before it matches any.
+    if settings_topology_matches(reference, &observed)
+        && let Some(camera) = reference_viewport_camera(reference)
+    {
+        keep_reference_viewport_camera(&camera, &mut observed);
+    }
+    let (ids, in_store) = settings_ids_told_alone(reference, &observed)?;
     let mut in_state = vec![None; reference.instances.len()];
     for (index, stored) in in_store.into_iter().enumerate() {
         if let Some(stored) = stored {
@@ -1270,24 +1283,22 @@ impl Moved {
     }
 
     /// The ids the state's instances are written under: each the id its
-    /// stored instance has, and an instance the store does not hold yet its
-    /// own, unless the store or an earlier new instance holds that one.
+    /// stored instance has, and an instance the store does not hold yet one
+    /// `ids_of_added` gives.
     fn written_ids(&self, own: &[String], stored: &[String]) -> Vec<String> {
-        let reserved = stored.iter().map(String::as_str).collect::<AHashSet<_>>();
-        let mut used = AHashSet::new();
-        let mut generated = 0_usize;
-        own.iter()
-            .enumerate()
-            .map(|(index, id)| match self.in_store(index) {
+        let all = own.iter().map(String::as_str);
+        let mut added = ids_of_added(
+            &stored.iter().map(String::as_str).collect(),
+            all.clone(),
+            (all.enumerate())
+                .filter(|(index, _)| self.in_store(*index).is_none())
+                .map(|(_, id)| id),
+        )
+        .into_iter();
+        (0..own.len())
+            .map(|index| match self.in_store(index) {
                 Some(stored_index) => stored[stored_index].clone(),
-                None if !reserved.contains(id.as_str()) && used.insert(id.clone()) => id.clone(),
-                None => loop {
-                    let candidate = format!("reconcile:{generated:x}");
-                    generated += 1;
-                    if !reserved.contains(candidate.as_str()) && used.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                },
+                None => added.next().unwrap_or_default(),
             })
             .collect()
     }
@@ -2272,7 +2283,6 @@ fn changed_rows<'a>(
     use crate::settings::bytecode::property_edit::RowBatches;
     use crate::settings::equivalence::{
         instance_lacks_enum_types, pulled_instance_values_unchanged,
-        reconciliation_value_contains_reference as holds_reference,
     };
 
     crate::app::output::log_global(
@@ -2392,13 +2402,6 @@ fn changed_rows<'a>(
         }
     }
     let root_service = lookup.root_service.as_deref();
-    let holds_a_reference = |instance: &SettingsBytecodeInstance| {
-        instance
-            .properties
-            .values()
-            .chain(instance.attributes.values())
-            .any(holds_reference)
-    };
     let long_hashes = read.as_mut().and_then(|r| r.long_hashes.take());
     let exact_row_match = read.as_mut().and_then(|r| r.exact_row_match.take());
     let block_pool_entries = read
@@ -2582,23 +2585,23 @@ fn changed_rows<'a>(
     let renamed = read.as_ref().is_some_and(|read| read.renamed)
         || changed_pairs().any(|pair| !pair.same_unique_id);
     let stored_at = stored_at_index;
-    let camera_holds_a_reference = camera_pair
-        .as_ref()
-        .is_some_and(|(stored, _)| holds_a_reference(stored));
+    let camera_names_a_place = camera_pair.as_ref().is_some_and(|(stored, _)| {
+        let values = stored.properties.values().chain(stored.attributes.values());
+        !positions_named(values).is_empty()
+    });
     let kept = if paired {
         // Each instance is the stored one the alignment itself takes it
         // for. The stored camera goes back as the store holds it, which a
         // reference by position does not survive.
-        !camera_holds_a_reference
+        !camera_names_a_place
     } else if moved.is_some() {
         // A state with one run of instances more or less than the store: the
         // alignment takes every instance beside the run for the stored one
         // where each holds the stored values as a pull counts them, the
         // viewport camera too. Where one does not, it matches each instance
         // by what tells it alone, and gives a new one the id it came with.
-        // Nothing may say an instance is another stored one, and the stored
-        // camera goes back as the store holds it, which a reference by
-        // position does not survive.
+        // The stored camera goes back as the store holds it, which a
+        // reference by position does not survive.
         let camera_alike = match &camera_pair {
             Some((stored, captured)) => {
                 match pulled_instance_values_unchanged(stored, captured, root_service)? {
@@ -2608,11 +2611,33 @@ fn changed_rows<'a>(
             }
             None => true,
         };
-        !camera_holds_a_reference
+        // Whether an instance has a namesake in the copy with more of them.
+        let more_in_state = records.len() > ids.len();
+        let namesakes = std::cell::LazyCell::new(|| {
+            if more_in_state {
+                return Some(sibling_namesakes(records.len(), |row| {
+                    let row = &records[row];
+                    (row.parent_index, row.name, row.class_name)
+                }));
+            }
+            let stored = SettingsBytecode::held_structure(file).ok()?;
+            Some(sibling_namesakes(ids.len(), |row| {
+                let row = &stored.instances[row];
+                (row.parent_index, &row.name, &row.class_name)
+            }))
+        });
+        let has_namesake = |index: usize, stored: usize| {
+            let row = if more_in_state { index } else { stored };
+            (namesakes.as_ref()).is_none_or(|namesakes| namesakes[row])
+        };
+        let camera = now.viewport_camera;
+        let matched_alone = |read: &ReadStore<'_>| {
+            places.matched_alone(&ids, read, camera, stored_at, has_namesake)
+        };
+        !camera_names_a_place
             && read.as_ref().is_some_and(|read| {
                 places.stored_identities_stand(&ids, read, stored_at)
-                    && (camera_alike && same_values.iter().all(|same| *same)
-                        || places.matched_alone(&ids, read, now.viewport_camera, stored_at))
+                    && (camera_alike && same_values.iter().all(|same| *same) || matched_alone(read))
             })
     } else if own_ids {
         // An instance that took another UniqueId under its id became another
@@ -2654,25 +2679,25 @@ fn changed_rows<'a>(
     // The alignment puts the stored camera back before it compares anything
     // where the state's camera carries the stored one's id. Under another id
     // it knows the camera only once it matched the instances, and puts a
-    // stored camera that holds a reference back in another form than it
-    // compares: that one it decides.
+    // stored camera that names an instance by its place back in another form
+    // than it compares: that one it decides.
     let camera_by_id = now
         .viewport_camera
         .is_none_or(|camera| places.ids[camera] == written_ids[camera]);
     if !camera_by_id
-        && camera_holds_a_reference
+        && camera_names_a_place
         && let Some((stored, captured)) = &camera_pair
         && (!crate::settings::held::same_properties(&stored.properties, &captured.properties)
             || stored.attributes != captured.attributes)
     {
-        return whole("the stored viewport camera holds a reference and differs");
+        return whole("the stored viewport camera names an instance by its place and differs");
     }
     // The alignment first compares the instances at their places as they
     // hold their values; where that fails, it matches them and compares
     // what they hold under the names their properties go by today. A store
     // that says the same either way stays, with two limits. A stored camera
-    // that holds a reference never compares alike the second way, so such a
-    // store is written. And under other ids than the state's the first
+    // that names an instance by its place never compares alike the second way,
+    // so such a store is written. And under other ids than the state's the first
     // comparison is not the comparison of instance with instance made here,
     // so only the second counts. One with other instances is written.
     let same_as_held = same_values.iter().all(|same| *same);
@@ -2683,7 +2708,7 @@ fn changed_rows<'a>(
         && ids.len() == records.len()
         && (0..records.len()).all(|index| stored_at(index).is_some());
     if (moved.is_none() || all_paired) && !renamed {
-        let same_as_named = same_under_todays_names && !camera_holds_a_reference;
+        let same_as_named = same_under_todays_names && !camera_names_a_place;
         if same_as_named || !paired && own_ids && same_as_held {
             return Ok(Some(SettingsAlignment::Equivalent));
         }
@@ -2860,25 +2885,37 @@ impl Places {
     /// Whether the alignment, matching instance by instance, takes each for
     /// the stored one `stored_at` gives: the viewport camera, a sole root, an
     /// instance whose own UniqueId is the stored one's and no other stored
-    /// instance's, and any instance the store holds under an id that is not
-    /// Studio's, which it is matched by once it carries that id.
+    /// instance's, one that comes with the stored one's id where Studio did
+    /// not give that, and one that has no namesake. No instance may come with
+    /// such an id of another stored one.
     fn matched_alone(
         &self,
         stored_ids: &[String],
         read: &ReadStore,
         viewport_camera: Option<usize>,
         stored_at: impl Fn(usize) -> Option<usize>,
+        has_namesake: impl Fn(usize, usize) -> bool,
     ) -> bool {
         let stored_places = unique_id_places(&read.unique_ids);
-        (0..self.ids.len()).all(|index| {
-            let Some(stored) = stored_at(index) else {
+        let known = std::cell::LazyCell::new(|| stored_ids.iter().collect::<AHashSet<_>>());
+        self.ids.iter().enumerate().all(|(index, id)| {
+            let stored = stored_at(index);
+            if !id.starts_with("debug:") {
+                if stored.is_some_and(|stored| stored_ids[stored] == *id) {
+                    return true;
+                }
+                if known.contains(id) {
+                    return false;
+                }
+            }
+            let Some(stored) = stored else {
                 return true;
             };
             viewport_camera == Some(index)
                 || self.sole_root == Some(index)
-                || !stored_ids[stored].starts_with("debug:")
                 || self.told_alone[index]
                     && stored_places.get(&read.captured_unique_ids[index]) == Some(&Some(stored))
+                || !has_namesake(index, stored)
         })
     }
 
@@ -2932,20 +2969,31 @@ fn unique_id_places(digests: &[[u8; 16]]) -> AHashMap<[u8; 16], Option<usize>> {
     places
 }
 
-/// For each instance, whether it or an instance above it has a sibling of
-/// its name and class. `None` where an instance stands before its parent,
-/// which the alignment takes for no order at all.
-fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
-    let mut first = AHashMap::with_capacity(records.len());
-    let mut namesakes = vec![false; records.len()];
-    for (index, record) in records.iter().enumerate() {
-        if let Some(earlier) =
-            first.insert((record.parent_index, record.name, record.class_name), index)
-        {
+/// For each of `count` instances, whether a sibling has its name and class,
+/// which `named` gives with its parent.
+fn sibling_namesakes<'a>(
+    count: usize,
+    named: impl Fn(usize) -> (Option<usize>, &'a str, &'a str),
+) -> Vec<bool> {
+    let mut first = AHashMap::with_capacity(count);
+    let mut namesakes = vec![false; count];
+    for index in 0..count {
+        if let Some(earlier) = first.insert(named(index), index) {
             namesakes[earlier] = true;
             namesakes[index] = true;
         }
     }
+    namesakes
+}
+
+/// For each instance, whether it or an instance above it has a sibling of
+/// its name and class. `None` where an instance stands before its parent,
+/// which the alignment takes for no order at all.
+fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
+    let mut namesakes = sibling_namesakes(records.len(), |index| {
+        let record = &records[index];
+        (record.parent_index, record.name, record.class_name)
+    });
     if namesakes.iter().any(|namesake| *namesake) {
         for (index, record) in records.iter().enumerate() {
             if let Some(parent) = record.parent_index {

@@ -4606,6 +4606,61 @@ mod tests {
     }
 
     #[test]
+    fn a_service_alone_in_its_folder_has_no_more_files() -> Result<()> {
+        let mount = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]"#;
+        let nested =
+            r#""mounts":[{"source":"src/ServerStorage/Kit","target":"ReplicatedStorage.Kit"}]"#;
+        let tree = r#""tree":{"ReplicatedStorage":{"Lib":{"$path":"lib"}}}"#;
+        let swapped = r#""tree":{"ReplicatedStorage":{"$path":"src/ServerStorage"}}"#;
+        let given = r#""tree":{"Lighting":{"$properties":{"ClockTime":3}}}"#;
+        let rule = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"syncRules":[{"pattern":"**/*.txt","suffix":".txt","use":"txt"}]"#;
+        let filter = r#""mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}],"filters":[{"action":"ignore","class":"Part"}]"#;
+        let rows = [
+            (r#""tree":{}"#, "", ""),
+            (mount, "", "ReplicatedStorage"),
+            (nested, "", "ReplicatedStorage ServerStorage"),
+            (tree, "", "ReplicatedStorage"),
+            (swapped, "", "ReplicatedStorage ServerStorage"),
+            (given, "", "Lighting"),
+            (
+                mount,
+                "ServerStorage/A.meta.json",
+                "ReplicatedStorage ServerStorage",
+            ),
+            (r#""tree":{}"#, "ServerStorage.meta.json", "ServerStorage"),
+            (mount, "ServerStorage/Note.txt", "ReplicatedStorage"),
+            (
+                rule,
+                "ServerStorage/Note.txt",
+                "ReplicatedStorage ServerStorage",
+            ),
+            (rule, "Lighting.txt", "Lighting ReplicatedStorage"),
+            (filter, "", "Lighting ReplicatedStorage ServerStorage"),
+        ];
+        let services = ["Lighting", "ReplicatedStorage", "ServerStorage"].map(String::from);
+        for (project, file, more) in rows {
+            let root = crate::tests::support::temp_dir("more-files");
+            for folder in ["lib", "src/ServerStorage/Kit"] {
+                fs::create_dir_all(root.join(folder))?;
+            }
+            fs::write(
+                root.join(PROJECT_FILE_NAME),
+                format!(r#"{{"schemaVersion":1,"sourceRoot":"src",{project}}}"#),
+            )?;
+            if !file.is_empty() {
+                fs::write(root.join("src").join(file), "{}")?;
+            }
+            let loaded = load_project(None, Some(&root))?;
+            let own = OwnFiles::of(&loaded)?;
+            let found = services.iter().filter(|service| !own.hold(service));
+            let found = found.map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(found.join(" "), more, "{project} {file}");
+            let _ = fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_project_with_several_places_gives_the_chosen_one() {
         let root = crate::tests::support::temp_dir("chosen-place");
         fs::write(root.join("renium.experience.json"), r#"{"gameId":123,"places":{"lobby":{"placeId":456,"root":"places/lobby"},"race":{"placeId":789,"root":"places/race"}}}"#).unwrap();

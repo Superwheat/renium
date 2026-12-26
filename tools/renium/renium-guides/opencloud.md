@@ -4,7 +4,7 @@
 
 ## API key
 
-- The user runs `rbx oc key add NAME` in a terminal, which reads the key from a hidden prompt; through MCP pass it as `stdin`. Never put a key into arguments, project files or the chat.
+- The user runs `rbx oc key add NAME` in a terminal, which reads the key from a hidden prompt; through MCP it goes below the command, as `oc key add NAME <<'EOF'`. Never put a key into arguments, project files or the chat.
 - `rbx oc key` shows what the key may do. `--key NAME` takes another stored one, `rbx oc key list` names them, `rbx oc key use NAME` changes the default. `ROBLOX_API_KEY`, `--key-env ENV` and `--oauth-env ENV` take it from the environment.
 - `badge list`, `badge get` and `place list` need no key, nor does any other public address: `rbx oc request get https://games.roblox.com/v1/games?universeIds=ID`. `--anonymous` sends no key.
 

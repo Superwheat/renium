@@ -2,6 +2,10 @@ use super::*;
 use crate::settings::equivalence::{
     SettingsAlignment, align_pulled_settings_documents_to_reference,
 };
+use crate::tests::support::run_seeds_and;
+
+/// The seeds beyond those of every run that once failed.
+const FAILED: [u64; 3] = [2_011_253, 7_006_254, 997_101_881];
 
 /// A service's store with cameras, nested instances, same-named siblings,
 /// references, nested enum items and ids of the kinds a capture gives:
@@ -355,7 +359,8 @@ fn leaf_at_the_end(document: &mut SettingsBytecode, pick: usize) -> bool {
 
 /// A new Studio session numbers its debug ids anew, at times with numbers
 /// the session before gave to other instances, and gives every instance a
-/// new UniqueId when it opens the place from its file.
+/// new UniqueId when it opens the place from its file. Of a place it did not
+/// open before it holds no id that a store gave.
 fn new_session(rng: &mut SimRng, document: &mut SettingsBytecode) {
     let offset = if rng.below(2) == 0 {
         1 + rng.below(3)
@@ -363,6 +368,11 @@ fn new_session(rng: &mut SimRng, document: &mut SettingsBytecode) {
         1_000 + rng.below(1_000)
     };
     let session = (rng.below(2) == 0).then(|| 1 + rng.below(1 << 20));
+    if rng.below(3) == 0 {
+        for (index, row) in document.instances.iter_mut().enumerate().skip(1) {
+            row.settings_id = format!("debug:0_{}", 100 + index);
+        }
+    }
     for row in &mut document.instances {
         if let Some(number) = row
             .settings_id
@@ -640,7 +650,7 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
     let (renamed, renamed_and_changed) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (grown, shrunk) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (displaced, displaced_by_instance) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    run_seeds(1_200, |seed, steps| {
+    run_seeds_and(1_200, &FAILED, |seed, steps| {
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let native = seed % 2 == 0;
         let sparse = seed % 11 == 0;

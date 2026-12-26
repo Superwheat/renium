@@ -141,9 +141,9 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginLiveStatus {
+pub(crate) struct PluginLiveStatus {
     running: bool,
     paused: bool,
     read_only: bool,
@@ -294,20 +294,6 @@ pub(crate) fn release_live_sync(bridge: &BridgeServer, runtime_id: &str) {
             format_args!("[renium] live sync claim release failed: {error:#}"),
         );
     }
-}
-
-pub(super) fn report_plugin_stopped(bridge: &BridgeServer, runtime_id: &str) -> Result<()> {
-    send_plugin_live_status(
-        bridge,
-        runtime_id,
-        &PluginLiveStatus {
-            running: false,
-            paused: false,
-            read_only: false,
-            resolution_required: false,
-            error: None,
-        },
-    )
 }
 
 #[derive(Default)]
@@ -933,6 +919,15 @@ impl Control {
         self.fail(message);
     }
 
+    /// For how long Studio may wait for a change before it answers. After a wait
+    /// that failed it answers at once, or the error would outlast its cause.
+    fn studio_wait_seconds(&self) -> f64 {
+        if self.studio_wait_error.lock_recover().is_some() {
+            return 0.0;
+        }
+        self.terrain_observer.lock_recover().wait_seconds()
+    }
+
     fn clear_studio_wait_error(&self) {
         let expected = self.studio_wait_error.lock_recover().take();
         let mut status = self.status.lock_recover();
@@ -1099,7 +1094,7 @@ pub(crate) struct Manager {
     sessions: Mutex<HashMap<String, Session>>,
     aliases: Mutex<HashMap<u64, SessionAlias>>,
     starts: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    transitions: Arc<Mutex<()>>,
+    transitions: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     next_session: AtomicU64,
     coordinator: Arc<Coordinator>,
     restore_failures: Mutex<HashMap<PathBuf, String>>,
@@ -1134,8 +1129,10 @@ impl Manager {
         self.coordinator.saved_local_file(context)
     }
 
-    pub(crate) fn transition_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.transitions)
+    /// Held while Live Sync of the project at `root` starts or stops.
+    pub(crate) fn transition_lock(&self, root: &Path) -> Arc<Mutex<()>> {
+        let mut transitions = self.transitions.lock_recover();
+        Arc::clone(transitions.entry(root.to_path_buf()).or_default())
     }
 
     pub(crate) fn note_restore_failure(&self, context: &BoundContext, message: String) {
@@ -1239,7 +1236,7 @@ impl Manager {
         runtime: &str,
         [was, now]: [&PairIdentity; 2],
     ) -> Result<()> {
-        let transition = self.transition_lock();
+        let transition = self.transition_lock(root);
         let _transition = transition.lock_recover();
         if let Some(alias) = self.running(root, Some(runtime)) {
             self.stop_session(&alias);
@@ -1435,6 +1432,7 @@ impl Manager {
                     worker_control.finish();
                     return;
                 }
+                let _selection = bound_context::select_for_thread(&context);
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(Worker {
                         context,
@@ -1886,9 +1884,16 @@ impl Manager {
     }
 
     /// Keeps the last sync of the stopped session `key` as the baseline for
-    /// the commands after it, where Studio and the files still hold it.
-    pub(crate) fn hold_last_sync(&self, context: &BoundContext, key: &str, bridge: &BridgeServer) {
-        hold_last_sync(&self.coordinator, (context, bridge), key, true);
+    /// the commands after it, where Studio and the files still hold it. `stop`
+    /// ends Studio's tracking, and is not called where nothing can be kept.
+    pub(crate) fn hold_last_sync(
+        &self,
+        context: &BoundContext,
+        key: &str,
+        bridge: &BridgeServer,
+        stop: &mut dyn FnMut() -> Result<Value>,
+    ) {
+        hold_last_sync(&self.coordinator, (context, bridge), key, Some(stop));
     }
 
     pub(crate) fn stop(&self, context_id: u64) -> Value {
@@ -2441,7 +2446,7 @@ fn push_full(
     guard: Option<&StudioChangeGuard>,
 ) -> Result<LivePushResult> {
     let parameters = json!({ "verifySources": true, "yes": true });
-    let _selection = bound_context::select(context);
+    let _selection = bound_context::select_for_thread(context);
     bridge.clear_runtime_pins();
     if let Some(runtime_id) = context.runtime_id.as_deref() {
         bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
@@ -2479,9 +2484,9 @@ fn hold_last_sync(
     coordinator: &Coordinator,
     (context, bridge): (&BoundContext, &BridgeServer),
     key: &str,
-    stopped: bool,
+    stop: Option<&mut dyn FnMut() -> Result<Value>>,
 ) {
-    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stopped) {
+    if let Err(error) = coordinator.hold_last_sync(context, key, bridge, stop) {
         log_global(
             5,
             format_args!("[renium] baseline: not kept as Live Sync leaves it: {error:#}"),
@@ -2530,7 +2535,7 @@ fn pull_studio_changes(
         .as_str()
         .context("Studio change state did not include runtimeId")?
         .to_string();
-    let _selection = bound_context::select(context);
+    let _selection = bound_context::select_for_thread(context);
     bridge.clear_runtime_pins();
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
@@ -2647,12 +2652,11 @@ fn wait_for_studio_event(
         .runtime_id
         .as_deref()
         .context("Live sync context has no Studio runtime")?;
-    let wait_seconds = control.terrain_observer.lock_recover().wait_seconds();
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "start": false,
-            "waitSeconds": wait_seconds,
+            "waitSeconds": control.studio_wait_seconds(),
             "compact": true,
             "nativeTerrainRelay": true,
             "liveSyncLock": "keep",
@@ -2680,6 +2684,7 @@ fn start_studio_event_waiter(
         .name(format!("renium-studio-events-{}", context.id))
         .spawn(move || {
             let control = observer_control;
+            let _selection = bound_context::select_for_thread(&context);
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
                     Ok(state) => StudioEvent::State(state),
@@ -3055,7 +3060,8 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    match project.watcher.renew().and_then(|()| scan(project)) {
+    let watched = (project.watcher).set_inputs(&project.files, &project.roots);
+    match watched.and_then(|()| scan(project)) {
         Ok(current) => {
             control.clear_watcher_error();
             let had_failed = holds_failed(blocked);
@@ -3639,10 +3645,11 @@ impl LiveLoop {
             format_args!("[renium] reconcile reason: concurrent editor and Studio changes"),
         );
         let generation = self.control.generation.load(Ordering::Acquire);
-        let Some(_gate) = self
-            .bridge
-            .try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")
-        else {
+        let Some(_gate) = self.bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        ) else {
             return Ok(None);
         };
         let Some(_activity) = self.control.begin_sync(generation) else {
@@ -3793,9 +3800,11 @@ impl LiveLoop {
 
     fn execute_push(&self, push: &PreparedPush) -> Option<Result<LivePushResult>> {
         let generation = self.control.generation.load(Ordering::Acquire);
-        let gate = self
-            .bridge
-            .try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")?;
+        let gate = self.bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        )?;
         let _activity = self.control.begin_sync(generation)?;
         if self.control.generation.load(Ordering::Acquire) != generation
             || self.control.file_pause_count.load(Ordering::Acquire) > 0
@@ -3849,7 +3858,7 @@ impl LiveLoop {
         };
         if result.is_ok() && !push.refresh_project {
             let studio = (&self.context, &*self.bridge);
-            hold_last_sync(&self.coordinator, studio, &self.pair_key, false);
+            hold_last_sync(&self.coordinator, studio, &self.pair_key, None);
         }
         drop(gate);
         log_global(
@@ -4358,9 +4367,11 @@ impl LiveLoop {
         let generation = self.control.generation.load(Ordering::Acquire);
         let control = Arc::clone(&self.control);
         let bridge = Arc::clone(&self.bridge);
-        let Some(_gate) =
-            bridge.try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")
-        else {
+        let Some(_gate) = bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        ) else {
             return Ok(true);
         };
         let Some(_activity) = control.begin_sync(generation) else {
@@ -4469,6 +4480,16 @@ fn is_concurrent_edit_message(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_sync_of_two_projects_starts_at_the_same_time() {
+        let live = Manager::default();
+        let start = |root: &str| live.transition_lock(Path::new(root));
+        let (one, two, again) = (start("one"), start("two"), start("one"));
+        let _starts = one.lock_recover();
+        assert!(two.try_lock().is_ok());
+        assert!(again.try_lock().is_err());
+    }
 
     #[test]
     fn edits_racing_a_reconcile_are_retried_quietly_and_real_failures_are_not() {
@@ -4661,25 +4682,93 @@ mod tests {
             written
         });
         let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
-        let mut quiet = Instant::now();
-        while quiet.elapsed() < Duration::from_secs(1) {
+        let mut told = false;
+        let mut receive = |pending: &mut BTreeSet<PathBuf>| {
             let event = receive_project_event(
                 &mut project,
                 &BTreeMap::new(),
-                &mut pending,
+                pending,
                 &mut blocked,
                 &control,
                 Duration::from_millis(50),
-            );
-            if event.unwrap().changed || !writer.is_finished() {
+            )
+            .unwrap();
+            told |= event.rescan || project.watcher.take_overflowed();
+            event.changed
+        };
+        while !writer.is_finished() {
+            receive(&mut pending);
+        }
+        let written = writer.join().unwrap();
+        // A busy computer can take seconds to tell of a change.
+        let mut quiet = Instant::now();
+        while !written.is_subset(&pending) && quiet.elapsed() < Duration::from_secs(20) {
+            if receive(&mut pending) {
                 quiet = Instant::now();
             }
         }
-        let written = writer.join().unwrap();
-        assert_eq!(
-            written.difference(&pending).collect::<Vec<_>>(),
-            Vec::<&PathBuf>::new()
+        // A Windows too busy to keep up says so, and Live Sync looks through all files.
+        let missing = written.difference(&pending).collect::<Vec<_>>();
+        assert!(
+            missing.is_empty() || cfg!(windows) && told,
+            "told: {told}, {missing:?}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_written_after_the_watched_folder_came_back_are_queued() {
+        let root = crate::tests::support::project_dir("live-folder-back");
+        let source = root.join("src/server");
+        fs::create_dir_all(source.join("Old")).unwrap();
+        let mut project = project_at(&root);
+        project.files = BTreeSet::from([root.join("renium.project.json")]);
+        project.roots = BTreeSet::from([source.clone()]);
+        (project.watcher.set_inputs(&project.files, &project.roots)).unwrap();
+        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let mut settle = |project: &mut WatchProject| {
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_secs(1) {
+                let event = receive_project_event(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    Duration::from_millis(50),
+                )
+                .unwrap();
+                let mut lost = event.rescan || project.watcher.take_overflowed();
+                let changed = rescan_project_if_due(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    &mut (Instant::now() - RESCAN_RETRY),
+                    &mut lost,
+                );
+                if event.changed || changed {
+                    quiet = Instant::now();
+                }
+            }
+            pending.clone()
+        };
+        for (round, moved) in [false, true].into_iter().enumerate() {
+            if moved {
+                fs::rename(&source, root.join("src/old")).unwrap();
+            } else {
+                fs::remove_dir_all(&source).unwrap();
+            }
+            settle(&mut project);
+            fs::create_dir_all(&source).unwrap();
+            for name in ["First", "Second"] {
+                let file = source.join(format!("{name}{round}.luau"));
+                fs::write(&file, "return 1\n").unwrap();
+                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4697,6 +4786,23 @@ mod tests {
             assert!(state.pull_ready);
             assert_eq!(state.retry_delay, waits);
             state.retry_delay = delay;
+            state.wait_paused = false;
+        }
+    }
+
+    #[test]
+    fn an_error_of_waiting_for_studio_goes_once_studio_answers() {
+        let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
+        let (send, events) = mpsc::channel();
+        let (resume, _resumed) = mpsc::sync_channel(1);
+        let mut state = StudioEventState::default();
+        let frozen = StudioEvent::Error(anyhow::anyhow!("Studio has not answered for 4 s"));
+        let answer = StudioEvent::State(json!({ "seq": 1, "dirtyServices": [] }));
+        for (event, failed, waits) in [(frozen, true, 0.), (answer, false, 25.)] {
+            send.send(event).unwrap();
+            poll_studio_event(&control, &events, &resume, &mut state).unwrap();
+            assert_eq!(control.status.lock_recover().error.is_some(), failed);
+            assert_eq!(control.studio_wait_seconds(), waits);
             state.wait_paused = false;
         }
     }

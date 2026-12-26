@@ -143,7 +143,7 @@ fn held_entry(entry: &SnapshotEntry) -> Option<(Held, Pieces<'_>)> {
 
 /// The entry of the project files a Studio export replaced: the backups the
 /// publish kept are the state before, what it wrote the state after. A pull
-/// that changed nothing leaves no entry.
+/// that changed no file leaves no entry: a folder alone is no step to take back.
 pub(crate) fn record_published_files(
     root: &Path,
     source: &Path,
@@ -173,6 +173,7 @@ pub(crate) fn record_published_files(
             let sides = [&before, after].map(|side| side.entries.get(path));
             (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
         })
+        .filter(|(_, sides)| sides.iter().any(Option::is_some))
         .collect::<Vec<_>>();
     if files.is_empty() {
         return Ok(None);

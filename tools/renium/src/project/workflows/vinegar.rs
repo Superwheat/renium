@@ -758,6 +758,10 @@ pub(crate) mod tests {
                 .arg(&ending)
                 .spawn()
                 .unwrap();
+            // A program that has just begun has no command line for an instant.
+            while ending.exists() && !vinegars().contains(&earlier.id()) {
+                thread::yield_now();
+            }
             thread::spawn(move || earlier.wait());
             let pid = start(&launcher, &[file.as_os_str()], &home.0).unwrap();
             let line = studios().into_iter().find(|(found, _)| *found == pid);
