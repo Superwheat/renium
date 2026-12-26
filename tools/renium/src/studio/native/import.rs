@@ -906,14 +906,22 @@ mod canonical_tests {
                 });
         }
         assert_eq!(
-            native_import_services(&changes, Some(&HashSet::new())),
+            native_import_services(&changes, Some(&HashSet::new())).0,
             HashSet::from(["Workspace".to_string()])
         );
         changes.files_to_studio_filters_active = true;
-        assert!(native_import_services(&changes, Some(&HashSet::new())).is_empty());
+        assert!(
+            native_import_services(&changes, Some(&HashSet::new()))
+                .0
+                .is_empty()
+        );
         changes.files_to_studio_filters_active = false;
         changes.instance_changes[0].allow_deletes = false;
-        assert!(native_import_services(&changes, Some(&HashSet::new())).is_empty());
+        assert!(
+            native_import_services(&changes, Some(&HashSet::new()))
+                .0
+                .is_empty()
+        );
     }
 }
 
@@ -1329,27 +1337,74 @@ struct EditorServiceChangeGenerations {
     absent_roots: Vec<NewRoots>,
 }
 
+/// So many ids of new roots go in one request; Studio goes on between two.
+const ROOT_IDS_ASKED: usize = 10_000;
+
+/// `roots` in parts for a request each, with the number of the one each is of.
+fn asked_in_parts(roots: &[NewRoots]) -> Vec<Vec<(usize, NewRoots)>> {
+    let mut parts = vec![Vec::<(usize, NewRoots)>::new()];
+    let mut room = ROOT_IDS_ASKED;
+    for (number, above) in roots.iter().enumerate() {
+        for (name, ids) in &above.roots {
+            let mut ids = &ids[..];
+            while !ids.is_empty() {
+                if room == 0 {
+                    parts.push(Vec::new());
+                    room = ROOT_IDS_ASKED;
+                }
+                let (now, later) = ids.split_at(ids.len().min(room));
+                let part = parts.last_mut().expect("there is a part");
+                if part.last().is_none_or(|(last, _)| *last != number) {
+                    let asked = NewRoots {
+                        service: above.service.clone(),
+                        path_segments: above.path_segments.clone(),
+                        path_ordinals: above.path_ordinals.clone(),
+                        settings_id: above.settings_id.clone(),
+                        roots: BTreeMap::new(),
+                        behind: BTreeMap::new(),
+                    };
+                    part.push((number, asked));
+                }
+                let (_, asked) = part.last_mut().expect("it was added");
+                asked.roots.insert(name.clone(), now.to_vec());
+                let behind = above.behind.get(name);
+                (asked.behind).extend(behind.map(|before| (name.clone(), *before)));
+                room -= now.len();
+                ids = later;
+            }
+        }
+    }
+    parts
+}
+
 fn editor_service_change_generations(
     bridge: &BridgeServer,
     services: &[String],
     roots: &[NewRoots],
 ) -> Result<EditorServiceChangeGenerations> {
     let started = Instant::now();
-    // The plugin of an older Renium reads the names and ids below a service.
-    let below_services = || roots.iter().filter(|above| above.is_service());
-    let result = bridge.call(
-        "getEditorServiceChangeGenerations",
-        json!({
-            "services": services,
-            "roots": roots,
-            "rootNames": (below_services())
-                .map(|above| (&above.service, above.roots.keys().collect::<Vec<_>>()))
-                .collect::<HashMap<_, _>>(),
-            "rootIds": (below_services())
-                .map(|above| (&above.service, &above.roots))
-                .collect::<HashMap<_, _>>(),
-        }),
-    )?;
+    let mut absent_roots = roots.to_vec();
+    let mut result = Value::Null;
+    for part in asked_in_parts(roots) {
+        let (numbers, asked): (Vec<_>, Vec<_>) = part.into_iter().unzip();
+        let answer = if result.is_null() {
+            ask_for_roots(bridge, services, &asked, true)?
+        } else {
+            let services = asked.iter().map(|above| above.service.clone());
+            let services = Vec::from_iter(services.collect::<HashSet<_>>());
+            ask_for_roots(bridge, &services, &asked, !bridge.takes_many_at_once())?
+        };
+        let absent = absent_names(&answer, &asked)?;
+        for ((number, above), absent) in numbers.into_iter().zip(&asked).zip(absent) {
+            for held in (above.roots.keys()).filter(|name| !absent.contains(name.as_str())) {
+                absent_roots[number].roots.remove(held);
+            }
+        }
+        if result.is_null() {
+            result = answer;
+        }
+    }
+    absent_roots.retain(|above| !above.roots.is_empty());
     log_timing("package preflight generation read", started);
     let values = result
         .get("generations")
@@ -1384,23 +1439,41 @@ fn editor_service_change_generations(
     Ok(EditorServiceChangeGenerations {
         generations,
         has_package_links,
-        absent_roots: confirmed_absent_roots(&result, roots)?,
+        absent_roots,
     })
 }
 
-/// Those of the `asked` new roots that Studio's `response` says it does not
-/// have. The plugin of an older Renium answers by service, for the roots right
-/// below one alone.
-fn confirmed_absent_roots(response: &Value, asked: &[NewRoots]) -> Result<Vec<NewRoots>> {
-    if asked.is_empty() {
-        return Ok(Vec::new());
+/// `for_older` plugins it also has the names and ids by service, which they
+/// read instead.
+fn ask_for_roots(
+    bridge: &BridgeServer,
+    services: &[String],
+    asked: &[NewRoots],
+    for_older: bool,
+) -> Result<Value> {
+    let mut request = json!({ "services": services, "roots": asked });
+    let below_services = || asked.iter().filter(|above| above.is_service());
+    if for_older {
+        let names = |above: &NewRoots| above.roots.keys().cloned().collect::<Value>();
+        request["rootNames"] = (below_services())
+            .map(|above| (above.service.clone(), names(above)))
+            .collect();
+        request["rootIds"] = (below_services())
+            .map(|above| (above.service.clone(), json!(above.roots)))
+            .collect();
     }
+    bridge.call("getEditorServiceChangeGenerations", request)
+}
+
+/// For each of the `asked`, the names of the new roots that Studio's
+/// `response` says it does not have. The plugin of an older Renium answers by
+/// service, for the roots right below one alone.
+fn absent_names<'a>(response: &'a Value, asked: &[NewRoots]) -> Result<Vec<HashSet<&'a str>>> {
     let reported = &response["absentRoots"];
     let by_service = reported.as_array().is_none_or(Vec::is_empty);
-    let mut absent = Vec::new();
-    for (index, above) in asked.iter().enumerate() {
+    let absent = asked.iter().enumerate().map(|(index, above)| {
         if by_service && !above.is_service() {
-            continue;
+            return Ok(HashSet::new());
         }
         let names = match by_service {
             true => reported.get(&above.service),
@@ -1409,23 +1482,14 @@ fn confirmed_absent_roots(response: &Value, asked: &[NewRoots]) -> Result<Vec<Ne
         let names = (names.context("Studio omitted native root existence")?)
             .as_array()
             .context("Studio returned invalid native root names")?;
-        let roots = names
-            .iter()
-            .map(|name| {
-                (name.as_str())
-                    .and_then(|name| above.roots.get_key_value(name))
-                    .map(|(name, ids)| (name.clone(), ids.clone()))
-                    .context("Studio returned an unrequested native root name")
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        if !roots.is_empty() {
-            absent.push(NewRoots {
-                roots,
-                ..above.clone()
-            });
-        }
-    }
-    Ok(absent)
+        let names = names.iter().map(|name| {
+            (name.as_str())
+                .filter(|name| above.roots.contains_key(*name))
+                .context("Studio returned an unrequested native root name")
+        });
+        names.collect()
+    });
+    absent.collect()
 }
 
 struct EditorPackagePreflightLive<'a> {
@@ -2139,10 +2203,12 @@ fn plan_editor_package_root_retention(
 /// The places of the instances of a push that Studio does not have.
 pub(crate) type MissingPlaces = HashSet<(Vec<String>, Vec<usize>)>;
 
+/// The services a push imports whole, and the new roots it adds to others.
 fn native_import_services(
     changes: &EditorChangeSet,
     missing: Option<&MissingPlaces>,
-) -> HashSet<String> {
+) -> (HashSet<String>, Vec<NewRoots>) {
+    let additive = |services: &_| additive_native_roots(changes, services, missing);
     if changes.files_to_studio_filters_active
         || changes.instance_changes.is_empty()
         || changes
@@ -2150,7 +2216,9 @@ fn native_import_services(
             .iter()
             .any(|change| !change.preserve_instances.is_empty())
     {
-        return HashSet::new();
+        let services = HashSet::new();
+        let roots = additive(&services);
+        return (services, roots);
     }
     let mut services: HashSet<String> = changes
         .instance_changes
@@ -2161,11 +2229,12 @@ fn native_import_services(
     // Instance.new plus plugin setters cannot initialize saved, read-only
     // fields (notably WeldConstraint.CFrame0). Use the binary reader for those
     // additions instead of discovering lost data only after publication.
+    let roots = additive(&services);
     let Ok(database) = rbx_reflection_database::get() else {
-        return services;
+        return (services, roots);
     };
-    let additive = additive_native_roots(changes, &services, missing);
-    let is_added = places_within(&additive);
+    let whole = services.len();
+    let is_added = places_within(&roots);
     for change in &changes.instance_changes {
         if change.mode != "upsertInstances" {
             continue;
@@ -2196,7 +2265,13 @@ fn native_import_services(
             services.insert(change.service.clone());
         }
     }
-    services
+    drop(is_added);
+    let roots = if services.len() == whole {
+        roots
+    } else {
+        additive(&services)
+    };
+    (services, roots)
 }
 
 pub(crate) struct BinaryImportSelection {
@@ -2345,8 +2420,7 @@ pub(crate) fn select_editor_binary_import(
 ) -> Result<Option<BinaryImportSelection>> {
     #[cfg(test)]
     SELECTION_CALLS.set(SELECTION_CALLS.get() + 1);
-    let mut services = native_import_services(changes, missing);
-    let mut additive_roots = additive_native_roots(changes, &services, missing);
+    let (mut services, mut additive_roots) = native_import_services(changes, missing);
     let only_additive = services.is_empty();
     if !only_additive {
         additive_roots.retain(NewRoots::is_service);
@@ -2473,9 +2547,12 @@ fn additive_native_roots(
     if changes.files_to_studio_filters_active {
         return Vec::new();
     }
-    let place = |row: &EditorInstanceDescriptor, depth: usize| {
+    fn place(row: &EditorInstanceDescriptor, depth: usize) -> (&[String], &[usize]) {
         let ordinals = row.path_ordinals.get(..depth).unwrap_or_default();
-        (row.path_segments[..depth].to_vec(), ordinals.to_vec())
+        (&row.path_segments[..depth], ordinals)
+    }
+    let is_missing = |(segments, ordinals): &(&[String], &[usize])| {
+        missing.is_none_or(|missing| missing.contains(&(segments.to_vec(), ordinals.to_vec())))
     };
     let upserts = (changes.instance_changes.iter())
         .filter(|change| change.mode == "upsertInstances" && !replaced.contains(&change.service))
@@ -2492,7 +2569,7 @@ fn additive_native_roots(
                 && (depth > 2 || !is_engine_managed_container(&change.service, &row.class_name))
         })
         .map(|(_, row)| place(row, row.path_segments.len()))
-        .filter(|place| missing.is_none_or(|missing| missing.contains(place)))
+        .filter(is_missing)
         .collect::<HashSet<_>>();
     let deleted = (changes.instance_changes.iter())
         .filter(|change| change.mode == "deleteInstances")
@@ -2516,10 +2593,10 @@ fn additive_native_roots(
                 None if is_created && goes() => {}
                 None if is_created && roots.insert(at) => {
                     let parent = place(row, depth - 1);
-                    let group = above.entry(parent.clone()).or_insert_with(|| NewRoots {
+                    let group = above.entry(parent).or_insert_with(|| NewRoots {
                         service: change.service.clone(),
-                        path_segments: parent.0,
-                        path_ordinals: parent.1,
+                        path_segments: parent.0.to_vec(),
+                        path_ordinals: parent.1.to_vec(),
                         settings_id: row.parent_settings_id.clone(),
                         roots: BTreeMap::new(),
                         behind: BTreeMap::new(),
@@ -2538,11 +2615,12 @@ fn additive_native_roots(
             }
         }
     }
-    for (mut parent, mut ordinals) in rejected {
-        let name = parent.pop();
-        ordinals.pop();
-        if let Some(group) = above.get_mut(&(parent, ordinals)) {
-            group.roots.remove(&name.unwrap_or_default());
+    for (segments, ordinals) in rejected {
+        if let Some((name, parent)) = segments.split_last()
+            && let ordinals = ordinals.split_last().map_or(ordinals, |(_, above)| above)
+            && let Some(group) = above.get_mut(&(parent, ordinals))
+        {
+            group.roots.remove(name);
         }
     }
     above.retain(|_, group| {

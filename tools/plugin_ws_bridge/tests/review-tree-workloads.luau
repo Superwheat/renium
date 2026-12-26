@@ -222,6 +222,29 @@ for threshold, expected in { [0] = "15|15|+ Workspace.Code Folder with 4 inside\
 	assert(told == expected, told)
 end
 assert(not ui.requestEditorPushReview({ changeCount = 15, changesThreshold = 7, rows = { map, code }, report = true }, {}, helpers).required)
+local unlisted = { rows = 3, changes = 9, counted = 5, scriptRows = 2, scriptChanges = 4 }
+for threshold, expected in { [0] = "28|28|5", [6] = "12|12|3" } do
+	held = ui.requestEditorPushReview(
+		{ changeCount = 28, changesThreshold = threshold, rows = { map, code }, unlisted = unlisted, report = true },
+		{},
+		helpers
+	)
+	local told = `{held.effectiveCount}|{held.instanceCount}|{held.moreLines}`
+	assert(told == expected, told)
+end
+
+-- Names stand by their letters and then by the number they end with.
+local names = { "Q", "P1x", "P10", "p2", "P1", "a" }
+local mixed = {}
+for index, name in names do
+	mixed[index] = group("Part", { name }, added)
+	mixed[index].recreate = true
+end
+held = ui.requestEditorPushReview({ changeCount = 6, changesThreshold = 0, rows = mixed, report = true }, {}, helpers)
+assert(
+	table.concat(held.lines, " ") == "+ Workspace.a Part + Workspace.P1 Part + Workspace.p2 Part + Workspace.P10 Part + Workspace.P1x Part + Workspace.Q Part",
+	table.concat(held.lines, " ")
+)
 
 print("review tree workloads passed")
 
