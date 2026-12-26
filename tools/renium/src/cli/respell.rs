@@ -808,8 +808,21 @@ mod tests {
             ),
             (&["ba", "-", "--push"], &["ba", "--batch", "-", "--push"]),
             (
-                &["sc", "--preview", "StarterGui.Shop", "--device", "iPhone SE"],
-                &["dev", "set", "--shot", "--preview", "StarterGui.Shop", "iPhone SE"],
+                &[
+                    "sc",
+                    "--preview",
+                    "StarterGui.Shop",
+                    "--device",
+                    "iPhone SE",
+                ],
+                &[
+                    "dev",
+                    "set",
+                    "--shot",
+                    "--preview",
+                    "StarterGui.Shop",
+                    "iPhone SE",
+                ],
             ),
             (&["play", "start"], &["play", "--start"]),
             (&["play", "stop"], &["play", "--stop"]),
