@@ -40,6 +40,11 @@ pub(super) struct MergedEdits {
 /// What Studio holds after a push, and which of it the push left alone.
 type Held = (LeftAlone, ProjectSnapshot);
 
+/// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
+/// of the files' in the stores of which a part goes.
+type AsSynced<'a> = dyn Fn(&mut HashSet<PathBuf>, &BTreeMap<PathBuf, Vec<u8>>) -> Result<Cow<'a, ProjectSnapshot>>
+    + 'a;
+
 pub(super) struct EditsPush<'a> {
     pub(super) stage: &'a ExportProjectStage,
     pub(super) project: &'a ProjectSnapshot,
@@ -51,8 +56,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) held: Option<&'a ProjectSnapshot>,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
-    /// What Studio held at some paths, for the undo (`as_last_synced`).
-    pub(super) as_synced: &'a dyn Fn(&mut HashSet<PathBuf>) -> Result<Cow<'a, ProjectSnapshot>>,
+    pub(super) as_synced: &'a AsSynced<'a>,
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
@@ -684,7 +688,7 @@ impl MergedEdits {
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.clone();
-        let mut before = as_synced(&mut kept)?;
+        let mut before = as_synced(&mut kept, &settled)?;
         for (path, both) in settled.iter().filter(|_| args.sent_edit.is_none()) {
             if let (Some(SnapshotEntry::File(now)), Some(SnapshotEntry::File(last))) =
                 (project.entries.get(path), before.entries.get(path))

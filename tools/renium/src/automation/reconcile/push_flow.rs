@@ -2762,17 +2762,6 @@ fn push_compared_project(
     )?;
     let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
     left.files.retain(|path, _| !is_moved(path));
-    // The files get the ids they know back with what Studio held.
-    let held = (!kept_ids.is_empty()).then(|| {
-        let mut held = studio.clone();
-        let stores = kept_ids
-            .keys()
-            .filter_map(|path| aligned.entries.get_key_value(path));
-        held.entries
-            .extend(stores.map(|(path, store)| (path.clone(), store.clone())));
-        held
-    });
-    let held = held.as_ref().unwrap_or(&studio);
     let sides = (&*compared, &aligned);
     let bulk = (bulk_eligible, link_enforcement.is_none());
     let (mut prepared_settings, mut bulk_patches) = (HashMap::new(), HashMap::new());
@@ -2808,14 +2797,21 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    let as_synced = |paths: &mut HashSet<PathBuf>| {
+    let as_synced = |paths: &mut HashSet<PathBuf>, parts: &BTreeMap<PathBuf, Vec<u8>>| {
+        // The files get the ids they know back with what Studio held.
+        let mut held = Cow::Borrowed(&studio);
+        let known = kept_ids.keys().chain(parts.keys());
+        for (path, store) in known.filter_map(|path| aligned.entries.get_key_value(path)) {
+            let entries = &mut held.to_mut().entries;
+            entries.insert(path.clone(), store.clone());
+        }
         let before = studio_order::as_last_synced(
             (&last, &apart, &unsaid),
-            [&compared, &aligned, held],
+            [&compared, &aligned, &held],
             captured,
             paths,
         )?;
-        Ok(before.map_or(Cow::Borrowed(held), Cow::Owned))
+        Ok(before.map_or(held, Cow::Owned))
     };
     let differs =
         !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty());
@@ -2911,7 +2907,7 @@ fn push_compared_project(
     let mutation_paths = differences.clone();
     let phase = Instant::now();
     let mut kept = mutation_paths.clone();
-    let before = as_synced(&mut kept)?;
+    let before = as_synced(&mut kept, &BTreeMap::new())?;
     let mut history =
         history::SyncHistory::begin_push(&root, &src_dir, &before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
