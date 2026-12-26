@@ -87,6 +87,9 @@ struct TypeInfo<'db> {
     /// A reference to the type's class descriptor from rbx_reflection, if this
     /// is a known class.
     class_descriptor: Option<&'db ClassDescriptor<'db>>,
+
+    /// The canonical properties whose values are skipped.
+    left_out: std::collections::HashSet<String>,
 }
 
 /// A key into an array of instances which also contains the instance ref
@@ -526,7 +529,11 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     }
 
     #[profiling::function]
-    pub(super) fn decode_inst_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
+    pub(super) fn decode_inst_chunk(
+        &mut self,
+        mut chunk: &[u8],
+        left_out: &dyn Fn(&str) -> std::collections::HashSet<String>,
+    ) -> Result<(), InnerError> {
         let type_id = chunk.read_le_u32()?;
         let type_name = chunk.read_string()?;
         let object_format = chunk.read_u8()?;
@@ -613,6 +620,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         let replaced_type_info = self.type_infos.insert(
             type_id,
             TypeInfo {
+                left_out: left_out(&type_name),
                 type_name: type_name.into(),
                 instances: start..end,
                 class_descriptor,
@@ -636,6 +644,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             type_name,
             ref instances,
             class_descriptor,
+            ref left_out,
         } = self
             .type_infos
             .get(&type_id)
@@ -779,6 +788,17 @@ This may cause unexpected or broken behavior in your final results if you rely o
                 })
         {
             return Ok(());
+        }
+        if !left_out.is_empty() {
+            let is_left_out = match property.migration {
+                Some(PropertySerialization::Migrate(migration)) => (migration.new_property_names())
+                    .iter()
+                    .all(|name| left_out.contains(*name)),
+                _ => left_out.contains(property.name.as_str()),
+            };
+            if is_left_out {
+                return Ok(());
+            }
         }
         if let Some((_, kept)) = &self.deserializer.keep_below {
             let migrated = property.migration.is_some_and(|serialization| {

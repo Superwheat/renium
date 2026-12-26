@@ -91,6 +91,10 @@ pub struct Deserializer<'db> {
     keep_below: Option<(HashSet<String>, HashSet<String>)>,
 }
 
+fn everything(_: &str) -> HashSet<String> {
+    HashSet::new()
+}
+
 impl<'db> Deserializer<'db> {
     /// Create a new `Deserializer` with the default settings.
     pub fn new() -> Self {
@@ -165,12 +169,22 @@ impl<'db> Deserializer<'db> {
     /// Deserialize a Roblox binary model or place from the given stream using
     /// this deserializer.
     pub fn deserialize<R: Read>(&self, reader: R) -> Result<WeakDom, Error> {
-        Ok(self.read_state(reader)?.finish())
+        Ok(self.read_state(reader, &everything)?.finish())
     }
 
     /// Elide only bit-exact reflection defaults and record their original field
     /// presence. Restore these fields, or seed their class columns, before writing.
     pub fn deserialize_sparse<R: Read>(&self, reader: R) -> Result<SparseDom, Error> {
+        self.deserialize_sparse_without(reader, &everything)
+    }
+
+    /// `deserialize_sparse` without the canonical properties `left_out` gives
+    /// for each class.
+    pub fn deserialize_sparse_without<R: Read>(
+        &self,
+        reader: R,
+        left_out: &dyn Fn(&str) -> HashSet<String>,
+    ) -> Result<SparseDom, Error> {
         let mut options = self.clone();
         options.elide_defaults = true;
         options.record_elided_defaults = true;
@@ -197,10 +211,14 @@ impl<'db> Deserializer<'db> {
                 }
             }
         }
-        Ok(options.read_state(reader)?.finish_sparse())
+        Ok(options.read_state(reader, left_out)?.finish_sparse())
     }
 
-    fn read_state<R: Read>(&self, reader: R) -> Result<DeserializerState<'_, R>, Error> {
+    fn read_state<R: Read>(
+        &self,
+        reader: R,
+        left_out: &dyn Fn(&str) -> HashSet<String>,
+    ) -> Result<DeserializerState<'_, R>, Error> {
         profiling::scope!("rbx_binary::deserialize");
         let mut deserializer = DeserializerState::new(self, reader, false)?;
         // With `keep_below`, the values wait for the chunk that places the
@@ -214,7 +232,7 @@ impl<'db> Deserializer<'db> {
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, left_out)?,
                 b"PROP" if !placed => {
                     deserializer.check_prop_chunk_type(&chunk.data)?;
                     waiting.push(chunk);
@@ -267,7 +285,7 @@ impl<'db> Deserializer<'db> {
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, &everything)?,
                 b"PRNT" => deserializer.decode_prnt_chunk(&chunk.data)?,
                 b"END\0" => {
                     deserializer.decode_end_chunk(&chunk.data)?;
@@ -309,7 +327,7 @@ impl<'db> Deserializer<'db> {
                 .map_err(crate::deserializer::error::InnerError::from)?;
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, &everything)?,
                 b"PRNT" => deserializer.decode_prnt_chunk(&chunk.data)?,
                 b"END\0" => {
                     deserializer.decode_end_chunk(&chunk.data)?;
