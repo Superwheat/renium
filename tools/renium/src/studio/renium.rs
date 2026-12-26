@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, thread};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -195,6 +195,15 @@ pub(super) fn windows() -> Vec<Session> {
         .collect()
 }
 
+/// The windows with the time each wrote its file. One that was ended leaves
+/// its file, and a later one gets the same number in Wine.
+fn dated_windows() -> Vec<(Session, Option<SystemTime>)> {
+    let written = |file: &Path| fs::metadata(file).and_then(|file| file.modified()).ok();
+    (windows().into_iter())
+        .map(|window| (window.clone(), written(&window.0)))
+        .collect()
+}
+
 /// Opens a place in a window that stays behind the others, and tells the pid
 /// of its engine.
 pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
@@ -209,21 +218,21 @@ pub(crate) fn open(program: &Path, target: &StudioReopenTarget) -> Result<u32> {
         workflows::vinegar::prepare_renium_prefix()?;
         super::input::open_behind("renium-shell.exe")?;
     }
-    let before = windows();
+    let before = dated_windows();
     let mut ended = start(program, &["--background", key, &place].map(OsStr::new))?;
     let started = Instant::now();
     let mut note = WaitNote::new();
     loop {
         let over = ended();
         // It may have handed over to a newer build of itself.
-        let mut windows = windows();
+        let mut windows = dated_windows();
         windows.retain(|window| !before.contains(window));
-        if let Some(why) = windows.iter().find_map(Session::failure) {
+        if let Some(why) = windows.iter().find_map(|(window, _)| window.failure()) {
             bail!("Renium Studio did not start: {why}");
         }
         let shows = |place| headless::same_place(&place, target);
-        let opened = (windows.iter()).find(|window| window.place().is_some_and(shows));
-        if let Some(engine) = opened.and_then(Session::engine) {
+        let opened = (windows.iter()).find(|(window, _)| window.place().is_some_and(shows));
+        if let Some(engine) = opened.and_then(|(window, _)| window.engine()) {
             return Ok(engine);
         }
         ensure!(
