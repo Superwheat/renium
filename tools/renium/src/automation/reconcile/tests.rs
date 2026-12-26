@@ -4034,6 +4034,11 @@ fn a_script_that_loses_what_both_sides_put_into_it_has_its_plain_file() {
         let mut document = settings_document(side.entries.get(store)).unwrap();
         document.instances[3].parent_index = Some(one);
         document.instances[4].parent_index = Some(other);
+        // Without a last sync these tell that an instance moved.
+        for instance in &mut document.instances[1..] {
+            let unique_id = super::sim::unique_id(&instance.settings_id);
+            instance.properties.insert("UniqueId".into(), unique_id);
+        }
         let store_now = SnapshotEntry::File(encode_settings_bytecode(&document).unwrap());
         side.entries.insert(store.into(), store_now);
         side

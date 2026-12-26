@@ -14,7 +14,7 @@ use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureR
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
 use crate::settings::bytecode::visit_reference_objects_mut;
-use crate::tests::support::{SimRng as Rng, run_seeds, settings_instance};
+use crate::tests::support::{SimRng as Rng, run_seeds, run_seeds_and, settings_instance};
 
 mod syncs;
 
@@ -1571,7 +1571,7 @@ fn run_decision_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 
 #[test]
 fn seeded_decisions_by_id_keep_the_laws_of_a_conflict_record() {
-    run_seeds(80, run_decision_seed);
+    run_seeds_and(80, &[1030002900], run_decision_seed);
 }
 
 /// The files the daemon holds as what Studio holds, at the Studio version
