@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,14 +11,16 @@ use serde_json::{Value, json};
 
 use super::{config, workflows};
 use crate::app;
-use crate::automation::reconcile::pair_state;
+use crate::automation::reconcile::{canonical_string, pair_state};
 use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
 use crate::cloud::place_file::{validate_file, validate_size};
+use crate::editor::review::local_place_path_for_pid;
 use crate::rbx::model::RbxPlaceFormat;
+use crate::studio::automation::studio_login::StudioLogin;
 use crate::studio::bridge::{BridgeApplicationError, BridgeServer, BridgeTarget};
-use crate::system::files::{absolutize_for_daemon, create_unique_directory};
+use crate::system::files::{absolutize_for_daemon, atomic_write_note, create_unique_directory};
 
 const PUBLISH_SECONDS: u64 = 120;
 const LIVE_SYNC_SETTLE_SECONDS: f64 = 20.0;
@@ -26,6 +28,30 @@ const STUDIO_PUBLISH_ACTION: &str = "publishToRobloxAction";
 const STUDIO_PUBLISH_WAIT: Duration = Duration::from_secs(600);
 const STUDIO_PUBLISH_VERSION_GRACE: Duration = Duration::from_secs(2);
 const STUDIO_PUBLISH_HISTORY_WAIT: Duration = Duration::from_secs(3);
+#[cfg(not(target_os = "macos"))]
+const NO_DESTINATION: &str = "This place was opened from a file, and Renium has not published that file yet. `rbx publish --as PLACE_ID` publishes it to a place on Roblox, `rbx publish --as new` to a new private experience; from then on `rbx publish` alone takes this file there";
+#[cfg(target_os = "macos")]
+const NO_DESTINATION: &str = "This place was opened from a file, so Studio knows no place on Roblox for it. `rbx publish --as PLACE_ID --open-cloud` publishes it to one with an Open Cloud key";
+const NEW_EXPERIENCE_URL: &str = "https://apis.roblox.com/universes/v1/universes/create";
+/// The empty baseplate from which Studio makes a new experience.
+const NEW_EXPERIENCE: &str = r#"{"templatePlaceId":95206881}"#;
+
+/// Where `--as` publishes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishAs {
+    /// A private experience made for it.
+    New,
+    Place(i64),
+}
+
+fn publish_as(text: &str) -> Result<PublishAs, String> {
+    if text.eq_ignore_ascii_case("new") {
+        return Ok(PublishAs::New);
+    }
+    let id = text.parse::<i64>().ok().filter(|id| *id > 0);
+    id.map(PublishAs::Place)
+        .ok_or_else(|| "a place id, or `new` for a new private experience".to_string())
+}
 
 #[derive(Args)]
 #[command(group = clap::ArgGroup::new("publish_target").args(["open_cloud", "publish_as"]).multiple(true))]
@@ -47,12 +73,12 @@ pub(crate) struct PublishArgs {
     file: Option<PathBuf>,
     #[arg(
         long = "as",
-        value_name = "PLACE_ID",
+        value_name = "PLACE_ID|new",
         conflicts_with_all = ["file", "place_id"],
-        value_parser = clap::value_parser!(i64).range(1..),
-        help = "Publish the open Studio place to another place using Studio's Publish As API (add --open-cloud to upload through Open Cloud instead)"
+        value_parser = publish_as,
+        help = "Publish the open Studio place to another place, or to a new private experience, using Studio's Publish As API (add --open-cloud to upload through Open Cloud instead)"
     )]
-    publish_as: Option<i64>,
+    publish_as: Option<PublishAs>,
     #[arg(
         long,
         requires = "publish_target",
@@ -63,7 +89,7 @@ pub(crate) struct PublishArgs {
         long,
         requires = "publish_target",
         value_parser = clap::value_parser!(i64).range(1..),
-        help = "Universe of the destination place; defaults to the project's or open place's experience"
+        help = "Universe of the destination place, when Roblox does not tell it"
     )]
     universe: Option<i64>,
     #[arg(long, requires = "open_cloud", value_parser = clap::value_parser!(i64).range(1..))]
@@ -115,14 +141,18 @@ fn validate_args(args: &PublishArgs) -> Result<()> {
         !(args.allow_pending && args.open_cloud && args.publish_as.is_none()),
         "--allow-pending applies only when publishing from an open Studio (omit --open-cloud or pass --as PLACE_ID)"
     );
+    ensure!(
+        args.publish_as != Some(PublishAs::New) || !(args.open_cloud || args.saved),
+        "`--as new` makes the experience under Studio's login and publishes there; omit --open-cloud and --saved"
+    );
     Ok(())
 }
 
 pub(crate) fn run(args: PublishArgs, project: Option<&Path>) -> Result<()> {
     validate_args(&args)?;
     let result = match (args.publish_as, args.open_cloud) {
-        (Some(_), true) => publish_as_open_cloud(&args, project)?,
-        (Some(_), false) => publish_as_from_studio(&args, project)?,
+        (Some(PublishAs::Place(target)), true) => publish_as_open_cloud(&args, project, target)?,
+        (Some(target), _) => publish_as_from_studio(&args, project, target)?,
         (None, true) => open_cloud(&args, project)?,
         (None, false) => publish_from_studio(&args, project)?,
     };
@@ -282,9 +312,26 @@ fn publish_from_studio(args: &PublishArgs, project: Option<&Path>) -> Result<Val
     Ok(result)
 }
 
-fn publish_as_from_studio(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
-    let target_place = args.publish_as.context("--as needs a place id")?;
-    let target_universe = cloud::command::discover_identity(project, args.universe, None)?.game_id;
+/// The universe `place` is in: the one named, the one Roblox tells, or that of
+/// the project.
+fn universe_of(place: i64, args: &PublishArgs, project: Option<&Path>) -> Result<Option<i64>> {
+    let named = args.universe;
+    let told = named.or_else(|| crate::automation::lookup_universe_for_place(place).ok());
+    match told {
+        Some(universe) => Ok(Some(universe)),
+        None => Ok(cloud::command::discover_identity(project, None, None)?.game_id),
+    }
+}
+
+fn publish_as_from_studio(
+    args: &PublishArgs,
+    project: Option<&Path>,
+    target: PublishAs,
+) -> Result<Value> {
+    let (target_place, target_universe) = match target {
+        PublishAs::New => (None, None),
+        PublishAs::Place(place) => (Some(place), universe_of(place, args, project)?),
+    };
     let preflight = studio_preflight(args, project)?;
     let mut result = daemon_result(
         op::PLACE_PUBLISH,
@@ -292,6 +339,7 @@ fn publish_as_from_studio(args: &PublishArgs, project: Option<&Path>) -> Result<
         json!({
             "dryRun": args.dry_run,
             "allowPending": args.allow_pending,
+            "newExperience": target == PublishAs::New,
             "targetPlaceId": target_place,
             "targetUniverseId": target_universe,
             "saved": args.saved,
@@ -322,19 +370,75 @@ pub(crate) fn studio_result(
         .get("dryRun")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if let Some(target_place) = parameters
-        .get("targetPlaceId")
-        .and_then(Value::as_i64)
-        .filter(|&id| id > 0)
-    {
-        return studio_publish_as_result(
-            context,
-            parameters,
-            bridge,
-            runtime,
-            target_place,
-            dry_run,
-        );
+    let id = |key: &str| {
+        let id = parameters.get(key).and_then(Value::as_i64);
+        id.filter(|&id| id > 0)
+    };
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+    let on_roblox = info.place_id.is_some_and(|id| id > 0);
+    let root = Path::new(&context.root);
+    // A place that Studio opened from a file has no destination of its own.
+    let file = match on_roblox {
+        true => None,
+        false => {
+            local_place_path_for_pid(bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?)
+                .and_then(|file| canonical_string(&file).ok())
+        }
+    };
+    let new_experience = parameters["newExperience"] == true;
+    ensure!(
+        !(new_experience && cfg!(target_os = "macos")),
+        "`rbx publish --as new` works on Windows and Linux"
+    );
+    let target = match id("targetPlaceId") {
+        _ if new_experience && dry_run => {
+            return Ok(json!({
+                "ok": true, "published": false, "dryRun": true, "source": "studio",
+                "method": "studioPublishAs", "runtimeId": runtime,
+                "note": "This makes a private experience of the Studio login's account and publishes there",
+            }));
+        }
+        _ if new_experience => Some(create_experience(bridge)?),
+        Some(place) => Some((id("targetUniverseId").or(context.game_id), place)),
+        None if on_roblox => None,
+        None => {
+            let known = file
+                .as_ref()
+                .and_then(|file| published_files(root).remove(file));
+            let (game, place) = known.context(NO_DESTINATION)?;
+            Some((Some(game), place))
+        }
+    };
+    if let Some(target) = target {
+        let published =
+            studio_publish_as_result(context, parameters, bridge, runtime, target, dry_run);
+        let mut result = match target {
+            (Some(game), place) if new_experience => published.with_context(|| {
+                format!(
+                    "The private experience {game} was made, but nothing is published to its place yet; `rbx publish --as {place}` tries again"
+                )
+            })?,
+            _ => published?,
+        };
+        if let (true, Some(file), Some(game), Some(place)) = (
+            result["published"] == true,
+            file,
+            result["gameId"].as_i64(),
+            result["placeId"].as_i64(),
+        ) {
+            match remember_published_file(root, file, (game, place)) {
+                Ok(false) => {}
+                Ok(true) => {
+                    result["note"] = json!("From now on `rbx publish` alone takes this file there");
+                }
+                Err(error) => {
+                    result["note"] = json!(format!(
+                        "It is published, but Renium could not note where: {error:#}"
+                    ));
+                }
+            }
+        }
+        return Ok(result);
     }
     let began = SystemTime::now();
     let result = bridge
@@ -363,6 +467,47 @@ pub(crate) fn studio_result(
         bridge.remember_publish(runtime, version, began);
     }
     Ok(result)
+}
+
+fn published_files_path(root: &Path) -> PathBuf {
+    root.join(".renium").join("published-files.json")
+}
+
+/// The place, with its universe, each place file was last published to.
+fn published_files(root: &Path) -> BTreeMap<String, (i64, i64)> {
+    let bytes = fs::read(published_files_path(root)).ok();
+    let files = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    files.unwrap_or_default()
+}
+
+/// Whether that is new for `file`.
+fn remember_published_file(root: &Path, file: String, target: (i64, i64)) -> Result<bool> {
+    let mut files = published_files(root);
+    if files.insert(file, target) == Some(target) {
+        return Ok(false);
+    }
+    super::version_control::ensure_renium_local_state_ignored(root)?;
+    atomic_write_note(
+        &published_files_path(root),
+        &serde_json::to_vec_pretty(&files)?,
+    )?;
+    Ok(true)
+}
+
+/// Makes a private experience of the account Studio is signed in with.
+fn create_experience(bridge: &BridgeServer) -> Result<(Option<i64>, i64)> {
+    let answer = StudioLogin::connect(bridge)?
+        .post(
+            NEW_EXPERIENCE_URL,
+            "application/json",
+            NEW_EXPERIENCE.as_bytes(),
+        )
+        .context("Roblox made no new experience")?;
+    let made: Value = serde_json::from_str(&answer).unwrap_or_default();
+    match (made["universeId"].as_i64(), made["rootPlaceId"].as_i64()) {
+        (Some(game), Some(place)) => Ok((Some(game), place)),
+        _ => bail!("Roblox answered without the ids of the new experience: {answer}"),
+    }
 }
 
 // AssetService:SavePlaceAsync only works where the Save Place API is enabled.
@@ -441,11 +586,9 @@ pub(super) fn copy_open_place(
     Ok(services.map(serde_json::from_value).transpose()?)
 }
 
-fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>) -> Result<Value> {
+fn publish_as_open_cloud(args: &PublishArgs, project: Option<&Path>, target: i64) -> Result<Value> {
     cloud::keys::select(args.key.clone());
-    let target = args.publish_as.context("--as needs a place id")?;
-    let identity = cloud::command::discover_identity(project, args.universe, None)?;
-    let game_id = identity.game_id.context(
+    let game_id = universe_of(target, args, project)?.context(
         "Publishing as another place requires its universe; pass --universe ID when it is not the project's experience",
     )?;
     let identity = cloud::CloudIdentity {
@@ -623,11 +766,11 @@ fn studio_publish_as_result(
     _parameters: &Value,
     _bridge: &BridgeServer,
     _runtime: &str,
-    _target_place: i64,
+    _target: (Option<i64>, i64),
     _dry_run: bool,
 ) -> Result<Value> {
     bail!(
-        "Studio native Publish As is currently supported on Windows; pass --open-cloud to publish from Studio through Open Cloud"
+        "Studio's own Publish As works on Windows and Linux; pass --open-cloud to publish from Studio through Open Cloud"
     )
 }
 
@@ -637,21 +780,16 @@ fn studio_publish_as_result(
     parameters: &Value,
     bridge: &BridgeServer,
     runtime: &str,
-    target_place: i64,
+    (target_universe, target_place): (Option<i64>, i64),
     dry_run: bool,
 ) -> Result<Value> {
     let saved = parameters
         .get("saved")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let target_universe = parameters
-        .get("targetUniverseId")
-        .and_then(Value::as_i64)
+    let target_universe = target_universe
         .filter(|&id| id > 0)
-        .or_else(|| context.game_id.filter(|&id| id > 0))
-        .context(
-            "Publishing as another place requires its universe; pass --universe ID when it is not the open place's or project's experience",
-        )?;
+        .context("Roblox did not tell the universe of that place; pass --universe ID")?;
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
     let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
@@ -1380,6 +1518,14 @@ mod tests {
             cloud_request_with_type(Path::new("a.rbxl"), false)["query"]["versionType"],
             "Saved"
         );
+        for (target, expected) in [("5", PublishAs::Place(5)), ("new", PublishAs::New)] {
+            let args = args(&["rbx", "publish", "--as", target]);
+            assert_eq!(args.publish_as, Some(expected));
+        }
+        for target in ["0", "Lobby"] {
+            assert!(crate::cli::Cli::try_parse_from(["rbx", "publish", "--as", target]).is_err());
+        }
+        assert!(validate_args(&args(&["rbx", "publish", "--as", "new", "--open-cloud"])).is_err());
         assert!(args(&["rbx", "publish", "--dry-run"]).dry_run);
         assert!(args(&["rbx", "publish", "--open-cloud"]).open_cloud);
         for options in [
@@ -1460,6 +1606,22 @@ mod tests {
         assert!(!save_place_api_refused("connection closed"));
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[test]
+    fn a_place_file_keeps_the_place_it_was_published_to() {
+        let root = crate::tests::support::temp_dir("published-files");
+        assert!(published_files(&root).is_empty());
+        let remember =
+            |file: &str, target| remember_published_file(&root, file.to_string(), target).unwrap();
+        assert!(remember("Game.rbxl", (10, 20)));
+        assert!(!remember("Game.rbxl", (10, 20)));
+        assert!(remember("Test.rbxl", (11, 21)));
+        assert!(remember("Game.rbxl", (10, 22)));
+        let files = published_files(&root);
+        assert_eq!(files["Game.rbxl"], (10, 22));
+        assert_eq!(files["Test.rbxl"], (11, 21));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

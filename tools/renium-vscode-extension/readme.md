@@ -14,7 +14,7 @@ computer that holds the folder.
 Open the place in Studio and a folder for the project in your editor. For a new
 project, run **Renium: Pull from Studio**, then **Renium: Start Live Sync**. For a
 project that already has files, start Live Sync without pulling, so your files are
-not replaced. Edits made during Play wait for Edit mode, and a conflict asks which
+not replaced. Edits made during Play reach the Edit place at once, and a conflict asks which
 version to keep. **Renium: Open Menu** has sync, places, packages, Git, settings
 and diagnostics.
 
