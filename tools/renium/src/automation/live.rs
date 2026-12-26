@@ -2852,6 +2852,7 @@ fn reconcile_published_changes(
                 .map(|path| project.root.join(path)),
         )
         .collect::<BTreeSet<_>>();
+    let kept = (published.preserved.iter().map(PathBuf::as_path)).collect::<BTreeSet<_>>();
     for path in candidates {
         // Publication also contains generated sourcemaps, link locks and
         // displaced-file backups, which are not editor inputs to this watcher.
@@ -2861,7 +2862,13 @@ fn reconcile_published_changes(
             continue;
         }
         let relative = path.strip_prefix(&project.root).unwrap_or(&path);
-        if let Some(expected) = published.expected.get(relative) {
+        let expected = published.expected.get(relative);
+        if expected.is_some() && kept.contains(relative) {
+            // A merged file holds what both sides do and work of its own, so
+            // no state of it is known to be Studio's.
+            baseline.remove(&path);
+            pending.insert(path);
+        } else if let Some(expected) = expected {
             record_accepted_stamp(
                 &project.root,
                 &path,
@@ -4856,6 +4863,37 @@ mod tests {
         assert!(synced("New.luau", None));
         assert!(!synced("Queued.luau", Some("1")));
         assert!(guard.synced(Path::new("sourcemap.json"), None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_which_a_pull_kept_edits_goes_to_studio() {
+        let root = crate::tests::support::temp_dir("live-merged-pull");
+        let service = root.join("src/ReplicatedStorage");
+        fs::create_dir_all(&service).unwrap();
+        let (merged, taken) = (service.join("Merged.luau"), service.join("Taken.luau"));
+        for path in [&merged, &taken] {
+            fs::write(path, "1").unwrap();
+        }
+        let project = project_at(&root);
+        let mut baseline = scan(&project).unwrap();
+        let relative = |path: &Path| path.strip_prefix(&root).unwrap().to_path_buf();
+        let mut published = PublishedProjectChanges {
+            preserved: vec![relative(&merged)],
+            ..Default::default()
+        };
+        for path in [&merged, &taken] {
+            fs::write(path, "2").unwrap();
+            let state = crate::snapshot::export::file_publish_state(b"2");
+            published.expected.insert(relative(path), Some(state));
+        }
+        let current = scan(&project).unwrap();
+        let mut pending = BTreeSet::new();
+        reconcile_published_changes(&project, &mut baseline, &current, &mut pending, &published);
+        assert_eq!(pending, BTreeSet::from([merged]));
+        let (mut queued, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        queue_scan_changes(&project, &baseline, &current, &mut queued, &mut blocked);
+        assert_eq!(queued, pending);
         fs::remove_dir_all(root).unwrap();
     }
 
