@@ -13,9 +13,12 @@ use super::place_file::asked_service;
 use super::version_control::{RowsOf, rows_apart};
 use crate::automation::reconcile::{rows_as_whole, under_ids_of};
 use crate::editor::sync::is_lua_source_class;
-use crate::settings::bytecode::blocks::{decode_rows_with_structure, rows_referring};
+use crate::settings::bytecode::blocks::{
+    decode_rows_with_structure, external_reference_targets, is_block_store, rows_referring,
+};
 use crate::settings::bytecode::{
-    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, for_each_reference,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
+    for_each_reference,
 };
 use crate::settings::tree::DUPLICATE_REPAIR_GROUP_LIMIT;
 use crate::system::files::service_settings_path;
@@ -48,12 +51,15 @@ struct Apart {
     unsure: [Vec<bool>; 2],
 }
 
+fn store_of(root: &Path, service: &str) -> Option<Vec<u8>> {
+    std::fs::read(service_settings_path(&root.join(service))).ok()
+}
+
 impl Apart {
-    fn of(roots: [&Path; 2], service: &String) -> Option<Self> {
-        let store = |root: &Path| std::fs::read(service_settings_path(&root.join(service))).ok();
-        let stores = [store(roots[0])?, store(roots[1])?];
+    fn of(roots: [&Path; 2], service: &str) -> Option<Self> {
+        let stores = [store_of(roots[0], service)?, store_of(roots[1], service)?];
         Some(Self {
-            service: service.clone(),
+            service: service.to_string(),
             sides: rows_apart(&stores[0], &stores[1]).ok()??,
             stores,
             unsure: Default::default(),
@@ -122,8 +128,9 @@ fn named_twins(services: &[Apart]) -> Result<Vec<(String, String)>> {
 /// hold the same and a comparison in words does not name. It reads the ones
 /// that differ, the twins it may pair them with, the ones that refer to any
 /// it may pair otherwise and every script, whose text stands in a file, with
-/// all above these. What their values and `asked` name and what stands beside
-/// any of them stand there without their values.
+/// all above these. What their values, those of the services read whole and
+/// `asked` name and what stands beside any of them stand there without their
+/// values.
 pub(super) fn stores_apart(
     roots: [&Path; 2],
     services: &BTreeSet<String>,
@@ -151,10 +158,15 @@ pub(super) fn stores_apart(
         (apart.mostly_same() == [true; 2]).then_some(apart)
     };
     let mut apart = (all.into_par_iter().filter_map(apart)).collect::<Vec<_>>();
+    if apart.is_empty() {
+        return Ok(stores);
+    }
+    let others = (services.iter())
+        .filter(|service| apart.iter().all(|apart| apart.service != **service))
+        .collect::<Vec<_>>();
     let mut into = Unsure {
-        paths: (services.iter())
-            .filter(|service| apart.iter().all(|apart| apart.service != **service))
-            .map(|service| vec![service.clone()])
+        paths: (others.iter())
+            .map(|service| vec![service.to_string()])
             .collect(),
         ..Default::default()
     };
@@ -182,6 +194,11 @@ pub(super) fn stores_apart(
         .collect::<Result<Vec<_>>>()?;
     let mut named = Named::default();
     (whole.iter().flatten()).for_each(|(_, read)| named.add_all(read));
+    for service in others {
+        for store in roots.iter().filter_map(|root| store_of(root, service)) {
+            named.add_store(&store)?;
+        }
+    }
     let documents = (apart.par_iter().zip(whole))
         .map(|(apart, whole)| apart.documents(whole, &named, &classes, asked))
         .collect::<Result<Vec<_>>>()?;
@@ -211,17 +228,33 @@ impl Named {
         }
     }
 
+    /// Adds what a store refers to in others.
+    fn add_store(&mut self, store: &[u8]) -> Result<()> {
+        if !is_block_store(store) {
+            self.add_all(&decode_settings_bytecode(store)?.instances);
+            return Ok(());
+        }
+        for target in external_reference_targets(store, None)?.1 {
+            self.ids.extend(target.ids);
+            self.add_path(target.path_segments.unwrap_or_default());
+        }
+        Ok(())
+    }
+
     fn add(&mut self, reference: &Map<String, Value>) {
         for selector in ["settingsId", "instanceId"] {
             let id = reference.get(selector).and_then(Value::as_str);
             self.ids.extend(id.map(str::to_string));
         }
         let path = reference.get("pathSegments").and_then(Value::as_array);
-        let Some(path) = path else {
-            return;
-        };
-        let end = path.iter().fold(0, |at, name| {
-            let name = name.as_str().unwrap_or_default().to_string();
+        if let Some(path) = path {
+            let names = path.iter().map(|name| name.as_str().unwrap_or_default());
+            self.add_path(names.map(str::to_string));
+        }
+    }
+
+    fn add_path(&mut self, names: impl IntoIterator<Item = String>) {
+        let end = names.into_iter().fold(0, |at, name| {
             let next = self.steps.len() + 1;
             *self.steps.entry((at, name)).or_insert(next)
         });
