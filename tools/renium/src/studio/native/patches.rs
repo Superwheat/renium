@@ -500,9 +500,11 @@ pub(crate) const STUDIO_FLAGS: [(&str, &str); 3] = [
     ("FIntStudioPerInstanceMemoryMB", "1"),
     // Each window of a test asks the one that started it for the arguments,
     // and runs without them when a busy computer needs more than 4 s for that.
+    // One that nobody answers, as when a test of another Studio ends just then,
+    // waits for all of this.
     (
         "FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs",
-        "30000",
+        "10000",
     ),
 ];
 
@@ -859,11 +861,11 @@ mod tests {
     fn the_flags_are_where_studio_reads_them_and_hide_no_other_flag() {
         let root = crate::tests::support::temp_dir("studio-flags");
         let [shared, beside] = ["user", "program"].map(|folder| root.join(folder).join(FLAG_FILE));
-        let raised = r#"{"FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let raised = r#"{"FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"10000"}"#;
         let other = r#"{"FFlagOther":"True"}"#;
-        let with_other = r#"{"FFlagOther":"True","FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let with_other = r#"{"FFlagOther":"True","FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"10000"}"#;
         let own = r#"{"FIntStudioMaxInstanceCount":"4"}"#;
-        let with_own = r#"{"FIntStudioMaxInstanceCount":"4","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let with_own = r#"{"FIntStudioMaxInstanceCount":"4","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"10000"}"#;
         let broken = "{ not json";
         for (sealed, before, after) in [
             (false, [None, None], [None, Some(raised)]),

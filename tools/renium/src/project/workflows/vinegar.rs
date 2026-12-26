@@ -800,7 +800,7 @@ pub(crate) mod tests {
     #[test]
     fn vinegars_configuration_gets_the_flags_and_keeps_the_rest() {
         const COUNT: &str = "FIntStudioMaxInstanceCount = \"100000\"\n";
-        const OTHERS: &str = "FIntStudioPerInstanceMemoryMB = \"1\"\nFIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs = \"30000\"\n";
+        const OTHERS: &str = "FIntStudioPerInstanceMemoryMB = \"1\"\nFIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs = \"10000\"\n";
         let table = format!("[studio.fflags]\n{COUNT}{OTHERS}");
         for (before, after) in [
             ("", Some(table.clone())),
