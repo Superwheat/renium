@@ -2284,6 +2284,9 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
+	if ctx ~= nil and propertyName == "CollisionGroupData" then
+		ctx.noteCollisionGroups()
+	end
 	if token ~= nil then
 		token.writing = nil
 	end
@@ -2331,7 +2334,11 @@ local function writePropertyForSync(
 					`Roblox did not retain CFrame; the part is held by {joint:GetFullName()}, so move the assembly root or recreate the model instead`
 			end
 		end
-		local detail = `wanted {tostring(value)}; has {tostring(current)}`
+		-- An answer carries text alone.
+		local function shown(held: any): string
+			return if type(held) == "string" and utf8.len(held) == nil then `{#held} bytes` else tostring(held)
+		end
+		local detail = `wanted {shown(value)}; has {shown(current)}`
 		if propertyName == "CFrame" then
 			detail ..= `; had {tostring(before)}; anchored {tostring((instance :: any).Anchored)}`
 		end
@@ -3494,8 +3501,9 @@ local function writeDecodedProperty(instance, propertyName, decoded, ctx, stats,
 	local okRead, current = readProperty(instance, propertyName)
 	-- A CFrame that only differs by Float32 rounding is what readback would
 	-- accept anyway; rewriting it would re-solve joints and move neighbours.
+	-- Content that names nothing is an empty text in the files.
 	if not nativeFont and okRead and (exactValuesEqual(current, decoded)
-		or propertyName == "CFrame" and propertyValuesEqual(instance, propertyName, current, decoded)) then
+		or (propertyName == "CFrame" or decoded == "") and propertyValuesEqual(instance, propertyName, current, decoded)) then
 		stats.noops += 1
 		return true, nil
 	end

@@ -57,6 +57,10 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
             )
             .with_property("SignalBehavior", rbx_dom_weak::types::Enum::from_u32(2))
             .with_property(
+                "CollisionGroupData",
+                rbx_dom_weak::types::BinaryString::new(),
+            )
+            .with_property(
                 "WorldPivotData",
                 CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
             ),
@@ -94,11 +98,20 @@ fn changed_field_scan_knows_class_defaults_and_asset_spellings() {
         "Studio's own service state the project never carries"
     );
     let workspace = place.get_by_ref(place.root().children()[0]).unwrap();
-    assert!(
-        workspace
-            .properties
-            .contains_key(&rbx_dom_weak::Ustr::from("Gravity"))
-    );
+    for kept in ["Gravity", "CollisionGroupData"] {
+        assert!(workspace.properties.contains_key(&kept.into()));
+    }
+    let groups = |base64: &str| {
+        let value = json!({"_type": "BinaryString", "base64": base64});
+        Map::from_iter([("CollisionGroupData".to_string(), value)])
+    };
+    for (encoded, changed) in [
+        ("AQEABP////8HRGVmYXVsdA==", 0),
+        ("AQIABP////8HRGVmYXVsdAEE/////wRDYXJz", 1),
+    ] {
+        let changes = changed_fields_of(Some("Workspace"), &groups(encoded), &Map::new(), false);
+        assert_eq!(changes.len(), changed, "{encoded}");
+    }
     let attribute =
         serde_json::from_value::<Map<String, Value>>(json!({"Anchored": false})).unwrap();
     assert_eq!(
@@ -454,6 +467,14 @@ fn a_member_older_stores_lack_is_no_difference() {
         let bare = compare(ground(Some(cells)), ground(None), &services, &args(&[])).unwrap();
         assert_eq!(bare["changed"], changed, "{bare}");
     }
+    let mut grouped = ground(None);
+    let workspace = grouped.root().children()[0];
+    let groups = b"\x01\x02\x00\x04\xff\xff\xff\xff\x07Default\x01\x04\xff\xff\xff\xff\x04Cars";
+    let groups = Variant::BinaryString(groups.to_vec().into());
+    let workspace = grouped.get_by_ref_mut(workspace).unwrap();
+    (workspace.properties).insert("CollisionGroupData".into(), groups);
+    let grouped = compare(grouped, ground(None), &services, &args(&[])).unwrap();
+    assert_eq!(grouped["changed"], 1, "{grouped}");
 }
 
 #[test]

@@ -70,8 +70,8 @@ fn format_field_pair(
     {
         return pair;
     }
-    if name == "CollisionGroups"
-        && matches!(class_name, None | Some("PhysicsService"))
+    if name == "CollisionGroupData"
+        && matches!(class_name, None | Some("Workspace"))
         && let Some(pair) = format_collision_groups_pair(before, after)
     {
         return pair;
@@ -251,31 +251,24 @@ struct DecodedCollisionGroups {
     non_collidable_pairs: BTreeSet<(String, String)>,
 }
 
+/// Nothing where both have the same groups, under other numbers.
 fn format_collision_groups_pair(
     before: Option<&Value>,
     after: Option<&Value>,
 ) -> Option<(Value, Value, Option<Value>)> {
-    let before_decoded = match before {
-        Some(v) => Some(decode_collision_groups(&decode_base64_value(Some(v))?.1)?),
-        None => None,
+    let decoded = |side: Option<&Value>| match side {
+        Some(_) => decode_collision_groups(&decode_base64_value(side)?.1),
+        None => Some(DecodedCollisionGroups {
+            groups: vec!["Default".into()],
+            non_collidable_pairs: BTreeSet::new(),
+        }),
     };
-    let after_decoded = match after {
-        Some(v) => Some(decode_collision_groups(&decode_base64_value(Some(v))?.1)?),
-        None => None,
+    let (old, new) = (decoded(before)?, decoded(after)?);
+    let diff = collision_groups_diff_json(&old, &new);
+    let side = |given: Option<&Value>, groups| {
+        given.map_or(Value::Null, |_| collision_groups_side_json(groups))
     };
-    let before_json = before_decoded
-        .as_ref()
-        .map(collision_groups_side_json)
-        .unwrap_or(Value::Null);
-    let after_json = after_decoded
-        .as_ref()
-        .map(collision_groups_side_json)
-        .unwrap_or(Value::Null);
-    let diff = match (&before_decoded, &after_decoded) {
-        (Some(old), Some(new)) => Some(collision_groups_diff_json(old, new)),
-        _ => None,
-    };
-    Some((before_json, after_json, diff))
+    (diff != json!({})).then(|| (side(before, &old), side(after, &new), Some(diff)))
 }
 
 fn decode_collision_groups(bytes: &[u8]) -> Option<DecodedCollisionGroups> {
@@ -573,8 +566,8 @@ mod tests {
         });
 
         let entry = format_changed_field(
-            Some("PhysicsService"),
-            "CollisionGroups",
+            Some("Workspace"),
+            "CollisionGroupData",
             Some(&before),
             Some(&after),
         );
@@ -592,5 +585,19 @@ mod tests {
             entry["diff"]["addedNonCollidablePairs"],
             json!([["Players", "Players"]])
         );
+        let of = |before, after| {
+            format_changed_field(Some("Workspace"), "CollisionGroupData", before, after)
+        };
+        let removed = of(Some(&before), None);
+        assert_eq!(removed["diff"], json!({"removedGroups": ["Players"]}));
+        let moved = json!({
+            "_type": "BinaryString",
+            "base64": base64::encode(encode_collision_groups(&[
+                (0, -1, "Default"),
+                (2, -1, "Players"),
+            ])),
+        });
+        let moved = of(Some(&before), Some(&moved));
+        assert!(moved.get("diff").is_none() && moved["before"] != moved["after"]);
     }
 }
