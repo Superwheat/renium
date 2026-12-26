@@ -2401,6 +2401,80 @@ fn what_moved_out_of_a_lost_store_stays_where_it_is() -> Result<()> {
     Ok(())
 }
 
+/// The path by which `holder` in ServerStorage refers to something.
+fn path_of_reference(day: &Day<'_>, holder: &str) -> Result<Vec<String>> {
+    let store = SettingsBytecode::read_file(&day.root.join(&day.scopes["ServerStorage"][0]))?;
+    let mut rows = store.instances.iter();
+    let row = rows.find(|row| row.name == holder).context("no holder")?;
+    let path = row.properties["Value"]["pathSegments"].as_array();
+    let path = path.context("no path")?.iter().filter_map(text);
+    Ok(path.map(str::to_string).collect())
+}
+
+#[test]
+fn a_store_that_came_back_from_studio_gives_references_its_places() -> Result<()> {
+    for command in ["pl", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "Folder", "root"),
+                ("box", "Box", "Folder", "root"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        if let Some(early) = day.studio.borrow_mut().nodes.get_mut("early") {
+            early.value = Some("tool".into());
+        }
+        day.pull()?;
+        let own = "ReplicatedStorage";
+        day.move_row("tool", [own, own], "box")?;
+        assert_eq!(path_of_reference(&day, "Early")?, [own, "Box", "Tool"]);
+        fs::remove_file(day.root.join(&day.scopes[own][0]))?;
+        day.run(command)?;
+        assert_eq!(
+            path_of_reference(&day, "Early")?,
+            [own, "Tool"],
+            "{command}"
+        );
+        assert_eq!(day.references()?[1]["early"].as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_reference_of_the_files_follows_what_studio_moved() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "Folder", "root"),
+            ("box", "Box", "Folder", "root"),
+            ("near", "Near", "Folder", "root2"),
+        ],
+    )?;
+    let own = "ReplicatedStorage";
+    let store = day.root.join(&day.scopes["ServerStorage"][0]);
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let mut late =
+        SettingsBytecodeInstance::new("late".into(), "Late".into(), "ObjectValue".into(), Some(0));
+    let tool = json!({
+        "_type": "Ref", "settingsId": "tool", "pathOrdinals": [1, 1], "pathSegments": [own, "Tool"],
+    });
+    late.properties.insert("Value".into(), tool);
+    document.instances.push(late);
+    document.write_file(&store)?;
+    if let Some(tool) = day.studio.borrow_mut().nodes.get_mut("tool") {
+        tool.parent = Some("box".into());
+    }
+    day.run("lon")?;
+    assert_eq!(path_of_reference(&day, "Late")?, [own, "Box", "Tool"]);
+    let studio = day.studio.borrow();
+    let late = studio.nodes.values().find(|node| node.name == "Late");
+    assert_eq!(late.context("no Late")?.value.as_deref(), Some("tool"));
+    Ok(())
+}
+
 #[test]
 fn a_script_that_lost_its_children_empties_no_lost_store() -> Result<()> {
     for command in ["ps", "lon"] {
@@ -2709,10 +2783,10 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
-        1001000539, 1002000305, 1002000701, 1003002896,
+        1001000539, 1002000305, 1002000701, 1003002896, 6000108,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2728,7 +2802,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489,
+            1003002802, 1006000935, 1006003489, 6000094, 6000384, 6000912,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );

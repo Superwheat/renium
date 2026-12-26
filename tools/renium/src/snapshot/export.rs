@@ -991,12 +991,15 @@ impl ExportProjectStage {
     }
 
     /// Has the stores beside the `published` ones name what moves there by its
-    /// new place. Answers those that changes, and which of them have work that
-    /// Studio does not.
+    /// new place, and what the `lost` ones that Studio gives back hold by its
+    /// place there. Of the pulled stores those do that the files `kept`, or
+    /// that hold work of their `own` beside Studio's. Answers the stores that
+    /// changes, and which of those beside have work that Studio does not.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
-        published: &[PathBuf],
+        [published, lost]: [&[PathBuf]; 2],
+        [kept, own]: [&[PathBuf]; 2],
     ) -> Result<[Vec<PathBuf>; 2]> {
         let mut updated = BTreeSet::new();
         let mut unsynced = Vec::new();
@@ -1049,7 +1052,7 @@ impl ExportProjectStage {
             let placed =
                 placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
             let moved = moved_references_between_documents(&before, &after, &placed);
-            let given_back = self.stores_given_back(project_root, published, &stores)?;
+            let given_back = self.stores_given_back(project_root, lost, &stores)?;
             if moved.is_empty() && given_back.is_empty() {
                 continue;
             }
@@ -1060,10 +1063,13 @@ impl ExportProjectStage {
                 .collect::<Vec<Vec<String>>>();
             let services = given_back.keys().filter_map(|key| key.split('/').next());
             source_path_segments.extend(services.map(|service| vec![service.to_string()]));
+            after.extend(given_back);
             for current_path in stores.values() {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
                 // Studio's references of now came with a pulled store.
-                if self.publish_baseline.contains_key(&relative) {
+                let pulled =
+                    self.publish_baseline.contains_key(&relative) && !kept.contains(&relative);
+                if pulled && !own.contains(&relative) {
                     continue;
                 }
                 let staged_path = self.project_root.join(&relative);
@@ -1078,20 +1084,21 @@ impl ExportProjectStage {
                     (None, None) => true,
                 };
                 let Some(mut document) = SettingsBytecode::read_file_if_contains_any_string_set(
-                    current_path,
+                    if pulled { &staged_path } else { current_path },
                     &source_path_segments,
                 )?
                 else {
                     continue;
                 };
-                let by_id = NamedById::of([&document], &given_back, &placed);
+                let by_id = NamedById::of([&document], &after, &placed);
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let mut instance_changed = false;
                     let is_link = instance.class_name == "PackageLink";
                     for values in [&mut instance.properties, &mut instance.attributes] {
                         instance_changed |= !is_link && by_id.refer(values);
-                        instance_changed |= rewrite_moved_references(values, &moved, &after);
+                        instance_changed |=
+                            !pulled && rewrite_moved_references(values, &moved, &after);
                     }
                     if instance_changed && is_link {
                         bail!(
@@ -1109,7 +1116,7 @@ impl ExportProjectStage {
                 }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
-                if !synced {
+                if !synced && !pulled && !kept.contains(&relative) {
                     unsynced.push(relative.clone());
                 }
                 self.publish_paths.push(relative);
@@ -1119,27 +1126,20 @@ impl ExportProjectStage {
         Ok([updated.into_iter().collect(), unsynced])
     }
 
-    /// The `published` stores that the files lack, of those beside `stores`.
+    /// The `lost` stores as Studio has them, of those beside `stores`.
     fn stores_given_back(
         &self,
         project_root: &Path,
-        published: &[PathBuf],
+        lost: &[PathBuf],
         stores: &BTreeMap<String, PathBuf>,
     ) -> Result<BTreeMap<String, SettingsBytecode>> {
         let mut given_back = BTreeMap::new();
-        for relative in published.iter().filter(|path| is_store_path(path)) {
-            let (file, staged) = (
-                project_root.join(relative),
-                self.project_root.join(relative),
-            );
+        for relative in lost {
+            let file = project_root.join(relative);
             let beside = stores.values().any(|store| store.parent() == file.parent());
-            if beside
-                && !file.exists()
-                && staged.is_file()
-                && let Some(key) = store_key(&file)
-            {
-                let store = SettingsBytecode::decode_structure(&fs::read(staged)?)?;
-                given_back.insert(key, store);
+            if beside && let Some(key) = store_key(&file) {
+                let store = fs::read(self.project_root.join(relative))?;
+                given_back.insert(key, SettingsBytecode::decode_structure(&store)?);
             }
         }
         Ok(given_back)
@@ -1335,13 +1335,27 @@ impl ExportProjectStage {
         };
         log_phase("local work", phase);
         let phase = Instant::now();
+        let mut left = kept.clone();
         if repair_reference_paths {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
-            let [repaired, mut unsynced] =
-                self.stage_moved_reference_updates(project_root, &settings_candidates)?;
+            let lost = (staged.iter())
+                .filter(|(path, state)| {
+                    matches!(state, PublishEntryState::File { .. })
+                        && is_store_path(path)
+                        && !current.contains_key(*path)
+                        && !kept.contains(path)
+                })
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            let [repaired, mut unsynced] = self.stage_moved_reference_updates(
+                project_root,
+                [&settings_candidates, &lost],
+                [&kept, &own],
+            )?;
             refresh_publish_hashes(project_root, &mut current, &repaired)?;
             refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
+            left.retain(|path| !repaired.contains(path));
             // They would count as sent.
             gone.append(&mut unsynced);
         }
@@ -1349,10 +1363,11 @@ impl ExportProjectStage {
         let phase = Instant::now();
         let (operation_paths, mut preserved) = split_preserved_paths(
             publish_operation_paths(&current, &staged),
-            &kept,
+            &left,
             &current,
             &staged,
         );
+        preserved.extend((kept.iter()).filter(|path| !left.contains(path)).cloned());
         preserved.extend(own);
         preserved.extend(conflicts.iter().cloned());
         preserved.sort_unstable();
