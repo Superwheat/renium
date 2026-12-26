@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
@@ -527,6 +527,8 @@ impl TextLayout {
     /// The lines of `rows`, some of the layout's, which hold their values in
     /// `document`.
     fn render(&self, document: &SettingsBytecode, rows: &[(usize, String)]) -> String {
+        use std::io::Write as _;
+
         let stabilize = |record: &mut Map<String, Value>| {
             stabilize_reference_output(
                 document,
@@ -535,7 +537,18 @@ impl TextLayout {
                 record,
             )
         };
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let value_line = |out: &mut Vec<u8>, mark: &str, key: &str, value: &Value| {
+            let _ = write!(out, "  {mark}{} = ", visible(key));
+            let from = out.len();
+            let _ = serde_json::to_writer(&mut *out, value);
+            let written = std::str::from_utf8(&out[from..]).map(visible);
+            if let Ok(Cow::Owned(escaped)) = written {
+                out.truncate(from);
+                out.extend(escaped.into_bytes());
+            }
+            out.push(b'\n');
+        };
         for (index, path) in rows {
             let instance = &document.instances[*index];
             let _ = writeln!(
@@ -560,16 +573,16 @@ impl TextLayout {
                     );
                     continue;
                 }
-                let _ = writeln!(out, "  {} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "", key, value);
             }
             let attribute_record = text_record(&instance.attributes, stabilize);
             let mut attributes: Vec<(&String, &Value)> = attribute_record.iter().collect();
             attributes.sort_by(|a, b| a.0.cmp(b.0));
             for (key, value) in attributes {
-                let _ = writeln!(out, "  @{} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "@", key, value);
             }
         }
-        out
+        String::from_utf8(out).expect("JSON and names are UTF-8")
     }
 
     /// `render` of `rows` in pieces that follow one another.
@@ -3455,7 +3468,6 @@ fn stores_beside<const N: usize>(
         None,
         (&shared, None, with_unique_ids),
     )?;
-    let base_by_id = LazyLock::new(|| rows_by_id(&structure.instances));
     let count = structure.instances.len();
     let known = (&*shared, Some(&base_rows), with_unique_ids);
     let beside = |store: &BlockStore<'_>| {
@@ -3465,16 +3477,9 @@ fn stores_beside<const N: usize>(
             return Ok((rows, in_place.clone(), in_place));
         }
         let own = store.held_structure()?;
-        let in_base = (own.instances.iter())
-            .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
-            .collect::<Vec<_>>();
+        let [in_base, of_base] = same_instances([&own.instances, &structure.instances]);
         let placed = !in_base.iter().copied().eq((0..count).map(Some));
         let moved = placed.then(|| Moved::paired(in_base.clone(), count));
-        let by_id = rows_by_id(&own.instances);
-        let of_base = (structure.instances.iter())
-            .map(|row| by_id.get(row.settings_id.as_str()).copied())
-            .collect();
-        drop(by_id);
         let rows = store_side(store, own, moved, known)?;
         anyhow::Ok((rows, in_base, of_base))
     };
@@ -3532,6 +3537,35 @@ fn store_side(
         named,
         moved,
     })
+}
+
+/// Where the other of two read stores has each instance of one. Nearly all
+/// stand in the same order in both, so only those from the first to the last
+/// that do not are looked up.
+fn same_instances(sides: [&[SettingsBytecodeInstance]; 2]) -> [Vec<Option<usize>>; 2] {
+    let same = |rows: (&SettingsBytecodeInstance, &SettingsBytecodeInstance)| {
+        rows.0.settings_id == rows.1.settings_id
+    };
+    let [one, other] = sides;
+    let before = one.iter().zip(other).take_while(|rows| same(*rows)).count();
+    let left = sides.map(|side| &side[before..]);
+    let after = (left[0].iter().rev().zip(left[1].iter().rev()))
+        .take_while(|rows| same(*rows))
+        .count();
+    let [between, between_other] = left.map(|left| &left[..left.len() - after]);
+    let found = |rows: &[SettingsBytecodeInstance], other: &[SettingsBytecodeInstance]| {
+        let by_id = rows_by_id(other);
+        let place = |row: &SettingsBytecodeInstance| {
+            Some(before + by_id.get(row.settings_id.as_str())?)
+        };
+        let length = before + other.len();
+        (0..before)
+            .map(Some)
+            .chain(rows.iter().map(place))
+            .chain((length..length + after).map(Some))
+            .collect()
+    };
+    [found(between, between_other), found(between_other, between)]
 }
 
 /// Where each instance of a read store stands, by its id, which no other has.
