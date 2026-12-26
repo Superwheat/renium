@@ -4858,7 +4858,10 @@ pub(crate) fn import_studio_services_into_stage(
 ) -> Result<ExportProjectStage> {
     let mut args = automation_pull_args(context, &json!({ "services": services }))?;
     if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
-        args.pair_state = Some(pair_state(context, bridge)?);
+        args.pair_state = Some(LastSync {
+            sent: true,
+            ..pair_state(context, bridge)?
+        });
     } else {
         let files = synced_files(context, bridge)?;
         args.pair_state = Some(LastSync::with(files.path.clone(), bridge));

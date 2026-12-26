@@ -3060,6 +3060,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     )?;
     let synced = |state: &Path| LastSync {
         files: Arc::default(),
+        sent: false,
         state: state.into(),
         place: Arc::new({
             let place = place.clone();
