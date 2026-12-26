@@ -7,6 +7,7 @@ use std::fs::File;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use memchr::memmem;
 
 use super::{launch_ticket_dir, take_turn, vinegar};
 use crate::automation::presence::WaitNote;
@@ -40,9 +41,24 @@ pub(crate) fn take(wait: PollWait<'_>) -> Result<Option<File>> {
     Ok(None)
 }
 
-/// A turn to start a test, whose players all log in at once. Its server does so
-/// before them, so the sign-in must not run out between the two.
-pub(crate) fn take_for_test(wait: PollWait<'_>) -> Result<Option<File>> {
+/// Whether the Studios of a test that `edit` starts take these turns on their
+/// own: Renium Studio's do, in the library it has in the place of this one.
+fn take_their_own(edit: u32) -> bool {
+    let maps = std::fs::read_to_string(format!("/proc/{edit}/maps")).unwrap_or_default();
+    let library = (maps.lines())
+        .filter_map(|line| line.get(line.find('/')?..))
+        .find(|file| file.to_ascii_lowercase().ends_with("/webview2loader.dll"));
+    library
+        .and_then(|library| std::fs::read(library).ok())
+        .is_some_and(|library| memmem::find(&library, b"RENIUM_TEST_SIGN_IN_TURN").is_some())
+}
+
+/// A turn for `edit` to start a test, whose players all log in at once. Its
+/// server does so before them, so the sign-in must not run out between the two.
+pub(crate) fn take_for_test(edit: u32, wait: PollWait<'_>) -> Result<Option<File>> {
+    if take_their_own(edit) {
+        return Ok(None);
+    }
     let mut note = WaitNote::new();
     while seconds_left()
         .iter()
@@ -56,15 +72,19 @@ pub(crate) fn take_for_test(wait: PollWait<'_>) -> Result<Option<File>> {
     take(wait)
 }
 
-/// Starts more players of a running test: one after the other while a login may
-/// renew the sign-in, else all at once.
+/// Starts more players of the test that `edit` runs: one after the other while
+/// a login may renew the sign-in, else all at once.
 pub(crate) fn start_players(
+    edit: u32,
     count: u32,
     wait: PollWait<'_>,
     start: impl Fn(u32) -> Result<()>,
 ) -> Result<()> {
     const WINDOW: Duration = Duration::from_secs(10);
     let running = || vinegar::studios().into_iter().map(|(pid, _)| pid);
+    if take_their_own(edit) {
+        return start(count);
+    }
     let mut missing = count;
     while missing > 0 {
         let turn = take(wait)?;
@@ -114,6 +134,28 @@ fn renewals(registry: &str) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_library_a_studio_has_loaded_says_that_it_takes_its_own_turns() {
+        use std::os::fd::AsRawFd;
+        let library =
+            crate::tests::support::temp_dir("turns of its own").join("WebView2Loader.dll");
+        let takes = |words: &str| {
+            std::fs::write(&library, words).unwrap();
+            let file = std::fs::File::open(&library).unwrap();
+            let (read, private) = (libc::PROT_READ, libc::MAP_PRIVATE);
+            // SAFETY: a new mapping of an open file, which nothing reads.
+            unsafe {
+                let at = libc::mmap(std::ptr::null_mut(), 1, read, private, file.as_raw_fd(), 0);
+                assert_ne!(at, libc::MAP_FAILED);
+                let takes = super::take_their_own(std::process::id());
+                libc::munmap(at, 1);
+                takes
+            }
+        };
+        assert!(!takes("Edge's own"));
+        assert!(takes("one of RENIUM_TEST_SIGN_IN_TURN, 1"));
+    }
+
     #[test]
     fn a_renewal_is_read_from_the_time_wine_notes() {
         let key = |name: &str, time: &str| {

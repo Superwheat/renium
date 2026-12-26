@@ -66,6 +66,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-xwin@0.25.0
+      # Microsoft's headers and libraries, which take a quarter of an hour to download.
+      - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0
       - name: Build the candidate CLI
         run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --manifest-path tools/renium/Cargo.toml
       - uses: actions/upload-artifact@v4

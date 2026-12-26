@@ -4353,6 +4353,7 @@ pub(super) struct PushEditorChangesArgs {
     pub(super) changed_paths_files: Vec<PathBuf>,
     #[arg(
         help = "Only push these settings IDs",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         short = 'i',
         long = "target-settings-id",
         alias = "id"
@@ -4508,6 +4509,14 @@ pub(super) struct PushEditorChangesArgs {
 }
 
 impl PushEditorChangesArgs {
+    /// Whether the push takes of the stores it names some instances or values
+    /// alone.
+    pub(crate) fn sends_parts_of_stores(&self) -> bool {
+        !self.target_settings_ids.is_empty()
+            || !self.target_properties.is_empty()
+            || self.upsert_instances_only
+    }
+
     pub(super) fn new(project: ProjectSourceArgs, bridge: BridgeConnectionArgs) -> Self {
         Self {
             project,

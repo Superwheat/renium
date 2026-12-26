@@ -4,8 +4,9 @@
 
 ### Improvements
 
+- **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes under a minute instead of two. `rbx ps -i ID` of such a folder takes 18 s (was two minutes).
+- **`rbx ps -u` of a whole service.** It sends only what changed in the files, and so does `-t PROPERTY`. In a place of 205,000 instances on Linux it takes 0.7 s after one value changed, and 0.1 s when nothing did (was about two minutes).
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–14 s), and a push that gives 55,800 parts a value takes 2.2 s (was 15 s).
-- **`rbx ps -u` of a whole service.** It sends only what Studio lacks or holds another way. In a place of 211,000 instances on Linux it takes 1.4 s after 20 values changed in the files, and less than 0.2 s when nothing did. Before, either took more than two minutes.
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (3.2–3.7 s in 0.7.6). `rbx lon` and `rbx cmp studio` do the same.
 - **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
@@ -18,6 +19,7 @@
 - **Pushes of a very large number of new instances.** They are about a quarter faster and need about a third less memory: 603,000 new parts take about 45 s (was 60 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Fast pulls after moving welded parts or a whole model.** `rbx pl` reads what moved along with them instead of the whole service. In a place of 211,000 instances on Linux it takes 1.1 s (was 4.1 s).
+- **Studio starts fast again on Windows with an NVIDIA card.** NVIDIA's driver saves the shaders it makes for Studio and reads all of them before Studio draws. On one PC they had grown to 16 GB in two days: an Edit window opened up to a minute later, and each Studio of a test with several players started 10 to 15 s later and took up to 10 s longer to end. Renium now deletes such a file of more than 256 MB once no Studio uses it, and the driver begins a new one. The first start after the update can still be slow.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 - **Clearer conflicts.** A conflict says which of several instances with the same name it is about, where Studio has that instance if it is another place, and what a reference points to on each side. `rbx vcm` names the targets of references by their place too, no longer by an ID.
 
@@ -48,6 +50,7 @@
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
+- **Studio's changes after a refused push.** When `rbx ps` stopped at a conflict in a project that was never synced here, and Studio was then closed and opened again, the next `rbx ps` wrote the files over Studio's values and scripts without asking. It stops at the conflict again now.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
 - **Many scripts renamed while Live Sync runs.** Renaming hundreds of scripts or their folder no longer leaves old copies in Studio or scripts missing there, and 2,000 scripts renamed at once arrive in about 4 s. In 0.7.7 the next `rbx pl` could then delete those script files; `rbx rev --list` and `rbx rev --sync ID` bring them back.
 - **Pulling while both sides changed the same service.** When the files and Studio each had new changes in one service, `rbx pl` beside Live Sync kept those of the files, but neither Live Sync nor `rbx ps` sent them to Studio afterwards, and a later pull could take them out of the files. Live Sync sends them now, and conflicts such a pull leaves stay listed until you decide them.
@@ -68,6 +71,13 @@
 - **An overloaded computer named as such.** When the Renium daemon runs but does not answer in time because the computer is overloaded, the message says so and no longer advises stopping it by force.
 - **Edits of an instance the other side has elsewhere.** When an instance was renamed, moved, or removed in Studio or in the files and that is not synced yet, `rbx bs`, `rn`, `mv`, `cp`, `ba`, and `br` with `--push` now change the instance they mean, say where Studio has it, and leave the rename or move unsent, or list the conflict. Before, they could make a second copy in Studio, leave the old one there, or stop with "Target instance was not found".
 - **Undo of an edit Studio alone needed.** When the files already had a value and the command only gave it to Studio, `rbx rev --sync latest --apply-studio` now takes back that command instead of an older one.
+- **Undo of a push by name.** The undo of `rbx ps FILE` and `rbx ps -i ID` takes back exactly what that push sent, and a redo sends it again. In 0.7.7 it could answer "unchanged" and leave the pushed scripts and instances in Studio, send scripts and renames that you had not pushed yet, or take back an older command because `ps -i` was not recorded.
+- **Values changed in Studio under a partial push.** `rbx ps STORE -u` and `-t PROPERTY` leave what Studio changed itself and list a conflict where both sides changed the same value. `-i ID` still replaces it, but says which values, and its undo brings them back. 0.7.7 replaced them without a word.
+- **`rbx ps FILE` below a script or window Studio never had.** The push takes along what holds the file, with its class and values, and nothing else from there. In 0.7.7 it failed with "Script was not found" or made a plain folder in its place.
+- **New instances inside one that changed its class.** They no longer stay out of Studio when Studio has changes of its own in the same service. In 0.7.7 the push said it was verified without them.
+- **Adding below a script that no store lists.** `rbx ba` adds to that script instead of making a second instance of the same name.
+- **`rbx ps -i ""`.** An empty ID is refused instead of sending the whole store.
+- **A module that becomes a folder.** `rbx ps FILE` says `verified:true` once Studio has the folder.
 - **First push of values for a new folder.** A folder that `renium.project.jsonc` gives values but no `$path`, and that Studio never had, now arrives with the next `rbx ps` or `rbx lon`.
 - **Way back for a mapped folder changed in Studio.** Where a mapped folder was deleted, renamed, or changed against `read-only` in Studio, the messages now name `rbx ps FOLDER --replace-studio`, which puts back that folder alone. The command they named before only repeated the message.
 - **Edits in a mapped folder that Studio renamed or deleted.** Files you change or add there meanwhile now reach Studio once it has the folder again, or once the project file maps it to the new name. Before, Studio's old scripts could overwrite them and delete the new files. Such an edit also no longer makes a partial copy of the folder in Studio, and `rbx ps` and `rbx lst` keep telling about it until it is settled.
@@ -77,6 +87,8 @@
 - **Updates beside an editor that is not on PATH.** On macOS and Windows, automatic updates and `rbx upd apply` find VS Code, Cursor, Windsurf, and VSCodium where the installer does. Before, they stopped with "No editor command was found" when the Renium extension was installed. To leave such a version, update once with `Renium: Check for Updates` in the editor or with the installer.
 - **Updates that open Studio again on Linux.** When 0.7.8 or later is updated with `--local-places save-and-close`, Renium keeps full access to the Studio it opens afterwards. Before, it warned that `renium.exe` is missing or that the daemon could not be told about that Studio.
 - **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
+- **Scripts saved at that very moment on a busy Windows.** While Windows has no room to note a change of its disk, a file that is replaced is gone for up to 0.4 s. Renium could take that for a deletion: the script left its store or went in Studio and came back as a new one. In a shared session it was deleted for everyone, and an edit could begin a service, the API keys or the settings of another program anew. It looks again now before it takes a file for deleted. A save that Windows refuses for a moment is tried for 5 s instead of 1.
+- **Notes for agents in another encoding.** `rbx setup` leaves a `CLAUDE.md` or `AGENTS.md` that is not UTF-8 as it is. Before, it replaced the file with its own note.
 
 ## 0.7.7 - 2026-12-25
 
