@@ -1073,24 +1073,13 @@ pub(crate) fn append_aligned_settings_push_plan(
         (plan.target_settings_ids).push(format!("{service}/{}", root.settings_id));
     }
     let database = rbx_reflection_database::get()?;
-    let (desired_by_id, observed_by_id) = rayon::join(
-        || {
-            desired
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| (instance.settings_id.as_str(), index))
-                .collect::<HashMap<_, _>>()
-        },
-        || {
-            observed
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| (instance.settings_id.as_str(), index))
-                .collect::<HashMap<_, _>>()
-        },
-    );
+    fn by_id(document: &SettingsBytecode) -> AHashMap<&str, usize> {
+        let instances = document.instances.iter().enumerate();
+        instances
+            .map(|(index, instance)| (instance.settings_id.as_str(), index))
+            .collect()
+    }
+    let (desired_by_id, observed_by_id) = rayon::join(|| by_id(desired), || by_id(observed));
     let mut pending_property_removals = Vec::new();
 
     struct InstanceDelta {
@@ -1201,7 +1190,12 @@ pub(crate) fn append_aligned_settings_push_plan(
                         observed_instance
                             .attributes
                             .keys()
-                            .filter(|name| !instance.attributes.contains_key(*name))
+                            .filter(|name| {
+                                !instance.attributes.contains_key(*name)
+                                    && !crate::settings::equivalence::is_engine_managed_attribute(
+                                        name,
+                                    )
+                            })
                             .cloned()
                             .collect(),
                     )
@@ -1389,10 +1383,7 @@ pub(crate) fn append_aligned_settings_push_plan(
     }
 
     let replaced_observed = replaced_geometry.values().copied().collect::<HashSet<_>>();
-    let removed = observed
-        .instances
-        .iter()
-        .enumerate()
+    let removed = (observed.instances.par_iter().enumerate())
         .filter(|(index, instance)| {
             // A service stays, and so does the folder the project maps.
             (instance.parent_index).is_some_and(|parent| {

@@ -119,7 +119,7 @@ const FRAME_READ_START: usize = 1 << 20;
 const FRAME_READ_RATIO: usize = 64;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// The blocks an edit reads at once to write them or to learn whether they
-/// come out otherwise.
+/// come out otherwise, or as many as there are threads.
 const RESTRUCTURED_BATCH: usize = 8;
 /// The blocks an edit reads at once to learn whether they stand as they are,
 /// each read to its table and references alone.
@@ -1664,11 +1664,6 @@ impl<'a> BlockStore<'a> {
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 
-    /// Every instance with its id, name, class and parent, and no values.
-    pub(crate) fn structure(&self) -> Result<SettingsBytecode> {
-        self.structure_of(self.structure_frame()?)
-    }
-
     /// The payload the instances are read from.
     pub(super) fn structure_frame(&self) -> Result<Vec<u8>> {
         self.content(self.structure)
@@ -2037,7 +2032,7 @@ impl<'a> BlockStore<'a> {
             .filter(|index| written[*index].is_none())
             .collect::<Vec<_>>();
         let writing = crate::app::profile::span("store blocks written anew");
-        for batch in rest.chunks(RESTRUCTURED_BATCH) {
+        for batch in rest.chunks(RESTRUCTURED_BATCH.max(rayon::current_num_threads())) {
             self.budget.renew(self.bytes.len());
             let _batch = crate::app::profile::span("store block batch written");
             // Blocks whose rows stay put can be read, rebuilt and dropped
@@ -2326,8 +2321,12 @@ impl<'a> BlockStore<'a> {
         let mut read = sources.iter().flatten().copied().collect::<Vec<_>>();
         read.sort_unstable();
         read.dedup();
-        let target =
-            |now: usize| (batch.iter()).position(|index| edit.ranges[*index].contains(&now));
+        let target = |now: usize| {
+            let place = batch.partition_point(|index| edit.ranges[*index].end <= now);
+            (batch.get(place))
+                .is_some_and(|index| edit.ranges[*index].start <= now)
+                .then_some(place)
+        };
         let placed = |source: usize, row: usize| {
             to[self.blocks[source].first + row].filter(|now| !held[*now] && target(*now).is_some())
         };
@@ -2348,7 +2347,7 @@ impl<'a> BlockStore<'a> {
                 Ok((open, values))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut rows = (batch.iter())
+        let mut rows = (batch.par_iter())
             .map(|index| edit.document.instances[edit.ranges[*index].clone()].to_vec())
             .collect::<Vec<_>>();
         let mut blocks = Vec::with_capacity(opened.len());

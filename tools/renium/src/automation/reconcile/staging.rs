@@ -515,7 +515,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
                 bail!("{}", missing_store_message(&[&path]));
             }
             let alone = by_changed
-                .then(|| edited_store_alone(&path, current_entry, previous_entry))
+                .then(|| edited_store_alone(current_entry, previous_entry))
                 .flatten();
             let change = match alone {
                 Some(change) => change,

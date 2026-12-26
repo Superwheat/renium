@@ -517,9 +517,9 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![document.instances[0].clone()],
     };
-    previous.instances[0]
-        .attributes
-        .insert("Removed".into(), json!(true));
+    for name in ["Removed", "RBX_OnlyInStudio"] {
+        (previous.instances[0].attributes).insert(name.into(), json!(true));
+    }
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let prepared = HashMap::from([(
         path.clone(),
