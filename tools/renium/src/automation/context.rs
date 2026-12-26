@@ -269,9 +269,8 @@ fn by_known_windows(
     select(false)
 }
 
-/// Keeps the Studios on a place of this project, of those the ones its commands
-/// have been in. Without one, those on a place of the same project in another
-/// worktree; without these, all others. When
+/// Keeps the Studios on a place of this project. Without one, those on a place
+/// of the same project in another worktree; without these, all others. When
 /// nothing names a place, the Studios of other projects drop out; a named
 /// place keeps them, since the name may mean one of them.
 fn prefer_project_local_file(
@@ -294,14 +293,37 @@ fn prefer_project_local_file(
             _ => others.push(entry),
         }
     }
-    let worked_in = |entry: &Value| entry["project"].as_str().map(Path::new) == Some(&*root);
-    if own.iter().any(worked_in) {
-        own.retain(worked_in);
-    }
     [own, of_worktrees, others]
         .into_iter()
         .find(|found| !found.is_empty())
         .unwrap_or_default()
+}
+
+/// Drops the other Studios on the place that the project opened, as long as the
+/// one that it opened there has it open: a person can open the place as well.
+fn stay_in_opened_studio(
+    bridge: &BridgeServer,
+    root: &Path,
+    candidates: &mut Vec<Value>,
+    known: bool,
+) {
+    let Some((place, pid)) = super::opened_studio(root).filter(|_| !candidates.is_empty()) else {
+        return;
+    };
+    let is_another = |entry: &Value| {
+        entry["pid"]
+            .as_u64()
+            .is_some_and(|other| other != u64::from(pid))
+            && client_matches_saved_target(bridge, entry, &place, known)
+    };
+    if candidates.iter().any(is_another)
+        && (candidates.iter().any(|entry| entry["pid"] == pid)
+            || workflows::place_windows(Some(&place), root, "", &bridge.list_bridge_clients())
+                .0
+                .contains(&pid))
+    {
+        candidates.retain(|entry| !is_another(entry));
+    }
 }
 
 pub(super) fn studio_candidates_from(clients: &[Value], selector: &str) -> Vec<Value> {
@@ -831,6 +853,9 @@ fn bind_with(
                     client_local_file(bridge?, entry, known)
                 });
         }
+        if let (Some(bridge), None) = (bridge, &requested_runtime) {
+            stay_in_opened_studio(bridge, &project_root, &mut candidates, known);
+        }
         Ok(candidates)
     })?;
     if candidates.len() > 1 {
@@ -1038,9 +1063,9 @@ fn own_project_candidates(
 ) -> std::result::Result<Vec<Value>, Failure> {
     by_known_windows(|known| {
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
+        let root = canonical_path(Path::new(&context.root))
+            .unwrap_or_else(|_| PathBuf::from(&context.root));
         if candidates.len() > 1 || context.selector.is_empty() {
-            let root = canonical_path(Path::new(&context.root))
-                .unwrap_or_else(|_| PathBuf::from(&context.root));
             candidates = prefer_project_local_file(
                 candidates,
                 &root,
@@ -1048,6 +1073,7 @@ fn own_project_candidates(
                 |entry| client_local_file(bridge, entry, known),
             );
         }
+        stay_in_opened_studio(bridge, &root, &mut candidates, known);
         Ok(candidates)
     })
 }
@@ -1338,13 +1364,6 @@ mod tests {
                 vec![one, "published"],
                 vec!["published"],
             ),
-            (
-                "main/lobby",
-                true,
-                vec![lobby, "published"],
-                vec!["published"],
-            ),
-            ("main/lobby", true, vec![lobby, built], vec![lobby, built]),
             ("tree/lobby", false, vec![one, lobby], vec![lobby]),
             ("tree/lobby", false, vec![built], vec![built]),
             (

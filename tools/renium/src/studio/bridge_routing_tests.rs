@@ -323,6 +323,15 @@ pub(crate) fn connect(
     channel_index: usize,
     info: BridgeInfoPayload,
 ) -> TcpStream {
+    connect_from(std::process::id(), bridge, channel_index, info)
+}
+
+pub(crate) fn connect_from(
+    studio: u32,
+    bridge: &BridgeServer,
+    channel_index: usize,
+    info: BridgeInfoPayload,
+) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, address) = listener.accept().unwrap();
@@ -334,7 +343,7 @@ pub(crate) fn connect(
         BridgeConnection::new(BridgeSocket {
             port: channel.port,
             peer: address.to_string(),
-            studio_pid: Some(std::process::id()),
+            studio_pid: Some(studio),
             role: info.bridge_role.clone(),
             last_focused_at: Instant::now(),
             bridge_info: info,

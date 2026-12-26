@@ -1379,6 +1379,7 @@ fn open_place_with(
                 place_id: Some(place_id),
             },
             studio: Kind::named(&place.parameters).unwrap_or_default(),
+            pid: None,
         };
         let _ = crate::automation::write_studio_target_for_root(start, &open);
     }
@@ -1555,6 +1556,7 @@ mod studio_place_tests {
                 place_id: Some(999),
             },
             studio: Kind::Usual,
+            pid: None,
         };
         for folder in [&outside, &project] {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
@@ -1978,10 +1980,7 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
     let Ok(Some(loaded)) = config::try_load_project(project, None) else {
         return;
     };
-    let open = crate::automation::OpenStudio {
-        target: file_target(Path::new(file)),
-        studio: Kind::that_opened(result),
-    };
+    let open = crate::automation::OpenStudio::that_opened(file_target(Path::new(file)), result);
     let _ = crate::automation::write_studio_target_for_root(&loaded.root, &open);
 }
 

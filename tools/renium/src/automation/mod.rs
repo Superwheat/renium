@@ -319,10 +319,24 @@ pub(crate) fn studio_target_for_root(root: &Path) -> Option<StudioReopenTarget> 
     target.names_a_place().then_some(target)
 }
 
+fn last_open(root: &Path) -> Option<OpenStudio> {
+    let open = std::fs::read(studio_target_path_for_root(root)).ok()?;
+    serde_json::from_slice(&open).ok()
+}
+
+/// The place that the project opened last, and the process of the Studio in
+/// which it did, while that runs.
+pub(crate) fn opened_studio(root: &Path) -> Option<(StudioReopenTarget, u32)> {
+    let open = last_open(root)?;
+    let pid = open
+        .pid
+        .filter(|pid| crate::daemon::is_process_alive(*pid))?;
+    Some((open.target, pid))
+}
+
 /// The Studio in which a place of the project was last open.
 pub(crate) fn last_studio(root: &Path, target: &StudioReopenTarget) -> Kind {
-    let open = std::fs::read(studio_target_path_for_root(root)).ok();
-    open.and_then(|bytes| serde_json::from_slice::<OpenStudio>(&bytes).ok())
+    last_open(root)
         .filter(|open| crate::studio::headless::same_place(&open.target, target))
         .map_or(Kind::Usual, |open| open.studio)
 }
@@ -417,6 +431,20 @@ pub struct OpenStudio {
     pub target: StudioReopenTarget,
     #[serde(default)]
     pub studio: Kind,
+    /// Its process, unless it was closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+impl OpenStudio {
+    /// The one that a launch, or a Studio that was open, answered with.
+    pub(crate) fn that_opened(target: StudioReopenTarget, result: &Value) -> Self {
+        Self {
+            target,
+            studio: Kind::that_opened(result),
+            pid: result["pid"].as_u64().and_then(|pid| pid.try_into().ok()),
+        }
+    }
 }
 
 struct StudioLaunch {
