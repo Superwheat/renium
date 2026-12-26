@@ -4,7 +4,8 @@ Each row constructs a situation seen live on the fixture and asserts the result 
 Studio state; scenario ids are the matrix row ids (a function covering a group of rows carries
 the first one). Multi-client rows launch a local server and client windows and close them
 before the row ends. Rows that change Studio-wide state (gfx, dev, net, audio, pf, access)
-restore it in a finally block.
+restore it in a finally block. While a command waits in a test, the test's clock runs ahead of
+the real one, so what lasts a while there is timed by the clock of the test.
 """
 
 from __future__ import annotations
@@ -153,6 +154,11 @@ def _bg(ctx: Context, *args: str, **kwargs):
     future = pool.submit(ctx.rbx, *args, **kwargs)
     pool.shutdown(wait=False)
     return future
+
+
+def _clock(ctx: Context, *target: str) -> float:
+    """The seconds of the test's clock, on the server or with `lc` and a client's number."""
+    return ctx.rbx(*(("lc", "return os.clock()", *target) if target else ("l", "--server", "return os.clock()")), timeout=120).get("results")[0]
 
 
 def _roles(result) -> list:
@@ -551,20 +557,17 @@ def wait_across_runner_slices(ctx: Context):
         _stop(ctx)
 
 
-def wait_holds_its_runtime(ctx: Context):
-    """PLAY-034: a server wait holds the server's request gate, so a later server request runs after it
-    without a busy answer, while an Edit request answers at once."""
+def wait_lets_other_requests_in(ctx: Context):
+    """PLAY-034: a server wait takes a turn for each of its checks, so a server run and an Edit run sent
+    while it goes on answer at once."""
     _play(ctx)
     try:
-        waiting = _bg(ctx, "wait", "false", "--server", "-t", "8", ok=False, timeout=60)
+        waiting = _bg(ctx, "wait", "false", "--server", "-t", "40", ok=False, timeout=120)
         time.sleep(1)
-        server = _bg(ctx, "l", "--server", "return 1", timeout=60)
-        time.sleep(0.5)
-        edit = ctx.rbx("l", "--edit", "return 2", timeout=60)
-        ctx.expect(edit.get("results") == [2] and edit.seconds < 2, f"--edit during a server wait: {edit.seconds:.1f}s {edit.json}")
-        queued = server.result(timeout=90)
-        ctx.expect(queued.get("results") == [1] and queued.seconds >= 5.5, f"server request after the wait: {queued.seconds:.1f}s {queued.json}")
-        ctx.expect(waiting.result(timeout=90).get("timedOut") is True, "the wait itself timed out")
+        for target in ("--server", "--edit"):
+            beside = ctx.rbx("l", target, "return 1", timeout=60)
+            ctx.expect(beside.get("results") == [1] and beside.seconds < 2 and not waiting.done(), f"{target} during a server wait: {beside.seconds:.1f}s {beside.json}")
+        ctx.expect(waiting.result(timeout=150).get("timedOut") is True, "the wait itself timed out")
     finally:
         _stop(ctx)
 
@@ -588,7 +591,7 @@ def wait_past_thirty_minutes(ctx: Context):
     _play(ctx)
     try:
         expired = ctx.rbx("wait", "false", "--server", "-t", "2400", ok=None, timeout=2700)
-        ctx.expect(expired.get("timedOut") is True and expired.seconds >= 2390, f"wait -t 2400 after {expired.seconds:.0f}s: {expired.json} {expired.error[:300]}")
+        ctx.expect(expired.get("timedOut") is True and (expired.get("elapsedSeconds") or 0) >= 2390, f"wait -t 2400 after {expired.seconds:.0f}s: {expired.json} {expired.error[:300]}")
     finally:
         _stop(ctx)
 
@@ -596,9 +599,9 @@ def wait_past_thirty_minutes(ctx: Context):
 def stop_during_a_wait(ctx: Context):
     """PLAY-037: play -x during a server wait or a long server run stops in normal time and the wait or
     run fails soon after instead of going on to its timeout."""
-    for name, code in (("wait", "false"), ("l", "task.wait(55)")):
+    for name, code in (("wait", "false"), ("l", "task.wait(890)")):
         _play(ctx)
-        waiting = _bg(ctx, name, code, "--server", "-t", "60", ok=None, timeout=120)
+        waiting = _bg(ctx, name, code, "--server", "-t", "900", ok=None, timeout=120)
         time.sleep(2)
         stopped = ctx.rbx("play", "-x", timeout=120)
         ctx.expect(stopped.get("action") == "stop" and stopped.seconds < 15, f"stop during {name}: {stopped.seconds:.1f}s {stopped.json}")
@@ -823,8 +826,8 @@ def luau_timeouts(ctx: Context):
     ctx.expect(after.get("results") == [1] and after.get("timeoutSeconds") is None and after.seconds < 3, f"run after the loop ({after.seconds:.1f}s): {after.json}")
     _play(ctx)
     try:
-        long = ctx.rbx("l", "--server", "-t", "300", "task.wait(125) return 1", timeout=400)
-        ctx.expect(long.get("results") == [1] and 120 <= long.seconds <= 135, f"125 s Play run ({long.seconds:.1f}s): {long.json}")
+        long = ctx.rbx("l", "--server", "-t", "300", "return task.wait(125)", timeout=400)
+        ctx.expect(125 <= (long.get("results") or [0])[0] <= 126 and long.seconds <= 135, f"125 s Play run ({long.seconds:.1f}s): {long.json}")
         cut = ctx.rbx("lc", "-t", "3", "for sample = 1, 9 do print('sample ' .. sample) task.wait(1) end", "1", ok=False, timeout=60)
         ctx.expect("timed out after 3.0s" in cut.error and "sample 2" in cut.error, f"output of a stopped run ({cut.seconds:.1f}s): {cut.error[:300]}")
         refused = ctx.rbx("l", "--server", "-t", "4000", "return 1", ok=False, timeout=60)
@@ -869,20 +872,26 @@ def what_waits_behind_an_edit_holder(ctx: Context):
     ctx.expect(holder.result(timeout=60).get("results") == [1], "holder result")
 
 
+def _runs_after(ctx: Context, holder, player: str):
+    """Another run on this client waits for the holder, which goes on when it is sent."""
+    ctx.expect(not holder.done(), f"the holder of client {player} ended before the next run: {holder.done() and holder.result().json}")
+    later = _clock(ctx, player)
+    held = holder.result(timeout=120).get("results")[0]
+    ctx.expect(later >= held, f"client {player} ran at {later}, its holder until {held}")
+
+
 def play_runtimes_gate_separately(ctx: Context):
-    """PLAY-056: a 6 s run on client 1 holds only client 1: client 2 and Edit answer at once and the next
+    """PLAY-056: a 40 s run on client 1 holds only client 1: client 2 and Edit answer at once and the next
     client 1 run waits for it without a busy answer."""
     _play(ctx, "-p", "2")
     try:
-        holder = _bg(ctx, "lc", "task.wait(6) return 1", "1", timeout=60)
+        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "1", timeout=120)
         time.sleep(1)
         other = ctx.rbx("lc", "return 2", "2", timeout=60)
         ctx.expect(other.get("results") == [2] and other.seconds < 2, f"client 2 ({other.seconds:.1f}s): {other.json}")
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit ({edit.seconds:.1f}s): {edit.json}")
-        same = ctx.rbx("lc", "return 4", "1", timeout=60)
-        ctx.expect(same.get("results") == [4] and same.seconds >= 3, f"client 1 after its holder ({same.seconds:.1f}s): {same.json}")
-        ctx.expect(holder.result(timeout=60).get("results") == [1], "client 1 holder result")
+        _runs_after(ctx, holder, "1")
     finally:
         _stop(ctx)
 
@@ -904,22 +913,18 @@ def play_gates_follow_the_requests_client(ctx: Context):
     try:
         added = ctx.rbx("play", "--add-players", "1", timeout=300)
         ctx.expect(added.get("added") == ["Player3"], f"a third client joined: {added.json}")
-        holder = _bg(ctx, "lc", "task.wait(6) return 1", "3", timeout=120)
+        holder = _bg(ctx, "lc", "task.wait(40) return os.clock()", "3", timeout=120)
         time.sleep(1)
-        later = ctx.rbx("lc", "return 2", "3", timeout=120)
-        ctx.expect(later.get("results") == [2] and later.seconds >= 3, f"client 3 after its holder ({later.seconds:.1f}s): {later.json}")
-        ctx.expect(holder.result(timeout=120).get("results") == [1], "client 3 holder result")
+        _runs_after(ctx, holder, "3")
     finally:
         _stop(ctx)
     _play(ctx)
     try:
-        bare = _bg(ctx, "lc", "task.wait(5) return 1", timeout=120)
+        bare = _bg(ctx, "lc", "task.wait(40) return os.clock()", timeout=120)
         time.sleep(1)
         edit = ctx.rbx("l", "--edit", "return 3", timeout=60)
         ctx.expect(edit.get("results") == [3] and edit.seconds < 2, f"Edit beside a bare client holder ({edit.seconds:.1f}s): {edit.json}")
-        explicit = ctx.rbx("lc", "return 2", "1", timeout=120)
-        ctx.expect(explicit.get("results") == [2] and explicit.seconds >= 2.5, f"client 1 after the bare holder ({explicit.seconds:.1f}s): {explicit.json}")
-        ctx.expect(bare.result(timeout=120).get("results") == [1], "bare holder result")
+        _runs_after(ctx, bare, "1")
     finally:
         _stop(ctx)
 
@@ -1222,12 +1227,13 @@ def long_key_holds(ctx: Context):
     _play(ctx)
     try:
         ctx.rbx("lc", "--detach", "keys", SAMPLER, "1", timeout=60)
-        held = ctx.rbx("inp", "-p", "1", "hold", "W", "45000", ok=None, timeout=180)
-        sampled = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
-        ctx.expect(held.ok and held.seconds >= 44, f"inp hold W 45000 ({held.seconds:.1f}s): {held.json} {held.error[:300]}")
-        ctx.expect(40 <= sampled <= 50, f"sampler saw W down for {sampled}s")
-        clamped = ctx.rbx("inp", "-p", "1", "hold", "W", "70000", ok=None, timeout=180)
-        ctx.expect(clamped.ok and 59 <= clamped.seconds < 69, f"inp hold W 70000 ({clamped.seconds:.1f}s): {clamped.json} {clamped.error[:300]}")
+        before = 0
+        for ms, least, most in (("45000", 40, 50), ("70000", 55, 65)):
+            held = ctx.rbx("inp", "-p", "1", "hold", "W", ms, ok=None, timeout=180)
+            ctx.expect(held.ok, f"inp hold W {ms} ({held.seconds:.1f}s): {held.json} {held.error[:300]}")
+            down = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
+            ctx.expect(least <= down - before <= most, f"inp hold W {ms}: the sampler saw W down for {down - before}s")
+            before = down
     finally:
         _stop(ctx)
 
@@ -1251,15 +1257,17 @@ def type_into_a_box(ctx: Context):
 
 
 def walk_and_teleport(ctx: Context):
-    """PLAY-088: go walks to a part and teleports to a position; ambiguous, non-part, missing and badly
-    formed targets are refused; a point too far for the time limit says how far the walk got."""
+    """PLAY-088: go walks to a part, of several with one name to the nearest, and teleports to a position;
+    non-part, missing and badly formed targets are refused; a point too far for the time limit says how
+    far the walk got."""
     _play(ctx)
     try:
         walked = ctx.rbx("go", "Props.Crate[1]", "-p", "1", timeout=120)
         ctx.expect(str((walked.get("reached") or [""])[0]).endswith("Workspace.Props.Crate"), f"go Crate[1]: {walked.json}")
         teleported = ctx.rbx("go", "--pos", "0,5,0", "--tp", "-p", "1", timeout=60)
         ctx.expect(teleported.get("reached") == ["teleported to 0.0,5.0,0.0"], f"go --tp: {teleported.json}")
-        ctx.expect_in("add [n] ordinals", ctx.rbx("go", "Props.Crate", "-p", "1", ok=False, timeout=60).error, "ambiguous go")
+        nearest = ctx.rbx("go", "Props.Crate", "-p", "1", timeout=60)
+        ctx.expect(re.search(r"Workspace\.Props\.Crate\[\d\], the nearest of 2$", str((nearest.get("reached") or [""])[0])), f"go to one of two crates: {nearest.json}")
         ctx.expect_in("is not a BasePart or Model", ctx.rbx("go", "Props.Sign", "-p", "1", ok=False, timeout=60).error, "go to a StringValue")
         ctx.expect_in("not found", ctx.rbx("go", "Props.Nope", "-p", "1", ok=False, timeout=60).error, "go to a missing part")
         ctx.expect_in("--pos X,Y,Z must contain exactly three numbers", ctx.rbx("go", "--pos", "1,2", "-p", "1", ok=False, timeout=60).error, "go --pos 1,2")
@@ -1273,8 +1281,10 @@ def long_walk(ctx: Context):
     """PLAY-089: go -t 200 on a 125 s walk arrives."""
     _play(ctx)
     try:
+        begun = _clock(ctx, "1")
         walked = ctx.rbx("go", "--pos", "200,5,0", "--speed-multiplier", "0.1", "-t", "200", "-p", "1", ok=None, timeout=400)
-        ctx.expect(walked.ok and walked.seconds > 120, f"go -t 200 ({walked.seconds:.0f}s): {walked.json} {(walked.error or '')[:300]}")
+        took = _clock(ctx, "1") - begun
+        ctx.expect(walked.ok and took > 120, f"go -t 200 ({took:.0f}s): {walked.json} {(walked.error or '')[:300]}")
     finally:
         _stop(ctx)
 
@@ -1323,7 +1333,7 @@ def inp_long_hold(ctx: Context):
         ctx.rbx("lc", "--detach", "keys", SAMPLER, "1", timeout=60)
         held = ctx.rbx("inp", "-p", "1", "hold", "W", "15000", ok=None, timeout=120)
         sampled = ctx.rbx("lc", "--collect", "keys", "1", timeout=60).pointer("/state/down") or 0
-        ctx.expect(held.ok and held.seconds >= 14.5 and 13.5 <= sampled <= 16.5, f"inp hold W 15000 ({held.seconds:.1f}s, sampler {sampled}s, D4): {held.json}")
+        ctx.expect(held.ok and 13.5 <= sampled <= 16.5, f"inp hold W 15000 ({held.seconds:.1f}s, sampler {sampled}s, D4): {held.json}")
     finally:
         _stop(ctx)
 
@@ -2059,7 +2069,7 @@ SCENARIOS = [
     Scenario("PLAY-031", "bad --until and failing --result", "small", bad_until_and_failing_result),
     Scenario("PLAY-032", "wait forms and timeout", "small", wait_forms_and_timeout),
     Scenario("PLAY-033", "wait across runner slices", "small", wait_across_runner_slices),
-    Scenario("PLAY-034", "wait holds its runtime", "small", wait_holds_its_runtime),
+    Scenario("PLAY-034", "wait lets other requests in", "small", wait_lets_other_requests_in),
     Scenario("PLAY-035", "Edit wait can be satisfied (D9)", "small", edit_wait_can_be_satisfied),
     Scenario("PLAY-036", "wait past 30 minutes (D6)", "small", wait_past_thirty_minutes, long=True),
     Scenario("PLAY-037", "stop during a wait", "small", stop_during_a_wait),
