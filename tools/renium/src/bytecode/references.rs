@@ -445,7 +445,7 @@ fn refused_target(
     )))
 }
 
-fn set_reference_target(
+pub(crate) fn set_reference_target(
     reference: &mut Map<String, Value>,
     settings_id: &str,
     path: &EditorInstancePath,

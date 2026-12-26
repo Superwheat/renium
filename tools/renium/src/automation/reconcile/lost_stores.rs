@@ -4,21 +4,59 @@
 //! Studio, and no push writes the store for them: it would hold them alone.
 //! A merge reads what is gone as the last sync left it (`with_lost_stores`).
 
+use super::merge::source_paths_by_settings_index;
 use super::moved_files::left_by_a_move;
 use super::*;
+use crate::bytecode::references::set_reference_target;
+use crate::bytecode::store_index::StoreIndex;
+use crate::project::storage::store_target;
+use crate::settings::bytecode::{settings_reference_index, visit_reference_objects_mut};
+use crate::settings::instance::remove_instances_at_indices;
 use crate::snapshot::export::is_store_path;
+use crate::system::files::sha256_hex;
 use std::ops::Bound;
 
-/// The stores of `services` that are not there, from the project's root.
-pub(super) fn stores_not_there(root: &Path, source: &Path, services: &[String]) -> Vec<PathBuf> {
+/// The stores of `services`, there or not.
+fn stores_of(root: &Path, source: &Path, services: &[String]) -> impl Iterator<Item = PathBuf> {
     let own = (services.iter()).map(|service| service_settings_path(&source.join(service)));
     let mapped = (crate::project::storage::mapped_stores(root).into_iter())
         .filter(|(target, _)| services.contains(&target[0]))
         .map(|(_, store)| store);
     own.chain(mapped)
+}
+
+/// The stores of `services` that are not there, from the project's root.
+pub(super) fn stores_not_there(root: &Path, source: &Path, services: &[String]) -> Vec<PathBuf> {
+    stores_of(root, source, services)
         .filter(|store| !store.exists())
         .filter_map(|store| Some(store.strip_prefix(root).ok()?.to_path_buf()))
         .collect()
+}
+
+/// The `services` a pull is for. Where the files lost a store of one, also
+/// those with an edited store: only these tell what moved from or to it.
+pub(crate) fn with_edited_beside_lost(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    mut services: Vec<String>,
+) -> Vec<String> {
+    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    if stores_lost([root, source], &services, had).is_empty() {
+        return services;
+    }
+    let edited = |store: PathBuf| {
+        let last = (store.strip_prefix(root).ok()).and_then(|store| synced.hashes.get(store));
+        fs::read(&store).is_ok_and(|bytes| Some(&sha256_hex(&bytes)) != last)
+    };
+    for service in sync_services() {
+        if !services.contains(&service)
+            && stores_of(root, source, std::slice::from_ref(&service)).any(edited)
+        {
+            services.push(service);
+        }
+    }
+    services
 }
 
 /// Whether `path`, which is gone from the project at `root`, says nothing of
@@ -180,6 +218,96 @@ pub(super) fn scripts_in_other_form(
         .filter(|path| is_source_path(path) && folders.contains(path))
         .filter_map(goes)
         .collect()
+}
+
+/// Takes out of the `lost` stores, which `files` hold as the `last` sync left
+/// them, what another store of the files took since: the files say that it is
+/// there now. The script files it had go with it where they are `given` back
+/// like the stores. Answers the files of the scripts that went, in both forms.
+pub(super) fn leave_what_moved(
+    files: &mut ProjectSnapshot,
+    last: &ProjectSnapshot,
+    lost: &[PathBuf],
+    given: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let structure = |entry: Option<&SnapshotEntry>| match entry {
+        Some(SnapshotEntry::File(bytes)) => SettingsBytecode::decode_structure(bytes).map(Some),
+        _ => Ok(None),
+    };
+    let mut stood = HashMap::new();
+    for store in lost {
+        for row in structure(files.entries.get(store))?.map_or_else(Vec::new, |held| held.instances)
+        {
+            if row.parent_index.is_some() {
+                stood.insert(row.settings_id, row.class_name);
+            }
+        }
+    }
+    if stood.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stand = HashMap::new();
+    for (path, now) in &files.entries {
+        let was = last.entries.get(path);
+        if !is_store_path(path) || lost.contains(path) || was == Some(now) {
+            continue;
+        }
+        let Some(now) = structure(Some(now))? else {
+            continue;
+        };
+        let was = structure(was)?;
+        let was = was.iter().flat_map(|was| &was.instances);
+        let was = was.map(|row| &row.settings_id).collect::<HashSet<_>>();
+        let mut above = store_target(path).unwrap_or_default();
+        above.pop();
+        let mut index = StoreIndex::new(&now);
+        for (row, instance) in now.instances.iter().enumerate() {
+            let id = &instance.settings_id;
+            if stood.get(id) == Some(&instance.class_name) && !was.contains(id) {
+                let mut place = index.path(&now, row);
+                place.put_below(&above);
+                stand.insert(id.clone(), place);
+            }
+        }
+    }
+    let mut went = Vec::new();
+    for store in lost.iter().filter(|_| !stand.is_empty()) {
+        let mut document = settings_document(files.entries.get(store))?;
+        let took = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| instance.parent_index.is_some())
+            .filter_map(|(row, instance)| Some((row, stand.get_key_value(&instance.settings_id)?)))
+            .collect::<HashMap<_, _>>();
+        if took.is_empty() {
+            continue;
+        }
+        for instance in &mut document.instances {
+            for record in [&mut instance.properties, &mut instance.attributes] {
+                visit_reference_objects_mut(record, |reference| {
+                    let named = reference.get("instanceIndex");
+                    let named = named.and_then(settings_reference_index);
+                    if let Some((id, place)) = named.and_then(|row| took.get(&row)) {
+                        set_reference_target(reference, id, place);
+                    }
+                });
+            }
+        }
+        let scripts = source_paths_by_settings_index(&document, store)?;
+        let rows = took.into_keys().collect::<Vec<_>>();
+        for row in remove_instances_at_indices(&mut document, &rows, true)? {
+            for script in scripts[row].iter() {
+                let forms = [Some(script.clone()), other_file_form(script)];
+                for form in forms.into_iter().flatten() {
+                    if given(&form) {
+                        files.entries.remove(&form);
+                    }
+                    went.push(form);
+                }
+            }
+        }
+        let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+        files.entries.insert(store.clone(), held);
+    }
+    Ok(went)
 }
 
 /// Those of the `synced` paths that are gone with the `lost` stores: files of
