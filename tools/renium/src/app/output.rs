@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
 use crate::app::timing::current_millis;
@@ -1060,9 +1060,20 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
                 result.remove(key);
             }
         }
-        let ops = result.get_mut("ops").and_then(Value::as_array_mut);
-        for op in ops.into_iter().flatten() {
-            *op = Value::String(op_line(op.take()));
+        let all_listed = !result.contains_key("truncated");
+        if let Some(ops) = result.get_mut("ops").and_then(Value::as_array_mut) {
+            let mut counts = BTreeMap::<_, u64>::new();
+            ops.retain_mut(|op| {
+                let Some(done) = done_as_written(op) else {
+                    *op = Value::String(op_line(op.take()));
+                    return true;
+                };
+                *counts.entry(done).or_default() += op["count"].as_u64().unwrap_or(1);
+                false
+            });
+            let counts = counts.into_iter().filter(|_| all_listed);
+            let counts = counts.map(|(done, count)| json!(format!("{count} {done}")));
+            ops.splice(..0, counts.collect::<Vec<_>>());
         }
     }
     if let Some(push) = result.get_mut("push").and_then(Value::as_object_mut) {
@@ -1083,6 +1094,30 @@ fn trim_store_edit_result(value: &mut Value, keep_ids: bool) {
             result.remove("studio");
         }
     }
+}
+
+/// `created` or `set` for an op of a batch that did what it says and left
+/// nothing to tell.
+fn done_as_written(op: &Value) -> Option<&'static str> {
+    let fields = op.as_object()?;
+    let done = match (op["op"].as_str()?, op["action"].as_str()) {
+        (_, Some("created")) => "created",
+        ("set", None) => "set",
+        ("add", None) => "created",
+        _ => return None,
+    };
+    let clear = |(field, value): (&String, &Value)| match field.as_str() {
+        "attributeTypes" => (value.as_object().into_iter().flat_map(Map::values)).all(|kind| {
+            ["number", "string", "boolean"]
+                .iter()
+                .any(|plain| kind == plain)
+        }),
+        field => [
+            "op", "action", "id", "ref", "path", "count", "props", "attrs",
+        ]
+        .contains(&field),
+    };
+    fields.iter().all(clear).then_some(done)
 }
 
 /// What an op of a batch did: `clone StarterGui.B from=StarterGui.A`.
@@ -1376,11 +1411,20 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_says_each_op_in_words_and_a_refusal_leaves_out_the_plugins_line() {
+    fn a_batch_counts_the_plain_ops_and_a_refusal_leaves_out_the_plugins_line() {
         let mut batch = serde_json::json!({
             "ok": true, "stores": 1, "changedPaths": ["instances/StarterGui.renium"],
             "ops": [
                 { "id": "1", "op": "set", "path": "StarterGui.Shop", "props": ["Size", "Position"] },
+                { "op": "upsert", "path": "StarterGui.Shop.Buy", "action": "created", "count": 3 },
+                {
+                    "op": "upsert", "path": "StarterGui.Shop.Pad", "action": "created",
+                    "attributeTypes": { "Price": "number" },
+                },
+                {
+                    "op": "upsert", "path": "StarterGui.Shop.At", "action": "created",
+                    "attributeTypes": { "Spot": "Vector3" },
+                },
                 { "op": "clone", "from": "StarterGui.A", "path": "StarterGui.B", "count": 2 },
             ],
         });
@@ -1390,7 +1434,9 @@ mod tests {
             serde_json::json!({
                 "ok": true, "changedPaths": ["instances/StarterGui.renium"],
                 "ops": [
-                    "set StarterGui.Shop props=[\"Size\",\"Position\"]",
+                    "4 created",
+                    "1 set",
+                    "upsert StarterGui.Shop.At action=created attributeTypes={\"Spot\":\"Vector3\"}",
                     "clone StarterGui.B count=2 from=StarterGui.A",
                 ],
             })
