@@ -118,9 +118,13 @@ impl Tree {
     }
 
     /// An ObjectValue's reference: an id in its own store, or the path and
-    /// id of an instance of another service.
+    /// id of an instance of another service, and nothing for no target.
     fn reference(&self, holder: &str, target: &str) -> Value {
-        if self.nodes.contains_key(target) && self.service_of(target) != self.service_of(holder) {
+        if target.is_empty() {
+            json!({"_type": "Ref"})
+        } else if self.nodes.contains_key(target)
+            && self.service_of(target) != self.service_of(holder)
+        {
             let segments = self.name_path(target);
             json!({
                 "_type": "Ref",
@@ -3755,6 +3759,7 @@ pub(super) fn pulled_over(
         SettingsAlignment, align_pulled_settings_bytes_to_reference,
     };
     let mut pulled = studio.clone();
+    let mut laid = Vec::new();
     for (path, entry) in &mut pulled.entries {
         let (Some(SnapshotEntry::File(held)), SnapshotEntry::File(observed)) =
             (files.entries.get(path), &*entry)
@@ -3772,9 +3777,79 @@ pub(super) fn pulled_over(
             SettingsAlignment::Equivalent => held.clone(),
             SettingsAlignment::Changed(aligned) => aligned,
         };
-        *entry = SnapshotEntry::File(aligned);
+        let aligned = SnapshotEntry::File(aligned);
+        laid.extend(scripts_laid(path, &*entry, &aligned)?);
+        *entry = aligned;
+    }
+    let moved = (laid.into_iter())
+        .map(|(from, to)| (pulled.entries.remove(&from), from, to))
+        .collect::<Vec<_>>();
+    // The folder of a service stands whether or not it holds a script.
+    let in_service = |folder: &&Path| folder.components().count() > 2;
+    for (entry, from, to) in moved {
+        for folder in from.ancestors().skip(1).take_while(in_service) {
+            let mut below = pulled.entries.range(folder.to_path_buf()..).skip(1);
+            if below
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(folder))
+            {
+                break;
+            }
+            pulled.entries.remove(folder);
+        }
+        let Some(entry) = entry else { continue };
+        for folder in to.ancestors().skip(1).take_while(in_service) {
+            let held = pulled.entries.entry(folder.to_path_buf());
+            held.or_insert(SnapshotEntry::Directory);
+        }
+        pulled.entries.insert(to, entry);
     }
     Ok(pulled)
+}
+
+/// The script files of the store at `path` that stand elsewhere once
+/// `studio` is `aligned` with the files, whose order says which of several
+/// namesakes has the plain name: where each stands and where it goes.
+fn scripts_laid(
+    path: &Path,
+    studio: &SnapshotEntry,
+    aligned: &SnapshotEntry,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let (studio, aligned) = (
+        settings_document(Some(studio))?,
+        settings_document(Some(aligned))?,
+    );
+    let rows = |document: &SettingsBytecode| {
+        let rows = document.instances.iter().enumerate();
+        rows.map(|(row, instance)| (instance.settings_id.clone(), row))
+            .collect::<HashMap<_, _>>()
+    };
+    let (known, mut left) = (rows(&studio), rows(&aligned));
+    let mut placed = Vec::<Option<usize>>::new();
+    for instance in &studio.instances {
+        let parent = instance.parent_index.and_then(|parent| placed[parent]);
+        // One the files made anew under another id is found by its place.
+        let alike = |(id, row): &(&String, &usize)| {
+            let other = &aligned.instances[**row];
+            !known.contains_key(*id)
+                && (other.parent_index, &other.name, &other.class_name)
+                    == (parent, &instance.name, &instance.class_name)
+        };
+        let id = match left.contains_key(&instance.settings_id) {
+            true => Some(instance.settings_id.clone()),
+            false => {
+                (left.iter().filter(alike).min_by_key(|(_, row)| **row)).map(|(id, _)| id.clone())
+            }
+        };
+        placed.push(id.and_then(|id| left.remove(&id)));
+    }
+    let to = source_paths_by_settings_index(&aligned, path)?;
+    let from = source_paths_by_settings_index(&studio, path)?.into_iter();
+    Ok(from
+        .zip(placed)
+        .filter_map(|(from, row)| from.zip(to[row?].clone()))
+        .filter(|(from, to)| from != to)
+        .collect())
 }
 
 /// Whether `entry` is the store of a service with nothing in it, which has no
@@ -3824,8 +3899,7 @@ pub(super) fn unsettled(
             studio.entries.insert(path.clone(), text);
         }
     }
-    let studio = &studio;
-    let pulled = pulled_over(files, studio)?;
+    let pulled = pulled_over(files, &studio)?;
     let written = (files.entries.keys().chain(pulled.entries.keys())).find(|path| {
         let (held, taken) = (files.entries.get(*path), pulled.entries.get(*path));
         held != taken && (file(held) || file(taken) && !holds_only_its_service(path, taken))
@@ -3836,6 +3910,14 @@ pub(super) fn unsettled(
             path.display()
         )));
     }
+    // A push reads the scripts of Studio where the files' stores put them.
+    studio
+        .entries
+        .retain(|path, _| crate::snapshot::export::is_store_path(path));
+    for (path, entry) in pulled.entries {
+        studio.entries.entry(path).or_insert(entry);
+    }
+    let studio = &studio;
     let mut sent = super::replacement::snapshot_differences_prepared(files, studio, None, true)?
         .into_iter()
         .filter(|path| {
@@ -3986,7 +4068,8 @@ pub(super) struct DrawnStart {
 /// PackageLinks; else Studio does, by those and tags, moves between
 /// services and the undo of a removal. Studio that moved holds its siblings
 /// in another order than the files, and names no instance by its debug id,
-/// so a pull takes a service it moved in whole.
+/// so a pull takes a service it moved in whole. A removal from the files
+/// takes the references to what it removed with it, as `rm` does.
 pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>) -> DrawnStart {
     let mut counter = 0;
     let mut older = first_tree(rng, &mut counter);
@@ -4013,6 +4096,7 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
     };
     for _ in 0..1 + rng.below(3) {
         if files_move {
+            let held = files.nodes.clone();
             let op = match rng.below(10) {
                 0 => add_package_link(&mut files, rng, &mut counter, Side::Editor),
                 1 => edit_package_link(&mut files, rng, &mut counter),
@@ -4020,6 +4104,14 @@ pub(super) fn drawn_start(rng: &mut Rng, files_move: bool, log: &mut Vec<String>
                 _ => edit_freely(&mut files, rng, &mut counter, Side::Editor),
             };
             log.push(format!("file edit: {op:?}"));
+            let mut gone = held.into_keys().collect::<HashSet<_>>();
+            gone.retain(|id| !files.nodes.contains_key(id));
+            for node in files.nodes.values_mut() {
+                let target = (node.value.as_mut()).filter(|_| node.class == "ObjectValue");
+                if let Some(target) = target.filter(|target| gone.contains(*target)) {
+                    target.clear();
+                }
+            }
         } else if rng.below(10) == 0 {
             studio_package_edit(&mut studio, rng, &mut counter, log);
         } else {
