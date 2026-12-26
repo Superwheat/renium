@@ -440,19 +440,28 @@ local colorJournal = tracker.drainChangeJournal("corner")
 assert(#colorJournal == 1 and colorJournal[1].properties.Color.value == mesh.Color)
 assert(colorJournal[1].properties.BrickColor == nil, "Replay must preserve exact Color, not the quantized BrickColor")
 generation += 1
-tracker.noteWriting(mesh, "Color")
-mesh.Color = roblox.Color3.new(0.5, 0.25, 0.125)
-mesh.Changed:Fire("Color")
-assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "A setter changed the value beside its own")
-tracker.noteWriting(mesh, "Transparency")
-mesh.Color = roblox.Color3.new(0.125, 0.25, 0.5)
-mesh.Changed:Fire("Color")
-assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 1, "No setter changes this value along")
-tracker.noteWriting(gui)
-gui.DisplayOrder = 3
-gui.Changed:Fire("DisplayOrder")
-assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 1, "An event in a setter became an edit of a value nobody had read")
-tracker.noteWriting(nil)
+for _, defers in { false, true } do
+	deferred = {}
+	local edits = tracker.serviceGeneration("ReplicatedStorage")
+	local function write(target, beside, name, value)
+		tracker.noteWriting(target, beside)
+		target[name] = value
+		if defers then
+			table.insert(deferred, function() target.Changed:Fire(name) end)
+		else
+			target.Changed:Fire(name)
+		end
+	end
+	write(mesh, "Color", "Color", roblox.Color3.new(0.5, 0.25, if defers then 0.75 else 0.125))
+	write(gui, nil, if defers then "ResetOnSpawn" else "DisplayOrder", 3) -- nobody had read it
+	flushDeferred()
+	assert(tracker.serviceGeneration("ReplicatedStorage") == edits, "What a setter changed along became an edit")
+	write(mesh, "Transparency", "Color", roblox.Color3.new(0.125, 0.25, if defers then 0.75 else 0.5))
+	flushDeferred()
+	assert(tracker.serviceGeneration("ReplicatedStorage") == edits + 1, "No setter changes this value along")
+end
+deferred = nil
+generation += 1
 mesh.Color = roblox.Color3.new(0.25, 0.5, 0.125)
 mesh.Changed:Fire("Color")
 assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 2, "An edit after the setter must still conflict")

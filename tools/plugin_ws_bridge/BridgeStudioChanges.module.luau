@@ -257,7 +257,7 @@ type State = {
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
 	expectedDescriptions: { [Instance]: boolean },
-	written: { instance: Instance?, beside: string? },
+	written: { [Instance]: { [string]: boolean } },
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -1802,11 +1802,35 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		)
 	end
 
-	-- Between a setter's start and end: what else it changes of `instance` is no
-	-- edit: the value `beside`, a view of what it writes, or one that raises an
-	-- event and is not known to have changed.
-	function api.noteWriting(instance: Instance?, beside: string?)
-		state.written.instance, state.written.beside = instance, beside
+	do
+		local writings = 0
+		-- Once this thread is through and no setter ran since the last look, so that
+		-- all signals of the last one came, also in a place that defers them.
+		local function forgetWritten()
+			local count = writings
+			task.defer(function()
+				if count == writings then
+					table.clear(state.written)
+				else
+					forgetWritten()
+				end
+			end)
+		end
+
+		-- Called ahead of a setter: what else it changes of `instance` is no edit:
+		-- the value `beside`, a view of what it writes, or one that raises an event
+		-- and is not known to have changed.
+		function api.noteWriting(instance: Instance, beside: string?)
+			if next(state.written) == nil then
+				forgetWritten()
+			end
+			writings += 1
+			local names = state.written[instance] or {}
+			state.written[instance] = names
+			if beside ~= nil then
+				names[beside] = true
+			end
+		end
 	end
 
 	function api.expectAttributeEvent(instance: Instance, attributeName: string, value: any)
@@ -4331,8 +4355,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
 			return
 		end
-		if state.written.instance == instance
-			and (isUnknown or property == state.written.beside or BridgeFollowers.isView(instance.ClassName, property)) then
+		local besides = state.written[instance]
+		if besides ~= nil
+			and (isUnknown or besides[property] or BridgeFollowers.isView(instance.ClassName, property)) then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then

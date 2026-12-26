@@ -2317,9 +2317,6 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
-	if ctx ~= nil then
-		ctx.noteWriting(nil)
-	end
 	if beside ~= nil and followers ~= nil and select(2, readProperty(instance, beside)) ~= besideOld then
 		BridgeFollowers.noteBeside(followers, instance, beside, besideOld)
 	end
