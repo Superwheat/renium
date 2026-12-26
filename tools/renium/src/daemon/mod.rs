@@ -144,10 +144,10 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         }
         return run_stdio_proxy(args.bridge.ports, args.bridge.wait_seconds);
     }
-    if let Some(before) = args.after {
-        renewal::await_end_of(before);
-    }
-    let lifecycle_lock = update::acquire_lifecycle_lock()?;
+    let lifecycle_lock = match args.after {
+        Some(before) => renewal::take_over_from(before)?,
+        None => update::acquire_lifecycle_lock()?,
+    };
     if shared_daemon_available() {
         drop(lifecycle_lock);
         return Ok(());
@@ -182,7 +182,8 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         Arc::clone(&automation_state),
         args.bridge.wait_seconds,
     )?;
-    write_daemon_discovery_file(&name, &bridge_host, args.control_port, &ports)?;
+    let record = |pid| write_daemon_record(pid, &name, &bridge_host, args.control_port, &ports);
+    record(std::process::id())?;
     drop(lifecycle_lock);
 
     println!(
@@ -225,7 +226,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
             update_install = Instant::now();
         }
         memory::release_when_idle();
-        if renewal.done(&bridge, &automation_state) {
+        if renewal.done(&bridge, &automation_state, &record) {
             renewal::end();
         }
         thread::sleep(Duration::from_millis(250));
@@ -715,14 +716,15 @@ fn handle_daemon_control_connection(
     Ok(())
 }
 
-fn write_daemon_discovery_file(
+fn write_daemon_record(
+    pid: u32,
     name: &str,
     host: &str,
     control_port: u16,
     bridge_ports: &[u16],
 ) -> Result<()> {
     let bind_host = normalize_loopback_host(host)?;
-    let process_start_identity = update::process_start_identity(std::process::id())
+    let process_start_identity = update::process_start_identity(pid)
         .context("Could not read the daemon process start identity")?;
     let payload = json!({
         "schemaVersion": 2,
@@ -730,7 +732,7 @@ fn write_daemon_discovery_file(
         "host": bind_host,
         "controlPort": control_port,
         "bridgePorts": bridge_ports,
-        "pid": std::process::id(),
+        "pid": pid,
         "processStartIdentity": process_start_identity,
         "updatedUnixMs": current_millis(),
     });
@@ -1180,7 +1182,7 @@ pub(crate) fn detach(command: &mut Command) {
 }
 
 #[cfg(unix)]
-fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u32> {
     let mut command = Command::new(executable);
     command
         .args(arguments)
@@ -1190,17 +1192,16 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     detach(&mut command);
-    command.spawn().map(|_| ())
+    command.spawn().map(|daemon| daemon.id())
 }
 
 #[cfg(windows)]
-fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u32> {
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
-    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {

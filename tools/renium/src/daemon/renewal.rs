@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 use super::{is_process_alive, memory, spawn_shared_daemon};
 use crate::app::output::log_global;
-use crate::app::update;
+use crate::app::update::{self, LifecycleLock};
 use crate::automation::State;
 use crate::studio::automation::recording;
 use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeServer};
@@ -43,8 +43,14 @@ impl Renewal {
         }
     }
 
-    /// Whether another daemon was started, for which this one has to end.
-    pub(super) fn done(&mut self, bridge: &BridgeServer, state: &State) -> bool {
+    /// Whether another daemon was started, for which this one has to end. Its
+    /// `record` tells commands to wait for that one until it answers.
+    pub(super) fn done(
+        &mut self,
+        bridge: &BridgeServer,
+        state: &State,
+        record: &dyn Fn(u32) -> Result<()>,
+    ) -> bool {
         let works = || recording::runs() || bridge.works();
         let since = self.looked.elapsed();
         let quiet = if since < LOOK_LATEST { QUIET } else { BETWEEN };
@@ -71,7 +77,7 @@ impl Renewal {
         if held < self.most_held || works() || !memory::stop_serving(quiet) {
             return false;
         }
-        let started = start_successor();
+        let started = start_successor().and_then(record);
         let said = match &started {
             Ok(()) => "another one takes over".to_string(),
             Err(error) => {
@@ -107,14 +113,16 @@ pub(super) fn end() -> ! {
     }
 }
 
-fn start_successor() -> Result<()> {
+fn start_successor() -> Result<u32> {
     drop(update::acquire_lifecycle_lock()?);
     let executable = crate::system::files::resolved_current_executable()
         .context("Cannot locate the Renium executable")?;
     let arguments = successor_arguments(std::env::args_os().skip(1), std::process::id());
     let arguments = arguments.iter().map(OsString::as_os_str);
-    spawn_shared_daemon(&executable, &arguments.collect::<Vec<_>>())?;
-    Ok(())
+    Ok(spawn_shared_daemon(
+        &executable,
+        &arguments.collect::<Vec<_>>(),
+    )?)
 }
 
 /// The command line of the daemon after the one with these `arguments`.
@@ -132,11 +140,17 @@ fn successor_arguments(arguments: impl Iterator<Item = OsString>, after: u32) ->
     kept
 }
 
-/// Waits until the daemon before this one is gone, whose ports it takes.
-pub(super) fn await_end_of(before: u32) {
+/// Waits until the daemon before this one is gone, whose ports it takes, and
+/// until no other one starts.
+pub(super) fn take_over_from(before: u32) -> Result<LifecycleLock> {
     let started = Instant::now();
-    while is_process_alive(before) && started.elapsed() < TAKES_TO_END {
-        std::thread::sleep(Duration::from_millis(5));
+    loop {
+        let late = started.elapsed() > TAKES_TO_END;
+        let gone = late || !is_process_alive(before);
+        match gone.then(update::acquire_lifecycle_lock) {
+            Some(lock) if late || lock.is_ok() => return lock,
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
     }
 }
 
