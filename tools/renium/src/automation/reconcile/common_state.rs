@@ -1616,7 +1616,8 @@ fn store_after(
 ) -> Result<Vec<u8>> {
     let after = with_change(held, sides, (None, unsent))?;
     let took = took.unwrap_or((Path::new(""), studio_order::Took::PUSH));
-    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes], took)?;
+    let stores = [held, &after, sides[1]].map(|store| store.bytes.as_slice());
+    let ordered = studio_order::stood_behind(stores, took)?;
     Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 

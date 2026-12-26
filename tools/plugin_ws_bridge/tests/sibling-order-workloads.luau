@@ -211,13 +211,15 @@ for seed = 1, 300 do
 	})
 	for step = 1, math.random(1, 12) do
 		local parent = parents[math.random(1, 3)]
-		local kind, child = math.random(1, 5), all[math.random(1, #all)]
+		local kind, child = math.random(1, 6), all[math.random(1, #all)]
 		if kind == 1 then
 			child = instance("Car")
 			ids[child] = `made {step}`
 			table.insert(all, child)
 			own.move(child, parent)
 			table.insert(came, child)
+		elseif kind == 6 then
+			own.move(parent.children[#parent.children - math.random(0, 3)], nil)
 		elseif child.Parent == nil then
 			continue
 		elseif kind == 2 then

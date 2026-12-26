@@ -696,26 +696,25 @@ impl MergedEdits {
             &mut args,
             Some(guard),
         )?;
-        if plan.is_empty() {
-            plan.order = studios_order(&merged, aligned, &HashMap::new())?;
-        }
         let state = pair_state(context, bridge)?.state;
-        studio_order::keep_order(&state, &plan.order, |path| {
-            studio.entries.contains_key(path)
-        })?;
         if plan.is_empty() {
+            let (order, sides) = (
+                studios_order(&merged, aligned, &HashMap::new())?,
+                [&merged, studio],
+            );
+            let order = studio_order::keep_order_taken(&state, order, sides, Took::PUSH)?;
             let paths = (stage.publish_paths(), &*unsent);
             remember_sent(context, bridge, paths, project, &settled)?;
             let summary = Map::from_iter([
                 ("ok".into(), json!(true)),
                 ("unchanged".into(), json!(true)),
             ]);
-            studio_order::stand_in_order(&mut merged, &plan.order)?;
+            studio_order::stand_in_order(&mut merged, &order)?;
             let left = LeftAlone::of(project, &merged, changes.editor);
             return Ok((summary, Some((left, merged))));
         }
         plan.order.extend(beside);
-        let mut order = plan.order.clone();
+        let order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.clone();
@@ -756,7 +755,7 @@ impl MergedEdits {
             return Ok((summary, held.map(|studio| (left, studio.clone()))));
         }
         let took = Took::told(false, Some(&mut summary));
-        studio_order::keep_jumps((&state, &mut order), [&merged, aligned], &took)?;
+        let order = studio_order::keep_order_taken(&state, order, [&merged, aligned], &took)?;
         merged.entries.extend(generated.entries.clone());
         let written = generated.entries.keys().cloned().collect();
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;

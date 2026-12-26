@@ -1279,17 +1279,18 @@ pub(super) fn stand_in_order(
 
 /// `now`, the instances of the store at `path` that Studio held as `was`, as
 /// they stand there once it `took` that, and which of them stand apart: what
-/// came or moved is behind its siblings, but for what jumped.
+/// came or moved is behind its siblings, for an edit in the order of the
+/// `files`, but for what jumped.
 fn stands_after(
-    [was, now]: [&SettingsBytecode; 2],
+    [was, now, files]: [&SettingsBytecode; 3],
     (path, took): (&Path, &Took),
 ) -> Option<(SettingsBytecode, Apart)> {
     let jumped = took.jumped(path, was);
     let mut stands = moved_apart(now, was);
     // What the files have behind its siblings already is put nowhere else.
-    if took.edit && stands.is_some() {
+    if took.edit && (stands.is_some() || !std::ptr::eq(now, files)) {
         let mut placed = was.bare();
-        put_placed_behind(&mut placed, now);
+        put_placed_behind(&mut placed, [now, files]);
         stands = moved_apart(now, &placed);
     }
     if jumped.is_empty() {
@@ -1300,17 +1301,64 @@ fn stands_after(
     moved_apart(now, &stands)
 }
 
-/// Has `order`, in which Studio, which held `studio`, takes a push of the
-/// `files`, say what jumped as it `took` that, and keeps it at `state`.
-pub(super) fn keep_jumps(
-    (state, order): (&Path, &mut StudiosOrder),
-    [files, studio]: [&ProjectSnapshot; 2],
+/// Has what Studio held of each store that a push `prepared` stand in the
+/// `kept` order.
+pub(super) fn stand_as_kept(
+    prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
+    kept: &KeptOrder,
+) {
+    for (path, apart) in kept {
+        if let Some(PreparedEditorSettingsChange { previous, .. }) = prepared.get_mut(path) {
+            let stands = as_kept(previous, apart);
+            order_reparented_instances_last(previous, &stands);
+        }
+    }
+}
+
+/// The stores of `synced`, which both sides hold, in the `kept` order.
+pub(super) fn stores_as_kept(synced: &ProjectSnapshot, kept: &KeptOrder) -> Result<StudiosOrder> {
+    let mut stores = StudiosOrder::new();
+    for (path, apart) in kept.iter().filter(|(_, apart)| apart.namesakes) {
+        if let Some(SnapshotEntry::File(store)) = synced.entries.get(path) {
+            let files = SettingsBytecode::held_structure(store)?;
+            let order = in_studios_order(&files, &as_kept(&files, apart));
+            stores.extend(order.map(|order| (path.clone(), order)));
+        }
+    }
+    Ok(stores)
+}
+
+/// Keeps `order`, in which Studio takes a push of the `files` over the `synced`
+/// ones, which stood there as `kept`, with what jumped as it `took` that. The
+/// push sent the instances of the stores that it `placed`.
+pub(super) fn keep_order_pushed(
+    state: &Path,
+    (order, kept): (StudiosOrder, &KeptOrder),
+    [files, synced]: [&ProjectSnapshot; 2],
+    placed: impl Fn(&Path) -> bool,
     took: &Took,
 ) -> Result<()> {
-    if took.jumps.is_empty() {
-        return Ok(());
+    let stores = (synced.entries.iter()).filter(|(path, _)| placed(path) && is_store_path(path));
+    let mut studio = ProjectSnapshot {
+        entries: (stores.map(|(path, store)| (path.clone(), store.clone()))).collect(),
+    };
+    if !took.jumps.is_empty() {
+        let stood = stores_as_kept(&studio, kept)?;
+        stand_in_order(&mut studio, &stood)?;
     }
-    for (path, files) in &files.entries {
+    keep_order_taken(state, order, [files, &studio], took).map(drop)
+}
+
+/// Keeps `order`, in which Studio, which held `studio`, takes a push of the
+/// `files`, at `state` with what jumped as it `took` that, and gives it.
+pub(super) fn keep_order_taken(
+    state: &Path,
+    mut order: StudiosOrder,
+    [files, studio]: [&ProjectSnapshot; 2],
+    took: &Took,
+) -> Result<StudiosOrder> {
+    let stores = files.entries.iter().filter(|_| !took.jumps.is_empty());
+    for (path, files) in stores {
         let (SnapshotEntry::File(files), Some(SnapshotEntry::File(studio)), true) =
             (files, studio.entries.get(path), is_store_path(path))
         else {
@@ -1329,19 +1377,26 @@ pub(super) fn keep_jumps(
             None => drop(order.remove(path)),
         }
     }
-    keep_order(state, order, |path| studio.entries.contains_key(path))
+    keep_order(state, &order, |path| studio.entries.contains_key(path))?;
+    Ok(order)
 }
 
 /// `now`, the store at `path` as Studio holds it once it `took` what made it of
 /// `was`, in the order it has there where that is another (`stands_after`).
-pub(super) fn stood_behind([was, now]: [&[u8]; 2], at: (&Path, &Took)) -> Result<Option<Vec<u8>>> {
+pub(super) fn stood_behind(
+    [was, now, files]: [&[u8]; 3],
+    at: (&Path, &Took),
+) -> Result<Option<Vec<u8>>> {
     if same_structure_frame(was, now) {
         return Ok(None);
     }
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (then, stands) = rayon::join(|| read(was), || read(now));
     let (then, stands) = (then?, stands?);
-    let order = stands_after([&then, &stands], at);
+    let files = (at.1.edit && files != now).then(|| read(files));
+    let files = files.transpose()?;
+    let files = files.as_deref().unwrap_or(&stands);
+    let order = stands_after([&then, &stands, files], at);
     order.map(|(order, _)| in_order(now, &order)).transpose()
 }
 
@@ -1426,15 +1481,15 @@ pub(super) fn keep_order_after(state: &Path, changed: &Changed, took: &Took) -> 
     let order = changed.iter().map(|(path, [was, now])| {
         let stood = kept.get(path).map(|apart| as_kept(was, apart));
         let stood = stood.as_ref().unwrap_or(was);
-        let stands = stands_after([stood, now], (path, took));
+        let stands = stands_after([stood, now, now], (path, took));
         (path.clone(), stands.map(|(_, apart)| apart))
     });
     keep_new_order(state, order.collect())
 }
 
 /// Puts what `now` has new or below another parent behind the rest of `stood`,
-/// in the order of `now`.
-fn put_placed_behind(stood: &mut SettingsBytecode, now: &SettingsBytecode) {
+/// in the order of the `files`.
+fn put_placed_behind(stood: &mut SettingsBytecode, [now, files]: [&SettingsBytecode; 2]) {
     let mut rows = rows_by_id(&now.instances, &stood.instances);
     let count = stood.instances.len();
     let mut placed = Vec::new();
@@ -1451,6 +1506,10 @@ fn put_placed_behind(stood: &mut SettingsBytecode, now: &SettingsBytecode) {
                 stood.instances.push(made);
             }
         }
+    }
+    if !std::ptr::eq(now, files) && placed.len() > 1 {
+        let at = rows_by_id(&stood.instances, &files.instances);
+        placed.sort_by_key(|row| at[*row]);
     }
     let behind = placed.iter().copied().collect::<ahash::AHashSet<_>>();
     let rest = (0..count).filter(|row| !behind.contains(row));
@@ -1985,11 +2044,20 @@ fn what_jumped_tells_studios_order() {
         let mut jumps = Vec::new();
         for (box_at, list) in now.iter().enumerate() {
             let mut least = usize::MAX;
+            let came = |id: &str| place(was, id).is_none_or(|(stood, _)| stood != box_at);
+            let arrived = list.iter().filter(|(id, _)| came(id)).count();
+            let is_swapped = was[box_at].len() + arrived > 20;
+            let left = is_swapped && list.len() - arrived < was[box_at].len();
+            let last = list.iter().rev().take_while(|(id, _)| left && came(id));
+            let last = Some(last.count()).filter(|last| *last > 1).unwrap_or(0);
             for (at, (id, name)) in list.iter().enumerate().rev() {
                 let stood = place(was, id);
                 let here = stood.filter(|(stood, _)| *stood == box_at);
                 let before = here.map_or(usize::MAX, |(_, at)| at);
-                if before > least || here.is_some_and(|(_, at)| was[box_at][at].1 != *name) {
+                if before > least
+                    || at + last >= list.len()
+                    || here.is_some_and(|(_, at)| was[box_at][at].1 != *name)
+                {
                     let path = stood.map(|(box_at, at)| {
                         let names = ["Workspace", "Box", was[box_at][at].1];
                         let ordinals = [1.0, box_at as f64 + 1.0, number(was, (box_at, at))];

@@ -209,6 +209,9 @@ pub(crate) struct LeftAlone {
     pub(crate) told: BTreeMap<PathBuf, String>,
     /// Those of `changed` that Studio changed again since they were told.
     pub(crate) new: HashSet<PathBuf>,
+    /// The order Studio has same-named siblings in of the stores whose copy has
+    /// yet to stand so.
+    pub(super) stands: KeptOrder,
     due: HashMap<PathBuf, Due>,
 }
 
@@ -396,7 +399,7 @@ impl LeftAlone {
         for path in stores.keys().filter(|path| !self.files.contains_key(*path)) {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
                 (studio.entries.get(path), files.entries.get(path))
-                && let Some(stands) = studio_order::stood_behind([was, now], (path, took))?
+                && let Some(stands) = studio_order::stood_behind([was, now, now], (path, took))?
             {
                 let now = files
                     .entries
@@ -409,7 +412,7 @@ impl LeftAlone {
         Ok(files)
     }
 
-    /// Has `studio` take the edits its copies of stores lack.
+    /// Has `studio` take the edits its copies of stores lack, and their order.
     pub(super) fn settle(&mut self, studio: &mut ProjectSnapshot) -> Result<()> {
         let _span = crate::app::profile::span("held state: Studio's copies written");
         for (path, due) in std::mem::take(&mut self.due) {
@@ -419,6 +422,10 @@ impl LeftAlone {
                 let took = due.moves.unwrap_or_default();
                 *held = studio_store_after(held, [&due.since, now], (&path, &took))?;
             }
+        }
+        let order = studio_order::stores_as_kept(studio, &std::mem::take(&mut self.stands))?;
+        for (path, file) in studio_order::stand_in_order(studio, &order)? {
+            self.files.entry(path).or_insert(file);
         }
         self.keep_apart(studio);
         Ok(())
@@ -1027,6 +1034,20 @@ pub(crate) fn take_baseline(
     take_followed_baseline(context, bridge, input)?
         .with_files()?
         .settled()
+}
+
+/// `take_baseline` for Live Sync, whose own last sync takes the place of the
+/// files there: they need not stand in Studio's order before.
+pub(super) fn take_baseline_as_held(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    input: &Value,
+) -> Option<VerifiedFullPush> {
+    let mut held = take_followed_baseline(context, bridge, input)?.with_files()?;
+    let stands = std::mem::take(&mut held.left.stands);
+    held = held.settled()?;
+    held.left.stands = stands;
+    Some(held)
 }
 
 /// `take_baseline` for a request that needs none of the files.
@@ -2503,6 +2524,17 @@ impl PairRecord {
 }
 
 impl ReconcilePushPlan {
+    /// `order` but for the services that it imports: an import puts every
+    /// instance of a service where the files have it.
+    pub(super) fn placed(&self, context: &BoundContext, mut order: StudiosOrder) -> StudiosOrder {
+        order.retain(|path, _| {
+            !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
+                .iter()
+                .any(|service| self.initial_native_services.contains(service))
+        });
+        order
+    }
+
     /// Adds what files that describe instances change. An instance both plans
     /// name takes only the shortcuts both allow it; one that only `other` has
     /// is made as a named file makes it.

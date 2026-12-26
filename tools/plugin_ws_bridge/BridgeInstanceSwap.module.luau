@@ -108,6 +108,7 @@ end
 -- Where instances stood before a transaction first moved or renamed them. One
 -- without a parent was made by it. `named` is a child index of that time: the
 -- later requests of a push name what they move by its place before the first.
+-- `left` has the parents that one of those that came since may have left.
 function BridgeInstanceSwap.placements(): { [string]: any }
 	local before, children = {}, {}
 	local named = setmetatable({}, { __index = function(index, parent)
@@ -123,14 +124,17 @@ function BridgeInstanceSwap.placements(): { [string]: any }
 		index[parent] = byName
 		return byName
 	end })
-	return { order = {}, before = before, children = children, named = named, primaryParts = {} }
+	return { order = {}, before = before, children = children, named = named, left = {}, primaryParts = {} }
 end
 
 function BridgeInstanceSwap.remember(placements: { [string]: any }, instance: Instance)
-	if placements.before[instance] ~= nil then
+	local parent, stood = instance.Parent, placements.before[instance]
+	if stood ~= nil then
+		if parent ~= nil and parent ~= stood.parent then
+			placements.left[parent] = true
+		end
 		return
 	end
-	local parent = instance.Parent
 	placements.before[instance] = { parent = parent, name = instance.Name }
 	placements.order[#placements.order + 1] = instance
 	if parent ~= nil and placements.children[parent] == nil then
@@ -156,7 +160,8 @@ end
 
 -- Studio puts the last of more than 20 children in the place of one that
 -- leaves. Gives the instances that stand before others of their name for that,
--- and those that got their name: each with its names and ordinals from before
+-- those that came last where one may have left right before them, and those
+-- that got their name: each with its names and ordinals from before
 -- the first change, unless it was made since, with its id where `ids` has one,
 -- and its number among those of its name now.
 function BridgeInstanceSwap.jumped(placements: { [string]: any }, ids: () -> { [Instance]: string }): { any }?
@@ -204,6 +209,7 @@ function BridgeInstanceSwap.jumped(placements: { [string]: any }, ids: () -> { [
 		end
 		local now = parent:GetChildren()
 		local least, places, jumpers = math.huge, nil, nil
+		local came, last = 0, {}
 		for at = #now, 1, -1 do
 			local child = now[at]
 			local stood = at
@@ -222,6 +228,18 @@ function BridgeInstanceSwap.jumped(placements: { [string]: any }, ids: () -> { [
 				jumpers[child] = true
 			end
 			least = math.min(least, stood)
+			if stood == math.huge then
+				came += 1
+				if least == math.huge then
+					table.insert(last, child)
+				end
+			end
+		end
+		if #last > 1 and #was + came > 20 and (placements.left[parent] or #now - came < #was) then
+			jumpers = jumpers or {}
+			for _, child in last do
+				jumpers[child] = true
+			end
 		end
 		if jumpers == nil then
 			continue

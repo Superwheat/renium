@@ -2279,6 +2279,7 @@ struct BulkPushFallback<'a> {
     stores_read: StoresRead,
     replace: bool,
     guard: &'a StudioChangeGuard,
+    order: &'a StudiosOrder,
 }
 
 fn retry_full_push_without_bulk(
@@ -2311,12 +2312,13 @@ fn retry_full_push_without_bulk(
         true,
         false,
     )?;
-    let fallback_plan = plan_from_whole_stores(
+    let mut fallback_plan = plan_from_whole_stores(
         (input.stores_read, input.replace, fallback_plan),
         (input.project, input.studio),
         input.differences,
         &mut fallback_prepared,
     )?;
+    fallback_plan.order = fallback_plan.placed(input.context, input.order.clone());
     let history = history::SyncHistory::begin_push(
         input.root,
         input.src_dir,
@@ -2868,7 +2870,7 @@ fn push_compared_project(
         );
     }
     push_args.saved_fields = collect_saved_field_differences(context, &guard, &prepared_settings);
-    let mut order = studios_order(&project, &aligned, &prepared_settings)?;
+    let order = studios_order(&project, &aligned, &prepared_settings)?;
     let phase = Instant::now();
     let mut plan = plan_with_bulk_patches(
         (stores_read, replace, !requires_stage),
@@ -2885,16 +2887,10 @@ fn push_compared_project(
     )?;
     log_reconcile_timing("full push plan", phase);
     log_full_push_plan(&plan);
-    // An import puts every instance of a service where the files have it.
-    order.retain(|path, _| {
-        !services_for_snapshot_paths(context, &HashSet::from([path.clone()]))
-            .iter()
-            .any(|service| plan.initial_native_services.contains(service))
-    });
-    studio_order::keep_order(&pair_state(context, bridge)?.state, &order, |path| {
-        studio.entries.contains_key(path)
-    })?;
+    let mut order = plan.placed(context, order);
     if plan.is_empty() {
+        let (state, sides) = (&last.path, [&project, &aligned]);
+        let order = studio_order::keep_order_taken(state, order, sides, Took::PUSH)?;
         tracking_release.proof = capture_push_proof(bridge, &guard)?;
         acknowledge_verified_push(bridge, services, &guard, &mut tracking_release)?;
         remember_pushed(context, bridge, &source_paths, &project)?;
@@ -3012,6 +3008,7 @@ fn push_compared_project(
                 stores_read,
                 replace,
                 guard: &guard,
+                order: &order,
             },
             &mut tracking_release,
             retry_args,
@@ -3041,7 +3038,7 @@ fn push_compared_project(
     }
     leave_unread_documents(&mut prepared_verification);
     let took = Took::told(false, Some(&mut pushed.summary));
-    studio_order::keep_jumps((&last.path, &mut order), [&project, &aligned], &took)?;
+    let mut order = studio_order::keep_order_taken(&last.path, order, [&project, &aligned], &took)?;
     history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),

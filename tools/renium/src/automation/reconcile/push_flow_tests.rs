@@ -4031,6 +4031,151 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// A push that Studio's review holds leaves the order that is kept of Studio's
+/// same-named siblings as it was, and one that Studio takes does not.
+#[test]
+fn studios_order_is_kept_once_it_took_the_push() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let root_row = SettingsBytecode::read_file(&root.join(&store))?.instances[0].clone();
+    let cars = |cars: &[(&str, i64)]| {
+        let mut document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![root_row.clone()],
+        };
+        for (id, value) in cars {
+            let mut car = settings_instance(*id, "Car", "IntValue", Some(0));
+            car.properties.insert("Value".into(), json!(value));
+            document.instances.push(car);
+        }
+        encode_settings_bytecode(&document)
+    };
+    let write =
+        |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
+    write(cars(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)])?)?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let state = pair_state(context, bridge)?.state;
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let apart = studio_order::Apart {
+        ids: ids(&["a", "d", "c", "b"]),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&state, vec![(store.clone(), Some(apart))])?;
+    let mut studio = synced;
+    let stands = SnapshotEntry::File(cars(&[("a", 1), ("b", 4), ("c", 3), ("d", 2)])?);
+    studio.entries.insert(store.clone(), stands);
+    write(cars(&[("a", 1), ("c", 3), ("d", 4)])?)?;
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    for (held, order) in [(true, &["a", "d", "c", "b"][..]), (false, &["a", "d", "c"])] {
+        replace_capture(studio.clone());
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let gone =
+                    (input.plan.instance_deletes.iter()).flat_map(|change| &change.instances);
+                let gone = gone.map(|gone| gone.path_ordinals.clone());
+                assert_eq!(gone.collect::<Vec<_>>(), [[1, 4]]);
+                let mut summary = summary(true);
+                summary.insert("heldForReview".into(), json!(held));
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary,
+                })
+            }));
+        });
+        let services = std::slice::from_ref(&fixture.service);
+        push_project_replacement(context, bridge, services, args.clone())?;
+        assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+        let kept = kept_order(&state)?.remove(&store).map(|apart| apart.ids);
+        assert_eq!(kept, Some(ids(order)));
+    }
+    Ok(())
+}
+
+/// Live Sync names same-named siblings by their order in Studio, which it keeps
+/// with what a push tells of it.
+#[test]
+fn a_live_push_names_same_named_siblings_by_studios_order() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    document.instances.truncate(1);
+    let cars = ["a", "b", "c", "d"].map(|id| settings_instance(id, "Car", "IntValue", Some(0)));
+    document.instances.extend(cars);
+    document.write_file(&root.join(&store))?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+    let state = pair_state(context, bridge)?.state;
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let apart = studio_order::Apart {
+        ids: ids(&["a", "d", "c", "b"]),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&state, vec![(store.clone(), Some(apart))])?;
+
+    let push = |document: &SettingsBytecode, jumped: Value| -> Result<Vec<Vec<usize>>> {
+        document.write_file(&root.join(&store))?;
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let mut changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                studio_order::name_in_order(&mut changes, &input.plan.order);
+                let gone =
+                    (input.plan.instance_deletes.iter()).flat_map(|change| &change.instances);
+                let gone = gone.map(|gone| gone.path_ordinals.clone());
+                let set = (changes.property_changes.iter())
+                    .filter(|change| change.properties.contains_key("Value"))
+                    .map(|change| change.path_ordinals.clone());
+                seen.lock().unwrap().extend(gone.chain(set));
+                let mut summary = summary(false);
+                summary.insert("jumped".into(), jumped);
+                Ok(StagedPushResult {
+                    generated: ProjectSnapshot::default(),
+                    summary,
+                })
+            }));
+        });
+        let paths = std::slice::from_ref(&store);
+        coordinator.push_editor_changes(context, &setup.key, bridge, paths, None)?;
+        Ok(std::mem::take(&mut sent.lock().unwrap()))
+    };
+    let kept = || anyhow::Ok(kept_order(&state)?.remove(&store).map(|apart| apart.ids));
+    document.instances.remove(2);
+    let jumped = json!([{"names": ["ReplicatedStorage", "Car"], "ordinals": [1, 1], "now": 3}]);
+    assert_eq!(push(&document, jumped)?, [[1, 4]]);
+    assert_eq!(kept()?, Some(ids(&["d", "c", "a"])));
+    let set = |document: &mut SettingsBytecode, row: usize, value: i64| {
+        (document.instances[row].properties).insert("Value".into(), json!(value));
+    };
+    set(&mut document, 1, 7);
+    assert_eq!(push(&document, Value::Null)?, [[1, 3]]);
+    assert_eq!(kept()?, Some(ids(&["d", "c", "a"])));
+    (document.instances).push(settings_instance("e", "Car", "IntValue", Some(0)));
+    set(&mut document, 3, 8);
+    assert_eq!(push(&document, Value::Null)?[0], [1, 1]);
+    assert_eq!(kept()?, Some(ids(&["d", "c", "a", "e"])));
+    Ok(())
+}
+
 /// A store goes whole, with the names of all its scripts.
 #[test]
 fn a_push_of_one_renamed_script_takes_the_others_of_its_store_along() -> Result<()> {
