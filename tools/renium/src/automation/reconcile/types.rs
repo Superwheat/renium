@@ -220,9 +220,9 @@ struct Due {
     since: Vec<u8>,
     /// The instances they changed.
     edited: AHashSet<String>,
-    /// Whether they are one that moved some among siblings: where Studio puts
-    /// them depends on what it has by then.
-    moves: bool,
+    /// How Studio took them where they are one that moved some among siblings:
+    /// where it puts them depends on what it has by then.
+    moves: Option<Took>,
 }
 
 impl LeftAlone {
@@ -336,13 +336,14 @@ impl LeftAlone {
         was.is_some_and(|was| held_at_last_sync(files, path, was.as_ref()))
     }
 
-    /// What Studio holds once it took what the files did since: they are
+    /// What Studio holds once it `took` what the files did since: they are
     /// `files` now, of which `stores` changed, and `studio` is what it held for
     /// the ones before. Its copies of these stores have that after `settle`.
     pub(super) fn follow(
         &mut self,
         studio: &ProjectSnapshot,
         (mut files, stores): (ProjectSnapshot, StoreSides),
+        took: &Took,
     ) -> Result<ProjectSnapshot> {
         let mut apart = Vec::new();
         for (path, was) in &mut self.files {
@@ -359,21 +360,23 @@ impl LeftAlone {
                     let mut due = self.due.remove(path).unwrap_or_else(|| Due {
                         since: was.clone(),
                         edited: AHashSet::new(),
-                        moves: false,
+                        moves: None,
                     });
-                    let moves = moves_among_siblings([before, after], &edited)?;
+                    let moves =
+                        !took.jumps.is_empty() || moves_among_siblings([before, after], &edited)?;
                     let again = due.edited.intersection(&edited).cloned().collect();
                     if !due.edited.is_empty()
                         && (moves
-                            || due.moves
+                            || due.moves.is_some()
                             || !shows_all_edits(&due.since, [before, after], &again)?)
                     {
-                        *held = studio_store_after(held, [&due.since, was])?;
+                        let took = due.moves.take().unwrap_or_default();
+                        *held = studio_store_after(held, [&due.since, was], (path, &took))?;
                         due.since.clone_from(was);
                         due.edited.clear();
                     }
                     due.edited.extend(edited);
-                    due.moves = moves;
+                    due.moves = moves.then(|| took.clone());
                     self.due.insert(path.clone(), due);
                 }
                 _ if self.changed.contains(path) => {
@@ -393,7 +396,7 @@ impl LeftAlone {
         for path in stores.keys().filter(|path| !self.files.contains_key(*path)) {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
                 (studio.entries.get(path), files.entries.get(path))
-                && let Some(stands) = studio_order::stood_behind([was, now])?
+                && let Some(stands) = studio_order::stood_behind([was, now], (path, took))?
             {
                 let now = files
                     .entries
@@ -413,7 +416,8 @@ impl LeftAlone {
             if let (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(now)))) =
                 (studio.entries.get_mut(&path), self.files.get(&path))
             {
-                *held = studio_store_after(held, [&due.since, now])?;
+                let took = due.moves.unwrap_or_default();
+                *held = studio_store_after(held, [&due.since, now], (&path, &took))?;
             }
         }
         self.keep_apart(studio);
@@ -514,7 +518,6 @@ impl VerifiedFullPush {
     pub(super) fn moved(
         &self,
         context: &BoundContext,
-        bridge: &BridgeServer,
         scope: ProofScope,
     ) -> Result<std::result::Result<StudioMoved, String>> {
         let mut moved = match StudioMoved::of(scope) {
@@ -524,13 +527,6 @@ impl VerifiedFullPush {
         if let Some(before) = self.before_pushes() {
             let sent = before.keys().cloned().collect();
             (moved.services).extend(services_for_snapshot_paths(context, &sent));
-        }
-        // These take Studio's order of same-named siblings, which a capture of
-        // the service gives.
-        let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
-        ordered.retain(|_, apart| apart.namesakes);
-        for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
-            moved.as_a_whole(&service, true);
         }
         Ok(Ok(moved))
     }
@@ -551,6 +547,26 @@ impl VerifiedFullPush {
         }
         for service in services_for_snapshot_paths(context, &sent.files) {
             moved.touched.insert(service, None);
+        }
+        // The files take Studio's order of same-named siblings: a pull of the
+        // instances that pushes changed asks for it, and a capture has it.
+        let mut whole = false;
+        let ordered = kept_order(&pair_state(context, bridge)?.state)?;
+        for (path, apart) in ordered.into_iter().filter(|(_, apart)| apart.namesakes) {
+            let target = crate::project::storage::store_target(&path).unwrap_or_default();
+            match target.as_slice() {
+                [service] if sent.stores.contains_key(service) => {
+                    sent.order.insert(service.clone(), apart);
+                }
+                [service, ..] => {
+                    moved.as_a_whole(service, true);
+                    whole = true;
+                }
+                [] => {}
+            }
+        }
+        if whole {
+            *moved = std::mem::take(moved).referred_in(&self.project)?;
         }
         let studio = (!captured.is_empty()).then(|| {
             let mut studio = self.project.clone();
@@ -1781,7 +1797,7 @@ fn touched_instances(entries: &Value) -> Option<Vec<TouchedInstance>> {
 }
 
 /// A list of strings; Studio writes an empty one as an empty table.
-fn string_list(list: &Value) -> Option<Vec<String>> {
+pub(super) fn string_list(list: &Value) -> Option<Vec<String>> {
     match list {
         Value::Object(empty) if empty.is_empty() => Some(Vec::new()),
         list => serde_json::from_value(list.clone()).ok(),
@@ -2112,14 +2128,14 @@ pub(crate) fn plan_scoped_pull(
         );
     };
     let scope = ProofScope::parse(&state["pushProofScope"]);
-    let mut moved = match entry.moved(context, bridge, scope)? {
+    let mut moved = match entry.moved(context, scope)? {
         Ok(moved) => moved,
         Err(reason) => {
             not_scoped(&reason);
             if live.is_none() {
                 return Ok(None);
             }
-            (entry.moved(context, bridge, ProofScope::nowhere())?).map_err(anyhow::Error::msg)?
+            (entry.moved(context, ProofScope::nowhere())?).map_err(anyhow::Error::msg)?
         }
     };
     if let Some(live) = live {
@@ -2198,13 +2214,19 @@ impl ScopedPull {
             .runtime_id
             .as_deref()
             .context("Studio context has no edit-mode runtime")?;
+        self.held.exchange_left();
+        let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
         let pulled = crate::snapshot::export::service_publish_paths(
             Path::new(&context.root),
             &bound_context::source_dir(context)?,
             &self.moved.captured().into_iter().collect::<Vec<_>>(),
         )?;
-        self.held.exchange_left();
-        let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
+        let state = pair_state(context, bridge)?.state;
+        let in_studios_order = |stores: &[TouchedStore]| {
+            keep_order(&state, &BTreeMap::new(), |path| {
+                stores.iter().any(|store| store.path == path)
+            })
+        };
         if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))? {
             for service in config::services_of_more_files(&loaded, &self.moved.services)? {
                 self.moved.touched.insert(service, None);
@@ -2220,6 +2242,7 @@ impl ScopedPull {
         if taken.whole.is_empty() {
             match pull_instance_stores(args, &self.held.project, &taken.stores, bridge)? {
                 Some(published) => {
+                    in_studios_order(&taken.stores)?;
                     let (premise, root) = (taken.premise, &args.project_root);
                     drop(taken);
                     if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
@@ -2282,6 +2305,7 @@ impl ScopedPull {
             }
             result => result?,
         };
+        in_studios_order(&stores)?;
         if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise) {
             log_global(
                 5,

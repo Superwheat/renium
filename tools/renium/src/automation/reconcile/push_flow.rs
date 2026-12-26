@@ -591,11 +591,8 @@ pub(super) fn capture_scoped_push_baseline(
     (stage, requires_stage): (&ExportProjectStage, bool),
     (mut baseline, sent): (ProjectSnapshot, Option<&Sent>),
 ) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
-    // The references of a store in another order name the files' places, those
-    // of a captured instance Studio's.
-    let in_order = sent.is_some() || kept_order(&pair_state(context, bridge)?.state)?.is_empty();
-    let runtime = (context.runtime_id.as_deref()).filter(|_| in_order && !requires_stage);
-    let taken = match runtime {
+    let runtime = (context.runtime_id.as_deref()).filter(|_| !requires_stage);
+    let mut taken = match runtime {
         Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
             (&baseline, sent.unwrap_or(&Sent::default())),
@@ -604,6 +601,16 @@ pub(super) fn capture_scoped_push_baseline(
         )?,
         None => TouchedStores::none(moved.captured()),
     };
+    if sent.is_none() && !taken.stores.is_empty() {
+        // The references of a store in another order name the files' places,
+        // those of a captured instance Studio's.
+        let places = studio_order::places_at_sync(&synced_files(context, bridge)?)?;
+        for store in &taken.stores {
+            if places.refer(&mut store.now.clone())? {
+                taken.whole.insert(store.service.clone());
+            }
+        }
+    }
     let whole = (taken.whole.into_iter())
         .filter(|service| services.contains(service))
         .collect::<Vec<_>>();
@@ -2659,7 +2666,8 @@ fn push_compared_project(
     // Under another order the names of what was read are not those held.
     let left_counts = keeps_studio_changes
         && lost.is_empty()
-        && (takes_held || kept_order(&pair_state(context, bridge)?.state)?.is_empty());
+        && (takes_held
+            || studio_order::kept_namesakes(&pair_state(context, bridge)?.state)?.is_empty());
     // Source capture is read-only and independent of the private Studio stage.
     // Keep Studio calls on this thread, with its selected runtime and lease.
     let (captured, project) = if let Some(baseline) = verified_baseline {
@@ -3032,6 +3040,8 @@ fn push_compared_project(
         return Ok(pushed.summary);
     }
     leave_unread_documents(&mut prepared_verification);
+    let took = Took::told(false, Some(&mut pushed.summary));
+    studio_order::keep_jumps((&last.path, &mut order), [&project, &aligned], &took)?;
     history.commit_push(&project, &pushed.generated, &mut pushed.summary)?;
     crate::editor::sync::finish_committed_saved_fields(
         saved_fields.as_deref(),
@@ -3560,11 +3570,15 @@ fn push_named(
             found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
         }
     }
-    if edit.is_none()
-        && !args.replace_studio
-        && found.lock_recover().own_places.is_none()
-        && chose_unplaced(root, &args, (&partly_sent, &synced))?
-    {
+    let unplaced = match &edit {
+        Some(edit) => edit.names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?,
+        None => {
+            !args.replace_studio
+                && found.lock_recover().own_places.is_none()
+                && chose_unplaced(root, &args, (&partly_sent, &synced))?
+        }
+    };
+    if unplaced {
         if let Some(leased) = leased {
             leased.follow(context, bridge, (None, &Map::new()), None);
         }
@@ -3611,7 +3625,8 @@ fn push_named(
         let sent = (before.unwrap_or_default(), &*found.lock_recover());
         keep_named_push(context, (edit, sent), (&mut replaced, &mut summary))?;
     }
-    let took = took_the_push(&summary);
+    let took_it = took_the_push(&summary);
+    let took = Took::told(edit.is_some(), Some(&mut summary));
     let verified = services_verified_by(&summary).map(str::to_lowercase);
     let count = |name| summary.get(name).and_then(Value::as_u64);
     let scripts = sent.keys().filter(|path| is_source_path(path)).count() as u64;
@@ -3642,8 +3657,9 @@ fn push_named(
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
+            took: took.clone(),
             after: settle_beside(synced, move |synced| {
-                studio_order::keep_new_order(&state, settled.order)?;
+                studio_order::keep_order_after(&state, &settled.order, &took)?;
                 sent_aside(&state, |aside| {
                     paths.iter().any(|path| path.starts_with(aside))
                 })?;
@@ -3658,7 +3674,7 @@ fn push_named(
     if let Some(leased) = leased {
         let proof = summary.get("verifiedPushProof");
         let proof = proof.filter(|value| !value.is_null()).cloned();
-        match (took, taken) {
+        match (took_it, taken) {
             (Ok(false), _) => leased.follow(context, bridge, (None, &summary), None),
             (Ok(true), Some(taken)) => {
                 leased.follow(context, bridge, (proof, &summary), Some(taken));
@@ -4021,6 +4037,8 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
 pub(crate) struct TakenFiles {
     /// The last sync before.
     before: SyncedFiles,
+    /// How Studio took them.
+    took: Took,
     /// Gives the one after.
     after: std::sync::mpsc::Receiver<SyncedFiles>,
     /// `None` where the request sent no values.
@@ -4036,10 +4054,15 @@ struct VerifiedPush {
 }
 
 impl TakenFiles {
-    /// Has `before`, the last sync, know that Studio took `edit`.
-    pub(crate) fn by_edit(context: &BoundContext, before: SyncedFiles, edit: SentEdit) -> Self {
+    /// Has `before`, the last sync, know that Studio `took` an edit.
+    pub(crate) fn by_edit(
+        context: &BoundContext,
+        before: SyncedFiles,
+        (edit, took): (SentEdit, Took),
+    ) -> Self {
         Self {
-            after: settle_edit_beside(context, before.clone(), edit),
+            took: took.clone(),
+            after: settle_edit_beside(context, before.clone(), (edit, took)),
             before,
             verified: None,
         }
@@ -4104,6 +4127,38 @@ impl<'a> LeasedBaseline<'a> {
             Some(Some(touched)) => (touched.iter()).any(|at| at.path_segments.starts_with(gone)),
             whole => whole.is_some(),
         }))
+    }
+
+    /// Where Studio may have reordered the children in the store at `path`
+    /// itself since the last sync.
+    pub(crate) fn reordered(&self, path: &Path) -> common_state::Reordered {
+        use crate::settings::bytecode::blocks::same_structure_frame;
+        let left = &self.followed.held.left;
+        if left.changed.contains(path) {
+            let files = left.files.get(path)?.as_ref()?;
+            let SnapshotEntry::File(files) = files else {
+                return None;
+            };
+            if !same_structure_frame(self.store(path)?, files) {
+                return None;
+            }
+        }
+        let touched = match &self.lease {
+            Ok(_) => return Some(Vec::new()),
+            Err(ProofScope::Unknown(_)) => return None,
+            Err(ProofScope::Services { touched, .. }) => touched,
+        };
+        let service = crate::project::storage::store_target(path)?.swap_remove(0);
+        let Some(touched) = touched.get(&service) else {
+            return Some(Vec::new());
+        };
+        let touched = touched.as_ref()?.iter();
+        let parents = touched.filter_map(|at| match at.kind.as_str() {
+            "values" | "subtree" | "came" | "gone" => None,
+            "children" => Some(Some(at.path_segments.clone())),
+            _ => Some(None),
+        });
+        parents.collect()
     }
 
     /// Where alone Studio may hold other values than the last sync `synced` in
@@ -4228,8 +4283,10 @@ impl<'a> LeasedBaseline<'a> {
             relay: None,
         };
         known.pulled = known.take_pulled();
-        // The next lease names its proof before the files are known.
+        // The next lease names its proof, and the next edit asks what Studio
+        // changed, before the files are known.
         held.pulled = known.pulled.as_ref().map(Pulled::without_files);
+        held.left.changed.clone_from(&known.left.changed);
         let before = followed.files.take();
         let (context, summary) = (context.clone(), summary.clone());
         followed.files = Some(std::thread::spawn(move || {
@@ -4267,7 +4324,8 @@ impl<'a> LeasedBaseline<'a> {
                     (held.pulled.take()).map(|pulled| pulled.follow(&held.project, after));
             }
             held.exchange_left();
-            let project = files.and_then(|files| held.left.follow(&held.project, files));
+            let project =
+                files.and_then(|files| held.left.follow(&held.project, files, &taken.took));
             let project = project.map_err(|error| baseline_not_kept(&error)).ok()?;
             let sourcemap = sourcemap_after_push(&held, &project, &summary);
             log_global(5, format_args!("[renium] baseline: kept after the change"));

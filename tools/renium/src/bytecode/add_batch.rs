@@ -3233,7 +3233,7 @@ impl StudioPrep {
              for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
-             inst.Name = target[1][#target[1]] found[i] = inst \
+             inst.Name = target[1][#target[1]] found[i] = inst made[inst] = target[3] \
              else found[i] = at(target, may[i], not leaves[i]) if not found[i] then absent[i] = label(target) if not may[i] then table.insert(missing, absent[i]) end end end end \
              if #lost > 0 then return {{ lost = lost }} end \
              local moving = false \

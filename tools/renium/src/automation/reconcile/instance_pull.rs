@@ -819,6 +819,9 @@ pub(crate) struct Sent {
     pub(crate) stores: BTreeMap<String, Vec<u8>>,
     /// The files that no store tells.
     pub(crate) files: HashSet<PathBuf>,
+    /// How Studio has the same-named siblings of these services in another
+    /// order than the files.
+    pub(crate) order: BTreeMap<String, Apart>,
 }
 
 impl Sent {

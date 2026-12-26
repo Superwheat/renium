@@ -37,13 +37,26 @@ pub(crate) struct StructurePull<'t> {
     camera: Option<Vec<String>>,
     came: AHashSet<u64>,
     gone: Vec<usize>,
+    /// The rows that arrived somewhere from another place.
+    moved: Vec<usize>,
     pub(crate) roots: Vec<StructureRoot<'t>>,
+    orders: Vec<ChildOrder>,
+}
+
+/// The children of an instance that share their names with others, by their
+/// debug numbers in Studio's order: a child that leaves may have another take
+/// its place among them.
+pub(crate) struct ChildOrder {
+    pub(crate) parent: usize,
+    pub(crate) children: Vec<u64>,
 }
 
 /// A touched instance no other touched one stands above.
 pub(crate) struct StructureRoot<'t> {
     entry: &'t TouchedInstance,
     pub(crate) debug_id: &'t str,
+    /// Its own held row, unless it came.
+    row: Option<usize>,
     /// The held row of its parent, and when it arrived there, where it took a
     /// new place or name.
     place: Option<(usize, Option<u64>)>,
@@ -145,7 +158,9 @@ impl<'t> StructurePull<'t> {
             viewport,
             came: AHashSet::new(),
             gone: Vec::new(),
+            moved: Vec::new(),
             roots: Vec::new(),
+            orders: Vec::new(),
         };
         let mut touched = Vec::new();
         for entry in entries {
@@ -166,6 +181,12 @@ impl<'t> StructurePull<'t> {
         }
         let mut most = 0;
         for entry in &touched {
+            if let Some(place) = entry.place.as_ref().filter(|at| at.arrived.is_some())
+                && let Some(number) = debug_number(&place.debug_id)
+                && !plan.came.contains(&number)
+            {
+                plan.moved.extend(plan.rows_of(&[number], known)?);
+            }
             if touched.iter().any(|outer| stands_within(entry, outer)) {
                 continue;
             }
@@ -182,15 +203,16 @@ impl<'t> StructurePull<'t> {
                     return Err("an instance changed that Studio named nothing of".into());
                 }
             };
-            if !plan
-                .came
-                .contains(&debug_numbers(std::slice::from_ref(debug_id))?[0])
-            {
-                most += subtree(&plan.children, plan.row_of(debug_id, known)?).len();
-            }
+            let number = debug_numbers(std::slice::from_ref(debug_id))?[0];
+            let row = match plan.came.contains(&number) {
+                true => None,
+                false => Some(plan.row_of(debug_id, known)?),
+            };
+            most += row.map_or(0, |row| subtree(&plan.children, row).len());
             plan.roots.push(StructureRoot {
                 entry,
                 debug_id,
+                row,
                 place,
                 unnamed: (touched.iter()).any(|inner| {
                     inner.kind == "values" && inner.fields.is_none() && stands_within(inner, entry)
@@ -215,6 +237,76 @@ impl<'t> StructurePull<'t> {
             .map(|id| self.rows.get(id?.as_str()).copied().flatten())
             .collect::<Option<_>>()
             .ok_or_else(|| "a touched instance is none the store is known to hold".into())
+    }
+
+    /// The rows of the instances with same-named children whose order no capture
+    /// of the roots tells, and that may be another than the held one with what
+    /// arrived behind it: one left or got its name, or it is the one `kept`
+    /// since a push.
+    pub(crate) fn unordered(
+        &self,
+        kept: Option<(&Apart, Option<&PushedStore<'_>>)>,
+    ) -> BTreeSet<usize> {
+        let rows = &self.document.instances;
+        let left = (self.gone.iter().chain(&self.moved)).filter_map(|row| rows[*row].parent_index);
+        let renamed = (self.roots.iter()).filter_map(|root| root.place);
+        let renamed = renamed.filter(|(_, arrived)| arrived.is_none());
+        let mut parents = (left.chain(renamed.map(|(parent, _)| parent))).collect::<BTreeSet<_>>();
+        if let Some((apart, pushed)) = kept {
+            let files = pushed.map_or(rows, |pushed| &pushed.structure.instances);
+            let apart = apart.ids.iter().collect::<AHashSet<_>>();
+            let holders = (files.iter())
+                .filter(|row| apart.contains(&row.settings_id))
+                .filter_map(|row| Some(files[row.parent_index?].settings_id.as_str()))
+                .collect::<AHashSet<_>>();
+            let held = rows.iter().enumerate();
+            parents.extend(
+                held.filter(|(_, row)| holders.contains(row.settings_id.as_str()))
+                    .map(|(at, _)| at),
+            );
+        }
+        let gone = self.gone.iter().copied().collect::<AHashSet<_>>();
+        let numbers = self.roots.iter().filter_map(|root| root.row);
+        let captured = numbers
+            .flat_map(|row| subtree(&self.children, row))
+            .collect::<AHashSet<_>>();
+        parents.retain(|row| !gone.contains(row) && !captured.contains(row));
+        let mut arrived = AHashMap::<_, Vec<_>>::new();
+        for root in &self.roots {
+            if let (Some((parent, _)), Some(name)) = (root.place, root.entry.path_segments.last()) {
+                arrived.entry(parent).or_default().push(name.as_str());
+            }
+        }
+        let alike = |parent: &usize| {
+            let stays = |row: &&usize| !gone.contains(*row) && !captured.contains(*row);
+            let mut names = AHashSet::new();
+            let children = self.children[*parent].iter().filter(stays);
+            let children = children.map(|row| rows[*row].name.as_str());
+            let arrived = arrived.get(parent).into_iter().flatten().copied();
+            !children.chain(arrived).all(|name| names.insert(name))
+        };
+        parents.retain(alike);
+        parents
+    }
+
+    /// The names from the service down to the instance at `row`, and its
+    /// UniqueId.
+    pub(crate) fn place_of(&self, row: usize) -> (Vec<String>, Option<&str>) {
+        let id = self.rows.iter().find(|(_, at)| **at == Some(row));
+        (self.names_to(Some(row)), id.map(|(id, _)| &**id))
+    }
+
+    fn names_to(&self, row: Option<usize>) -> Vec<String> {
+        let rows = &self.document.instances;
+        let above = std::iter::successors(row, |row| rows[*row].parent_index);
+        let mut names = above.map(|row| rows[row].name.clone()).collect::<Vec<_>>();
+        names.reverse();
+        names
+    }
+
+    /// Has the store take these orders.
+    pub(crate) fn take_orders(&mut self, orders: Vec<ChildOrder>) {
+        self.orders = orders;
     }
 
     /// Whether a change Studio reports since the pull's proof leaves its
@@ -476,7 +568,7 @@ impl<'t> StructurePull<'t> {
             .iter()
             .map(|(_, at)| number[*at])
             .collect::<AHashSet<_>>();
-        let changes = self.path_changes(&rows, (&number, &parent_now), (&gone, &arrivals));
+        let mut changes = self.path_changes(&rows, (&number, &parent_now), (&gone, &arrivals));
         let left_parents = (taken.iter())
             .filter_map(|row| self.document.instances[*row].parent_index)
             .filter(|parent| !left_of(*parent))
@@ -495,6 +587,7 @@ impl<'t> StructurePull<'t> {
         for (_, at) in arrived {
             self.children[parent_now[at]].push(number[at]);
         }
+        let reordered = self.put_as_told(&rows, &number, known, &mut changes)?;
 
         let mut order = subtree_in_order(&self.children, 0);
         if order.len() != count + new - self.gone.len() {
@@ -505,7 +598,8 @@ impl<'t> StructurePull<'t> {
                 Some(at) => rows[*at].2.name.as_str(),
                 None => self.document.instances[row].name.as_str(),
             };
-            order = in_place(&self.children, (count, &gone, &arrivals), name, &order);
+            let held = (count, &*gone, &arrivals);
+            order = in_place(&self.children, held, name, (&order, &reordered));
         }
         let mut stands = vec![None; count + new];
         for (at, row) in order.iter().enumerate() {
@@ -537,6 +631,7 @@ impl<'t> StructurePull<'t> {
             taken.insert(number[at], row);
         }
         let placed_alike = !renamed
+            && reordered.is_empty()
             && !moved.contains(&true)
             && new == 0
             && self.gone.is_empty()
@@ -613,6 +708,73 @@ impl<'t> StructurePull<'t> {
         Ok(Some((bytes, changes)))
     }
 
+    /// Puts the children that share their names in the `orders` Studio told, by
+    /// the `rows` captured, which got each its `number`. Answers those that
+    /// stood in another one, with what that `changes`.
+    fn put_as_told(
+        &mut self,
+        rows: &[(u64, Option<usize>, SettingsBytecodeInstance)],
+        number: &[usize],
+        known: KnownIds<'_>,
+        changes: &mut Vec<StructuralPathChange>,
+    ) -> Taken<Vec<Vec<usize>>> {
+        if self.orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut reordered = Vec::new();
+        let captured = (rows.iter().zip(number))
+            .map(|((debug, ..), row)| (*debug, *row))
+            .collect::<AHashMap<_, _>>();
+        let names = (rows.iter().zip(number))
+            .map(|((.., now), row)| (*row, now.name.as_str()))
+            .collect::<AHashMap<_, _>>();
+        let held = &self.document.instances;
+        let name = |row: usize| (names.get(&row).copied()).unwrap_or_else(|| &held[row].name);
+        for ChildOrder { parent, children } in &self.orders {
+            let mut shared = AHashMap::<_, usize>::new();
+            for child in &self.children[*parent] {
+                *shared.entry(name(*child)).or_default() += 1;
+            }
+            let stood = self.children[*parent].iter().copied();
+            let stood = stood.filter(|row| shared[name(*row)] > 1);
+            let stood = stood.collect::<Vec<_>>();
+            let alike = stood.iter().copied().collect::<AHashSet<_>>();
+            let stands = (children.iter().zip(known(children)))
+                .filter_map(|(debug, id)| {
+                    let held = || self.rows.get(id?.as_str()).copied()?;
+                    captured.get(debug).copied().or_else(held)
+                })
+                .filter(|row| alike.contains(row))
+                .collect::<Vec<_>>();
+            if stands.len() != stood.len() {
+                return Err("Studio does not say where a same-named instance stands".into());
+            }
+            if stands != stood {
+                let numbered = |rows: &[usize]| {
+                    let mut alike = BTreeMap::<_, Vec<_>>::new();
+                    for row in rows {
+                        alike.entry(name(*row)).or_default().push(*row);
+                    }
+                    alike
+                };
+                let was = numbered(&stood);
+                let names = (numbered(&stands).into_iter())
+                    .filter(|(name, rows)| was[name] != *rows)
+                    .map(|(name, _)| name.to_owned())
+                    .collect();
+                changes.push(StructuralPathChange::Children {
+                    parent: self.names_to(Some(*parent)),
+                    child_names: Some(names),
+                });
+                reordered.push((*parent, stands));
+            }
+        }
+        for (parent, stands) in &reordered {
+            put_in_order(&mut self.children[*parent], stands);
+        }
+        Ok(reordered.into_iter().map(|(_, stands)| stands).collect())
+    }
+
     /// Gives the instances at `came` the ids that the files have for those of
     /// them that pushes made.
     fn take_ids(
@@ -665,7 +827,11 @@ impl<'t> StructurePull<'t> {
                 .then_some(place)
             })
             .collect::<Vec<_>>();
-        if rows.len() != files.len() || in_files.contains(&None) {
+        let in_order = super::studio_order::disorder(&pushed.structure, &self.document);
+        if rows.len() != files.len()
+            || in_files.contains(&None)
+            || in_order.is_some_and(|disorder| disorder.moves_namesakes())
+        {
             return Ok(false);
         }
         let held = captured.iter().filter_map(|row| in_files[*row]);
@@ -756,16 +922,7 @@ impl<'t> StructurePull<'t> {
         (gone, arrivals): (&[bool], &AHashSet<usize>),
     ) -> Vec<StructuralPathChange> {
         let held = &self.document.instances;
-        let path_of = |row: Option<usize>| {
-            let mut names = Vec::new();
-            let mut above = row;
-            while let Some(row) = above {
-                names.push(held[row].name.clone());
-                above = held[row].parent_index;
-            }
-            names.reverse();
-            names
-        };
+        let path_of = |row| self.names_to(row);
         let mut changes = Vec::new();
         let mut add = |parent: Vec<String>, name: &str| {
             changes.push(StructuralPathChange::Children {
@@ -857,17 +1014,27 @@ fn subtree_in_order(children: &[Vec<usize>], top: usize) -> Vec<usize> {
     order
 }
 
+/// Puts those of `rows` that `stands` holds in its order.
+fn put_in_order(rows: &mut [usize], stands: &[usize]) {
+    let standing = stands.iter().copied().collect::<AHashSet<_>>();
+    let places = rows.iter_mut().filter(|row| standing.contains(row));
+    for (place, row) in places.zip(stands) {
+        *place = *row;
+    }
+}
+
 /// The rows of `order` with nearly each of the `count` held ones at its place,
 /// which spares a comparison reading it anew: new ones, and those of the
 /// `arrivals` that stood before a namesake, go behind, and the places of
 /// those and of the `gone` are taken by late rows without a namesake beside
-/// them. Only among namesakes does the order of instances tell them apart. A
-/// row whose parent then stands later follows that one.
+/// them. Only among namesakes does the order of instances tell them apart:
+/// those in `ordered` take theirs. A row whose parent then stands later follows
+/// that one.
 fn in_place<'n>(
     children: &[Vec<usize>],
     (count, gone, arrivals): (usize, &[bool], &AHashSet<usize>),
     name: impl Fn(usize) -> &'n str,
-    order: &[usize],
+    (order, ordered): (&[usize], &[Vec<usize>]),
 ) -> Vec<usize> {
     let mut parents = vec![0; children.len()];
     for &parent in order {
@@ -894,8 +1061,12 @@ fn in_place<'n>(
             }
         }
     }
+    let mut places = places.into_iter().flatten().collect::<Vec<_>>();
+    for stands in ordered {
+        put_in_order(&mut places, stands);
+    }
     let parent_of = |row: usize| (row != 0).then(|| parents[row]);
-    after_their_parents(places.into_iter().flatten(), children.len(), parent_of)
+    after_their_parents(places.into_iter(), children.len(), parent_of)
 }
 
 impl CapturedRows {
@@ -1046,6 +1217,14 @@ pub(super) fn restructured_stores(
         }
     };
     let captured_ms = elapsed_ms(started);
+    for ((.., plan), (_, pushed)) in plans.iter_mut().zip(&read) {
+        let kept = sent.order.get(plan.service);
+        let kept = kept.map(|kept| (kept, pushed.as_ref().and_then(Option::as_ref)));
+        match child_orders((bridge, runtime), plan, kept) {
+            Ok(orders) => plan.take_orders(orders),
+            Err(reason) => return refused(Refused::of(plan.service, format!("{reason:#}"))),
+        }
+    }
     let premise = match proof {
         None => ScopedPremise::Held,
         Some(proof) => {
@@ -1117,4 +1296,41 @@ pub(super) fn restructured_stores(
         premise,
         whole,
     }))
+}
+
+/// Studio's order of the children that `plan` does not tell (`unordered`).
+fn child_orders(
+    (bridge, runtime): (&BridgeServer, &str),
+    plan: &StructurePull<'_>,
+    kept: Option<(&Apart, Option<&PushedStore<'_>>)>,
+) -> Result<Vec<ChildOrder>> {
+    let asked = plan.unordered(kept);
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parents = (asked.iter())
+        .map(|row| {
+            let (names, id) = plan.place_of(*row);
+            let id =
+                id.and_then(|id| (bridge.captured_identities).debug_id(runtime, plan.service, id));
+            json!({ "pathSegments": names, "debugId": id })
+        })
+        .collect::<Vec<_>>();
+    let answer = bridge.call_for_runtime_with_timeout(
+        "getEditorNamesakes",
+        json!({ "parents": parents }),
+        BridgeTarget::Edit,
+        runtime,
+        Some(Duration::from_secs(10)),
+    )?;
+    let told = answer["namesakes"].as_array();
+    let told = told.filter(|told| told.len() == asked.len());
+    let told = told.context("Studio does not tell the order of same-named instances")?;
+    (asked.into_iter().zip(told))
+        .map(|(parent, children)| {
+            let children = string_list(children).context("Studio has a parent elsewhere")?;
+            let children = debug_numbers(&children).map_err(anyhow::Error::msg)?;
+            Ok(ChildOrder { parent, children })
+        })
+        .collect()
 }

@@ -277,6 +277,36 @@ fn named_by<'a>(
     })
 }
 
+/// The stores that a command's edit `changed`, as the files have them with the
+/// defaults that their silence means: what `project` holds as Studio does, as
+/// the push before `left` that alone, is no part of the edit.
+fn stores_of_edit(
+    synced: &SyncedFiles,
+    [files_alone, project, studio]: [&ProjectSnapshot; 3],
+    changed: &crate::editor::types::ReplacedFiles,
+    left: &LeftAlone,
+) -> Result<ProjectSnapshot> {
+    let mut stores = ProjectSnapshot::default();
+    for path in changed.keys().filter(|path| is_store_path(path)) {
+        let entry = |side: &ProjectSnapshot| side.entries.get(path).cloned();
+        let mut store = entry(project);
+        if left.changed.contains(path) {
+            store = entry(files_alone);
+            if let (Some(alone), Some(last), Some(held)) =
+                (&store, synced.kept(path), studio.entries.get(path))
+                && let Some(told) =
+                    super::silence::with_own_defaults(alone, &SnapshotEntry::File(last), held)?
+            {
+                store = Some(told);
+            }
+        }
+        stores
+            .entries
+            .extend(store.map(|store| (path.clone(), store)));
+    }
+    Ok(stores)
+}
+
 /// What a push of the file edits sends where Studio changed too: the merge
 /// from the last sync, or nothing where both changed the same thing in a file
 /// that `args` name. One that `replace`s all of Studio leaves it the scripts
@@ -317,8 +347,9 @@ pub(super) fn edits_over_studio(
     unkept::leave_unsent(&files, (project, aligned), differences, &mut baseline)?;
     // Work in the files that nobody sent stays out of a command's edit.
     let mut settled = match (&args.merged_from, &args.sent_edit) {
-        (Some(_), Some(edit)) => {
-            edit.settled_beside_work(Path::new(&context.root), &files, project)?
+        (Some(changed), Some(edit)) => {
+            let stores = stores_of_edit(&files, [files_alone, project, studio], changed, left)?;
+            edit.settled_beside_work(Path::new(&context.root), &files, &stores)?
         }
         _ => BTreeMap::new(),
     };
@@ -684,7 +715,7 @@ impl MergedEdits {
             return Ok((summary, Some((left, merged))));
         }
         plan.order.extend(beside);
-        let order = plan.order.clone();
+        let mut order = plan.order.clone();
         let saved_fields = args.saved_fields.clone();
         let source = args.project.src_root.clone();
         let mut kept = changes.studio.clone();
@@ -693,7 +724,7 @@ impl MergedEdits {
             if let (Some(SnapshotEntry::File(now)), Some(SnapshotEntry::File(last))) =
                 (project.entries.get(path), before.entries.get(path))
             {
-                let undone = studio_store_after(now, [both, last])?;
+                let undone = studio_store_after(now, [both, last], (path, Took::PUSH))?;
                 let undone = SnapshotEntry::File(undone);
                 before.to_mut().entries.insert(path.clone(), undone);
             }
@@ -724,6 +755,8 @@ impl MergedEdits {
         if push_applied_nothing(&summary) {
             return Ok((summary, held.map(|studio| (left, studio.clone()))));
         }
+        let took = Took::told(false, Some(&mut summary));
+        studio_order::keep_jumps((&state, &mut order), [&merged, aligned], &took)?;
         merged.entries.extend(generated.entries.clone());
         let written = generated.entries.keys().cloned().collect();
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;

@@ -911,13 +911,15 @@ impl ExportProjectStage {
         self.placed.extend(paths.cloned());
     }
 
-    /// Publishes these project paths too, which hold `current` now.
+    /// Publishes these project paths too, which hold `current` now and are to
+    /// have their same-named siblings in Studio's order.
     pub(crate) fn publish_beside(
         &mut self,
         paths: Vec<PathBuf>,
         current: BTreeMap<PathBuf, PublishEntryState>,
     ) {
         self.publish_baseline.extend(current);
+        self.order.retain(|path, _| !paths.contains(path));
         self.publish_paths.extend(paths);
         normalize_owned_paths(&mut self.publish_paths);
     }

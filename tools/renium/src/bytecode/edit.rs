@@ -1080,8 +1080,9 @@ impl StudioChunk {
     }
 
     /// The chunk with what it is given as one string, so that nobody reads
-    /// thousands of names as code. The plugin of an older Renium has no
-    /// `ownEdit`.
+    /// thousands of names as code. `made` gets the ids of what it makes, by
+    /// which the answer names those that `jumped`. The plugin of an older
+    /// Renium has no `ownEdit`.
     pub(crate) fn text(&self) -> String {
         // Nothing in a name may end the string.
         let given = self.given.to_string().replace("]=", "\\u005d=");
@@ -1095,8 +1096,10 @@ impl StudioChunk {
         };
         format!(
             "local ownEdit = ownEdit or {{ rename = function(inst, name) inst.Name = name end, move = function(inst, parent) inst.Parent = parent end, destroy = function(inst) inst:Destroy() end }} \
-             local placed = {placed} local function run(...) {} end \
-             return run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=])))",
+             local placed, made = {placed}, {{}} local function run(...) {} end \
+             local answer = run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=]))) \
+             if ownEdit.jumped and type(answer) == 'table' then answer.jumped = ownEdit.jumped(made) end \
+             return answer",
             self.code
         )
     }

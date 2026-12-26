@@ -95,17 +95,27 @@ impl SentEdit {
         )?))
     }
 
-    /// Whether the edit names one of same-named siblings by its place in a
-    /// store that no sync of `files` knows: Studio may have them in another
-    /// order, and only what they hold tells.
-    pub(crate) fn names_untold(&self, root: &Path, files: &SyncedFiles) -> Result<bool> {
+    /// Whether the edit names or makes one of same-named siblings where Studio
+    /// may have them in another order, and only what they hold tells: in a
+    /// store that no sync of `files` knows, or as children of what `reordered`
+    /// gives.
+    pub(crate) fn names_untold(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+        reordered: impl Fn(&Path) -> Reordered,
+    ) -> Result<bool> {
         if self.merged {
             return Ok(false);
         }
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let kept = KeptPieces::of(&entry);
-        let untold = |path: &Path| is_store_path(path) && !files.hashes.contains_key(path);
-        for (path, sides) in entry[0].changed().filter(|(path, _)| untold(path)) {
+        for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+            let known = files.hashes.contains_key(path);
+            let reordered = known.then(|| reordered(path)).flatten();
+            if reordered.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
             let now = read_file_if_present(&root.join(path))?;
             let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
             let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
@@ -143,7 +153,25 @@ impl SentEdit {
                     });
                 }
             }
-            if leads_out || among_namesakes(&then.document, &then.at_ids(&named)) {
+            leads_out &= !known;
+            let target = storage::store_target(path).unwrap_or_default();
+            let may_be_apart = |parent: &String| {
+                reordered.as_ref().is_none_or(|parents| {
+                    let below = then.names(parent).into_iter().skip(1);
+                    let names = target.iter().map(String::as_str).chain(below);
+                    let names = names.collect::<Vec<_>>();
+                    parents.iter().any(|parent| *parent == names)
+                })
+            };
+            let named = then.at_ids(&named);
+            let made = edited.iter().filter(|id| {
+                let parent = stands.parent(id).filter(|_| !then.at.contains_key(*id));
+                parent.is_some_and(|parent| then.at.contains_key(parent))
+            });
+            if leads_out
+                || among_namesakes(&then.document, &named, may_be_apart)
+                || among_namesakes(&stands.document, &stands.at_ids(made), may_be_apart)
+            {
                 return Ok(true);
             }
         }
@@ -267,7 +295,7 @@ impl SentEdit {
                 anyhow::Ok(left)
             };
             let sides = [as_in_studio(&lacked, &before)?, as_in_studio(&own, now)?];
-            let mut both = store_after(&last, sides.each_ref(), &unsent)?;
+            let mut both = store_after(&last, sides.each_ref(), &unsent, None)?;
             if let Some(synced) = synced {
                 both = with_values(&both, synced)?;
             }
@@ -324,9 +352,17 @@ impl SentEdit {
     }
 }
 
+/// The instances whose children Studio may have in another order than the last
+/// sync, each by the names from its service down. `None` where any may be one.
+pub(crate) type Reordered = Option<Vec<Vec<String>>>;
+
 /// Whether one of the instances at `rows`, or one that holds it, has same-named
-/// siblings.
-fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
+/// siblings in a parent whose children `may_be_apart`.
+fn among_namesakes(
+    store: &SettingsBytecode,
+    rows: &[usize],
+    may_be_apart: impl Fn(&String) -> bool + Copy,
+) -> bool {
     if rows.is_empty() {
         return false;
     }
@@ -340,7 +376,11 @@ fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
     }
     let way =
         |row: &usize| std::iter::successors(Some(*row), |row| store.instances[*row].parent_index);
-    (rows.iter().flat_map(way)).any(|row| counts[&named(row)] > 1)
+    (rows.iter().flat_map(way)).any(|row| {
+        let parent = store.instances[row].parent_index;
+        let parent = parent.map(|parent| &store.instances[parent].settings_id);
+        counts[&named(row)] > 1 && parent.is_some_and(may_be_apart)
+    })
 }
 
 /// The value that `row` holds under `name`, an attribute's with `@` before it.
@@ -567,7 +607,8 @@ fn give(
 /// What both sides hold of the files that a request touched.
 pub(crate) struct Settled {
     pub(crate) files: SettledFiles,
-    pub(super) order: studio_order::NewOrder,
+    /// The stores of which it changed the instances.
+    pub(super) order: studio_order::Changed,
     /// Whether Studio took something of a store that cannot be told.
     pub(crate) untold: bool,
     /// What a push sent.
@@ -691,7 +732,7 @@ static SETTLING: Mutex<BTreeMap<PathBuf, std::thread::JoinHandle<()>>> =
 pub(crate) fn settle_edit_beside(
     context: &BoundContext,
     files: SyncedFiles,
-    edit: SentEdit,
+    (edit, took): (SentEdit, studio_order::Took),
 ) -> Receiver<SyncedFiles> {
     let context = context.clone();
     // Read before the answer goes out: somebody may write them after it.
@@ -704,7 +745,7 @@ pub(crate) fn settle_edit_beside(
             untold,
             ..
         } = settled_by_edit(&files, Path::new(&context.root), (Some(&edit), None), left)?;
-        studio_order::keep_new_order(&files.path, order)?;
+        studio_order::keep_order_after(&files.path, &order, &took)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
         Ok((!untold).then_some(after))
     })
@@ -859,9 +900,7 @@ pub(crate) fn settled_by_edit(
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let rows = sides.map(|rows| &**rows);
-            let apart = studio_order::new_order((&files.path, path), rows, edit.is_some())?;
-            order.push((path.clone(), apart));
+            order.push((path.clone(), sides.map(Arc::clone)));
             moved.insert(root.join(path), sides.map(Arc::clone));
         }
         let base = base.filter(|_| may_move_scripts);
@@ -1372,11 +1411,15 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 }
 
 /// The store `held`, which Studio had for the files' `was`, with what made
-/// `now` of that, in the order Studio has then.
-pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u8>> {
+/// `now` of that, in the order Studio has once it `took` it.
+pub(super) fn studio_store_after(
+    held: &[u8],
+    sides: [&[u8]; 2],
+    took: (&Path, &studio_order::Took),
+) -> Result<Vec<u8>> {
     let [was, now] = &store_sides(sides);
     let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
-    store_after(&held, [was, now], &AHashSet::new())
+    store_after(&held, [was, now], &AHashSet::new(), Some(took))
 }
 
 /// What both sides hold of a store once Studio took of its change from `last` to
@@ -1394,7 +1437,7 @@ pub(super) fn part_of_change(
         let sides = store_sides([held, edited]);
         let gone = gone_between(sides[0].rows()?, sides[1].rows()?);
         return (!gone.is_empty())
-            .then(|| store_after(&sides[0], sides.each_ref(), &gone))
+            .then(|| store_after(&sides[0], sides.each_ref(), &gone, None))
             .transpose();
     }
     let database = rbx_reflection_database::get()?;
@@ -1477,7 +1520,7 @@ impl ChosenPart {
         };
         let (_, others, values) = of_side(&now)?;
         let both = match named.is_empty() {
-            true => store_after(&last, [&last, &now], &others)?,
+            true => store_after(&last, [&last, &now], &others, None)?,
             false => with_values(&last.bytes, &values)?,
         };
         let both = Store::beside(both, std::slice::from_ref(&now));
@@ -1555,9 +1598,11 @@ fn store_after(
     held: &Arc<Store>,
     sides: [&Arc<Store>; 2],
     unsent: &AHashSet<String>,
+    took: Option<(&Path, &studio_order::Took)>,
 ) -> Result<Vec<u8>> {
     let after = with_change(held, sides, (None, unsent))?;
-    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes])?;
+    let took = took.unwrap_or((Path::new(""), studio_order::Took::PUSH));
+    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes], took)?;
     Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 

@@ -129,6 +129,8 @@ impl std::error::Error for StudioChangedBeforePush {}
 #[derive(Default)]
 struct EditorCommitStatus {
     verified_push_proof: Option<Value>,
+    /// What the push had Studio put before others of its name.
+    jumped: Option<Value>,
     package_mutation: bool,
     package_dialog_accepted: bool,
     auto_desynced_packages: Vec<String>,
@@ -2485,11 +2487,10 @@ impl<'a> EditorTransaction<'a> {
                 format_args!("[renium] commit push proof unavailable: {reason}"),
             );
         }
+        let told = |name| result.get(name).filter(|value| !value.is_null()).cloned();
         Ok(EditorCommitStatus {
-            verified_push_proof: result
-                .get("verifiedPushProof")
-                .filter(|value| !value.is_null())
-                .cloned(),
+            verified_push_proof: told("verifiedPushProof"),
+            jumped: told("jumped"),
             package_mutation: self.package_mutation,
             package_dialog_accepted,
             auto_desynced_packages: std::mem::take(&mut self.auto_desynced_packages),
@@ -2673,6 +2674,9 @@ pub(crate) fn store_writes(changes: &EditorChangeSet) -> Result<Vec<StoreWrite>>
 fn add_editor_commit_status(summary: &mut Map<String, Value>, status: EditorCommitStatus) {
     if let Some(proof) = status.verified_push_proof {
         summary.insert("verifiedPushProof".into(), proof);
+    }
+    if let Some(jumped) = status.jumped {
+        summary.insert("jumped".into(), jumped);
     }
     if let Some(read) = status.read_back {
         summary.insert("readBack".into(), read);

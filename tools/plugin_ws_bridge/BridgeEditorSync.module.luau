@@ -8317,19 +8317,34 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return { packages = packages, missing = missing, unsure = unsure, held = held }
 	end
 
-	-- How a chunk of Renium's own changes the place under a lease: as a push
-	-- does, so that the change tracking takes none of it for an edit.
-	api.ownEdit = {
-		rename = function(instance: Instance, name: string)
-			setNameForSync(instance, name, ctx)
-		end,
-		move = function(instance: Instance, parent: Instance?)
-			setParentForSync(instance, parent, ctx)
-		end,
-		destroy = function(instance: Instance)
-			TransactionState.destroyOwned(instance, ctx)
-		end,
-	}
+	api.namesakes = BridgeInstanceSwap.namesakes
+
+	-- How a chunk of Renium's own changes the place: under a lease, which has it
+	-- `expected`, as a push does, so that the change tracking takes none of it
+	-- for an edit.
+	function api.ownEdit(expected: boolean?): { [string]: any }
+		return BridgeInstanceSwap.watched(if expected then {
+			rename = function(instance: Instance, name: string)
+				setNameForSync(instance, name, ctx)
+			end,
+			move = function(instance: Instance, parent: Instance?)
+				setParentForSync(instance, parent, ctx)
+			end,
+			destroy = function(instance: Instance)
+				TransactionState.destroyOwned(instance, ctx)
+			end,
+		} else {
+			rename = function(instance: Instance, name: string)
+				instance.Name = name
+			end,
+			move = function(instance: Instance, parent: Instance?)
+				instance.Parent = parent
+			end,
+			destroy = function(instance: Instance)
+				instance:Destroy()
+			end,
+		})
+	end
 
 	function api.storedInstance(serviceName: string, settingsId: string, instance: Instance?): Instance?
 		if instance ~= nil then
@@ -8939,10 +8954,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			ctx.updateStatus()
 		end
 		session.changeJournal = nil
+		local jumped = BridgeInstanceSwap.jumped(session.placements, function()
+			local ids = {}
+			for _, matches in pairs(ctx.matchedSettingsInstancesByService or {}) do
+				for settingsId, instance in pairs(matches) do
+					ids[instance] = settingsId
+				end
+			end
+			return ids
+		end)
 		setTrackedOperationPhase(operation, "cleanup")
 		return finishTerminalTransaction(session, "committed", {
 			verifiedPushProof = verifiedPushProof,
 			pushProofUnavailable = pushProofUnavailable,
+			jumped = jumped,
 		})
 	end
 

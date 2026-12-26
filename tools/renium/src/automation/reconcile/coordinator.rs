@@ -817,7 +817,7 @@ fn moved_since_pull(
     } else {
         ProofScope::nowhere()
     };
-    moved_services(held.moved(context, bridge, scope)?, &held.project).map(Some)
+    moved_services(held.moved(context, scope)?, &held.project).map(Some)
 }
 
 /// Pulls what Studio moved since the held baseline into the files, which

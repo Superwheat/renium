@@ -4513,11 +4513,28 @@ fn takes_an_edit_beside_studios_own_back(
         leased.lease = Err(ProofScope::parse(&answer));
         let goes = leased.studio_changed_what_goes(context, &removal)?;
         assert_eq!(goes, changed, "{answer}");
+        // A value alone leaves the children where they are.
+        let whole = answer["touched"]["ReplicatedStorage"] == "whole";
+        let order = (!whole && answer["unknown"].is_null()).then(Vec::new);
+        assert_eq!(leased.reordered(store), order, "{answer}");
+    }
+    let parents = Some(vec![vec!["ReplicatedStorage".to_string()]]);
+    for (kind, parents) in [("children", parents), ("other", None)] {
+        let mut answer = at("Own");
+        let touched = &mut answer["touched"]["ReplicatedStorage"][0];
+        touched["kind"] = json!(kind);
+        touched["pathSegments"] = json!(["ReplicatedStorage"]);
+        leased.lease = Err(ProofScope::parse(&answer));
+        assert_eq!(leased.reordered(store), parents, "{answer}");
     }
     write(&fourth)?;
     let edit = edited(&bytes("fifth", "first")?)?;
     assert!(!leased.studio_changed_what_goes(context, &edit)?);
-    let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+    let taken = TakenFiles::by_edit(
+        context,
+        synced_files(context, bridge)?,
+        (edit, Took::told(true, None)),
+    );
     leased.follow(context, bridge, (None, &Map::new()), Some(taken));
     let mut studio = capture_snapshot(root, &stores)?;
     let held = SnapshotEntry::File(bytes("fifth", "studio")?);
@@ -4550,6 +4567,69 @@ fn takes_an_edit_beside_studios_own_back(
     });
     push_project_replacement(context, bridge, &sync_services(), args)?;
     assert!(MUTATION.with(|slot| slot.borrow().is_none()));
+    Ok(())
+}
+
+/// An edit of one of same-named siblings goes by a merge only below a parent
+/// whose children Studio may have in another order.
+#[test]
+fn an_edit_among_moved_namesakes_goes_by_a_merge() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let stores = [PathBuf::from("instances/ReplicatedStorage.renium")];
+    let mut document = SettingsBytecode::read_file(&root.join(&stores[0]))?;
+    document.instances.truncate(1);
+    for (id, name, parent) in [
+        ("lot", "Lot", 0),
+        ("first", "Car", 1),
+        ("second", "Car", 1),
+        ("door", "Door", 1),
+        ("yard", "Yard", 0),
+    ] {
+        let row = settings_instance(id, name, "Folder", Some(parent));
+        document.instances.push(row);
+    }
+    let write = |document: &SettingsBytecode| -> Result<()> {
+        let bytes = encode_settings_bytecode(document)?;
+        crate::system::files::atomic_write_file(&root.join(&stores[0]), &bytes)
+    };
+    let paths = stores.iter().cloned().collect();
+    let below = |name: &str| Some(vec![vec!["ReplicatedStorage".into(), name.into()]]);
+    for (edited, among) in [
+        ("second", true),
+        ("door", false),
+        ("yard", false),
+        ("new", true),
+    ] {
+        write(&document)?;
+        let before = capture_snapshot(root, &stores)?;
+        remember_pushed(context, bridge, &stores, &before)?;
+        let mut edit = history::SyncHistory::begin(root, Path::new("src"), &before, &paths)?;
+        let mut after = document.clone();
+        match edited {
+            "new" => (after.instances).push(settings_instance("new", "Car", "Folder", Some(1))),
+            gone => after.instances.retain(|row| row.settings_id != gone),
+        }
+        write(&after)?;
+        let after = capture_snapshot(root, &stores)?;
+        let edit = edit.commit(&after, &ProjectSnapshot::default())?;
+        let edit = json!({"entry": edit, "later": [], "taken_in": []});
+        let edit = serde_json::from_value::<SentEdit>(edit)?;
+        let synced = synced_files(context, bridge)?;
+        for (reordered, merges) in [
+            (None, among),
+            (below("Lot"), among),
+            (below("Yard"), false),
+            (Some(Vec::new()), false),
+        ] {
+            let untold = edit.names_untold(root, &synced, |_| reordered.clone())?;
+            assert_eq!(untold, merges, "{edited}, {reordered:?}");
+        }
+        assert!(!edit.merging().names_untold(root, &synced, |_| None)?);
+    }
     Ok(())
 }
 
@@ -4692,6 +4772,93 @@ fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
     assert_eq!(deleted.collect::<Vec<_>>(), ["ReplicatedStorage.Kit"]);
     let made = (&plan.target_settings_ids, &plan.changed_paths);
     assert_eq!(made, (&Vec::new(), &vec![kit]));
+    Ok(())
+}
+
+/// A command's edit that goes by a merge leaves alone what Studio changed
+/// itself and what the files hold that nobody sent, and the last sync knows of
+/// neither, also where a baseline is held.
+#[test]
+fn a_merged_edit_tells_the_last_sync_of_nothing_else() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    for holds in [false, true] {
+        let fixture = Fixture::new()?;
+        let context = &fixture.context;
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let mut service = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+        service.instances.truncate(1);
+        let write = |names: &[(&str, &str)]| {
+            let mut document = service.clone();
+            let rows =
+                (names.iter()).map(|(id, name)| settings_instance(*id, *name, "Folder", Some(0)));
+            document.instances.extend(rows);
+            let store = encode_settings_bytecode(&document)?;
+            crate::system::files::atomic_write_file(
+                &root.join("instances/ReplicatedStorage.renium"),
+                &store,
+            )
+        };
+        let services = sync_services();
+        let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+        let scopes = stage.publish_paths().to_vec();
+        write(&[("a", "Car"), ("b", "Car"), ("c", "Car")])?;
+        let synced = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &synced)?;
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        if holds {
+            let baseline = VerifiedFullPush {
+                connections: bridge.runtime_connection_signature("push-fixture"),
+                input: full_push_cache_input(&args, &services)?,
+                project: synced,
+                paths: scopes.clone(),
+                proof: json!({"held": true}),
+                expires: Instant::now() + Duration::from_secs(600),
+                sourcemap: Some(Box::default()),
+                pulled: None,
+                left: LeftAlone::default(),
+                relay: None,
+            };
+            let mut held = bridge.verified_full_pushes.lock_recover();
+            held.insert("push-fixture".into(), baseline);
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.edits = (services.iter())
+                .map(|service| (service.clone(), json!(0)))
+                .collect();
+            tracker.changed_since_commit = true;
+            tracker.scope = Some(vec!["ReplicatedStorage"]);
+        }
+        write(&[("a", "Studio"), ("b", "Car"), ("c", "Car")])?;
+        let taken = if holds {
+            std::slice::from_ref(&store)
+        } else {
+            &scopes[..]
+        };
+        replace_capture(capture_snapshot(root, taken)?);
+        write(&[("a", "Car"), ("b", "Files"), ("c", "Car")])?;
+        let paths = std::slice::from_ref(&store);
+        let before = capture_snapshot(root, paths)?;
+        let changed = paths.iter().cloned().collect();
+        let mut entry = history::SyncHistory::begin(root, Path::new("src"), &before, &changed)?;
+        write(&[("a", "Car"), ("b", "Files")])?;
+        let after = capture_snapshot(root, paths)?;
+        let entry = entry.commit(&after, &ProjectSnapshot::default())?;
+        let edit = json!({"entry": entry, "later": [], "taken_in": []});
+        let edit = serde_json::from_value::<SentEdit>(edit)?.merging();
+        args.merged_from = edit.merged_from(root)?.map(Arc::new);
+        args.sent_edit = Some(edit);
+        let sent = committed_push(&fixture);
+        push_project_replacement(context, bridge, &services, args)?;
+        let plan = sent().context("the edit was not sent")?;
+        assert_eq!(plan.instance_deletes.len(), 1, "{holds}");
+        let last = synced_files(context, bridge)?.kept(&store);
+        let last = SettingsBytecode::decode_structure(&last.context("the store is known")?)?;
+        let names = last.instances[1..].iter().map(|row| row.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["Car", "Car"], "{holds}");
+    }
     Ok(())
 }
 

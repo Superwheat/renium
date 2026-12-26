@@ -847,6 +847,7 @@ local commit = extract("local function commitTransactionUnsafe(", "function api.
 	BridgeEditorSync = { _undoHistory = {
 		withSuppressed = function(_, callback, ...) return callback(...) end,
 	} },
+	BridgeInstanceSwap = require("../BridgeInstanceSwap.module"),
 	ctx = commitContext,
 	cancelExpectedEvent = function() end,
 	finishHistoryRecording = function() finished += 1;if onFinish then onFinish() end end,
@@ -855,7 +856,7 @@ local commit = extract("local function commitTransactionUnsafe(", "function api.
 }, "commitTransactionUnsafe")
 local function pending()
 	local value = {
-		historyRecording = "recording", snapshot = {}, placements = { order = {} }, instanceReplacements = {},
+		historyRecording = "recording", snapshot = {}, placements = { order = {}, children = {} }, instanceReplacements = {},
 		nativeUndo = { replacements = {}, prepared = {} },
 		postCommitPropertyChanges = {}, heldAnchored = {}, serviceNames = { "Workspace" },
 		studioGenerations = { Workspace = 0 },

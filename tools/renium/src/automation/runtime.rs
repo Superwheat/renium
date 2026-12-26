@@ -2594,11 +2594,6 @@ fn luau_operation(
     }
     let edit = sent_edit(parameters)?;
     let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
-    if let Some(edit) = &edit
-        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
-    {
-        return Ok(by_merge());
-    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2606,15 +2601,19 @@ fn luau_operation(
         }
         None => None,
     };
-    if let Some(edit) = &edit
-        && let Some(held) = leased.take_if(|held| held.guard().is_none())
-    {
-        let merges = held.studio_changed_what_goes(context, edit)?;
-        if merges {
-            held.follow(context, bridge, (None, &Map::new()), None);
+    if let Some(edit) = &edit {
+        let held = leased.as_ref();
+        let goes = held.map(|held| held.studio_changed_what_goes(context, edit));
+        let synced = synced_files(context, bridge)?;
+        let reordered = |path: &Path| held?.reordered(path);
+        if goes.transpose()? == Some(true)
+            || edit.names_untold(Path::new(&context.root), &synced, reordered)?
+        {
+            if let Some(held) = leased.take() {
+                held.follow(context, bridge, (None, &Map::new()), None);
+            }
             return Ok(by_merge());
         }
-        leased = Some(held);
     }
     let mut chunk = StudioChunk::of(parameters);
     if let Some(chunk) = chunk.as_mut().filter(|_| edit.is_some()) {
@@ -2654,6 +2653,8 @@ fn luau_operation(
             return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
         }
     }
+    let outcome = answer.pointer_mut("/results/0");
+    let took = reconcile::Took::told(true, outcome.and_then(Value::as_object_mut));
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
     let refused = !outcome["refused"].is_null();
@@ -2661,7 +2662,8 @@ fn luau_operation(
         && found
         && !refused
     {
-        let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+        let synced = synced_files(context, bridge)?;
+        let taken = reconcile::TakenFiles::by_edit(context, synced, (edit, took));
         if let Some(leased) = leased.take() {
             let proof = leased.guard();
             let proof = proof.map(|guard| reconcile::capture_push_proof(bridge, guard));
@@ -2701,19 +2703,6 @@ fn push_operation(
         automation_push_args(context, parameters, reviewed)?
     };
     let root = Path::new(&context.root);
-    let untold = match &args.sent_edit {
-        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
-        None => false,
-    };
-    if untold {
-        args = PushEditorChangesArgs {
-            sent_edit: args.sent_edit.map(SentEdit::merging),
-            read_back: args.read_back,
-            yes: args.yes,
-            override_packages: args.override_packages,
-            ..automation_push_args(context, &json!({}), reviewed)?
-        };
-    }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
@@ -2723,7 +2712,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = untold || !push_is_filtered(parameters);
+    let whole = !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {
@@ -2742,8 +2731,8 @@ fn push_operation(
             let has_entry = args.sent_edit.is_some();
             let is_compared = |error: &anyhow::Error| {
                 error.is::<StudioChangedScripts>()
-                    || error.is::<NamesakesNotPlaced>()
-                    || !has_entry && error.is::<EditedAreMissing>()
+                    || !has_entry
+                        && (error.is::<NamesakesNotPlaced>() || error.is::<EditedAreMissing>())
             };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
                 Err(error) if is_compared(&error) => {
@@ -2757,7 +2746,7 @@ fn push_operation(
         }
     });
     let mut summary = match sent {
-        Err(error) if error.is::<EditedAreMissing>() => {
+        Err(error) if error.is::<EditedAreMissing>() || error.is::<NamesakesNotPlaced>() => {
             let mut merged = parameters.clone();
             merged["sentEdit"]["merged"] = json!(true);
             if let Some(merged) = merged.as_object_mut() {
