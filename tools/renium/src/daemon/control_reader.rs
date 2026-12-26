@@ -183,19 +183,12 @@ impl Drop for ControlReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::support::tcp_pair;
     use std::io::Write;
-    use std::net::TcpListener;
-
-    fn pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_nodelay(true).unwrap();
-        (client, listener.accept().unwrap().0)
-    }
 
     #[test]
     fn disconnect_cancels_active_request_without_polling() {
-        let (mut client, server) = pair();
+        let (mut client, server) = tcp_pair();
         let reader = ControlReader::start(server.into(), |_| {
             panic!("pending lease has no Studio operation to cancel")
         })
@@ -209,7 +202,7 @@ mod tests {
         assert!(lease.is_cancelled());
         assert!(!reader.activate(Arc::new(BridgeRequestLease::new("late".into()))));
 
-        let (mut client, server) = pair();
+        let (mut client, server) = tcp_pair();
         drop(ControlReader::start(server.into(), |_| {}).unwrap());
         assert_eq!(client.read(&mut [0]).unwrap(), 0, "the peer sees the end");
     }

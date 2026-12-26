@@ -454,9 +454,7 @@ pub(crate) fn can_respond_before_settle() -> bool {
 
 #[cfg(test)]
 pub(crate) fn fixture_early_response() -> impl Drop {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
+    let (client, stream) = crate::tests::support::tcp_pair();
     EARLY_RESPONSE.with(|slot| {
         *slot.borrow_mut() = Some(EarlyResponse {
             stream: stream.into(),
@@ -475,11 +473,9 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// stops and gives their text.
 #[cfg(test)]
 pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let stream = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+    let (client, stream) = crate::tests::support::tcp_pair();
     let sink = NoticeSink {
-        stream,
+        stream: stream.into(),
         id: 1,
         caller,
     };
@@ -1748,18 +1744,16 @@ fn ask_daemon(
 #[cfg(test)]
 mod notice_tests {
     use std::io::{BufRead, BufReader};
-    use std::net::{TcpListener, TcpStream};
 
     use super::*;
 
     #[test]
     fn a_connection_can_queue_its_next_request_during_settlement() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut client, server) = crate::tests::support::tcp_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let server = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+        let server = crate::system::net::SharedTcpStream::from(server);
         let reader = control_reader::ControlReader::start(server.clone(), |_| {
             panic!("a completed client lease must not cancel settlement")
         })
@@ -1816,12 +1810,10 @@ mod notice_tests {
 
     #[test]
     fn early_reply_is_flushed_once_and_does_not_depend_on_the_caller_staying() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, server) = crate::tests::support::tcp_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let server = listener.accept().unwrap().0;
         EARLY_RESPONSE.with(|slot| {
             *slot.borrow_mut() = Some(EarlyResponse {
                 stream: server.into(),
@@ -1908,9 +1900,7 @@ mod notice_tests {
             }
         });
         let state = automation::State::default();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (served, _) = listener.accept().unwrap();
+        let (client, served) = crate::tests::support::tcp_pair();
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let mut writer = client;
         thread::scope(|scope| {
@@ -2000,12 +1990,10 @@ mod connection_limit_tests {
 
     #[test]
     fn a_connection_over_the_limit_is_told_the_daemon_is_busy() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(address).unwrap();
+        let (mut client, served) = crate::tests::support::tcp_pair();
         writeln!(client, "{}", json!({"v": 1, "id": 7, "op": 0, "p": {}})).unwrap();
         let active = AtomicUsize::new(MAX_DAEMON_CONTROL_CONNECTIONS);
-        assert!(admit_control_connection(listener.accept().unwrap().0, &active).is_none());
+        assert!(admit_control_connection(served, &active).is_none());
         assert_eq!(
             active.load(Ordering::Relaxed),
             MAX_DAEMON_CONTROL_CONNECTIONS
@@ -2019,9 +2007,9 @@ mod connection_limit_tests {
         assert_eq!((error.c.as_str(), error.rt), ("busy", 1));
         assert!(error.m.contains("16 open connections"), "{}", error.m);
 
-        let _admitted = TcpStream::connect(address).unwrap();
+        let (_admitted, served) = crate::tests::support::tcp_pair();
         let active = AtomicUsize::new(MAX_DAEMON_CONTROL_CONNECTIONS - 1);
-        assert!(admit_control_connection(listener.accept().unwrap().0, &active).is_some());
+        assert!(admit_control_connection(served, &active).is_some());
         assert_eq!(
             active.load(Ordering::Relaxed),
             MAX_DAEMON_CONTROL_CONNECTIONS

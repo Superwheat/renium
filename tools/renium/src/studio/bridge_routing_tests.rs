@@ -332,9 +332,8 @@ pub(crate) fn connect_from(
     channel_index: usize,
     info: BridgeInfoPayload,
 ) -> TcpStream {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, address) = listener.accept().unwrap();
+    let (peer, stream) = crate::tests::support::tcp_pair();
+    let address = peer.local_addr().unwrap();
     let channel = &bridge.channels[channel_index];
     let mut sockets = channel.sockets.lock().unwrap();
     let key = BridgeServer::bridge_socket_key(&sockets, &info.bridge_role, &address.to_string());
