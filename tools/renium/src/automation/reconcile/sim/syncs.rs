@@ -1281,6 +1281,48 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
     })
 }
 
+/// A command clears with its next push what names an instance that it removed:
+/// both sides hold it until then, also beside work in the files.
+#[test]
+fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Result<()> {
+    in_project(|root| {
+        let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+        let store = store_of(SERVICE);
+        let node = |class, value: &str| new_node(class, ROOT.into(), 99, Some(value.into()));
+        let mut files = sides.files.clone();
+        (files.nodes).insert("work".into(), node("StringValue", "synced"));
+        for (target, link, unsent) in [("one", "near", false), ("other", "far", true)] {
+            files.nodes.insert(target.into(), node("StringValue", ""));
+            files.nodes.insert(link.into(), node("ObjectValue", target));
+            sides.write(files.clone())?;
+            let hashes = sides.hashes()?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            if unsent {
+                Op::Value("work".into(), "unsent".into()).apply(&mut files);
+                sides.write(files.clone())?;
+            }
+            let held = |sides: &Sides| {
+                let kept = sides.synced()?.kept(&store).context("no store")?;
+                let rows = settings_document(Some(&SnapshotEntry::File(kept)))?.instances;
+                let mut held = rows.into_iter().filter(|row| row.settings_id == link);
+                held.next().context("no link")
+            };
+            let before = held(&sides)?;
+            let _command = context::run_as("br");
+            Op::Delete(target.into()).apply(&mut files);
+            files.nodes.get_mut(link).unwrap().value = None;
+            sides.write(files.clone())?;
+            let at = root.join(&store);
+            let edit = SentEdit::of(&at, &[&at]);
+            let synced = sides.synced()?;
+            let settled = settled_by_edit(&synced, root, (edit.as_ref(), None), BTreeMap::new())?;
+            synced.advance(&[], &[], std::iter::empty(), settled.files)?;
+            assert_eq!(held(&sides)?.properties, before.properties, "{unsent}");
+        }
+        Ok(())
+    })
+}
+
 /// Studio lost an instance that a command renames, so the request for that did
 /// nothing: the push of the value it gave another one says nothing of the name.
 #[test]
