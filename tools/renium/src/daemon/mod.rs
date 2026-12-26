@@ -745,7 +745,8 @@ fn write_daemon_record(
     }
     let mut errors = Vec::new();
     for path in paths {
-        if let Err(error) = update::install_bytes(&path, &text) {
+        // Commands read it at any moment: without one they start a daemon.
+        if let Err(error) = crate::system::files::atomic_write_file(&path, &text) {
             errors.push(format!("{}: {error:#}", path.display()));
         }
     }
@@ -1439,20 +1440,12 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
     ]
     .map(OsStr::new);
     spawn_shared_daemon(&executable, &arguments).context("Could not start the Renium daemon")?;
-    // Another daemon that won the block answers on it too, and the record of
-    // one that was killed names it still: only what commands will ask counts.
-    let ready = || {
-        daemon_control_endpoints().into_iter().any(|address| {
-            address.port() == control_port
-                && crate::automation::client::daemon_endpoint_available(
-                    address,
-                    Duration::from_millis(500),
-                )
-        })
-    };
     let mut deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
     let mut failure = format!("no answer within 15 s on control port {control_port}");
-    while !ready() {
+    // Another daemon may have the block or serve this name by now, and the
+    // record of one that was killed names its port still: what commands will
+    // ask counts.
+    while !shared_daemon_available() {
         if Instant::now() >= deadline {
             bail!("The Renium daemon did not start: {failure}");
         }
