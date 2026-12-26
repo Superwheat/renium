@@ -200,6 +200,7 @@ local trackerConfig = {
 	bridgeRole = "edit", bridgeRuntimeId = "test", LUA_SOURCE_CLASS = {},
 	loadPendingStudioChanges = function() end, savePendingStudioChanges = function() end,
 	shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end,
+	collisionGroups = { haveChanged = function() return false end },
 }
 for _, finish in { "finishChangeJournal", "expireChangeJournal" } do
 	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
@@ -761,6 +762,12 @@ do
 		added = { true, function() testGame.DescendantAdded:Fire(moving) end },
 		removed = { true, function() storage.DescendantRemoving:Fire(moving) end },
 		undo = { true, function() history.OnUndo:Fire("Move") end },
+		groups = { true, function()
+			local haveChanged = trackerConfig.collisionGroups.haveChanged
+			trackerConfig.collisionGroups.haveChanged = function() return true end
+			tracker.noteCollisionGroups()
+			trackerConfig.collisionGroups.haveChanged = haveChanged
+		end },
 		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
 		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
 		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
@@ -780,6 +787,45 @@ do
 	capturedDelays = nil
 end
 print("Unsaved changes: edits, undo steps and pushes count, reads, runtime values and new services do not")
+
+do
+	local groups, last = "one", "one"
+	local none = trackerConfig.collisionGroups
+	trackerConfig.collisionGroups = {
+		haveChanged = function() local changed = groups ~= last last = groups return changed end,
+		read = function() return groups end,
+		encode = function(data) return { _type = "BinaryString", base64 = data } end,
+	}
+	testGame.ItemChanged = signal()
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true, Workspace = true })
+	tracker.configurePropertyCandidates({ Workspace = { "Gravity" } })
+	local exported = {}
+	tracker.observeExports(function() end, function(item, property) table.insert(exported, `{item.Name}.{property}`) end)
+	tracker.getState({ services = { "ReplicatedStorage", "Workspace" } })
+	local function changes(data, own)
+		local before = tracker.serviceGeneration("Workspace")
+		groups = data
+		tracker.noteCollisionGroups()
+		tracker.noteCollisionGroups()
+		assert(#exported == 1 and exported[1] == "Workspace.CollisionGroupData", "an export must read changed groups once more")
+		table.clear(exported)
+		local found = tracker.getState({ start = false }).propertyChanges
+		assert(#found == (if own then 0 else 1) and (tracker.serviceGeneration("Workspace") > before) == not own)
+		if not own then
+			assert(found[1].property == "CollisionGroupData" and found[1].value.base64 == data)
+			tracker.getState({ start = false, clearPending = true })
+		end
+	end
+	changes("two", false)
+	tracker.beginSuppress()
+	tracker.expectPropertyEvent(workspace, "CollisionGroupData", "three")
+	changes("three", true)
+	tracker.endSuppress(0)
+	changes("four", false)
+	tracker.stop()
+	trackerConfig.collisionGroups = none
+end
+print("Collision groups: a change in Studio is told once, a push's own is not")
 
 for _, shared in { false, true } do
 	testGame.ItemChanged = if shared then signal() else nil

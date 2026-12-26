@@ -104,17 +104,19 @@ local function nativeCompletion(ctx, target)
 			BridgeConnection = require("../BridgeConnection.module"), BridgeParallel = parallel,
 			ctx = ctx, pathCacheKey = key,
 			prepareImportedIdentities = identity.prepare, rememberImportedIdentities = identity.remember,
-			beginHistoryRecording = function() return "recording" end,
 			runWithStudioChangeSuppression = function(_, callback) callback() end,
 			ReferenceOverlay = { apply = function() end },
 			game = { GetService = function() return target end },
 		} })()
 end
 local function completeNative(prepared, created)
-	return nativeCompletion(prepared.ctx, prepared.target)({ nativeHeld = { readerArmed = true, invocationAuthorized = true,
+	local transaction = { assertOwnership = function() end, historyRecording = "push",
+		nativeUndo = { prepared = { prepared }, replacements = {} } }
+	local completed = nativeCompletion(prepared.ctx, prepared.target)({ nativeHeld = { readerArmed = true, invocationAuthorized = true,
 		receivedCreated = created, expectedCreated = created, createdById = {}, boundPaths = {}, started = os.clock() },
-		totalBytes = 100 }, { assertOwnership = function() end, nativeUndo = { prepared = { prepared }, replacements = {} } },
-		{ nativePhase = "complete", nativeStatus = 4, nativeState = 14, nativeCreated = created })
+		totalBytes = 100 }, transaction, { nativePhase = "complete", nativeStatus = 4, nativeState = 14, nativeCreated = created })
+	assert(transaction.historyRecording == "push", "What was written before the import is set back with the rest")
+	return completed
 end
 
 -- Native completion runs once after every 512-instance reader batch has
@@ -408,7 +410,6 @@ do
 			.. "\nreturn finishNativeServiceImport", { environment = {
 				BridgeConnection = require("../BridgeConnection.module"), BridgeParallel = parallel, pathCacheKey = key,
 				prepareImportedIdentities = mocked.prepare, rememberImportedIdentities = mocked.remember,
-				beginHistoryRecording = function() return "recording" end,
 				runWithStudioChangeSuppression = function(_, callback) callback() end,
 				ReferenceOverlay = { apply = function() end }, game = mockGame, ctx = ctx,
 			} })()
@@ -540,7 +541,6 @@ do
 			pathCacheKey = key, ctx = { finishNativeImportObservations = function() return {} end },
 			prepareImportedIdentities = function(_, budgetArgument) spend(budgetArgument) end,
 			rememberImportedIdentities = function(_, _, _, budgetArgument) spend(budgetArgument) end,
-			beginHistoryRecording = function() return "recording" end,
 			runWithStudioChangeSuppression = function(_, callback) callback() end,
 			ReferenceOverlay = { apply = function() end }, game = { GetService = function() return service end },
 		} })()

@@ -1484,6 +1484,16 @@ fn cover_seconds(args: &StartStopPlayArgs, kept: Option<&str>) -> u64 {
     }
 }
 
+/// The state of the Play session, without a start.
+fn probe(args: &StartStopPlayArgs) -> Result<Value> {
+    let parameters = json!({
+        "probe": true,
+        "bridgeWaitSeconds": args.bridge.wait_seconds,
+        "bridgePorts": args.bridge.ports,
+    });
+    daemon_control_request(op::PLAY_START, None, parameters, false)
+}
+
 pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()> {
     let starts = !args.stop && !args.leave && args.add_players.is_none() && !args.kill_orphans;
     let place = start_memory::place_root().filter(|_| starts);
@@ -1510,16 +1520,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     if args.kill_orphans {
         return kill_orphans_command(&args);
     }
-    let probe = || {
-        let parameters = json!({
-            "probe": true,
-            "bridgeWaitSeconds": args.bridge.wait_seconds,
-            "bridgePorts": args.bridge.ports,
-        });
-        daemon_control_request(op::PLAY_START, None, parameters, false)
-    };
     if args.probe {
-        let session = probe()?;
+        let session = probe(&args)?;
         let session =
             ["running", "launchNonce", "outdated", "saves"].map(|key| (key, session[key].clone()));
         return print_json_output(&session.into_iter().collect::<Value>(), false);
@@ -1559,7 +1561,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
         if !SEPARATE_SAVES {
-            let way = match probe()?["placeId"].as_i64() {
+            let way = match probe(&args)?["placeId"].as_i64() {
                 Some(1..) => {
                     "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
                 }
@@ -1900,8 +1902,19 @@ fn check_play_start(
         }
     }
     read_consoles(&args, has_client, &mut result);
-    if has_client && !args.stop && !args.no_ready && (unmet.is_some() || !args.stop_after) {
-        describe_players(&mut result, &args);
+    if has_client
+        && !args.stop
+        && !args.no_ready
+        && (unmet.is_some() || !args.stop_after)
+        && let Some(ended) = describe_players(&mut result, &args)
+    {
+        if result["alreadyRunning"] == true {
+            return start_stop_play_command(args);
+        }
+        if unmet.is_none() {
+            result["clients"] = json!([]);
+            fail(&mut result, &ended);
+        }
     }
     let mut fixture = fixture;
     if let Some(code) = args.rejoin.take().filter(|_| result["ok"] != false) {
@@ -2005,11 +2018,26 @@ fn run_checks(args: &StartStopPlayArgs, result: &mut Value, has_client: bool, se
     }
 }
 
+/// How the session of a player who no longer answers ended, if it did.
+fn ended_meanwhile(args: &StartStopPlayArgs) -> Option<String> {
+    let gone = Instant::now();
+    loop {
+        let session = probe(args).ok()?;
+        if let Some(ended) = session["ended"].as_str() {
+            return Some(ended.to_string());
+        }
+        if gone.elapsed() >= PLAY_END {
+            return None;
+        }
+        thread::sleep(PLAY_POLL);
+    }
+}
+
 /// Adds a line per player of where he stands and what he has (`ready`), and
 /// `screen`: the menu or cover between the first one and the game, or a hidden
 /// HUD, unless `notReady` names the cover. Another player's line says so when
-/// his differs.
-fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
+/// his differs. Of a session that is over by then it returns how it ended.
+fn describe_players(result: &mut Value, args: &StartStopPlayArgs) -> Option<String> {
     let clients = result["clients"].as_array().into_iter().flatten();
     let mut players = clients
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
@@ -2034,9 +2062,13 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
             }),
             false,
         );
-        let mut listing = listing.unwrap_or_else(
-            |error| json!({ "player": format!("{player} does not answer: {error:#}") }),
-        );
+        let mut listing = match listing {
+            Ok(listing) => listing,
+            Err(error) => match ended_meanwhile(args) {
+                Some(ended) => return Some(ended),
+                None => json!({ "player": format!("{player} does not answer: {error:#}") }),
+            },
+        };
         let screen = listing["screen"].take();
         let named = result["notReady"].as_str();
         let named = named.is_some_and(|reason| reason.contains("covers the screen"));
@@ -2055,6 +2087,7 @@ fn describe_players(result: &mut Value, args: &StartStopPlayArgs) {
     if !lines.is_empty() {
         result["ready"] = json!(lines);
     }
+    None
 }
 
 fn push_arguments(args: &StartStopPlayArgs) -> crate::cli::PushEditorChangesArgs {
@@ -3511,6 +3544,7 @@ fn play_result(
     if args.probe {
         let edit = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
         status["placeId"] = json!(edit.place_id);
+        status["ended"] = json!(sessions::over(bridge, &edit_runtime_id));
     }
     Ok(status)
 }
@@ -9065,28 +9099,28 @@ mod play_state_tests {
     fn a_test_that_ended_by_itself_is_told_with_its_value_and_not_waited_for() {
         let told = |last: Value| {
             let bridge = fixture();
-            data_model(
-                &bridge,
-                edit_info("ends-itself", 20),
-                move |_| json!({ "ok": true, "running": false, "lastResult": last }),
-            );
+            for window in ["ends-itself", "a-person-s"] {
+                let last = last.clone();
+                data_model(
+                    &bridge,
+                    edit_info(window, 20),
+                    move |_| json!({ "ok": true, "running": false, "lastResult": last }),
+                );
+            }
             let saves = Saves {
                 mode: SavesMode::Real,
                 block_http: false,
             };
             let plan = PlayLaunchPlan::Play;
             sessions::began(Instant::now(), 0, "ends-itself", plan, saves, None);
-            let mut result = json!({ "mode": "play" });
-            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]);
+            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]).unwrap();
+            for window in ["ends-itself", "a-person-s"] {
+                let mut result = json!({ "mode": "play" });
+                let wait = |_| panic!("it waited");
+                attach_play_readiness(&bridge, window, plan, &args, &wait, &mut result);
+                assert!(sessions::over(&bridge, window).is_some());
+            }
             let window = "ends-itself";
-            attach_play_readiness(
-                &bridge,
-                window,
-                plan,
-                &args.unwrap(),
-                &|_| panic!("it waited"),
-                &mut result,
-            );
             let ended = sessions::over(&bridge, window).unwrap();
             let _bound = crate::studio::bridge::bind_request_edit_runtime(window);
             assert_eq!(
@@ -10301,6 +10335,23 @@ mod wait_condition_tests {
         };
         assert_eq!(start("play -s -w 60"), "status status start status start");
         assert_eq!(start("play -s"), "start", "it joins the running one");
+
+        thread_local!(static RUNNING: Cell<bool> = const { Cell::new(true) });
+        crate::daemon::TEST_DAEMON.set(Some(|operation, params| match operation {
+            op::PLAY_START if params["probe"] == true => json!({ "ended": "It ended" }),
+            op::PLAY_START => json!({
+                "ok": true, "action": "start", "alreadyRunning": RUNNING.replace(false),
+                "clients": [{ "role": BRIDGE_ROLE_PLAY_CLIENT, "playerName": "Ann" }],
+            }),
+            _ => Value::Null,
+        }));
+        let args = StartStopPlayArgs::try_parse_from(["play", "-s"]).unwrap();
+        let (outcome, output, _) =
+            capture_output(CaptureMode::Structured, || start_stop_play_command(args));
+        let output = output.unwrap();
+        assert!(outcome.is_err() && output["alreadyRunning"] == false);
+        assert!(output["error"] == "It ended" && output["ready"].is_null());
+        assert_eq!(output["clients"], json!([]));
         crate::daemon::TEST_DAEMON.set(None);
     }
 

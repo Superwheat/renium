@@ -58,6 +58,17 @@ for _, name in { "FrontAccessory", "BackAccessory", "HairAccessory" } do
 	assert(not propertyEqual(instance("HumanoidDescription"), name, "123,456", "123,789"), name)
 	assert(not propertyEqual(instance("HumanoidDescription"), name, "123,456", "123,123,456"), name)
 end
+first = assert(source:find("local function writeDecodedProperty", 1, true))
+last = assert(source:find("local function isMeshGeometryProperty", first, true))
+for _, row in { { { SourceType = kinds.None }, "", 0 }, { content(canonical), "", 1 }, { { SourceType = kinds.None }, canonical, 1 } } do
+	local stats, writes = { noops = 0, propertyUpdated = 0 }, 0
+	luau.load(source:sub(first, last - 1) .. "\nreturn writeDecodedProperty", { environment = {
+		readProperty = function() return true, row[1] end,
+		exactValuesEqual = equality.exactValuesEqual, propertyValuesEqual = propertyEqual,
+		writePropertyForSync = function() writes += 1 return true end,
+	} })()(instance("Model"), "ExplorerIconContent", row[2], nil, stats)
+	assert(writes == row[3] and stats.propertyUpdated == writes, "only content that differs is written")
+end
 local held = '[{"key":"a","context":"menu","examples":"Hi","source":"Hello","values":{"de":"Hallo"}},{"key":"b","values":{}}]'
 local sent = '[{"key":"b","source":""},{"context":"menu","example":"Hi","key":"a","source":"Hello","values":{"de":"Hallo"}}]'
 assert(propertyEqual(instance("LocalizationTable"), "Contents", held, sent), "a table's entries in Studio's order and names")

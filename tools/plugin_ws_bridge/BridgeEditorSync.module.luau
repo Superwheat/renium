@@ -368,7 +368,6 @@ end
 BridgeEditorSync._undoHistory = {
 	pauseToken = "__ReniumPause",
 	resumeToken = "__ReniumResume",
-	nextId = 0,
 	depth = 0,
 }
 
@@ -450,14 +449,6 @@ function BridgeEditorSync._undoHistory.withUnpaused(waitFn)
 		error(results[2], 0)
 	end
 	return table.unpack(results, 2, results.n)
-end
-
-local function beginHistoryRecording(_label: string, nativeHistorySuppress: boolean?): any?
-	if nativeHistorySuppress ~= true then
-		return nil
-	end
-	BridgeEditorSync._undoHistory.nextId += 1
-	return string.format("__RTx:%08x", BridgeEditorSync._undoHistory.nextId)
 end
 
 local function finishHistoryRecording(recording: any?, operation: any?)
@@ -2293,6 +2284,9 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
+	if ctx ~= nil and propertyName == "CollisionGroupData" then
+		ctx.noteCollisionGroups()
+	end
 	if token ~= nil then
 		token.writing = nil
 	end
@@ -2340,7 +2334,11 @@ local function writePropertyForSync(
 					`Roblox did not retain CFrame; the part is held by {joint:GetFullName()}, so move the assembly root or recreate the model instead`
 			end
 		end
-		local detail = `wanted {tostring(value)}; has {tostring(current)}`
+		-- An answer carries text alone.
+		local function shown(held: any): string
+			return if type(held) == "string" and utf8.len(held) == nil then `{#held} bytes` else tostring(held)
+		end
+		local detail = `wanted {shown(value)}; has {shown(current)}`
 		if propertyName == "CFrame" then
 			detail ..= `; had {tostring(before)}; anchored {tostring((instance :: any).Anchored)}`
 		end
@@ -3503,8 +3501,9 @@ local function writeDecodedProperty(instance, propertyName, decoded, ctx, stats,
 	local okRead, current = readProperty(instance, propertyName)
 	-- A CFrame that only differs by Float32 rounding is what readback would
 	-- accept anyway; rewriting it would re-solve joints and move neighbours.
+	-- Content that names nothing is an empty text in the files.
 	if not nativeFont and okRead and (exactValuesEqual(current, decoded)
-		or propertyName == "CFrame" and propertyValuesEqual(instance, propertyName, current, decoded)) then
+		or (propertyName == "CFrame" or decoded == "") and propertyValuesEqual(instance, propertyName, current, decoded)) then
 		stats.noops += 1
 		return true, nil
 	end
@@ -8590,7 +8589,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			postCommitPropertyChanges = postCommitPropertyChanges,
 			studioGenerations = studioGenerations,
 			nativeHistorySuppress = params.nativeHistorySuppress == true,
-			historyRecording = beginHistoryRecording("Sync from filesystem", params.nativeHistorySuppress == true),
+			historyRecording = if params.nativeHistorySuppress == true then `__RTx:{transactionId}` else nil,
 			journalActive = false,
 		}
 		local okJournal, journalError = pcall(ctx.beginStudioChangeJournal, transactionId, serviceNames)
@@ -10434,11 +10433,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if transaction.nativeUndo ~= nil then
 				error("This transaction already has a prepared import")
 			end
-			-- Native insertion owns its old roots explicitly. Studio's Cancel
-			-- cannot undo engine-created services (their Parent is locked).
-			-- Keep only the subsequent protected setters in a Studio recording.
-			finishHistoryRecording(transaction.historyRecording)
-			transaction.historyRecording = nil
 			local prepared, byTarget = {}, {}
 			local paths = BridgeIdentity.newPathSnapshot()
 			local phaseStarted = os.clock()
@@ -10615,11 +10609,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if params.nativeStatus ~= 4 or params.nativeState ~= 14 or native.receivedCreated ~= native.expectedCreated then
 			error(`Native insertion failed: {tostring(params.nativeError or params.nativeStatus)}`)
 		end
-		transaction.historyRecording = beginHistoryRecording(
-			"Sync properties from filesystem",
-			transaction.nativeHistorySuppress == true
-		)
-		finishPhase("rootsAndHistory")
+		finishPhase("roots")
 		for _, group in ipairs(undo.prepared) do
 			local byName, indices, ordered = {}, {}, {}
 			local incomingSet = {}
