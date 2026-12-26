@@ -462,8 +462,8 @@ fn read_what_tells_them(rows: &mut RowsBeside, stores: [&[u8]; 2]) -> Result<()>
             })
         };
         let mut unlike = vec![false; instances.len()];
-        for row in 0..instances.len() {
-            let mut at = Some(row).filter(|_| in_base[row].is_none_or(|row| !rows.alike[row]));
+        for (row, of_base) in in_base.iter().enumerate() {
+            let mut at = Some(row).filter(|_| of_base.is_none_or(|row| !rows.alike[row]));
             while let Some(row) = at.filter(|row| !std::mem::replace(&mut unlike[*row], true)) {
                 at = instances[row].parent_index;
             }
