@@ -664,6 +664,47 @@ fn a_new_root_among_namesakes_keeps_its_place_and_that_of_its_parent() {
 }
 
 #[test]
+fn new_roots_of_one_id_go_each_to_its_own_service() -> Result<()> {
+    let root = crate::tests::support::temp_dir("import-one-id");
+    let services = ["ServerScriptService", "StarterGui"];
+    let mut documents = HashMap::new();
+    for service in services {
+        std::fs::create_dir_all(root.join(service))?;
+        let row = |id: &str, name: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+        };
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("editor:0", service, service, None),
+                row("new", "Main", "Folder", Some(0)),
+            ],
+        };
+        documents.insert(service.to_string(), document);
+    }
+    let mut build = build_rbx_place(
+        &root,
+        services.map(String::from).to_vec(),
+        Some(
+            &(documents
+                .iter()
+                .map(|(service, document)| (service.clone(), document)))
+            .collect(),
+        ),
+        true,
+        true,
+        false,
+    )?;
+    let absent = services.map(|service| new_roots(&[service], &[1], &[("Main", "new")]));
+    let groups = prepare_import_groups(&mut build, &absent, &absent)?;
+    let paths = (groups.iter())
+        .map(|group| rbx_dom_instance_path_parts(&build.dom, group.roots[0]).0)
+        .collect::<Vec<_>>();
+    assert_eq!(paths, services.map(|service| [service, "Main"]));
+    Ok(())
+}
+
+#[test]
 fn the_plugin_of_an_older_renium_tells_of_roots_right_below_a_service_alone() {
     let asked = [
         new_roots(&["Workspace"], &[1], &[("New", "a"), ("Held", "b")]),

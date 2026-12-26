@@ -549,16 +549,12 @@ fn moved_since_proof(
     bridge: &BridgeServer,
     proof: &Value,
 ) -> Option<BTreeSet<String>> {
-    let state = bridge
-        .call_for_runtime_with_timeout(
-            "getStudioChangeState",
-            json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-            BridgeTarget::Edit,
-            context.runtime_id.as_deref()?,
-            Some(Duration::from_secs(10)),
-        )
-        .ok()?;
-    ensure_plugin_api_ok(&state).ok()?;
+    let state = studio_change_state(
+        bridge,
+        context.runtime_id.as_deref()?,
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
+    )
+    .ok()?;
     if state["pushProofMatches"] == true {
         return Some(BTreeSet::new());
     }

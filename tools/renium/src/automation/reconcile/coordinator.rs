@@ -792,15 +792,11 @@ fn studio_since(
 
 /// Whether Studio still holds `proof`, and where it moved since.
 fn moved_since(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<Value> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-        BridgeTarget::Edit,
+    studio_change_state(
+        bridge,
         runtime,
-        Some(Duration::from_secs(10)),
-    )?;
-    ensure_plugin_api_ok(&state)?;
-    Ok(state)
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
+    )
 }
 
 /// Where Studio moved since the pull the files of `held` go back to, or why
@@ -1987,13 +1983,11 @@ impl Coordinator {
         let phase = Instant::now();
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
         let root = Path::new(&context.root);
+        let composed = super::push_flow::requires_temporary_stage(root)?;
         let bulk_eligible = super::push_flow::takes_bulk_patches(
             bridge,
             root,
-            (
-                super::push_flow::requires_temporary_stage(root)?,
-                link_enforcement.is_some(),
-            ),
+            (composed, link_enforcement.is_some()),
         )?;
         let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
@@ -2031,7 +2025,9 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            apply_snapshot_paths(&stage.project_root, &changes.studio, &merged)?;
+            let sent = changes.studio.clone();
+            let virtual_files =
+                super::push_flow::stage_sent_paths(&stage, sent, &merged, composed)?;
             log_reconcile_timing("staged project write", phase);
             let phase = Instant::now();
             let saved_fields = args.saved_fields.clone();
@@ -2043,7 +2039,7 @@ impl Coordinator {
                     plan: push_plan,
                     studio: &studio,
                     prepared_documents,
-                    virtual_files: None,
+                    virtual_files,
                     guard: Some(&studio_guard),
                     args,
                     expected_project: Some(&editor),
@@ -2498,8 +2494,9 @@ impl Coordinator {
             None => nothing_held(context, bridge, input)?,
         };
         let synced = (|| {
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
+            let state = studio_change_state(
+                bridge,
+                runtime,
                 json!({
                     "start": false,
                     "includeGenerations": true,
@@ -2507,11 +2504,7 @@ impl Coordinator {
                     "captureLocalPushProof": stop.is_some(),
                     "pulledPushProof": held.pulled_proof(),
                 }),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
             )?;
-            ensure_plugin_api_ok(&state)?;
             let not_kept = |reason: &str| {
                 log_global(
                     5,
@@ -2866,11 +2859,7 @@ impl Coordinator {
         let supporting_paths = supporting.entries.keys().cloned().collect::<HashSet<_>>();
         log_reconcile_timing("incremental supporting capture", phase);
         let phase = Instant::now();
-        let requires_stage = config::try_load_project(None, Some(root))?
-            .as_ref()
-            .map(config::project_requires_temporary_stage)
-            .transpose()?
-            .unwrap_or(false);
+        let requires_stage = super::push_flow::requires_temporary_stage(root)?;
         let stage = if requires_stage {
             ExportProjectStage::create(root, &source, &services)?
         } else {
@@ -2879,7 +2868,8 @@ impl Coordinator {
         log_reconcile_timing("incremental stage", phase);
         let phase = Instant::now();
         apply_snapshot_paths(&stage.project_root, &supporting_paths, &supporting)?;
-        apply_snapshot_paths(&stage.project_root, &changed, &current)?;
+        let virtual_files =
+            super::push_flow::stage_sent_paths(&stage, changed.clone(), &current, requires_stage)?;
         log_reconcile_timing("incremental staged write", phase);
         let phase = Instant::now();
         let mut history =
@@ -2895,7 +2885,7 @@ impl Coordinator {
                 plan,
                 studio: &previous,
                 prepared_documents,
-                virtual_files: None,
+                virtual_files,
                 guard,
                 args,
                 expected_project: None,

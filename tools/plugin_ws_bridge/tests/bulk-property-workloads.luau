@@ -461,6 +461,7 @@ local function track(w: any, services: { [string]: boolean }, ...: { [string]: a
 		bridgeRuntimeId = "bulk-test-tracker",
 		loadPendingStudioChanges = noop,
 		savePendingStudioChanges = noop,
+		terrainProof = { colors = function() return "" end },
 	}
 	for _, extra in { ... } do
 		for key, value in extra do

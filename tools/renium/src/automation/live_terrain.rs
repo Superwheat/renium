@@ -75,10 +75,7 @@ impl Observer {
                 state["runtimeId"].as_str() == Some(runtime),
                 "Terrain relay runtime changed"
             );
-            let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime)?;
-            let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
-            let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-            crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)
+            crate::automation::reconcile::observe_terrain(bridge, runtime, path, catch_up)
         });
         self.catch_up = true;
     }

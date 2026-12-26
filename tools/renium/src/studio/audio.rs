@@ -192,10 +192,8 @@ fn start_in_background(command: &mut Command) -> Result<()> {
 }
 
 fn validate_studio(pid: u32) -> Result<String> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let executable = crate::studio::input::process_executable_path(pid)?;
-    #[cfg(target_os = "macos")]
-    let executable = crate::studio::native::serializer::process_executable_path(pid)?;
     #[cfg(not(target_os = "linux"))]
     let studio = executable
         .file_name()
