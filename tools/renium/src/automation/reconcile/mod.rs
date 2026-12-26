@@ -94,6 +94,7 @@ mod push_flow;
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
+mod renamed;
 mod replacement;
 mod silence;
 #[cfg(test)]
@@ -131,6 +132,7 @@ pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
+pub(crate) use renamed::{follow_names, note_open_place};
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
 #[cfg(test)]

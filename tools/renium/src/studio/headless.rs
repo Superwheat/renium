@@ -593,12 +593,13 @@ pub(crate) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -
 
 /// The place that the program names by its file or its numbers.
 fn named_place(place: &Value) -> Option<StudioReopenTarget> {
+    let id = |name| place[name].as_i64().filter(|id| *id > 0);
     let target = StudioReopenTarget {
         file: place.as_str().and_then(own_path),
-        game_id: place["universeId"].as_i64(),
-        place_id: place["placeId"].as_i64(),
+        game_id: id("universeId"),
+        place_id: id("placeId"),
     };
-    (target.file.is_some() || target.place_id.is_some()).then_some(target)
+    target.names_a_place().then_some(target)
 }
 
 /// Starts a program, which outlives this process, and tells how to ask whether
@@ -867,6 +868,18 @@ impl Session {
         }
     }
 
+    /// The title that Studio's own window would have.
+    pub(crate) fn title(&self) -> Option<String> {
+        let name = match self.place() {
+            Some(place) => match (place.file, place.place_id) {
+                (Some(file), _) => file.display().to_string(),
+                (None, id) => format!("Place {}", id?),
+            },
+            None => self.status().ok()?["place"]["name"].as_str()?.to_owned(),
+        };
+        Some(format!("{name} - Roblox Studio"))
+    }
+
     /// The 3D view of the process `pid`, or of the client that a test of one
     /// player runs in it.
     pub(crate) fn view(self, pid: u32, client: bool) -> Result<View> {
@@ -927,6 +940,7 @@ mod tests {
                     json!({ "result": {} })
                 }
                 "status" => json!({ "result": {
+                    "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                     "play": "Running(Solo)",
                     "processes": [
                         { "name": "edit", "pid": 32, "unix_pid": engine },
@@ -1097,6 +1111,16 @@ mod tests {
         }
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
+        assert!(
+            session
+                .title()
+                .unwrap()
+                .ends_with("/My Game.rbxl - Roblox Studio")
+        );
+        let place = fs::read(session.place_file()).unwrap();
+        fs::remove_file(session.place_file()).unwrap();
+        assert_eq!(session.title().unwrap(), "Place1 - Roblox Studio");
+        fs::write(session.place_file(), place).unwrap();
         let left = fs::read_dir(home.0.join("sessions")).unwrap().flatten();
         let left = left.map(|file| file.file_name().into_string().unwrap());
         assert!(

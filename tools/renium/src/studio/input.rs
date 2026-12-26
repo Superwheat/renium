@@ -321,12 +321,7 @@ pub fn studio_window_title(pid: u32) -> Result<String> {
 
 /// The title a Studio without a window would have.
 pub(crate) fn headless_title(pid: u32) -> Option<String> {
-    let place = crate::studio::headless::of(pid)?.place()?;
-    let name = match (place.file, place.place_id) {
-        (Some(file), _) => file.display().to_string(),
-        (None, id) => format!("Place {}", id.unwrap_or_default()),
-    };
-    Some(format!("{name} - Roblox Studio"))
+    crate::studio::headless::of(pid)?.title()
 }
 
 #[cfg(target_os = "macos")]

@@ -114,7 +114,9 @@ impl NativeOperation {
                 "`rbx perf assets` is unavailable; `rbx perf --seconds N` still gives texture memory as a whole"
             }
             Self::PackageActions => "plugin package actions where supported",
-            Self::StudioActions => "bridge commands where supported; `rbx save` is unavailable",
+            Self::StudioActions => {
+                "bridge commands where supported; `rbx save` works only in a Studio without a window"
+            }
             Self::PublishAs => "use Publish to Roblox As in Studio",
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",

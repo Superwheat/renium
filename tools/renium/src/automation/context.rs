@@ -197,7 +197,11 @@ fn client_matches_saved_target(
     })
 }
 
-fn client_local_file(bridge: &BridgeServer, entry: &Value, known: bool) -> Option<PathBuf> {
+pub(super) fn client_local_file(
+    bridge: &BridgeServer,
+    entry: &Value,
+    known: bool,
+) -> Option<PathBuf> {
     let runtime = entry["runtimeId"].as_str()?;
     let pid = bridge
         .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
@@ -807,6 +811,9 @@ fn bind_with(
             experience.display()
         );
     }
+    if let Some(bridge) = bridge {
+        super::reconcile::follow_names(state, bridge, &project_path, &project_root);
+    }
     let manifest_game_id = identity.as_ref().and_then(|place| place.game_id);
     let manifest_place_id = identity.as_ref().and_then(|place| place.place_id);
     let saved_target = stored_target(
@@ -954,6 +961,9 @@ fn bind_with(
         plugin_build,
         fingerprint,
     });
+    if let (Some(bridge), Some(client)) = (bridge, candidate) {
+        let _ = super::reconcile::note_open_place(&context, bridge, client);
+    }
     // The lease was verified against this place above; confirm it so a leased
     // caller knows this daemon enforces ownership on every later operation.
     let protected = context.resource_lease.is_some();
