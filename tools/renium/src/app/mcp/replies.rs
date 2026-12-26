@@ -121,6 +121,15 @@ impl Replies {
                 {
                     *text = text.replacen(&format!("X,Y@{full}"), &format!("X,Y@{shown}"), 1);
                 }
+                if let Some(path) = image.own_path
+                    && let Some(Value::String(text)) = content[image.beside].get_mut("text")
+                {
+                    for key in ["path", "shot", "framesReview"] {
+                        let named = format!("\"{key}\":{path}");
+                        *text = text.replacen(&format!("{named},"), "", 1);
+                        *text = text.replacen(&format!(",{named}}}"), "}", 1);
+                    }
+                }
                 inline.push(json!({"type":"image","data":base64::encode(bytes),"mimeType":mime}));
             } else {
                 content.push(image.notice);
@@ -158,6 +167,9 @@ pub(super) struct Image {
     data: Option<(Vec<u8>, &'static str)>,
     /// The width of the file and of the picture sent, where they differ.
     widths: Option<(usize, usize)>,
+    /// The file as JSON has it, where Renium chose its name: beside the picture
+    /// itself nobody needs it.
+    pub(super) own_path: Option<String>,
     /// The text of the reply that tells of the picture, by its place.
     pub(super) beside: usize,
 }
@@ -185,6 +197,8 @@ pub(super) fn capture(file: &Path, mime: &'static str, limit: usize, full: bool)
         )),
         data: (!bytes.is_empty() && bytes.len() <= limit).then_some((bytes, mime)),
         widths,
+        own_path: crate::system::captures::is_own(file)
+            .then(|| json!(file.to_string_lossy()).to_string()),
         beside: 0,
     }
 }
@@ -209,6 +223,7 @@ fn text_survives_captures_and_continues_without_reexecution() {
         notice: text_content("Open one.png (inline limit)".into()),
         data: Some((vec![0; PAGE], "image/png")),
         widths: None,
+        own_path: None,
         beside: 0,
     };
     let original = "one \u{1f608} \"\\\n".repeat(6000);

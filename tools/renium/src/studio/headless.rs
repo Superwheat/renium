@@ -49,8 +49,6 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
-/// The renderer stays this long after a picture: a new one takes 1 to 3 s.
-const RENDERER_SECONDS: f64 = 60.0;
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -81,6 +79,18 @@ fn connect(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit)
 }
 
+/// How many seconds the renderer stays after a picture that came `gap` after
+/// the one before it. A new one takes 1 to 7 s, and one that stays holds
+/// hundreds of MB: so it waits only for pictures that follow each other.
+fn stays_after(gap: Option<Duration>) -> u64 {
+    let gap = gap.map_or(0, |gap| gap.as_secs());
+    if gap < 60 {
+        (2 * gap).clamp(10, 60)
+    } else {
+        10
+    }
+}
+
 fn read_picture(file: &Path) -> Result<Picture> {
     let (pixels, (width, height)) = crate::system::picture::rgba(&fs::read(file)?)?;
     Ok((width as u32, height as u32, pixels))
@@ -101,7 +111,13 @@ impl View {
         let _taken = OnDrop::new(|| {
             let _ = fs::remove_file(&file);
         });
-        let mut parameters = json!({ "on": self.on, "path": engine_path(&file) });
+        static LAST: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+        let last = (LAST.lock_recover()).insert(self.session.0.clone(), Instant::now());
+        let mut parameters = json!({
+            "on": self.on,
+            "path": engine_path(&file),
+            "linger": stays_after(last.map(|last| last.elapsed())),
+        });
         if let Some((width, height)) = size {
             parameters["width"] = json!(width);
             parameters["height"] = json!(height);
@@ -142,7 +158,7 @@ impl View {
     /// Loads what is on view, so that a picture is quick that is asked for
     /// within `seconds`.
     pub(crate) fn load(&self, seconds: f64) -> Result<()> {
-        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + RENDERER_SECONDS });
+        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + 10.0 });
         self.session.call("draw", stays, CAPTURE_LIMIT).map(drop)
     }
 
@@ -598,6 +614,11 @@ pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
         })
 }
 
+fn is_older(file: &Path, limit: Duration) -> bool {
+    let at = fs::metadata(file).and_then(|file| file.modified());
+    at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
+}
+
 fn folder() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("headless"))
 }
@@ -712,25 +733,28 @@ impl Session {
     ) -> Result<Self> {
         fs::create_dir_all(sessions)?;
         let left = fs::read_dir(sessions)?.flatten().map(|left| left.path());
-        let mut left = left.collect::<Vec<_>>();
-        left.retain(|file| file.extension() == Some(OsStr::new("place")));
+        let left = left.collect::<Vec<_>>();
         thread::spawn(move || {
-            for place in left {
-                Self(place.with_extension("json")).forget_dead();
+            for file in left {
+                match file.extension().and_then(OsStr::to_str) {
+                    Some("place") => Self(file.with_extension("json")).forget_dead(),
+                    // Of a film whose Renium was ended.
+                    Some("png" | "wav" | "part") if is_older(&file, FAILURE_KEPT) => {
+                        let _ = fs::remove_file(file);
+                    }
+                    _ => {}
+                }
             }
         });
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
-        let stays = RENDERER_SECONDS.to_string();
         let arguments = [
             "--listen",
             &listen,
             "--idle",
             IDLE_SECONDS,
-            "--linger",
-            &stays,
             "--plugin",
             &plugin,
         ];
@@ -769,10 +793,6 @@ impl Session {
     /// Removes the files of a program that has ended or failed. One that was
     /// killed left them, and its place tells that where it opens next.
     fn forget_dead(&self) {
-        let older = |file: &Path, limit| {
-            let at = fs::metadata(file).and_then(|file| file.modified());
-            at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
-        };
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
             Ok(Some(Ready::Listens { port, .. })) => {
@@ -784,9 +804,9 @@ impl Session {
                 false
             }
             // Its place may still open again, which tells why it ended.
-            Ok(Some(Ready::Failed { .. })) => older(&self.0, FAILURE_KEPT),
+            Ok(Some(Ready::Failed { .. })) => is_older(&self.0, FAILURE_KEPT),
             // Another Renium may still start it.
-            Ok(None) => older(&self.place_file(), START_LIMIT),
+            Ok(None) => is_older(&self.place_file(), START_LIMIT),
             Err(_) => false,
         };
         if ended {
@@ -1103,6 +1123,8 @@ mod tests {
     }
 
     fn draws_until_dropped(view: &View) {
+        let gaps = [0, 3, 20, 40, 90].map(|gap| stays_after(Some(Duration::from_secs(gap))));
+        assert_eq!((stays_after(None), gaps), (10, [10, 10, 40, 60, 10]));
         assert!(view.has_graphics_card().unwrap());
         view.load(5.0).unwrap();
         drop(view.draw(5.0).unwrap());
@@ -1111,7 +1133,7 @@ mod tests {
         assert_eq!(
             drawn,
             [
-                r#"draw {"linger":65.0,"on":"client","seconds":0.0}"#,
+                r#"draw {"linger":15.0,"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":5.0}"#,
                 r#"finish {"on":"client"}"#,
@@ -1207,6 +1229,9 @@ mod tests {
                 [PROGRAM, "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
             open_with(&program, &plugin, &sessions, &target(home, file), started)
         };
+        fs::create_dir(home.0.join("sessions")).unwrap();
+        let of_a_film = fs::File::create(home.0.join("sessions/1-1.2-3-00001.png"));
+        (of_a_film.unwrap().set_modified(SystemTime::UNIX_EPOCH)).unwrap();
         let mut told = None;
         let mut starts = |pid| told = Some((pid, vinegar::place_file(pid)));
         let pid = start(&home, "My Game.rbxl", &mut starts).unwrap();

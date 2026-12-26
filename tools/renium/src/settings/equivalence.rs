@@ -4735,7 +4735,10 @@ fn holds_same_content_hint(
     )
 }
 
-fn settings_topology_matches(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
+pub(crate) fn settings_topology_matches(
+    reference: &SettingsBytecode,
+    observed: &SettingsBytecode,
+) -> bool {
     settings_topology_placed(reference, observed, Placed::default())
 }
 

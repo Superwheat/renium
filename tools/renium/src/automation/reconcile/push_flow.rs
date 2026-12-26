@@ -1591,7 +1591,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         return Ok(Some(pushed.summary));
     }
     let replacement = reopened_push_context(zctx.context, &pushed.summary)?;
-    let _replacement_selection = replacement.as_ref().map(bound_context::select);
+    let _replacement_selection = replacement.as_ref().map(bound_context::select_for_thread);
     let active_context = replacement.as_ref().unwrap_or(zctx.context);
     let mut active_guard = zctx.guard.clone();
     if replacement.is_some() {
@@ -3051,7 +3051,7 @@ fn push_compared_project(
     }
 
     let replacement = reopened_push_context(context, &pushed.summary)?;
-    let _replacement_selection = replacement.as_ref().map(bound_context::select);
+    let _replacement_selection = replacement.as_ref().map(bound_context::select_for_thread);
     let context = replacement.as_ref().unwrap_or(context);
     if replacement.is_some() {
         // The old process and its observation epoch ended intentionally. Never
@@ -3560,10 +3560,10 @@ fn push_named(
             found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
         }
     }
-    if sends_parts
+    if edit.is_none()
         && !args.replace_studio
         && found.lock_recover().own_places.is_none()
-        && chose_namesakes(root, &args, &partly_sent)?
+        && chose_unplaced(root, &args, (&partly_sent, &synced))?
     {
         if let Some(leased) = leased {
             leased.follow(context, bridge, (None, &Map::new()), None);
@@ -3670,8 +3670,9 @@ fn push_named(
     Ok(summary)
 }
 
-/// The push chose instances of which several have the same name, and nothing
-/// says yet where Studio has them: only a comparison can send them.
+/// The push chose instances of which several have the same name, or that the
+/// files moved, and nothing says yet where Studio has them: only a comparison
+/// can send them.
 #[derive(Debug)]
 pub(crate) struct NamesakesNotPlaced;
 
@@ -3684,19 +3685,47 @@ impl std::fmt::Display for NamesakesNotPlaced {
 }
 
 /// Whether the push `args` chose an instance of the `stores` by its id that has
-/// same-named siblings, or something in it or above it has.
-fn chose_namesakes(root: &Path, args: &PushEditorChangesArgs, stores: &[PathBuf]) -> Result<bool> {
+/// same-named siblings or another name or parent than at the last sync, or
+/// something in it or above it has.
+fn chose_unplaced(
+    root: &Path,
+    args: &PushEditorChangesArgs,
+    (stores, synced): (&[PathBuf], &SyncedFiles),
+) -> Result<bool> {
     use crate::editor::diff::expand_ambiguous_editor_siblings;
-    if !args.chooses_by_id() || args.exact_target_ids {
+    use crate::settings::bytecode::blocks::same_structure_frame;
+    use crate::settings::instance::rows_by_id;
+    let edits = !args.edited_values.is_empty();
+    if !args.chooses_by_id() || args.exact_target_ids && !edits {
         return Ok(false);
     }
-    for store in stores.iter().map(|store| root.join(store)) {
-        if !store.is_file() {
+    for path in stores {
+        let Ok(store) = fs::read(root.join(path)) else {
+            continue;
+        };
+        let last = synced.kept(path);
+        let last = last.filter(|last| !same_structure_frame(last, &store));
+        // An edit finds its instance among the namesakes itself.
+        if edits && last.is_none() {
             continue;
         }
-        let document = SettingsBytecode::read_structure_file(&store)?;
+        let document = SettingsBytecode::decode_structure(&store)?;
         let [chosen, mut rows] = common_state::chosen_rows(&document, args)?;
         rows.extend(chosen);
+        if let Some(last) = last {
+            let last = SettingsBytecode::held_structure(&last)?;
+            let was = rows_by_id(&document.instances, &last.instances);
+            let is_moved = |row: &usize| {
+                let named = |was| studio_order::named_in(&last, was);
+                was[*row].is_some_and(|was| named(was) != studio_order::named_in(&document, *row))
+            };
+            if rows.iter().any(is_moved) {
+                return Ok(true);
+            }
+        }
+        if edits {
+            continue;
+        }
         let siblings = expand_ambiguous_editor_siblings(&document, &mut rows);
         if siblings.values().any(|siblings| siblings.len() > 1) {
             return Ok(true);
@@ -4091,7 +4120,15 @@ impl<'a> LeasedBaseline<'a> {
             self.store(path)
                 .is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
         };
-        if !stores.iter().all(is_synced) {
+        let is_placed_alike = |path: &PathBuf| {
+            let file = fs::read(root.join(path)).ok();
+            let sides = self.store(path).zip(file.as_deref());
+            sides.is_some_and(|(held, file)| same_structure_frame(held, file))
+        };
+        if !stores
+            .iter()
+            .all(|path| is_placed_alike(path) && is_synced(path))
+        {
             return None;
         }
         let (services, touched) = match &self.lease {
@@ -4101,16 +4138,6 @@ impl<'a> LeasedBaseline<'a> {
                 services, touched, ..
             }) => (services, touched),
         };
-        let is_placed_alike = |path: &PathBuf| {
-            let file = fs::read(root.join(path)).ok()?;
-            Some(same_structure_frame(self.store(path)?, &file))
-        };
-        if !stores
-            .iter()
-            .all(|path| is_placed_alike(path) == Some(true))
-        {
-            return None;
-        }
         let mut places = HashSet::new();
         for service in services {
             let touched = touched.get(service)?.as_ref()?;
@@ -4866,7 +4893,10 @@ pub(crate) fn import_studio_services_into_stage(
 ) -> Result<ExportProjectStage> {
     let mut args = automation_pull_args(context, &json!({ "services": services }))?;
     if matches!(stage.unkept.get_mut(), Ok(UnkeptValues::Sent { .. })) {
-        args.pair_state = Some(pair_state(context, bridge)?);
+        args.pair_state = Some(LastSync {
+            sent: true,
+            ..pair_state(context, bridge)?
+        });
     } else {
         let files = synced_files(context, bridge)?;
         args.pair_state = Some(LastSync::with(files.path.clone(), bridge));

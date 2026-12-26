@@ -3085,6 +3085,12 @@ message = failure({ clickPath("Workspace.Props") })
 assert(message == "Workspace.Props is not a BasePart, Model or GUI element", message)
 message = failure({ clickPath("workspace.Gone") })
 assert(message == "Path segment 'Gone' not found under Workspace", message)
+for _, x in { 900, 610, 60 } do
+	part("Coin", workspace, x, 300, 20, 20)
+end
+workspace.CurrentCamera.CFrame = CFrame.new(620, 300, 0)
+assert(api.resolveWorldInstance("Workspace.Coin").Position.X == 610, "of alike siblings the nearest is meant")
+assert(api.resolveWorldInstance("Workspace.Coin[3]").Position.X == 60)
 
 -- Fingers go their own ways at once: the moves run beside the actions after them.
 local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}
