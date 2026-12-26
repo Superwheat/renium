@@ -490,11 +490,12 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
     read_installed_patch_in(&root, &version)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The flags that Renium gives Studio.
 pub(crate) const STUDIO_FLAGS: [(&str, &str); 3] = [
-    // Studio 0.750 refuses a new window once the open ones pass a count it
-    // derives from the machine's memory, which a test with several clients
-    // beside other open places reaches.
+    // Studio warns of low resources, and with one more window refuses to open,
+    // once the open ones reach a count it derives from the machine's memory. A
+    // test with several clients beside other open places gets there. Both notes
+    // depend on these two alone.
     ("FIntStudioMaxInstanceCount", "100000"),
     ("FIntStudioPerInstanceMemoryMB", "1"),
     // Each window of a test asks the one that started it for the arguments,
@@ -505,50 +506,71 @@ pub(crate) const STUDIO_FLAGS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Studio reads local flag values from the folder of its user, and where there
-/// are none from the one beside its program, the only one that an older Studio
-/// knows.
+/// Where Studio reads local flags: in the user's Roblox folder, and only
+/// without that file beside its program.
+pub(crate) const FLAG_FILE: &str = "ClientSettings/ClientAppSettings.json";
+
+type Flags = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn leaves_studio_flags() -> bool {
+    cfg!(test) || env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1")
+}
+
+/// Sets them for every Studio that starts from now on.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn set_studio_flags(executable: &Path) {
-    const FILE: &str = "ClientSettings/ClientAppSettings.json";
-    let name = executable.file_name().unwrap_or_default().to_string_lossy();
-    if !name.starts_with("RobloxStudio")
-        || env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1")
+    if !leaves_studio_flags()
+        && let Some(settings) = crate::app::setup::studio_settings_file()
     {
-        return;
-    }
-    let Some(settings) = crate::app::setup::studio_settings_file() else {
-        return;
-    };
-    let own = settings.with_file_name(FILE);
-    if own.exists() || cfg!(target_os = "macos") {
-        add_studio_flags(&own);
-    } else {
-        add_studio_flags(&executable.with_file_name(FILE));
+        place_studio_flags(
+            &settings.with_file_name(FLAG_FILE),
+            &executable.with_file_name(FLAG_FILE),
+            cfg!(target_os = "macos"),
+        );
     }
 }
 
-/// A value the user set there stays.
-#[cfg(not(target_os = "linux"))]
-fn add_studio_flags(file: &Path) {
-    let mut flags = match fs::read(file) {
-        Ok(bytes) => {
-            match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
-                Ok(flags) => flags,
-                Err(_) => return,
-            }
-        }
-        Err(_) => Default::default(),
+/// A shared file hides the one beside a program, where users and Renium Studio
+/// keep flags of their own. So Renium makes one only where a file beside the
+/// program would break its signature (`sealed`), and gives way to such flags.
+pub(crate) fn place_studio_flags(shared: &Path, beside: &Path, sealed: bool) {
+    let is_ours = |(name, value): (&String, &serde_json::Value)| {
+        STUDIO_FLAGS.contains(&(name.as_str(), value.as_str().unwrap_or_default()))
     };
+    let (Ok(own), Ok(older)) = (flags_in(shared), flags_in(beside)) else {
+        return;
+    };
+    match (own, older) {
+        (Some(own), older) if older.is_none() || !own.iter().all(is_ours) => {
+            add_studio_flags(shared, own);
+        }
+        (own, Some(older)) => {
+            if own.is_some() {
+                let _ = fs::remove_file(shared);
+            }
+            add_studio_flags(beside, older);
+        }
+        _ => add_studio_flags(if sealed { shared } else { beside }, Flags::new()),
+    }
+}
+
+/// The flags in `file`, which may be missing.
+fn flags_in(file: &Path) -> Result<Option<Flags>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Values the user set stay.
+fn add_studio_flags(file: &Path, mut flags: Flags) {
     let known = flags.len();
     for (name, value) in STUDIO_FLAGS {
         flags.entry(name).or_insert_with(|| json!(value));
     }
     if flags.len() != known
         && let Ok(bytes) = serde_json::to_vec_pretty(&flags)
-        && file
-            .parent()
-            .is_some_and(|folder| fs::create_dir_all(folder).is_ok())
     {
         let _ = atomic_write_file(file, &bytes);
     }
@@ -833,32 +855,53 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn studio_flags_keep_what_the_user_set() {
-        const ANSWER: &str = "FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs";
+    fn the_flags_are_where_studio_reads_them_and_hide_no_other_flag() {
         let root = crate::tests::support::temp_dir("studio-flags");
-        let file = root.join("ClientSettings/ClientAppSettings.json");
-        let flags =
-            || -> serde_json::Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
-        add_studio_flags(&file);
-        assert_eq!(
-            flags(),
-            json!({"FIntStudioMaxInstanceCount": "100000", "FIntStudioPerInstanceMemoryMB": "1", ANSWER: "30000"})
-        );
-        fs::write(
-            &file,
-            r#"{"FIntStudioMaxInstanceCount":"4","FFlagOther":"True"}"#,
-        )
-        .unwrap();
-        add_studio_flags(&file);
-        assert_eq!(
-            flags(),
-            json!({"FIntStudioMaxInstanceCount": "4", "FFlagOther": "True", "FIntStudioPerInstanceMemoryMB": "1", ANSWER: "30000"})
-        );
-        fs::write(&file, "{ not json").unwrap();
-        add_studio_flags(&file);
-        assert_eq!(fs::read(&file).unwrap(), b"{ not json");
+        let [shared, beside] = ["user", "program"].map(|folder| root.join(folder).join(FLAG_FILE));
+        let raised = r#"{"FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let other = r#"{"FFlagOther":"True"}"#;
+        let with_other = r#"{"FFlagOther":"True","FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let own = r#"{"FIntStudioMaxInstanceCount":"4"}"#;
+        let with_own = r#"{"FIntStudioMaxInstanceCount":"4","FIntStudioPerInstanceMemoryMB":"1","FIntServerAndClientsTestExecutorFetchTestArgTaskTimeoutInMs":"30000"}"#;
+        let broken = "{ not json";
+        for (sealed, before, after) in [
+            (false, [None, None], [None, Some(raised)]),
+            (true, [None, None], [Some(raised), None]),
+            (false, [None, Some(other)], [None, Some(with_other)]),
+            (true, [Some(raised), None], [Some(raised), None]),
+            (true, [Some(raised), Some(other)], [None, Some(with_other)]),
+            (
+                false,
+                [Some(other), Some(other)],
+                [Some(with_other), Some(other)],
+            ),
+            (
+                true,
+                [Some(own), Some(other)],
+                [Some(with_own), Some(other)],
+            ),
+            (true, [Some(broken), None], [Some(broken), None]),
+            (false, [None, Some(broken)], [None, Some(broken)]),
+        ] {
+            let files = [&shared, &beside];
+            for (file, text) in files.into_iter().zip(before) {
+                let _ = fs::remove_file(file);
+                if let Some(text) = text {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, text).unwrap();
+                }
+            }
+            place_studio_flags(&shared, &beside, sealed);
+            let value = |text: String| {
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text))
+            };
+            assert_eq!(
+                files.map(|file| fs::read_to_string(file).ok().map(value)),
+                after.map(|text| text.map(|text| value(text.to_owned()))),
+                "{sealed} {before:?}"
+            );
+        }
         let _ = fs::remove_dir_all(root);
     }
 

@@ -664,14 +664,21 @@ impl BridgeConnection {
     }
 
     fn is_alive(&self) -> bool {
+        self.stands(BridgeServer::socket_is_alive)
+    }
+
+    /// `is_alive` without a word to Studio, which would wake it.
+    fn is_open(&self) -> bool {
+        self.stands(BridgeServer::socket_is_open)
+    }
+
+    fn stands(&self, check: fn(&mut BridgeSocket) -> bool) -> bool {
         if self.has_ended() {
             return false;
         }
         match self.io.try_lock() {
-            Ok(mut socket) => BridgeServer::socket_is_alive(&mut socket),
-            Err(TryLockError::Poisoned(poisoned)) => {
-                BridgeServer::socket_is_alive(&mut poisoned.into_inner())
-            }
+            Ok(mut socket) => check(&mut socket),
+            Err(TryLockError::Poisoned(poisoned)) => check(&mut poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => true,
         }
     }
@@ -799,7 +806,12 @@ impl NativeConnectionPreparation {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
-        let _ = crate::studio::native::serializer::set_studio_flags(pid);
+        #[cfg(not(target_os = "linux"))]
+        if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
+            crate::studio::native::patches::set_studio_flags(&studio);
+        }
+        #[cfg(target_os = "linux")]
+        crate::project::workflows::vinegar::set_studio_flags();
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
         let started = Instant::now();
@@ -3144,10 +3156,7 @@ impl BridgeServer {
                 .filter(|connection| connection.role == BRIDGE_ROLE_EDIT)
                 .cloned()
                 .collect::<Vec<_>>();
-            for connection in connections
-                .iter()
-                .filter(|connection| connection.is_alive())
-            {
+            for connection in connections.iter().filter(|connection| connection.is_open()) {
                 signatures
                     .entry(connection.bridge_info.runtime_id.clone())
                     .or_default()
@@ -4225,7 +4234,7 @@ impl BridgeServer {
         pid.is_none_or(crate::daemon::is_process_alive)
     }
 
-    pub(crate) fn socket_is_alive(socket: &mut BridgeSocket) -> bool {
+    fn socket_is_open(socket: &mut BridgeSocket) -> bool {
         if !Self::studio_runs(socket.studio_pid) {
             return false;
         }
@@ -4233,19 +4242,28 @@ impl BridgeServer {
         if stream.set_nonblocking(true).is_err() {
             return true;
         }
-        let mut probe = [0u8; 1];
-        let peek = stream.peek(&mut probe);
-        let alive = match peek {
-            Ok(0) => false,
-            Err(err) if err.kind() != io::ErrorKind::WouldBlock => false,
-            _ => match socket.socket.send(Message::Ping(Vec::new().into())) {
-                Ok(()) => true,
-                Err(tungstenite::Error::Io(error)) => error.kind() == io::ErrorKind::WouldBlock,
-                Err(_) => false,
-            },
-        };
+        let peek = stream.peek(&mut [0u8; 1]);
+        let _ = stream.set_nonblocking(false);
+        match peek {
+            Ok(read) => read > 0,
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+        }
+    }
+
+    pub(crate) fn socket_is_alive(socket: &mut BridgeSocket) -> bool {
+        if !Self::socket_is_open(socket) {
+            return false;
+        }
+        if socket.socket.get_mut().set_nonblocking(true).is_err() {
+            return true;
+        }
+        let sent = socket.socket.send(Message::Ping(Vec::new().into()));
         let _ = socket.socket.get_mut().set_nonblocking(false);
-        alive
+        match sent {
+            Ok(()) => true,
+            Err(tungstenite::Error::Io(error)) => error.kind() == io::ErrorKind::WouldBlock,
+            Err(_) => false,
+        }
     }
 
     fn request_missing_player_identity(&self, socket: &mut BridgeSocket) {

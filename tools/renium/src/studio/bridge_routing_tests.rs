@@ -554,6 +554,23 @@ pub(crate) fn play_info(
 }
 
 #[test]
+fn the_look_whether_a_pushed_studio_is_still_there_does_not_wake_it() {
+    let bridge = fixture();
+    let studio = connect(&bridge, 0, edit_info("resting", 20));
+    let stands = || !bridge.runtime_connection_signature("resting").is_empty();
+    assert!(stands());
+    studio.set_nonblocking(true).unwrap();
+    let heard = studio.peek(&mut [0]).map_err(|error| error.kind());
+    assert_eq!(heard, Err(std::io::ErrorKind::WouldBlock));
+    drop(studio);
+    let left = (0..400).any(|_| {
+        thread::sleep(Duration::from_millis(5));
+        !stands()
+    });
+    assert!(left);
+}
+
+#[test]
 fn a_client_keeps_its_number_when_another_one_leaves() {
     let bridge = fixture();
     assert_eq!(

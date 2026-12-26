@@ -3995,6 +3995,29 @@ fn a_new_script_where_a_renamed_one_stood_keeps_its_file() {
     }
 }
 
+/// The files of a project with mounted folders are not brought into the form
+/// their scripts take.
+#[test]
+fn a_script_without_children_stays_in_the_folder_both_sides_have() {
+    let file = "Alone/init.luau";
+    let store = Path::new("src/ReplicatedStorage/__roblox_sync_settings.renium");
+    let rows = [("a", "Alone", "ModuleScript")];
+    let studio = scripts_snapshot(&rows, &[(file, "return 1")]);
+    let mut last = scripts_snapshot(&[], &[(file, "return 1")]);
+    let mut files = scripts_snapshot(&[], &[(file, "return 2")]);
+    for has_store in [true, false] {
+        if !has_store {
+            last.entries.remove(store);
+            files.entries.remove(store);
+        }
+        let (merged, conflicts) =
+            merge_snapshots(Some(&last), &files, &studio, ConflictPreference::None).unwrap();
+        assert!(conflicts.is_empty(), "{has_store}: {conflicts:?}");
+        let texts = [file, "Alone.luau"].map(|file| script_text(&merged, file));
+        assert_eq!(texts, [Some("return 2".into()), None], "{has_store}");
+    }
+}
+
 /// A store for `a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_push_it`:
 /// a Workspace with a camera and parts of a few classes, some of them
 /// namesakes, most with a UniqueId, some holding a shared payload, a

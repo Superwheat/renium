@@ -788,9 +788,17 @@ impl Video for Written {
             self.take(&coded)?;
         }
         self.write(duration)?;
-        let mut writer = self.writer.context("The recording holds no frame")?;
-        let has_sound = self.sound.is_some();
-        if let Some(sound) = self.sound {
+        let Self {
+            coder,
+            writer,
+            sound,
+            ..
+        } = *self;
+        // A graphics card takes a third of a second to close its encoder.
+        thread::spawn(move || drop(coder));
+        let mut writer = writer.context("The recording holds no frame")?;
+        let has_sound = sound.is_some();
+        if let Some(sound) = sound {
             sound.end(&mut writer)?;
         }
         writer
@@ -888,6 +896,7 @@ fn open_video(
             quality: options.quality * 0.875,
             key_frame_every: key_frame_every(options),
             audio: want_audio,
+            sound_last: options.filmed,
         };
         match MediaFile::start(temp_path, &settings) {
             Ok(video) => return Ok((Box::new(video), None)),

@@ -426,6 +426,7 @@ function BridgePluginRuntime.start(context)
 		return epoch
 	end
 	Config.collisionGroups = CollisionGroupsModule
+	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -1042,15 +1043,7 @@ function BridgePluginRuntime.start(context)
 		if scopedTerrainProof ~= nil then
 			return scopedTerrainProof
 		end
-		local started = os.clock()
-		local payload = game:GetService("SerializationService"):SerializeInstancesAsync({ game:GetService("Workspace").Terrain })
-		ConnectionModule.profileStep("Terrain proof serialization", started, { instances = 1, bytes = buffer.len(payload) })
-		started = os.clock()
-		local digest = buffer.tostring(
-			EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
-		)
-		ConnectionModule.profileStep("Terrain proof hash", started, { bytes = buffer.len(payload) })
-		return digest
+		return Config.terrainProof.capture()
 	end
 	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
 		local editor = game:GetService("ScriptEditorService")
@@ -1248,6 +1241,7 @@ function BridgePluginRuntime.start(context)
 		nativeExportGeneration = nativeExportGeneration,
 		capturePushProof = Config.studioChanges.capturePushProof,
 		finishPushProofTerrain = Config.studioChanges.finishPushProofTerrain,
+		forgetTerrainProof = Config.terrainProof.forget,
 		beginOwnTerrainClear = Config.studioChanges.beginOwnTerrainClear,
 		endOwnTerrainClear = Config.studioChanges.endOwnTerrainClear,
 		getPropertySchema = function(className: string)

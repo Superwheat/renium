@@ -169,21 +169,11 @@ fn check_locators(
     }))
 }
 
-/// Studio's own flags that Renium raises before it starts another window.
 fn instance_limit_probe(studio: &ModuleEntry) -> Result<Value> {
-    static KNOWN: PerBuild<()> = PerBuild::new();
-    let flags = crate::studio::native::patches::STUDIO_FLAGS.map(|(name, _)| name);
+    static KNOWN: PerBuild<Value> = PerBuild::new();
     KNOWN.get(&studio.path, |image| {
-        for flag in flags {
-            let name = flag.trim_start_matches("FInt");
-            anyhow::ensure!(
-                !image.text(name).is_empty(),
-                "This Studio build no longer has the flag {flag}"
-            );
-        }
-        Ok(())
-    })?;
-    Ok(json!({"flags": flags, "contract": "Studio's local flag file; no engine offsets"}))
+        super::super::probes::instance_limit(|name| !image.text(name).is_empty())
+    })
 }
 
 fn engine_probe(
