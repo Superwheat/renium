@@ -889,6 +889,15 @@ impl Control {
         self.fail(message);
     }
 
+    /// For how long Studio may wait for a change before it answers. After a wait
+    /// that failed it answers at once, or the error would outlast its cause.
+    fn studio_wait_seconds(&self) -> f64 {
+        if self.studio_wait_error.lock_recover().is_some() {
+            return 0.0;
+        }
+        self.terrain_observer.lock_recover().wait_seconds()
+    }
+
     fn clear_studio_wait_error(&self) {
         let expected = self.studio_wait_error.lock_recover().take();
         let mut status = self.status.lock_recover();
@@ -2606,12 +2615,11 @@ fn wait_for_studio_event(
         .runtime_id
         .as_deref()
         .context("Live sync context has no Studio runtime")?;
-    let wait_seconds = control.terrain_observer.lock_recover().wait_seconds();
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "start": false,
-            "waitSeconds": wait_seconds,
+            "waitSeconds": control.studio_wait_seconds(),
             "compact": true,
             "nativeTerrainRelay": true,
             "liveSyncLock": "keep",
@@ -4684,6 +4692,23 @@ mod tests {
             assert!(state.pull_ready);
             assert_eq!(state.retry_delay, waits);
             state.retry_delay = delay;
+            state.wait_paused = false;
+        }
+    }
+
+    #[test]
+    fn an_error_of_waiting_for_studio_goes_once_studio_answers() {
+        let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
+        let (send, events) = mpsc::channel();
+        let (resume, _resumed) = mpsc::sync_channel(1);
+        let mut state = StudioEventState::default();
+        let frozen = StudioEvent::Error(anyhow::anyhow!("Studio has not answered for 4 s"));
+        let answer = StudioEvent::State(json!({ "seq": 1, "dirtyServices": [] }));
+        for (event, failed, waits) in [(frozen, true, 0.), (answer, false, 25.)] {
+            send.send(event).unwrap();
+            poll_studio_event(&control, &events, &resume, &mut state).unwrap();
+            assert_eq!(control.status.lock_recover().error.is_some(), failed);
+            assert_eq!(control.studio_wait_seconds(), waits);
             state.wait_paused = false;
         }
     }
