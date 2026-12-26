@@ -2361,7 +2361,7 @@ pub(crate) struct ReconcilePushPlan {
     /// The recreated identities by service: identities repeat across stores,
     /// so an unchanged instance of another service that shares the string is
     /// not created anew.
-    pub(crate) recreated_instances: HashSet<(String, String)>,
+    pub(crate) recreated_instances: Arc<HashMap<String, HashSet<String>>>,
     pub(crate) previous_class_names: HashMap<(String, String), String>,
     pub(crate) previous_paths: HashMap<(String, String), EditorInstancePath>,
     /// The identity Studio's capture gave each instance a previous path names,
@@ -2409,7 +2409,9 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
-    /// What the preference overwrote, as an answer says it.
+    /// The conflicts the preference settled, and what it overwrote as an
+    /// answer says it.
+    pub(crate) settled: Vec<Conflict>,
     pub(crate) preferred: Option<String>,
 }
 
@@ -2471,7 +2473,7 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            if !self.recreated_instances.contains(&id) {
+            if !self.recreates(&id.0, &id.1) {
                 self.previous_paths.entry(id).or_insert(path);
             }
         }
@@ -2487,6 +2489,10 @@ impl ReconcilePushPlan {
         self.property_removals.extend(other.property_removals);
         self.extra_property_changes
             .extend(other.extra_property_changes);
+    }
+
+    pub(crate) fn recreates(&self, service: &str, settings_id: &str) -> bool {
+        (self.recreated_instances.get(service)).is_some_and(|ids| ids.contains(settings_id))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

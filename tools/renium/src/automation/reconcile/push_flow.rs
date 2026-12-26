@@ -259,6 +259,7 @@ fn reuse_verified_full_push(
 /// one, what it holds is the push's one read of the project: what others
 /// write in the meantime goes out with the next push.
 fn stage_for_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
     root: &Path,
     src_dir: &Path,
     services: &[String],
@@ -267,8 +268,20 @@ fn stage_for_push(
         let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
         return Ok((stage, None));
     }
-    let stage = ExportProjectStage::create(root, src_dir, services)?;
-    let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+    let read = || -> Result<_> {
+        let stage = ExportProjectStage::create(root, src_dir, services)?;
+        let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+        Ok((stage, project))
+    };
+    let (mut stage, mut project) = read()?;
+    if FILES_GO_FOR_A_MOMENT {
+        let scopes = ScopeSet::new(stage.publish_paths());
+        let synced = synced_files(context, bridge)?;
+        let before = synced.hashes.keys().filter(|path| scopes.contains(path));
+        if misses_a_file(root, before, &project) {
+            (stage, project) = read()?;
+        }
+    }
     Ok((stage, Some(project)))
 }
 
@@ -2565,7 +2578,7 @@ fn push_compared_project(
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
-    let (mut stage, project) = stage_for_push(&root, &src_dir, services)?;
+    let (mut stage, project) = stage_for_push((context, bridge), &root, &src_dir, services)?;
     if !keeps_studio_changes {
         stage.unkept = Mutex::new(UnkeptValues::Changed);
     }
@@ -2674,7 +2687,9 @@ fn push_compared_project(
     };
     let (stage, (mut studio, moved)) = captured?;
     let (mut moved, captured_whole) = moved.unzip();
-    let project = project?;
+    let before = (!requires_stage).then(|| studio.entries.keys());
+    let before = before.into_iter().flatten();
+    let project = seen_whole(&root, &source_paths, before, project?)?;
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });

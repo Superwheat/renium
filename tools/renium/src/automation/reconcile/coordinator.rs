@@ -148,6 +148,8 @@ fn capture_for_reconcile(
         let editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
         (stage, studio, editor)
     };
+    let (root, before) = (Path::new(&context.root), studio.entries.keys());
+    let editor = seen_whole(root, stage.publish_paths(), before, editor)?;
     let link_enforcement =
         packing_link_enforcement(Path::new(&context.root), Path::new(&context.source))?;
     if let Some(enforcement) = &link_enforcement {
@@ -2854,11 +2856,12 @@ impl Coordinator {
         });
         log_reconcile_timing("incremental settings release", phase);
         let phase = Instant::now();
-        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
-        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let services = services_for_snapshot_paths(context, &changed);
         let source = bound_context::source_dir(context)?;
-        let lost = stores_not_there(root, Path::new(&context.source), &services);
+        let folders = [root, Path::new(&context.source)];
+        let lost = stores_lost(folders, &services, |store| baseline.holds(store));
+        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
+        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
         let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
@@ -3161,7 +3164,8 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let mut current = capture_snapshot(root, scopes)?;
+    let current = capture_snapshot(root, scopes)?;
+    let mut current = seen_whole(root, scopes, previous.entries.keys(), current)?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
     let prepare = |current: &ProjectSnapshot| {

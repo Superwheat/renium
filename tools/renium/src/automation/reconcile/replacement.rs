@@ -348,10 +348,7 @@ pub(crate) fn moved_between_stores(plan: &ReconcilePushPlan) -> Option<HashSet<S
             if !plan.recreated_settings_ids.contains(id) {
                 continue;
             }
-            if plan
-                .recreated_instances
-                .contains(&(change.service.clone(), id.clone()))
-            {
+            if plan.recreates(&change.service, id) {
                 return None;
             }
             moved.insert(id.clone());

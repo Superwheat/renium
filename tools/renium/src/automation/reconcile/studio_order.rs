@@ -6,7 +6,9 @@
 use std::ops::Bound;
 
 use super::merge::{script_paths_of, scripts_document};
-use super::unlike_rows::{ids_of, store_changed, under_ids_of, with_ids, with_the_files_ids};
+use super::unlike_rows::{
+    ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids,
+};
 use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
@@ -14,7 +16,7 @@ use crate::settings::bytecode::blocks::{
     EditedStore, decode_rows_with_structure, is_block_store, is_marker, same_structure_frame,
 };
 use crate::settings::bytecode::{
-    for_each_reference, for_each_reference_mut, settings_bytecode_from_service_state,
+    encode_service_settings_binary, for_each_reference, for_each_reference_mut,
 };
 use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
@@ -55,7 +57,7 @@ pub(crate) struct Places(ahash::AHashMap<(Vec<String>, Vec<usize>), Vec<usize>>)
 
 impl Places {
     /// Gives the instance at `segments` its other place.
-    fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
+    pub(crate) fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
         if !self.0.is_empty()
             && let Some(place) = (self.0).get(&(segments.to_vec(), ordinals.clone()))
         {
@@ -898,12 +900,16 @@ pub(crate) fn stage_by_contents(
     let Some(store) = read_file_if_present(&staged)?.filter(|_| !last.knows(path)) else {
         return Ok(false);
     };
-    let studio = encode_settings_bytecode(&settings_bytecode_from_service_state(studio)?)?;
-    let Some(told) = under_ids_of(&store, &studio)? else {
+    let studio = encode_service_settings_binary(studio)?;
+    let Some(ids) = ids_under(&store, &studio)? else {
         return Ok(false);
     };
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
-    let order = in_studios_order(&*read(&store)?, &*read(&told)?);
+    let mut told = Arc::unwrap_or_clone(read(&studio)?);
+    for (instance, id) in told.instances.iter_mut().zip(ids) {
+        instance.settings_id = id;
+    }
+    let order = in_studios_order(&*read(&store)?, &told);
     let Some(order) = order.filter(|order| order.apart.namesakes) else {
         return Ok(false);
     };

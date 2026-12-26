@@ -6415,54 +6415,67 @@ mod publication_tests {
             instances[3].attributes.insert("Value".into(), json!(value));
             settings_document(instances)
         };
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let project = fixture.root.join("renium.project.jsonc");
-        let _selection = crate::app::context::select_automation_for_thread(None, project, None);
-        fs::remove_file(fixture.root.join(SOURCE))?;
-        let folder = Path::new("src/ReplicatedStorage");
-        let source = fixture.root.join(folder);
-        let [synced, moved, second] =
-            ["Old/Main/init.luau", "New/Main.luau", "New/Main"].map(|path| source.join(path));
-        fs::create_dir_all(fixture.root.join("instances"))?;
-        document("Old", 0).write_file(&fixture.root.join(&store))?;
-        crate::system::files::atomic_write_file(&synced, b"return 1")?;
-        let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
-        let scopes = [store.clone(), folder.into()];
-        SyncedFiles {
-            path: state.clone(),
-            ..Default::default()
+        for removed in [false, true] {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let project = fixture.root.join("renium.project.jsonc");
+            let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+            fs::remove_file(fixture.root.join(SOURCE))?;
+            let folder = Path::new("src/ReplicatedStorage");
+            let source = fixture.root.join(folder);
+            let [synced, moved, second] =
+                ["Old/Main/init.luau", "New/Main.luau", "New/Main"].map(|path| source.join(path));
+            fs::create_dir_all(fixture.root.join("instances"))?;
+            document("Old", 0).write_file(&fixture.root.join(&store))?;
+            crate::system::files::atomic_write_file(&synced, b"return 1")?;
+            let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+            let scopes = [store.clone(), folder.into()];
+            SyncedFiles {
+                path: state.clone(),
+                ..Default::default()
+            }
+            .remember(
+                &scopes,
+                &[],
+                &collect_publish_hashes(&fixture.root, &scopes)?,
+                SettledFiles::new(),
+            )?;
+            document("New", 0).write_file(&fixture.root.join(&store))?;
+            fs::remove_dir_all(source.join("Old"))?;
+            crate::system::files::atomic_write_file(&moved, b"return 2")?;
+            let mut stage = ExportProjectStage::create(
+                &fixture.root,
+                Path::new("src"),
+                &["ReplicatedStorage".into()],
+            )?;
+            let mut studio = document("Old", 1);
+            if removed {
+                studio.instances.truncate(1);
+            } else {
+                let script = stage.project_root.join(folder).join("Old/Main/init.luau");
+                crate::system::files::atomic_write_file(&script, b"return 1")?;
+            }
+            studio.write_file(&stage.project_root.join(&store))?;
+            stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
+            let published = stage.publish(&fixture.root, false)?;
+            assert_eq!(fs::read(&moved)?, b"return 2");
+            assert!(!second.exists() && !source.join("Old").exists());
+            assert!(
+                !published
+                    .preserved
+                    .iter()
+                    .any(|path| path.ends_with("New/Main/init.luau"))
+            );
+            let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
+            assert_eq!(files.instances[1].name, "New");
+            if removed {
+                let script = folder.join("New/Main.luau");
+                assert_eq!(published.conflicts, [store.clone(), script]);
+            } else {
+                assert!(published.conflicts.is_empty(), "{:?}", published.conflicts);
+                assert_eq!(files.instances[3].attributes["Value"], json!(1));
+            }
         }
-        .remember(
-            &scopes,
-            &[],
-            &collect_publish_hashes(&fixture.root, &scopes)?,
-            SettledFiles::new(),
-        )?;
-        document("New", 0).write_file(&fixture.root.join(&store))?;
-        fs::remove_dir_all(source.join("Old"))?;
-        crate::system::files::atomic_write_file(&moved, b"return 2")?;
-        let mut stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )?;
-        document("Old", 1).write_file(&stage.project_root.join(&store))?;
-        let studio = stage.project_root.join(folder).join("Old/Main/init.luau");
-        crate::system::files::atomic_write_file(&studio, b"return 1")?;
-        stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
-        let published = stage.publish(&fixture.root, false)?;
-        assert_eq!(fs::read(&moved)?, b"return 2");
-        assert!(!second.exists() && !source.join("Old").exists());
-        assert!(
-            !published
-                .preserved
-                .iter()
-                .any(|path| path.ends_with("New/Main/init.luau"))
-        );
-        let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
-        assert_eq!(files.instances[1].name, "New");
-        assert_eq!(files.instances[3].attributes["Value"], json!(1));
         Ok(())
     }
 

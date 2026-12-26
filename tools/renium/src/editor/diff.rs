@@ -434,7 +434,8 @@ fn append_editor_target_instance_upserts_with_paths(
     filter: &EditorPropertyFilter,
     paths_by_index: &[Option<EditorInstancePath>],
 ) {
-    let (target_indices, mut selected_indices) = editor_target_indices(document, service, filter);
+    let (target_indices, mut selected_indices) =
+        editor_target_indices(document, service, filter, &[]);
     let sibling_counts = expand_ambiguous_editor_siblings(document, &mut selected_indices);
     append_editor_target_instance_upserts_for_indices(
         changes,
@@ -451,10 +452,12 @@ pub(crate) fn editor_target_indices(
     document: &SettingsBytecode,
     service: &str,
     filter: &EditorPropertyFilter,
+    untold: &[bool],
 ) -> (HashSet<usize>, HashSet<usize>) {
     let target_indices = (document.instances.par_iter().enumerate())
-        .filter(|(_, instance)| {
-            filter.includes_instance_in(service, &instance.settings_id)
+        .filter(|(index, instance)| {
+            !untold.get(*index).is_some_and(|untold| *untold)
+                && filter.includes_instance_in(service, &instance.settings_id)
                 && instance.class_name != "PackageLink"
         })
         .map(|(index, _)| index)
@@ -585,6 +588,20 @@ struct EditorPropertyPaths<'a> {
     paths_by_index: &'a [Option<EditorInstancePath>],
     settings_ids_by_index: &'a EditorReferenceIds<'a>,
     scope: EditorPropertyScope<'a>,
+    created: Option<CreatedRows<'a>>,
+}
+
+/// New instances of a service, and whether they alone get rows for their
+/// values or all others.
+#[derive(Clone, Copy)]
+pub(crate) struct CreatedRows<'a> {
+    pub(crate) ids: &'a HashSet<String>,
+    pub(crate) alone: bool,
+}
+
+/// Whether the values of `instance` are asked for.
+fn asks_values_of(created: Option<CreatedRows<'_>>, instance: &SettingsBytecodeInstance) -> bool {
+    created.is_none_or(|created| created.ids.contains(&instance.settings_id) == created.alone)
 }
 
 #[derive(Clone, Copy)]
@@ -617,6 +634,7 @@ fn append_editor_property_changes_with_paths(
         let path_info = paths.paths_by_index.get(index)?.as_ref()?;
         if instance.class_name == "PackageLink"
             || !filter.includes_instance_in(service, &instance.settings_id)
+            || !asks_values_of(paths.created, instance)
         {
             return None;
         }
@@ -768,12 +786,65 @@ pub(crate) struct EditorTargetChangeOptions<'a, 'db> {
     pub(crate) database: &'db ReflectionDatabase<'db>,
     /// The project's other stores, for the paths of references into them.
     pub(crate) outside_references: Option<&'a OutsideReferencePaths<'a>>,
+    pub(crate) created: Option<CreatedRows<'a>>,
+    /// Which instances get no upsert, by their index.
+    pub(crate) untold: &'a [bool],
 }
 
-// A full native import needs paths only for retained fields, inline sources and
-// serializer exceptions. Decide that before allocating every descendant's path.
-// Additive/partial imports keep the full-path route: their ordinary fields still
-// depend on exact root membership. Final emission below remains authoritative.
+/// The instances below the topmost new ones of `created`, where all that
+/// stands below such a one is new.
+pub(crate) fn below_new_roots(document: &SettingsBytecode, created: &HashSet<String>) -> Vec<bool> {
+    let rows = &document.instances;
+    let is_new = (rows.par_iter())
+        .map(|row| created.contains(&row.settings_id))
+        .collect::<Vec<_>>();
+    let children = crate::settings::tree::settings_children_by_parent(document);
+    let mut below = vec![false; rows.len()];
+    let mut tree = Vec::new();
+    for (root, row) in rows.iter().enumerate() {
+        if !is_new[root] || row.parent_index.is_none_or(|above| is_new[above]) {
+            continue;
+        }
+        tree.clear();
+        crate::bytecode::edit::collect_settings_subtree_preorder(&children, root, &mut tree);
+        if (tree.iter()).all(|&row| is_new[row] || rows[row].class_name == "PackageLink") {
+            for &row in &tree[1..] {
+                below[row] = true;
+            }
+        }
+    }
+    below
+}
+
+/// Whether each instance stands in one of the new roots `import` brings.
+fn brought_by_import(
+    document: &SettingsBytecode,
+    service: &str,
+    import: &EditorBinaryImport,
+) -> Vec<bool> {
+    let roots = (import.groups.iter())
+        .filter(|group| group.additive && group.service == service)
+        .flat_map(|group| &group.root_settings_ids)
+        .collect::<HashSet<_>>();
+    let children = crate::settings::tree::settings_children_by_parent(document);
+    let mut brought = vec![false; document.instances.len()];
+    let mut below = Vec::new();
+    for (index, instance) in document.instances.iter().enumerate() {
+        if roots.contains(&instance.settings_id) {
+            crate::bytecode::edit::collect_settings_subtree_preorder(&children, index, &mut below);
+        }
+    }
+    for index in below {
+        brought[index] = true;
+    }
+    brought
+}
+
+// A native import needs paths only for retained fields, inline sources, new
+// instances it does not bring and serializer exceptions. Decide that before
+// allocating every descendant's path. Other additive/partial imports keep the
+// full-path route: their ordinary fields still depend on exact root membership.
+// Final emission below remains authoritative.
 fn native_target_path_indices(
     document: &SettingsBytecode,
     service: &str,
@@ -790,11 +861,16 @@ fn native_target_path_indices(
     }
     let import = match options.property_scope {
         EditorPropertyScope::RetainedContainers => None,
-        EditorPropertyScope::Imported(Some(import)) if import.imports_service(service) => {
+        EditorPropertyScope::Imported(Some(import))
+            if import.imports_service(service) || options.created.is_some() =>
+        {
             Some(import)
         }
         _ => return None,
     };
+    let brought = import
+        .filter(|import| !import.imports_service(service))
+        .map(|import| brought_by_import(document, service, import));
     let mut indices = HashSet::new();
     let Some(root) = editor_service_root_index(document, service) else {
         return Some(indices);
@@ -812,6 +888,17 @@ fn native_target_path_indices(
         if !filter.includes_instance_in(service, &instance.settings_id) {
             continue;
         }
+        if brought.as_ref().is_some_and(|brought| !brought[index]) {
+            indices.insert(index);
+            for value in instance
+                .properties
+                .values()
+                .chain(instance.attributes.values())
+            {
+                collect_editor_reference_indices(value, ids, &mut indices);
+            }
+            continue;
+        }
         if options.upsert_instances
             && is_lua_source_class(&instance.class_name)
             && instance
@@ -821,6 +908,9 @@ fn native_target_path_indices(
                 .is_some_and(|source| source != EXTERNAL_SOURCE_MARKER)
         {
             indices.insert(index);
+        }
+        if !asks_values_of(options.created, instance) {
+            continue;
         }
         let retained_container = index == root && instance.name == service
             || instance.parent_index == Some(root)
@@ -883,7 +973,7 @@ pub(crate) fn append_editor_target_changes(
         native_target_path_indices(document, service, filter, &options, &settings_ids_by_index);
     if filter.has_target_ids() && native_indices.is_none() {
         let (target_indices, mut selected_indices) =
-            editor_target_indices(document, service, filter);
+            editor_target_indices(document, service, filter, options.untold);
         let upsert_descriptors = options.upsert_instances
             && !matches!(
                 options.property_scope,
@@ -901,6 +991,9 @@ pub(crate) fn append_editor_target_changes(
             path_indices.extend(target_indices.iter().copied());
             for index in &target_indices {
                 let instance = &document.instances[*index];
+                if !asks_values_of(options.created, instance) {
+                    continue;
+                }
                 for value in instance
                     .properties
                     .values()
@@ -953,6 +1046,7 @@ pub(crate) fn append_editor_target_changes(
                     paths_by_index: &paths_by_index,
                     settings_ids_by_index: &settings_ids_by_index,
                     scope: options.property_scope,
+                    created: options.created,
                 },
             );
         }
@@ -1005,6 +1099,7 @@ pub(crate) fn append_editor_target_changes(
                 paths_by_index: &paths_by_index,
                 settings_ids_by_index: &settings_ids_by_index,
                 scope: options.property_scope,
+                created: options.created,
             },
         );
     }
@@ -1070,6 +1165,7 @@ pub(crate) fn append_editor_property_changes(
             paths_by_index: &paths_by_index,
             settings_ids_by_index: &settings_ids_by_index,
             scope: EditorPropertyScope::All,
+            created: None,
         },
     );
 }
@@ -1125,6 +1221,7 @@ mod native_property_tests {
                     paths_by_index: &paths,
                     settings_ids_by_index: &editor_settings_ids(document, service, None),
                     scope: options.property_scope,
+                    created: options.created,
                 },
             );
         }
@@ -1276,7 +1373,7 @@ mod native_property_tests {
                     path_segments: vec!["Workspace".into(), "Same".into()],
                     path_ordinals: vec![1, 2],
                 }],
-                root_settings_ids: Vec::new(),
+                root_settings_ids: vec!["id-3".into()],
                 instance_identities: None,
                 viewport_camera: None,
                 retained_roots: vec![EditorBinaryRetainedRoot {
@@ -1312,6 +1409,9 @@ mod native_property_tests {
         let import = target_first_import(false);
         let additive = target_first_import(true);
         let schema = PropertySchemaMap::new();
+        // One root the import brings with what is in it, one it does not.
+        let ids = ["id-3", "id-4", "id-8", "id-17"].map(String::from).into();
+        let created = [false, true].map(|alone| CreatedRows { ids: &ids, alone });
         for scope in [
             EditorPropertyScope::All,
             EditorPropertyScope::RetainedContainers,
@@ -1338,7 +1438,12 @@ mod native_property_tests {
                 },
             ] {
                 for upsert_instances in [false, true] {
-                    for properties in [false, true] {
+                    for (properties, created) in [
+                        (false, None),
+                        (true, None),
+                        (true, Some(created[0])),
+                        (true, Some(created[1])),
+                    ] {
                         let options = EditorTargetChangeOptions {
                             upsert_instances,
                             properties,
@@ -1346,6 +1451,8 @@ mod native_property_tests {
                             property_schema_by_class: &schema,
                             database: rbx_reflection_database::get().unwrap(),
                             outside_references: None,
+                            created,
+                            untold: &[],
                         };
                         let expected =
                             full_path_collection(&document, "Workspace", &filter, &options);
@@ -1463,6 +1570,8 @@ mod native_property_tests {
                     property_schema_by_class: &HashMap::new(),
                     database: rbx_reflection_database::get().unwrap(),
                     outside_references: None,
+                    created: None,
+                    untold: &[],
                 },
             );
             changes

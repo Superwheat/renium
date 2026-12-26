@@ -247,14 +247,16 @@ pub(crate) fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> 
     if copy == base {
         return Ok(Some(copy.to_vec()));
     }
-    let ids = match ids_told_alone(base, copy)? {
-        Some(ids) => ids,
-        None => match match_block_stores_compact(base, copy)? {
-            Some((ids, _)) => ids,
-            None => return Ok(None),
-        },
-    };
-    with_ids(copy, &ids).map(Some)
+    let ids = ids_under(base, copy)?;
+    ids.map(|ids| with_ids(copy, &ids)).transpose()
+}
+
+/// Those ids, by the rows of `copy`.
+pub(super) fn ids_under(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
+    Ok(match ids_told_alone(base, copy)? {
+        Some(ids) => Some(ids),
+        None => match_block_stores_compact(base, copy)?.map(|(ids, _)| ids),
+    })
 }
 
 /// Those ids, where an id, a UniqueId or its place under its parent tells
