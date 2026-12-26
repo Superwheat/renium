@@ -93,57 +93,33 @@ void TakesItsRealTimeWhereThatMatters() {
     CHECK(test.memory.facts == kFact);
 }
 
-void AnotherTestGoesOnFromTheDateOfTheLast() {
+void WaitsForTheRealDateBetweenTests() {
     Test test;
     test.wants[1] = kWaits;
-    for (int i = 0; i < 199; ++i) test.frame(20'000, {1});
-    const auto date = test.now + test.memory.wall;
-    CHECK(test.memory.wall > kSecond * 3 / 2);
-    test.now += kSecond * 3 / 2;
-    TestBegins(test.memory, false, test.now);
-    test.frame(0, {5});
-    CHECK(test.memory.wall > 0 && test.now + test.memory.wall == date && !test.memory.skipping);
-    test.now += 2 * kSecond;
-    TestBegins(test.memory, false, test.now);
-    test.frame(0, {6});
-    CHECK(test.memory.wall == 0 && test.memory.skipped > 0);
-    test.wants[6] = kWaits;
-    for (int i = 0; i < 9; ++i) test.frame(20'000, {6});
-    CHECK(test.memory.wall > 0 && test.memory.wall < test.memory.skipped);
-}
-
-void LeavesTheDateOfATestAlone() {
-    Test test;
-    test.wants[1] = kWaits;
-    for (int i = 0; i < 999; ++i) test.frame(20'000, {1});
-    const std::int64_t ahead = test.memory.wall;
-    CHECK(ahead > 10 * kSecond);
+    for (int i = 0; i < 499; ++i) test.frame(20'000, {1});
+    const std::int64_t ahead = test.memory.wall, end = test.now;
+    CHECK(ahead > 5 * kSecond);
     // A long frame and a player who joins after it are no other test.
-    test.now += 2 * kSecond;
+    test.now += kSecond / 2;
     Rests(test.memory, test.now, kSecond);
     test.frame(4 * kSecond, {1});
     test.frame(0, {1, 2});
-    CHECK(test.memory.wall >= ahead && !test.memory.rested);
-    // Outside of a test the date is the real one, and in the next one it is not
-    // before the end of the last.
-    test.now += 6 * kSecond;
-    const std::int64_t before = test.memory.wall;
+    CHECK(test.memory.wall >= ahead);
+    for (const auto passed : {kSecond * 5 / 4, 2 * kSecond, 3 * kSecond}) {
+        test.now = test.memory.seen + passed;
+        const std::int64_t date = test.memory.seen + (test.memory.rests ? test.memory.ahead : test.memory.wall.load());
+        Rests(test.memory, test.now, kSecond);
+        CHECK(test.now + test.memory.wall == date);
+    }
+    // The next test takes the date as it is, and from there on it is that of its clock.
+    const std::int64_t begun = test.memory.wall, skipped = test.memory.skipped;
+    test.wants[5] = kWaits;
+    test.now += 3 * kSecond;
+    for (int i = 0; i < 99; ++i) test.frame(20'000, {5});
+    CHECK(test.now > end && test.memory.wall - begun == test.memory.skipped - skipped);
+    test.now += 60 * kSecond;
     Rests(test.memory, test.now, kSecond);
-    CHECK(test.memory.wall == 0 && test.memory.rested == before);
-    TestBegins(test.memory, false, test.now);
-    CHECK(test.memory.wall == before - 6 * kSecond && !test.memory.rested);
-    // Had the last one only stood still, it goes on as it was.
-    test.now += 6 * kSecond;
-    Rests(test.memory, test.now, kSecond);
-    test.frame(20'000, {1});
-    CHECK(test.memory.wall >= before - 6 * kSecond && !test.memory.rested);
-    // One that began with the real date keeps it.
-    test.now += 6 * kSecond;
-    Rests(test.memory, test.now, kSecond);
-    test.frame(0, {4});
-    CHECK(test.memory.wall == 0 && test.memory.rested > 0);
-    TestBegins(test.memory, true, test.now);
-    CHECK(test.memory.wall == 0 && !test.memory.rested);
+    CHECK(test.memory.wall == 0 && test.memory.skipped > 0);
 }
 
 void GoesOnWithoutAPlayerWhoLeft() {
@@ -187,6 +163,7 @@ struct System {
     double (*clock)();
     std::int64_t (*gameTime)();
     std::int64_t (*serverTime)();
+    std::int64_t (*firstServerTime)();
     std::int64_t (*packetTime)();
     std::int64_t (*studioTime)();
     bool (*date)(std::tm&, std::int64_t);
@@ -230,7 +207,7 @@ void MovesTheClocksOfAProcess(const System& system) {
     for (std::size_t i = 0; i < 6; ++i) waited += takes(system.waits[i % system.waits.size()], 0.9);
     std::printf("5.4 s of a test in %.2f s, %d long frames, %u skips\n", waited, longFrames.load(), shared->skips.load());
     CHECK(waited < 3);
-    for (const auto followed : {system.gameTime, system.serverTime, system.packetTime}) CHECK(followed() - system.studioTime() >= 2);
+    for (const auto followed : {system.gameTime, system.serverTime, system.firstServerTime, system.packetTime}) CHECK(followed() - system.studioTime() >= 2);
     tell(Ask::Wants, 2, wants[2] = kRealTime);
     CHECK(takes(system.waits[0], 0.1) > 0.09);
     ends = true;
@@ -241,8 +218,7 @@ void MovesTheClocksOfAProcess(const System& system) {
 void TestThePace(const System& system) {
     SkipsOnlyWhatIsLeftOfAFrame();
     TakesItsRealTimeWhereThatMatters();
-    AnotherTestGoesOnFromTheDateOfTheLast();
-    LeavesTheDateOfATestAlone();
+    WaitsForTheRealDateBetweenTests();
     GoesOnWithoutAPlayerWhoLeft();
     TellsMeasuringFromRequests();
     MovesTheClocksOfAProcess(system);

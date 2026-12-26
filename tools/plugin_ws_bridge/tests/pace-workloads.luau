@@ -94,7 +94,7 @@ local function world(helper: boolean, players: number, scripts)
 	local function date(format, number)
 		if format ~= "!*t" or not number or number < FIRST then
 			return "00"
-		elseif not helper then
+		elseif not (helper or self.helper) then
 			return nil
 		end
 		local rest = number - FIRST
@@ -287,19 +287,34 @@ do
 	assert(test.run(1) > 0.98, "a sound that a chunk waits for")
 end
 
--- The helper gives a test its date before the game reads one, and the time
--- between two tests the real one.
-for _, scripts in { {}, false } do
-	local test = world(true, 1, scripts or nil)
-	test.Pace.create()
-	local begins, learns = table.find(test.asked, 6), table.find(test.asked, 4)
-	assert(learns and if scripts then begins and begins < learns else not begins, "the server tells that a test begins, and first")
-end
+-- Between two tests the date waits for the real one, and where the helper came
+-- after the game had read the real date, that one stays.
 do
 	local test = world(true, 1)
-	test.Pace.watchRests()
-	test.run(11)
-	equal(table.concat(test.asked, " "), "7 7", "what is asked between two tests")
+	local isTestRunning = false
+	test.Pace.watchRests(function()
+		return isTestRunning
+	end)
+	local function asked(seconds)
+		table.clear(test.asked)
+		test.run(seconds)
+		return table.find(test.asked, 6) ~= nil
+	end
+	equal(asked(1), false, "a date that is the real one is left alone")
+	test.skipped = 5
+	equal(asked(1), true, "a date that is ahead waits for the real one")
+	isTestRunning = true
+	equal(asked(1), false, "a test that runs keeps its date")
+end
+for _, case in { { scripts = {}, late = true }, { scripts = {} }, { late = true } } do
+	local test = world(not case.late, 1, case.scripts)
+	test.Pace.create()
+	test.run(0.5)
+	test.helper = true
+	test.run(0.5)
+	local keeps, learns = table.find(test.asked, 7), table.find(test.asked, 4)
+	equal(keeps ~= nil, (case.scripts and case.late) == true, "a server that began without the helper keeps its date")
+	assert(learns and (keeps or 0) < learns, "the date is right before the game's functions are shown")
 end
 
 for _, case in { { helper = false, players = 1 }, { helper = true, players = 2 } } do

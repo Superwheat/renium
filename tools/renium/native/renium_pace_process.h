@@ -2,6 +2,7 @@
 // What the clock of a test needs in each of its processes, alike on every
 // system. The file that includes this has included the system's sockets, and
 // gives it the real clock in `Now` and what ends a wait in `Skipped`.
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
@@ -119,6 +120,9 @@ const char* NamedBy(const char* lea) {
 }
 #endif
 
+// `GetServerTimeNow` reads the date at another place when it is first asked.
+constexpr std::ptrdiff_t kSameFunction = 0x200;
+
 // A server dates packets for its clients, by which `GetServerTimeNow` goes
 // there, and no script can make it do so to learn from. It reads the date
 // through the function that `GetServerTimeNow` uses, in the files that log
@@ -146,14 +150,16 @@ bool DatesPackets(const void* call) {
 std::int64_t WallAhead(const Caller& caller) {
     const auto wall = shared->wall.load(std::memory_order_acquire);
     const auto count = knownCount.load(std::memory_order_acquire);
-    bool likeServerTime = false;
+    bool likeServerTime = false, inServerTime = false;
     for (const auto* one = known; one < known + count; ++one) {
         if (one->caller == caller) return one->moves ? wall : 0;
-        likeServerTime |= one->by == Learns::ServerTime && one->caller.frames[0] == caller.frames[0];
+        if (one->by != Learns::ServerTime || one->caller.frames[0] != caller.frames[0]) continue;
+        likeServerTime = true;
+        inServerTime |= std::abs(static_cast<const char*>(one->caller.frames[1]) - static_cast<const char*>(caller.frames[1])) < kSameFunction;
     }
     const bool taught = learns != Learns::Nothing;
     if (count == std::size(known) || !(taught || likeServerTime)) return 0;
-    const bool moves = taught || DatesPackets(caller.frames[1]);
+    const bool moves = taught || inServerTime || DatesPackets(caller.frames[1]);
     const std::lock_guard lock(learning);
     if (knownCount.load() == count) {
         known[count] = {caller, learns, moves};
@@ -252,8 +258,9 @@ bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
         break;
     case Ask::Learn: learns = question.argument ? Learns::ServerTime : Learns::Dates; break;
     case Ask::LearnEnd: learns = Learns::Nothing; break;
-    case Ask::TestBegins: TestBegins(*shared, question.argument, Now()); break;
     case Ask::Rests: Rests(*shared, Now(), second); break;
+    // The game has read the real date before this helper came.
+    case Ask::KeepsDate: shared->wall = 0; break;
     case Ask::Count: break;
     }
     Answer(*shared, *date, second);

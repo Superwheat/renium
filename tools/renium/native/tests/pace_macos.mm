@@ -13,7 +13,14 @@ __attribute__((noinline)) std::int64_t StudioTime() { return std::max<std::int64
 
 // The way of a server's time and of the packets that carry it.
 __attribute__((noinline)) std::int64_t Wall() { return Seconds() + 5; }
-__attribute__((noinline)) std::int64_t ServerTime() { return Wall() - 4; }
+__attribute__((noinline)) std::int64_t TimeOfServer(bool first) {
+    static std::atomic<int> firsts{0};
+    if (!first) return std::max<std::int64_t>(Wall(), 9) - 4;
+    ++firsts;
+    return Wall() - 4;
+}
+std::int64_t ServerTime() { return TimeOfServer(false); }
+std::int64_t FirstServerTime() { return TimeOfServer(true); }
 __attribute__((noinline)) std::int64_t PacketTime() {
     if (second < 0) std::puts("[Test] The negotiated peer clock could not open its channel");
     return Wall() - 3;
@@ -64,7 +71,7 @@ int main() {
     if (problem) std::fprintf(stderr, "%s\n", problem);
     CHECK(!problem);
     TestThePace({
-        &Clock, &GameTime, &ServerTime, &PacketTime, &StudioTime,
+        &Clock, &GameTime, &ServerTime, &FirstServerTime, &PacketTime, &StudioTime,
         [](std::tm& date, std::int64_t asked) { const time_t time = asked; return gmtime_r(&time, &date) != nullptr; },
         {&WaitForAddress, &WaitForCondition, &WaitTillDate, &WaitForNotice, &SleepSpec,
             [](double seconds) { std::this_thread::sleep_for(std::chrono::duration<double>(seconds)); }},

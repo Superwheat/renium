@@ -457,7 +457,6 @@ function BridgePluginRuntime.start(context)
 	end
 	if RunService:IsEdit() then
 		Config.studioChanges.watchChanges()
-		BridgePace.watchRests()
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
@@ -509,6 +508,9 @@ function BridgePluginRuntime.start(context)
 			return Config.looks.closed(screen, window)
 		end,
 	})
+	if RunService:IsEdit() then
+		BridgePace.watchRests(RuntimeApi.isPlayModeRunning)
+	end
 	Config.units = requireChildModule("BridgeUnits")
 	local motion = requireChildModule("BridgeMotion").create({
 		followed = Config.units.followed,
