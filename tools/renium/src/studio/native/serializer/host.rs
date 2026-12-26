@@ -505,9 +505,11 @@ impl Desk {
                 said(&(self.batch(id)?).register_history_token(pid, &title, &token, terrain)?)
             }
             _ => {
-                let (id, (fields, timeout)) =
-                    wire::decode::<(u32, (Vec<NativeField>, Duration))>(arguments)?;
-                let values = self.batch(id)?.run_fields(&fields, timeout)?.into_iter();
+                let (id, (fields, recording, timeout)) =
+                    wire::decode::<(u32, (Vec<NativeField>, Option<&str>, Duration))>(arguments)?;
+                let values = (self.batch(id)?)
+                    .run_fields(&fields, recording, timeout)?
+                    .into_iter();
                 let values = values.map(|value| value.map_err(|error| Problem::from(&error)));
                 said(&values.collect::<Vec<_>>())
             }

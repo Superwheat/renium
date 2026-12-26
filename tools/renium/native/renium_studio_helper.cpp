@@ -1522,6 +1522,13 @@ struct PropertyManyEngine
         task->stage = "setter"; task->entry = binding.setter;
         return SetPropertyText(binding.setter, binding.descriptor, target, text);
     }
+    std::shared_ptr<std::vector<renium_property_many::Held>> SetsBack(const std::string& recording) const {
+        auto fields = std::make_shared<std::vector<renium_property_many::Held>>();
+        renium_history::KeepUndo(model, recording, [fields] {
+            renium_property_many::SetBack(*fields, PropertyText, SetPropertyText);
+        });
+        return fields;
+    }
 };
 
 static void ReadPropertyCore(PropertyReadTask* task)

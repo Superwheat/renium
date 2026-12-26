@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <list>
 #include <map>
@@ -98,8 +99,9 @@ struct Registration {
     void* history;
     std::uintptr_t model;
     std::shared_ptr<WeakOwner> modelOwner;
-    // A successful native Terrain write supplies its exact restoration here.
-    std::function<void()> rollbackTerrain;
+    // What Renium wrote itself is no part of the recording, so a cancelled one
+    // sets it back through these, the last first.
+    std::vector<std::function<void()>> undo;
     std::function<void()> checkTerrain;
     bool terrainWritten = false;
     std::shared_ptr<void> preparedTerrain;
@@ -230,6 +232,18 @@ static void* HistoryForModel(std::uintptr_t model) {
     return nullptr;
 }
 
+static void KeepUndo(std::uintptr_t model, const std::string& token, std::function<void()> undo) {
+    std::lock_guard lock(registrationsMutex);
+    auto found = registrations.find(token);
+    if (found == registrations.end()) {
+        const auto known = modelHistories.find(model);
+        if (token.rfind(kSyntheticPrefix, 0) != 0 || known == modelHistories.end() || !known->second.modelOwner->Alive()) return;
+        found = registrations.emplace(token,
+            Registration{known->second.history, model, known->second.modelOwner, {}, {}, false, {}}).first;
+    }
+    if (found->second.model == model) found->second.undo.push_back(std::move(undo));
+}
+
 struct SuppressionGuard {
     void* history;
     explicit SuppressionGuard(void* value) : history(value) { SuppressEnter(history); }
@@ -343,16 +357,15 @@ extern "C" RENIUM_HISTORY_EXPORT void ReniumHistoryFinish(void* history, std::st
             registrations.erase(token);
         }
     } erase{token, registration.has_value()};
-    if (synthetic) {
-        if (registration && operation == 0 && registration->rollbackTerrain) {
-            SuppressionGuard suppress(history);
-            registration->rollbackTerrain();
-        }
-        return;
+    if (!synthetic) originalFinish(history, engineToken, operation, options);
+    if (!registration || operation != 0) return;
+    SuppressionGuard suppress(history);
+    std::exception_ptr failed;
+    for (auto undo = registration->undo.rbegin(); undo != registration->undo.rend(); ++undo) {
+        try { (*undo)(); }
+        catch (...) { if (!failed) failed = std::current_exception(); }
     }
-    originalFinish(history, engineToken, operation, options);
-    if (registration && operation == 0 && registration->rollbackTerrain)
-        registration->rollbackTerrain();
+    if (failed) std::rethrow_exception(failed);
 }
 
 template<class Read>
