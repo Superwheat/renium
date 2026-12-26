@@ -200,7 +200,6 @@ struct Row {
 struct NewFile {
     path: PathBuf,
     at: Place,
-    bytes: Vec<u8>,
 }
 
 struct Store {
@@ -829,18 +828,24 @@ fn same_ends(left: &[String], right: &[String]) -> (usize, usize) {
 struct Paired<'a> {
     scripts: &'a [Script],
     files: &'a [NewFile],
+    /// Read only where a script is gone, as nothing else is compared.
+    texts: Vec<Vec<u8>>,
     file_of: Vec<Option<usize>>,
     taken: Vec<bool>,
 }
 
 impl<'a> Paired<'a> {
-    fn new(scripts: &'a [Script], files: &'a [NewFile]) -> Self {
-        Self {
+    fn new(scripts: &'a [Script], files: &'a [NewFile]) -> Result<Self> {
+        let compared = files.par_iter().filter(|_| !scripts.is_empty());
+        Ok(Self {
             scripts,
             files,
+            texts: compared
+                .map(|file| fs::read(&file.path))
+                .collect::<io::Result<_>>()?,
             file_of: vec![None; scripts.len()],
             taken: vec![false; files.len()],
-        }
+        })
     }
 
     fn pair(&mut self, script: usize, file: usize) {
@@ -882,8 +887,8 @@ impl<'a> Paired<'a> {
 
     fn by_same_text(&mut self) {
         let mut by_digest = HashMap::<String, Vec<usize>>::new();
-        for (file, new) in self.files.iter().enumerate() {
-            for digest in digests_of(&new.path, &new.bytes) {
+        for (file, (new, text)) in self.files.iter().zip(&self.texts).enumerate() {
+            for digest in digests_of(&new.path, text) {
                 by_digest.entry(digest).or_default().push(file);
             }
         }
@@ -922,7 +927,7 @@ impl<'a> Paired<'a> {
     fn by_like_text(&mut self, texts: &[Option<String>]) {
         let (scripts, files) = self.left();
         let new = (files.iter())
-            .map(|file| String::from_utf8_lossy(&self.files[*file].bytes))
+            .map(|file| String::from_utf8_lossy(&self.texts[*file]))
             .collect::<Vec<_>>();
         let new = new.iter().map(|text| line_counts(text));
         let new = new.collect::<Vec<_>>();
@@ -1234,7 +1239,6 @@ impl Stores<'_> {
                 new.push(NewFile {
                     path: path.clone(),
                     at,
-                    bytes: fs::read(path)?,
                 });
             } else {
                 places.insert(place_key(&at), path);
@@ -1419,7 +1423,7 @@ impl Stores<'_> {
         files: &'a [NewFile],
         bridge: Option<&BridgeServer>,
     ) -> Result<Paired<'a>> {
-        let mut paired = Paired::new(scripts, files);
+        let mut paired = Paired::new(scripts, files)?;
         paired.by_same_text();
         paired.by_folder();
         let (left, new) = paired.left();

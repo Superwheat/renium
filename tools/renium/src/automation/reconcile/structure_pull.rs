@@ -1295,16 +1295,13 @@ pub(super) fn restructured_stores(
         let classes = (plans.iter())
             .flat_map(|(.., plan)| plan.classes_alone())
             .collect::<BTreeSet<_>>();
-        let state = bridge.call_for_runtime_with_timeout(
-            "getStudioChangeState",
+        let state = studio_change_state(
+            bridge,
+            runtime,
             json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
                 "propertySchemaClasses": (!classes.is_empty()).then_some(&classes),
                 "copies": (!copies.is_empty()).then_some(&copies)}),
-            BridgeTarget::Edit,
-            runtime,
-            Some(Duration::from_secs(10)),
         )?;
-        ensure_plugin_api_ok(&state)?;
         if proof.is_some() && state["pushProofMatches"] != true {
             let since = ProofScope::parse(&state["pushProofScope"]);
             if !StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {

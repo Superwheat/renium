@@ -4,11 +4,13 @@
 //! The push is made twice: from the whole documents, and with the values of
 //! the new instances left in the store file, where the import reads them. Some
 //! of the new roots stand in Studio by then, so that the push makes what is
-//! below them one by one. What Studio is sent is the same both ways.
+//! below them one by one. What Studio is sent is the same both ways, and where
+//! the push names the new roots alone, as that of an import of a model does.
 
 use super::*;
 use crate::editor::sync::{
-    build_native_import, collect_prepared_editor_changes, keep_beside_import, tell_of_created,
+    build_native_import, collect_prepared_editor_changes, document_of_targets, keep_beside_import,
+    tell_of_created,
 };
 use crate::settings::equivalence::unread_ids;
 use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
@@ -223,12 +225,14 @@ struct Push {
     one_by_one: usize,
 }
 
-/// The push of `desired` to a Studio that holds `observed`; `None` where it
-/// replaces the service whole.
+/// The push of `desired` to a Studio that holds `observed`, or of the new
+/// roots of its store by their ids where `held` is what that Studio holds;
+/// `None` where it replaces the service whole.
 fn push(
     root: &Path,
     (desired, observed): (&ProjectSnapshot, &ProjectSnapshot),
     (read, imports): (StoresRead, Option<&ImportedStores>),
+    held: Option<&SettingsBytecode>,
     stands: impl Fn(&str) -> bool + Send,
 ) -> Result<Option<Push>> {
     let store = PathBuf::from(STORE);
@@ -256,7 +260,34 @@ fn push(
     if replaces || !plan.initial_native_services.is_empty() {
         return Ok(None);
     }
-    let document = prepared.remove(&store).context("no change")?.current;
+    let mut document = prepared.remove(&store).context("no change")?.current;
+    let mut created = Arc::clone(&plan.recreated_instances);
+    let mut roots = Vec::new();
+    if let Some(held) = held {
+        let held_ids = (held.instances.iter().map(|row| &row.settings_id)).collect::<HashSet<_>>();
+        let is_new = |row: &SettingsBytecodeInstance| !held_ids.contains(&row.settings_id);
+        let rows = &document.instances;
+        let is_root = |row: &&SettingsBytecodeInstance| {
+            is_new(row) && row.parent_index.is_some_and(|above| !is_new(&rows[above]))
+        };
+        roots.extend(
+            rows.iter()
+                .filter(is_root)
+                .map(|row| row.settings_id.clone()),
+        );
+        let chosen = |row: &SettingsBytecodeInstance| {
+            roots.contains(&row.settings_id) || row.class_name == "Script"
+        };
+        let bytes = std::fs::read(root.join(&store))?;
+        let read = document_of_targets(&bytes, chosen, false, || Some(held.clone()))?;
+        if let Some((mut read, new)) = read {
+            // The names and references of a plan's document, not the store's.
+            crate::settings::equivalence::stabilize_settings_reference_ids(&mut read);
+            crate::settings::equivalence::canonicalize_settings_property_names(&mut read)?;
+            document = read;
+            created = Arc::new([("Workspace".to_string(), new)].into());
+        }
+    }
     let left = unread_ids(&document)
         .map(String::from)
         .collect::<HashSet<_>>();
@@ -272,13 +303,18 @@ fn push(
         .clone_from(&plan.target_settings_ids);
     args.exact_target_ids = true;
     args.targets_extend_paths = true;
+    if held.is_some() {
+        args.target_settings_ids = roots;
+        (args.exact_target_ids, args.targets_extend_paths) = (false, false);
+        args.told = Some(std::sync::mpsc::channel().0);
+    }
     args.override_packages = true;
     args.disable_service_reader = true;
     let mut changes = collect_prepared_editor_changes(
         &args,
         PreparedEditorDocuments {
             documents: [("Workspace".to_string(), Arc::new(document))].into(),
-            created: Arc::clone(&plan.recreated_instances),
+            created,
             ..Default::default()
         },
     )?;
@@ -344,7 +380,7 @@ fn push(
 
 #[test]
 fn new_instances_left_in_the_store_file_are_pushed_as_the_whole_document_pushes_them() {
-    let (from_file, one_by_one) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (from_file, one_by_one) = ([0, 0].map(AtomicUsize::new), AtomicUsize::new(0));
     let seeds = run_seeds(200, |seed, log| {
         use crate::settings::bytecode::blocks::sim::in_blocks;
         let mut rng = SimRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -379,25 +415,44 @@ fn new_instances_left_in_the_store_file_are_pushed_as_the_whole_document_pushes_
                 seed % 3 == 0 && (sum + seed / 3).is_multiple_of(5)
             };
             let imports = ImportedStores::default();
-            let whole = push(&root, copies, (StoresRead::Whole, None), stands)?;
-            let left = push(&root, copies, (StoresRead::Changed, Some(&imports)), stands)?;
+            let whole = push(&root, copies, (StoresRead::Whole, None), None, stands)?;
+            let read = (StoresRead::Changed, Some(&imports));
+            let left = push(&root, copies, read, None, stands)?;
             let (Some(whole), Some(left)) = (whole, left) else {
                 return Ok(());
             };
             anyhow::ensure!(whole.left == 0, "the whole document lacks values");
-            anyhow::ensure!(whole.sent.len() == left.sent.len(), "one of them imports");
-            for ((part, whole), (_, left)) in whole.sent.iter().zip(&left.sent) {
-                log.push(format!("{part}\n  whole {whole}\n  left  {left}"));
-                anyhow::ensure!(whole == left, "the {part} differ");
+            let mut ways = vec![left];
+            let moves = |row: &SettingsBytecodeInstance| row.name == "Under";
+            if files.instances.iter().position(moves) == Some(3) {
+                let named = push(
+                    &root,
+                    copies,
+                    (StoresRead::Whole, None),
+                    Some(&studio),
+                    stands,
+                )?;
+                ways.extend(named);
             }
-            from_file.fetch_add(usize::from(left.left > 0), Ordering::Relaxed);
-            one_by_one.fetch_add(usize::from(left.one_by_one > 0), Ordering::Relaxed);
+            for (way, left) in ways.iter().enumerate() {
+                anyhow::ensure!(whole.sent.len() == left.sent.len(), "one of them imports");
+                for ((part, whole), (_, left)) in whole.sent.iter().zip(&left.sent) {
+                    log.push(format!("{way} {part}\n  whole {whole}\n  left  {left}"));
+                    anyhow::ensure!(whole == left, "the {part} differ");
+                }
+                from_file[way].fetch_add(usize::from(left.left > 0), Ordering::Relaxed);
+                one_by_one.fetch_add(usize::from(left.one_by_one > 0), Ordering::Relaxed);
+            }
             Ok(())
         };
         run().map_err(|error| format!("{error:#}"))
     });
-    let counts = [&from_file, &one_by_one].map(|count| count.load(Ordering::Relaxed));
+    let counts =
+        [&from_file[0], &from_file[1], &one_by_one].map(|count| count.load(Ordering::Relaxed));
     if seeds >= 200 {
-        assert!(counts[0] > 150 && counts[1] > 15, "{counts:?}");
+        assert!(
+            counts[0] > 150 && counts[1] > 100 && counts[2] > 15,
+            "{counts:?}"
+        );
     }
 }

@@ -304,7 +304,25 @@ pub(super) fn edits_over_studio(
     args: &PushEditorChangesArgs,
 ) -> Result<Option<FileEdits>> {
     let has_file = |path: &Path| project.entries.contains_key(path);
-    let whole = with_kept_scripts(project, prepared, &has_file)?;
+    let mut whole = with_kept_scripts(project, prepared, &has_file)?;
+    if replace {
+        // A comparison prepares no change for a store the files lack.
+        let lacks = |path: &&PathBuf| {
+            is_store_path(path) && !has_file(path) && !prepared.contains_key(*path)
+        };
+        let cleared = (differences.iter().filter(lacks))
+            .map(|path| {
+                let previous = settings_document(aligned.entries.get(path))?;
+                let current = settings_document(None)?;
+                Ok((
+                    path.clone(),
+                    PreparedEditorSettingsChange { previous, current },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let files = whole.as_ref().unwrap_or(project);
+        whole = with_kept_scripts(files, &cleared, &has_file)?.or(whole);
+    }
     let kept = |path: &&PathBuf| {
         (whole.as_ref()).is_some_and(|whole| whole.entries.get(*path) != project.entries.get(*path))
     };
@@ -710,7 +728,8 @@ impl MergedEdits {
             history::SyncHistory::begin_push(root, &source, &before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
-        apply_snapshot_paths(&stage.project_root, &staged, &merged)?;
+        let composed = push_flow::requires_temporary_stage(root)?;
+        let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
             mut generated,
             mut summary,
@@ -722,7 +741,7 @@ impl MergedEdits {
                 plan,
                 studio,
                 prepared_documents,
-                virtual_files: None,
+                virtual_files,
                 guard: Some(guard),
                 args,
                 expected_project: Some(project),
@@ -776,7 +795,7 @@ impl MergedEdits {
         );
         if !unverified.is_empty() {
             let services = services_for_snapshot_paths(context, &unverified);
-            let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
+            let pushed = composed.then_some(stage);
             let (readback, mut captured, _) =
                 capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {

@@ -764,6 +764,7 @@ fn selected(path: &Path, scopes: &[PathBuf]) -> bool {
 }
 
 fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
+    let mut seen = HashSet::new();
     for path in paths {
         if path.as_os_str().is_empty()
             || derived_project_path(path)
@@ -777,6 +778,9 @@ fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
         let mut ancestor = root.to_path_buf();
         for part in path.components().take(path.components().count() - 1) {
             ancestor.push(part);
+            if !seen.insert(ancestor.clone()) {
+                continue;
+            }
             match fs::symlink_metadata(&ancestor) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     bail!(

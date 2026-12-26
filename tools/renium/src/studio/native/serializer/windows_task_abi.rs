@@ -18,6 +18,7 @@ pub(super) fn from_report(
             | NativeOperation::ViewportCapture
             | NativeOperation::Recording
             | NativeOperation::MemoryAreas
+            | NativeOperation::Pace
     ) {
         return Ok(None);
     }

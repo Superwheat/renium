@@ -5865,6 +5865,9 @@ function TransactionState.rollbackSession(session: { [string]: any }, ctx: { [st
 			undoTokens = TransactionState.expectSnapshotUndo(session.snapshot, ctx)
 			finishHistoryRecording(session.historyRecording, Enum.FinishRecordingOperation.Cancel)
 			session.historyRecording = nil
+			if ctx.forgetTerrainProof then
+				ctx.forgetTerrainProof()
+			end
 		elseif session.mutated ~= true then
 			finishHistoryRecording(session.historyRecording)
 			session.historyRecording = nil
@@ -7398,8 +7401,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			pending[#pending + 1] = write
 			if write.instance:IsA("MeshPart") then
 				meshServices[write.change.service] = true
-			elseif write.name == "SmoothGrid" and ctx.forgetTerrain then
-				ctx.forgetTerrain()
 			end
 		end
 		session.pendingNativeRootWrites = pending
@@ -7460,6 +7461,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local yieldForBudget = BridgeParallel.newWorkBudget()
 		for _, write in ipairs(pending) do
 			yieldForBudget()
+			if ctx.forgetTerrainProof and write.instance:IsA("Terrain") then
+				ctx.forgetTerrainProof()
+			end
 			if changed[write.index] then
 				-- Some setters finish after their only pre-write signal.
 				ctx.samplePropertyChange(write.instance, write.name)
@@ -7541,6 +7545,18 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				return { transactionId = transactionId, state = state,
 					nativeRootTargets = describeNativeRootTargets(session, params.describeNativeRootWrites) }
 			end
+			if params.terrainPayloadStart ~= nil then
+				assertTransactionLease(session)
+				local held, start = session.terrainPayload, params.terrainPayloadStart
+				if held == nil then
+					error("The Terrain readback was already taken")
+				end
+				local last = math.min(#held, start + params.maxLen - 1)
+				if last == #held then
+					session.terrainPayload = nil
+				end
+				return { start = start, nextStart = last + 1, total = #held, chunk = string.sub(held, start, last) }
+			end
 			local needsMeshCook: { number }? = nil
 			if params.nativeRootWrites ~= nil or params.nativeRootWrite ~= nil or params.loadMeshes ~= nil then
 				assertTransactionLease(session)
@@ -7580,9 +7596,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			if params.nativeTerrainBaseline ~= nil then
 				session.terrainBaseline = params.nativeTerrainBaseline
-				if ctx.forgetTerrain then
-					ctx.forgetTerrain()
-				end
 			end
 			local geometry = nil
 			if params.meshGeometry ~= nil then
@@ -7623,6 +7636,10 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					terrainPayload = buffer.tostring(EncodingService:Base64Encode(payload))
 				end
 				assertTransactionLease(session)
+				-- What is too much for one answer is read in parts.
+				if terrainPayload ~= nil and #terrainPayload > 4 * 1024 * 1024 then
+					session.terrainPayload, terrainPayload = terrainPayload, nil
+				end
 			end
 			return {
 				ok = true,
@@ -7643,6 +7660,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				pluginSessionId = ctx.runtimeId,
 				meshGeometry = geometry,
 				terrainPayload = terrainPayload,
+				terrainPayloadHeld = if session.terrainPayload ~= nil then true else nil,
 				followers = followers,
 				nextFollower = nextFollower,
 				nativeRootWrites = if session.pendingNativeRootWrites then #session.pendingNativeRootWrites else nil,

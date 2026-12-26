@@ -42,10 +42,10 @@ use crate::snapshot::export::{
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
-    get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
-    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
-    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
-    type_result, ui_result, wait_until_result,
+    fixed_wait_seconds, get_console_output_result, goto_result, input_result, kill_orphans_result,
+    load_view, orphan_summaries, pass_time, press_result, record_end_result, record_start_result,
+    screen_condition, screen_result, sessions, shot_result, start_stop_play_result,
+    studio_change_state_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
@@ -591,15 +591,23 @@ pub(crate) struct PendingChanges<'a> {
 impl PendingChanges<'_> {
     /// Asks Studio's change state by `params`, and for the pending changes in
     /// the same request where they are not known yet.
-    pub(crate) fn beside(&mut self, bridge: &BridgeServer, params: Value) -> Result<Value> {
-        let method = "getStudioChangeState";
+    pub(crate) fn beside(
+        &mut self,
+        bridge: &BridgeServer,
+        runtime: &str,
+        mut params: Value,
+    ) -> Result<Value> {
         if self.state.is_some() {
-            return bridge.call(method, params);
+            return super::reconcile::studio_change_state(bridge, runtime, params);
         }
+        let method = "getStudioChangeState";
+        params["attachTerrainRelay"] = json!(true);
         let pending = json!({ "services": self.services, "start": false });
         let mut answers = bridge.call_in_turn(vec![(method, pending), (method, params)])?;
         let answer = answers.pop().context("Studio left a request unanswered")?;
         self.state = answers.pop();
+        ensure_plugin_api_ok(&answer)?;
+        super::reconcile::observe_offered_terrain(bridge, runtime, &answer);
         Ok(answer)
     }
 
@@ -3038,6 +3046,9 @@ fn automation_dispatch_operation(
         }
         op::WAIT => {
             let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
+            if let Some(seconds) = fixed_wait_seconds(&parsed.condition) {
+                return Ok(json!({ "waitedSeconds": pass_time(bridge, seconds) }));
+            }
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {
@@ -6075,12 +6086,6 @@ fn execute_gated(
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
     drop(queued);
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
-    if result.is_ok()
-        && matches!(request.op, op::PULL | op::PUSH)
-        && let Some(context) = request.cx.and_then(|id| state.context(id))
-    {
-        automation::live::watch_terrain(bridge, &context);
-    }
     if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
         && !bridge.is_connected(runtime_id)
         && let Some(ended) = sessions::how_it_ended(bridge, owner)

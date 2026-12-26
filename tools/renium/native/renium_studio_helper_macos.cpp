@@ -61,6 +61,8 @@ void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
 extern "C" bool ReniumSignInKept();
 extern "C" void ReniumKeepSignIn();
+const char* ReniumPace(const std::string&);
+const char* ReniumPaceProblem();
 extern "C" bool ReniumStudioAudio(unsigned, unsigned*, unsigned*, unsigned*, bool*, char*, std::size_t);
 
 #if defined(_WIN32)
@@ -1744,7 +1746,7 @@ static bool RunPropertyCall(std::string_view payload, const std::string& title,
     auto task = std::make_shared<PropertyCallTask>();
     const auto queue = payload.substr(0, sizeof(task->queue));
     payload.remove_prefix(queue.size());
-    if (prepareOnly ? payload.size() != 20 : payload.size() < sizeof(PropertyCallParams) || payload.size() > sizeof(PropertyCallParams) + 128 * 1024 * 1024)
+    if (prepareOnly ? payload.size() != 20 : payload.size() < sizeof(PropertyCallParams) || payload.size() > sizeof(PropertyCallParams) + renium_terrain::MostInput)
         throw std::runtime_error("Invalid protected-property request size");
     std::memcpy(&task->queue, queue.data(), queue.size());
     task->permit = permit;
@@ -2360,9 +2362,9 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 9 ||
+        request.command < 1 || request.command == 2 || request.command > 10 ||
         (request.command < 4 && request.pathLength == 0) ||
-        request.pathLength >= (request.command == 3 ? 128u * 1024 * 1024 + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
+        request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
         SetError(response, "invalid serializer request");
         WriteExact(client, &response, sizeof(response));
@@ -2507,6 +2509,18 @@ static bool HandleClient(int client)
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 10)
+    {
+        // Kind 1 only asks whether this Studio's clock can skip waits.
+        const auto problem = request.titleLength != 0 || request.reserved > 1 ? "invalid clock request"
+            : request.reserved ? ReniumPaceProblem() : ReniumPace(path);
+        if (problem)
+            SetError(response, problem);
+        else
+            response.status = 0;
         WriteExact(client, &response, sizeof(response));
         return false;
     }

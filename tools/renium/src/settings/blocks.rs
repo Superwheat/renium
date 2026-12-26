@@ -649,9 +649,9 @@ struct Rewrite<'r> {
     patch: Option<RowPatch<'r>>,
 }
 
-/// An edit of stored values made as their blocks are written: the rows it
-/// changes, and the function given each of them with its stored values, a
-/// marker for each pool entry.
+/// An edit of values made as their blocks are written: the rows it changes,
+/// and the function given each of them with its stored values, a marker for
+/// each pool entry, or with none where the edit made the instance.
 pub(crate) type RowPatch<'r> = (
     &'r [bool],
     &'r (dyn Fn(usize, &mut SettingsBytecodeInstance) + Sync),
@@ -2268,11 +2268,11 @@ impl<'a> BlockStore<'a> {
         let mut sources = Vec::with_capacity(batch.len());
         for index in batch {
             let mut own = Vec::new();
-            for row in edit.ranges[*index].clone().filter(|row| !held[*row]) {
-                let stored =
-                    from[row].context("An instance without its values is no row of the store")?;
-                own.push(self.block_of(stored));
-            }
+            let rows = edit.ranges[*index].clone().filter(|row| !held[*row]);
+            own.extend(
+                rows.filter_map(|row| from[row])
+                    .map(|row| self.block_of(row)),
+            );
             if edit.kept && *index < self.blocks.len() {
                 own.push(*index);
             }
@@ -2322,9 +2322,6 @@ impl<'a> BlockStore<'a> {
                 let instance = &mut rows[place][now - edit.ranges[batch[place]].start];
                 instance.properties = values.properties;
                 instance.attributes = values.attributes;
-                if let Some((_, patch)) = edit.patch.filter(|(rows, _)| rows[now]) {
-                    patch(now, instance);
-                }
             }
             blocks.push(open);
         }
@@ -2336,8 +2333,11 @@ impl<'a> BlockStore<'a> {
                     if held[now] {
                         continue;
                     }
-                    if !edit.kept {
+                    if !edit.kept && from[now].is_some() {
                         edit.placed.remap(now, instance);
+                    }
+                    if let Some((_, patch)) = edit.patch.filter(|(rows, _)| rows[now]) {
+                        patch(now, instance);
                     }
                     for value in instance.attributes.values_mut() {
                         if let Some(canonical) = canonical_attribute_value(value) {
@@ -2345,6 +2345,9 @@ impl<'a> BlockStore<'a> {
                         }
                     }
                     settle_forced_properties(&mut instance.properties);
+                }
+                if edit.patch.is_some() {
+                    validate_settings_record_properties(&rows)?;
                 }
                 let block = prepared(&rows, &edit.lookup)?;
                 let content = block.content(&edit.lookup)?;
@@ -5313,6 +5316,23 @@ impl EditedStore {
         Ok(())
     }
 
+    /// The UniqueIds of the instances the store holds.
+    pub(crate) fn unique_ids(&self) -> Result<AHashSet<Box<str>>> {
+        let _span = crate::app::profile::span("store UniqueIds read");
+        let mut ids = AHashSet::new();
+        for batch in (0..self.store.blocks.len())
+            .collect::<Vec<_>>()
+            .chunks(STANDING_BATCH)
+        {
+            self.store.budget.renew();
+            let read = (batch.par_iter())
+                .map(|index| Ok(self.store.block_unique_ids(*index, self.records())?.0))
+                .collect::<Result<Vec<_>>>()?;
+            ids.extend(read.into_iter().flatten().flatten());
+        }
+        Ok(ids)
+    }
+
     /// `materialize` of instances that may stand in every block, the
     /// instances of a few blocks at a time.
     pub(crate) fn materialize_in_passes(
@@ -5399,7 +5419,18 @@ impl EditedStore {
     /// instance keeps follows its instance, and names nothing once that is
     /// gone.
     pub(crate) fn encode_restructured(&self, document: &SettingsBytecode) -> Result<Vec<u8>> {
-        self.restructured(document, None)
+        self.restructured(document, None, None)
+    }
+
+    /// `encode_restructured`, where the new instances `patch` names, which
+    /// the document holds without values, get them as their blocks are
+    /// written.
+    pub(crate) fn encode_filling(
+        &self,
+        document: &SettingsBytecode,
+        patch: RowPatch<'_>,
+    ) -> Result<Vec<u8>> {
+        self.restructured(document, Some(patch), None)
     }
 
     /// `encode_restructured`, and the instances the document holds without
@@ -5409,7 +5440,7 @@ impl EditedStore {
         document: &SettingsBytecode,
     ) -> Result<(Vec<u8>, Vec<Cut>)> {
         let cut = Mutex::default();
-        let written = self.restructured(document, Some(&cut))?;
+        let written = self.restructured(document, None, Some(&cut))?;
         let cut = std::mem::take(&mut *cut.lock_recover());
         Ok((written, cut))
     }
@@ -5417,12 +5448,13 @@ impl EditedStore {
     fn restructured(
         &self,
         document: &SettingsBytecode,
+        patch: Option<RowPatch<'_>>,
         cut: Option<&Mutex<Vec<Cut>>>,
     ) -> Result<Vec<u8>> {
         let placing = crate::app::profile::span("store rows placed");
         let from = crate::settings::instance::rows_by_id(&document.instances, self.records());
         drop(placing);
-        self.written(document, (&from, false), None, cut)
+        self.written(document, (&from, false), patch, cut)
     }
 
     /// Whether the document holds the values of the instance at `row`.
@@ -5449,8 +5481,11 @@ impl EditedStore {
                 );
             }
         }
-        let held = (from.iter())
-            .map(|row| row.is_none_or(|row| self.complete[row]))
+        let held = (from.iter().enumerate())
+            .map(|(now, row)| match row {
+                Some(row) => self.complete[*row],
+                None => !patch.is_some_and(|(rows, _)| rows[now]),
+            })
             .collect::<Vec<_>>();
         for (now, instance) in document.instances.iter().enumerate() {
             let Some(row) = from[now].filter(|_| !held[now]) else {
@@ -5529,12 +5564,14 @@ impl EditedStore {
         let mut stored = self.store.decode()?;
         let mut whole = document.clone();
         for (now, instance) in whole.instances.iter_mut().enumerate() {
-            let Some(row) = placed.from[now].filter(|_| !placed.held[now]) else {
+            if placed.held[now] {
                 continue;
-            };
-            instance.properties = std::mem::take(&mut stored.instances[row].properties);
-            instance.attributes = std::mem::take(&mut stored.instances[row].attributes);
-            placed.remap(now, instance);
+            }
+            if let Some(row) = placed.from[now] {
+                instance.properties = std::mem::take(&mut stored.instances[row].properties);
+                instance.attributes = std::mem::take(&mut stored.instances[row].attributes);
+                placed.remap(now, instance);
+            }
             if let Some((_, patch)) = patch.filter(|(rows, _)| rows[now]) {
                 patch(now, instance);
             }

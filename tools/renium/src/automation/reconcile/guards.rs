@@ -220,16 +220,69 @@ pub(crate) fn release_tracking_lease(
     request["retainPushProof"] = json!(release.proof);
     request["continuesPushProof"] = json!(release.continues);
     request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
-    let result = bridge.call_for_runtime_with_timeout(
+    let result = studio_change_state(bridge, &guard.runtime_id, request)?;
+    apply_release_tracking_result(guard, release, &result);
+    Ok(())
+}
+
+/// What Studio answers to `request` about its changes since a proof or a
+/// lease. Where its Terrain is large, the native observer is attached to the
+/// relay the answer offers: with it Studio does not hash an unchanged Terrain
+/// again for every proof.
+pub(crate) fn studio_change_state(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    mut request: Value,
+) -> Result<Value> {
+    request["attachTerrainRelay"] = json!(true);
+    let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         request,
         BridgeTarget::Edit,
-        &guard.runtime_id,
+        runtime_id,
         Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&result)?;
-    apply_release_tracking_result(guard, release, &result);
-    Ok(())
+    ensure_plugin_api_ok(&state)?;
+    observe_offered_terrain(bridge, runtime_id, &state);
+    Ok(state)
+}
+
+/// Attaches the native observer to the relay that Studio's answer `state`
+/// offers, if it does.
+pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
+    let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) else {
+        return;
+    };
+    let started = Instant::now();
+    if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
+        log_global(
+            5,
+            format_args!("[renium] Terrain observation unavailable: {error:#}"),
+        );
+    }
+    log_reconcile_timing("terrain observation", started);
+}
+
+/// Has the native observer tell the relay at `path` of every change of
+/// Terrain's voxels, for which Studio raises no event.
+pub(crate) fn observe_terrain(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    path: &[String],
+    catch_up: bool,
+) -> Result<()> {
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime_id)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id)?;
+    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+    crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)?;
+    let state = bridge.call_for_runtime_with_timeout(
+        "getStudioChangeState",
+        json!({"start": false, "terrainRelayAttached": path.last()}),
+        BridgeTarget::Edit,
+        runtime_id,
+        Some(Duration::from_secs(3)),
+    )?;
+    ensure_plugin_api_ok(&state)
 }
 
 pub(crate) fn apply_release_tracking_result(

@@ -1766,16 +1766,16 @@ function BridgeLooks.create(context)
 	end
 
 	-- A path in Workspace or in another service, or where it is not `whole` the
-	-- only instance of that name anywhere in Workspace. A part named like the
-	-- model it is in is not another one.
+	-- nearest of several at that path or the only instance of that name anywhere
+	-- in Workspace. A part named like the model it is in is not another one.
 	function api.find(path: string, whole: boolean?)
 		local first = string.match(path, "^[^%.]+") or path
 		local stored = (whole or workspace:FindFirstChild(first) == nil) and game:FindFirstChild(first) ~= nil
-		local target, problem = context.resolve(if stored then `game.{path}` else path)
-		if target then
+		local target, problem, several = context.resolve(if stored then `game.{path}` else path)
+		if target and not (whole and several) then
 			return target, nil
 		end
-		if stored or whole then
+		if stored or whole or several then
 			return nil, problem
 		end
 		local name = string.gsub(string.match(path, "([^%.]+)$") or path, "%[%d+%]$", "")

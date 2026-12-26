@@ -54,7 +54,6 @@ const ENABLED_FILE: &str = "live-watch-state.enabled";
 
 #[path = "live_terrain.rs"]
 mod terrain;
-pub(crate) use terrain::watch as watch_terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
 
 #[derive(Deserialize, Serialize)]

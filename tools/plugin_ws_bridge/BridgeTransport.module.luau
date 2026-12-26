@@ -8,6 +8,7 @@ local RAW_CHUNK_METHODS = {
 	getEditorBinaryOverlayChunk = true,
 	readEditorBinaryExport = true,
 	readEditorBinaryExportBatch = true,
+	getEditorTransactionState = true,
 	getSourceRangeBatchCompactChunk = true,
 	readPicture = true,
 }

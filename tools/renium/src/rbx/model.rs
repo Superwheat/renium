@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_dom_weak::types::{Content as RbxContent, Ref as RbxRef, Variant as RbxVariant};
@@ -43,6 +43,7 @@ use crate::editor::paths::{
     build_editor_source_paths_by_index_with_children, editor_run_context_value,
     infer_source_script,
 };
+use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::local_project_package_paths;
@@ -3602,13 +3603,11 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         crate::bytecode::edit::make_parent_folders(&settings_file, parent)?;
     }
     let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
-    let (mut document, mut stored) = crate::bytecode::read_store_for_structure(
+    let (mut document, stored) = crate::bytecode::read_store_for_structure(
         &settings_file,
         crate::bytecode::ScriptFiles::TakenIn,
     )?;
     let instances_before = document.instances.len();
-    let every = (0..instances_before).collect::<Vec<_>>();
-    stored.give(&mut document, &every, "UniqueId")?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_dir = crate::project::storage::source_directory(&settings_file);
     let sources_before = SourcePathsBefore::capture(
@@ -3616,12 +3615,14 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         &build_editor_source_paths_by_index(&document, &service, &service_dir),
     );
     let target_parent_index = find_parent(&args.parent, &document, &settings_file)?;
-    let mut outcome = import_rbx_model_into_document(
+    let dom = read_model_to_import(&args.model)?;
+    let held = stored.unique_ids(&document)?;
+    let (rows, mut outcome) = ModelRows::add(
         &mut document,
-        Some(&settings_file),
-        &service,
-        &args.model,
+        (Some(&settings_file), &service),
+        &dom,
         target_parent_index,
+        held,
     )?;
     if document.instances[instances_before..]
         .iter()
@@ -3645,13 +3646,17 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         &mut writes,
         &mut removals,
     )?;
-    writes.insert(
-        settings_file.clone(),
-        stored.encode_restructured(&document)?,
-    );
+    let fill = |row: usize, instance: &mut SettingsBytecodeInstance| {
+        rows.fill(row, instance);
+    };
+    let store = stored.encode_filling(&document, (&rows.unfilled, &fill))?;
+    writes.insert(settings_file.clone(), store);
+    drop(rows);
+    drop((dom, stored));
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
+    drop(writes);
     for write in &mut outcome.source_writes {
         if let Some(path) = write["path"].as_str().map(Path::new) {
             write["path"] = json!(folders.spelled(path, true));
@@ -3661,6 +3666,10 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     let mut roots = imported.clone().collect::<Vec<_>>();
     roots.retain(|index| document.instances[*index].parent_index == target_parent_index);
     drop(lock);
+    let push = args.push.then(|| {
+        let roots = outcome.root_settings_ids.clone();
+        stored_instances_push(settings_file.clone(), Some(&document), roots, Vec::new())
+    });
     let mut result = json!({
         "ok": true,
         "imported": place_texts(&document, &settings_file, &roots),
@@ -3673,9 +3682,8 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         "sourceWrites": outcome.source_writes,
         "changedPaths": changed_paths,
     });
-    if args.push {
-        let roots = outcome.root_settings_ids;
-        let push = stored_instances_push(settings_file, Some(&document), roots, Vec::new());
+    if let Some(push) = push {
+        drop(document);
         result["push"] = push_stored_instances(push, false)?;
     }
     print_json_output(&result, args.pretty)
@@ -3688,53 +3696,111 @@ pub(crate) fn import_rbx_model_into_document(
     model: &Path,
     target_parent_index: Option<usize>,
 ) -> Result<BytecodeModelImportOutcome> {
-    let dom = RbxPlaceFormat::of_model_file(model)?.read(model)?;
-    import_rbx_dom_into_document(document, settings_file, service, &dom, target_parent_index)
+    let dom = read_model_to_import(model)?;
+    let place = (settings_file, service);
+    import_rbx_dom_into_document(document, place, &dom, target_parent_index, AHashSet::new())
+}
+
+/// A model file without the values an import leaves out as defaults.
+fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
+    RbxPlaceFormat::of_model_file(model)?.read_with_defaults(model, true, None)
 }
 
 /// Adds the instances of a model to a document. The sources of its scripts
-/// get the files they have beside `settings_file`, where one is given.
+/// get the files they have beside `settings_file`, where one is given. None
+/// keeps a UniqueId that `held` or the document has.
 pub(crate) fn import_rbx_dom_into_document(
     document: &mut SettingsBytecode,
-    settings_file: Option<&Path>,
-    service: &str,
+    (settings_file, service): (Option<&Path>, &str),
     dom: &RbxWeakDom,
     target_parent_index: Option<usize>,
+    held: AHashSet<Box<str>>,
 ) -> Result<BytecodeModelImportOutcome> {
-    let root_refs = rbx_model_top_level_refs(dom);
-    if root_refs.is_empty() {
-        bail!("Model file contains no importable root instances");
+    let place = (settings_file, service);
+    let (rows, outcome) = ModelRows::add(document, place, dom, target_parent_index, held)?;
+    (document.instances.par_iter_mut().enumerate())
+        .filter(|(row, _)| rows.unfilled[*row])
+        .for_each(|(row, instance)| drop(rows.fill(row, instance)));
+    Ok(outcome)
+}
+
+/// The instances of a model that a document got behind its own.
+struct ModelRows<'m> {
+    first: usize,
+    instances: Vec<&'m rbx_dom_weak::Instance>,
+    refs: BytecodeModelImportRefs,
+    database: &'static rbx_reflection::ReflectionDatabase<'static>,
+    /// The UniqueIds none of them keeps.
+    held: AHashSet<Box<str>>,
+    /// Which rows of the document wait for `fill`.
+    unfilled: Vec<bool>,
+}
+
+impl<'m> ModelRows<'m> {
+    /// Gives the instance at `row` the values the model has for it, and the
+    /// source of a script back.
+    fn fill(&self, row: usize, instance: &mut SettingsBytecodeInstance) -> Option<String> {
+        let (mut properties, attributes, source) = rbx_instance_to_settings_records(
+            self.instances[row - self.first],
+            self.database,
+            &self.refs,
+            None,
+        );
+        if crate::settings::equivalence::persistent_identity_of(&properties)
+            .is_some_and(|id| self.held.contains(id))
+        {
+            properties.remove("UniqueId");
+        }
+        instance.properties = properties;
+        instance.attributes = attributes;
+        source
     }
-    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
-    let mut refs_preorder = Vec::new();
-    for root_ref in &root_refs {
-        collect_rbx_subtree_preorder(dom, *root_ref, &mut refs_preorder);
-    }
+    /// `import_rbx_dom_into_document`, whose values only the scripts have
+    /// yet: a script's name its file.
+    fn add(
+        document: &mut SettingsBytecode,
+        (settings_file, service): (Option<&Path>, &str),
+        dom: &'m RbxWeakDom,
+        target_parent_index: Option<usize>,
+        mut held: AHashSet<Box<str>>,
+    ) -> Result<(Self, BytecodeModelImportOutcome)> {
+        let root_refs = rbx_model_top_level_refs(dom);
+        if root_refs.is_empty() {
+            bail!("Model file contains no importable root instances");
+        }
+        let database =
+            rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
-    let instances_before = document.instances.len();
-    let mut target_child_indices = (0..instances_before)
-        .filter(|index| document.instances[*index].parent_index == target_parent_index)
-        .collect::<Vec<_>>();
-    let root_ref_set = root_refs.iter().copied().collect::<HashSet<_>>();
-    let mut existing_settings_ids = document
-        .instances
-        .iter()
-        .map(|instance| instance.settings_id.clone())
-        .collect::<HashSet<_>>();
-    let mut next_settings_id_seed = fresh_id_start(document.instances.len());
-    let mut new_index_by_ref = AHashMap::with_capacity(refs_preorder.len());
-    let mut settings_id_by_ref = HashMap::with_capacity(refs_preorder.len());
-    let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());
-    let mut root_settings_ids = Vec::with_capacity(root_refs.len());
+        let mut refs_preorder = Vec::new();
+        for root_ref in &root_refs {
+            collect_rbx_subtree_preorder(dom, *root_ref, &mut refs_preorder);
+        }
 
-    for referent in refs_preorder.iter().copied() {
-        let rbx_instance = dom
-            .get_by_ref(referent)
-            .ok_or_else(|| anyhow::anyhow!("Model contains a missing referent"))?;
-        let is_root = root_ref_set.contains(&referent);
-        let parent_index =
-            if is_root {
+        let instances_before = document.instances.len();
+        let siblings = (document.instances.iter())
+            .filter(|instance| instance.parent_index == target_parent_index);
+        let mut sibling_names =
+            (siblings.map(|instance| instance.name.clone())).collect::<HashSet<_>>();
+        let mut copies = HashMap::<_, usize>::new();
+        let root_ref_set = root_refs.iter().copied().collect::<HashSet<_>>();
+        let mut existing_settings_ids = document
+            .instances
+            .iter()
+            .map(|instance| instance.settings_id.clone())
+            .collect::<HashSet<_>>();
+        let mut next_settings_id_seed = fresh_id_start(document.instances.len());
+        let mut new_index_by_ref = AHashMap::with_capacity(refs_preorder.len());
+        let mut instances = Vec::with_capacity(refs_preorder.len());
+        let mut imported_settings_ids = Vec::with_capacity(refs_preorder.len());
+        let mut root_settings_ids = Vec::with_capacity(root_refs.len());
+
+        for referent in refs_preorder.iter().copied() {
+            let rbx_instance = dom
+                .get_by_ref(referent)
+                .ok_or_else(|| anyhow::anyhow!("Model contains a missing referent"))?;
+            let is_root = root_ref_set.contains(&referent);
+            let parent_index = if is_root {
                 target_parent_index
             } else {
                 let parent_ref = rbx_instance.parent();
@@ -3742,116 +3808,125 @@ pub(crate) fn import_rbx_dom_into_document(
                     anyhow::anyhow!("Model subtree is missing an imported parent")
                 })?)
             };
-        let name = if is_root {
-            unique_editor_child_name(document, &target_child_indices, &rbx_instance.name)
-        } else {
-            rbx_instance.name.clone()
+            let name = if is_root {
+                let copies = copies.entry(rbx_instance.name.trim()).or_default();
+                let taken = |name: &str| sibling_names.contains(name);
+                unique_editor_child_name(&rbx_instance.name, copies, taken)
+            } else {
+                rbx_instance.name.clone()
+            };
+            let settings_id = next_editor_settings_id_fast(
+                &mut existing_settings_ids,
+                &mut next_settings_id_seed,
+            );
+            let new_index = document.instances.len();
+            if is_root {
+                sibling_names.insert(name.clone());
+                root_settings_ids.push(settings_id.clone());
+            }
+            document.instances.push(SettingsBytecodeInstance::new(
+                settings_id.clone(),
+                name,
+                rbx_instance.class.to_string(),
+                parent_index,
+            ));
+            imported_settings_ids.push(settings_id);
+            new_index_by_ref.insert(referent, new_index);
+            instances.push(rbx_instance);
+        }
+
+        // Only what a reference names is found by its id and path.
+        let targets = (instances.par_iter())
+            .flat_map_iter(|instance| {
+                instance
+                    .properties
+                    .values()
+                    .filter_map(rbx_variant_referent)
+            })
+            .filter_map(|referent| Some((*new_index_by_ref.get(&referent)?, referent)))
+            .collect::<HashMap<_, _>>();
+        let rows = targets.keys().copied().collect::<Vec<_>>();
+        let mut refs = BytecodeModelImportRefs {
+            new_index_by_ref,
+            settings_id_by_ref: (targets.iter())
+                .map(|(row, referent)| (*referent, document.instances[*row].settings_id.clone()))
+                .collect(),
+            ..Default::default()
         };
-        let settings_id =
-            next_editor_settings_id_fast(&mut existing_settings_ids, &mut next_settings_id_seed);
-        let new_index = document.instances.len();
-        document.instances.push(SettingsBytecodeInstance::new(
-            settings_id.clone(),
-            name,
-            rbx_instance.class.to_string(),
-            parent_index,
+        let (mut segments, mut ordinals) = (HashMap::new(), HashMap::new());
+        for (row, path) in build_editor_instance_paths_for_indices(document, service, &rows) {
+            segments.insert(targets[&row], path.path_segments);
+            ordinals.insert(targets[&row], path.path_ordinals);
+        }
+        refs.path_segments_by_ref = Arc::new(segments);
+        refs.path_ordinals_by_ref = Arc::new(ordinals);
+        // A model exported from this store comes back as other instances: none
+        // keeps a UniqueId the store holds already.
+        held.extend(crate::settings::equivalence::persistent_identities(
+            document,
         ));
-        if is_root {
-            target_child_indices.push(new_index);
-            root_settings_ids.push(settings_id.clone());
-        }
-        imported_settings_ids.push(settings_id.clone());
-        new_index_by_ref.insert(referent, new_index);
-        settings_id_by_ref.insert(referent, settings_id);
-    }
-
-    let imported = (instances_before..document.instances.len()).collect::<Vec<_>>();
-    let mut paths = build_editor_instance_paths_for_indices(document, service, &imported);
-    let (mut path_segments_by_ref, mut path_ordinals_by_ref) = (HashMap::new(), HashMap::new());
-    for (referent, index) in &new_index_by_ref {
-        if let Some(path) = paths.remove(index) {
-            path_segments_by_ref.insert(*referent, path.path_segments);
-            path_ordinals_by_ref.insert(*referent, path.path_ordinals);
-        }
-    }
-    let import_refs = BytecodeModelImportRefs {
-        path_segments_by_ref: Arc::new(path_segments_by_ref),
-        path_ordinals_by_ref: Arc::new(path_ordinals_by_ref),
-        new_index_by_ref,
-        settings_id_by_ref,
-        ..Default::default()
-    };
-    // A model exported from this store comes back as other instances: none
-    // keeps a UniqueId the store holds already.
-    let held_unique_ids = document
-        .instances
-        .iter()
-        .filter_map(crate::settings::equivalence::persistent_identity)
-        .map(str::to_string)
-        .collect::<HashSet<_>>();
-    let mut source_by_index = HashMap::<usize, String>::new();
-    for referent in refs_preorder.iter().copied() {
-        let new_index = *import_refs
-            .new_index_by_ref
-            .get(&referent)
-            .ok_or_else(|| anyhow::anyhow!("Imported referent map missing"))?;
-        let rbx_instance = dom
-            .get_by_ref(referent)
-            .ok_or_else(|| anyhow::anyhow!("Model contains a missing referent"))?;
-        let (mut properties, attributes, source) =
-            rbx_instance_to_settings_records(rbx_instance, database, &import_refs, None);
-        if crate::settings::equivalence::persistent_identity_of(&properties)
-            .is_some_and(|id| held_unique_ids.contains(id))
-        {
-            properties.remove("UniqueId");
-        }
-        if let Some(instance) = document.instances.get_mut(new_index) {
-            instance.properties = properties;
-            instance.attributes = attributes;
-        }
-        if let Some(source) = source {
-            source_by_index.insert(new_index, source);
-        }
-    }
-
-    let source_paths = settings_file.map(|settings_file| {
-        let service_dir = crate::project::storage::source_directory(settings_file);
-        build_editor_source_paths_by_index(document, service, &service_dir)
-    });
-    let mut source_writes = Vec::new();
-    let mut source_files = BTreeMap::new();
-    let mut source_by_settings_id = BTreeMap::new();
-    for (index, source) in &source_by_index {
-        source_by_settings_id.insert(
-            document.instances[*index].settings_id.clone(),
-            source.as_bytes().to_vec(),
-        );
-        let Some(source_paths) = &source_paths else {
-            continue;
+        let mut rows = Self {
+            first: instances_before,
+            instances,
+            refs,
+            database,
+            held,
+            unfilled: vec![false; instances_before],
         };
-        let path = source_paths
-            .get(*index)
-            .and_then(|path| path.as_ref())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Could not resolve source path for imported script {}",
-                    document.instances[*index].name
-                )
-            })?;
-        source_files.insert(path.clone(), source.as_bytes().to_vec());
-        source_writes.push(json!({
-            "settingsId": document.instances[*index].settings_id.clone(),
-            "path": path,
-        }));
-    }
+        let mut source_by_index = HashMap::<usize, String>::new();
+        for (row, instance) in document
+            .instances
+            .iter_mut()
+            .enumerate()
+            .skip(instances_before)
+        {
+            let script = is_lua_source_class(&instance.class_name);
+            rows.unfilled.push(!script);
+            if script && let Some(source) = rows.fill(row, instance) {
+                source_by_index.insert(row, source);
+            }
+        }
 
-    Ok(BytecodeModelImportOutcome {
-        root_settings_ids,
-        settings_ids: imported_settings_ids,
-        source_writes,
-        source_files,
-        source_by_settings_id,
-    })
+        let source_paths = settings_file.map(|settings_file| {
+            let service_dir = crate::project::storage::source_directory(settings_file);
+            build_editor_source_paths_by_index(document, service, &service_dir)
+        });
+        let mut source_writes = Vec::new();
+        let mut source_files = BTreeMap::new();
+        let mut source_by_settings_id = BTreeMap::new();
+        for (index, source) in &source_by_index {
+            source_by_settings_id.insert(
+                document.instances[*index].settings_id.clone(),
+                source.as_bytes().to_vec(),
+            );
+            let Some(source_paths) = &source_paths else {
+                continue;
+            };
+            let path = source_paths
+                .get(*index)
+                .and_then(|path| path.as_ref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Could not resolve source path for imported script {}",
+                        document.instances[*index].name
+                    )
+                })?;
+            source_files.insert(path.clone(), source.as_bytes().to_vec());
+            source_writes.push(json!({
+                "settingsId": document.instances[*index].settings_id.clone(),
+                "path": path,
+            }));
+        }
+
+        let outcome = BytecodeModelImportOutcome {
+            root_settings_ids,
+            settings_ids: imported_settings_ids,
+            source_writes,
+            source_files,
+            source_by_settings_id,
+        };
+        Ok((rows, outcome))
+    }
 }
 
 pub(crate) fn read_settings_model_document(path: &Path) -> Result<SettingsBytecode> {

@@ -2906,7 +2906,7 @@ fn emit_node_index(
     let mut expected = ExpectedPathBatch::default();
 
     let script_names = match output {
-        SourceOutput::VirtualFiles { stage, .. } => {
+        SourceOutput::VirtualFiles { stage } if layout_dir == parent_dir => {
             crate::editor::paths::project_script_file_names_with_lookup(
                 parent_dir,
                 parent_dir,
@@ -3203,6 +3203,64 @@ mod projection_tests {
             })?;
             assert_ne!(fs::read(&store)?, before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_apart_from_the_project_names_scripts_as_its_files() -> Result<()> {
+        let root = crate::tests::support::temp_dir("capture-layout");
+        let _cleanup = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let layout = root.join("project/ServerStorage");
+        fs::create_dir_all(layout.join("Alone"))?;
+        fs::write(layout.join("Old.lua"), "return 1")?;
+        fs::write(layout.join("Alone/init.luau"), "return 2")?;
+        let instance = |index: usize, name: &str, class_name: &str| SnapshotInstance {
+            name: name.into(),
+            class_name: class_name.into(),
+            instance_index: Some(index),
+            parent_index: (index > 1).then_some(1),
+            properties: Map::from_iter([("Source".into(), json!("return 3"))]),
+            ..Default::default()
+        };
+        let state = build_service_state_from_instances(
+            "ServerStorage",
+            None,
+            vec![
+                instance(1, "ServerStorage", "ServerStorage"),
+                instance(2, "Old", "ModuleScript"),
+                instance(3, "Alone", "ModuleScript"),
+                instance(4, "New", "ModuleScript"),
+            ],
+            HashMap::new(),
+            true,
+        )?;
+        let stage = root.join("stage");
+        fs::create_dir_all(stage.join("ServerStorage"))?;
+        let written = emit_children_indices(
+            &state,
+            child_indices_for_instance(&state, state.service_root_index),
+            &stage.join("ServerStorage"),
+            &layout,
+            &SourceOutput::VirtualFiles {
+                stage: Arc::new(VirtualScriptStage::new(
+                    stage.clone(),
+                    stage.clone(),
+                    Arc::default(),
+                    BTreeMap::new(),
+                )),
+            },
+            &(0..state.instances.len())
+                .map(|_| AtomicBool::new(false))
+                .collect::<Vec<_>>(),
+        )?;
+        assert_eq!(
+            std::collections::BTreeSet::from_iter(written.virtual_files),
+            ["Alone/init.luau", "New.luau", "Old.lua"]
+                .map(|file| Path::new("ServerStorage").join(file))
+                .into(),
+        );
         Ok(())
     }
 

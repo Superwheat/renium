@@ -865,6 +865,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
 			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
 			terrain = terrain, terrainPending = if terrainPending then true else nil,
+			terrainColors = config.terrainProof.colors(),
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
 			attributeServices = table.clone(proofLedger.attributes), tagServices = table.clone(proofLedger.tags),
 			unplaced = proofLedger.unplaced }
@@ -1044,6 +1045,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if Workspace.Terrain ~= nil then
 				laid[Workspace.Terrain] = "Workspace"
 			end
+		end
+		if terrainDiffers and config.terrainProof.colors() ~= proof.terrainColors then
+			noteTouched(proof, "Workspace", Workspace.Terrain, "values", "MaterialColors")
 		end
 		return differs, laid, nonProp, terrainDiffers
 	end
@@ -2670,112 +2674,51 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		}
 	end
 
-	-- Live Sync ends with its tracking; a relay that keeps the Terrain's digest
-	-- (`terrainDigest`) stays.
-	local function releaseNativeTerrainRelay(ended: boolean?)
+	local function releaseNativeTerrainRelay()
 		local relay = nativeTerrainRelay
 		if relay == nil then return end
-		relay.live = false
-		if not ended and relay.watch ~= nil then return end
 		nativeTerrainRelay = nil
+		if relay.attached then
+			config.terrainProof.observe(nil)
+		end
 		relay.connection:Disconnect()
 		relay.ancestryConnection:Disconnect()
 		relay.notify:Destroy()
 	end
 
-	local terrainWatch = { suppressed = false, seconds = 0, wantedFrom = 0.004, materials = nil } :: any
-	function terrainWatch.written(relay)
-		relay.writes += 1
-		relay.digest = nil
-	end
-
-	-- No event tells of a changed color either.
-	function terrainWatch.colors(terrain): string
-		if terrainWatch.materials == nil then
-			local materials = {}
-			for _, material in Enum.Material:GetEnumItems() do
-				if pcall(terrain.GetMaterialColor, terrain, material) then
-					materials[#materials + 1] = material
-				end
-			end
-			terrainWatch.materials = materials
-		end
-		local colors = table.create(#terrainWatch.materials)
-		for index, material in terrainWatch.materials do
-			colors[index] = terrain:GetMaterialColor(material):ToHex()
-		end
-		return table.concat(colors)
-	end
-
-	-- The digest of Terrain that `serialize` makes, kept as long as Studio
-	-- tells of each voxel written and tells of none.
-	function api.terrainDigest(serialize: () -> string): string
-		local relay = nativeTerrainRelay
-		local watched = relay ~= nil and relay.watch == "on" and relay.notify.Parent ~= nil
-		local function colorsNow(): string?
-			return if watched and nativeTerrainRelay == relay and relay.watch == "on" and not relay.notify.Value
-				then terrainWatch.colors(Workspace.Terrain) else nil
-		end
-		local colors = colorsNow()
-		if colors ~= nil and relay.digest ~= nil and relay.colors == colors then
-			return relay.digest
-		end
-		local writes, started = if relay then relay.writes else nil, os.clock()
-		local digest = serialize()
-		terrainWatch.seconds = os.clock() - started
-		if colors ~= nil and colorsNow() == colors and relay.writes == writes then
-			relay.digest, relay.colors = digest, colors
-		end
-		return digest
-	end
-
-	-- Renium writes voxels itself, which its observer keeps to itself.
-	function api.forgetTerrain()
-		local relay = nativeTerrainRelay
-		if relay ~= nil then
-			terrainWatch.written(relay)
-			relay.watch = nil
-		end
-	end
-
+	local suppressingTerrainRelay = false
 	function api.beginOwnTerrainClear()
-		terrainWatch.suppressed = true
+		suppressingTerrainRelay = true
 	end
 	function api.endOwnTerrainClear()
-		terrainWatch.suppressed = false
+		suppressingTerrainRelay = false
 	end
 
-	local function prepareNativeTerrainRelay(live: boolean): ({ string }, boolean)
+	local function prepareNativeTerrainRelay(): ({ string }, boolean)
 		local coreGui = game:GetService("CoreGui")
 		if nativeTerrainRelay then
-			if nativeTerrainRelay.notify.Parent == coreGui then
-				local begins = live and not nativeTerrainRelay.live
-				nativeTerrainRelay.live = live or nativeTerrainRelay.live
-				return nativeTerrainRelay.path, begins
-			end
-			releaseNativeTerrainRelay(true)
+			if nativeTerrainRelay.notify.Parent == coreGui then return nativeTerrainRelay.path, false end
+			releaseNativeTerrainRelay()
 		end
 		local notify = Instance.new("BoolValue")
 		notify.Name = "ReniumTerrainChanges_" .. game:GetService("HttpService"):GenerateGUID(false)
 		notify.Archivable = false
-		local relay = { notify = notify, path = { "CoreGui", notify.Name }, live = live, writes = 0 } :: any
+		local relay = { notify = notify, path = { "CoreGui", notify.Name } }
 		nativeTerrainRelay = relay
 		relay.connection = notify:GetPropertyChangedSignal("Value"):Connect(function()
 			if nativeTerrainRelay ~= relay or not notify.Value then return end
-			terrainWatch.written(relay)
-			if terrainWatch.suppressed then
+			config.terrainProof.forget()
+			if suppressingTerrainRelay then
 				notify.Value = false
 				return
 			end
-			if relay.live then
-				config.invalidateTerrainExport()
-			end
-			if relay.live and state.watchedServices.Workspace and state.syncbackProperties and not state.onlyCodeMode then
+			config.invalidateTerrainExport()
+			if state.watchedServices.Workspace and state.syncbackProperties and not state.onlyCodeMode then
 				markDirty("Workspace", changeDetailsForInstance(Workspace.Terrain, "property", "SmoothGrid", nil, "terrain changed"))
 			end
 			task.defer(function()
 				if nativeTerrainRelay == relay then
-					terrainWatch.written(relay)
+					config.terrainProof.forget()
 					notify.Value = false
 				end
 			end)
@@ -2783,31 +2726,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		notify.Parent = coreGui
 		relay.ancestryConnection = notify.AncestryChanged:Connect(function()
 			if nativeTerrainRelay ~= relay or notify.Parent == coreGui then return end
-			releaseNativeTerrainRelay(true)
+			releaseNativeTerrainRelay()
 			state.waitGeneration += 1
 			signalChange()
 		end)
 		return relay.path, true
-	end
-
-	-- The relay through which Studio is to tell of each voxel written, where a
-	-- proof serialized a large Terrain, and then, with its name, that it does.
-	function api.watchTerrain(watching: any): { string }?
-		local relay = nativeTerrainRelay
-		if watching ~= true then
-			if relay ~= nil and relay.watch == "asked" and relay.notify.Name == watching then
-				terrainWatch.written(relay)
-				relay.watch = "on"
-			end
-			return nil
-		end
-		if terrainWatch.seconds < terrainWatch.wantedFrom or state.changeJournal ~= nil
-			or relay ~= nil and relay.watch == "on" and relay.notify.Parent ~= nil then
-			return nil
-		end
-		local path = prepareNativeTerrainRelay(false)
-		nativeTerrainRelay.watch = "asked"
-		return path
 	end
 
 	local function isEngineMutationById(instance: Instance, idMap: { [string]: any }?, expected: any?): boolean
@@ -5776,7 +5699,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if state.changeJournal ~= nil and not force then
 			return
 		end
-		releaseNativeTerrainRelay()
+		if force or nativeTerrainRelay == nil or not nativeTerrainRelay.attached then
+			releaseNativeTerrainRelay()
+		end
 		releaseLocalPushObservation()
 		localPushProofRequested = false
 		state.started = false
@@ -6351,8 +6276,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.getState(params: { [string]: any }, leaseId: string?): { [string]: any }
-		if params.watchTerrain ~= nil then
-			return { ok = true, watchTerrain = api.watchTerrain(params.watchTerrain) }
+		if params.terrainRelayAttached ~= nil then
+			local relay = nativeTerrainRelay
+			if relay ~= nil and relay.notify.Name == params.terrainRelayAttached and not relay.attached then
+				relay.attached = true
+				config.terrainProof.observe(function(): boolean
+					return nativeTerrainRelay ~= relay or relay.notify.Value
+				end)
+			end
+			return { ok = true }
 		end
 		-- Verifying inside the request that starts tracking leaves no gap in
 		-- which an edit could slip between the proof check and the new lease.
@@ -6557,7 +6489,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			if retainedProofLocal then
 				-- The next lease continues the proof's listeners, as after a pull.
-				releaseNativeTerrainRelay()
+				if nativeTerrainRelay ~= nil and not nativeTerrainRelay.attached then
+					releaseNativeTerrainRelay()
+				end
 				localPushObservation.cached, localPushObservation.stopped = true, true
 				acquireTrackingGuard(localPushObservation.guardId, tonumber(params.retainSeconds) or 60)
 				api.cancelWait()
@@ -6613,7 +6547,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 		local terrainRelayCreated = false
 		if params.nativeTerrainRelay == true and state.started then
-			local _, created = prepareNativeTerrainRelay(true)
+			local _, created = prepareNativeTerrainRelay()
 			terrainRelayCreated = created
 		end
 		local waitSeconds = tonumber(params.waitSeconds)
@@ -6671,7 +6605,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if params.nativeTerrainRelay == true and state.started then
-			response.nativeTerrainRelay = prepareNativeTerrainRelay(true)
+			response.nativeTerrainRelay = prepareNativeTerrainRelay()
+		elseif params.attachTerrainRelay == true and config.terrainProof.wantsObserver() then
+			response.terrainRelay = prepareNativeTerrainRelay()
 		end
 		response.trackingStarted = not wasTracking and state.started
 		if params.nativeAttributeRelay == true and type(params.trackingGuardId) == "string" then
@@ -6740,7 +6676,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		exportStructureObserver = nil
 		exportPropertyObserver = nil
 		stopTracking(true)
-		releaseNativeTerrainRelay(true)
 		for serviceName in pairs(serviceSignals) do
 			releaseServiceSignals(serviceName)
 		end

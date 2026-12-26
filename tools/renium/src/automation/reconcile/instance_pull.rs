@@ -1488,17 +1488,13 @@ fn stores_of_touched(
             debug_id: root.debug_id.clone(),
         })
         .collect::<Vec<_>>();
-    let state = bridge
-        .call_for_runtime_with_timeout(
-            "getStudioChangeState",
-            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-                "propertySchemaClasses": classes,
-                "copies": (!copies.is_empty()).then_some(&copies)}),
-            BridgeTarget::Edit,
-            runtime,
-            Some(Duration::from_secs(10)),
-        )
-        .and_then(|state| ensure_plugin_api_ok(&state).map(|()| state));
+    let state = studio_change_state(
+        bridge,
+        runtime,
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+            "propertySchemaClasses": classes,
+            "copies": (!copies.is_empty()).then_some(&copies)}),
+    );
     let Ok(state) = state else {
         return refused("Studio's state did not read");
     };

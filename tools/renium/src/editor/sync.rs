@@ -1437,8 +1437,8 @@ fn tell_apart(
     let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
         ids.contains(row.settings_id.as_str())
     };
-    let document = match document_of_targets(&bytes, chosen, true)? {
-        Some(document) => document,
+    let document = match document_of_targets(&bytes, chosen, true, || None)? {
+        Some((document, _)) => document,
         None => crate::settings::bytecode::decode_settings_bytecode(&bytes)?,
     };
     let mut values = editor_match_values(&document, &ids);
@@ -3588,12 +3588,18 @@ pub(crate) fn collect_project_editor_changes(
 /// its document is small and stays cached.
 const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 
+/// As many new instances below the pushed ones are left in the store file to
+/// the import that brings them; fewer are read with the others.
+const LEFT_NEW_ROWS_MIN: usize = if cfg!(test) { 1 } else { 1024 };
+
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
 /// that tell each of these from its siblings, and the roots. Every other
 /// instance of such a document stands unread (`held::stand_unchanged`), so
 /// the cost of the push follows what it pushes and not the store it is in.
+/// What stands below those the last sync did not have is left in the file, as
+/// it is by a push of the whole project (`PreparedEditorDocuments::created`).
 /// Empty where the collection may read past those instances; it then reads
 /// each store whole.
 fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDocuments> {
@@ -3635,9 +3641,21 @@ fn documents_of_targets(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
             ids.contains(instance.settings_id.as_str())
                 || !scripts.is_empty() && is_lua_source_class(&instance.class_name)
         };
-        let Ok(Some(document)) = document_of_targets(&bytes, chosen, args.exact_target_ids) else {
+        let last = (args.pair_state.as_ref())
+            .filter(|_| !args.exact_target_ids && args.edited_values.is_empty());
+        let synced = || {
+            let last = &last?.state;
+            let store = crate::automation::reconcile::last_synced_store(last, &service)?;
+            SettingsBytecode::decode_structure(&store).ok()
+        };
+        let Ok(Some((document, new))) =
+            document_of_targets(&bytes, chosen, args.exact_target_ids, synced)
+        else {
             return Ok(whole());
         };
+        if !new.is_empty() {
+            Arc::make_mut(&mut prepared.created).insert(service.clone(), new);
+        }
         prepared.documents.insert(service, Arc::new(document));
     }
     Ok(prepared)
@@ -3676,7 +3694,7 @@ fn documents_of_scripts(args: &PushEditorChangesArgs) -> Result<PreparedEditorDo
         let scripts = |instance: &crate::settings::bytecode::SettingsBytecodeInstance| {
             is_lua_source_class(&instance.class_name)
         };
-        if let Ok(Some(document)) = document_of_targets(&bytes, scripts, true) {
+        if let Ok(Some((document, _))) = document_of_targets(&bytes, scripts, true, || None) {
             prepared.documents.insert(service, Arc::new(document));
         }
     }
@@ -3696,14 +3714,16 @@ fn collect_verified_editor_changes(
     collect_project_editor_changes(args)
 }
 
-/// One store read for the instances `chosen` (see `documents_of_targets`).
-/// `None` where the store holds none of them, where they are all it holds, and
-/// for a store of an older version.
-fn document_of_targets(
+/// One store read for the instances `chosen` (see `documents_of_targets`), and
+/// the ids of those the store `synced` last does not have, where what stands
+/// below them is left in the file. `None` where the store holds none of them,
+/// where they are all it holds, and for a store of an older version.
+pub(crate) fn document_of_targets(
     bytes: &[u8],
     chosen: impl Fn(&crate::settings::bytecode::SettingsBytecodeInstance) -> bool + Sync,
     exact: bool,
-) -> Result<Option<SettingsBytecode>> {
+    synced: impl FnOnce() -> Option<SettingsBytecode>,
+) -> Result<Option<(SettingsBytecode, HashSet<String>)>> {
     use crate::settings::bytecode::blocks::{RowReader, is_block_store};
 
     if !is_block_store(bytes) {
@@ -3732,6 +3752,24 @@ fn document_of_targets(
             if !joined {
                 break;
             }
+        }
+    }
+    let mut new = HashSet::new();
+    let below = |index: &usize| read[*index] && !chosen(&document.instances[*index]);
+    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN
+        && let Some(synced) = synced()
+    {
+        let synced = (synced.instances.iter())
+            .map(|instance| instance.settings_id.as_str())
+            .collect::<HashSet<_>>();
+        new = (document.instances.iter().zip(&read))
+            .filter(|(instance, read)| **read && !synced.contains(instance.settings_id.as_str()))
+            .map(|(instance, _)| instance.settings_id.clone())
+            .collect();
+        let below = below_new_roots(&document, |id| new.contains(id));
+        for (instance, (read, below)) in document.instances.iter().zip(read.iter_mut().zip(below)) {
+            let class = instance.class_name.as_str();
+            *read &= !below || is_lua_source_class(class) || class == "PackageLink";
         }
     }
     // A request names an instance by its path, so each one on that path.
@@ -3770,7 +3808,7 @@ fn document_of_targets(
     (document.instances.par_iter_mut())
         .for_each(|instance| crate::settings::held::stand_unchanged(&mut instance.properties));
     stored.fill(&mut document, &rows)?;
-    Ok(Some(document))
+    Ok(Some((document, new)))
 }
 
 /// Whether a collection read an unread instance of a document for its
@@ -7602,8 +7640,7 @@ impl SentParts {
         instances
             .extend(made.map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new))));
         for store in &changes.created.stores {
-            let rows = store.document.instances.iter().zip(&store.untold);
-            let ids = rows.filter_map(|(row, untold)| untold.then_some(&*row.settings_id));
+            let ids = store.untold_ids();
             instances.extend(ids.map(|id| (key(&store.service, id), None)));
         }
         for change in &changes.property_changes {
@@ -10102,6 +10139,10 @@ fn services_sent_in_part(
         let rows = change.instances.iter().filter(|row| !row.anchor_only);
         let ids = rows.map(|row| row.settings_id.as_str());
         sent.entry(&change.service).or_default().extend(ids);
+    }
+    // What stands below a new instance is told of with it.
+    for store in &changes.created.stores {
+        (sent.entry(&store.service).or_default()).extend(store.untold_ids());
     }
     let in_part = sent.into_iter().filter(|(service, sent)| {
         let rows = documents.get(*service).and_then(Option::as_ref);
