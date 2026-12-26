@@ -609,6 +609,10 @@ impl Sides {
             Op::Add(id, node) => (id, node.parent.as_ref().unwrap()),
         };
         let send = send && self.is_found(id) && self.is_found(parent);
+        // Studio is asked for no move that the files have already.
+        let mut placed = self.files.clone();
+        op.apply(&mut placed);
+        let is_placed = placed == self.files;
         // A filter of the project may keep the value from Studio, but not one
         // that the same command sets beside it.
         let filter = match op {
@@ -636,7 +640,7 @@ impl Sides {
         }
         if matches!(op, Op::Rename(..) | Op::Move(..) | Op::Delete(_)) {
             let studio = self.studio.clone();
-            let took = send && self.restructure(op, pushed, rng)?;
+            let took = send && !is_placed && self.restructure(op, pushed, rng)?;
             if !goes_together(&self.common, &self.files, &self.studio) {
                 self.studio = studio;
                 self.baseline = None;
@@ -1226,7 +1230,7 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
-        &[90, 147, 4505, 4559, 995003702],
+        &[90, 147, 4505, 4559, 995003702, 996020969, 998028104],
         run_sync_seed,
     );
     let [lost, followed, alike, same] =

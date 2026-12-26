@@ -637,18 +637,14 @@ pub(super) fn changed_document_rows(
                         .contains(id)
             })
     });
-    let run = moved.clone();
     let told_in_place = || {
         if unresolvable_alone {
             return false;
         }
         let records = collect_service_settings_binary_instances(state);
         let lookup = build_settings_binary_instance_lookup(state, &records);
-        told_alone(file, state, &records, &lookup).is_some_and(|(told, _)| {
-            (0..records.len()).all(|index| {
-                let place = (run.as_ref()).map_or(Some(index), |run| run.in_store(index));
-                told.in_store(index) == place
-            })
+        told_alone(file, state, &records, &lookup).is_some_and(|(moved, _)| {
+            (0..records.len()).all(|index| moved.in_store(index) == Some(index))
         })
     };
     let mut changed = Vec::new();
@@ -2328,7 +2324,12 @@ fn changed_rows<'a>(
     };
     let stored_at_index = |index: usize| moved.map_or(Some(index), |moved| moved.in_store(index));
     let mut told_in_place_cached: Option<bool> = None;
-    let mut check_told_in_place = || *told_in_place_cached.get_or_insert_with(told_in_place);
+    let mut check_told_in_place = || {
+        if moved.is_some() {
+            return false;
+        }
+        *told_in_place_cached.get_or_insert_with(told_in_place)
+    };
     let precheck_other_ids_namesakes = match precheck_namesakes_in_place(
         paired,
         moved,
@@ -2610,12 +2611,34 @@ fn changed_rows<'a>(
             }
             None => true,
         };
+        // Whether an instance has a namesake in the copy with more of them.
+        let more_in_state = records.len() > ids.len();
+        let namesakes = std::cell::LazyCell::new(|| {
+            if more_in_state {
+                return Some(sibling_namesakes(records.len(), |row| {
+                    let row = &records[row];
+                    (row.parent_index, row.name, row.class_name)
+                }));
+            }
+            let stored = SettingsBytecode::held_structure(file).ok()?;
+            Some(sibling_namesakes(ids.len(), |row| {
+                let row = &stored.instances[row];
+                (row.parent_index, &row.name, &row.class_name)
+            }))
+        });
+        let has_namesake = |index: usize, stored: usize| {
+            let row = if more_in_state { index } else { stored };
+            (namesakes.as_ref()).is_none_or(|namesakes| namesakes[row])
+        };
+        let camera = now.viewport_camera;
+        let matched_alone = |read: &ReadStore<'_>| {
+            places.matched_alone(&ids, read, camera, stored_at, has_namesake)
+        };
         !camera_names_a_place
-            && (read.as_ref().is_some_and(|read| {
+            && read.as_ref().is_some_and(|read| {
                 places.stored_identities_stand(&ids, read, stored_at)
-                    && (camera_alike && same_values.iter().all(|same| *same)
-                        || places.matched_alone(&ids, read, now.viewport_camera, stored_at))
-            }) || check_told_in_place())
+                    && (camera_alike && same_values.iter().all(|same| *same) || matched_alone(read))
+            })
     } else if own_ids {
         // An instance that took another UniqueId under its id became another
         // instance, which the alignment matches.
@@ -2650,7 +2673,7 @@ fn changed_rows<'a>(
         });
         stand_as_stored || !renamed && places.kept_under_other_ids(&ids)
     };
-    if !(kept || moved.is_none() && check_told_in_place()) {
+    if !(kept || check_told_in_place()) {
         return whole("nothing tells every instance for the stored one at its place");
     }
     // The alignment puts the stored camera back before it compares anything
@@ -2862,35 +2885,37 @@ impl Places {
     /// Whether the alignment, matching instance by instance, takes each for
     /// the stored one `stored_at` gives: the viewport camera, a sole root, an
     /// instance whose own UniqueId is the stored one's and no other stored
-    /// instance's, and one that came with the stored one's id, which is not
-    /// Studio's. No such id may be that of another stored instance.
+    /// instance's, one that comes with the stored one's id where Studio did
+    /// not give that, and one that has no namesake. No instance may come with
+    /// such an id of another stored one.
     fn matched_alone(
         &self,
         stored_ids: &[String],
         read: &ReadStore,
         viewport_camera: Option<usize>,
         stored_at: impl Fn(usize) -> Option<usize>,
+        has_namesake: impl Fn(usize, usize) -> bool,
     ) -> bool {
         let stored_places = unique_id_places(&read.unique_ids);
-        let mut known = None;
+        let known = std::cell::LazyCell::new(|| stored_ids.iter().collect::<AHashSet<_>>());
         self.ids.iter().enumerate().all(|(index, id)| {
             let stored = stored_at(index);
-            let of_studio = id.starts_with("debug:");
-            let own_id = !of_studio && stored.is_some_and(|stored| stored_ids[stored] == *id);
-            let of_another = !of_studio
-                && !own_id
-                && known
-                    .get_or_insert_with(|| stored_ids.iter().collect::<AHashSet<_>>())
-                    .contains(id);
-            !of_another
-                && stored.is_none_or(|stored| {
-                    own_id
-                        || viewport_camera == Some(index)
-                        || self.sole_root == Some(index)
-                        || self.told_alone[index]
-                            && stored_places.get(&read.captured_unique_ids[index])
-                                == Some(&Some(stored))
-                })
+            if !id.starts_with("debug:") {
+                if stored.is_some_and(|stored| stored_ids[stored] == *id) {
+                    return true;
+                }
+                if known.contains(id) {
+                    return false;
+                }
+            }
+            let Some(stored) = stored else {
+                return true;
+            };
+            viewport_camera == Some(index)
+                || self.sole_root == Some(index)
+                || self.told_alone[index]
+                    && stored_places.get(&read.captured_unique_ids[index]) == Some(&Some(stored))
+                || !has_namesake(index, stored)
         })
     }
 
@@ -2944,20 +2969,31 @@ fn unique_id_places(digests: &[[u8; 16]]) -> AHashMap<[u8; 16], Option<usize>> {
     places
 }
 
-/// For each instance, whether it or an instance above it has a sibling of
-/// its name and class. `None` where an instance stands before its parent,
-/// which the alignment takes for no order at all.
-fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
-    let mut first = AHashMap::with_capacity(records.len());
-    let mut namesakes = vec![false; records.len()];
-    for (index, record) in records.iter().enumerate() {
-        if let Some(earlier) =
-            first.insert((record.parent_index, record.name, record.class_name), index)
-        {
+/// For each of `count` instances, whether a sibling has its name and class,
+/// which `named` gives with its parent.
+fn sibling_namesakes<'a>(
+    count: usize,
+    named: impl Fn(usize) -> (Option<usize>, &'a str, &'a str),
+) -> Vec<bool> {
+    let mut first = AHashMap::with_capacity(count);
+    let mut namesakes = vec![false; count];
+    for index in 0..count {
+        if let Some(earlier) = first.insert(named(index), index) {
             namesakes[earlier] = true;
             namesakes[index] = true;
         }
     }
+    namesakes
+}
+
+/// For each instance, whether it or an instance above it has a sibling of
+/// its name and class. `None` where an instance stands before its parent,
+/// which the alignment takes for no order at all.
+fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
+    let mut namesakes = sibling_namesakes(records.len(), |index| {
+        let record = &records[index];
+        (record.parent_index, record.name, record.class_name)
+    });
     if namesakes.iter().any(|namesake| *namesake) {
         for (index, record) in records.iter().enumerate() {
             if let Some(parent) = record.parent_index {
