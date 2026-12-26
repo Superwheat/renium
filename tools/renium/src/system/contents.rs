@@ -72,8 +72,11 @@ pub(crate) fn has_settled(modified: SystemTime, at: SystemTime) -> bool {
 struct Stamp {
     length: u64,
     modified: SystemTime,
+    /// When anything of the file last changed, which a program that sets its
+    /// last write back cannot set back too. Some file systems do not tell.
+    changed: Option<SystemTime>,
     #[cfg(unix)]
-    node: (u64, u64, i64, i64),
+    node: (u64, u64),
     #[cfg(windows)]
     created: u64,
 }
@@ -154,8 +157,29 @@ pub(crate) fn holds(path: &Path, expected: &FileBytes) -> io::Result<bool> {
 }
 
 impl Seen {
+    #[cfg(unix)]
     pub(crate) fn at(path: &Path) -> io::Result<Self> {
-        fs::metadata(path).map(|metadata| Self::of(&metadata))
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path)?;
+        let changed = u64::try_from(metadata.ctime())
+            .ok()
+            .zip(u32::try_from(metadata.ctime_nsec()).ok())
+            .map(|(seconds, nanos)| SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos));
+        Ok(Self::of(&metadata, changed))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn at(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let opened = fs::File::options()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path);
+        match opened {
+            Ok(file) => Ok(Self::of(&file.metadata()?, changed_at(&file))),
+            Err(_) => fs::metadata(path).map(|metadata| Self::of(&metadata, None)),
+        }
     }
 
     /// Its length and its last write.
@@ -168,7 +192,7 @@ impl Seen {
         self.stamp.filter(|_| self.settled)
     }
 
-    fn of(metadata: &fs::Metadata) -> Self {
+    fn of(metadata: &fs::Metadata, changed: Option<SystemTime>) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
@@ -176,20 +200,16 @@ impl Seen {
         let stamp = metadata.modified().ok().map(|modified| Stamp {
             length: metadata.len(),
             modified,
+            changed,
             #[cfg(unix)]
-            node: (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ),
+            node: (metadata.dev(), metadata.ino()),
             #[cfg(windows)]
             created: metadata.creation_time(),
         });
         let now = SystemTime::now();
         Self {
             stamp,
-            settled: stamp.is_some_and(|stamp| has_settled(stamp.modified, now)),
+            settled: changed.is_some_and(|changed| has_settled(changed, now)),
         }
     }
 
@@ -254,6 +274,34 @@ impl Seen {
             Memory::keep(path, stamp, Arc::downgrade(&content.0), sha256);
         }
     }
+}
+
+#[cfg(windows)]
+fn changed_at(file: &fs::File) -> Option<SystemTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    /// The ticks of 100 ns from the start of 1601 to that of 1970.
+    const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    let mut basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: 0,
+    };
+    let told = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    let ticks = u64::try_from(basic.ChangeTime - UNIX_EPOCH_TICKS).ok()?;
+    let since = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    (told != 0).then(|| SystemTime::UNIX_EPOCH + since)
 }
 
 impl Deref for FileBytes {
@@ -372,13 +420,14 @@ mod tests {
                 .set_modified(at)
         };
         write("return 1", before)?;
+        std::thread::sleep(Duration::from_millis(150));
         let first = read(&path)?;
         let again = read(&path)?;
         assert!(Arc::ptr_eq(&first.0, &again.0), "the same bytes are shared");
         assert!(holds(&path, &first)?);
         assert_eq!(sha256(&path)?, (sha256_hex(b"return 1"), 8));
 
-        write("return 2", before + Duration::from_secs(1))?;
+        write("return 2", before)?;
         assert!(!holds(&path, &first)?);
         assert_eq!(*read(&path)?, *b"return 2");
         assert_eq!(sha256(&path)?, (sha256_hex(b"return 2"), 8));
@@ -416,8 +465,9 @@ mod tests {
         let stamp = Stamp {
             length: 0,
             modified: SystemTime::UNIX_EPOCH,
+            changed: None,
             #[cfg(unix)]
-            node: (0, 0, 0, 0),
+            node: (0, 0),
             #[cfg(windows)]
             created: 0,
         };
