@@ -3027,41 +3027,52 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 	end
 
-	function api.resolveWorldInstance(pathText)
+	-- What `pathText` names in the world, from Workspace unless it starts at
+	-- `game`. Of several the one nearest to `from`, or to the player's character
+	-- and else the camera, that is not in `passed`; and then how many there are.
+	function api.resolveWorldInstance(pathText: string, from: Vector3?, passed: { [any]: boolean }?): (any, string?, number?)
 		if pathText == "" then
 			return nil, "Missing world instance path"
 		end
 		local segments = splitAutomationPath(pathText)
-		local current = game
-		local index = 1
-		local firstName = parseGuiSegment(segments[1] or "")
-		if firstName == "game" then
-			index = 2
-		elseif firstName == "Workspace" or firstName == "workspace" then
-			current = game:GetService("Workspace")
-			index = 2
-		else
-			current = game:GetService("Workspace")
-		end
-		while index <= #segments do
+		local first = parseGuiSegment(segments[1])
+		local found = { if first == "game" then game else workspace }
+		local players = game:GetService("Players")
+		for index = if first == "game" or first == "Workspace" or first == "workspace" then 2 else 1, #segments do
 			local name, ordinal = parseGuiSegment(segments[index])
-			local matches = sameNameChildren(current, name)
-			local nextInstance = if ordinal ~= nil then matches[ordinal] else matches[1]
-			if nextInstance == nil then
-				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
+			local matches = {}
+			for _, parent in found do
+				local named = sameNameChildren(parent, name)
+				if ordinal then
+					named = { named[ordinal] }
+				end
+				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if ordinal == nil and #matches > 1 then
-				return nil,
-					("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
-						name,
-						#matches,
-						current:GetFullName()
-					)
+			-- A test's only player keeps the name of their account.
+			if #matches == 0 and found[1] == workspace and name == "Player1" and #players:GetPlayers() == 1 then
+				matches = { players:GetPlayers()[1].Character }
 			end
-			current = nextInstance
-			index += 1
+			if #matches == 0 then
+				return nil, ("Path segment '%s' not found under %s"):format(segments[index], found[1]:GetFullName())
+			end
+			found = matches
 		end
-		return current
+		if #found == 1 then
+			return found[1]
+		end
+		local player = players.LocalPlayer
+		local character = player and player.Character
+		local at = from or if character then character:GetPivot().Position else workspace.CurrentCamera.CFrame.Position
+		local nearest, distance = nil, math.huge
+		for _, instance in found do
+			local away = if instance:IsA("PVInstance") and not (passed and passed[instance])
+				then (instance:GetPivot().Position - at).Magnitude
+				else math.huge
+			if away < distance then
+				nearest, distance = instance, away
+			end
+		end
+		return nearest, `{#found} instances are called {pathText}; add [n]`, #found
 	end
 
 	local function underPointer(position: Vector2, scope)
@@ -3231,8 +3242,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if target or found.candidates or not inWorld or string.find(path, "::", 1, true) then
 			return target, found
 		end
-		local object, problem = api.resolveWorldInstance(path)
-		if object == nil then
+		local object, problem, several = api.resolveWorldInstance(path)
+		if several then
+			return nil, { ok = false, error = if object then `{problem}: the nearest is {pathOf(object)}` else problem }
+		elseif object == nil then
 			return nil, { ok = false, absent = true, error = problem }
 		elseif not (object:IsA("BasePart") or object:IsA("Model")) then
 			return nil, { ok = false, error = `{object:GetFullName()} is not a BasePart, Model or GUI element` }

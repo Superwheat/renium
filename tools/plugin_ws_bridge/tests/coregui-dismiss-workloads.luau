@@ -68,6 +68,8 @@ local SUPERCLASS = {
 	ViewportFrame = "GuiObject",
 	GuiButton = "GuiObject",
 	Part = "BasePart",
+	BasePart = "PVInstance",
+	Model = "PVInstance",
 	Workspace = "Model",
 	DragDetector = "ClickDetector",
 	IntValue = "ValueBase",
@@ -3085,6 +3087,23 @@ message = failure({ clickPath("Workspace.Props") })
 assert(message == "Workspace.Props is not a BasePart, Model or GUI element", message)
 message = failure({ clickPath("workspace.Gone") })
 assert(message == "Path segment 'Gone' not found under Workspace", message)
+
+local coins = new("Folder", workspace, { Name = "Coins" })
+for _, x in { 40, 5, -20 } do
+	local coin = new("Part", coins, { Name = "Coin" })
+	new("Decal", coin, { Name = if x == 5 then "Star" else "Face" })
+	rawset(coin, "GetPivot", function()
+		return roblox.CFrame.new(x, 0, 0)
+	end)
+end
+local near = roblox.Vector3.new(30, 0, 0)
+local first, _, several = api.resolveWorldInstance("Workspace.Coins.Coin", near)
+assert(first == coins:GetChildren()[1] and several == 3)
+assert(api.resolveWorldInstance("Coins.Coin", near, { [first] = true }) == coins:GetChildren()[2])
+assert(api.resolveWorldInstance("Coins.Coin[3]", near) == coins:GetChildren()[3])
+assert(api.resolveWorldInstance("Coins.Coin.Star") == coins:GetChildren()[2]:GetChildren()[1])
+message = failure({ clickPath("Workspace.Coins.Coin") })
+assert(string.find(message, "^3 instances are called Workspace.Coins.Coin; add %[n%]: the nearest is Workspace.Coins.Coin%[%d%]$"), message)
 
 -- Fingers go their own ways at once: the moves run beside the actions after them.
 local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}

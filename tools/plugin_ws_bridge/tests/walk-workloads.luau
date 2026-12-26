@@ -83,6 +83,9 @@ function Fake:GetBoundingBox()
 	end
 	return CFrame.new((low + high) / 2), high - low
 end
+function Fake:GetPivot()
+	return if self.ClassName == "Model" then (self:GetBoundingBox()) else self.CFrame
+end
 function Fake:Destroy()
 	table.remove(self.Parent.children, table.find(self.Parent.children, self))
 	self.Parent = nil
@@ -353,12 +356,25 @@ local walker = BridgeWalk.create({
 			end
 		end
 	end,
-	resolve = function(path)
+	resolve = function(path, from, passed)
+		if path == "Coins.Any" then
+			local coins, nearest = Workspace:FindFirstChild("Coins").children, nil
+			for _, coin in coins do
+				local before = passed and passed[coin]
+				if not before and (nearest == nil or from and (coin.Position - from).Magnitude < (nearest.Position - from).Magnitude) then
+					nearest = coin
+				end
+			end
+			return nearest, "add [n]", #coins
+		end
 		local instance = Workspace
 		for name in string.gmatch(path, "[^%.]+") do
 			instance = assert(instance:FindFirstChild(name), path)
 		end
 		return instance
+	end,
+	pathOf = function(instance)
+		return instance:GetFullName()
 	end,
 })
 local function go(targets, options)
@@ -535,6 +551,33 @@ world.cancelled = function()
 end
 assert(not pcall(go, { { 30, 3, 0 } }), "a cancelled request stops the walk")
 assert((character.goal - character.root.Position).Magnitude < 0.1, "a cancelled walk leaves the character standing")
+
+scene()
+part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(80, 1, 80))
+coins = new("Folder", Workspace, { Name = "Coins" })
+for index, x in { 25, -9, 12 } do
+	part(coins, `Any{index}`, Vector3.new(x, 1, -5), Vector3.new(1, 1, 1)).CanCollide = false
+end
+character.feet, character.goal = Vector3.new(20, 0, -5), nil
+character.pose()
+local nearest = go({ "Coins.Any", "Coins.Any", "Coins.Any" })
+arrives(nearest, 3, "three of one name")
+assert(
+	table.concat(nearest.reached, "; ")
+		== "touched Workspace.Coins.Any1, the nearest of 3; touched Workspace.Coins.Any3, the nearest of 3; touched Workspace.Coins.Any2, the nearest of 3",
+	table.concat(nearest.reached, "; ")
+)
+says(go({ "Coins.Any", "Coins.Any", "Coins.Any", "Coins.Any" }), "there are 3, and each was a target before", "more targets than there are of the name")
+character.feet, character.goal = Vector3.new(15, 0, 15), nil
+character.pose()
+world.onFrame = function()
+	if #coins.children == 3 and character.feet.Z < 8 then
+		coins:FindFirstChild("Any3"):Destroy()
+	end
+end
+local other = go({ "Coins.Any" })
+arrives(other, 1, "one that is gone before the character is there")
+assert(other.reached[1] == "touched Workspace.Coins.Any1, the nearest of 2", other.reached[1])
 
 for _, carried in { true, false } do
 	for phase = 0, 3 do
