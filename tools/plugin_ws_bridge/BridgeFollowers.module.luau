@@ -14,10 +14,13 @@ export type Followers = {
 -- By the name and class of a value, the one that its setter changes too.
 local BESIDE: { [string]: { [string]: string } } = {
 	AcousticSimulationEnabled = { AudioEmitter = "SimulationFidelity", AudioListener = "SimulationFidelity" },
+	BinType = { HopperBin = "TextureContent" },
 	LimitEnabled = { TorsionSpringConstraint = "LimitsEnabled" },
 	LimitsEnabled = { TorsionSpringConstraint = "LimitEnabled" },
 	MeshContent = { SpecialMesh = "MeshType" },
 	MeshId = { SpecialMesh = "MeshType" },
+	OverlayTextureContent = { CharacterMesh = "OverlayTextureId" },
+	OverlayTextureId = { CharacterMesh = "OverlayTextureContent" },
 	PressedThreshold = { InputBinding = "ReleasedThreshold" },
 	PrimaryAxisOnly = { AlignOrientation = "AlignType" },
 	PrimaryTangentAxis = { LinearVelocity = "SecondaryTangentAxis" },
@@ -28,6 +31,7 @@ local BESIDE: { [string]: { [string]: string } } = {
 	TextureId = { SpecialMesh = "MeshType" },
 	Throttle = { VehicleSeat = "ThrottleFloat" },
 	ThrottleFloat = { VehicleSeat = "Throttle" },
+	VRTiltAndRollEnabled = { Camera = "CFrame" },
 	VelocityConstraintMode = { LinearVelocity = "ForceLimitMode" },
 }
 
@@ -56,7 +60,8 @@ end
 -- attachment are. Enabled is saved under other names.
 function BridgeFollowers.isView(className: string, name: string): boolean
 	local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(className, name)
-	return descriptor ~= nil and descriptor.serialization == "DoesNotSerialize" and name ~= "Enabled"
+	return descriptor ~= nil and name ~= "Enabled"
+		and (descriptor.serialization == "DoesNotSerialize" or type(descriptor.serialization) == "table")
 end
 
 function BridgeFollowers.beside(instance: Instance, name: string): string?

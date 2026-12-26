@@ -2184,6 +2184,12 @@ fn changes_with_another(class_name: &str, property_name: &str) -> bool {
     matches!(
         (class_name, property_name),
         ("AlignOrientation", "PrimaryAxisOnly" | "AlignType")
+            | ("Camera", "VRTiltAndRollEnabled")
+            | (
+                "CharacterMesh",
+                "OverlayTextureContent" | "OverlayTextureId",
+            )
+            | ("HopperBin", "BinType" | "TextureContent")
             | (
                 "AudioEmitter" | "AudioListener",
                 "AcousticSimulationEnabled" | "SimulationFidelity",

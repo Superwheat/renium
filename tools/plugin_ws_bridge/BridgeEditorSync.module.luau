@@ -3498,6 +3498,8 @@ local function changedPropertyNames(properties, forVerification)
 			names[#names + 1] = propertyName
 		end
 	end
+	-- Of two that change each other the finer one comes last: Steer, SteerFloat.
+	table.sort(names)
 	if properties.MeshId ~= nil then
 		names[#names + 1] = "MeshId"
 	end
@@ -5191,26 +5193,29 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
-	for _, leads in { true, false } do
-		for _, entry in ipairs(snapshot.properties) do
-			if BridgeFollowers.leads(entry.name) ~= leads then
-				continue
-			end
-			local instance = replacements[entry.instance] or entry.instance
-			local value = if typeof(entry.value) == "Instance"
-				then replacements[entry.value] or entry.value
-				else entry.value
-			local okRead, current = readProperty(instance, entry.name)
-			if typeof(value) == "Font" or not okRead or not propertyValuesEqual(instance, entry.name, current, value) then
-				local okWrite, writeError = writePropertyForSync(instance, entry.name, value, ctx)
-				if not okWrite then
-					-- A weld-held part keeps the engine's value; when that already is
-					-- the journaled value within tolerance, the restore is complete.
-					local okAgain, after = readProperty(instance, entry.name)
-					if typeof(value) == "Font"
-						or not (okAgain and propertyValuesEqual(instance, entry.name, after, value)) then
-						error(`Could not restore {instance:GetFullName()}.{entry.name}: {writeError}`)
-					end
+	local entries, following = {}, {}
+	for _, entry in ipairs(snapshot.properties) do
+		table.insert(if BridgeFollowers.leads(entry.name) then entries else following, entry)
+	end
+	table.sort(entries, function(a, b)
+		return a.name < b.name
+	end)
+	table.move(following, 1, #following, #entries + 1, entries)
+	for _, entry in ipairs(entries) do
+		local instance = replacements[entry.instance] or entry.instance
+		local value = if typeof(entry.value) == "Instance"
+			then replacements[entry.value] or entry.value
+			else entry.value
+		local okRead, current = readProperty(instance, entry.name)
+		if typeof(value) == "Font" or not okRead or not propertyValuesEqual(instance, entry.name, current, value) then
+			local okWrite, writeError = writePropertyForSync(instance, entry.name, value, ctx)
+			if not okWrite then
+				-- A weld-held part keeps the engine's value; when that already is
+				-- the journaled value within tolerance, the restore is complete.
+				local okAgain, after = readProperty(instance, entry.name)
+				if typeof(value) == "Font"
+					or not (okAgain and propertyValuesEqual(instance, entry.name, after, value)) then
+					error(`Could not restore {instance:GetFullName()}.{entry.name}: {writeError}`)
 				end
 			end
 		end
@@ -12330,7 +12335,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 						BridgeCollisionGroups.noteWrite(stats, desired)
 					end
 				end
-				local mayBeByteColor = isProperty and encoding == "color3" and propName == "Color"
 				local yields = last > first
 				local rollbackInstances = col.rollbackInstances
 				local rollbackOldValues = col.rollbackOldValues
@@ -12425,7 +12429,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					if after == desired or (same ~= nil and same(after, desired, instance)) then
 						verified += 1
-					elseif mayBeByteColor and instance:IsA("BasePart") and colorBytesEqual(after, desired) then
+					elseif isProperty and propertyValuesEqual(instance, propName, after, desired) then
 						stats.exactRetained = false
 						verified += 1
 					else

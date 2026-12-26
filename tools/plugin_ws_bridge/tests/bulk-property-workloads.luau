@@ -863,14 +863,20 @@ do
 		CFrame = roblox.CFrame.new(0, 0, 0),
 	}, nil, byteColor)
 	ws.children[2] = make("PointLight", nil, { Name = "FloatLight", Color = roblox.Color3.new(0.5, 0.5, 0.5) })
+	-- A half turn reads back as the opposite one.
+	ws.children[3] = fake({ Name = "Handle", ClassName = "DragDetector", Parent = ws, Orientation = roblox.Vector3.new(0, 0, 0) }, nil, function(props, key, value)
+		props[key] = roblox.Vector3.new(value.X, value.Y - 360, value.Z)
+	end)
 	local call = transaction(sync({ workspace = ws }).api, "tx-eq")
 	local c, s = math.cos(5e-5), math.sin(5e-5)
-	local result = bulk(call, tree({ "BytePart", "Part", "FloatLight", "PointLight" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 } }), {
+	local names = { "BytePart", "Part", "FloatLight", "PointLight", "Handle", "DragDetector" }
+	local result = bulk(call, tree(names, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 }, { 0, 1, 4, 5 } }), {
+		column("Orientation", "vector3", { 3 }, { { 0, 180, 90 } }),
 		column("Color", "color3", { 1, 2 }, { { 0.5, 0.5, 0.5 }, { 0.50005, 0.5, 0.5 } }),
 		column("Size", "vector3", { 1 }, { { 4.00005, 1, 2 } }),
 		column("CFrame", "cframe", { 1 }, { 0, 0, 0, c, -s, 0, s, c, 0, 0, 0, 1 }),
 	})
-	assert(result.ok == true and result.verified == 4 and result.propertyUpdated == 4, "all 4 edits (byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
+	assert(result.ok == true and result.verified == 5 and result.propertyUpdated == 5, "all 5 edits (half turn, byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
 	assert(result.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
 	call("commitTransaction")
 end
