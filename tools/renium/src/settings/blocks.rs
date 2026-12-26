@@ -1664,11 +1664,6 @@ impl<'a> BlockStore<'a> {
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 
-    /// Every instance with its id, name, class and parent, and no values.
-    pub(crate) fn structure(&self) -> Result<SettingsBytecode> {
-        self.structure_of(self.structure_frame()?)
-    }
-
     /// The payload the instances are read from.
     pub(super) fn structure_frame(&self) -> Result<Vec<u8>> {
         self.content(self.structure)
