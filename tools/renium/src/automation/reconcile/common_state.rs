@@ -2558,6 +2558,14 @@ pub(crate) fn pulled_edits(
         project.entries.insert(path.clone(), held.clone());
     }
     leave_out_moved(&mut project, lost)?;
+    let stores = baseline.entries.keys();
+    let stores = stores.filter(|path| is_store_path(path) && (lost.is)(path));
+    let stores = stores.cloned().collect::<Vec<_>>();
+    for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {
+        let text = project.entries.remove(&from);
+        (project.entries).extend(text.map(|text| (to.clone(), text)));
+        differences.extend([from, to]);
+    }
     let [files, there] = apart;
     if !there.entries.is_empty() {
         for side in [&mut project, &mut baseline] {

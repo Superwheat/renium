@@ -5,6 +5,7 @@
 
 use std::thread::JoinHandle;
 
+use super::lost_stores::gone_with_stores;
 use super::*;
 use crate::project::storage;
 use crate::snapshot::export::is_store_path;
@@ -664,8 +665,16 @@ pub(super) fn learn_studio(
     state.leave_found(studio, files)?;
     let known = ScopeSet::new(state.known.iter().flat_map(|open| &open.scopes));
     let within = ScopeSet::new(compared.map_or(&[][..], |(paths, _)| paths));
+    let has_file = |path: &Path| files.entries.contains_key(path);
     let gone = (last.hashes.keys())
-        .filter(|path| within.contains(path) && !files.entries.contains_key(*path));
+        .filter(|path| within.contains(path) && !has_file(path))
+        .collect::<Vec<_>>();
+    // Of a store that they lost the files say nothing.
+    let lost = gone.iter().filter(|path| is_store_path(path));
+    let lost = lost.map(|path| (*path).clone()).collect::<Vec<_>>();
+    let with_lost = gone_with_stores(&lost, gone.iter().copied(), &has_file);
+    let with_lost = with_lost.chain(&lost).collect::<HashSet<_>>();
+    let gone = (gone.iter().copied()).filter(|path| !with_lost.contains(path));
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)

@@ -1575,8 +1575,11 @@ impl ExportProjectStage {
             .as_ref()
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
-        let moved = guard.moved_out(project_root, current, staged)?;
-        let merges = !conflicts.is_empty() || !moved.is_empty();
+        let lost = guard.lost_stores(current, staged);
+        let moved = guard.moved_out(project_root, &lost)?;
+        let merges = !conflicts.is_empty()
+            || !moved.is_empty()
+            || guard.changed_form(project_root, &lost, &kept);
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
@@ -2429,25 +2432,38 @@ impl PullGuard {
             && (is_store_path(path) || self.gone_with_stores.contains(path))
     }
 
-    /// What the files moved out of the stores that they lost and the pull
-    /// writes again.
-    fn moved_out(
+    /// The stores that the files lost and the pull writes again.
+    fn lost_stores(
         &self,
-        project_root: &Path,
         current: &BTreeMap<PathBuf, PublishEntryState>,
         staged: &BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Vec<MovedOut>> {
-        let Some(files) = &self.last_sync else {
-            return Ok(Vec::new());
-        };
-        let lost = (files.hashes.keys())
+    ) -> Vec<PathBuf> {
+        (self.last_sync.iter())
+            .flat_map(|files| files.hashes.keys())
             .filter(|path| is_store_path(path) && staged.contains_key(*path))
             .filter(|path| self.is_lost(path, current))
             .cloned()
-            .collect::<Vec<_>>();
-        if lost.is_empty() {
+            .collect()
+    }
+
+    /// Whether one of the files `kept` is a script of a `lost` store that the
+    /// last sync has in the other form of its file.
+    fn changed_form(&self, project_root: &Path, lost: &[PathBuf], kept: &[PathBuf]) -> bool {
+        let Some(files) = self.last_sync.as_ref().filter(|_| !lost.is_empty()) else {
+            return false;
+        };
+        let folders = script_folders(project_root, lost);
+        (kept.iter())
+            .filter(|path| folders.iter().any(|(_, folder)| path.starts_with(folder)))
+            .filter_map(|path| crate::automation::reconcile::other_file_form(path))
+            .any(|other| files.hashes.contains_key(&other))
+    }
+
+    /// What the files moved out of the `lost` stores.
+    fn moved_out(&self, project_root: &Path, lost: &[PathBuf]) -> Result<Vec<MovedOut>> {
+        let Some(files) = self.last_sync.as_ref().filter(|_| !lost.is_empty()) else {
             return Ok(Vec::new());
-        }
+        };
         let mut changed = Vec::new();
         for file in crate::project::storage::store_files(project_root)? {
             let Ok(path) = file.strip_prefix(project_root).map(Path::to_path_buf) else {
@@ -2458,7 +2474,7 @@ impl PullGuard {
                 changed.push((path, store));
             }
         }
-        moved_out(&lost, |path| files.kept(path), changed)
+        moved_out(lost, |path| files.kept(path), changed)
     }
 
     /// Keeps the files' values in the staged stores where Studio holds what

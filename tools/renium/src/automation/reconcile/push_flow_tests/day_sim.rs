@@ -286,7 +286,8 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str) -> Node {
         let names = value.get("pathSegments").and_then(Value::as_array);
         let names = names.map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
         let path = names.map(|names| format!("/{}", names.join("/")));
-        text(value).map(str::to_string).or(target).or(path)
+        let target = [target, path].into_iter().flatten().collect::<String>();
+        (text(value).map(str::to_string)).or(Some(target).filter(|target| !target.is_empty()))
     });
     Node {
         name: instance.name.clone(),
@@ -455,14 +456,14 @@ fn take_push(
         .values_mut()
         .filter_map(|node| node.value.as_mut())
     {
-        if let Some(path) = value.strip_prefix('/') {
-            let path = path.split('/').map(str::to_string).collect::<Vec<_>>();
-            *value = instance_at(&placed, &path).unwrap_or(value).clone();
-        } else if !placed.nodes.contains_key(value)
-            && let Some((own, _)) = value.split_once('~')
-        {
-            *value = own.to_string();
-        }
+        let (id, path) = value.split_once('/').unwrap_or((value, ""));
+        let own = id.split('~').next().unwrap_or(id);
+        let known = [id, own]
+            .into_iter()
+            .find(|id| placed.nodes.contains_key(*id));
+        let path = path.split('/').map(str::to_string).collect::<Vec<_>>();
+        let there = || instance_at(&placed, &path).map(String::as_str);
+        *value = known.or_else(there).unwrap_or(own).to_string();
     }
     for ((service, id), (source, path)) in sources {
         let held = held_in(studio, &service, &id);
@@ -1159,6 +1160,15 @@ impl<'a> Day<'a> {
                     self.leaving.extend(names_of(folder));
                 }
                 self.note_emptied(&from, &scripts);
+                // A folder in it that a move left without a script before.
+                for [gone, _] in &self.moved {
+                    let within = gone.ancestors().skip(1);
+                    for folder in within.take_while(|dir| dir.starts_with(&from) && *dir != from) {
+                        if !scripts.iter().any(|script| script.starts_with(folder)) {
+                            self.leaving.extend(names_of(folder).pop());
+                        }
+                    }
+                }
                 let old = names_of(Path::new(from.file_name().unwrap()));
                 fs::create_dir_all(self.root.join(&into))?;
                 fs::rename(self.root.join(&from), self.root.join(&to))?;
@@ -1618,10 +1628,11 @@ impl<'a> Day<'a> {
         studio_marks(&twins).into_keys().collect()
     }
 
-    /// What the saved place has in the services of a pull without a conflict.
+    /// What the saved place has in the services of a pull without a conflict,
+    /// or of a push that the files decide.
     fn saved_of_pull(&self, answer: &Answer) -> Marks {
-        let pulled =
-            answer.text.contains("\"services\":") && !answer.text.contains("\"conflicts\":");
+        let pulled = answer.yields[1] && !answer.held
+            || answer.text.contains("\"services\":") && !answer.text.contains("\"conflicts\":");
         let mut saved = self.saved.clone();
         (saved.nodes).retain(|id, _| {
             let within = |one| self.saved.service_of(id) == Some(one);
@@ -1735,7 +1746,7 @@ impl<'a> Day<'a> {
         if answer.held {
             let stay = |marks: &Marks| {
                 let mut marks = marks.clone();
-                marks.retain(|mark, _| !self.leaving.contains(mark));
+                marks.retain(|mark, _| !self.leaving.contains(mark) && !away.contains_key(mark));
                 marks
             };
             for (after, before) in [
@@ -1811,22 +1822,19 @@ impl<'a> Day<'a> {
         // all, stays gone when it opens its place.
         let pulled = self.saved_of_pull(answer);
         let gone = self.saved_own.iter().filter(|mark| {
-            on(&after, mark) == [false; 2]
-                && (live && !answer.held
-                    || pulled.contains_key(*mark)
-                    || answer.yields[1] && before[1].contains_key(*mark))
+            on(&after, mark) == [false; 2] && (live && !answer.held || pulled.contains_key(*mark))
         });
         for mark in gone.cloned().collect::<Vec<_>>() {
             self.saved_own.remove(&mark);
             self.dropped[0].insert(mark);
         }
+        (self.saved_own).retain(|mark| on(&after, mark) != [true; 2]);
         for mark in after[0]
             .keys()
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
         {
             self.synced.insert(mark.clone());
             self.saved_dropped.remove(mark);
-            self.saved_own.remove(mark);
             self.saved_alone.remove(mark);
             for dropped in &mut self.dropped {
                 dropped.remove(mark);
@@ -2045,9 +2053,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 19] = [
+    const FAILED: [u64; 22] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
-        996000210, 1000000704, 1001000270, 1002000305,
+        996000210, 997100899, 1000000704, 1001000270, 1001000539, 1002000305, 1002000701,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2060,6 +2068,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
         6,
         &[
             9, 11, 202, 455, 588, 813, 1017, 999000325, 999000677, 999000819, 1000001130,
+            1003001062, 1003002068,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );

@@ -2439,8 +2439,8 @@ pub(crate) fn push_project(
         (&mut unheld, &mut learned),
     );
     let mut summary = pushed?;
-    learned.keep_synced(context, bridge)?;
     if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
+        learned.keep_synced(context, bridge)?;
         remember_mapped(root, &state, services)?;
     }
     if let Some(unkept) = unkept {
