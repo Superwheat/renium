@@ -2192,10 +2192,10 @@ fn changes_with_another(class_name: &str, property_name: &str) -> bool {
             )
             | (
                 "DoubleConstrainedValue" | "IntConstrainedValue",
-                "ConstrainedValue" | "Value",
+                "ConstrainedValue" | "MaxValue" | "MinValue" | "Value",
             )
             | ("HopperBin", "BinType" | "TextureContent")
-            | ("Humanoid", "Health")
+            | ("Humanoid", "Health" | "MaxHealth")
             | (
                 "AudioEmitter" | "AudioListener",
                 "AcousticSimulationEnabled" | "SimulationFidelity",

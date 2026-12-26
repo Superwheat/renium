@@ -11800,6 +11800,19 @@ mod never_serialized_properties {
     use super::*;
 
     #[test]
+    fn text_is_the_bytes_a_capture_gives_for_it() {
+        let bytes = serde_json::json!({"_type": "BinaryString", "base64": "eA=="});
+        for (text, same) in [("x", true), ("xx", false), ("eA==", false)] {
+            let text = serde_json::json!(text);
+            for [left, right] in [[&text, &bytes], [&bytes, &text]] {
+                let equal = reconciliation_property_values_equal;
+                let equal = equal("PlayerRole", "Text", Some(left), Some(right));
+                assert_eq!(equal, same, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn values_studio_rewrites_while_loading_a_place_are_one_value() {
         let equal = |class: &str, name: &str, left: serde_json::Value, right: serde_json::Value| {
             reconciliation_property_values_equal(class, name, Some(&left), Some(&right))
@@ -11846,14 +11859,6 @@ mod never_serialized_properties {
             table("AQAAABUAAAAAAAAAAgAAAAsAAAA="),
             table("AgAAABUAAAAAAAAAAgAAAAwAAAA=")
         ));
-        for (text, same) in [("x", true), ("xx", false), ("eA==", false)] {
-            let text = serde_json::json!(text);
-            assert_eq!(
-                equal("PlayerRole", "Text", table("eA=="), text.clone()),
-                same
-            );
-            assert_eq!(equal("PlayerRole", "Text", text, table("eA==")), same);
-        }
         assert!(!equal(
             "AnimationRigData",
             "label",
