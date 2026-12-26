@@ -222,9 +222,8 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
     let _lock = super::lock_or_create_service_store(settings_file, service)?;
     // What the script files alone name comes from Studio whole here.
     let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
-    let (mut document, mut stored) = super::with_script_contexts(read)?;
-    let rows = (0..document.instances.len()).collect::<Vec<_>>();
-    stored.give(&mut document, &rows, "UniqueId")?;
+    let (mut document, stored) = super::with_script_contexts(read)?;
+    let held = stored.unique_ids(&document)?;
     let service_dir = crate::project::storage::source_directory(settings_file);
     let before = SourcePathsBefore::capture(
         &document,
@@ -250,10 +249,10 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
             let dom = rbx_binary::from_reader(model.as_slice()).with_context(unread)?;
             let imported = crate::rbx::model::import_rbx_dom_into_document(
                 &mut document,
-                Some(settings_file),
-                service,
+                (Some(settings_file), service),
                 &dom,
                 Some(parent),
+                held.clone(),
             )?;
             sources.extend(imported.source_by_settings_id);
             brought.push(place.join("."));
