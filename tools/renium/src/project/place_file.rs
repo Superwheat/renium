@@ -108,8 +108,11 @@ fn file_format(path: &Path) -> Result<RbxPlaceFormat> {
 }
 
 /// `place_dom` as `RbxPlaceFormat::read_sparse` reads it.
-pub(super) fn sparse_place_dom(path: &Path) -> Result<rbx_binary::SparseDom> {
-    file_format(path)?.read_sparse(path)
+pub(super) fn sparse_place_dom(
+    path: &Path,
+    left_out: &dyn Fn(&str) -> HashSet<String>,
+) -> Result<rbx_binary::SparseDom> {
+    file_format(path)?.read_sparse(path, left_out)
 }
 
 fn is_model(path: &Path) -> bool {
@@ -271,6 +274,42 @@ impl<'a> PropertyRequest<'a> {
         }
         Ok(Some(Self::Named(names)))
     }
+
+    /// The properties of a class its names are answered from, in lower case.
+    fn reads(&self, class_name: &str) -> Vec<String> {
+        let Self::Named(asked) = self else {
+            return Vec::new();
+        };
+        let mut names = vec!["attributes".to_string()];
+        for name in asked {
+            let base = name.split('.').next().unwrap_or(name);
+            names.extend(ClassProperty::of(class_name, base).sources());
+        }
+        names
+    }
+}
+
+/// The properties of a class that are none of those a query `reads`, given in
+/// lower case.
+fn left_out_of(
+    database: &ReflectionDatabase<'_>,
+    class_name: &str,
+    mut reads: HashSet<String>,
+) -> HashSet<String> {
+    // The pivot of a Model is worked out from the parts in it.
+    if reads.iter().any(|name| place_name(name).is_some()) {
+        let placed_by = PLACED_BY.map(str::to_ascii_lowercase);
+        reads.extend(placed_by.iter().map(|name| format!("{name}data")));
+        reads.extend(placed_by);
+    }
+    let class = database.classes.get(class_name).into_iter();
+    let names = class
+        .flat_map(|class| database.superclasses_iter(class))
+        .flat_map(|class| class.properties.keys());
+    names
+        .filter(|name| !reads.contains(&name.to_ascii_lowercase()))
+        .map(|name| name.to_string())
+        .collect()
 }
 
 /// A value as a record names it: an enum item as `Enum.Type.Item` and a
@@ -287,24 +326,41 @@ fn named_value(value: Value) -> Value {
     }
 }
 
-fn saved_property<'a>(instance: &'a RbxInstance, name: &str) -> Option<(&'a str, &'a RbxVariant)> {
-    let properties = &instance.properties;
-    let exact = properties.get_key_value(&Ustr::from(name));
-    let any_case = || (properties.iter()).find(|(held, _)| held.eq_ignore_ascii_case(name));
-    let (name, value) = exact.or_else(any_case)?;
-    Some((name.as_str(), value))
-}
-
 /// One instance of a place file as a search reads it.
 struct PlaceInstance<'a> {
     dom: &'a RbxWeakDom,
     paths: &'a RefCell<RbxDomPaths<'a>>,
     referent: RbxRef,
     instance: &'a RbxInstance,
+    /// The properties each instance holds the class default of.
+    defaults: &'a HashMap<RbxRef, Vec<Ustr>>,
     database: &'a ReflectionDatabase<'a>,
 }
 
-impl PlaceInstance<'_> {
+impl<'a> PlaceInstance<'a> {
+    fn saved(&self) -> impl Iterator<Item = (&'a str, &'a RbxVariant)> + use<'a> {
+        let database = self.database;
+        let classes = &database.classes;
+        let class = classes.get(self.instance.class.as_str());
+        let class = class.or_else(|| classes.get("Instance"));
+        let defaults = self.defaults.get(&self.referent).into_iter().flatten();
+        let defaults = defaults.filter_map(move |name| {
+            let value = database.find_default_property(class?, name.as_str())?;
+            Some((name.as_str(), value))
+        });
+        let held = self.instance.properties.iter();
+        held.map(|(name, value)| (name.as_str(), value))
+            .chain(defaults)
+    }
+
+    fn saved_property(&self, name: &str) -> Option<(&'a str, &'a RbxVariant)> {
+        let exact = self.instance.properties.get_key_value(&Ustr::from(name));
+        let any_case = || (self.saved()).find(|(held, _)| held.eq_ignore_ascii_case(name));
+        exact
+            .map(|(name, value)| (name.as_str(), value))
+            .or_else(any_case)
+    }
+
     fn value(&self, name: &str, value: &RbxVariant) -> Value {
         if let RbxVariant::Ref(target) = value {
             if *target == self.dom.root_ref() || self.dom.get_by_ref(*target).is_none() {
@@ -335,9 +391,14 @@ impl PlaceInstance<'_> {
             let instance = self.dom.get_by_ref(*referent)?;
             let (name, class) = (instance.name.clone(), instance.class.to_string());
             let mut row = SettingsBytecodeInstance::new(String::new(), name, class, None);
+            let part = Self {
+                referent: *referent,
+                instance,
+                ..*self
+            };
             for name in PLACED_BY {
-                let held = saved_property(instance, name);
-                let held = held.or_else(|| saved_property(instance, &format!("{name}Data")));
+                let held = part.saved_property(name);
+                let held = held.or_else(|| part.saved_property(&format!("{name}Data")));
                 let value = match held {
                     Some((_, RbxVariant::Ref(part))) => {
                         json!({ "_type": "Ref", "instanceIndex": row_of.get(part) })
@@ -388,7 +449,7 @@ impl Searched for PlaceInstance<'_> {
     }
 
     fn property(&self, name: &str) -> Option<Cow<'_, Value>> {
-        let Some((name, value)) = saved_property(self.instance, name) else {
+        let Some((name, value)) = self.saved_property(name) else {
             let placed = place_name(name).is_some() && search::is_model(self.class_name());
             let pivot = placed.then(|| self.pivot()).flatten()?;
             return Some(Cow::Owned(search::place_of(&pivot, name)?.into_owned()));
@@ -413,8 +474,7 @@ impl Searched for PlaceInstance<'_> {
     }
 
     fn uses(&self, id: &str) -> bool {
-        let properties = self.instance.properties.iter();
-        let mut held = properties.filter(|(name, value)| {
+        let mut held = self.saved().filter(|(name, value)| {
             let holds = matches!(
                 value,
                 RbxVariant::String(_)
@@ -424,7 +484,7 @@ impl Searched for PlaceInstance<'_> {
                     | RbxVariant::Float64(_)
                     | RbxVariant::Font(_)
             );
-            holds && name.as_str() != "Source"
+            holds && *name != "Source"
         });
         held.any(|(name, value)| names_asset(&self.value(name, value), id))
             || (self.attribute_names().iter())
@@ -435,7 +495,7 @@ impl Searched for PlaceInstance<'_> {
     fn referred(&self, name: &str) -> Option<Self> {
         let referent = match name.eq_ignore_ascii_case("Parent") {
             true => self.instance.parent(),
-            false => match saved_property(self.instance, name)?.1 {
+            false => match self.saved_property(name)?.1 {
                 RbxVariant::Ref(target) => *target,
                 _ => return None,
             },
@@ -470,8 +530,8 @@ fn insert_property_values<'a>(
     let mut unknown = Vec::new();
     match request {
         PropertyRequest::All => {
-            let mut properties = instance.properties.iter().collect::<Vec<_>>();
-            properties.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+            let mut properties = of.saved().collect::<Vec<_>>();
+            properties.sort_unstable_by_key(|(name, _)| *name);
             for (name, value) in properties {
                 values.insert(name.to_string(), of.value(name, value));
             }
@@ -564,7 +624,35 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
     let properties = PropertyRequest::parse(&args.props)?;
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
 
-    let dom = place_dom(&args.input)?;
+    let mut place = None;
+    match query {
+        Some(query)
+            if filtered
+                && (args.search.matching.is_some() && query.is_words()
+                    || query.is_place(!args.search.name.is_empty())) =>
+        {
+            place = Some(Search::new(vec![query]));
+        }
+        query => tests.extend(query),
+    }
+    let search = Search::new(tests);
+    let left_out = |class_name: &str| {
+        if let Some(PropertyRequest::All) = properties {
+            return HashSet::new();
+        }
+        let classes = HashSet::from([class_name]);
+        let counted = counts.as_ref().map_or(&[][..], |counts| &counts.fields);
+        let mut reads = search.reads_of(&classes, counted);
+        if let Some(place) = &place {
+            reads.extend(place.reads_of(&classes, &[]));
+        }
+        if let Some(properties) = &properties {
+            reads.extend(properties.reads(class_name));
+        }
+        left_out_of(database, class_name, reads)
+    };
+    let read = sparse_place_dom(&args.input, &left_out)?;
+    let (dom, defaults) = (read.dom, read.elided_defaults);
     let limit = match args.search.limit {
         limit if limit > 0 && !args.search.all => limit,
         _ => usize::MAX,
@@ -576,31 +664,23 @@ pub(crate) fn query_place(args: QueryPlaceArgs) -> Result<()> {
             paths: &paths,
             referent,
             instance: dom.get_by_ref(referent)?,
+            defaults: &defaults,
             database,
         })
     };
     let mut within = descendants(&dom);
-    match query {
-        Some(place)
-            if filtered
-                && (args.search.matching.is_some() && place.is_words()
-                    || place.is_place(!args.search.name.is_empty())) =>
-        {
-            let place = Search::new(vec![place]);
-            let is_at = |at: &RbxRef| instance_at(*at).is_some_and(|at| place.matches(&at));
-            let found = descendants(&dom).filter(is_at).collect::<Vec<_>>();
-            let typed = args.query.as_deref().unwrap_or_default();
-            if found.is_empty() {
-                let hint = place
-                    .hint()
-                    .map_or_else(String::new, |hint| format!("; {hint}"));
-                bail!("Nothing is at {typed}{hint}");
-            }
-            within.pending = topmost(&dom, found, typed);
+    if let Some(place) = &place {
+        let is_at = |at: &RbxRef| instance_at(*at).is_some_and(|at| place.matches(&at));
+        let found = descendants(&dom).filter(is_at).collect::<Vec<_>>();
+        let typed = args.query.as_deref().unwrap_or_default();
+        if found.is_empty() {
+            let hint = place
+                .hint()
+                .map_or_else(String::new, |hint| format!("; {hint}"));
+            bail!("Nothing is at {typed}{hint}");
         }
-        query => tests.extend(query),
+        within.pending = topmost(&dom, found, typed);
     }
-    let search = Search::new(tests);
     let within = within.collect::<Vec<_>>();
     let searched = within.len();
     let mut matches = Vec::new();

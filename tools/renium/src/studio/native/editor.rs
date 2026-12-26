@@ -3218,7 +3218,6 @@ fn convert_native_service_output(
         path_ordinals_by_ref,
         new_index_by_ref: Default::default(),
         new_index_by_dense_ref: Some(new_index_by_dense_ref),
-        path_segments_by_index: Vec::new(),
     };
     drop(prepare);
     let open_root_fields = crate::rbx::decode::open_service_fields(
