@@ -3323,15 +3323,23 @@ local function applyInstanceUpserts(
 			)
 		end
 	end)
-	TransactionState.eachResolving(entries, ctx, function(entry)
-		local instance = syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)
-		if instance ~= nil and instance.ClassName == entry.className
+	local function isPlaced(entry: any, instance: Instance?): boolean
+		return instance ~= nil and instance.ClassName == entry.className
 			and instance.Name == entry.pathSegments[#entry.pathSegments]
-			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx) then
+			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx)
+	end
+	TransactionState.eachResolving(entries, ctx, function(entry)
+		if isPlaced(entry, syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)) then
 			verified += 1
 		end
 	end, function(entry)
-		return not entry.anchorOnly
+		if entry.anchorOnly then
+			return false
+		end
+		local instance = liveInstance(resolvedEntries[entry.key])
+			or resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
+		resolvedEntries[entry.key] = instance
+		return not isPlaced(entry, instance)
 	end)
 	stats.instancesVerified = stats.instancesVerified or {}
 	stats.instancesVerified[serviceName] = (stats.instancesVerified[serviceName] or 0) + verified

@@ -102,10 +102,12 @@ print("Service scope: engine-owned containers retained")
 do
 	local parent = node("Folder")
 	local upsert = extract("local function applyInstanceUpserts(", "local function applyInstanceDeletes(", {
+		liveInstance = function(instance) return instance end,
 		validatedChangeService = function() return "Workspace", services.Workspace end,
 		sortedInstanceEntries = function(change) return change.instances end,
 		liveHydrateEnabled = function() return true end,
 		syncDesiredEntry = function(entry) return entry.instance end,
+		resolveEntryInstance = function(entry) return entry.instance end,
 		resolveEntryParent = function() return parent end,
 		TransactionState = TransactionState,
 	}, "applyInstanceUpserts")
@@ -117,7 +119,7 @@ do
 			local stats = { instanceCreated = 0, instanceReplaced = 0, propertyUpdated = 0, noops = 0 }
 			upsert({ instances = { {
 				instance = if mismatch == "missing" then nil else instance,
-				className = "Folder", pathSegments = { "Workspace", "Parent", "Wanted" }, previousPathSegments = {},
+				key = "Wanted", className = "Folder", pathSegments = { "Workspace", "Parent", "Wanted" }, previousPathSegments = {},
 			} } }, {}, stats, {})
 			assert(stats.instancesVerified.Workspace == (if mismatch == "none" then 1 else 0),
 				"Structural receipt accepted a missing or misplaced instance")
@@ -138,6 +140,7 @@ do
 	end
 	local function upsert(resolve)
 		return extract("local function applyInstanceUpserts(", "local function applyInstanceDeletes(", {
+		liveInstance = function(instance) return instance end,
 			validatedChangeService = function() return "Workspace", services.Workspace end,
 			sortedInstanceEntries = function(change) return change.instances end,
 			liveHydrateEnabled = function() return false end,
@@ -210,6 +213,7 @@ do
 	local function resolve(entry) return children[entry.key] end
 	local got = {}
 	extract("local function applyInstanceUpserts(", "local function applyInstanceDeletes(", {
+		liveInstance = function(instance) return instance end,
 		validatedChangeService = function() return "Workspace", services.Workspace end,
 		sortedInstanceEntries = function(change) return change.instances end,
 		liveHydrateEnabled = function() return true end,
@@ -298,6 +302,7 @@ do
 	end
 	extract("local function applyInstanceUpserts(", "local function applyInstanceDeletes(", with({
 		liveHydrateEnabled = function() return true end,
+		liveInstance = function() return nil end,
 		syncDesiredEntry = record("upsert"),
 		resolveEntryParent = function() return renamed end,
 	}), "applyInstanceUpserts")(change, {}, stats(), {})
