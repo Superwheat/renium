@@ -6,6 +6,7 @@ use super::history::{
     Held, KeptPieces, OwnOfStore, Sides, SyncHistory, committed_entries, entry_id, held,
 };
 use super::lost_files::LostFiles;
+use super::lost_stores::stands_for_script;
 use super::open_place::OPENED_ID;
 use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids};
@@ -17,6 +18,7 @@ use crate::bytecode::references::{
 };
 use crate::bytecode::store_index::StoreIndex;
 use crate::editor::diff::editor_target_indices;
+use crate::editor::document::restore_script;
 use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
@@ -2593,7 +2595,8 @@ pub(super) struct BackInFiles {
 
 /// Puts back into the stores of `files` what those `of` the `last` sync had and
 /// none has now: nothing tells whether it was deleted or moved into one that
-/// is `lost`. The scripts of a lost one have their text back too.
+/// is `lost`. The scripts of a lost one have their text back too, and are
+/// scripts again where another store has a folder in the place of one.
 pub(super) fn with_what_may_have_moved(
     files: &mut ProjectSnapshot,
     last: &ProjectSnapshot,
@@ -2653,6 +2656,35 @@ pub(super) fn with_what_may_have_moved(
             let entry = SnapshotEntry::File(store.bytes.clone());
             files.entries.insert(path.clone(), entry);
             now.insert(path, store);
+        }
+    }
+    for store in lost.iter().filter_map(|path| was.get(path)) {
+        let mut folders = BTreeMap::<_, AHashSet<_>>::new();
+        for script in &store.rows()?.document.instances {
+            let id = &script.settings_id;
+            let Some(path) = stands.get(id) else {
+                continue;
+            };
+            let folder = now[path].rows()?.get(id);
+            if folder.is_some_and(|folder| stands_for_script(folder, script)) {
+                (folders.entry(path.clone()).or_default()).insert(id.clone());
+            }
+        }
+        for (path, ids) in folders {
+            let scripts = store.values_of(&ids)?;
+            let rows = now[&path].rows()?.at_ids(&ids);
+            let store = now[&path].changed(&rows, |held| {
+                for (id, script) in &scripts {
+                    let row = held.at[id];
+                    restore_script(&mut held.document_mut().instances[row], script);
+                }
+                Ok(())
+            })?;
+            let entry = SnapshotEntry::File(store.bytes.clone());
+            files.entries.insert(path.clone(), entry);
+            now.insert(path.clone(), store);
+            (back.tops).extend(ids.iter().map(|id| (path.clone(), id.clone())));
+            all.entry(path).or_default().extend(ids);
         }
     }
     let mut places = HashMap::new();
