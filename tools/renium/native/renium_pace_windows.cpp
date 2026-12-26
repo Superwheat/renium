@@ -162,17 +162,41 @@ int WSAAPI OnClose(SOCKET socket) {
     return realClose(socket);
 }
 
+bool AnyKeyPressed() {
+    bool pressed = false;
+    for (int key = 1; key < 255; ++key) pressed |= GetAsyncKeyState(key) != 0;
+    return pressed;
+}
+
+// When someone last used the keyboard or the mouse. Wine also says so of each
+// window that opens under a pointer at rest.
+DWORD LastUsed() {
+    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    static DWORD said = 0, used = ::GetTickCount() - kPresentMs;
+    static POINT pointer{LONG_MIN, LONG_MIN};
+    LASTINPUTINFO input{sizeof(input)};
+    if (!GetLastInputInfo(&input) || input.dwTime == said) return used;
+    said = input.dwTime;
+    POINT now{};
+    GetCursorPos(&now);
+    const auto before = std::exchange(pointer, now);
+    const bool moved = before.x != LONG_MIN && (before.x != now.x || before.y != now.y);
+    if (AnyKeyPressed() || moved || !wine) used = said;
+    return used;
+}
+
 // Someone may play or look on while the window is in front and they are there.
 bool IsFront() {
-    static std::atomic<std::int64_t> looked{0};
-    static std::atomic<bool> front{false};
+    static std::mutex looking;
+    static std::int64_t looked = 0;
+    static bool front = false;
+    const std::lock_guard lock(looking);
     const auto now = Now();
     if (now - looked < second / 20) return front;
     looked = now;
     DWORD owner = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &owner);
-    LASTINPUTINFO input{sizeof(input)};
-    const bool present = GetLastInputInfo(&input) && ::GetTickCount() - input.dwTime < kPresentMs;
+    const bool present = ::GetTickCount() - LastUsed() < kPresentMs;
     return front = present && owner && (owner == GetCurrentProcessId() || owner == window);
 }
 
