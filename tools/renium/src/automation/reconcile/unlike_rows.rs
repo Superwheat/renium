@@ -750,7 +750,7 @@ pub(super) fn with_the_files_ids(
 }
 
 /// The instances of `store`, which holds `instances`, at `rows`.
-pub(super) fn instances_at(
+pub(crate) fn instances_at(
     store: &[u8],
     instances: &[SettingsBytecodeInstance],
     rows: &[usize],

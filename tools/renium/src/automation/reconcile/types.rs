@@ -2363,6 +2363,8 @@ pub(crate) struct ReconcilePushPlan {
     /// How the same-named siblings stand in Studio after it.
     pub(crate) order: StudiosOrder,
     pub(crate) initial_native_services: HashSet<String>,
+    /// Those of them whose instances Studio has too.
+    pub(crate) replaced_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
     pub(crate) target_settings_ids: Vec<String>,
