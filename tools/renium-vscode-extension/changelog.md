@@ -11,6 +11,7 @@
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
 - **Live Sync in big places.** `rbx lon` goes on from the last sync, and a change made in Studio is read alone instead of with its whole service. In a place of 211,000 instances on Linux, starting after 40 parts were changed in Studio takes 0.9 s (was 10.3 s), and a value changed in Studio is in the files after 0.8 s (was 3.9–4.6 s). Twenty values changed in the files during Live Sync are settled in Studio after 0.5–0.7 s (was 1.5–1.7 s), and starting after new instances or scripts on both sides takes about 5 s (was 7–8 s).
 - **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
+- **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
 ### Bug fixes
