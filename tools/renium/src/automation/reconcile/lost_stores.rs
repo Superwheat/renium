@@ -220,6 +220,15 @@ pub(super) fn scripts_in_other_form(
         .collect()
 }
 
+/// Whether `now` is the folder that a store has in the place of the script
+/// `was`: that holds instances and its file is gone.
+pub(super) fn stands_for_script(
+    now: &SettingsBytecodeInstance,
+    was: &SettingsBytecodeInstance,
+) -> bool {
+    now.class_name == "Folder" && is_lua_source_class(&was.class_name) && now.name == was.name
+}
+
 /// Takes out of the `lost` stores, which `files` hold as the `last` sync left
 /// them, what another store of the files took since: the files say that it is
 /// there now. The script files it had go with it where they are `given` back
@@ -239,7 +248,7 @@ pub(super) fn leave_what_moved(
         for row in structure(files.entries.get(store))?.map_or_else(Vec::new, |held| held.instances)
         {
             if row.parent_index.is_some() {
-                stood.insert(row.settings_id, row.class_name);
+                stood.insert(row.settings_id.clone(), row);
             }
         }
     }
@@ -263,7 +272,10 @@ pub(super) fn leave_what_moved(
         let mut index = StoreIndex::new(&now);
         for (row, instance) in now.instances.iter().enumerate() {
             let id = &instance.settings_id;
-            if stood.get(id) == Some(&instance.class_name) && !was.contains(id) {
+            let is_same = |stood: &SettingsBytecodeInstance| {
+                stood.class_name == instance.class_name || stands_for_script(instance, stood)
+            };
+            if stood.get(id).is_some_and(is_same) && !was.contains(id) {
                 let mut place = index.path(&now, row);
                 place.put_below(&above);
                 stand.insert(id.clone(), place);

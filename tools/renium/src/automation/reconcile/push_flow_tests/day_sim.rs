@@ -2229,18 +2229,20 @@ impl Day<'_> {
         Ok(answer.to_string())
     }
 
-    /// Runs `pl`, `ps` or `lon`, which takes Studio's side where only that may
-    /// stand.
+    /// Runs `pl`, `ps`, that with the paths it names or `lon`, which takes
+    /// Studio's side where only that may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         let _lease = self.bridge.activate_request_lease(Arc::new(
             crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
         ))?;
         self.bridge.verified_full_pushes.lock_recover().clear();
         self.arm();
-        match command {
+        let mut words = command.split(' ');
+        match words.next().unwrap_or_default() {
             "pl" => self.pull(),
             "ps" => {
-                let args = automation_push_args(self.context, &json!({}), false)?;
+                let mut args = automation_push_args(self.context, &json!({}), false)?;
+                args.changed_paths = words.map(|path| self.root.join(path)).collect();
                 Ok(self.push(args, None, false)?.text)
             }
             _ => {
@@ -2413,6 +2415,48 @@ fn what_a_lost_store_had_below_one_that_moved_out_of_it_stays_in_studio() -> Res
         );
         let studio = day.studio.borrow();
         assert_eq!(studio.nodes["tool"].source, text, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_whose_file_went_with_a_lost_store_keeps_its_text_in_studio() -> Result<()> {
+    for moved in ["holder", "tool"] {
+        for commands in [&["ps instances/ServerStorage.renium"][..], &["pl", "ps"]] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("holder", "Holder", "Folder", "root"),
+                    ("tool", "Tool", "ModuleScript", "holder"),
+                    ("level", "Level", "StringValue", "tool"),
+                    ("grip", "Grip", "ModuleScript", "tool"),
+                    ("box", "Box", "Folder", "root2"),
+                    ("shelf", "Shelf", "Folder", "root2"),
+                ],
+            )?;
+            let texts = |day: &Day| {
+                let studio = day.studio.borrow();
+                let texts = studio.nodes.values().filter_map(|node| node.source.clone());
+                texts.collect::<BTreeSet<_>>()
+            };
+            let had = texts(&day);
+            day.move_row(moved, ["ReplicatedStorage", "ServerStorage"], "box")?;
+            fs::remove_dir_all(day.root.join("src/ServerStorage/Box"))?;
+            day.move_row("shelf", ["ServerStorage"; 2], "box")?;
+            fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+            for command in commands {
+                day.run(command)?;
+            }
+            assert_eq!(texts(&day), had, "{moved}, {commands:?}");
+            let [_, studio] = day.stand()?;
+            let tool = |below: &str| {
+                let tools = studio.iter().filter(|place| place.ends_with(below));
+                tools.count()
+            };
+            let there = ["/Tool", "/Tool/Level", "/Tool/Grip"].map(tool);
+            assert_eq!(there, [1; 3], "{moved}, {commands:?}: {studio:?}");
+        }
     }
     Ok(())
 }
@@ -2610,7 +2654,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935,
+            1003002802, 1006000935, 1006003489,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );
