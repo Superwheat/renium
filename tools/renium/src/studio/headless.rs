@@ -410,6 +410,21 @@ pub(crate) fn note_use(pid: u32) {
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
 }
 
+/// Notes that the place in the Studio `pid` was changed. Of one that a tool
+/// wrote the engine misses a change to tags or terrain alone, and it keeps a
+/// copy only of what it knows; a `run` always counts.
+pub(crate) fn note_change(pid: u32) {
+    let engine = of(pid).filter(Session::is_windowless);
+    let engine = engine.filter(|engine| engine.status().is_ok_and(|said| said["unsaved"] == false));
+    if let Some(engine) = engine {
+        let _ = engine.call(
+            "run",
+            json!({ "on": "edit", "code": "return" }),
+            STATUS_LIMIT,
+        );
+    }
+}
+
 /// What the engine that had the place `target` before left to tell: why it
 /// ended by itself, and where it saved changes as nobody used it any more. It
 /// is told once.
@@ -993,6 +1008,7 @@ mod tests {
                     }
                     json!({ "result": {
                         "signed_in": !place.with_file_name("signed-out").exists(),
+                        "unsaved": place.with_file_name("changed").exists(),
                         "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                         "play": "Running(Solo)",
                         "ended": "it took 9 GB",
@@ -1017,14 +1033,21 @@ mod tests {
                         frames if frames.is_empty() => vec![file.clone()],
                         frames => frames,
                     };
-                    for file in files {
+                    // It draws five in a second, whatever was asked for.
+                    for (frame, file) in (0..).zip(files) {
                         let part = file.with_extension("part");
                         crate::studio::input::write_png(&part, 2, 1, &pixels, None).unwrap();
+                        let drawn = SystemTime::UNIX_EPOCH + Duration::from_millis(frame * 200);
+                        let written = fs::File::options().append(true).open(&part).unwrap();
+                        written.set_modified(drawn).unwrap();
                         fs::rename(part, file).unwrap();
                     }
                     if request["params"]["sound"] == true {
                         let sound = sound::tests::wav(&[[0.5, -0.5]; 480]);
-                        fs::write(file.with_extension("wav"), sound).unwrap();
+                        let file = file.with_extension("wav");
+                        fs::write(&file, sound).unwrap();
+                        let written = fs::File::options().append(true).open(&file).unwrap();
+                        written.set_modified(SystemTime::UNIX_EPOCH).unwrap();
                     }
                     let sound = path.replace(".png", ".wav");
                     json!({ "result": { "sound": sound } })
@@ -1033,6 +1056,12 @@ mod tests {
                     let drawn = format!("{method} {}", request["params"]);
                     DRAWN.lock_recover().push(drawn);
                     json!({ "result": {} })
+                }
+                "run" => {
+                    let changed = place.with_file_name("changed");
+                    assert!(!changed.exists(), "it knows of the change");
+                    fs::write(changed, "").unwrap();
+                    json!({ "result": { "values": [] } })
                 }
                 "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
                 "close" => json!({ "result": {} }),
@@ -1082,8 +1111,12 @@ mod tests {
     fn films_what_it_shows_and_plays(view: &View) {
         let after = |frames| {
             let mut film = view.film(60.0, 1.0, true);
-            for _ in 0..frames {
-                assert_eq!(film.next(true).unwrap().unwrap().0, (2, 1, vec![7; 8]));
+            let mut begun = None;
+            for frame in 0..frames {
+                let (picture, at) = film.next(true).unwrap().unwrap();
+                assert_eq!(picture, (2, 1, vec![7; 8]));
+                let drawn = Duration::from_millis(frame * 200);
+                assert_eq!(at - *begun.get_or_insert(at), drawn);
             }
             film
         };
@@ -1191,6 +1224,9 @@ mod tests {
             let shown = crate::studio::input::windowless(pid, client).unwrap();
             assert!(shown.unwrap().pid().is_err());
         }
+        note_change(pid);
+        assert!(home.0.join("changed").exists());
+        note_change(pid);
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
         assert!(

@@ -2178,11 +2178,20 @@ impl ScopedPull {
         )?;
         self.held.exchange_left();
         let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
+        if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))? {
+            for service in config::services_of_more_files(&loaded, &self.moved.services)? {
+                self.moved.touched.insert(service, None);
+            }
+        }
         let studio = studio.as_ref().unwrap_or(&self.held.project);
-        let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
+        let mut taken = touched_stores(
+            (bridge, runtime),
+            (studio, &sent),
+            ((!self.live).then_some(&self.proof), true),
+            (&self.moved, true),
+        )?;
         if taken.whole.is_empty() {
-            let sides = (&self.moved.services, &self.held.project);
-            match pull_instance_stores(args, sides, &taken.stores, bridge)? {
+            match pull_instance_stores(args, &self.held.project, &taken.stores, bridge)? {
                 Some(published) => {
                     let (premise, root) = (taken.premise, &args.project_root);
                     drop(taken);

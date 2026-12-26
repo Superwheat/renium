@@ -1205,7 +1205,12 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
             && sides.files == sides.studio
         {
             count(2);
-            if *baseline == capture_snapshot(root, &Sides::scopes())? {
+            // An undo takes a service's folder along with its last script.
+            let folders = SERVICES.map(|(_, service)| Path::new("src").join(service));
+            let mut held = [baseline.clone(), capture_snapshot(root, &Sides::scopes())?];
+            held.iter_mut()
+                .for_each(|side| side.entries.retain(|path, _| !folders.contains(path)));
+            if held[0] == held[1] {
                 count(3);
             }
         }
@@ -1219,7 +1224,11 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// Studio holds them are known after most requests, to the byte.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
-    crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 147, 4505, 4559], run_sync_seed);
+    crate::tests::support::run_seeds_and(
+        DEFAULT_SEEDS,
+        &[90, 147, 4505, 4559, 995003702],
+        run_sync_seed,
+    );
     let [lost, followed, alike, same] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
