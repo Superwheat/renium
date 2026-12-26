@@ -365,21 +365,19 @@ pub(super) fn edits_over_studio(
         if left.changed.is_empty() {
             return Ok(None);
         }
-        if args.merged_from.is_none() {
-            let changes = MergeChanges {
-                editor: left.changed.clone(),
-                studio: differences.clone(),
-                ..Default::default()
-            };
-            return Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
-                merged: project.clone(),
-                changes,
-                prepared: std::mem::take(prepared),
-                unsent: left_unsent.cloned().collect(),
-                own: own_changes([files_alone, project], project, (&left.new, left))?,
-                ..Default::default()
-            }))));
-        }
+        let changes = MergeChanges {
+            editor: left.changed.clone(),
+            studio: differences.clone(),
+            ..Default::default()
+        };
+        return Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
+            merged: project.clone(),
+            changes,
+            prepared: std::mem::take(prepared),
+            unsent: left_unsent.cloned().collect(),
+            own: own_changes([files_alone, project], project, (&left.new, left))?,
+            ..Default::default()
+        }))));
     }
     // A merge knows an instance's script file by its place.
     let ordered = studio_order::in_order_of_the_files(&both, aligned)?;
