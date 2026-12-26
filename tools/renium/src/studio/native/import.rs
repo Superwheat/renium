@@ -3300,6 +3300,21 @@ fn build_editor_binary_import_for_services(
             .or_default()
             .extend(names);
     }
+    for referent in imported_refs.iter().copied() {
+        let Some(weld) = (build.dom.get_by_ref(referent)).filter(|weld| {
+            let state = weld.properties.get(&rbx_dom_weak::Ustr::from("State"));
+            weld.class == "WeldConstraint" && state == Some(&RbxVariant::Int32(3))
+        }) else {
+            continue;
+        };
+        let (segments, ordinals) = omitted_paths.parts(weld.referent());
+        if segments[0] != "Workspace" {
+            post_apply_properties_by_path
+                .entry(instance_path_parts_key(&segments, &ordinals))
+                .or_default()
+                .insert("State".into());
+        }
+    }
     drop(omitted_paths);
     log_timing("native editor import group preparation", phase_started);
     let replacement_groups = pending_groups

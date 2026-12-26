@@ -5992,10 +5992,13 @@ fn defer_imported_native_root_rows(
             return true;
         }
         let is_left_out = import.left_out(change);
-        let names = change
-            .properties
-            .keys()
-            .filter(|name| super::native_roots::is_property(&change.class_name, name))
+        let (service, class) = (&change.service, &change.class_name);
+        let names = (change.properties.iter())
+            .filter(|(name, value)| {
+                super::native_roots::is_property(class, name)
+                    || super::native_roots::is_weld_state(service, class, name, value)
+            })
+            .map(|(name, _)| name)
             .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
@@ -10925,10 +10928,13 @@ pub(crate) mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
-        import.post_apply_properties_by_class =
-            [("SurfaceAppearance", "TexturePack"), ("MeshPart", "MeshId")]
-                .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
-                .into();
+        import.post_apply_properties_by_class = [
+            ("SurfaceAppearance", "TexturePack"),
+            ("MeshPart", "MeshId"),
+            ("WeldConstraint", "State"),
+        ]
+        .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
+        .into();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10969,14 +10975,19 @@ pub(crate) mod sync_tests {
                         ("SourceAssetId", json!(7)),
                     ],
                 ),
+                row(
+                    &["ReplicatedStorage", "Car", "Body", "Weld"],
+                    "WeldConstraint",
+                    &[("State", json!(3))],
+                ),
             ],
             ..EditorChangeSet::default()
         };
         defer_imported_native_root_rows(&mut changes, Some(&import));
-        assert_eq!(changes.deferred_native_rows.len(), 2);
+        assert_eq!(changes.deferred_native_rows.len(), 3);
         assert_eq!(
             individual_import_write_count(&changes.deferred_native_rows),
-            3
+            4
         );
         assert_eq!(changes.property_changes.len(), 3);
         for row in [&changes.property_changes[0], &changes.property_changes[2]] {

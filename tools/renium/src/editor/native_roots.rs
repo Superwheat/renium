@@ -149,6 +149,15 @@ pub(crate) fn is_property(class: &str, name: &str) -> bool {
         )
 }
 
+/// Whether `name` is the State of a weld outside the world that holds its parts
+/// elsewhere than they stand. Studio resets it as it sets the parts of a new
+/// weld, and would take the offset from where they stand.
+pub(crate) fn is_weld_state(service: &str, class: &str, name: &str, value: &Value) -> bool {
+    (class, name) == ("WeldConstraint", "State")
+        && service != "Workspace"
+        && crate::rbx::encode::json_i64(value) == Some(3)
+}
+
 /// The name under which the engine keeps what a file calls `name`.
 pub(crate) fn native_name<'a>(class: &str, name: &'a str) -> &'a str {
     match (class, name) {
@@ -264,6 +273,11 @@ impl RootWrite {
         native_name(&self.class_name, &self.name)
     }
 
+    fn is_weld_state(&self) -> bool {
+        let service = self.path_segments.first().map_or("", String::as_str);
+        is_weld_state(service, &self.class_name, &self.name, &self.value)
+    }
+
     fn text(&self) -> Result<String> {
         let valid_path = if self.name == "SourceAssetId" {
             !self.path_segments.is_empty()
@@ -278,7 +292,7 @@ impl RootWrite {
                         && self.path_segments[0] == "Workspace"
                         && !self.path_segments[1].is_empty()
                 }
-                "MeshPart" | "SurfaceAppearance" | "Model" | "WorldModel" => {
+                "MeshPart" | "SurfaceAppearance" | "Model" | "WorldModel" | "WeldConstraint" => {
                     self.path_segments.len() > 1
                         && self.path_segments.iter().all(|part| !part.is_empty())
                 }
@@ -291,9 +305,12 @@ impl RootWrite {
                 && self.path_ordinals.len() == self.path_segments.len()
                 && self.path_ordinals.first() == Some(&1)
                 && self.path_ordinals.iter().all(|ordinal| *ordinal > 0)
-                && is_property(&self.class_name, &self.name),
+                && (is_property(&self.class_name, &self.name) || self.is_weld_state()),
             "Unsupported native root property or target"
         );
+        if self.is_weld_state() {
+            return Ok("3".into());
+        }
         if self.name == "SourceAssetId" {
             let value = self
                 .value
@@ -1192,6 +1209,23 @@ mod tests {
                 database
             ));
         }
+    }
+
+    #[test]
+    fn only_a_weld_that_holds_its_parts_elsewhere_gets_its_state_back() {
+        let write = |service: &str, value| RootWrite {
+            index: 1,
+            class_name: "WeldConstraint".into(),
+            path_segments: [service, "Part", "Weld"].map(String::from).to_vec(),
+            path_ordinals: vec![1; 3],
+            name: "State".into(),
+            value,
+        };
+        assert_eq!(write("ServerStorage", json!(3)).text().unwrap(), "3");
+        for (service, state) in [("Workspace", 3), ("ServerStorage", 1), ("ServerStorage", 0)] {
+            assert!(write(service, json!(state)).text().is_err());
+        }
+        assert!(!is_property("WeldConstraint", "State"), "no edit sets it");
     }
 
     #[test]
