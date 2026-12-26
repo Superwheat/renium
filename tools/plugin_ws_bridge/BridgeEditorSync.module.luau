@@ -3514,6 +3514,7 @@ local function isNativeRootProperty(instance: Instance, propertyName: string): b
 	) or (propertyName == "LightingStyle" or propertyName == "PrioritizeLightingQuality")
 		and instance == game:GetService("Lighting")
 		or propertyName == "TexturePack" and instance.ClassName == "SurfaceAppearance"
+		or propertyName == "State" and instance.ClassName == "WeldConstraint"
 		or propertyName == "ChatVersion" and instance == game:GetService("TextChatService")
 		or propertyName == "Use2022Materials" and instance == game:GetService("MaterialService")
 		or (propertyName == "ModelStreamingBehavior" or propertyName == "StreamOutBehavior"
@@ -3552,8 +3553,11 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local held = if okRead
 		then propertyValuesEqual(instance, propertyName, current, value)
 		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
-	-- The mesh an import named is still to load.
-	if held and propertyName ~= "MeshId" and propertyName ~= "MeshContent" then
+	-- The mesh an import named is still to load, and the State of a weld went as
+	-- its parts were set. Without the native setter that one stays as it is.
+	local kept = if propertyName == "State" then session.nativePropertiesAvailable == false
+		else held and propertyName ~= "MeshId" and propertyName ~= "MeshContent"
+	if kept then
 		stats.noops += 1
 		return
 	end

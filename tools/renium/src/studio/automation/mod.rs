@@ -8027,29 +8027,31 @@ impl PlayState {
         play_status_is_running(&self.status) || !self.running.is_empty()
     }
 
-    /// Whether the running test goes on. Its server knows, a moment after its
-    /// players are gone: the Edit window hears later that it ends, and never the
-    /// mode of one a person started.
-    fn goes_on(&mut self, bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
+    /// Whether the running test goes on. Its server knows: the Edit window hears
+    /// later that it ends, and never the mode of one a person started. One without
+    /// a player may be ending where nobody knows it yet when it was `asked`.
+    fn goes_on(&mut self, bridge: &BridgeServer, edit_runtime_id: &str, asked: Instant) -> bool {
         let window = |role| (self.running.iter()).find(move |client| client["role"] == role);
-        let players = window(BRIDGE_ROLE_PLAY_CLIENT).is_some();
-        let asked = Instant::now();
-        while let Some(server) =
+        let alone = window(BRIDGE_ROLE_PLAY_CLIENT).is_none();
+        if let Some(server) =
             window(BRIDGE_ROLE_PLAY_SERVER).and_then(|server| play_client_status(bridge, server))
         {
+            if let Some(mode) = server["mode"].as_str() {
+                self.status["mode"] = json!(mode);
+            }
             if !play_status_is_running(&server) {
                 return false;
             }
-            let mode = server["mode"].as_str();
-            if players || mode == Some("run") || asked.elapsed() >= PLAY_END {
-                if let Some(mode) = mode {
-                    self.status["mode"] = json!(mode);
-                }
-                break;
-            }
-            thread::sleep(PLAY_POLL);
         }
-        sessions::over(bridge, edit_runtime_id).is_none()
+        let engine_ended_it = || {
+            let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+            let engine = edit.ok().and_then(crate::studio::headless::of);
+            engine.is_some_and(|engine| !engine.in_test())
+        };
+        let may_end = self.status["starting"] != true
+            && asked.elapsed() < TEST_END
+            && (alone && self.status["mode"] != "run" || engine_ended_it());
+        !may_end && sessions::over(bridge, edit_runtime_id).is_none()
     }
 
     fn into_status(mut self, bridge: &BridgeServer) -> Value {
@@ -8428,6 +8430,8 @@ fn studio_play_status_for_runtime(
 /// How long the players of a test that ends are gone before its server, and
 /// that before its Edit window knows.
 const PLAY_END: Duration = Duration::from_secs(1);
+/// The same on a busy computer.
+const TEST_END: Duration = Duration::from_secs(5);
 
 /// What the Edit window tells of its last test once that has ended.
 fn ended_play_status(bridge: &BridgeServer, runtime_id: &str) -> Option<Value> {
@@ -8454,12 +8458,13 @@ fn wait_for_studio_play_ready(
     runtime_id: &str,
     wait: PollWait<'_>,
 ) -> Result<Option<Value>> {
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let asked = Instant::now();
+    let deadline = asked + STOP_TIMEOUT;
     let mut restored = false;
     loop {
         let mut state = PlayState::read(bridge, runtime_id, None)?;
         let out_of_time = Instant::now() >= deadline;
-        if state.is_running() && (state.goes_on(bridge, runtime_id) || out_of_time) {
+        if state.is_running() && (state.goes_on(bridge, runtime_id, asked) || out_of_time) {
             return Ok(Some(state.into_status(bridge)));
         }
         if play_status_is_stopped(&state.status) && (state.closing.is_empty() || out_of_time) {

@@ -27,8 +27,9 @@ use crate::cli::{
 };
 use crate::daemon::daemon_control_request;
 use crate::editor::diff::{
-    EditorPropertyScope, EditorTargetChangeOptions, append_editor_instance_reconcile,
-    append_editor_target_changes, editor_instance_descriptor_for_known_path, editor_match_values,
+    CreatedRows, EditorPropertyScope, EditorTargetChangeOptions, append_editor_instance_reconcile,
+    append_editor_target_changes, below_new_roots, editor_instance_descriptor_for_known_path,
+    editor_match_values, push_editor_instance_change,
 };
 use crate::editor::document::{
     EditorDocumentIndex, change_class, document_instance_index_by_settings_id,
@@ -51,10 +52,10 @@ use crate::editor::review::{
     studio_pid_for_bridge,
 };
 use crate::editor::types::{
-    EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry, EditorInstanceChange,
-    EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor, EditorPropertyChange,
-    EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange, EditorSourceTarget,
-    PreparedEditorDocuments, SentParts, ServiceReaderFallback, StoreWrite,
+    CreatedStore, EditedValues, EditorBinaryImport, EditorChangeSet, EditorHistoryEntry,
+    EditorInstanceChange, EditorInstanceDescriptor, EditorInstancePath, EditorPreserveDescriptor,
+    EditorPropertyChange, EditorPropertyFilter, EditorSettingsWrite, EditorSourceChange,
+    EditorSourceTarget, PreparedEditorDocuments, SentParts, ServiceReaderFallback, StoreWrite,
     take_pre_routed_protected_writes,
 };
 use crate::project::config;
@@ -3124,6 +3125,10 @@ where
         || files_to_studio_filter_rules(&args.project.project_root)?.is_some()
     {
         read_imported_documents_whole(&args, &mut prepared_documents)?;
+        prepared_documents.created = Arc::default();
+    }
+    if !args.edited_values.is_empty() {
+        prepared_documents.created = Arc::default();
     }
     let no_selection = args.changed_paths.is_empty()
         && args.changed_paths_files.is_empty()
@@ -5412,6 +5417,12 @@ fn push_with_reader_platform(
     let selected = (unreviewed && args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
+    if let Some(selection) = &selected {
+        let makes = selection.as_ref().map(BinaryImportSelection::makes);
+        tell_of_created(&mut changes, |_, segments, ordinals| {
+            (makes.as_ref()).is_some_and(|makes| makes(segments, ordinals))
+        })?;
+    }
     let phase_started = Instant::now();
     let (mut missing, mut packages) = (HashSet::new(), Vec::new());
     let ownership_targets = if looks_up && !args.edited_values.is_empty() {
@@ -5551,6 +5562,13 @@ fn push_with_reader_platform(
     )?;
     if let Some(import) = &mut binary_import {
         changes.places.name_import(import);
+    }
+    tell_of_created(&mut changes, |service, segments, ordinals| {
+        (binary_import.as_ref())
+            .is_some_and(|import| import.imports_path(service, segments, ordinals))
+    })?;
+    for store in std::mem::take(&mut changes.created.stores) {
+        rayon::spawn(move || drop(store));
     }
     changes.load_created(&missing, binary_import.as_ref());
     defer_imported_native_root_rows(&mut changes, binary_import.as_ref());
@@ -5992,10 +6010,13 @@ fn defer_imported_native_root_rows(
             return true;
         }
         let is_left_out = import.left_out(change);
-        let names = change
-            .properties
-            .keys()
-            .filter(|name| super::native_roots::is_property(&change.class_name, name))
+        let (service, class) = (&change.service, &change.class_name);
+        let names = (change.properties.iter())
+            .filter(|(name, value)| {
+                super::native_roots::is_property(class, name)
+                    || super::native_roots::is_weld_state(service, class, name, value)
+            })
+            .map(|(name, _)| name)
             .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
@@ -7218,12 +7239,25 @@ impl SentParts {
         };
         let made = (changes.instance_changes.iter()).flat_map(|change| {
             let imported = (changes.native_property_documents).contains_key(&change.service);
+            let created = changes.created.ids.get(&change.service);
+            let is_whole = move |id| imported || created.is_some_and(|ids| ids.contains(id));
             let rows = change.instances.iter().filter(|row| !row.anchor_only);
-            rows.map(move |row| (&change.service, &row.settings_id, imported))
+            rows.map(move |row| {
+                (
+                    &change.service,
+                    &row.settings_id,
+                    is_whole(&row.settings_id),
+                )
+            })
         });
         let mut instances = made
             .map(|(service, id, all)| (key(service, id), (!all).then(HashSet::new)))
             .collect::<HashMap<_, _>>();
+        for store in &changes.created.stores {
+            let rows = store.document.instances.iter().zip(&store.untold);
+            let ids = rows.filter_map(|(row, untold)| untold.then_some(&*row.settings_id));
+            instances.extend(ids.map(|id| (key(&store.service, id), None)));
+        }
         for change in &changes.property_changes {
             let Some(id) = &change.settings_id else {
                 continue;
@@ -8204,6 +8238,10 @@ fn finish_editor_change_collection(
                     .native_property_documents
                     .insert(service.clone(), Arc::clone(document));
             }
+            let created = Arc::clone(&changes.created.ids);
+            let created = created.get(&service).filter(|_| !deferred);
+            let untold = created.map(|created| below_new_roots(document, created));
+            let untold = untold.unwrap_or_default();
             append_editor_target_changes(
                 &mut changes,
                 document,
@@ -8220,8 +8258,17 @@ fn finish_editor_change_collection(
                     property_schema_by_class: &property_schema_by_class,
                     database,
                     outside_references: Some(&outside_references),
+                    created: created.map(|ids| CreatedRows { ids, alone: false }),
+                    untold: &untold,
                 },
             );
+            if created.is_some() {
+                changes.created.stores.push(CreatedStore {
+                    service,
+                    document: Arc::clone(document),
+                    untold,
+                });
+            }
         }
     }
     log_editor_collection_timing("target changes", phase_started);
@@ -8378,27 +8425,122 @@ fn supplemental_documents(
         .collect()
 }
 
+/// Tells of the new instances below those that `is_brought` by no import, which
+/// Studio makes one by one.
+fn tell_of_created(
+    changes: &mut EditorChangeSet,
+    is_brought: impl Fn(&str, &[String], &[usize]) -> bool,
+) -> Result<()> {
+    let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
+    let mut stores = std::mem::take(&mut changes.created.stores);
+    for CreatedStore {
+        service,
+        document,
+        untold,
+    } in &mut stores
+    {
+        let brought = (changes.instance_changes.iter())
+            .filter(|change| change.service == *service)
+            .flat_map(|change| &change.instances)
+            .filter(|row| is_brought(service, &row.path_segments, &row.path_ordinals))
+            .map(|row| row.settings_id.as_str())
+            .collect::<HashSet<_>>();
+        let rows = &document.instances;
+        let roots = (rows.iter().zip(&*untold))
+            .filter_map(|(row, untold)| row.parent_index.filter(|_| *untold))
+            .filter(|above| !untold[*above] && !brought.contains(&*rows[*above].settings_id))
+            .collect::<HashSet<_>>();
+        if roots.is_empty() {
+            continue;
+        }
+        let children = settings_children_by_parent(document);
+        let mut below = Vec::new();
+        for root in roots {
+            for &child in &children[root] {
+                crate::bytecode::edit::collect_settings_subtree_preorder(
+                    &children, child, &mut below,
+                );
+            }
+        }
+        let ids = below.iter().map(|&row| rows[row].settings_id.clone());
+        let filter = EditorPropertyFilter {
+            service_settings_ids: [(service.clone(), ids.collect())].into(),
+            ..Default::default()
+        };
+        let mut told = EditorChangeSet::default();
+        append_editor_target_changes(
+            &mut told,
+            document,
+            service,
+            &filter,
+            EditorTargetChangeOptions {
+                upsert_instances: true,
+                properties: false,
+                property_scope: EditorPropertyScope::All,
+                property_schema_by_class: &PropertySchemaMap::new(),
+                database,
+                outside_references: None,
+                created: None,
+                untold: &[],
+            },
+        );
+        for change in told.instance_changes {
+            let mut rows = change.instances;
+            rows.retain(|row| !row.anchor_only);
+            for row in &mut rows {
+                row.recreate = true;
+                (changes.places).stand(&row.path_segments, &mut row.path_ordinals);
+            }
+            push_editor_instance_change(changes, &change.mode, service, false, rows);
+        }
+        let known = (changes.source_changes.iter())
+            .filter(|change| change.service == *service)
+            .filter_map(|change| change.settings_id.clone())
+            .collect::<HashSet<_>>();
+        for mut change in told.source_changes {
+            if !(change.settings_id.as_ref()).is_some_and(|id| known.contains(id)) {
+                (changes.places).stand(&change.path_segments, &mut change.path_ordinals);
+                changes.source_changes.push(change);
+            }
+        }
+        for row in below {
+            untold[row] = false;
+        }
+    }
+    changes.created.stores = stores;
+    Ok(())
+}
+
 fn materialize_native_property_changes(
     changes: &mut EditorChangeSet,
     import: Option<&EditorBinaryImport>,
     project_root: &Path,
     src_root: &Path,
 ) -> Result<()> {
-    if changes.native_property_documents.is_empty() {
+    let filter = std::mem::take(&mut changes.created.filter);
+    if changes.native_property_documents.is_empty() && changes.created.stores.is_empty() {
         return Ok(());
     }
     let started = Instant::now();
     let schema = load_rbx_dom_property_schema(project_root)?.unwrap_or_default();
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
-    let filter = EditorPropertyFilter::default();
+    let whole = EditorPropertyFilter::default();
     let outside_references = outside_reference_paths(src_root, None);
     let named = changes.property_changes.len();
-    for (service, document) in std::mem::take(&mut changes.native_property_documents) {
+    let ids = Arc::clone(&changes.created.ids);
+    let created = (changes.created.stores.iter()).map(|store| {
+        let ids = &ids[&store.service];
+        let place = (store.service.clone(), Arc::clone(&store.document));
+        (place, &filter, Some(CreatedRows { ids, alone: true }))
+    });
+    let replaced = std::mem::take(&mut changes.native_property_documents);
+    let replaced = replaced.into_iter().map(|store| (store, &whole, None));
+    for ((service, document), filter, created) in replaced.chain(created.collect::<Vec<_>>()) {
         append_editor_target_changes(
             changes,
             &document,
             &service,
-            &filter,
+            filter,
             EditorTargetChangeOptions {
                 upsert_instances: false,
                 properties: true,
@@ -8406,6 +8548,8 @@ fn materialize_native_property_changes(
                 property_schema_by_class: &schema,
                 database,
                 outside_references: Some(&outside_references),
+                created,
+                untold: &[],
             },
         );
     }
@@ -9041,6 +9185,10 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             })
             .collect(),
         virtual_files: prepared_documents.virtual_files.clone(),
+        created: super::types::CreatedStores {
+            ids: Arc::clone(&prepared_documents.created),
+            ..Default::default()
+        },
         ..EditorChangeSet::default()
     };
     let mut documents: HashMap<String, Option<Arc<SettingsBytecode>>> = HashMap::new();
@@ -9470,6 +9618,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             && crate::settings::equivalence::holds_unread_instances(document)
     });
     changes.partly_read = partly_read;
+    changes.created.filter = property_filter;
     rayon::spawn(move || {
         for document in documents.into_values() {
             if let Ok(document) = Arc::try_unwrap(document) {
@@ -10925,10 +11074,13 @@ pub(crate) mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
-        import.post_apply_properties_by_class =
-            [("SurfaceAppearance", "TexturePack"), ("MeshPart", "MeshId")]
-                .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
-                .into();
+        import.post_apply_properties_by_class = [
+            ("SurfaceAppearance", "TexturePack"),
+            ("MeshPart", "MeshId"),
+            ("WeldConstraint", "State"),
+        ]
+        .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
+        .into();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -10969,14 +11121,19 @@ pub(crate) mod sync_tests {
                         ("SourceAssetId", json!(7)),
                     ],
                 ),
+                row(
+                    &["ReplicatedStorage", "Car", "Body", "Weld"],
+                    "WeldConstraint",
+                    &[("State", json!(3))],
+                ),
             ],
             ..EditorChangeSet::default()
         };
         defer_imported_native_root_rows(&mut changes, Some(&import));
-        assert_eq!(changes.deferred_native_rows.len(), 2);
+        assert_eq!(changes.deferred_native_rows.len(), 3);
         assert_eq!(
             individual_import_write_count(&changes.deferred_native_rows),
-            3
+            4
         );
         assert_eq!(changes.property_changes.len(), 3);
         for row in [&changes.property_changes[0], &changes.property_changes[2]] {

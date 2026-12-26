@@ -736,7 +736,7 @@ fn server_port() -> Result<u16> {
                 continue;
             };
             thread::spawn(move || {
-                if let Err(error) = serve(&stream) {
+                if let Err(error) = serve(stream) {
                     log_global(4, format_args!("[renium] saves request failed: {error:#}"));
                 }
             });
@@ -746,12 +746,12 @@ fn server_port() -> Result<u16> {
     Ok(bound)
 }
 
-fn serve(stream: &TcpStream) -> Result<()> {
+fn serve(stream: TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut request = Request::read(stream)?;
+    let mut request = Request::read(&stream)?;
     if let Some(key) = messages::key(&request) {
-        return messages::serve(stream, key);
+        return messages::serve(stream.into(), key);
     }
     let (token, target) = request
         .target
@@ -764,14 +764,14 @@ fn serve(stream: &TcpStream) -> Result<()> {
         .find(|session| session.token == token)
         .cloned();
     let Some(session) = session else {
-        return Answer::error(403, "this copy has ended").write(stream);
+        return Answer::error(403, "this copy has ended").write(&stream);
     };
     request.target = target;
     match request.target.strip_prefix("child/") {
         Some(child) => session.cover(child),
         None => session.answer(&request),
     }
-    .write(stream)
+    .write(&stream)
 }
 
 #[cfg(test)]
