@@ -3612,15 +3612,8 @@ fn push_named(
         keep_named_push(context, (edit, sent), (&mut replaced, &mut summary))?;
     }
     let took = took_the_push(&summary);
-    let verified = services_verified_by(&summary).map(str::to_lowercase);
-    let count = |name| summary.get(name).and_then(Value::as_u64);
-    let scripts = sent.keys().filter(|path| is_source_path(path)).count() as u64;
-    let sources = ["sourceVerifyFailed", "sourceQueued", "sourceSent"].map(count);
-    let verified = Some(VerifiedPush {
-        services: verified.collect(),
-        scripts: sources[..2] == [Some(0), Some(scripts)] && count("sourceVerified") == sources[2],
-        imported_scripts: sources[1] != sources[2],
-    });
+    let scripts = sent.keys().filter(|path| is_source_path(path)).count();
+    let verified = Some(VerifiedPush::of(&summary, scripts as u64));
     let mut taken = None;
     if let Some(mut settled) = settled
         && !push_applied_nothing(&summary)
@@ -4033,6 +4026,24 @@ struct VerifiedPush {
     /// Every script, but for those that came in with their instance.
     scripts: bool,
     imported_scripts: bool,
+}
+
+impl VerifiedPush {
+    /// What the `summary` of a push of so many `scripts` says of it.
+    fn of(summary: &Map<String, Value>, scripts: u64) -> Self {
+        let count = |name| summary.get(name).and_then(Value::as_u64);
+        let [failed, queued, sent] =
+            ["sourceVerifyFailed", "sourceQueued", "sourceSent"].map(count);
+        // Those that came in with their instance are read back or not.
+        let is_read = [queued, sent].contains(&count("sourceVerified"));
+        Self {
+            services: services_verified_by(summary)
+                .map(str::to_lowercase)
+                .collect(),
+            scripts: failed == Some(0) && queued == Some(scripts) && is_read,
+            imported_scripts: queued != sent,
+        }
+    }
 }
 
 impl TakenFiles {
@@ -5970,5 +5981,28 @@ mod review_hold_tests {
         assert_eq!(took(json!({ "ok": false, "verifyOnly": true })), None);
         assert_eq!(took(json!({ "ok": false })), None);
         assert_eq!(took(json!({ "ok": true })), Some(true));
+    }
+
+    /// A push of files says which scripts Studio was read back for, also where they
+    /// came in with their folder.
+    #[test]
+    fn a_new_script_that_was_read_back_is_verified() {
+        for (failed, queued, sent, verified, scripts, imported) in [
+            (0, 1, 1, 1, true, false),
+            (0, 1, 0, 1, true, true),
+            (0, 1, 0, 0, true, true),
+            (0, 3, 1, 2, false, true),
+            (1, 1, 1, 0, false, false),
+            (0, 0, 0, 0, false, false),
+        ] {
+            let summary = summary(json!({
+                "sourceVerifyFailed": failed, "sourceQueued": queued, "sourceSent": sent,
+                "sourceVerified": verified, "fieldVerifiedServices": ["Workspace"],
+            }));
+            let push = super::VerifiedPush::of(&summary, queued.max(1));
+            assert_eq!(push.scripts, scripts, "{summary:?}");
+            assert_eq!(push.imported_scripts, imported, "{summary:?}");
+            assert_eq!(push.services, ["workspace".to_string()].into());
+        }
     }
 }
