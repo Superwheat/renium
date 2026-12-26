@@ -952,6 +952,7 @@ pub(super) struct ZeroCaptureContext<'a> {
     pub(super) cache_input: Option<&'a Value>,
 }
 
+#[derive(Default)]
 struct ExtractedZeroCapture {
     plan: ReconcilePushPlan,
     prepared_documents: HashMap<String, Arc<SettingsBytecode>>,
@@ -959,16 +960,14 @@ struct ExtractedZeroCapture {
     terrain_restore: Option<(PathBuf, usize)>,
     extra_before: BTreeMap<PathBuf, SnapshotEntry>,
     extra_mutation_paths: HashSet<PathBuf>,
+    virtual_files: Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 
 fn merge_zero_capture_scoped_services(
     zctx: &ZeroCaptureContext<'_>,
     held_project: &ProjectSnapshot,
     capture_services: &[String],
-    plan: &mut ReconcilePushPlan,
-    prepared_documents: &mut HashMap<String, Arc<SettingsBytecode>>,
-    extra_before: &mut BTreeMap<PathBuf, SnapshotEntry>,
-    extra_mutation_paths: &mut HashSet<PathBuf>,
+    extracted: &mut ExtractedZeroCapture,
 ) -> Result<bool> {
     let scope_set = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
         zctx.root,
@@ -1024,9 +1023,8 @@ fn merge_zero_capture_scoped_services(
     if !scoped_plan.initial_native_services.is_empty() {
         return Ok(false);
     }
-    let _ = stage_replace_push_paths(
-        zctx.root,
-        &zctx.stage.project_root,
+    extracted.virtual_files = stage_replace_push_paths(
+        (zctx.root, zctx.stage, false),
         Path::new(&zctx.context.source),
         &scoped_plan,
         &prepared_settings,
@@ -1035,14 +1033,15 @@ fn merge_zero_capture_scoped_services(
     )?;
     for (path, change) in prepared_settings {
         let svc = settings_service_name(&path, &change.current, &change.previous)?;
-        prepared_documents.insert(svc, Arc::new(change.current));
+        (extracted.prepared_documents).insert(svc, Arc::new(change.current));
     }
     for path in &diff_paths {
         if let Some(entry) = scoped_studio.entries.get(path) {
-            extra_before.insert(path.clone(), entry.clone());
+            (extracted.extra_before).insert(path.clone(), entry.clone());
         }
-        extra_mutation_paths.insert(path.clone());
+        extracted.extra_mutation_paths.insert(path.clone());
     }
+    let plan = &mut extracted.plan;
     let bulk_paths = std::mem::take(&mut plan.bulk_property_paths);
     let bulk_patches = std::mem::take(&mut plan.bulk_property_patches);
     let extra_props = std::mem::take(&mut plan.extra_property_changes);
@@ -1211,30 +1210,23 @@ fn plan_zero_capture_bulk_restore(
     if total_instances == 0 {
         return Ok(None);
     }
-    let mut prepared_documents = HashMap::new();
-    let mut extra_before = BTreeMap::new();
-    let mut extra_mutation_paths = HashSet::new();
+    let mut extracted = ExtractedZeroCapture {
+        plan,
+        service_rows,
+        terrain_restore,
+        ..Default::default()
+    };
     if !capture_services.is_empty()
         && !merge_zero_capture_scoped_services(
             zctx,
             held_project,
             &capture_services,
-            &mut plan,
-            &mut prepared_documents,
-            &mut extra_before,
-            &mut extra_mutation_paths,
+            &mut extracted,
         )?
     {
         return Ok(None);
     }
-    Ok(Some(ExtractedZeroCapture {
-        plan,
-        prepared_documents,
-        service_rows,
-        terrain_restore,
-        extra_before,
-        extra_mutation_paths,
-    }))
+    Ok(Some(extracted))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1502,7 +1494,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             plan: extracted.plan,
             studio: held_project,
             prepared_documents: extracted.prepared_documents,
-            virtual_files: None,
+            virtual_files: extracted.virtual_files,
             guard: Some(zctx.guard),
             args,
             expected_project: Some(held_project),
@@ -1882,15 +1874,17 @@ fn target_subtrees_contain_scripts(
     false
 }
 
-fn stage_replace_push_paths(
-    root: &Path,
-    stage_root: &Path,
+/// Lays out in the stage what a replacing push reads of `project`. The import
+/// reads a service without a store from its script files there.
+pub(super) fn stage_replace_push_paths(
+    (root, stage, composed): (&Path, &ExportProjectStage, bool),
     src_dir: &Path,
     plan: &ReconcilePushPlan,
     prepared_settings: &HashMap<PathBuf, PreparedEditorSettingsChange>,
     project: &ProjectSnapshot,
     studio: &ProjectSnapshot,
 ) -> Result<Option<Arc<crate::editor::types::VirtualStageFiles>>> {
+    let stage_root = &stage.project_root;
     if plan.changed_paths.is_empty() {
         return Ok(None);
     }
@@ -1967,51 +1961,66 @@ fn stage_replace_push_paths(
             }
         }
     }
-    if !plan.initial_native_services.is_empty() {
-        let native_prefixes: Vec<PathBuf> = plan
-            .initial_native_services
-            .iter()
-            .map(|service| src_rel.join(service))
-            .collect();
-        let mut disk_needed: HashSet<PathBuf> = HashSet::new();
-        let mut virtual_files = crate::editor::types::VirtualStageFiles::new(stage_root);
-        for path in needed {
-            let is_store = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(crate::system::files::is_service_settings_file_name);
-            let is_virtual_native = !is_store
-                && native_prefixes
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix))
-                && !matches!(
-                    project.entries.get(&path),
-                    Some(SnapshotEntry::Symlink { .. })
-                );
-            if is_virtual_native {
-                match project.entries.get(&path) {
-                    Some(SnapshotEntry::File(bytes)) => {
-                        virtual_files.insert_file(&path, bytes.clone());
-                    }
-                    Some(SnapshotEntry::Directory) => {
-                        virtual_files.insert_dir(&path);
-                    }
-                    _ => {
-                        disk_needed.insert(path);
-                    }
-                }
-            } else {
-                disk_needed.insert(path);
-            }
-        }
-        stage_snapshot_paths(stage_root, &disk_needed, project)?;
-        if !virtual_files.is_empty() {
-            return Ok(Some(Arc::new(virtual_files)));
-        }
-        return Ok(None);
-    }
+    let native = (plan.initial_native_services.iter()).map(|service| src_rel.join(service));
+    let native = native.collect::<Vec<_>>();
+    let stores =
+        (project.entries.keys()).filter(|path| crate::snapshot::export::is_store_path(path));
+    let stored = stores.filter_map(|store| super::merge::service_of(store));
+    let stored = stored
+        .map(|service| src_rel.join(service))
+        .collect::<Vec<_>>();
+    let within = |folders: &[PathBuf], path: &Path| folders.iter().any(|it| path.starts_with(it));
+    let holds = |path: &Path| {
+        !composed && super::merge::is_source_path(path) && within(&stored, path)
+            || !crate::snapshot::export::is_store_path(path) && within(&native, path)
+    };
+    let held = hold_in_memory(stage_root, &mut needed, holds, project);
     stage_snapshot_paths(stage_root, &needed, project)?;
-    Ok(None)
+    Ok(held)
+}
+
+/// Lays out in the stage what a push sends of `project`, its scripts only in
+/// memory. The stage of a `composed` project is read as a whole and gets all.
+pub(super) fn stage_sent_paths(
+    stage: &ExportProjectStage,
+    mut paths: HashSet<PathBuf>,
+    project: &ProjectSnapshot,
+    composed: bool,
+) -> Result<Option<Arc<crate::editor::types::VirtualStageFiles>>> {
+    let holds = |path: &Path| !composed && super::merge::is_source_path(path);
+    let held = hold_in_memory(&stage.project_root, &mut paths, holds, project);
+    apply_snapshot_paths(&stage.project_root, &paths, project)?;
+    Ok(held)
+}
+
+/// Takes out of `paths` what a push reads from memory instead of its staged
+/// copy. Windows looks through each file that is written, and again as it is
+/// read. A script called `.lua` stays a file: its name is found by looking for
+/// it.
+fn hold_in_memory(
+    stage_root: &Path,
+    paths: &mut HashSet<PathBuf>,
+    holds: impl Fn(&Path) -> bool,
+    project: &ProjectSnapshot,
+) -> Option<Arc<crate::editor::types::VirtualStageFiles>> {
+    let link = |entry: &SnapshotEntry| matches!(entry, SnapshotEntry::Symlink { .. });
+    if project.entries.values().any(link) {
+        return None;
+    }
+    let mut held = crate::editor::types::VirtualStageFiles::new(stage_root);
+    paths.retain(|path| {
+        let lua = |extension: &std::ffi::OsStr| extension.eq_ignore_ascii_case("lua");
+        if path.extension().is_some_and(lua) || !holds(path) {
+            return true;
+        }
+        match project.entries.get(path) {
+            Some(SnapshotEntry::File(bytes)) => held.insert_file(path, bytes.clone()),
+            Some(SnapshotEntry::Directory) => held.insert_dir(path),
+            _ => return true,
+        }
+        false
+    });
+    (!held.is_empty()).then(|| Arc::new(held))
 }
 
 pub(super) fn collect_saved_field_differences(
@@ -2319,8 +2328,7 @@ fn retry_full_push_without_bulk(
     )?;
     let fallback_virtual_files = if input.replace {
         stage_replace_push_paths(
-            input.root,
-            &input.stage.project_root,
+            (input.root, input.stage, false),
             input.src_dir,
             &fallback_plan,
             &fallback_prepared,
@@ -2328,12 +2336,12 @@ fn retry_full_push_without_bulk(
             input.studio,
         )?
     } else {
-        apply_snapshot_paths(
-            &input.stage.project_root,
-            input.mutation_paths,
+        stage_sent_paths(
+            input.stage,
+            input.mutation_paths.clone(),
             input.project,
-        )?;
-        None
+            false,
+        )?
     };
     let (fallback_documents, fallback_verification) =
         split_prepared_settings_for_push(fallback_prepared, input.project)?;
@@ -2923,8 +2931,7 @@ fn push_compared_project(
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
     let virtual_files = if replace {
         stage_replace_push_paths(
-            &root,
-            &stage.project_root,
+            (&root, &stage, requires_stage),
             &src_dir,
             &plan,
             &prepared_settings,
@@ -2934,8 +2941,7 @@ fn push_compared_project(
     } else {
         let mut staged_paths = mutation_paths.clone();
         staged_paths.extend(supporting_settings_scopes(context, &mutation_paths)?);
-        apply_snapshot_paths(&stage.project_root, &staged_paths, &project)?;
-        None
+        stage_sent_paths(&stage, staged_paths, &project, requires_stage)?
     };
     let (prepared_documents, mut prepared_verification) =
         split_prepared_settings_for_push(prepared_settings, &project)?;
@@ -4306,8 +4312,9 @@ fn baseline_lease<'a>(
         runtime_id,
         crate::app::timing::current_millis()
     );
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
+    let state = studio_change_state(
+        bridge,
+        runtime_id,
         json!({
             "start": true,
             "trackingGuardId": guard_id,
@@ -4320,11 +4327,7 @@ fn baseline_lease<'a>(
             "requirePushProof": true,
             "scopePushProof": true,
         }),
-        BridgeTarget::Edit,
-        runtime_id,
-        Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&state)?;
     if state["pushProofMatches"] != true {
         log_global(
             5,

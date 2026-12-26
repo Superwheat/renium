@@ -15,11 +15,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFTranscodeContainerType_MPEG4,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality,
-    eAVEncH264VProfile_High,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::{HRESULT, HSTRING, Interface, PCWSTR};
@@ -123,6 +123,8 @@ pub(super) struct Settings {
     pub(super) quality: f32,
     pub(super) key_frame_every: u32,
     pub(super) audio: bool,
+    /// The sound comes once all pictures are in.
+    pub(super) sound_last: bool,
 }
 
 pub(super) struct MediaFile {
@@ -230,12 +232,17 @@ impl MediaFile {
             Ok(())
         };
         unsafe {
-            let options = api.new_attributes(3)?;
+            let options = api.new_attributes(4)?;
             options.SetUINT32(
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             )?;
             options.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            // Else each picture waits about a second for the sound beside it.
+            options.SetUINT32(
+                &MF_SINK_WRITER_DISABLE_THROTTLING,
+                u32::from(settings.sound_last),
+            )?;
             options.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
             let path = crate::system::files::strip_extended_prefix(path.to_path_buf());
             let url = HSTRING::from(path.as_os_str());
@@ -416,5 +423,39 @@ impl Drop for MediaFile {
                 CoUninitialize();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pictures_of_a_film_do_not_wait_for_its_sound() -> Result<()> {
+        let folder = crate::tests::support::temp_dir("film-sound-last");
+        std::fs::create_dir_all(&folder)?;
+        let settings = Settings {
+            width: 320,
+            height: 240,
+            fps: 10.0,
+            quality: 70.0,
+            key_frame_every: 10,
+            audio: true,
+            sound_last: true,
+        };
+        // Wine and a Windows without its media parts have no such encoder.
+        let Ok(mut film) = MediaFile::start(&folder.join("film.mp4"), &settings) else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let picture = vec![128; settings.width * settings.height / 2 * 3];
+        for at in 0..30 {
+            film.add(&picture, Duration::from_millis(at * 100))?;
+        }
+        film.add_audio(&vec![0; (AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 3) as usize])?;
+        film.end(Duration::from_secs(3))?;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        Ok(())
     }
 }
