@@ -43,6 +43,9 @@
       "BridgeScriptDocuments": {
         "$path": "BridgeScriptDocuments.module.luau"
       },
+      "BridgeTerrainProof": {
+        "$path": "BridgeTerrainProof.module.luau"
+      },
       "BridgeContent": {
         "$path": "BridgeContent.module.luau"
       },

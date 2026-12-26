@@ -2452,6 +2452,49 @@ do
 end
 print("Terrain proof: 120 voxel/property/document-ABA/observation-loss/serialization-failure cases preserve the asynchronous fence")
 
+-- The relay of the native Terrain observer: offered, attached, told of a
+-- change, kept over the end of tracking and gone with the plugin.
+do
+	local savedItemChanged, savedDeferred = testGame.ItemChanged, deferred
+	testGame.ItemChanged, deferred = signal(), {}
+	local wants, forgotten, changing = false, 0, nil
+	local relayConfig = table.clone(trackerConfig)
+	relayConfig.invalidateTerrainExport = function() end
+	relayConfig.terrainProof = {
+		wantsObserver = function() return wants end,
+		forget = function() forgotten += 1 end,
+		observe = function(isChanging) changing = isChanging end,
+	}
+	local watched = { "Workspace", "ReplicatedStorage" }
+	local observer = trackerModule.create(relayConfig, { Workspace = true, ReplicatedStorage = true })
+	local function offer(): (any, any)
+		observer.getState({ services = watched, trackingGuardId = "relay" })
+		local path = observer.getState({ start = false, attachTerrainRelay = true }).terrainRelay
+		return path, createdRelays[#createdRelays]
+	end
+	assert(offer() == nil, "a small Terrain was offered to the observer")
+	wants = true
+	local path, relay = offer()
+	assert(path[2] == relay.Name and relay.Parent == services.CoreGui)
+	observer.getState({ start = false, releaseTrackingGuardId = "relay" })
+	assert(relay.destroyed and changing == nil, "a relay that nobody attached outlived tracking")
+	path, relay = offer()
+	observer.getState({ start = false, terrainRelayAttached = "another" })
+	assert(changing == nil, "a relay counts as attached under another name")
+	observer.getState({ start = false, terrainRelayAttached = path[2] })
+	assert(changing ~= nil and not changing(), "the attached relay is not in use")
+	observer.getState({ start = false, releaseTrackingGuardId = "relay" })
+	assert(not relay.destroyed and changing ~= nil, "the end of tracking took the observer away")
+	relay.Value = true
+	relay:GetPropertyChangedSignal("Value"):Fire()
+	assert(forgotten == 1 and changing(), "a change of voxels did not count at once")
+	flushDeferred()
+	assert(forgotten == 2 and relay.Value == false and not changing(), "the relay does not wait for the next change")
+	observer.stop()
+	assert(relay.destroyed and changing == nil, "the relay outlived the plugin")
+	testGame.ItemChanged, deferred = savedItemChanged, savedDeferred
+end
+
 
 
 do
