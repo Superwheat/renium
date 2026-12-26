@@ -2153,6 +2153,8 @@ class RobloxSyncController {
     if (answer !== "Publish") return;
     if (mode.cloud) {
       args.push("--universe", String(plan.gameId), "--place-id", String(plan.placeId));
+    } else if (plan.method === "studioPublishAs") {
+      args.push("--as", String(plan.placeId), "--universe", String(plan.gameId));
     } else {
       args.push("--place", `${plan.gameId}:${plan.placeId}`);
     }
