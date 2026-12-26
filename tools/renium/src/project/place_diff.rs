@@ -1441,7 +1441,12 @@ fn changed_fields_of(
                         && crate::settings::equivalence::reconciliation_property_value_is_default(
                             class_name, name, value,
                         ),
-                    _ => false,
+                    (Some(before), Some(after)) => {
+                        crate::settings::equivalence::studio_rewritten_values_match(
+                            class_name, name, before, after,
+                        )
+                    }
+                    (None, None) => false,
                 })
     };
     let mut names = before

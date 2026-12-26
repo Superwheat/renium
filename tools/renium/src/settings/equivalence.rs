@@ -8835,7 +8835,7 @@ fn studio_recomputed_values_match(
 
 /// Values Studio rewrites while loading a place, so that the saved form and
 /// Studio's are one value: no edit can be told apart from the rewrite.
-fn studio_rewritten_values_match(
+pub(crate) fn studio_rewritten_values_match(
     class_name: &str,
     name: &str,
     left: &Value,
