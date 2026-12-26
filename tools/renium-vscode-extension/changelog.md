@@ -33,7 +33,7 @@
 - **Pushing back what Studio moved or made anew.** After Studio moved or replaced most of a big service, `rbx ps` with the earlier files no longer stops with thousands of conflicts although only one side changed.
 - **A push that fails or is cut off.** `ChatVersion`, `Use2022Materials`, the streaming settings, and other values that plugins may not write now go back to what Studio had, with everything else such a push changed. Before, they kept the values of the files.
 - **A push cut off while Studio reads it.** When a command ends while Studio takes in a whole service, the push is taken back at once and the next one works. Before, Studio had to be restarted on Windows and Linux.
-- **Very large places.** `rbx pl` of a service with more than 500,000 instances wrote files that no command could read afterwards, and `rbx ps` refused to send more than about 340,000 new instances at once. Both work now, with places of 1.5 million instances too.
+- **Very large places.** `rbx pl` of a service with more than 500,000 instances wrote files that no command could read afterwards, and `rbx ps` refused to send more than about 340,000 new instances at once. Both work now with any number of instances. One place with 2.4 million was tried.
 - **Undo of very large pushes.** `rbx rev` of a push that added about 100,000 instances no longer fails at Studio's time limit for scripts.
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
 - **Working right after Studio opened.** On Windows and Linux, `rbx ps` and `rbx pl` no longer fail with "0 exact service roots" or "has 0 matches" until Studio is closed, which could happen when Renium looked at a place that was still loading.
