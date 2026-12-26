@@ -528,13 +528,16 @@ end
 
 local function sync(review: { [string]: any }?): any
 	local w = world({ roots = { Workspace = review and review.workspace }, recording = true })
-	local self: any = { world = w, notices = {}, generation = { Workspace = 0, ServerStorage = 0 } }
+	local self: any = { world = w, notices = {}, writings = 0, generation = { Workspace = 0, ServerStorage = 0 } }
 	local extra: { [string]: any } = {
 		setBulkExpectedProperties = function(expected)
 			self.expected = expected
 		end,
 		noteBulkExportChange = function(_, propertyName, instances)
 			table.insert(self.notices, { name = propertyName, instances = instances })
+		end,
+		noteWriting = function()
+			self.writings += 1
 		end,
 	}
 	if review then
@@ -586,6 +589,7 @@ do
 	assert(result.verified == 11, "verified mismatch: " .. tostring(result.verified))
 	assert(result.noops == 2, "expected 2 noops (Twin[5].Transparency and Twin[2].CanCollide), got " .. tostring(result.noops))
 	assert(result.propertyUpdated == 9, "expected 9 updates, got " .. tostring(result.propertyUpdated))
+	assert(h.writings == 9, "what a setter signals beside its value must be known as this push's own")
 	assert(h.expected ~= nil, "bulk expectations stay armed until commit drain")
 	assert(#h.notices == 4, "export invalidated once per column")
 	local sized = h.notices[3]

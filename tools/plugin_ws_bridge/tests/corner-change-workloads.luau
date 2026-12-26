@@ -447,7 +447,11 @@ for _, defers in { false, true } do
 	deferred = {}
 	local edits = tracker.serviceGeneration("ReplicatedStorage")
 	local function write(target, beside, name, value)
-		tracker.noteWriting(target, beside)
+		if beside then
+			tracker.noteWriting(target, beside)
+		else
+			tracker.expectPropertyEvent(target, "Enabled", true)
+		end
 		target[name] = value
 		if defers then
 			table.insert(deferred, function() target.Changed:Fire(name) end)

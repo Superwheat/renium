@@ -1731,6 +1731,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.expectPropertyEvent(instance: Instance, propertyName: string, value: any)
+		api.noteWriting(instance)
 		expectDescription(if DESCRIPTION_PARTS[instance.ClassName] then instance.Parent else instance)
 		propertyName = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(propertyName)] or propertyName
 		if string.lower(propertyName) == "enabled" and instance:IsA("BaseScript") and type(value) == "boolean" then
@@ -1804,6 +1805,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	do
+		local NONE_BESIDE = {}
 		local writings = 0
 		-- Once this thread is through and no setter ran since the last look, so that
 		-- all signals of the last one came, also in a place that defers them.
@@ -1811,7 +1813,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			local count = writings
 			task.defer(function()
 				if count == writings then
-					table.clear(state.written)
+					writings, state.written = 0, {}
 				else
 					forgetWritten()
 				end
@@ -1822,14 +1824,15 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		-- the value `beside`, a view of what it writes, or one that raises an event
 		-- and is not known to have changed.
 		function api.noteWriting(instance: Instance, beside: string?)
-			if next(state.written) == nil then
-				forgetWritten()
-			end
-			writings += 1
-			local names = state.written[instance] or {}
-			state.written[instance] = names
-			if beside ~= nil then
+			local names = state.written[instance] or NONE_BESIDE
+			if beside ~= nil and not names[beside] then
+				names = table.clone(names)
 				names[beside] = true
+			end
+			state.written[instance] = names
+			writings += 1
+			if writings == 1 then
+				forgetWritten()
 			end
 		end
 	end

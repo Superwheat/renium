@@ -2308,7 +2308,7 @@ local function writePropertyForSync(
 	end
 	local beside = if ctx ~= nil then BridgeFollowers.beside(instance, propertyName) else nil
 	local besideOld = if beside ~= nil then select(2, readProperty(instance, beside)) else nil
-	if ctx ~= nil then
+	if beside ~= nil then
 		ctx.noteWriting(instance, beside)
 	end
 	local ok, result
@@ -5411,6 +5411,7 @@ function TransactionState.restoreMetadata(
 								if string.find(instance.ClassName, "Description", 1, true) then
 									ctx.expectPropertyEvent(instance, propName, oldValue)
 								end
+								ctx.noteWriting(instance)
 								local okWrite, writeError = pcall(function()
 									(instance :: any)[propName] = oldValue
 								end)
@@ -12411,6 +12412,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					activeBulkWrite[1] = instance
 					activeBulkWrite[2] = propName
 					activeBulkWrite[3] = desired
+					ctx.noteWriting(instance)
 					if alone then
 						BridgeFollowers.place(instance, desired)
 					else
