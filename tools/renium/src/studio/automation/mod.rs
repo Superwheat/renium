@@ -1546,6 +1546,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "orientation": args.orientation,
         "scalingMode": args.scaling_mode,
         "restart": args.restart,
+        "shot": args.shot.is_some(),
+        "untilTimeout": args.until_timeout,
         "plain": forget_connections,
         // The game's own condition says when a recorded join is over.
         "noReady": args.no_ready || args.join && (args.until.is_some() || args.client_until.is_some()),
@@ -3627,7 +3629,12 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
         ask_test_server(bridge, &server, request, "addPlayers").map(drop)
     };
     #[cfg(target_os = "linux")]
-    crate::project::workflows::sign_in_turn::start_players(count, wait, ask)?;
+    crate::project::workflows::sign_in_turn::start_players(
+        bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit.runtime_id)?,
+        count,
+        wait,
+        ask,
+    )?;
     #[cfg(not(target_os = "linux"))]
     ask(count)?;
     let started = Instant::now();
@@ -3999,6 +4006,9 @@ fn attach_play_readiness(
     let ready = running && joined >= needed;
     result["playersReady"] = json!(ready);
     if ready {
+        if args.shot.is_some() {
+            load_view(bridge, None, args.until_timeout);
+        }
         let joined_at = Instant::now();
         let unready = || {
             #[cfg(not(target_os = "macos"))]
@@ -4459,6 +4469,12 @@ fn start_play_with_retries(
     let edit_runtime_id = bridge
         .runtime_pin_for_selector(BridgeTarget::Edit, None)?
         .runtime_id;
+    if plan.players().is_none() {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &edit_runtime_id);
+        if let Some(engine) = edit.ok().and_then(crate::studio::headless::of) {
+            engine.expect_test(plan == PlayLaunchPlan::Run);
+        }
+    }
     let (closed_orphans, orphan_errors) = close_same_place_orphans(bridge, &edit_runtime_id);
     let _lent = args.net.map(network::lend);
     let connections = if args.restart && !args.plain {
@@ -5009,7 +5025,7 @@ fn server_turns(
         turns.push(workflows::test_server_turn(wait)?);
     }
     #[cfg(target_os = "linux")]
-    turns.extend(workflows::sign_in_turn::take_for_test(wait)?);
+    turns.extend(workflows::sign_in_turn::take_for_test(edit, wait)?);
     Ok(turns)
 }
 
@@ -5780,6 +5796,18 @@ fn set_capture_probe_phase(
         player,
     )?;
     ensure_plugin_api_ok(&result)
+}
+
+/// Has an engine without a window load what a player sees while the request for
+/// a picture of it waits for something else, `seconds` at most.
+pub(crate) fn load_view(bridge: &BridgeServer, player: Option<&str>, seconds: f64) {
+    let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player);
+    let engine = pid
+        .ok()
+        .and_then(|pid| Some((crate::studio::headless::of(pid)?, pid)));
+    if let Some((engine, pid)) = engine.filter(|(engine, _)| engine.is_windowless()) {
+        thread::spawn(move || engine.view(pid, true)?.load(seconds));
+    }
 }
 
 /// The 3D view of `target` in the window that shows it: in `studio` that of
@@ -7672,6 +7700,7 @@ pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
                 "server": args.server,
                 "timeout": args.timeout,
                 "interval": args.interval,
+                "shot": args.shot.is_some(),
                 "noSettle": args.screen.no_settle,
             }),
             &args.bridge,
