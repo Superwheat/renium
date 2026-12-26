@@ -2470,7 +2470,8 @@ fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> 
     if !crate::app::output::compact_text_output() {
         return print_json_output(&result, false);
     }
-    compact_play_result(&mut result, args.players.is_some());
+    let named_players = args.players.is_some() || args.restart && result["mode"] == "multi";
+    compact_play_result(&mut result, named_players);
     let consoles = take_play_consoles(&mut result);
     print_json_output(&result, false)?;
     if !consoles.is_empty() {
