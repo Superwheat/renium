@@ -808,7 +808,9 @@ impl<'a> Day<'a> {
         use std::fmt::Write;
         let mut out = String::new();
         for script in self.scripts()? {
-            let text = fs::read_to_string(self.root.join(&script))?.replace("-- ", "").replace('\n', " ");
+            let text = fs::read_to_string(self.root.join(&script))?
+                .replace("-- ", "")
+                .replace('\n', " ");
             writeln!(out, "    F {} {text}", script.display())?;
         }
         for [store, _] in self.scopes.values() {
@@ -819,12 +821,29 @@ impl<'a> Day<'a> {
             let document = SettingsBytecode::read_file(&self.root.join(store))?;
             for row in 0..document.instances.len() {
                 let i = &document.instances[row];
-                writeln!(out, "    R {} {} {:?} {:?}", i.settings_id, names_down_to(&document, row).join("/"), i.properties.get("Value"), i.attributes)?;
+                writeln!(
+                    out,
+                    "    R {} {} {:?} {:?}",
+                    i.settings_id,
+                    names_down_to(&document, row).join("/"),
+                    i.properties.get("Value"),
+                    i.attributes
+                )?;
             }
         }
         let studio = self.studio.borrow();
         for (id, node) in &studio.nodes {
-            writeln!(out, "    S {id} {} in {:?} {:?} {:?} {:?}", node.name, node.parent, node.value, node.attributes, node.source.as_deref().map(|s| s.replace("-- ", "").replace('\n', " ")))?;
+            writeln!(
+                out,
+                "    S {id} {} in {:?} {:?} {:?} {:?}",
+                node.name,
+                node.parent,
+                node.value,
+                node.attributes,
+                node.source
+                    .as_deref()
+                    .map(|s| s.replace("-- ", "").replace('\n', " "))
+            )?;
         }
         Ok(out)
     }
@@ -2209,6 +2228,40 @@ fn what_a_lost_store_had_below_one_that_moved_out_of_it_stays_in_studio() -> Res
         );
         let studio = day.studio.borrow();
         assert_eq!(studio.nodes["tool"].source, text, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pull_leaves_no_old_file_of_a_script_that_studio_moved_from_a_lost_store() -> Result<()> {
+    for edit in ["", "return 'edited'\n"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "box"),
+                ("part", "Part", "ModuleScript", "tool"),
+            ],
+        )?;
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        let folder = day.root.join("src/ReplicatedStorage/Box");
+        let text = fs::read_to_string(folder.join("Tool/init.luau"))? + edit;
+        fs::remove_dir_all(folder.join("Tool"))?;
+        fs::write(folder.join("Tool.luau"), &text)?;
+        day.studio.borrow_mut().nodes.get_mut("box").unwrap().name = "Crate".into();
+        let answer = day.run("pl")?;
+        let scripts = ["init", "Part"].map(|name| {
+            let file = format!("src/ReplicatedStorage/Crate/Tool/{name}.luau");
+            PathBuf::from(file)
+        });
+        let has = fs::read_to_string(day.root.join(&scripts[0]))?;
+        assert_eq!(
+            BTreeSet::from_iter(day.scripts()?),
+            BTreeSet::from(scripts),
+            "{answer}"
+        );
+        assert_eq!(has, text, "{answer}");
     }
     Ok(())
 }

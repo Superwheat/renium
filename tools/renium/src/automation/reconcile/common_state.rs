@@ -2762,6 +2762,11 @@ pub(crate) fn pulled_edits(
     super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
     let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
     differences.extend(put_back.paths);
+    for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {
+        let text = project.entries.remove(&from);
+        (project.entries).extend(text.map(|text| (to.clone(), text)));
+        differences.extend([from, to]);
+    }
     let [files, there] = apart;
     if !there.entries.is_empty() {
         for side in [&mut project, &mut baseline] {

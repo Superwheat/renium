@@ -20,10 +20,9 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet,
-    SnapshotEntry, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
-    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files,
-    pulled_edits, script_folders,
+    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
+    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
+    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1578,10 +1577,12 @@ impl ExportProjectStage {
             .map(|loaded| config::project_script_naming(&loaded.project))
             .unwrap_or_default();
         // What an edited store has may have come from one the files lost.
-        let lost = match kept.iter().any(|path| is_store_path(path)) {
-            true => guard.lost_stores(current, staged),
-            false => Vec::new(),
-        };
+        let mut lost = guard.lost_stores(current, staged);
+        if !kept.iter().any(|path| is_store_path(path))
+            && !guard.changed_form(project_root, &lost, &kept)
+        {
+            lost.clear();
+        }
         let unlike = !conflicts.is_empty() || !lost.is_empty();
         if let Some(files) = guard.last_sync.as_ref().filter(|_| unlike) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
@@ -2432,6 +2433,19 @@ impl PullGuard {
         !self.leaves_missing_stores
             && !local.contains_key(path)
             && (is_store_path(path) || self.gone_with_stores.contains(path))
+    }
+
+    /// Whether one of the files `kept` is a script of a `lost` store that the
+    /// last sync has in the other form of its file.
+    fn changed_form(&self, project_root: &Path, lost: &[&PathBuf], kept: &[PathBuf]) -> bool {
+        let Some(files) = self.last_sync.as_ref().filter(|_| !lost.is_empty()) else {
+            return false;
+        };
+        let folders = script_folders(project_root, lost.iter().copied());
+        (kept.iter())
+            .filter(|path| folders.iter().any(|(_, folder)| path.starts_with(folder)))
+            .filter_map(|path| crate::automation::reconcile::other_file_form(path))
+            .any(|other| files.hashes.contains_key(&other))
     }
 
     /// The stores that the last sync knew and Studio still has, and the project
