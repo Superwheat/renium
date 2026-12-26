@@ -4120,7 +4120,6 @@ fn cancel_test_launch_best_effort(bridge: &BridgeServer, launch: &TestLaunch, wa
     close_leftover_test_processes(
         bridge,
         &launch.edit_runtime_id,
-        &HashSet::new(),
         Duration::from_secs(15),
         wait,
     );
@@ -4137,6 +4136,31 @@ fn leftover_test_processes(edit_pid: u32) -> Vec<u32> {
         Some(session) => session.tests(),
         None => test_processes::test_descendants(&test_processes::studio_process_table(), edit_pid),
     }
+}
+
+/// The windows of tests that ended, and when. Studio has closed the place and
+/// saved then, but its process takes up to half a minute to go.
+static ENDED_WINDOWS: std::sync::Mutex<Vec<(u32, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_ended_windows(windows: impl IntoIterator<Item = u32>) {
+    let at = Instant::now();
+    crate::system::LockRecover::lock_recover(&ENDED_WINDOWS)
+        .extend(windows.into_iter().map(|pid| (pid, at)));
+}
+
+/// The windows of a test that `edit_pid` runs, without those of an earlier one
+/// that are going.
+fn running_test_processes(edit_pid: u32) -> Vec<u32> {
+    without_ended(leftover_test_processes(edit_pid))
+}
+
+fn without_ended(mut windows: Vec<u32>) -> Vec<u32> {
+    let mut ended = crate::system::LockRecover::lock_recover(&ENDED_WINDOWS);
+    ended.retain(|(pid, at)| {
+        at.elapsed() < Duration::from_secs(60) && crate::daemon::is_process_alive(*pid)
+    });
+    windows.retain(|pid| !ended.iter().any(|(window, _)| window == pid));
+    windows
 }
 
 /// Closes the windows of a test whose server is frozen, and says for how long
@@ -4182,27 +4206,21 @@ pub(crate) fn end_studio(pid: u32) -> Result<()> {
 }
 
 /// Gives this Edit window's test processes `grace` to exit and terminates the
-/// rest. Those in `exiting` end on their own and are left out.
+/// rest.
 fn close_leftover_test_processes(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
-    exiting: &HashSet<u32>,
     grace: Duration,
     wait: PollWait<'_>,
 ) -> Vec<u32> {
     let Ok(edit_pid) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id) else {
         return Vec::new();
     };
-    let running = || {
-        let mut pids = leftover_test_processes(edit_pid);
-        pids.retain(|pid| !exiting.contains(pid));
-        pids
-    };
     let deadline = Instant::now() + grace;
-    let mut leftover = running();
+    let mut leftover = running_test_processes(edit_pid);
     while !leftover.is_empty() && Instant::now() < deadline {
         wait(PLAY_POLL);
-        leftover = running();
+        leftover = running_test_processes(edit_pid);
     }
     let mut closed = Vec::new();
     for pid in leftover {
@@ -4642,13 +4660,8 @@ fn start_attempt(
         }
         return Ok(AttemptOutcome::AlreadyRunning(running));
     }
-    let closed = close_leftover_test_processes(
-        bridge,
-        &launch.edit_runtime_id,
-        &HashSet::new(),
-        LEFTOVER_GRACE,
-        wait,
-    );
+    let closed =
+        close_leftover_test_processes(bridge, &launch.edit_runtime_id, LEFTOVER_GRACE, wait);
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
     #[cfg(not(target_os = "macos"))]
@@ -8404,16 +8417,11 @@ pub(crate) fn stop_play_session(
         result["closeErrors"] = json!(closing.errors);
     }
     // Time enough for BindToClose: what still runs now does not end by itself.
-    if Instant::now() >= deadline {
-        connected.clear();
+    if Instant::now() < deadline {
+        note_ended_windows(connected);
     }
-    let closed = close_leftover_test_processes(
-        bridge,
-        edit_runtime_id,
-        &connected,
-        Duration::from_secs(5),
-        wait,
-    );
+    let closed =
+        close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
     let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
     if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
         while session.in_test() == Some(true) && Instant::now() < deadline {
@@ -9293,6 +9301,13 @@ mod play_state_tests {
             let outcome = launch_status_outcome(&ended, &launch, plan, true, true);
             assert_eq!(matches!(outcome, Ok(None)), goes_on, "{nonce}");
         }
+    }
+
+    #[test]
+    fn a_start_leaves_the_windows_of_an_ended_test_alone_while_they_go() {
+        let (going, gone, new) = (std::process::id(), 0x7fff_fff0, 0x7fff_fff4);
+        note_ended_windows([going, gone]);
+        assert_eq!(without_ended(vec![going, gone, new]), [gone, new]);
     }
 
     #[test]
