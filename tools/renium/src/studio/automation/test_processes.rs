@@ -643,4 +643,25 @@ mod tests {
         assert!(table.contains(&other(child.id(), own)));
         assert_eq!(line.unwrap(), "/bin/bash -c read line -task StartServer");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_that_is_about_to_start_another_program_is_no_studio() {
+        use crate::studio::diagnosis::runs_a_program_of_its_own;
+        // SAFETY: the copy only sleeps and leaves without running any cleanup.
+        let copy = unsafe { libc::fork() };
+        if copy == 0 {
+            unsafe {
+                libc::sleep(9);
+                libc::_exit(0);
+            }
+        }
+        let own = [std::process::id(), copy as u32].map(runs_a_program_of_its_own);
+        // SAFETY: the copy above has not been waited for, so its id is still its own.
+        unsafe {
+            libc::kill(copy, libc::SIGKILL);
+            libc::waitpid(copy, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(own, [true, false]);
+    }
 }

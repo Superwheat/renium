@@ -128,9 +128,18 @@ pub(crate) fn running_processes() -> Vec<(u32, bool)> {
             let studio = program.is_ok_and(|program| {
                 program.ends_with("RobloxStudio") || program.ends_with("RobloxStudio.bin")
             });
-            (pid, studio)
+            (pid, studio && runs_a_program_of_its_own(pid))
         })
         .collect()
+}
+
+/// False for the copy of a process that one program starts another from: it
+/// looks like the process itself for a moment.
+#[cfg(target_os = "macos")]
+pub(crate) fn runs_a_program_of_its_own(pid: u32) -> bool {
+    /// "process has called exec" in `sys/proc_info.h`.
+    const PROC_FLAG_EXEC: u32 = 0x4000;
+    crate::daemon::process_info(pid).is_some_and(|info| info.pbi_flags & PROC_FLAG_EXEC != 0)
 }
 
 #[cfg(target_os = "macos")]
