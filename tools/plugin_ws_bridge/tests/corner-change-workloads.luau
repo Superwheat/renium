@@ -2505,6 +2505,7 @@ do
 					`{observation}: a live session gave no proof of its last sync`)
 				local stopped = observer.getState({ stop = true, keepCachedProof = true, retainSeconds = 300 })
 				assert(not stopped.tracking and stopped.trackedServices == 0 and stopped.connectedInstances == 0, "a stopped session still tracks")
+				assert(stopped.retainedPushProof == held and stopped.retainedPushProofLocal == (observation == "local"), "a stop does not tell the proof it keeps")
 				observer.getState({ services = watched, reset = true, replaceServices = true })
 				assert(observer.getState({ start = false }).tracking, "a session started again does not track")
 			end

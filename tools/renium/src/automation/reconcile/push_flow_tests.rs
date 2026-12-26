@@ -184,7 +184,10 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         })
     });
     let retain = &params["retainPushProof"];
-    let retained = (!retain.is_null() && !differs(retain)).then(|| retain.clone());
+    let retained = match params["keepCachedProof"] == true {
+        true => Some(json!({"test": true})),
+        false => (!retain.is_null() && !differs(retain)).then(|| retain.clone()),
+    };
     let mut reply = json!({
         "pushProofMatches": matches, "pushProofScope": scope,
         "retainedPushProof": retained, "retainedPushProofLocal": true,
@@ -2160,7 +2163,17 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
             tracker_reply(&tracker, &json!({}), "push-fixture")
         };
         coordinator.record_studio_checkpoint(context, &setup.key, (&state, false))?;
-        coordinator.hold_last_sync(context, &setup.key, bridge, true)?;
+        let mut stop = || {
+            let stop = json!({"stop": true, "keepCachedProof": true});
+            bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                stop,
+                BridgeTarget::Edit,
+                "push-fixture",
+                None,
+            )
+        };
+        coordinator.hold_last_sync(context, &setup.key, bridge, Some(&mut stop))?;
         let kept = (bridge.verified_full_pushes.lock_recover())
             .get("push-fixture")
             .is_some_and(|kept| kept.project == started.files);
