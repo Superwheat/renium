@@ -5810,28 +5810,25 @@ fn push_with_reader_platform(
         })?
     };
     log_timing("native editor package ownership", phase_started);
-    let phase_started = Instant::now();
     if !unreviewed {
         changes.marked_folders = marked_folders(&changes, &stores_root)?;
     }
-    let mut review_payload = (!unreviewed
+    let mut review_due = !unreviewed
         && (!changes.instance_changes.is_empty()
             || !changes.source_changes.is_empty()
             || !changes.property_changes.is_empty()
-            || !changes.bulk_property_patches.is_empty()))
-    .then(|| {
-        (
-            editor_review_payload(&changes),
+            || !changes.bulk_property_patches.is_empty());
+    let review_payload = |panel| {
+        let phase_started = Instant::now();
+        let payload = (
+            editor_review_payload(&changes, panel),
             skipped_editor_summary(&changes),
-        )
-    });
-    let review_payload_present = review_payload.is_some();
-    log_timing("native editor review payload", phase_started);
+        );
+        log_timing("native editor review payload", phase_started);
+        payload
+    };
     let reviews_shown = std::cell::Cell::new(0);
-    let mut review = |report| -> Result<Option<Map<String, Value>>> {
-        let Some((payload, skipped)) = review_payload.take() else {
-            return Ok(None);
-        };
+    let review = |(payload, skipped), report| -> Result<Option<Map<String, Value>>> {
         let (outcome, shown) = request_editor_push_review_payload(
             bridge,
             payload,
@@ -5846,13 +5843,17 @@ fn push_with_reader_platform(
         })
     };
     // A review can return immediately when its outcome cannot depend on the reader.
-    if (args.slow_import
-        || (prepared_binary_import.is_none()
-            && (!windows_reader || crate::studio::native::import::service_reader_disabled(&args)))
-        || (review_payload_present && individual_writes_fit_before_build(&changes)))
-        && let Some(summary) = review(args.review_report)?
+    if review_due
+        && (args.slow_import
+            || (prepared_binary_import.is_none()
+                && (!windows_reader
+                    || crate::studio::native::import::service_reader_disabled(&args)))
+            || individual_writes_fit_before_build(&changes))
     {
-        return Ok(summary);
+        review_due = false;
+        if let Some(summary) = review(review_payload(!args.review_report), args.review_report)? {
+            return Ok(summary);
+        }
     }
     let selected = selected.filter(|_| missing.len() == made && packages.is_empty());
     let mut selected_after_review = 0;
@@ -5880,8 +5881,12 @@ fn push_with_reader_platform(
                 .as_ref()
                 .and_then(|plan| plan.fallback_reason.as_ref())
         });
-    if !matches!(fallback, Some(ServiceReaderFallback::DiscoveryFailed(_)))
-        && let Some(summary) = review(args.review_report)?
+    // Whether Studio has to restart for it, and so asks itself, is not known yet.
+    let undecided = matches!(fallback, Some(ServiceReaderFallback::DiscoveryFailed(_)));
+    let mut due = review_due.then(|| review_payload(undecided || !args.review_report));
+    if !undecided
+        && let Some(payload) = due.take()
+        && let Some(summary) = review(payload, args.review_report)?
     {
         return Ok(summary);
     }
@@ -5947,7 +5952,9 @@ fn push_with_reader_platform(
         !args.no_review && local_place.is_some(),
         || !pending_before.is_empty(),
     )?;
-    if let Some(summary) = review(args.review_report && !requires_offline)? {
+    if let Some(payload) = due
+        && let Some(summary) = review(payload, args.review_report && !requires_offline)?
+    {
         return Ok(summary);
     }
     let needs_approval = !unreviewed;
@@ -11929,6 +11936,7 @@ mod saved_field_review_tests {
         EditorBulkPropertyPatch,
     };
     use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
+    use crate::tests::support::{settings_document, settings_instance};
     use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
     use tungstenite::{Message, WebSocket, protocol::Role};
@@ -12187,6 +12195,12 @@ mod saved_field_review_tests {
         };
         let expected_settings =
             crate::settings::bytecode::encode_settings_bytecode(&document).unwrap();
+        let new = (0..40).map(|i| settings_instance(format!("new{i}"), "New", "Part", Some(0)));
+        let new_parts = settings_document(
+            std::iter::once(settings_instance("root", service, service, None))
+                .chain(new)
+                .collect(),
+        );
         let changes = EditorChangeSet {
             settings_writes: vec![EditorSettingsWrite {
                 expected_hash: settings_file_hash(&settings_path).unwrap(),
@@ -12202,6 +12216,7 @@ mod saved_field_review_tests {
                 instances: Vec::new(),
                 preserve_instances: Vec::new(),
             }],
+            native_property_documents: [(service.into(), Arc::new(new_parts))].into(),
             ..Default::default()
         };
         let result = push_with_root_availability(
@@ -12271,6 +12286,9 @@ mod saved_field_review_tests {
             .unwrap();
         assert!(review < panel);
         assert_eq!(calls[review]["params"]["report"], false);
+        let shown = calls[review]["params"]["rows"].as_array().unwrap();
+        let new = (shown.iter()).filter(|row| row["entries"][0]["kind"] == "instanceAdd");
+        assert_eq!(new.count(), 40, "Studio shows every new instance");
         assert_eq!(
             calls[panel]["params"]["rows"].as_array().unwrap().len(),
             count + 1

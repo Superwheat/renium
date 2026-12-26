@@ -887,6 +887,16 @@ struct Arriving<'a> {
     arrival: Arrival,
 }
 
+impl Arriving<'_> {
+    fn list(self, rows: &mut Vec<Value>, row_index_by_key: &mut HashMap<String, usize>) {
+        let row = append_editor_review_entry(rows, row_index_by_key, self.target, self.entry);
+        if self.recreate {
+            row["recreate"] = json!(true);
+        }
+        self.arrival.tell(row);
+    }
+}
+
 /// As many new instances as a report has lines, and one that tells whether the
 /// last line needs a number among siblings of its name.
 const MOST_LISTED: usize = 31;
@@ -901,11 +911,14 @@ pub(crate) struct Unlisted {
     /// Those that a push does not wait for.
     script_rows: u64,
     script_changes: u64,
+    /// Their rows, for a panel.
+    #[serde(skip)]
+    pub(crate) kept: Vec<Value>,
 }
 
 /// Takes from `arriving` what stands after the first of its service, in the
-/// order of the review.
-fn take_unlisted(arriving: Vec<Arriving<'_>>) -> (Vec<Arriving<'_>>, Unlisted) {
+/// order of the review, and keeps the rows of it where a panel may follow.
+fn take_unlisted(arriving: Vec<Arriving<'_>>, keep: bool) -> (Vec<Arriving<'_>>, Unlisted) {
     let mut kinds = BTreeMap::<_, Vec<_>>::new();
     for new in arriving {
         let kind = (new.target.service, new.arrival.counted == 0);
@@ -926,6 +939,9 @@ fn take_unlisted(arriving: Vec<Arriving<'_>>) -> (Vec<Arriving<'_>>, Unlisted) {
                     unlisted.rows += 1;
                     unlisted.changes += changes;
                     unlisted.counted += new.arrival.counted;
+                }
+                if keep {
+                    new.list(&mut unlisted.kept, &mut HashMap::new());
                 }
             }
         }
@@ -997,7 +1013,8 @@ pub(crate) struct EditorReview {
     pub(crate) unlisted: Unlisted,
 }
 
-pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> EditorReview {
+/// `panel` tells that all of it may have to be shown in Studio.
+pub(crate) fn editor_review_payload(changes: &EditorChangeSet, panel: bool) -> EditorReview {
     let mut brought = HashSet::new();
     let mut arrived = HashMap::new();
     for store in &changes.created.stores {
@@ -1119,14 +1136,9 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> EditorReview {
             });
         }
     }
-    let (listed, unlisted) = take_unlisted(arriving);
+    let (listed, unlisted) = take_unlisted(arriving, panel);
     for new in listed {
-        let row =
-            append_editor_review_entry(&mut rows, &mut row_index_by_key, new.target, new.entry);
-        if new.recreate {
-            row["recreate"] = json!(true);
-        }
-        new.arrival.tell(row);
+        new.list(&mut rows, &mut row_index_by_key);
     }
     // What a new instance holds comes with it.
     let is_brought = |service: &str, id: &Option<String>| {
@@ -1366,7 +1378,8 @@ pub(crate) fn request_editor_push_review(
     project_root: Option<&Path>,
     report: bool,
 ) -> Result<EditorReviewOutcome> {
-    request_editor_push_review_payload(bridge, editor_review_payload(changes), project_root, report)
+    let review = editor_review_payload(changes, !report);
+    request_editor_push_review_payload(bridge, review, project_root, report)
         .map(|(outcome, _)| outcome)
 }
 
@@ -1375,14 +1388,18 @@ pub(crate) fn request_editor_push_review_payload(
     bridge: &BridgeServer,
     EditorReview {
         change_count,
-        rows,
-        unlisted,
+        mut rows,
+        mut unlisted,
     }: EditorReview,
     project_root: Option<&Path>,
     report: bool,
 ) -> Result<(EditorReviewOutcome, bool)> {
     if change_count == 0 {
         return Ok((EditorReviewOutcome::Proceed, false));
+    }
+    if !report {
+        rows.append(&mut unlisted.kept);
+        unlisted = Unlisted::default();
     }
     let row_count = rows.len();
     let changes_threshold = configured_changes_threshold(project_root);
@@ -2300,7 +2317,7 @@ mod review_threshold_tests {
             change_count: count,
             rows,
             ..
-        } = editor_review_payload(&changes);
+        } = editor_review_payload(&changes, false);
         assert_eq!((count, rows.len()), (4, 2));
         assert_eq!(rows[1]["pathSegments"], json!(["Workspace"]));
         assert_eq!(rows[1]["className"], "Workspace");
@@ -2391,7 +2408,7 @@ mod review_threshold_tests {
             change_count: count,
             rows,
             ..
-        } = editor_review_payload(&changes);
+        } = editor_review_payload(&changes, false);
         assert_eq!(count, 10);
         let told = rows.iter().map(|row| (&row["inside"], &row["counted"]));
         let told = told.collect::<Vec<_>>();
@@ -2401,7 +2418,7 @@ mod review_threshold_tests {
         );
         assert_eq!(rows[2]["pathOrdinals"], json!([1, 2]));
         changes.marked_folders = [("Workspace".into(), ["code".into()].into())].into();
-        assert_eq!(editor_review_payload(&changes).rows[3]["counted"], 1);
+        assert_eq!(editor_review_payload(&changes, false).rows[3]["counted"], 1);
     }
 
     #[test]
@@ -2448,8 +2465,9 @@ mod review_threshold_tests {
             .into(),
             ..Default::default()
         };
-        let review = editor_review_payload(&changes);
+        let review = editor_review_payload(&changes, true);
         assert_eq!(review.change_count, 300);
+        assert_eq!(review.unlisted.kept.len(), 138);
         let names = (review.rows.iter()).map(|row| row["pathSegments"][1].as_str().unwrap());
         let listed = |letter| (0..31).map(move |index| format!("{letter}{index}"));
         assert!(names.eq(listed("P").chain(listed("Main"))));
@@ -2507,7 +2525,7 @@ mod review_threshold_tests {
             change_count: count,
             rows,
             ..
-        } = editor_review_payload(&changes);
+        } = editor_review_payload(&changes, false);
         assert_eq!(count, 6000);
         assert!(serde_json::to_vec(&rows)?.len() > 1024 * 1024);
         let chunks = editor_review_chunks(rows, 1024 * 1024)?;
