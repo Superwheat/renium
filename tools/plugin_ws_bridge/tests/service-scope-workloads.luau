@@ -169,6 +169,24 @@ do
 	end)({ instances = entries }, ctx, stats, {})
 	assert(not seen[1] and seen[2] and not seen[3], "A yield must drop the children listed before it")
 	assert(ctx.resolveChildIndex == outer, "The caller's child index must be back after the pass")
+	yields = 1
+	local generation, during = 5, nil
+	ctx.hierarchyGeneration = function() return generation end
+	ctx.yieldForBudget = function()
+		yields += 1
+		generation += if yields == during then 1 else 0
+		return true
+	end
+	table.clear(seen)
+	upsert(function(entry)
+		seen[entry.key] = next(ctx.resolveChildIndex) ~= nil
+		ctx.resolveChildIndex.listed = true
+		during = if entry.key == 2 then yields + 1 else during
+		return node("Part")
+	end)({ instances = entries }, ctx, stats, {})
+	assert(not seen[1] and seen[2] and not seen[3], "What was listed lasts until the hierarchy changes in a pause")
+	ctx.hierarchyGeneration = nil
+	ctx.yieldForBudget = function() return false end
 	local looked = { previousPathSegments = {}, pathSegments = { "Workspace", "Rail" }, anchorOnly = true }
 	upsert(function() return node("Part") end)({ instances = { looked, looked, entries[1], looked } }, ctx, stats, {})
 	assert(table.concat({ tostring(lists[1]), tostring(lists[2]), tostring(lists[3]) }, " ") == "false true false",
@@ -176,7 +194,7 @@ do
 	local ok = pcall(upsert(function() return nil end), { instances = entries }, ctx, stats, {})
 	assert(not ok and ctx.resolveChildIndex == outer, "A failed pass must give the caller's child index back")
 end
-print("Lookups: their child index is dropped at a yield and a change, and never outlives the pass")
+print("Lookups: their child index is dropped at a change, or at a yield where nobody watches, and never outlives the pass")
 
 do
 	-- Studio puts a replaced instance behind its siblings.

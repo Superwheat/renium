@@ -1013,6 +1013,7 @@ function BridgePluginRuntime.start(context)
 	local nativeArchivableGenerationByService: { [string]: number } = {}
 	local nativeLastChangeByService: { [string]: string } = {}
 	local nativeServiceNames: { [Instance]: string } = {}
+	local hierarchyGeneration = 0
 	local exportPropertyRelevant = PropertySchemaModule.makeExportPropertyFilter(RbxDomDatabase, EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
 	for serviceName in pairs(ALLOWED_SERVICES) do
 		nativeStructureGenerationByService[serviceName] = 0
@@ -1057,6 +1058,7 @@ function BridgePluginRuntime.start(context)
 			editor.TextDocumentDidClose:Connect(changed) }
 	end
 	local function markStructureChanged(serviceName: string, instance: Instance)
+		hierarchyGeneration += 1
 		local included = includeExportInstance(serviceName, instance)
 		if included then
 			nativeStructureGenerationByService[serviceName] += 1
@@ -1090,6 +1092,7 @@ function BridgePluginRuntime.start(context)
 					else
 						nativeContentGenerationByService[serviceName] += 1
 						if propertyName == "Parent" or propertyName == "Name" then
+							hierarchyGeneration += 1
 							nativeStructureGenerationByService[serviceName] += 1
 							Config.studioChanges.invalidateExportCache(serviceName)
 						end
@@ -1145,6 +1148,11 @@ function BridgePluginRuntime.start(context)
 		hasBulkSideEffectObserved = Config.studioChanges.hasBulkSideEffectObserved,
 		structureGeneration = function(serviceName: string): number
 			return nativeStructureGenerationByService[serviceName] or 0
+		end,
+		-- Rises with whatever is added, removed, renamed or moved; nil where
+		-- nobody watches for it.
+		hierarchyGeneration = function(): number?
+			return if Config.startedInPlayMode or not Config.studioChanges.isItemChangedActive() then nil else hierarchyGeneration
 		end,
 		captureTerrainProof = Config.captureTerrainProof,
 		savedArchivable = Config.savedArchivable,

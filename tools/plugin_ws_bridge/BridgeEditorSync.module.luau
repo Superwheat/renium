@@ -3239,30 +3239,48 @@ local TransactionState = {}
 
 -- Calls `visit` for each item, with a pause between items when a frame's
 -- share of work is spent. The paths `visit` resolves list the children of a
--- parent once between two pauses, and whatever runs during such a pause sees
--- the caller's index, not this one. An item that `changes` the hierarchy
--- resolves without it, and what was listed before is forgotten.
+-- parent once, until something is added, removed, renamed or moved, and
+-- whatever runs during a pause sees the caller's index, not this one. An item
+-- that `changes` the hierarchy resolves without it, and what was listed before
+-- is forgotten.
 function TransactionState.eachResolving(
 	items: { any },
 	ctx: { [string]: any },
 	visit: (any, number) -> (),
 	changes: ((any) -> boolean)?
 )
-	local budget = ctx.yieldForBudget or BridgeParallel.newWorkBudget()
+	local outerBudget, outerChildIndex = ctx.yieldForBudget, ctx.resolveChildIndex
+	local budget = outerBudget or BridgeParallel.newWorkBudget()
 	local childIndex = BridgeIdentity.newChildIndex()
-	local outerChildIndex = ctx.resolveChildIndex
+	local generation = nil
+	local function forget()
+		table.clear(childIndex)
+		if ctx.resolveCache ~= nil then
+			table.clear(ctx.resolveCache)
+		end
+	end
+	local function pause(): boolean
+		ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
+		local paused = budget()
+		local now = if ctx.hierarchyGeneration then ctx.hierarchyGeneration() else nil
+		if now ~= generation or paused and now == nil then
+			generation = now
+			forget()
+		end
+		ctx.resolveChildIndex, ctx.yieldForBudget = childIndex, pause
+		return paused
+	end
 	local ok, visitError = pcall(function()
 		for index, item in ipairs(items) do
-			local changed = changes ~= nil and changes(item)
-			if budget() or changed then
-				table.clear(childIndex)
+			pause()
+			if changes ~= nil and changes(item) then
+				forget()
+				ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 			end
-			ctx.resolveChildIndex = if changed then outerChildIndex else childIndex
 			visit(item, index)
-			ctx.resolveChildIndex = outerChildIndex
 		end
 	end)
-	ctx.resolveChildIndex = outerChildIndex
+	ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 	if not ok then
 		error(visitError, 0)
 	end
@@ -3961,9 +3979,6 @@ local function applyPropertyChange(
 	stats: { [string]: any },
 	touchedServices: { [string]: boolean }
 )
-	if ctx.yieldForBudget and ctx.yieldForBudget() then
-		table.clear(ctx.resolveCache)
-	end
 	local serviceName, service = validatedChangeService(change, ctx)
 	if not stats.verifyOnly then
 		touchedServices[serviceName] = true
@@ -8194,7 +8209,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Invalid editor mutation package request")
 		end
 		local packages, missing, unsure, held = {}, {}, {}, {}
-		local packageKeys, services = {}, {}
+		local packageKeys, services, passed = {}, {}, {}
 		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
 				error(`Editor mutation package target {index} must be an object`)
@@ -8258,7 +8273,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if exact and descriptor.includeSelf ~= true and instance ~= nil then
 				instance = instance.Parent
 			end
-			while instance ~= nil and instance ~= service do
+			while instance ~= nil and instance ~= service and not passed[instance] do
+				passed[instance] = true
 				if hasDirectPackageLink(instance) then
 					local packageSegments, packageOrdinals = BridgeIdentity.getRefPathParts(instance)
 					if packageSegments == nil then
@@ -11324,14 +11340,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 		local propertyChanges = params.propertyChanges
 		if not aborted and type(propertyChanges) == "table" then
-			if not aborted then
-				for index, change in ipairs(propertyChanges) do
-					stats.verificationRow = if verifyOnly then index else nil
-					if not runStep(applyPropertyChange, change, ctx, stats, touchedServices) then
-						break
-					end
-				end
-			end
+			runStep(TransactionState.eachResolving, propertyChanges, ctx, function(change, index)
+				stats.verificationRow = if verifyOnly then index else nil
+				runWithSessionOwnership(operationGeneration, assertReconcileActive, applyPropertyChange, change, ctx, stats, touchedServices)
+			end, function(change)
+				return not verifyOnly and change.properties ~= nil and change.properties.Name ~= nil
+			end)
 		end
 		stats.verificationRow = nil
 
