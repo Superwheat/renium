@@ -10,7 +10,15 @@ local UserInputService = game:GetService("UserInputService")
 
 -- The 3D view itself, where a plugin's tool takes clicks.
 local VIEW = "view"
-local STUDIOS_OWN = { RobloxGui = true, ViewSelectorScreenGui = true, ImageLoader = true }
+-- Layers of Studio itself and of the player in a test.
+local STUDIOS_OWN = {
+	"RobloxGui", "ViewSelectorScreenGui", "ImageLoader", "InExperienceOverlay",
+	"ScreenshotsCarousel", "CaptureManager", "CaptureOverlay", "MomentsCreationFlow",
+	"CursorContainer", "RobloxNetworkPauseNotification", "ImmersiveBrandedAds",
+	"RewardedVideoAdPlayer", "ExperienceChat", "TeleportEffectGui", "SystemScrim",
+	"InExperienceInterventionApp", "PurchasePromptApp", "_FullscreenTestGui",
+	"_DeviceTestGui", "PlayerList", "ShortcutBar", "InGameFullscreenTitleBarScreen",
+}
 local APPEAR_SECONDS = 5
 local HEAR_SECONDS = 0.5
 local MOST_LINES = 200
@@ -134,7 +142,7 @@ function BridgePlugins.create(context)
 			end
 		end
 		for _, layer in CoreGui:GetChildren() do
-			if layer:IsA("ScreenGui") and layer.Enabled and not STUDIOS_OWN[layer.Name] and #itemsOf(layer) > 0 then
+			if layer:IsA("ScreenGui") and layer.Enabled and not table.find(STUDIOS_OWN, layer.Name) and #itemsOf(layer) > 0 then
 				add(layer, layer.Name)
 			end
 		end
