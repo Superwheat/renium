@@ -349,7 +349,7 @@ do
 	local constructorDefault = { _type = "EnumItem", enumType = "CollisionFidelity", name = "Box" }
 	local mesh = { ClassName = "MeshPart", CollisionFidelity = "Hull" }
 	local destroyed, queued = 0, 0
-	local reset = extract("local function resetProperty(", "local function deleteAttribute(", {
+	local reset = extract("local function newInstanceValue(", "local function deleteAttribute(", {
 		Workspace = workspace,
 		classHasProperty = function() return true end,
 		resetValues = {},
@@ -665,16 +665,18 @@ end
 do
 	local verify = extract("local function verifyPropertyChange(", "local function expectContainerSettings(", {
 		changedPropertyNames = function() return { "Readable", "Blocked", "Wrong" } end,
-		verifyChangedProperty = function(_, name, _, _, _, stats)
-			if name == "Readable" then stats.verified += 1 end
+		verifyChangedProperty = function(_, name, wanted, _, _, stats, _, _, isReset)
+			assert(isReset == (wanted == nil))
+			if name == "Readable" or name == "Tags" then stats.verified += 1 end
 			if name == "Wrong" then table.insert(stats.verifyMismatches, name) end
 		end,
 	}, "verifyPropertyChange")
 	local stats = { verified = 0, verificationRow = 7, verifyMismatches = {}, unverifiedProperties = {} }
-	verify({}, { properties = { Readable = 1, Blocked = 2, Wrong = 3 } }, {}, stats, {}, "Workspace")
-	assert(stats.verified == 1 and #stats.verifyMismatches == 1)
-	assert(#stats.unverifiedProperties == 1 and stats.unverifiedProperties[1].row == 7
-		and stats.unverifiedProperties[1].name == "Blocked", "Only unread fields may request native verification")
+	verify({}, { properties = { Readable = 1, Blocked = 2, Wrong = 3 }, resetProperties = { "Tags", "Odd" } }, {}, stats, {}, "Workspace")
+	assert(stats.verified == 2 and #stats.verifyMismatches == 1)
+	assert(#stats.unverifiedProperties == 2 and stats.unverifiedProperties[1].row == 7
+		and stats.unverifiedProperties[1].name == "Blocked" and stats.unverifiedProperties[2].name == "Odd",
+		"Only unread fields may request native verification")
 end
 do
 	local readable, current = false, "saved"
@@ -683,6 +685,7 @@ do
 		isNativeRootProperty = function() return true end,
 		classHasProperty = function() return true end,
 		decodePropertyValue = function(_, _, value) return true, value end,
+		newInstanceValue = function(_, name) return name ~= "Unmade", "new" end,
 		readProperty = function() return readable, current end,
 		propertyValuesEqual = function(_, _, a, b) return a == b end,
 		recordVerifyMismatch = function(stats) stats.mismatches += 1 end,
@@ -700,6 +703,12 @@ do
 	current = "saved"
 	verify(instance, "SourceAssetId", "saved", {}, {}, stats, nil, "ServerStorage")
 	assert(stats.verified == 2, "A native setter that was already equal must receive readback credit")
+	verify(instance, "DistanceAttenuation", nil, {}, {}, stats, nil, "ServerStorage", true)
+	assert(stats.verified == 2 and stats.mismatches == 2, "a value that was not reset must reject the push")
+	current = "new"
+	verify(instance, "DistanceAttenuation", nil, {}, {}, stats, nil, "ServerStorage", true)
+	verify(instance, "Unmade", nil, {}, {}, stats, nil, "ServerStorage", true)
+	assert(stats.verified == 3 and stats.mismatches == 2)
 end
 do
 	local originalParent, matchedParent = {}, {}

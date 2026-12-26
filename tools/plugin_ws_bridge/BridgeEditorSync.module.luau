@@ -3766,8 +3766,26 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
 end
 
--- What a new instance of a class holds under a name.
 local resetValues: { [string]: { [string]: { value: any } } } = {}
+
+-- What a new instance of the class holds under the name, or why nothing tells.
+local function newInstanceValue(className: string, propertyName: string): (boolean, any)
+	local ofClass = resetValues[className] or {}
+	resetValues[className] = ofClass
+	if ofClass[propertyName] == nil then
+		local okCreate, made = pcall(Instance.new, className)
+		if not okCreate or made == nil then
+			return false, `Cannot determine the default value of {propertyName} on {className}`
+		end
+		local okDefault, value = readProperty(made, propertyName)
+		made:Destroy()
+		if not okDefault then
+			return false, `Cannot read the default value of {propertyName} on {className}`
+		end
+		ofClass[propertyName] = { value = value }
+	end
+	return true, ofClass[propertyName].value
+end
 
 local function resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
 	if propertyName == "Parent" then
@@ -3793,23 +3811,11 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 		refuse(`Cannot reset unreadable property {propertyName} on {instance:GetFullName()}`)
 		return
 	end
-	local ofClass = resetValues[instance.ClassName] or {}
-	resetValues[instance.ClassName] = ofClass
-	if ofClass[propertyName] == nil then
-		local okCreate, defaultInstance = pcall(Instance.new, instance.ClassName)
-		if not okCreate or defaultInstance == nil then
-			refuse(`Cannot determine the default value of {propertyName} on {instance.ClassName}`)
-			return
-		end
-		local okDefault, value = readProperty(defaultInstance, propertyName)
-		defaultInstance:Destroy()
-		if not okDefault then
-			refuse(`Cannot read the default value of {propertyName} on {instance.ClassName}`)
-			return
-		end
-		ofClass[propertyName] = { value = value }
+	local isKnown, defaultValue = newInstanceValue(instance.ClassName, propertyName)
+	if not isKnown then
+		refuse(defaultValue)
+		return
 	end
-	local defaultValue = ofClass[propertyName].value
 	if isNativeRootProperty(instance, propertyName) then
 		queueNativeRootWrite(instance, propertyName, ctx.serializeValue(defaultValue), change, ctx, stats)
 		return
@@ -3869,7 +3875,8 @@ local function recordVerifyMismatch(stats, change, name: string, detail: string)
 		`{table.concat(change.pathSegments, ".")}.{name}{detail}`
 end
 
-local function verifyChangedProperty(instance, propertyName, rawValue, change, ctx, stats, unreadableNames, serviceName)
+-- `isReset` asks for the value of a new instance in place of `rawValue`.
+local function verifyChangedProperty(instance, propertyName, rawValue, change, ctx, stats, unreadableNames, serviceName, isReset)
 	if propertyName == "Source" or instance == Workspace and propertyName == "CurrentCamera" then
 		return
 	end
@@ -3915,12 +3922,22 @@ local function verifyChangedProperty(instance, propertyName, rawValue, change, c
 		return
 	end
 	if not classHasProperty(instance, propertyName) then
-		recordVerifyMismatch(stats, change, propertyName, " is not a property")
+		if not isReset then
+			recordVerifyMismatch(stats, change, propertyName, " is not a property")
+		end
 		return
 	end
-	local okDecode, decoded = decodePropertyValue(instance, propertyName, rawValue, ctx, serviceName)
-	if not okDecode then
-		error(`Failed to decode {propertyName}: {decoded}`)
+	local okDecode, decoded
+	if isReset then
+		okDecode, decoded = newInstanceValue(instance.ClassName, propertyName)
+		if not okDecode then
+			return
+		end
+	else
+		okDecode, decoded = decodePropertyValue(instance, propertyName, rawValue, ctx, serviceName)
+		if not okDecode then
+			error(`Failed to decode {propertyName}: {decoded}`)
+		end
 	end
 	local okRead, current = readProperty(instance, propertyName)
 	if not okRead then
@@ -3935,9 +3952,14 @@ local function verifyChangedProperty(instance, propertyName, rawValue, change, c
 end
 
 local function verifyPropertyChange(instance, change, ctx, stats, unreadableNames, serviceName)
-	for _, propertyName in ipairs(changedPropertyNames(change.properties or {}, true)) do
+	local names, resets = changedPropertyNames(change.properties or {}, true), change.resetProperties or {}
+	local sent = #names
+	table.move(resets, 1, #resets, sent + 1, names)
+	for index, propertyName in ipairs(names) do
 		local before, mismatches = stats.verified, #stats.verifyMismatches
-		verifyChangedProperty(instance, propertyName, change.properties[propertyName], change, ctx, stats, unreadableNames, serviceName)
+		local isReset = index > sent
+		local wanted = if isReset then nil else change.properties[propertyName]
+		verifyChangedProperty(instance, propertyName, wanted, change, ctx, stats, unreadableNames, serviceName, isReset)
 		if stats.verified == before and #stats.verifyMismatches == mismatches then
 			stats.unverifiedProperties[#stats.unverifiedProperties + 1] = { row = stats.verificationRow, name = propertyName }
 		end

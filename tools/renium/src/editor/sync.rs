@@ -12057,7 +12057,10 @@ mod saved_field_review_tests {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .map(|row| row["properties"].as_object().map_or(0, Map::len))
+                            .map(|row| {
+                                let reset = row["resetProperties"].as_array().map_or(0, Vec::len);
+                                row["properties"].as_object().map_or(0, Map::len) + reset
+                            })
                             .sum();
                         json!({"ok":true,"verifyOnly":true,"errors":0,"verified":count,"verifyMismatches":[]})
                     }
@@ -13007,6 +13010,8 @@ mod saved_field_review_tests {
                 path_segments: vec!["ReplicatedStorage".into(), "Points".into()],
                 path_ordinals: vec![1, 1],
                 properties: Map::from_iter([("Value".into(), named)]),
+                // No reflection knows the default of these.
+                reset_properties: vec!["Tags".into(), "TextureContent".into()],
                 ..Default::default()
             }],
             ..Default::default()

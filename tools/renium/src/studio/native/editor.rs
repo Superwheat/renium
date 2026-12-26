@@ -6784,22 +6784,10 @@ fn verify_in_place_editor_fields(
     let Some(transaction_id) = transaction_id else {
         return Ok(());
     };
-    let database = rbx_reflection_database::get().ok();
-    let resolve_reset = |class_name: &str, name: &str| -> Option<Value> {
-        if name == "Tags" || (class_name == "MeshPart" && name == "CollisionFidelity") {
-            return None;
-        }
-        crate::settings::equivalence::reflection_default_settings_value(database?, class_name, name)
-    };
     let field_services = changes
         .property_changes
         .iter()
-        .filter(|row| {
-            !row.properties.is_empty()
-                || !row.reset_properties.is_empty()
-                || !row.attributes.is_empty()
-                || !row.deleted_attributes.is_empty()
-        })
+        .filter(|row| !row.is_empty())
         .map(|row| row.service.as_str())
         .chain(
             changes
@@ -6810,26 +6798,16 @@ fn verify_in_place_editor_fields(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .filter(|service| {
-            changes
-                .property_changes
+            !changes.instance_changes.iter().any(|change| {
+                change.service == *service
+                    && !matches!(
+                        change.mode.as_str(),
+                        "upsertInstances" | "replaceInstances" | "deleteInstances"
+                    )
+            }) && !changes
+                .source_changes
                 .iter()
-                .filter(|row| row.service == *service)
-                .all(|row| {
-                    row.reset_properties
-                        .iter()
-                        .all(|name| resolve_reset(&row.class_name, name).is_some())
-                })
-                && !changes.instance_changes.iter().any(|change| {
-                    change.service == *service
-                        && !matches!(
-                            change.mode.as_str(),
-                            "upsertInstances" | "replaceInstances" | "deleteInstances"
-                        )
-                })
-                && !changes
-                    .source_changes
-                    .iter()
-                    .any(|change| change.service == *service && change.deleted)
+                .any(|change| change.service == *service && change.deleted)
                 && (!changes
                     .bulk_property_patches
                     .iter()
@@ -6906,18 +6884,13 @@ fn verify_in_place_editor_fields(
             .chain(beside)
             .filter(|row| row.service == service)
             .cloned()
-            .map(|mut row| {
-                for name in std::mem::take(&mut row.reset_properties) {
-                    if let Some(value) = resolve_reset(&row.class_name, &name) {
-                        row.properties.entry(name).or_insert(value);
-                    }
-                }
-                row
-            })
             .collect::<Vec<_>>();
         let expected = rows
             .iter()
-            .map(|row| row.properties.len() + row.attributes.len() + row.deleted_attributes.len())
+            .map(|row| {
+                let removed = row.reset_properties.len() + row.deleted_attributes.len();
+                row.properties.len() + row.attributes.len() + removed
+            })
             .sum::<usize>();
         let verified =
             verify_native_property_rows(bridge, &rows, transaction_id, native_roots, summary)?;
@@ -7047,17 +7020,14 @@ fn verify_native_property_rows(
                     let sent = row.properties.remove(name).is_some();
                     // The plugin wrote that a reference has no target there.
                     empty += u64::from(sent && write["missing"] == true);
+                    row.reset_properties.retain(|reset| reset != name);
                     row.attributes.remove(name);
                     row.deleted_attributes.retain(|deleted| deleted != name);
                 }
             }
             row
         })
-        .filter(|row| {
-            !row.properties.is_empty()
-                || !row.attributes.is_empty()
-                || !row.deleted_attributes.is_empty()
-        })
+        .filter(|row| !row.is_empty())
         .collect::<Vec<_>>();
     verified += empty;
     let mut unread = Vec::new();
@@ -7099,7 +7069,11 @@ fn verify_native_property_rows(
         "Studio did not retain native supplemental properties: {}",
         mismatches.join(", ")
     );
+    // What a new instance holds is the plugin's to read.
+    let (mut unread, resets) = (unread.into_iter())
+        .partition::<Vec<_>, _>(|(row, name)| rows[*row].properties.contains_key(name));
     let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
+    unread.extend(resets);
     verified += held.iter().filter(|held| **held).count() as u64;
     let mut unproven = (unread.iter().enumerate())
         .filter(|(at, _)| held.get(*at) != Some(&true))
@@ -7138,9 +7112,10 @@ fn unreadable_property_rows(
             .as_str()
             .context("Invalid unreadable property name")?;
         anyhow::ensure!(
-            rows.get(index)
-                .is_some_and(|row| row.properties.contains_key(name))
-                && seen.insert((index, name)),
+            rows.get(index).is_some_and(|row| {
+                row.properties.contains_key(name)
+                    || row.reset_properties.iter().any(|reset| reset == name)
+            }) && seen.insert((index, name)),
             "Unreadable property receipt is outside the requested fields or duplicated"
         );
         selected.push((index, name.to_string()));
