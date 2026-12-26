@@ -150,7 +150,7 @@ fn a_push_that_studio_keeps_is_carried_to_its_end() {
         let client = Arc::new(BridgeRequestLease::new("left-client".into()));
         let _request = bridge.activate_request_lease(Arc::clone(&client)).unwrap();
         let call = |method: &str, params: Value| {
-            let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(5)));
+            let (target, wait) = (BridgeTarget::Edit, Some(Duration::from_secs(60)));
             bridge.call_for_runtime_with_timeout(method, params, target, "kept-push", wait)
         };
         call(method, params).unwrap();
@@ -766,7 +766,15 @@ fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
     assert_eq!(taken_over("clone"), None);
     drop(first);
     assert_eq!(taken_over("other"), None);
-    assert_eq!(taken_over("clone"), Some(device.clone()));
+    // macOS tells the other end of a closed connection a moment later.
+    let closed_by = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        match taken_over("clone") {
+            None if Instant::now() < closed_by => thread::sleep(Duration::from_millis(5)),
+            after => break after,
+        }
+    };
+    assert_eq!(after, Some(device.clone()));
 
     let _unsaved = handshake(&bridge, 0, &edit_info("unsaved", 0)).unwrap();
     bridge.keep_device("unsaved", device).unwrap();

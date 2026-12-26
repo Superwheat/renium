@@ -4735,7 +4735,10 @@ fn holds_same_content_hint(
     )
 }
 
-fn settings_topology_matches(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
+pub(crate) fn settings_topology_matches(
+    reference: &SettingsBytecode,
+    observed: &SettingsBytecode,
+) -> bool {
     settings_topology_placed(reference, observed, Placed::default())
 }
 
@@ -4759,7 +4762,15 @@ pub(crate) fn persistent_identity(instance: &SettingsBytecodeInstance) -> Option
     persistent_identity_of(&instance.properties)
 }
 
-/// The same from an instance's properties alone.
+/// The UniqueIds the values of `document` name.
+pub(crate) fn persistent_identities(document: &SettingsBytecode) -> AHashSet<Box<str>> {
+    (document.instances.iter())
+        .filter_map(persistent_identity)
+        .map(Box::from)
+        .collect()
+}
+
+/// `persistent_identity` from an instance's properties alone.
 pub(crate) fn persistent_identity_of(properties: &Map<String, Value>) -> Option<&str> {
     let value = properties.get("UniqueId")?.as_object()?;
     if value.get("_type")?.as_str()? != "UniqueId" {

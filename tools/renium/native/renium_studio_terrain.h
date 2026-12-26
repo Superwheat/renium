@@ -136,13 +136,15 @@ struct Write {
     }
 };
 
+constexpr std::size_t MostInput = std::size_t{1} << 30;
+
 template<class Read>
 static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t model,
     std::string_view input, Read read) {
     // Fixed bindings + lengths followed by token and the two native byte strings.
     constexpr std::size_t bindingsSize = sizeof(Binding) * 3 + sizeof(ClearBinding);
     constexpr std::size_t header = bindingsSize + sizeof(Fingerprint) + 16;
-    if (input.size() < header || input.size() > 128 * 1024 * 1024)
+    if (input.size() < header || input.size() > MostInput)
         throw std::runtime_error("Invalid native Terrain payload");
     auto write = std::make_shared<Write>();
     std::memcpy(&write->smooth, input.data(), sizeof(Binding));

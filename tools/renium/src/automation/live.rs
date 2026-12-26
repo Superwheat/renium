@@ -889,6 +889,15 @@ impl Control {
         self.fail(message);
     }
 
+    /// For how long Studio may wait for a change before it answers. After a wait
+    /// that failed it answers at once, or the error would outlast its cause.
+    fn studio_wait_seconds(&self) -> f64 {
+        if self.studio_wait_error.lock_recover().is_some() {
+            return 0.0;
+        }
+        self.terrain_observer.lock_recover().wait_seconds()
+    }
+
     fn clear_studio_wait_error(&self) {
         let expected = self.studio_wait_error.lock_recover().take();
         let mut status = self.status.lock_recover();
@@ -2606,12 +2615,11 @@ fn wait_for_studio_event(
         .runtime_id
         .as_deref()
         .context("Live sync context has no Studio runtime")?;
-    let wait_seconds = control.terrain_observer.lock_recover().wait_seconds();
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "start": false,
-            "waitSeconds": wait_seconds,
+            "waitSeconds": control.studio_wait_seconds(),
             "compact": true,
             "nativeTerrainRelay": true,
             "liveSyncLock": "keep",
@@ -3015,7 +3023,8 @@ fn rescan_project_if_due(
         return false;
     }
     *last_rescan = Instant::now();
-    match project.watcher.renew().and_then(|()| scan(project)) {
+    let watched = (project.watcher).set_inputs(&project.files, &project.roots);
+    match watched.and_then(|()| scan(project)) {
         Ok(current) => {
             control.clear_watcher_error();
             let had_failed = holds_failed(blocked);
@@ -4671,6 +4680,62 @@ mod tests {
     }
 
     #[test]
+    fn files_written_after_the_watched_folder_came_back_are_queued() {
+        let root = crate::tests::support::project_dir("live-folder-back");
+        let source = root.join("src/server");
+        fs::create_dir_all(source.join("Old")).unwrap();
+        let mut project = project_at(&root);
+        project.files = BTreeSet::from([root.join("renium.project.json")]);
+        project.roots = BTreeSet::from([source.clone()]);
+        (project.watcher.set_inputs(&project.files, &project.roots)).unwrap();
+        let control = Control::new(root.clone(), true, false, PairMode::Reconcile, false);
+        let (mut pending, mut blocked) = (BTreeSet::new(), BTreeMap::new());
+        let mut settle = |project: &mut WatchProject| {
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_secs(1) {
+                let event = receive_project_event(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    Duration::from_millis(50),
+                )
+                .unwrap();
+                let mut lost = event.rescan || project.watcher.take_overflowed();
+                let changed = rescan_project_if_due(
+                    project,
+                    &BTreeMap::new(),
+                    &mut pending,
+                    &mut blocked,
+                    &control,
+                    &mut (Instant::now() - RESCAN_RETRY),
+                    &mut lost,
+                );
+                if event.changed || changed {
+                    quiet = Instant::now();
+                }
+            }
+            pending.clone()
+        };
+        for (round, moved) in [false, true].into_iter().enumerate() {
+            if moved {
+                fs::rename(&source, root.join("src/old")).unwrap();
+            } else {
+                fs::remove_dir_all(&source).unwrap();
+            }
+            settle(&mut project);
+            fs::create_dir_all(&source).unwrap();
+            for name in ["First", "Second"] {
+                let file = source.join(format!("{name}{round}.luau"));
+                fs::write(&file, "return 1\n").unwrap();
+                assert!(settle(&mut project).contains(&file), "{name}, {moved}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_failed_pull_waits_longer_until_studio_has_something_new() {
         let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
         let (send, events) = mpsc::channel();
@@ -4684,6 +4749,23 @@ mod tests {
             assert!(state.pull_ready);
             assert_eq!(state.retry_delay, waits);
             state.retry_delay = delay;
+            state.wait_paused = false;
+        }
+    }
+
+    #[test]
+    fn an_error_of_waiting_for_studio_goes_once_studio_answers() {
+        let control = Control::new("game".into(), true, false, PairMode::Reconcile, false);
+        let (send, events) = mpsc::channel();
+        let (resume, _resumed) = mpsc::sync_channel(1);
+        let mut state = StudioEventState::default();
+        let frozen = StudioEvent::Error(anyhow::anyhow!("Studio has not answered for 4 s"));
+        let answer = StudioEvent::State(json!({ "seq": 1, "dirtyServices": [] }));
+        for (event, failed, waits) in [(frozen, true, 0.), (answer, false, 25.)] {
+            send.send(event).unwrap();
+            poll_studio_event(&control, &events, &resume, &mut state).unwrap();
+            assert_eq!(control.status.lock_recover().error.is_some(), failed);
+            assert_eq!(control.studio_wait_seconds(), waits);
             state.wait_paused = false;
         }
     }
