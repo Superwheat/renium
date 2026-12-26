@@ -2403,7 +2403,7 @@ pub(crate) fn push_project(
     guard: Option<&StudioChangeGuard>,
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
-    let mut unheld = None;
+    let (mut unheld, mut learned) = (None, super::open_place::Learned::default());
     let root = Path::new(&context.root);
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let state = pull_state_path(root, &key);
@@ -2417,9 +2417,10 @@ pub(crate) fn push_project(
         push_args,
         guard,
         (replace, lost, unkept.is_some()),
-        &mut unheld,
+        (&mut unheld, &mut learned),
     );
     let mut summary = pushed?;
+    learned.keep_synced(context, bridge)?;
     if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
         remember_mapped(root, &state, services)?;
     }
@@ -2453,14 +2454,14 @@ fn still_left<'a>(
 
 /// Pushes what differs, also where the files are as held if values of them
 /// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
-/// of the project can say it.
+/// of the project can say it, and `learned` what Studio held before.
 fn push_compared_project(
     (context, bridge): (&BoundContext, &BridgeServer),
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
     (replace, lost, sent_again): (bool, &[PathBuf], bool),
-    unheld: &mut Option<String>,
+    (unheld, learned): (&mut Option<String>, &mut super::open_place::Learned),
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     let all_services = sync_services();
@@ -2705,7 +2706,7 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    let learned = super::open_place::learn_studio(context, bridge, (&studio, &project), None)?;
+    *learned = super::open_place::learn_studio(context, bridge, (&studio, &project), None)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
@@ -2817,7 +2818,6 @@ fn push_compared_project(
         )
     });
     let edits = edits.transpose()?.flatten();
-    learned.keep(context, bridge)?;
     if let Some(edits) = edits {
         let push = super::file_edits::EditsPush {
             stage: &stage,
