@@ -66,7 +66,13 @@ pub(crate) fn merge_snapshot_sides(
         return Ok(merge);
     }
     let mut prepared = HashMap::new();
-    for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+    // A store that the files lost would hold those scripts alone.
+    let is_lost = |path: &PathBuf| {
+        let held = sides.baseline.map(|last| &last.entries);
+        !files.contains_key(path) && held.is_some_and(|held| held.contains_key(path))
+    };
+    let stores = changes.studio.iter().filter(|path| is_store_path(path));
+    for path in stores.filter(|path| !is_lost(path)) {
         let current = settings_document(files.get(path))?;
         let mut previous = settings_document(studio.get(path))?;
         align_settings_ids_to_reference(&current, &mut previous);

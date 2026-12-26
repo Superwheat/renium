@@ -2245,6 +2245,36 @@ fn what_moved_out_of_a_lost_store_stays_where_it_is() -> Result<()> {
 }
 
 #[test]
+fn a_script_that_lost_its_children_empties_no_lost_store() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("parts", "Parts", "Folder", "tool"),
+                ("grip", "Grip", "ModuleScript", "parts"),
+                ("rest", "Rest", "Folder", "root"),
+                ("box", "Box", "Folder", "root2"),
+            ],
+        )?;
+        day.move_row("parts", ["ReplicatedStorage", "ServerStorage"], "box")?;
+        fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+        day.run(command)?;
+        let there = [
+            "ReplicatedStorage/Rest",
+            "ReplicatedStorage/Tool",
+            "ServerStorage/Box",
+            "ServerStorage/Box/Parts",
+            "ServerStorage/Box/Parts/Grip",
+        ];
+        let [_, studio] = day.stand()?;
+        assert_eq!(studio, there.map(str::to_string).into(), "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn what_may_have_moved_into_a_lost_store_is_kept() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
@@ -2494,7 +2524,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802,
+            1003002802, 1006000935,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );
