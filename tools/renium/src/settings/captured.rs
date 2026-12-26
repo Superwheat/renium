@@ -2276,7 +2276,6 @@ fn changed_rows<'a>(
     use crate::settings::bytecode::property_edit::RowBatches;
     use crate::settings::equivalence::{
         instance_lacks_enum_types, pulled_instance_values_unchanged,
-        reconciliation_value_contains_reference as holds_reference,
     };
 
     crate::app::output::log_global(
@@ -2391,13 +2390,6 @@ fn changed_rows<'a>(
         }
     }
     let root_service = lookup.root_service.as_deref();
-    let holds_a_reference = |instance: &SettingsBytecodeInstance| {
-        instance
-            .properties
-            .values()
-            .chain(instance.attributes.values())
-            .any(holds_reference)
-    };
     let long_hashes = read.as_mut().and_then(|r| r.long_hashes.take());
     let exact_row_match = read.as_mut().and_then(|r| r.exact_row_match.take());
     let block_pool_entries = read
@@ -2581,14 +2573,15 @@ fn changed_rows<'a>(
     let renamed = read.as_ref().is_some_and(|read| read.renamed)
         || changed_pairs().any(|pair| !pair.same_unique_id);
     let stored_at = stored_at_index;
-    let camera_holds_a_reference = camera_pair
-        .as_ref()
-        .is_some_and(|(stored, _)| holds_a_reference(stored));
+    let camera_names_a_place = camera_pair.as_ref().is_some_and(|(stored, _)| {
+        let values = stored.properties.values().chain(stored.attributes.values());
+        !positions_named(values).is_empty()
+    });
     let kept = if paired {
         // Each instance is the stored one the alignment itself takes it
         // for. The stored camera goes back as the store holds it, which a
         // reference by position does not survive.
-        !camera_holds_a_reference
+        !camera_names_a_place
     } else if moved.is_some() {
         // A state with one run of instances more or less than the store: the
         // alignment takes every instance beside the run for the stored one
@@ -2606,7 +2599,7 @@ fn changed_rows<'a>(
             }
             None => true,
         };
-        !camera_holds_a_reference
+        !camera_names_a_place
             && (read.as_ref().is_some_and(|read| {
                 places.stored_identities_stand(&ids, read, stored_at)
                     && (camera_alike && same_values.iter().all(|same| *same)
@@ -2652,25 +2645,25 @@ fn changed_rows<'a>(
     // The alignment puts the stored camera back before it compares anything
     // where the state's camera carries the stored one's id. Under another id
     // it knows the camera only once it matched the instances, and puts a
-    // stored camera that holds a reference back in another form than it
-    // compares: that one it decides.
+    // stored camera that names an instance by its place back in another form
+    // than it compares: that one it decides.
     let camera_by_id = now
         .viewport_camera
         .is_none_or(|camera| places.ids[camera] == written_ids[camera]);
     if !camera_by_id
-        && camera_holds_a_reference
+        && camera_names_a_place
         && let Some((stored, captured)) = &camera_pair
         && (!crate::settings::held::same_properties(&stored.properties, &captured.properties)
             || stored.attributes != captured.attributes)
     {
-        return whole("the stored viewport camera holds a reference and differs");
+        return whole("the stored viewport camera names an instance by its place and differs");
     }
     // The alignment first compares the instances at their places as they
     // hold their values; where that fails, it matches them and compares
     // what they hold under the names their properties go by today. A store
     // that says the same either way stays, with two limits. A stored camera
-    // that holds a reference never compares alike the second way, so such a
-    // store is written. And under other ids than the state's the first
+    // that names an instance by its place never compares alike the second way,
+    // so such a store is written. And under other ids than the state's the first
     // comparison is not the comparison of instance with instance made here,
     // so only the second counts. One with other instances is written.
     let same_as_held = same_values.iter().all(|same| *same);
@@ -2681,7 +2674,7 @@ fn changed_rows<'a>(
         && ids.len() == records.len()
         && (0..records.len()).all(|index| stored_at(index).is_some());
     if (moved.is_none() || all_paired) && !renamed {
-        let same_as_named = same_under_todays_names && !camera_holds_a_reference;
+        let same_as_named = same_under_todays_names && !camera_names_a_place;
         if same_as_named || !paired && own_ids && same_as_held {
             return Ok(Some(SettingsAlignment::Equivalent));
         }
