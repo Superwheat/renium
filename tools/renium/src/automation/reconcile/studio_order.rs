@@ -1181,6 +1181,10 @@ pub(super) fn new_order(
 ) -> Result<Option<Apart>> {
     let kept = kept_order(state)?;
     let mut stood = kept.get(path).map(|apart| as_kept(was, apart));
+    // What the files have behind its siblings already is put nowhere else.
+    if edit && stood.is_none() && disorder(now, was).is_none() {
+        return Ok(None);
+    }
     if edit {
         put_placed_behind(stood.get_or_insert_with(|| was.bare()), now);
     }

@@ -739,10 +739,10 @@ pub(crate) fn settled_by_edit(
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let sides = sides.map(|rows| &**rows);
-            let apart = studio_order::new_order((&files.path, path), sides, edit.is_some())?;
+            let rows = sides.map(|rows| &**rows);
+            let apart = studio_order::new_order((&files.path, path), rows, edit.is_some())?;
             order.push((path.clone(), apart));
-            moved.insert(root.join(path), sides.map(SettingsBytecode::bare));
+            moved.insert(root.join(path), sides.map(Arc::clone));
         }
         let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
@@ -791,7 +791,7 @@ pub(crate) fn settled_by_edit(
 /// sync has them they do not name it so either.
 pub(super) fn refer_to_moved(
     (files, root): (&SyncedFiles, &Path),
-    moved: BTreeMap<PathBuf, [SettingsBytecode; 2]>,
+    moved: BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>,
     left: impl Fn(&Path) -> bool,
     settled: &mut SettledFiles,
 ) -> Result<()> {
@@ -829,9 +829,9 @@ pub(super) fn refer_to_moved(
     let mut edited = BTreeMap::new();
     for (file, [was, now]) in moved {
         edited.insert(key(&file)?, was);
-        documents.insert(key(&file)?, now);
+        documents.insert(key(&file)?, Arc::unwrap_or_clone(now));
     }
-    let edited = edited.iter().map(|(key, store)| (key.clone(), store));
+    let edited = edited.iter().map(|(key, store)| (key.clone(), &**store));
     for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
         if let Some((path, stored)) = stores.get(&key) {
             let store = stored.encode(&documents[&key])?;
