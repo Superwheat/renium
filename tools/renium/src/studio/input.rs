@@ -300,6 +300,8 @@ where
     platform::verified_studio_window_for_pid(pid, runtime, &mut set_probe_phase)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use platform::process_arguments;
 #[cfg(windows)]
 pub use platform::restore_minimized;
 #[cfg(not(windows))]
@@ -517,6 +519,21 @@ pub fn terminate_studio_process(pid: u32) -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+/// Stops a Studio process where it stands, or lets it go on.
+#[cfg(windows)]
+pub fn hold_studio_process(pid: u32, held: bool) {
+    platform::hold_studio_process(pid, held);
+}
+
+#[cfg(unix)]
+pub fn hold_studio_process(pid: u32, held: bool) {
+    let signal = if held { libc::SIGSTOP } else { libc::SIGCONT };
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: a signal to a process touches no memory of this one.
+        unsafe { libc::kill(pid, signal) };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -918,14 +935,15 @@ mod platform {
         UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
         UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -944,6 +962,12 @@ mod platform {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindowEnabled(hwnd: HWND) -> i32;
+    }
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
     }
 
     const MK_LBUTTON: WPARAM = 0x0001;
@@ -2317,6 +2341,22 @@ mod platform {
         Ok(())
     }
 
+    pub fn hold_studio_process(pid: u32, held: bool) {
+        // SAFETY: the calls take a handle this function opened, and no pointer.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if handle.is_null() {
+                return;
+            }
+            if held {
+                NtSuspendProcess(handle);
+            } else {
+                NtResumeProcess(handle);
+            }
+            CloseHandle(handle);
+        }
+    }
+
     pub fn window_for_pid(pid: u32, viewport: Option<(i32, i32)>) -> Result<StudioWindow> {
         let viewport = viewport.context("Client viewport size is unavailable")?;
         let (label, view) = game_view(pid, FIRST_LOOK)?.context(COVERED)?;
@@ -3128,7 +3168,7 @@ mod platform {
         Ok(arguments)
     }
 
-    fn process_arguments(pid: i32) -> Result<Vec<OsString>> {
+    pub(crate) fn process_arguments(pid: i32) -> Result<Vec<OsString>> {
         let mut argmax = 0i32;
         let mut argmax_size = size_of_val(&argmax);
         let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];

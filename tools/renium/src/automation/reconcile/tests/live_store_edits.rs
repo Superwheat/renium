@@ -333,7 +333,8 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
         return Err("read by its changed instances beside a file that is no store".into());
     }
     let planned_from = |prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>| {
-        incremental_push_plan((&previous, &current, &scopes), &changed, prepared, false)
+        let whole = (false, &KeptOrder::default());
+        incremental_push_plan((&previous, &current, &scopes), &changed, prepared, whole)
             .map_err(|error| format!("no plan: {error:#}"))
     };
     let (expected, planned) = (planned_from(&mut whole), planned_from(&mut alone));

@@ -148,6 +148,15 @@ pub(crate) enum Presence {
     Absent,
 }
 
+/// The time to the next look. One that is starting takes seconds, and while a
+/// look runs nobody notices that it has connected.
+pub(crate) fn look_after(found: &Presence) -> Duration {
+    match found {
+        Presence::Starting => Duration::from_secs(1),
+        _ => LOOK_EVERY,
+    }
+}
+
 /// How long a request that asked to wait `wait_seconds` may be held by a Studio
 /// that is still starting. One that asks for less than the default does its
 /// work without Studio, so it goes on.
@@ -388,6 +397,8 @@ mod tests {
         ] {
             assert_eq!(starting_wait(&found, asked), waited);
         }
+        assert_eq!(look_after(&Presence::Starting), Duration::from_secs(1));
+        assert_eq!(look_after(&Presence::Absent), LOOK_EVERY);
         for (unconnected, ended) in [("", Ok(None)), ("7", Ok(Some(7))), ("7 8", Err("7, 8"))] {
             let pids = unconnected
                 .split_whitespace()

@@ -1,3 +1,4 @@
+use super::common_state::PlacesTaken;
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
@@ -302,7 +303,7 @@ impl HeldFiles {
         let reason = if let Some(reason) = unusable {
             reason.to_string()
         } else {
-            let entry = take_baseline(context, bridge, &input)?;
+            let entry = take_baseline_as_held(context, bridge, &input)?;
             let phase = Instant::now();
             let sent = entry.sourcemap.is_none()
                 && !(entry.left.files.is_empty()
@@ -576,6 +577,8 @@ fn compared_capture(
                 ..
             } = *held;
             let mut studio = entry.project.clone();
+            let order = studio_order::stores_as_kept(&studio, &entry.left.stands)?;
+            studio_order::stand_in_order(&mut studio, &order)?;
             studio.exchange(&mut unkept::as_captured(context, bridge, &studio)?);
             let ancestor = if synced {
                 if let Some(runtime) = context.runtime_id.as_deref() {
@@ -813,7 +816,7 @@ fn moved_since_pull(
     } else {
         ProofScope::nowhere()
     };
-    moved_services(held.moved(context, bridge, scope)?, &held.project).map(Some)
+    moved_services(held.moved(context, scope)?, &held.project).map(Some)
 }
 
 /// Pulls what Studio moved since the held baseline into the files, which
@@ -1421,7 +1424,7 @@ pub(super) fn build_reconcile_push_plan(
         bulk_patches,
     )?;
     attach_capture_identities(&mut plan, captured, &prepared)?;
-    plan.order = studios_order(merged, studio, &prepared)?;
+    plan.order = plan.placed(context, studios_order(merged, studio, &prepared)?);
     if let Some(guard) = writes_saved_fields {
         args.saved_fields =
             super::push_flow::collect_saved_field_differences(context, guard, &prepared);
@@ -1988,6 +1991,7 @@ impl Coordinator {
             root,
             (composed, link_enforcement.is_some()),
         )?;
+        let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -1998,8 +2002,14 @@ impl Coordinator {
             Some(&studio_guard),
         )?;
         drop(side_prepared);
+        let state = pull_state_path(root, &setup.key);
+        let order = match push_plan.is_empty() {
+            true => studios_order(&merged, &studio, &HashMap::new())?,
+            false => push_plan.order.clone(),
+        };
         log_reconcile_timing("push plan", phase);
         let readback = if push_plan.is_empty() {
+            studio_order::keep_order_taken(&state, order, [&merged, &studio], Took::PUSH)?;
             drop(prepared_documents);
             if changes.editor.is_empty() {
                 studio
@@ -2044,6 +2054,8 @@ impl Coordinator {
                     kept_stores: changes.editor.clone(),
                 },
             )?;
+            let took = Took::told(false, Some(&mut pushed.summary));
+            studio_order::keep_order_taken(&state, order, [&merged, &studio], &took)?;
             crate::editor::sync::finish_committed_saved_fields(
                 saved_fields.as_deref(),
                 Path::new(&context.root),
@@ -2096,6 +2108,7 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
+            places.name_in(&mut merged, &changes.editor)?;
             apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
@@ -2313,7 +2326,8 @@ impl Coordinator {
         side: BaselineSide,
         pulled: Option<(ProjectSnapshot, Vec<PathBuf>)>,
     ) -> Result<(bool, Vec<PathBuf>)> {
-        if paths.is_empty() {
+        let is_push = matches!(side, BaselineSide::Pushed);
+        if paths.is_empty() && !is_push {
             return Ok((false, Vec::new()));
         }
         let pair_lock = self.pair_lock(key);
@@ -2328,7 +2342,7 @@ impl Coordinator {
             settle_aside(root, key, &scopes, true)?;
         }
         let mut left = (pulled.as_ref()).map_or_else(Vec::new, |(_, conflicts)| conflicts.clone());
-        if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
+        if is_push && !scopes.is_empty() {
             let current = capture_snapshot(root, &scopes)?;
             let mut none = StoredSnapshot::default();
             let baseline = match record.baseline.as_mut() {
@@ -2340,6 +2354,10 @@ impl Coordinator {
                 None => &mut none,
             };
             left = baseline.replace_pushed(root, key, &scopes, &current)?;
+        }
+        if is_push && let Some(baseline) = record.baseline.as_mut() {
+            // A push of named files can have sent all that changed.
+            left.extend(baseline.catch_up(root, key, super::merge::is_source_path)?);
         }
         // The advanced paths now agree on both sides, so their recorded
         // conflicts are resolved; the others stay for the next `lon`.
@@ -2353,7 +2371,7 @@ impl Coordinator {
         });
         // Without a last Live Sync the push or pull that got here recorded
         // what it synced itself.
-        let baseline = (record.baseline.as_mut()).filter(|_| !matches!(side, BaselineSide::Pushed));
+        let baseline = record.baseline.as_mut().filter(|_| !is_push);
         let Some(baseline) = baseline else {
             write_record(context, key, &record)?;
             return Ok((settled, left));
@@ -2434,7 +2452,7 @@ impl Coordinator {
         changes: &LiveChanges<'_>,
     ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
         let input = plain_push_input(&automation_push_args(context, &json!({}), false)?)?;
-        let mut held = match take_baseline(context, bridge, &input) {
+        let mut held = match take_baseline_as_held(context, bridge, &input) {
             Some(held) => held,
             None => nothing_held(context, bridge, input)?,
         };
@@ -2484,7 +2502,7 @@ impl Coordinator {
         else {
             return Ok(());
         };
-        let before = take_baseline(context, bridge, &input);
+        let before = take_baseline_as_held(context, bridge, &input);
         let known = before.is_some();
         let mut held = match before {
             Some(held) => held,
@@ -2527,7 +2545,9 @@ impl Coordinator {
                     return not_kept("no native attribute guard");
                 }
             }
-            hold_last_sync_in(&mut held, (Path::new(&context.root), key), baseline)?;
+            let root = Path::new(&context.root);
+            hold_last_sync_in(&mut held, (root, key), baseline)?;
+            held.left.stands = studio_order::kept_namesakes(&pull_state_path(root, key))?;
             held.proof = proof.clone();
             held.renew();
             Ok(true)
@@ -2563,7 +2583,7 @@ impl Coordinator {
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<PathBuf>)> {
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
@@ -2576,15 +2596,17 @@ impl Coordinator {
         let scopes = stage.publish_paths().to_vec();
         let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
-        if !baseline.matches(&current) {
-            baseline.replace_pushed(root, key, &scopes, &current)?;
-        }
+        let left = if baseline.matches(&current) {
+            baseline.catch_up(root, key, super::merge::is_source_path)?
+        } else {
+            baseline.replace_pushed(root, key, &scopes, &current)?
+        };
         drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
         settle_aside(root, key, &scopes, true)?;
-        Ok(settled)
+        Ok((settled, left))
     }
 
     pub(crate) fn validate_editor_changes(
@@ -2705,6 +2727,10 @@ impl Coordinator {
                 ..AppliedEditorChanges::default()
             });
         }
+        let baseline = record.baseline.as_mut().context(NO_SHARED_STATE)?;
+        let pending = ScopeSet::new(&scopes);
+        baseline.catch_up(root, key, |path| pending.contains(path))?;
+        let baseline = &*baseline;
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
         // The stores are read as a push from the files reads them to compare
         // (`stores_compared_of`).
@@ -2787,12 +2813,30 @@ impl Coordinator {
                 drop_settings_documents(change.previous, change.current);
             }
         }
+        let state = pull_state_path(root, key);
+        let kept = studio_order::kept_order(&state)?;
         let mut plan = incremental_push_plan(
             (&previous, &current, &scopes),
             &in_rows,
             &mut prepared_settings,
-            !promoted_services.is_empty(),
+            (!promoted_services.is_empty(), &kept),
         )?;
+        let order = std::mem::take(&mut plan.order);
+        let order = plan.placed(context, order);
+        plan.order.clone_from(&order);
+        let mut beside = kept.clone();
+        beside.retain(|path, _| !in_rows.contains(path) && !prepared_settings.is_empty());
+        if !beside.is_empty() {
+            let paths = beside.keys().cloned().collect::<Vec<_>>();
+            let beside = baseline.load_scopes(root, key, &paths)?;
+            plan.order
+                .extend(studio_order::stores_as_kept(&beside, &kept)?);
+        }
+        let keep_order = |took: &Took| {
+            let order = (order.clone(), &kept);
+            let placed = |path: &Path| in_rows.contains(path);
+            studio_order::keep_order_pushed(&state, order, [&current, &previous], placed, took)
+        };
         for (path, patch) in patches {
             let paths = patch.iter().map(|_| path.clone());
             plan.bulk_property_paths.extend(paths);
@@ -2806,6 +2850,7 @@ impl Coordinator {
         )?;
         log_reconcile_timing("incremental push plan", phase);
         if plan.is_empty() {
+            keep_order(Took::PUSH)?;
             let baseline = record
                 .baseline
                 .as_mut()
@@ -2889,6 +2934,7 @@ impl Coordinator {
                 kept_stores: kept_stores.clone(),
             },
         )?;
+        keep_order(&Took::told(false, Some(&mut summary)))?;
         // The stores the push writes over stood beside the changed files.
         let mut left = supporting;
         left.entries
@@ -3157,10 +3203,27 @@ fn incremental_push_inputs(
         prepare_editor_settings_changes_from(&previous, current, scopes, by_changed)
     };
     let mut prepared = prepare(&current)?;
-    let has_file = |path: &Path| root.join(path).is_file();
+    let seen = ScopeSet::new(scopes);
+    let unseen = std::cell::RefCell::new(Vec::new());
+    let has_file = |path: &Path| {
+        if !seen.contains(path) {
+            unseen.borrow_mut().push(path.to_path_buf());
+        }
+        current.entries.contains_key(path)
+    };
+    let whole = super::kept_scripts::with_kept_scripts(&current, &prepared, &has_file)?;
+    let mut unseen = unseen.into_inner();
+    if !unseen.is_empty() {
+        // A script the stores lost goes or stays as its file does, in Studio
+        // and in what the push remembers.
+        unseen.extend_from_slice(scopes);
+        return incremental_push_inputs(root, baseline, key, &unseen, by_changed);
+    }
     let mut files = None;
-    if let Some(whole) = super::kept_scripts::with_kept_scripts(&current, &prepared, &has_file)? {
-        files = Some(std::mem::replace(&mut current, whole));
+    if let Some(whole) = whole {
+        let whole_on_disk = super::kept_scripts::give_back(root, &current, &whole)?;
+        let held = std::mem::replace(&mut current, whole);
+        files = (!whole_on_disk).then_some(held);
         prepared = prepare(&current)?;
     }
     log_reconcile_timing("incremental settings preparation", phase);

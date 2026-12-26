@@ -187,7 +187,7 @@
           "$path": "rbx_dom_lua/base64.module.luau"
         },
         "database": {
-          "$path": "../vendor/rbx-dom/rbx_dom_lua/src/database.json"
+          "$path": "../vendor/rbx-dom/rbx_dom_lua/src/database.project.json"
         }
       }
     }

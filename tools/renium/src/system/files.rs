@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -145,9 +146,10 @@ pub(crate) fn path_word(path: &Path) -> String {
 
 pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const LIMIT: Duration = Duration::from_secs(2);
     let stamp = current_millis();
-    let mut failed = io::Error::from(io::ErrorKind::AlreadyExists);
-    for _ in 0..1_000 {
+    let started = Instant::now();
+    loop {
         let path = parent.join(format!(
             "{prefix}{}-{stamp}-{}",
             std::process::id(),
@@ -158,19 +160,20 @@ pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<Pat
         match fs::create_dir_all(parent).and_then(|()| fs::create_dir(&path)) {
             Ok(()) => return Ok(path),
             Err(error)
-                if [io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound]
-                    .contains(&error.kind())
-                    || cfg!(target_os = "macos") && error.kind() == io::ErrorKind::InvalidInput
-                    || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
+                if started.elapsed() < LIMIT
+                    && ([io::ErrorKind::AlreadyExists, io::ErrorKind::NotFound]
+                        .contains(&error.kind())
+                        || cfg!(target_os = "macos")
+                            && error.kind() == io::ErrorKind::InvalidInput
+                        || cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied) =>
             {
-                failed = error;
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("Failed to create {}", path.display()));
             }
         }
     }
-    Err(failed).with_context(|| format!("Could not make a folder in {}", parent.display()))
 }
 
 const TRASH_PREFIX: &str = ".renium-trash-";

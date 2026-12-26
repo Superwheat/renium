@@ -120,6 +120,7 @@ local function studio(role)
 		bridgeRole = role,
 		networkSimulation = NetworkSimulation.create(function() return network end),
 		changedAt = function() end,
+		ownEdit = function() end,
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,
 	})

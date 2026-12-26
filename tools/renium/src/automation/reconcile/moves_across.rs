@@ -118,7 +118,7 @@ impl Bench {
             |service: &str| -> Result<_> { Ok((self.file(service), service.to_string())) };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
-        apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true).map(drop)
+        apply_store_batch(ops, &resolve, ScriptFiles::Moved(&[]), &mapped, false, true).map(drop)
     }
 
     fn across(&self, (from, id): (&str, &str), (to, parent): (&str, &str)) -> Result<String> {
@@ -284,6 +284,55 @@ pub(super) fn crossed(last: &Documents, now: &Documents) -> BTreeSet<[String; 2]
                 .map(move |from| [from.clone(), to.clone()])
         })
         .collect()
+}
+
+/// Whether Studio has an instance in another service than the last sync, which
+/// the files removed since.
+pub(super) fn studio_moved_what_the_files_removed(sides: &SnapshotSides<'_>) -> Result<bool> {
+    let Some(baseline) = sides.baseline else {
+        return Ok(false);
+    };
+    let changed = |side: &ProjectSnapshot| {
+        (store_paths(baseline).map(|(_, path)| path))
+            .filter(|path| {
+                let [was, now] = [baseline, side].map(|side| side.entries.get(*path));
+                now.is_some() && was != now
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let there = changed(sides.studio);
+    if there.len() < 2 {
+        return Ok(false);
+    }
+    let read = |side: &ProjectSnapshot, path: &PathBuf| match side.entries.get(path) {
+        Some(SnapshotEntry::File(store)) => SettingsBytecode::held_structure(store),
+        _ => Ok(Arc::default()),
+    };
+    let mut removed = HashSet::new();
+    for path in there.intersection(&changed(sides.editor)) {
+        let [was, files, studio] =
+            [baseline, sides.editor, sides.studio].map(|side| read(side, path));
+        let (files, studio) = (files?, studio?);
+        let held = ids(&files).chain(ids(&studio)).collect::<HashSet<_>>();
+        let was = was?;
+        removed.extend((ids(&was).filter(|id| !held.contains(id))).map(str::to_string));
+    }
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    for (_, path) in store_paths(sides.editor) {
+        for id in ids(&*read(sides.editor, path)?) {
+            removed.remove(id);
+        }
+    }
+    for path in there.iter().filter(|_| !removed.is_empty()) {
+        let (was, studio) = (read(baseline, path)?, read(sides.studio, path)?);
+        let was = ids(&was).collect::<HashSet<_>>();
+        if ids(&studio).any(|id| removed.contains(id) && !was.contains(id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl MovedAcross {
