@@ -4955,19 +4955,10 @@ pub(crate) enum ByOrder {
 struct IdentityAssignment<'a> {
     reference: &'a SettingsBytecode,
     observed: &'a SettingsBytecode,
-    /// The ids of the reference, lazily built on the first `assign_fresh`.
-    reserved_reference_ids: Option<AHashSet<&'a str>>,
-    /// The ids an instance without a counterpart cannot be given a made-up
-    /// id of: those of both copies and the ones made up so far. Read at the
-    /// first id that has to be made up.
-    blocked_ids: Option<AHashSet<String>>,
-    /// Fresh ids assigned to observed instances without a reference counterpart.
-    assigned_fresh: AHashMap<usize, String>,
+    /// The observed instances without a reference counterpart.
+    assigned_fresh: AHashSet<usize>,
     assigned_reference: Vec<Option<usize>>,
     assigned_observed: Vec<Option<usize>>,
-    /// Ids consumed by `assign_fresh`, lazily populated.
-    fresh_used_ids: AHashSet<std::borrow::Cow<'a, str>>,
-    generated: usize,
     remaining: usize,
     shape_keys: Option<(Vec<u64>, Vec<u64>)>,
     /// A matching that stops at what instances hold reached such a group.
@@ -5441,13 +5432,9 @@ impl<'a> IdentityAssignment<'a> {
         Self {
             reference,
             observed,
-            reserved_reference_ids: None,
-            blocked_ids: None,
-            assigned_fresh: AHashMap::new(),
+            assigned_fresh: AHashSet::new(),
             assigned_reference: vec![None; observed.instances.len()],
             assigned_observed: vec![None; reference.instances.len()],
-            fresh_used_ids: AHashSet::new(),
-            generated: 0,
             remaining: observed.instances.len(),
             shape_keys: None,
             compares_values: false,
@@ -5461,7 +5448,7 @@ impl<'a> IdentityAssignment<'a> {
     #[inline]
     fn is_assigned(&self, index: usize) -> bool {
         self.assigned_reference[index].is_some()
-            || (!self.assigned_fresh.is_empty() && self.assigned_fresh.contains_key(&index))
+            || (!self.assigned_fresh.is_empty() && self.assigned_fresh.contains(&index))
     }
 
     #[inline]
@@ -5486,43 +5473,7 @@ impl<'a> IdentityAssignment<'a> {
     }
 
     fn assign_fresh(&mut self, index: usize) {
-        let (reference, observed) = (self.reference, self.observed);
-        let reserved = self.reserved_reference_ids.get_or_insert_with(|| {
-            let mut set = AHashSet::with_capacity(reference.instances.len());
-            for instance in &reference.instances {
-                set.insert(instance.settings_id.as_str());
-            }
-            set
-        });
-        let preferred = observed.instances[index].settings_id.as_str();
-        let id = if !reserved.contains(preferred)
-            && self
-                .fresh_used_ids
-                .insert(std::borrow::Cow::Borrowed(preferred))
-        {
-            preferred.to_string()
-        } else {
-            let blocked = self.blocked_ids.get_or_insert_with(|| {
-                let mut set =
-                    AHashSet::with_capacity(reference.instances.len() + observed.instances.len());
-                for instance in reference.instances.iter().chain(&observed.instances) {
-                    set.insert(instance.settings_id.clone());
-                }
-                set
-            });
-            loop {
-                let candidate = format!("reconcile:{:x}", self.generated);
-                self.generated += 1;
-                if blocked.insert(candidate.clone())
-                    && self
-                        .fresh_used_ids
-                        .insert(std::borrow::Cow::Owned(candidate.clone()))
-                {
-                    break candidate;
-                }
-            }
-        };
-        self.assigned_fresh.insert(index, id);
+        self.assigned_fresh.insert(index);
         self.remaining -= 1;
     }
 
@@ -5560,7 +5511,7 @@ impl<'a> IdentityAssignment<'a> {
         let assigned_fresh = &self.assigned_fresh;
         self.active_ready.retain(|&index| {
             assigned_ref[index].is_none()
-                && (assigned_fresh.is_empty() || !assigned_fresh.contains_key(&index))
+                && (assigned_fresh.is_empty() || !assigned_fresh.contains(&index))
         });
         self.active_ready.append(&mut self.newly_ready);
     }
@@ -6348,19 +6299,10 @@ fn aligned_beside_run(
         {
             return false;
         }
-        first.map(|index| {
-            let held = observed
-                .instances
-                .iter()
-                .map(|instance| instance.settings_id.as_str())
-                .collect::<AHashSet<_>>();
-            let fresh = (0_usize..)
-                .map(|generated| format!("reconcile:{generated:x}"))
-                .find(|candidate| {
-                    !reserved.contains(candidate.as_str()) && !held.contains(candidate.as_str())
-                })
-                .unwrap_or_default();
-            (index, fresh)
+        first.and_then(|index| {
+            let own = observed.instances[index].settings_id.as_str();
+            let fresh = ids_of_added(&reserved, settings_ids(observed), std::iter::once(own));
+            Some((index, fresh.into_iter().next()?))
         })
     };
     let rename = |observed: &mut SettingsBytecode, index: usize, id: String| {
@@ -7370,13 +7312,23 @@ fn match_settings_ids_inner(
         by_order,
         ..
     } = state;
-    let mut assigned_fresh = assigned_fresh;
+    let mut added = if assigned_fresh.is_empty() {
+        Vec::new()
+    } else {
+        ids_of_added(
+            &settings_ids(reference).collect(),
+            settings_ids(observed),
+            (settings_ids(observed).zip(&assigned_reference))
+                .filter(|(_, counterpart)| counterpart.is_none())
+                .map(|(id, _)| id),
+        )
+    }
+    .into_iter();
     let ids = assigned_reference
         .iter()
-        .enumerate()
-        .map(|(index, reference_index)| match reference_index {
+        .map(|counterpart| match counterpart {
             Some(candidate) => reference.instances[*candidate].settings_id.clone(),
-            None => assigned_fresh.remove(&index).unwrap(),
+            None => added.next().unwrap_or_default(),
         })
         .collect();
     Ok(Some((
@@ -7638,41 +7590,36 @@ impl ContiguousIndexMap {
     }
 }
 
-fn contiguous_inserted_id_replacements(
-    observed: &SettingsBytecode,
-    index_map: ContiguousIndexMap,
-    reserved_ids: &AHashSet<&str>,
-) -> Vec<Option<String>> {
-    let inserted_len = if index_map.added_to_observed {
-        index_map.changed_len
-    } else {
-        0
-    };
-    let mut used = AHashSet::with_capacity(inserted_len);
-    let mut replacements = Vec::with_capacity(inserted_len);
-    let mut generated = 0usize;
-    for instance in observed
+fn settings_ids(document: &SettingsBytecode) -> impl Iterator<Item = &str> + Clone {
+    document
         .instances
         .iter()
-        .skip(index_map.changed_at)
-        .take(inserted_len)
-    {
-        let replacement = if !reserved_ids.contains(instance.settings_id.as_str())
-            && used.insert(instance.settings_id.clone())
-        {
-            None
-        } else {
-            loop {
-                let candidate = format!("reconcile:{generated:x}");
-                generated += 1;
-                if !reserved_ids.contains(candidate.as_str()) && used.insert(candidate.clone()) {
-                    break Some(candidate);
-                }
+        .map(|instance| instance.settings_id.as_str())
+}
+
+/// The ids of the instances one copy of a store holds and the other lacks,
+/// in the order they stand in, `added` the ones they came with: each its own,
+/// unless the other copy (`held`) or an earlier one of them has it, and else
+/// a made-up one that no instance of either copy (`own`) came with.
+pub(crate) fn ids_of_added<'a>(
+    held: &AHashSet<&str>,
+    own: impl Iterator<Item = &'a str>,
+    added: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut own = Some(own);
+    let mut taken = AHashSet::new();
+    let mut used = AHashSet::new();
+    let mut made = (0_usize..).map(|made| format!("reconcile:{made:x}"));
+    added
+        .map(|id| {
+            if !held.contains(id) && used.insert(id) {
+                return id.to_string();
             }
-        };
-        replacements.push(replacement);
-    }
-    replacements
+            taken.extend(own.take().into_iter().flatten());
+            made.find(|id| !held.contains(id.as_str()) && !taken.contains(id.as_str()))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn document_text_reference_ids(document: &SettingsBytecode) -> AHashSet<String> {
@@ -7771,8 +7718,12 @@ fn align_settings_ids_for_contiguous_structural_change(
     if reserved_ids.len() != reference.instances.len() {
         return ContiguousStructuralAlignment::NotApplicable;
     }
-    let mut inserted_replacements =
-        contiguous_inserted_id_replacements(observed, index_map, &reserved_ids);
+    let inserted_len = if added_to_observed { changed_len } else { 0 };
+    let mut inserted_ids = ids_of_added(
+        &reserved_ids,
+        settings_ids(observed),
+        settings_ids(observed).skip(changed_at).take(inserted_len),
+    );
 
     let text_reference_ids = document_text_reference_ids(observed);
     let mut old_id_counts = AHashMap::<&str, usize>::with_capacity(text_reference_ids.len());
@@ -7792,9 +7743,7 @@ fn align_settings_ids_for_contiguous_structural_change(
         let desired = if let Some(reference_index) = index_map.observed_to_reference(index) {
             reference.instances[reference_index].settings_id.as_str()
         } else {
-            inserted_replacements[index - changed_at]
-                .as_deref()
-                .unwrap_or(current)
+            inserted_ids[index - changed_at].as_str()
         };
         if current != desired {
             remap.insert(current.to_string(), desired.to_string());
@@ -7803,10 +7752,9 @@ fn align_settings_ids_for_contiguous_structural_change(
     let mut own_ids = Vec::with_capacity(observed.instances.len());
     for (index, instance) in observed.instances.iter_mut().enumerate() {
         let id = match index_map.observed_to_reference(index) {
-            Some(index) => Some(reference.instances[index].settings_id.clone()),
-            None => inserted_replacements[index - changed_at].take(),
+            Some(index) => reference.instances[index].settings_id.clone(),
+            None => std::mem::take(&mut inserted_ids[index - changed_at]),
         };
-        let id = id.unwrap_or_else(|| instance.settings_id.clone());
         own_ids.push(std::mem::replace(&mut instance.settings_id, id));
     }
     rayon::join(
@@ -11545,6 +11493,36 @@ mod tests {
         assert_eq!(aligned.instances[1].settings_id, "kept");
         assert_eq!(held_value(&aligned, "Holder"), outside);
         assert_eq!(held_value(&aligned, "Second")["settingsId"], "kept");
+    }
+
+    #[test]
+    fn added_instances_get_the_same_ids_whichever_way_they_are_told() {
+        let mut files = duplicate_geometry(12);
+        for (index, instance) in files.instances.iter_mut().enumerate().skip(1) {
+            instance.settings_id = format!("debug:{index}");
+        }
+        // Studio opened the place again and gave instances the files lack
+        // the ids the files hold for others.
+        let mut studio = files.clone();
+        for index in 1..=12 {
+            studio.instances.push(SettingsBytecodeInstance::new(
+                format!("debug:{index}"),
+                format!("New{index}"),
+                "Part".into(),
+                Some(0),
+            ));
+            studio.instances[index].settings_id = format!("debug:1{index:02}");
+        }
+        let (mut by_matching, mut by_place) = (studio.clone(), studio);
+        assert!(align_settings_ids_by_matching(&files, &mut by_matching));
+        assert!(matches!(
+            align_settings_ids_for_contiguous_structural_change(&mut files.clone(), &mut by_place),
+            ContiguousStructuralAlignment::Aligned { .. }
+        ));
+        let made = (0..12).map(|made| format!("reconcile:{made:x}"));
+        let expected = settings_ids(&files).map(str::to_string).chain(made);
+        assert!(settings_ids(&by_matching).eq(expected));
+        assert_eq!(by_matching.instances, by_place.instances);
     }
 
     #[test]

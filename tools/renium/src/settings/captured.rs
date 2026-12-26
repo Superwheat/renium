@@ -1,5 +1,7 @@
 use super::*;
-use crate::settings::equivalence::{CanonicalizeCache, DigestSink, SettingsAlignment};
+use crate::settings::equivalence::{
+    CanonicalizeCache, DigestSink, SettingsAlignment, ids_of_added,
+};
 use crate::snapshot::types::NativeSettingsProperty;
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, Hasher};
@@ -1270,24 +1272,22 @@ impl Moved {
     }
 
     /// The ids the state's instances are written under: each the id its
-    /// stored instance has, and an instance the store does not hold yet its
-    /// own, unless the store or an earlier new instance holds that one.
+    /// stored instance has, and an instance the store does not hold yet one
+    /// `ids_of_added` gives.
     fn written_ids(&self, own: &[String], stored: &[String]) -> Vec<String> {
-        let reserved = stored.iter().map(String::as_str).collect::<AHashSet<_>>();
-        let mut used = AHashSet::new();
-        let mut generated = 0_usize;
-        own.iter()
-            .enumerate()
-            .map(|(index, id)| match self.in_store(index) {
+        let all = own.iter().map(String::as_str);
+        let mut added = ids_of_added(
+            &stored.iter().map(String::as_str).collect(),
+            all.clone(),
+            (all.enumerate())
+                .filter(|(index, _)| self.in_store(*index).is_none())
+                .map(|(_, id)| id),
+        )
+        .into_iter();
+        (0..own.len())
+            .map(|index| match self.in_store(index) {
                 Some(stored_index) => stored[stored_index].clone(),
-                None if !reserved.contains(id.as_str()) && used.insert(id.clone()) => id.clone(),
-                None => loop {
-                    let candidate = format!("reconcile:{generated:x}");
-                    generated += 1;
-                    if !reserved.contains(candidate.as_str()) && used.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                },
+                None => added.next().unwrap_or_default(),
             })
             .collect()
     }
