@@ -269,8 +269,9 @@ fn by_known_windows(
     select(false)
 }
 
-/// Keeps the Studios on a place of this project. Without one, those on a place
-/// of the same project in another worktree; without these, all others. When
+/// Keeps the Studios on a place of this project, of those the ones its commands
+/// have been in. Without one, those on a place of the same project in another
+/// worktree; without these, all others. When
 /// nothing names a place, the Studios of other projects drop out; a named
 /// place keeps them, since the name may mean one of them.
 fn prefer_project_local_file(
@@ -292,6 +293,10 @@ fn prefer_project_local_file(
             Some(_) if drop_foreign => {}
             _ => others.push(entry),
         }
+    }
+    let worked_in = |entry: &Value| entry["project"].as_str().map(Path::new) == Some(&*root);
+    if own.iter().any(worked_in) {
+        own.retain(worked_in);
     }
     [own, of_worktrees, others]
         .into_iter()
@@ -1333,6 +1338,13 @@ mod tests {
                 vec![one, "published"],
                 vec!["published"],
             ),
+            (
+                "main/lobby",
+                true,
+                vec![lobby, "published"],
+                vec!["published"],
+            ),
+            ("main/lobby", true, vec![lobby, built], vec![lobby, built]),
             ("tree/lobby", false, vec![one, lobby], vec![lobby]),
             ("tree/lobby", false, vec![built], vec![built]),
             (
