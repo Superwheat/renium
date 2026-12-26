@@ -476,14 +476,6 @@ fn arguments_in(process: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&line).into_owned())
 }
 
-fn open_files(pid: u32) -> impl Iterator<Item = PathBuf> {
-    let files = (fs::read_dir(format!("/proc/{pid}/fd"))
-        .into_iter()
-        .flatten())
-    .flatten();
-    files.filter_map(|file| fs::read_link(file.path()).ok())
-}
-
 fn studio_command_line(line: &str) -> Option<String> {
     let mut arguments = line
         .trim_end_matches('\0')
@@ -517,13 +509,29 @@ pub(crate) fn wine_path(argument: &OsStr) -> OsString {
 /// else the one it was started with. While it writes a recovery file it holds
 /// one beside that too.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
-    let locked = open_files(pid).find_map(|file| {
+    /// The handle by which each Studio held that lock file last: a look at all
+    /// it has open takes 2 ms.
+    static LOCKS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
+    let locked = |handle: &Path| {
+        let file = fs::read_link(handle).ok()?;
         let place = PathBuf::from(file.to_str()?.strip_suffix(".lock")?);
         let opened = crate::studio::target::names_place_file(place.to_str()?)
             && !place.parent()?.ends_with("AutoSaves");
         opened.then_some(place)
+    };
+    let mut locks = LOCKS.lock_recover();
+    let known = locks.get(&pid).and_then(|handle| locked(handle));
+    let found = known.or_else(|| {
+        let mut handles = fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten();
+        let (place, handle) = handles.find_map(|handle| {
+            let handle = handle.path();
+            Some((locked(&handle)?, handle))
+        })?;
+        locks.insert(pid, handle);
+        Some(place)
     });
-    locked.or_else(|| {
+    drop(locks);
+    found.or_else(|| {
         let line = arguments_in(Path::new(&format!("/proc/{pid}")))?;
         super::launched_place(&studio_command_line(&line)?)
             .and_then(|place| place.file)
