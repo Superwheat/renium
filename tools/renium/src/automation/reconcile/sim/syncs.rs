@@ -1204,8 +1204,13 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
         if let Some(baseline) = &sides.baseline
             && sides.files == sides.studio
         {
+            let files = capture_snapshot(root, &Sides::scopes())?;
+            let apart = snapshot_differences(baseline, &files)?;
+            if !apart.is_empty() {
+                bail!("both sides are alike, the baseline differs in {apart:?}");
+            }
             count(2);
-            if *baseline == capture_snapshot(root, &Sides::scopes())? {
+            if *baseline == files {
                 count(3);
             }
         }
@@ -1216,14 +1221,15 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// The last sync is, at every instance and value, what both sides last held
 /// alike by a command, whatever else either of them changed since: so a pull
 /// and a push find exactly the values both changed to be decided. The files as
-/// Studio holds them are known after most requests, to the byte.
+/// Studio holds them are known after most requests, and mostly to the byte: a
+/// value that a push did not name, though it says nothing, is not among them.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 147, 4505, 4559], run_sync_seed);
     let [lost, followed, alike, same] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
-        lost > 0 && followed > lost * 4 && alike == same,
+        lost > 0 && followed > lost * 4 && (alike - same) * 100 < alike,
         "{lost} {followed} {alike} {same}"
     );
 }
