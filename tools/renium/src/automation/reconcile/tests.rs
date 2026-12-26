@@ -3887,6 +3887,24 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
 
+    // Where Studio only renamed it, the preference had nothing to settle.
+    let studio = scripts_snapshot(
+        &[("a", "B", "ModuleScript")],
+        &[("B.luau", "return 'base'")],
+    );
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &editor,
+        &studio,
+        ConflictPreference::Editor,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(changes.preferred, None);
+    let text = script_text(&merged, "B.luau");
+    assert_eq!(text.as_deref(), Some("return 'edit'"));
+
     // Studio can hold a copy of the script at its new name already: the text
     // goes to the script, whatever stands at the path.
     let files = scripts_snapshot(

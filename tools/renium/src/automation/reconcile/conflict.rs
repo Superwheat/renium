@@ -649,8 +649,8 @@ pub(crate) struct ConflictLog {
     removed: HashMap<(String, String), String>,
     /// Decisions that had no effect, with the decisions that made them moot.
     moot: BTreeMap<String, BTreeSet<String>>,
-    /// What each conflict was that the preference settled, by its id.
-    preferred: BTreeMap<String, String>,
+    /// The conflicts the preference settled, by their ids.
+    preferred: BTreeMap<String, Conflict>,
 }
 
 /// A decision that had no effect: another decision made its conflict moot
@@ -816,8 +816,7 @@ impl ConflictLog {
         // follows it only where a preference settles everything anyway.
         let preference = self.decisions.preference.side()?;
         let side = Some(follows.unwrap_or(preference)).filter(|side| allowed(*side))?;
-        self.preferred
-            .insert(conflict.id.clone(), conflict.detail.clone());
+        self.preferred.insert(conflict.id.clone(), conflict.clone());
         Some(side)
     }
 
@@ -865,7 +864,8 @@ impl ConflictLog {
         };
         let count = self.preferred.len();
         let mut named = (self.preferred.values().take(NAMED))
-            .map(|detail| {
+            .map(|conflict| {
+                let detail = &conflict.detail;
                 detail
                     .split("; deciding ")
                     .next()
@@ -883,6 +883,11 @@ impl ConflictLog {
                 named.join("; ")
             )
         })
+    }
+
+    /// The conflicts the preference settled.
+    pub(crate) fn take_preferred(&mut self) -> Vec<Conflict> {
+        std::mem::take(&mut self.preferred).into_values().collect()
     }
 
     /// Notes a decision other decisions made moot.
@@ -904,8 +909,9 @@ impl ConflictLog {
             .collect()
     }
 
-    pub(crate) fn retain(&mut self, keep: impl FnMut(&Conflict) -> bool) {
-        self.open.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Conflict) -> bool) {
+        self.open.retain(&mut keep);
+        self.preferred.retain(|_, conflict| keep(conflict));
     }
 
     /// The decisions that named no conflict this run met: ones another

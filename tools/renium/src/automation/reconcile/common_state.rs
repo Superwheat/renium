@@ -2025,17 +2025,15 @@ pub(crate) fn pulled_edits(
         paired: None,
         aligned: None,
     };
-    let merge = |preference: ConflictPreference| {
-        merge_snapshot_sides(&sides, preference.into(), Some(&differences))
-    };
-    let (mut files, conflicts, mut changes) = merge(ConflictPreference::None)?;
-    if !conflicts.is_empty() {
-        let open;
-        (files, open, changes) = merge(ConflictPreference::Editor)?;
-        if !open.is_empty() {
-            return Ok(None);
-        }
+    let (mut files, open, changes) = merge_snapshot_sides(
+        &sides,
+        ConflictPreference::Editor.into(),
+        Some(&differences),
+    )?;
+    if !open.is_empty() {
+        return Ok(None);
     }
+    let conflicts = changes.settled;
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
     files.entries.extend(kept);
@@ -2043,8 +2041,19 @@ pub(crate) fn pulled_edits(
         .filter(|conflict| conflict.kind == ConflictKind::Removal)
         .filter_map(|conflict| Some(conflict.instance.as_ref()?.id.clone()))
         .collect::<HashSet<_>>();
-    let conflicts = (conflicts.into_iter())
-        .map(|conflict| PathBuf::from(conflict.path))
+    // A script Studio removed stays for its conflict alone, wherever it is now.
+    let kept_script = |conflict: &Conflict| {
+        let paths = changes.editor_script_paths.get(Path::new(&conflict.path))?;
+        let script = paths.get(&conflict.instance.as_ref()?.id)?;
+        [Some(script.clone()), other_file_form(script)]
+            .into_iter()
+            .flatten()
+            .find(|path| project.entries.contains_key(path))
+            .filter(|_| conflict.kind == ConflictKind::Removal)
+    };
+    let conflicts = (conflicts.iter())
+        .flat_map(|conflict| [Some(PathBuf::from(&conflict.path)), kept_script(conflict)])
+        .flatten()
         .collect::<BTreeSet<_>>();
     let settled = if conflicts.is_empty() {
         SettledFiles::new()
