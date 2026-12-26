@@ -68,7 +68,7 @@ jobs:
     # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
     # requests, manual runs and the nightly schedule.
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       # The Mac keeps its target directory between runs; the checkout must not
       # clean it away.
