@@ -638,6 +638,8 @@ pub(crate) struct CreatedStore {
     pub(crate) document: Arc<SettingsBytecode>,
     /// Which of its instances have no upsert either: those below a new one.
     pub(crate) untold: Vec<bool>,
+    /// Which of its instances stand in a new one.
+    pub(crate) below: Vec<bool>,
 }
 
 impl EditorPropertyChange {

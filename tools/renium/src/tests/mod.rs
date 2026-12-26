@@ -2157,7 +2157,8 @@ fn editor_review_payload_keeps_every_instance_row() {
         ..EditorChangeSet::default()
     };
 
-    let (change_count, rows) = editor_review_payload(&changes);
+    let review = editor_review_payload(&changes, false);
+    let (change_count, rows) = (review.change_count, review.rows);
 
     assert_eq!(change_count, 5001);
     assert_eq!(rows.len(), 5001);

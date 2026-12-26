@@ -15,7 +15,7 @@ rbx l -f probe.luau -a "Car 2" -a 5                    # a file; it reads `local
 ```
 
 - A run ends after 10 s, longer when the code itself sleeps or waits in a loop. `-t SECONDS` sets it, 3600 at most. What it printed until then comes back with the error.
-- Long code goes in a file (`-f`) or through stdin (`rbx l -`, `rbx lc - 2`).
+- Long code goes in a file (`-f`) or below the command (`rbx l --server - <<'EOF'`, `rbx lc - 2 <<'EOF'`).
 - Windows PowerShell 5.1 drops double quotes inside an argument. Write Luau strings there as `[[text]]` or pipe the code.
 - During Play a chunk shares the game's `require` cache. In Edit each run loads modules fresh from their source, so keep nothing in them between runs, and clone no module to reload it.
 - What Luau changes in Edit is one undo step in Studio and not yet in the files: `rbx pl -s SERVICE` brings it there.
@@ -146,4 +146,4 @@ Take `os.clock` around it in `lc` or `l --server`. A loop runs as in a game scri
 
 ## When a step of a batch fails
 
-A failed `ck` also holds later pushes, saves and publishes; a failed lookup or picture does not. `{"resume":"TOKEN"}` runs the skipped steps, and with `steps` first the corrected ones, one for each that failed. The last eight pages of a long reply can be read again with `{"more":"TOKEN"}`. `timing:true` reports the time per step.
+A failed `ck` also holds later pushes, saves and publishes; a failed lookup or picture does not. The answer has the `resume` token and says which step to send again; the token alone runs the skipped ones. The last eight pages of a long reply can be read again with their `more` token. `timing:true` reports the time per step.

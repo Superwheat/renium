@@ -357,6 +357,9 @@ pub(crate) enum FieldScope {
     Attribute,
 }
 
+/// What `Field::metadata` answers.
+const METADATA: [&str; 4] = ["name", "class", "classname", "parent"];
+
 /// A property or an attribute by name, or a part of one (`Size.Y`), as every
 /// instance of a search answers for it.
 pub(crate) struct Field {
@@ -415,6 +418,10 @@ impl Field {
         self.name.split('.').next().unwrap_or(&self.name)
     }
 
+    fn is_of(&self, name: &str) -> bool {
+        self.base().eq_ignore_ascii_case(name)
+    }
+
     fn of_class(&self, class_name: &str) -> Rc<ClassProperty> {
         if let Some(property) = self.classes.borrow().get(class_name) {
             return Rc::clone(property);
@@ -431,7 +438,7 @@ impl Field {
     }
 
     fn metadata(&self, instance: &impl Searched) -> Option<Value> {
-        let is = |name: &str| self.base().eq_ignore_ascii_case(name);
+        let is = |name| self.is_of(name);
         if is("name") {
             return Some(json!(instance.name()));
         }
@@ -636,8 +643,12 @@ impl Field {
         if self.scope == FieldScope::Attribute {
             return;
         }
-        for class_name in classes {
-            names.extend(self.of_class(class_name).sources());
+        if METADATA.iter().any(|name| self.is_of(name)) {
+            names.insert(self.base().to_ascii_lowercase());
+        } else {
+            for class_name in classes {
+                names.extend(self.of_class(class_name).sources());
+            }
         }
         if let Some(beyond) = &self.beyond {
             beyond.reads(classes, names);

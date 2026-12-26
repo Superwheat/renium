@@ -323,7 +323,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
     ),
     (
         "ba",
-        "Examples:\n  rbx ba Workspace Lobby -n Door -c Part\n  '{\"ops\":[{\"parent\":\"ServerScriptService\",\"name\":\"Battle\",\"class\":\"Folder\",\"ref\":\"battle\"},{\"parent\":\"#battle\",\"name\":\"Rounds\",\"class\":\"ModuleScript\",\"sourceFile\":\"src/ServerScriptService/Battle/Rounds.luau\"},{\"op\":\"set\",\"path\":\"Workspace.Lobby.Door\",\"props\":{\"Anchored\":true}},{\"op\":\"rename\",\"path\":\"Workspace.Lobby.Sign\",\"name\":\"Board\"},{\"op\":\"remove\",\"path\":\"Workspace.Old\"}]}' | rbx ba --batch - --push\n  rbx ba --batch ops.json",
+        "Examples:\n  rbx ba Workspace Lobby -n Door -c Part\n  rbx ba - --push <<'EOF'\n  Workspace.Props\n   Lamp Model PrimaryPart=Pole\n    Pole Part Size=1,9,1 Position=0,4.5,0 Anchored=true\n  StarterGui.Shop.Window.Title Text='Item shop'\n  EOF\n  '{\"ops\":[{\"parent\":\"ServerScriptService\",\"name\":\"Battle\",\"class\":\"Folder\",\"ref\":\"battle\"},{\"parent\":\"#battle\",\"name\":\"Rounds\",\"class\":\"ModuleScript\",\"sourceFile\":\"src/ServerScriptService/Battle/Rounds.luau\"},{\"op\":\"set\",\"path\":\"Workspace.Lobby.Door\",\"props\":{\"Anchored\":true}},{\"op\":\"rename\",\"path\":\"Workspace.Lobby.Sign\",\"name\":\"Board\"},{\"op\":\"remove\",\"path\":\"Workspace.Old\"}]}' | rbx ba --batch - --push\n  rbx ba --batch ops.json",
     ),
     (
         "br",

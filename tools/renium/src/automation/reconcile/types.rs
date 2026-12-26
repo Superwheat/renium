@@ -1,4 +1,5 @@
 use super::file_edits::held_at_last_sync;
+use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
 use crate::settings::bytecode::blocks::same_structure_frame;
@@ -951,12 +952,13 @@ pub(super) fn remember_sent(
     let files = synced_files(context, bridge)?;
     let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
-        .collect::<Result<_>>()?;
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
     let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
-    if (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
+    let scripts = unsent.iter().any(|path| is_source_path(path));
+    if scripts || (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
         let root = Path::new(&context.root);
-        let mut moved = BTreeMap::new();
+        let (mut moved, mut places) = (BTreeMap::new(), [HashMap::new(), HashMap::new()]);
         for (path, entry) in &project.entries {
             if let SnapshotEntry::File(now) = entry
                 && is_store_path(path)
@@ -965,9 +967,22 @@ pub(super) fn remember_sent(
                 && let now = settled.get(path).unwrap_or(now)
                 && !same_structure_frame(&was, now)
             {
+                for (places, store) in places.iter_mut().zip([&was, now]).filter(|_| scripts) {
+                    let store = scripts_document(Some(&SnapshotEntry::File(store.clone())))?;
+                    places.extend(script_paths_of(&store, path)?);
+                }
                 let versions = [&was[..], now].map(SettingsBytecode::held_structure);
                 let [was, now] = versions;
                 moved.insert(root.join(path), [was?, now?]);
+            }
+        }
+        // The text of a script that the push moved and Studio has otherwise.
+        let [was, is] = places;
+        let was = paths_as_held(was, |path| files.hashes.contains_key(path));
+        for (id, script) in paths_as_held(is, |path| project.entries.contains_key(path)) {
+            let text = was.get(&id).and_then(|script| files.hashes.get(script));
+            if let Some(text) = text.filter(|_| unnamed.contains(&script)) {
+                both.insert(script, Some(text.clone()));
             }
         }
         super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
@@ -2327,7 +2342,7 @@ impl ScopedPull {
         };
         let (written, retained) = rayon::join(
             || capture_snapshot(root, &published.publish_paths),
-            retained,
+            crate::studio::bridge::for_request(retained),
         );
         if let Some(reason) = retained? {
             not_kept(reason);
