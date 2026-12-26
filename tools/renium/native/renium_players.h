@@ -67,7 +67,7 @@ static decltype(&::bind) realBind = ::bind;
 
 // How far this server is itself. One that misses a stage, as in a Studio that
 // asks or listens in another way, remembers no arguments, so that no player
-// ever waits for it.
+// ever starts early with it.
 static std::atomic<char> arrived = kStarted;
 
 static void arrive(Stage stage)
@@ -235,6 +235,10 @@ static bool take(std::vector<Player>& players, const Arguments& asked, Player& f
 {
     if (value(asked, "-task") != "StartClient")
         return false;
+    // A server that launches a player is as far as that needs it, also when it
+    // was not seen to get there.
+    reach(kArguments);
+    reach(kListens);
     if (last.empty() && arrived == kListens)
         remember(asked);
     const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
