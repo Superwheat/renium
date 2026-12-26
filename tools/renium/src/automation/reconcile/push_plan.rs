@@ -171,6 +171,7 @@ pub(crate) fn push_staged_project(
         PreparedEditorDocuments {
             documents: prepared_documents,
             native_services: plan.initial_native_services.clone(),
+            created: Arc::clone(&plan.recreated_instances),
             virtual_files,
             ..PreparedEditorDocuments::default()
         },
@@ -504,7 +505,7 @@ pub(crate) fn amend_reconciled_changes(
         bail!("Reconciliation cannot replace an entire Studio service");
     }
     plan.instance_deletes.append(&mut changes.instance_changes);
-    changes.instance_changes = plan.instance_deletes;
+    changes.instance_changes = std::mem::take(&mut plan.instance_deletes);
     for change in &mut changes.instance_changes {
         for instance in &mut change.instances {
             if plan
@@ -518,9 +519,7 @@ pub(crate) fn amend_reconciled_changes(
             // Only an upsert creates; a removal of the same identity (a
             // replaced solid operation) must still find the old instance.
             if change.mode == "upsertInstances"
-                && plan
-                    .recreated_instances
-                    .contains(&(change.service.clone(), instance.settings_id.clone()))
+                && plan.recreates(&change.service, &instance.settings_id)
             {
                 instance.recreate = true;
             }
@@ -760,9 +759,8 @@ fn moved_script_texts(
     let moved = (plan.target_settings_ids[from..].iter())
         .filter_map(|target| Some(target.split_once('/')?.1))
         .filter(|id| {
-            let target = (service.clone(), id.to_string());
-            !plan.in_place_instances.contains(&target)
-                && !plan.recreated_instances.contains(&target)
+            !plan.recreates(&service, id)
+                && !(plan.in_place_instances).contains(&(service.clone(), id.to_string()))
         })
         .collect::<HashSet<_>>();
     let instances = &change.current.instances;
@@ -1227,15 +1225,25 @@ pub(crate) fn append_aligned_settings_push_plan(
     let previous_indices = if instance_deltas.is_empty() {
         Vec::new()
     } else {
+        let mut is_new = vec![false; desired.instances.len()];
+        for delta in &instance_deltas {
+            is_new[delta.desired_index] = delta.observed_index.is_none();
+        }
+        // All around a new instance below another is new or has its own delta.
+        let below_new = |delta: &&InstanceDelta| {
+            let above = desired.instances[delta.desired_index].parent_index;
+            is_new[delta.desired_index] && above.is_some_and(|above| is_new[above])
+        };
         let filter = crate::editor::types::EditorPropertyFilter {
             settings_ids: instance_deltas
                 .iter()
+                .filter(|delta| !below_new(delta))
                 .map(|delta| desired.instances[delta.desired_index].settings_id.clone())
                 .collect(),
             ..Default::default()
         };
         let (_, mut selected) =
-            crate::editor::diff::editor_target_indices(desired, &service, &filter);
+            crate::editor::diff::editor_target_indices(desired, &service, &filter, &[]);
         crate::editor::diff::expand_ambiguous_editor_siblings(desired, &mut selected);
         selected
             .iter()
@@ -1248,6 +1256,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             })
             .collect()
     };
+    let mut recreated = HashSet::new();
     for delta in instance_deltas {
         let instance = &desired.instances[delta.desired_index];
         (plan.target_settings_ids).push(format!("{service}/{}", instance.settings_id));
@@ -1260,8 +1269,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             }
             plan.recreated_settings_ids
                 .insert(instance.settings_id.clone());
-            plan.recreated_instances
-                .insert((service.clone(), instance.settings_id.clone()));
+            recreated.insert(instance.settings_id.clone());
             continue;
         };
         let observed_instance = &observed.instances[observed_index];
@@ -1312,6 +1320,10 @@ pub(crate) fn append_aligned_settings_push_plan(
         }
     }
 
+    if !recreated.is_empty() {
+        let created = Arc::make_mut(&mut plan.recreated_instances);
+        (created.entry(service.clone()).or_default()).extend(recreated);
+    }
     if bootstrap {
         for (i, inst) in desired.instances.iter().enumerate() {
             let retained = inst.parent_index.is_none_or(|p| {
@@ -2232,8 +2244,12 @@ mod review_threshold_tests {
             });
             let said = deleted.chain(changed).collect::<Vec<_>>().join("; ");
             assert_eq!(said, expected, "{path}");
+            let mut recreated = HashMap::<_, HashSet<_>>::new();
+            for (service, id) in plan.previous_paths.keys().cloned() {
+                recreated.entry(service).or_default().insert(id);
+            }
             let mut created = ReconcilePushPlan {
-                recreated_instances: plan.previous_paths.keys().cloned().collect(),
+                recreated_instances: recreated.into(),
                 ..ReconcilePushPlan::default()
             };
             created.add(plan);

@@ -1371,7 +1371,7 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
         pending.pop_back();
         const auto instance = reinterpret_cast<std::uintptr_t>(entry.value.instance);
         SharedInstance self{};
-        if (!instance || !entry.value.owner || !seen.insert(entry.value.instance).second || seen.size() > 1000000)
+        if (!instance || !entry.value.owner || !seen.insert(entry.value.instance).second)
             throw std::runtime_error("Native identity graph ownership changed");
         // Discovery and service ownership above need fault-tolerant Mach reads.
         // Descendants now come exclusively from that retained, locked engine
@@ -1393,8 +1393,6 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
         }
         AppendIdentity(output, identity, debug);
         const auto [children, childCount] = binding.Children(instance);
-        if (childCount > 1000000 - seen.size() || pending.size() + childCount > 1000000)
-            throw std::runtime_error("Native identity graph exceeds its limit");
         for (std::size_t i = 0; i < childCount; ++i) pending.push_back({children[i], instance});
     }
     if (output.size() == initialSize)

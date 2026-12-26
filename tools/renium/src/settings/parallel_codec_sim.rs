@@ -30,11 +30,12 @@ fn parallel_group_ranges_keep_overwrites_and_rejections() {
                 .collect(),
         };
         let payload = encode_settings_bytecode_payload(&document).unwrap();
-        let budget = DecodeBudget::new(usize::MAX);
+        let budget = DecodeBudget::unlimited();
         let mut reader = BytecodeReader::new(&payload);
         let header = decode_settings_payload_header(&mut reader, &budget).unwrap();
         let prefix = &payload[..reader.position()];
-        let specs = read_settings_property_groups(&mut reader, &header.properties).unwrap();
+        let specs =
+            read_settings_property_groups(&mut reader, &header.properties, &budget).unwrap();
         let mut overwrite = Vec::new();
         let indices = [0, rng.below(count - 2) + 1, count - 1];
         let mut previous = 0;

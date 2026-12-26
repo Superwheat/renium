@@ -176,14 +176,12 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::io::{BufReader, Read};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::sync::Condvar;
     use std::time::Duration;
 
     fn sockets() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let peer = listener.accept().unwrap().0;
+        let (client, peer) = crate::tests::support::tcp_pair();
         for stream in [&client, &peer] {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))

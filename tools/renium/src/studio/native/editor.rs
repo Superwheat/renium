@@ -635,7 +635,6 @@ fn receive_editor_binary_export_bytes_with_cache(
     cache_slot: &str,
     read: impl Fn(Value) -> Result<BridgeChunk> + Sync,
 ) -> Result<Vec<u8>> {
-    const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
     let service_label = service.map_or(String::new(), |value| format!("{value} "));
     // Retain the advertised allocation until Studio replies. Parallel service
     // exports may evict it from the bounded shared cache during this request.
@@ -658,7 +657,7 @@ fn receive_editor_binary_export_bytes_with_cache(
     let first = read(first_parameters)?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_EXPORT_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export size");
     }
     if first.payload_cache_hit {
@@ -757,7 +756,6 @@ fn receive_editor_binary_export_batch_payload(
     services: &[String],
     serialization_complete: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
-    const MAX_BATCH_BYTES: usize = 512 * 1024 * 1024 + 1024;
     let raw_chunk_bytes = NATIVE_BINARY_CHUNK_BYTES;
     let first = bridge.call_chunk(
         "readEditorBinaryExportBatch",
@@ -772,7 +770,7 @@ fn receive_editor_binary_export_batch_payload(
     )?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_BATCH_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export batch size");
     }
     let first_length = raw_chunk_bytes.min(total_bytes);
@@ -2475,6 +2473,7 @@ fn decode_native_service_dom(
                 group.service
             )
         })?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", group.service),
         decode_started,
@@ -2706,6 +2705,7 @@ fn decode_native_serialization_batch(
             error
         ),
     };
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", batch.id),
         decode_started,

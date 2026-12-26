@@ -133,14 +133,18 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
 #[test]
 fn a_push_that_studio_keeps_is_carried_to_its_end() {
     let commit = ("commitEditorTransaction", json!({"transactionId": "t"}));
-    let bulk = ("applyEditorBulkProperties", json!({"commit": true}));
+    // A request is as large as what it says.
+    let large = "x".repeat(40 << 20);
+    let bulk = json!({"commit": true, "data": large});
+    let bulk = ("applyEditorBulkProperties", bulk);
     let prepare = ("commitEditorTransaction", json!({"prepareOnly": true}));
     for ((method, params), kept) in [(commit, true), (bulk, true), (prepare, false)] {
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("kept-push", 20));
         let client = tungstenite::protocol::Role::Client;
+        let sizes = tungstenite::protocol::WebSocketConfig::default().max_frame_size(None);
         let _answers = respond(
-            WebSocket::from_raw_socket(stream, client, None),
+            WebSocket::from_raw_socket(stream, client, Some(sizes)),
             json!({"ok": true}),
         );
         let client = Arc::new(BridgeRequestLease::new("left-client".into()));
@@ -332,9 +336,8 @@ pub(crate) fn connect_from(
     channel_index: usize,
     info: BridgeInfoPayload,
 ) -> TcpStream {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, address) = listener.accept().unwrap();
+    let (peer, stream) = crate::tests::support::tcp_pair();
+    let address = peer.local_addr().unwrap();
     let channel = &bridge.channels[channel_index];
     let mut sockets = channel.sockets.lock().unwrap();
     let key = BridgeServer::bridge_socket_key(&sockets, &info.bridge_role, &address.to_string());

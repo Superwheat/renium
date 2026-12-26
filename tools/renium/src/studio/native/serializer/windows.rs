@@ -150,8 +150,6 @@ const PARAM_CAPTURE_MODE: usize = 5880;
 const PARAM_PARENT_OFFSET: usize = 5884;
 const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
-const CAPTURE_MAX_BYTES: usize = 512 * 1024 * 1024;
-const CAPTURE_MAX_ROWS: usize = 2_000_000;
 const MAX_ROOTS: usize = 256;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
@@ -2661,10 +2659,9 @@ fn capture_lengths(header: &[u8], root_count: usize, file_size: u64) -> Result<(
     let bytes = usize::try_from(read_u64(header, 16)?)?;
     let identities = usize::try_from(read_u64(header, 24)?)?;
     anyhow::ensure!(
-        ((32..=CAPTURE_MAX_BYTES).contains(&bytes)
-            || (root_count == 0 && bytes == 0 && identities == 0))
+        (bytes >= 32 || (root_count == 0 && bytes == 0 && identities == 0))
             && identities.is_multiple_of(CAPTURE_ROW_SIZE)
-            && (root_count..=CAPTURE_MAX_ROWS).contains(&(identities / CAPTURE_ROW_SIZE))
+            && identities / CAPTURE_ROW_SIZE >= root_count
             && bytes
                 .checked_add(identities)
                 .and_then(|size| size.checked_add(CAPTURE_HEADER_SIZE))
@@ -3144,9 +3141,6 @@ mod capture_contract_tests {
         put_u32(&mut params, 8, 4);
         put_u64(&mut params, 24, 215);
         assert!(capture_lengths(&params, 2, total - 1).is_err());
-        put_u64(&mut params, 24, 216);
-        put_u64(&mut params, 16, CAPTURE_MAX_BYTES + 1);
-        assert!(capture_lengths(&params, 2, total).is_err());
         assert!(capture_remaining_ms(Instant::now(), Duration::ZERO).is_err());
     }
 }

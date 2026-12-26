@@ -69,8 +69,7 @@ fn visit_children(
         end >= begin
             && capacity >= end
             && (end - begin).is_multiple_of(16)
-            && (capacity - begin).is_multiple_of(16)
-            && (capacity - begin) / 16 <= CAPTURE_MAX_ROWS,
+            && (capacity - begin).is_multiple_of(16),
         "capture-root-path detector: invalid children vector"
     );
     let mut buffer = [0; 4096];

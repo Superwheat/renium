@@ -185,7 +185,6 @@ function BridgeConnection.create(context)
 	local recoverClient
 	local pluginUnloading = false
 	local stableConnectionSeconds = 1
-	local maxRequestBytes = context.maxRequestBytes
 	local maxQueuedExclusiveRequests = context.maxQueuedExclusiveRequests
 	local connectionSessionGeneration = nil
 	local exclusiveRequestBusy = false
@@ -724,10 +723,6 @@ function BridgeConnection.create(context)
 		local received = os.clock()
 		if type(message) ~= "string" then
 			sendRequestError(channelId, client, nil, "Bridge request must be text")
-			return nil
-		end
-		if #message > maxRequestBytes then
-			sendRequestError(channelId, client, nil, "Bridge request exceeds safe size limit")
 			return nil
 		end
 		local okDecode, payload = pcall(HttpService.JSONDecode, HttpService, message)

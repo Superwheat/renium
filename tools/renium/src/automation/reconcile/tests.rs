@@ -4135,7 +4135,12 @@ fn plan_text(plan: &ReconcilePushPlan) -> String {
         ),
         plan.target_settings_ids.join(" | "),
         sorted(plan.recreated_settings_ids.iter().cloned()),
-        sorted(plan.recreated_instances.iter().map(pair)),
+        sorted(
+            (plan.recreated_instances.iter()).flat_map(|(service, ids)| {
+                ids.iter()
+                    .map(move |id| pair(&(service.clone(), id.clone())))
+            }),
+        ),
         sorted(
             plan.previous_class_names
                 .iter()

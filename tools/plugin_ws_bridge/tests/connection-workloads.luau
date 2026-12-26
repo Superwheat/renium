@@ -123,7 +123,7 @@ local context = {
 	end,
 	connectSessionTimeoutSeconds = 8, fastReconnectWindowSeconds = 2,
 	fastReconnectSeconds = 0.1, reconnectSeconds = 0.5,
-	maxRequestBytes = 1024, maxQueuedExclusiveRequests = 16,
+	maxQueuedExclusiveRequests = 16,
 }
 context.settingsModule.formatWebSocketUrl = function(host, port) return `ws://{host}:{port}` end
 Connection.create(context)

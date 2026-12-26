@@ -180,13 +180,6 @@ for _, finished in { false, true } do
 	for index = 1, 4 do
 		assert(h.api.withRequestLease("owner", false, h.api.beginBinaryImport, importParams("after-import-expiry", `new-{index}`)).ok)
 	end
-	-- Exercise the real aggregate-byte check without allocating 512 MiB. The
-	-- capacity accounting uses totalBytes, independently of payload allocation.
-	h.r.imports["new-1"].totalBytes = 536870912 - 2048
-	local ok, detail = pcall(h.api.withRequestLease, "owner", false, h.api.beginBinaryImport, importParams("after-import-expiry", "new-4"))
-	assert(not ok and tostring(detail):find("aggregate buffered-byte limit", 1, true))
-	h.r.imports["new-1"].totalBytes -= 1024
-	assert(h.api.withRequestLease("owner", false, h.api.beginBinaryImport, importParams("after-import-expiry", "new-4")).ok)
 end
 
 -- A delayed retention callback belongs to a particular terminal transfer, not
