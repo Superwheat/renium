@@ -864,6 +864,7 @@ fn append_whole_services(
 
 pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Value>) {
     let mut arrived = HashMap::new();
+    let mut brought = HashSet::new();
     for store in &changes.created.stores {
         let rows = &store.document.instances;
         let ids = changes.created.ids.get(&store.service);
@@ -873,6 +874,8 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
         for (row, counts) in arrivals(&store.document, marked, is_new, |row| !store.untold[row]) {
             arrived.insert((&*store.service, &*rows[row].settings_id), counts);
         }
+        let new = (rows.iter().enumerate()).filter(|(row, _)| is_new(*row));
+        brought.extend(new.map(|(_, row)| (&*store.service, &*row.settings_id)));
     }
     let mut rows = Vec::new();
     let mut row_index_by_key = HashMap::new();
@@ -931,13 +934,11 @@ pub(crate) fn editor_review_payload(changes: &EditorChangeSet) -> (u64, Vec<Valu
         }
     }
     change_count += append_whole_services(changes, &mut rows, &mut row_index_by_key);
-    let brought = whole_services(changes)
-        .flat_map(|(service, document)| {
-            let new = (document.instances.iter().enumerate())
-                .filter(|(row, _)| !is_kept_by_engine(document, *row));
-            new.map(move |(_, row)| (&**service, &*row.settings_id))
-        })
-        .collect::<HashSet<_>>();
+    for (service, document) in whole_services(changes) {
+        let new = (document.instances.iter().enumerate())
+            .filter(|(row, _)| !is_kept_by_engine(document, *row));
+        brought.extend(new.map(|(_, row)| (&**service, &*row.settings_id)));
+    }
     for change in &changes.source_changes {
         let id = change.settings_id.as_deref();
         if id.is_some_and(|id| brought.contains(&(&*change.service, id))) {
@@ -2127,6 +2128,7 @@ mod review_threshold_tests {
     fn a_new_instance_tells_how_many_come_in_it() {
         use crate::editor::types::{
             CreatedStore, CreatedStores, EditorInstanceChange, EditorInstanceDescriptor,
+            EditorSourceChange,
         };
         use crate::tests::support::{settings_document, settings_instance};
 
@@ -2170,6 +2172,17 @@ mod review_threshold_tests {
                     preserve_instances: Vec::new(),
                 },
             ],
+            source_changes: vec![EditorSourceChange {
+                service: "Workspace".into(),
+                settings_id: Some("drive".into()),
+                path_segments: ["Workspace", "Map", "Car", "Drive"]
+                    .map(String::from)
+                    .into(),
+                path_ordinals: Vec::new(),
+                class_name: "Script".into(),
+                source: Some("return 1".into()),
+                deleted: false,
+            }],
             native_property_documents: [("ServerStorage".into(), Arc::new(empty))].into(),
             created: CreatedStores {
                 ids: Arc::new([("Workspace".into(), ids.map(String::from).into())].into()),
