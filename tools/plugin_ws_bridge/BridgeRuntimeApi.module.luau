@@ -3253,14 +3253,12 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			return target, found
 		end
 		local object, problem, several = api.resolveWorldInstance(path)
-		if several then
-			return nil, { ok = false, error = if object then `{problem}: the nearest is {pathOf(object)}` else problem }
-		elseif object == nil then
-			return nil, { ok = false, absent = true, error = problem }
+		if object == nil then
+			return nil, { ok = false, absent = several == nil, error = problem }
 		elseif not (object:IsA("BasePart") or object:IsA("Model")) then
 			return nil, { ok = false, error = `{object:GetFullName()} is not a BasePart, Model or GUI element` }
 		end
-		return object, 1
+		return object, several or 1
 	end
 
 	function api.getGuiBounds(params)
@@ -4035,6 +4033,12 @@ updateMouse()
 				clickable = if gui and not open then clickableGuiPaths(target) else nil,
 			}
 		end
+		local matches = {}
+		local function noteNearest(action, target, count: number)
+			if count > 1 then
+				table.insert(matches, { step = action.step, path = pathOf(target), of = count })
+			end
+		end
 		local actionUnixMs, timedAction
 		local function actsNow(action)
 			if action == timedAction then
@@ -4068,6 +4072,7 @@ updateMouse()
 			if target == nil then
 				return nil, refuse(action, found.error)
 			end
+			noteNearest(action, target, found)
 			restGui(target, action)
 			local aim = aimAt(target, nil, action.finger ~= nil)
 			local position = aim.position or (if press then nil else aim.center)
@@ -4271,6 +4276,7 @@ updateMouse()
 			if target == nil then
 				return refuse(action, found.error)
 			end
+			noteNearest(action, target, found)
 			restGui(target, action)
 			local aim = aimAt(target)
 			if aim.position == nil then
@@ -4743,21 +4749,21 @@ updateMouse()
 			local button = nil
 			if label ~= nil then
 				local wanted = normalizedLabel(label)
-				local matches = {}
+				local named = {}
 				for _, descendant in CoreGui:GetDescendants() do
 					if
 						descendant:IsA("GuiButton")
 						and isEffectivelyVisible(descendant)
 						and (normalizedLabel(buttonLabel(descendant)) == wanted or string.lower(descendant.Name) == wanted)
 					then
-						matches[#matches + 1] = descendant:GetFullName()
+						named[#named + 1] = descendant:GetFullName()
 						button = descendant
 					end
 				end
-				if #matches == 0 then
+				if #named == 0 then
 					error(`No visible Roblox button is labelled or named '{label}'{openPromptButtonsNote()}`, 0)
-				elseif #matches > 1 then
-					error(`'{label}' matches {#matches} Roblox buttons: {table.concat(matches, "; ")}`, 0)
+				elseif #named > 1 then
+					error(`'{label}' matches {#named} Roblox buttons: {table.concat(named, "; ")}`, 0)
 				end
 			else
 				for _, object in coreGuiObjectsAt(position) do
@@ -4799,7 +4805,7 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
-		local matches, skipped = {}, {}
+		local skipped = {}
 		local step
 		local ok, result = xpcall(function()
 			local hotbarSlot, native, submittedBy

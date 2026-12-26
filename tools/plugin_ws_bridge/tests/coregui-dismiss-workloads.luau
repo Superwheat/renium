@@ -3107,8 +3107,12 @@ assert(first == coins:GetChildren()[1] and several == 3)
 assert(api.resolveWorldInstance("Coins.Coin", near, { [first] = true }) == coins:GetChildren()[2])
 assert(api.resolveWorldInstance("Coins.Coin[3]", near) == coins:GetChildren()[3])
 assert(api.resolveWorldInstance("Coins.Coin.Star") == coins:GetChildren()[2]:GetChildren()[1])
-message = failure({ clickPath("Workspace.Coins.Coin") })
-assert(string.find(message, "^3 instances are called Workspace.Coins.Coin; add %[n%]: the nearest is Workspace.Coins.Coin%[%d%]$"), message)
+for x = 600, 700, 50 do
+	part("Coin", workspace, x, 300, 20, 20)
+end
+local clicked = send({ clickPath("Workspace.Coin") })
+assert(clicked.ok and #clicked.matches == 1 and clicked.matches[1].of == 6, clicked.error)
+assert(string.find(clicked.matches[1].path, "^Workspace.Coin%[%d%]$"), clicked.matches[1].path)
 
 -- Fingers go their own ways at once: the moves run beside the actions after them.
 local main, waiting, fingers, touched = coroutine.running(), {}, {}, {}
