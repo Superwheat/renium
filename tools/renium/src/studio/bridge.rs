@@ -874,10 +874,10 @@ impl NativeConnectionPreparation {
         let _ = (self.patch_notices)(pid);
         #[cfg(not(target_os = "linux"))]
         if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
-            crate::studio::native::patches::lift_instance_limit(&studio);
+            crate::studio::native::patches::set_studio_flags(&studio);
         }
         #[cfg(target_os = "linux")]
-        crate::project::workflows::vinegar::lift_instance_limit();
+        crate::project::workflows::vinegar::set_studio_flags();
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
         let started = Instant::now();

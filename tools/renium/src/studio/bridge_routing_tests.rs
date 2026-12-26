@@ -445,21 +445,24 @@ fn handshake(
     // Only the handshake is bounded: on a loaded machine the next request can
     // take longer than its two seconds.
     peer.get_ref().set_read_timeout(None).unwrap();
+    // macOS's real owner lookup deliberately accepts only Studio processes.
+    // These real sockets belong to this test executable, so supply its
+    // actual PID before exercising the busy-registry snapshot path.
     #[cfg(target_os = "macos")]
-    {
-        // macOS's real owner lookup deliberately accepts only Studio processes.
-        // These real sockets belong to this test executable, so supply its
-        // actual PID before exercising the busy-registry snapshot path.
-        let channel = &bridge.channels[channel];
-        let mut sockets = channel.sockets.lock().unwrap();
-        for connection in sockets.values_mut() {
-            if connection.bridge_info.runtime_id == info.runtime_id {
-                connection.studio_pid = Some(std::process::id());
-            }
-        }
-        BridgeServer::refresh_channel_snapshots(channel, &sockets);
-    }
+    runs_in(bridge, channel, &info.runtime_id, std::process::id());
     Some(peer)
+}
+
+/// The window of `runtime` belongs to the process `pid` from now on.
+pub(crate) fn runs_in(bridge: &BridgeServer, channel: usize, runtime: &str, pid: u32) {
+    let channel = &bridge.channels[channel];
+    let mut sockets = channel.sockets.lock().unwrap();
+    for connection in sockets.values_mut() {
+        if connection.bridge_info.runtime_id == runtime {
+            connection.studio_pid = Some(pid);
+        }
+    }
+    BridgeServer::refresh_channel_snapshots(channel, &sockets);
 }
 
 fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {

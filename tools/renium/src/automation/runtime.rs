@@ -299,6 +299,58 @@ fn sent_edit(parameters: &Value) -> Result<Option<SentEdit>> {
     Option::deserialize(edit).context("sentEdit must name the history entry of a command")
 }
 
+/// Whether Studio took all of the edit that a chunk made there too.
+fn took_edit(answer: &Value) -> bool {
+    let outcome = &answer["results"][0];
+    outcome["missing"].as_array().is_none_or(Vec::is_empty)
+        && outcome["refused"].is_null()
+        && outcome[TAKEN_BY_A_MERGE] != true
+}
+
+fn answer_by_merge() -> Value {
+    json!({ "results": [{ TAKEN_BY_A_MERGE: true }] })
+}
+
+/// The edit that a chunk makes in Studio too beside a Live Sync of the files,
+/// which would send it again.
+fn edit_beside_live_sync(
+    operation: u16,
+    context: &automation::BoundContext,
+    parameters: &Value,
+    live_sync: &automation::live::Manager,
+) -> Result<Option<SentEdit>> {
+    if operation != op::LUAU || !live_sync.has_session(context.id) {
+        return Ok(None);
+    }
+    sent_edit(parameters)
+}
+
+/// The files that a request has Studio take, those of its `edit` or of a push,
+/// as they are now: Live Sync has not to send them after it.
+fn capture_sent(
+    edit: Option<&SentEdit>,
+    context: &automation::BoundContext,
+    parameters: &Value,
+    live_sync: &automation::live::Manager,
+) -> Result<Option<automation::live::CapturedState>> {
+    let paths = if let Some(edit) = edit {
+        Some(edit.files(Path::new(&context.root))?)
+    } else {
+        push_is_filtered(parameters).then(|| {
+            let lists = parameters.as_object().into_iter().flat_map(|object| {
+                ["changedPaths", "movedPaths"]
+                    .into_iter()
+                    .flat_map(|key| automation_strings(object, key))
+            });
+            lists.map(PathBuf::from).collect::<Vec<_>>()
+        })
+    };
+    if paths.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    live_sync.capture(context, paths.as_deref())
+}
+
 pub(super) fn automation_push_args(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -930,12 +982,15 @@ pub(crate) fn pull_into_files(
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
         Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        with_edited_beside_lost,
     };
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
-    let parsed_services = parse_services(&args.services)?;
+    let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
+        parsed_services = with_edited_beside_lost(context, &synced, parsed_services);
+        args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
@@ -1068,7 +1123,14 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
         result["next"] = json!(kept_files_next(services, published));
     }
     let unheld = crate::project::config::unheld_note(&published.unheld);
+    let back = (!published.back.is_empty()).then(|| {
+        format!(
+            "Back in the files, as each was deleted or moved into a service whose store was gone: {}.",
+            automation::reconcile::named_paths(&published.back)
+        )
+    });
     let mut notes = Vec::from_iter(unheld.as_deref());
+    notes.extend(back.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(
@@ -2131,7 +2193,8 @@ fn known_universe(
 }
 
 /// The part of the Live Sync status a reader of `rbx status` acts on:
-/// whether it runs, what is pending, and the last failure.
+/// whether it runs, what is pending, what stopped it and some of the files
+/// Studio lacks for that.
 fn live_sync_summary(status: &Value) -> Option<Value> {
     let object = status.as_object()?;
     if object.get("running").and_then(Value::as_bool) != Some(true) {
@@ -2157,6 +2220,13 @@ fn live_sync_summary(status: &Value) -> Option<Value> {
         if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
             summary[key] = value.clone();
         }
+    }
+    let stopped = ["error", "resolutionRequired", "mode"];
+    if stopped.iter().any(|key| summary.get(key).is_some())
+        && let Some(paths) = object.get("pendingPaths").and_then(Value::as_array)
+        && !paths.is_empty()
+    {
+        summary["notInStudio"] = json!(paths[..paths.len().min(5)]);
     }
     if summary["resolutionRequired"] == json!(true) {
         summary["see"] = json!("rbx lst");
@@ -2556,12 +2626,6 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
-    if let Some(edit) = &edit
-        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
-    {
-        return Ok(by_merge());
-    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2569,15 +2633,21 @@ fn luau_operation(
         }
         None => None,
     };
-    if let Some(edit) = &edit
-        && let Some(held) = leased.take_if(|held| held.guard().is_none())
-    {
-        let merges = held.studio_changed_what_goes(context, edit)?;
-        if merges {
-            held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(by_merge());
+    if let Some(edit) = &edit {
+        let held = leased.as_ref();
+        let goes = held.map(|held| held.studio_changed_what_goes(context, edit));
+        let synced = synced_files(context, bridge)?;
+        let reordered = |path: &Path| held?.reordered(path);
+        let root = Path::new(&context.root);
+        if goes.transpose()? == Some(true)
+            || edit.names_untold(root, &synced, reordered)?
+            || edit.moved_from_elsewhere(root, &synced)?.is_some()
+        {
+            if let Some(held) = leased.take() {
+                held.follow(context, bridge, (None, &Map::new()), None);
+            }
+            return Ok(answer_by_merge());
         }
-        leased = Some(held);
     }
     let mut chunk = StudioChunk::of(parameters);
     if let Some(chunk) = chunk.as_mut().filter(|_| edit.is_some()) {
@@ -2614,17 +2684,17 @@ fn luau_operation(
             if let Some(leased) = leased.take() {
                 leased.follow(context, bridge, (None, &Map::new()), None);
             }
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(answer_by_merge());
         }
     }
-    let outcome = &answer["results"][0];
-    let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
-    let refused = !outcome["refused"].is_null();
+    let outcome = answer.pointer_mut("/results/0");
+    let took = reconcile::Took::told(true, outcome.and_then(Value::as_object_mut));
+    let refused = !answer["results"][0]["refused"].is_null();
     if let Some(edit) = edit
-        && found
-        && !refused
+        && took_edit(&answer)
     {
-        let taken = reconcile::TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
+        let synced = synced_files(context, bridge)?;
+        let taken = reconcile::TakenFiles::by_edit(context, synced, (edit, took));
         if let Some(leased) = leased.take() {
             let proof = leased.guard();
             let proof = proof.map(|guard| reconcile::capture_push_proof(bridge, guard));
@@ -2658,18 +2728,16 @@ fn push_operation(
         automation_push_args(context, parameters, reviewed)?
     };
     let root = Path::new(&context.root);
-    let untold = match &args.sent_edit {
-        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
-        None => false,
-    };
-    if untold {
-        args = PushEditorChangesArgs {
-            sent_edit: args.sent_edit.map(SentEdit::merging),
-            read_back: args.read_back,
-            yes: args.yes,
-            override_packages: args.override_packages,
-            ..automation_push_args(context, &json!({}), reviewed)?
-        };
+    let mut by_id = None;
+    if let Some(edit) = &args.sent_edit {
+        by_id = edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)?;
+    }
+    let is_by_id = by_id.is_some();
+    if let Some(NamesakesNotPlaced { files, ids }) = by_id {
+        (args.changed_paths, args.target_settings_ids) = (files, ids);
+        (args.only_named, args.exact_target_ids) = (true, false);
+        args.edited_values.clear();
+        args.sent_edit = None;
     }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
@@ -2680,9 +2748,11 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = untold || !push_is_filtered(parameters);
+    let whole = !is_by_id && !push_is_filtered(parameters);
     let delta_services = if whole {
         None
+    } else if is_by_id {
+        Some(automation::reconcile::services_named(context, &args)?)
     } else {
         let _span = crate::app::profile::span("push delta services");
         selected_push_delta_services(context, &args)?
@@ -2699,11 +2769,15 @@ fn push_operation(
             let has_entry = args.sent_edit.is_some();
             let is_compared = |error: &anyhow::Error| {
                 error.is::<StudioChangedScripts>()
-                    || error.is::<NamesakesNotPlaced>()
-                    || !has_entry && error.is::<EditedAreMissing>()
+                    || !has_entry
+                        && (error.is::<NamesakesNotPlaced>() || error.is::<EditedAreMissing>())
             };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
                 Err(error) if is_compared(&error) => {
+                    if let Ok(left) = error.downcast::<NamesakesNotPlaced>() {
+                        merged.changed_paths.extend(left.files);
+                        merged.target_settings_ids.extend(left.ids);
+                    }
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
                     merged.edited_values.clear();
@@ -2714,7 +2788,7 @@ fn push_operation(
         }
     });
     let mut summary = match sent {
-        Err(error) if error.is::<EditedAreMissing>() => {
+        Err(error) if error.is::<EditedAreMissing>() || error.is::<NamesakesNotPlaced>() => {
             let mut merged = parameters.clone();
             merged["sentEdit"]["merged"] = json!(true);
             if let Some(merged) = merged.as_object_mut() {
@@ -3350,6 +3424,11 @@ fn automation_dispatch_managed(
     {
         return Ok(result);
     }
+    let edit = edit_beside_live_sync(operation, context, parameters, state.live_sync())
+        .map_err(automation_failure)?;
+    if edit.as_ref().is_some_and(SentEdit::goes_in_parts) {
+        return Ok(answer_by_merge());
+    }
     let approved = (operation == op::PUSH)
         .then(|| approved_by_live_sync(context, parameters, state))
         .flatten();
@@ -3371,7 +3450,8 @@ fn automation_dispatch_managed(
         && parameters.get("editor").and_then(Value::as_bool) != Some(true);
     let writes_studio_directly = matches!(operation, op::SET_PROPERTY | op::REMOVE)
         && parameters.get("editor").and_then(Value::as_bool) == Some(true);
-    let pauses_file_watcher = writes_project || writes_studio_directly || operation == op::PUSH;
+    let sends = operation == op::PUSH || edit.is_some();
+    let pauses_file_watcher = writes_project || writes_studio_directly || sends;
     // A direct edit arrives on a context of its own; only a context attached
     // to the running session can pause it and pull the edit into the files.
     if writes_studio_directly {
@@ -3380,33 +3460,14 @@ fn automation_dispatch_managed(
     if pauses_file_watcher {
         state.live_sync().pause(context.id);
     }
-    let push_capture = if operation == op::PUSH {
-        let changed_paths = parameters
-            .as_object()
-            .into_iter()
-            .flat_map(|object| {
-                ["changedPaths", "movedPaths"]
-                    .into_iter()
-                    .flat_map(|key| automation_strings(object, key))
-            })
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-        let capture_paths = if push_is_filtered(parameters) {
-            (!changed_paths.is_empty()).then_some(changed_paths.as_slice())
-        } else {
-            None
-        };
-        if push_is_filtered(parameters) && capture_paths.is_none() {
-            None
-        } else {
-            match state.live_sync().capture(context, capture_paths) {
-                Ok(captured) => captured,
-                Err(error) => {
-                    state
-                        .live_sync()
-                        .resume(context.id, std::iter::empty::<PathBuf>());
-                    return Err(automation_failure(error));
-                }
+    let push_capture = if sends {
+        match capture_sent(edit.as_ref(), context, parameters, state.live_sync()) {
+            Ok(captured) => captured,
+            Err(error) => {
+                state
+                    .live_sync()
+                    .resume(context.id, std::iter::empty::<PathBuf>());
+                return Err(automation_failure(error));
             }
         }
     } else {
@@ -3498,13 +3559,9 @@ fn automation_dispatch_managed(
             } else {
                 state.live_sync().resume(context.id, std::iter::empty());
             }
-        } else if operation == op::PUSH {
-            if let Some(captured) = push_capture
-                && result.get("note").is_none()
-                && !result
-                    .as_object()
-                    .is_some_and(crate::automation::reconcile::push_applied_nothing)
-            {
+        } else if sends {
+            let sent = push_capture.filter(|_| took_edit(&result));
+            if let Some(captured) = sent.and_then(|captured| captured.sent_by(&result)) {
                 state
                     .live_sync()
                     .acknowledge_then_resume_with_gate_held(

@@ -150,3 +150,178 @@ for _, index in { 1, 3, 6, 2, 5, 4 } do
 	box.Name = "Crate"
 end
 print("Sibling order: later batches find what they move by its place before the push")
+
+-- Studio takes the place of one that leaves more than 20 children with the last
+-- of them. What `jumped` tells is enough to know every order then: the ones of a
+-- name that stayed, those that came in turn, and each that jumped at its number.
+local place = node("Place")
+local Swap = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeInstanceSwap.module.luau"), {
+	environment = { game = place },
+})()
+local function instance(name, parent)
+	local made = node(name)
+	made.ClassName, made.Parent = name, parent
+	made.IsDescendantOf = function(self, above)
+		return self.Parent == above or self.Parent ~= nil and self.Parent:IsDescendantOf(above)
+	end
+	if parent ~= nil and parent ~= place then
+		table.insert(parent.children, made)
+	end
+	return made
+end
+local function put(child, parent)
+	if child.Parent ~= nil then
+		local siblings = child.Parent.children
+		local at, last = table.find(siblings, child), #siblings
+		if last > 20 then
+			siblings[at] = siblings[last]
+			table.remove(siblings)
+		else
+			table.remove(siblings, at)
+		end
+	end
+	child.Parent = parent
+	if parent ~= nil then
+		table.insert(parent.children, child)
+	end
+end
+local jumps = 0
+for seed = 1, 300 do
+	math.randomseed(seed)
+	local top = instance("ServerStorage", place)
+	local parents, all, before = {}, {}, {}
+	for index = 1, 3 do
+		parents[index] = instance("Box", top)
+		for _ = 1, math.random(15, 40) do
+			table.insert(all, instance(if math.random(1, 4) == 1 then "Door" else "Car", parents[index]))
+		end
+	end
+	for _, parent in { top, table.unpack(parents) } do
+		before[parent] = {}
+		for _, child in parent.children do
+			table.insert(before[parent], { child, child.Name })
+		end
+	end
+	local came, ids = {}, {}
+	local own = Swap.watched({
+		move = put,
+		rename = function(child, name)
+			child.Name = name
+		end,
+	})
+	for step = 1, math.random(1, 12) do
+		local parent = parents[math.random(1, 3)]
+		local kind, child = math.random(1, 6), all[math.random(1, #all)]
+		if kind == 1 then
+			child = instance("Car")
+			ids[child] = `made {step}`
+			table.insert(all, child)
+			own.move(child, parent)
+			table.insert(came, child)
+		elseif kind == 6 then
+			own.move(parent.children[#parent.children - math.random(0, 3)], nil)
+		elseif child.Parent == nil then
+			continue
+		elseif kind == 2 then
+			own.rename(child, "Bus")
+		elseif kind == 3 and child.Parent ~= parent and ids[child] == nil and not table.find(came, child) then
+			own.move(child, parent)
+			table.insert(came, child)
+		elseif ids[child] == nil then
+			own.move(child, nil)
+		end
+	end
+	local function found(jump)
+		if jump.names == nil then
+			for child, id in ids do
+				if id == jump.id then
+					return child
+				end
+			end
+		end
+		local at = top
+		for level = 2, #jump.names do
+			local number = 0
+			local parent = at
+			at = nil
+			for _, stood in before[parent] do
+				number += if stood[2] == jump.names[level] then 1 else 0
+				if stood[2] == jump.names[level] and number == jump.ordinals[level] then
+					at = stood[1]
+				end
+			end
+		end
+		return at
+	end
+	local jumped = {}
+	for _, jump in own.jumped(ids) or {} do
+		jumped[assert(found(jump), "A jump names nothing")] = jump.now
+		jumps += 1
+	end
+	for _, parent in parents do
+		local live, told, put = {}, {}, {}
+		local function see(child, list)
+			if child.Parent == parent then
+				list[child.Name] = list[child.Name] or {}
+				table.insert(list[child.Name], child)
+			end
+		end
+		for _, child in parent.children do
+			see(child, live)
+		end
+		for _, stood in before[parent] do
+			if not table.find(came, stood[1]) then
+				see(stood[1], if jumped[stood[1]] then put else told)
+			end
+		end
+		for _, child in came do
+			see(child, if jumped[child] then put else told)
+		end
+		for name, wanted in live do
+			local list, late = told[name] or {}, put[name] or {}
+			table.sort(late, function(left, right)
+				return jumped[left] < jumped[right]
+			end)
+			for _, child in late do
+				table.insert(list, jumped[child], child)
+			end
+			for index, child in wanted do
+				assert(list[index] == child, `Seed {seed}: number {index} of {name} is another one`)
+			end
+		end
+	end
+end
+assert(jumps > 300, `Only {jumps} jumped`)
+print("Sibling order: Studio's own order after a change is known from what it tells")
+
+-- A pull asks for the order of children that share their names by the ids of
+-- their parents: those of the same path are told apart, and one that is gone
+-- has none.
+local storage = instance("ServerStorage", place)
+place.FindService = function(_, name)
+	return if name == "ServerStorage" then storage else nil
+end
+local count = 0
+local function known(name, parent)
+	local made = instance(name, parent)
+	count += 1
+	local id = `0_{count}`
+	made.GetDebugId = function()
+		return id
+	end
+	return id
+end
+known("Box", storage)
+local box = known("Box", storage)
+local second = storage.children[2]
+known("Lamp", second)
+local cars = { known("Car", second), known("Car", second) }
+local asked = {
+	{ pathSegments = { "ServerStorage", "Box" }, debugId = box },
+	{ pathSegments = { "ServerStorage", "Box" }, debugId = "gone" },
+	{ pathSegments = { "ServerStorage" } },
+}
+local lists = Swap.namesakes(asked)
+assert(table.concat(lists[1], " ") == table.concat(cars, " "))
+assert(lists[2] == false and #lists[3] == 2 and lists[3][2] == box)
+print("Sibling order: children that share their names are told in Studio's order")

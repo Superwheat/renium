@@ -80,6 +80,15 @@ impl CapturedIdentities {
         self.0.lock_recover().remove(runtime);
     }
 
+    /// The debug id of the instance in `service` that has the UniqueId `id`.
+    pub(crate) fn debug_id(&self, runtime: &str, service: &str, id: &str) -> Option<String> {
+        let id = id.parse::<UniqueId>().ok()?;
+        let runtimes = self.0.lock_recover();
+        let known = runtimes.get(runtime)?.get(service)?;
+        let (number, _) = known.iter().find(|(_, known)| **known == id)?;
+        Some(format!("{}_{}", number >> 32, number & u64::from(u32::MAX)))
+    }
+
     /// The UniqueId of the instance of each of `ids` in `service`.
     pub(crate) fn of(&self, runtime: &str, service: &str, ids: &[u64]) -> Vec<Option<UniqueId>> {
         let runtimes = self.0.lock_recover();
