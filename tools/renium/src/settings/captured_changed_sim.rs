@@ -355,7 +355,8 @@ fn leaf_at_the_end(document: &mut SettingsBytecode, pick: usize) -> bool {
 
 /// A new Studio session numbers its debug ids anew, at times with numbers
 /// the session before gave to other instances, and gives every instance a
-/// new UniqueId when it opens the place from its file.
+/// new UniqueId when it opens the place from its file. Of a place it did not
+/// open before it holds no id that a store gave.
 fn new_session(rng: &mut SimRng, document: &mut SettingsBytecode) {
     let offset = if rng.below(2) == 0 {
         1 + rng.below(3)
@@ -363,6 +364,11 @@ fn new_session(rng: &mut SimRng, document: &mut SettingsBytecode) {
         1_000 + rng.below(1_000)
     };
     let session = (rng.below(2) == 0).then(|| 1 + rng.below(1 << 20));
+    if rng.below(3) == 0 {
+        for (index, row) in document.instances.iter_mut().enumerate().skip(1) {
+            row.settings_id = format!("debug:0_{}", 100 + index);
+        }
+    }
     for row in &mut document.instances {
         if let Some(number) = row
             .settings_id

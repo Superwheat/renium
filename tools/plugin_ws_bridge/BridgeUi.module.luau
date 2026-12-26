@@ -2255,6 +2255,9 @@ function BridgeUi.create(plugin, bridgeInfo)
 						group = table.clone(row)
 						group.className = tostring(row.className or "Instance")
 						group.entries = {}
+						if row.inside then
+							group.changes = if skipScriptWork then row.counted else row.inside + 1
+						end
 						groups[key] = group
 						table.insert(groupOrder, group)
 					end

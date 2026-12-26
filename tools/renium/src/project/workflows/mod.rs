@@ -2622,12 +2622,12 @@ pub(crate) fn refresh_agent_instructions(root: &Path) -> Result<()> {
 const BEST_PRACTICES_DIRECTORY: &str = "best-practices";
 const PROJECT_MAP_FILE: &str = "map.md";
 const PROJECT_MAP_CACHE_FILE: &str = "map-cache.json";
-const PROJECT_MAP_MAX_CHARS: usize = 16_000;
+const PROJECT_MAP_MAX_CHARS: usize = 10_000;
 const PROJECT_MAP_INSTANCE_CHARS: usize = 4_000;
 
-/// Writes `RENIUM/map.md`: every script file by folder, each service's other
-/// instances two levels deep with sibling runs folded (Wall1-8 Part), and the
-/// common services that have no store yet. Agents read it instead of spending
+/// Writes `RENIUM/map.md`: every script file in the tree of the folders, each
+/// service's other instances two levels deep with sibling runs folded (Wall1-8
+/// Part), and the common services that are empty or have no store yet. Agents read it instead of spending
 /// their first call on `rbx tr`. The map of a multi-place project sits at its
 /// root and has a section per place.
 ///
@@ -2746,7 +2746,7 @@ fn project_map_stores(
             .and_then(|cache| cache.get("stores")?.get(&key))
             .filter(|entry| {
                 entry["stamp"] == stamp.as_str()
-                    && entry.get("ground").is_some()
+                    && entry.get("line").is_some()
                     && (entry["settled"] == true
                         || crate::system::files::file_sha256_hex(&store)
                             .is_ok_and(|digest| entry["digest"] == digest))
@@ -2754,7 +2754,7 @@ fn project_map_stores(
         let ((line, store_ground), digest) = match kept {
             Some(entry) => {
                 let text = |key: &str| entry[key].as_str().map(str::to_owned);
-                ((text("instances"), text("ground")), text("digest"))
+                ((text("line"), text("ground")), text("digest"))
             }
             None => {
                 let (line, digest) = project_map_store_line(&store, &label)?;
@@ -2764,7 +2764,7 @@ fn project_map_stores(
         stores.insert(
             key,
             json!({
-                "stamp": stamp, "instances": line, "ground": store_ground, "settled": settled,
+                "stamp": stamp, "line": line, "ground": store_ground, "settled": settled,
                 "digest": digest,
             }),
         );
@@ -2919,50 +2919,74 @@ fn project_map_script_lines(scripts: &BTreeSet<String>, mut room: usize) -> Vec<
         }
     }
     listed.sort_by_key(|(folder, _)| (folder.contains("/_Index/"), folder.matches('/').count()));
-    let mut lines = BTreeMap::<&str, (String, usize)>::new();
+    let mut lines = BTreeMap::<Vec<&str>, (String, usize)>::new();
+    let mut reached = BTreeSet::new();
     for (folder, files) in listed {
+        let path = folder.split('/').collect::<Vec<_>>();
         let count = copies.get(folder).copied().unwrap_or(1);
-        let mut line = format!("- {folder}");
-        if count > 1 {
-            line.push_str(&format!(" x{count}"));
-        }
+        let mut line = match count {
+            1 => String::new(),
+            _ => format!(" x{count}"),
+        };
         let mut named = 0;
+        let ends = folder.match_indices('/').map(|(end, _)| end);
+        let mut began = 0;
+        for end in ends.chain([folder.len()]) {
+            if reached.insert(&folder[..end]) {
+                room = room.saturating_sub(end - began + 1);
+            }
+            began = end;
+        }
         for file in files {
+            let file = file.strip_suffix(".luau").unwrap_or(file);
             let separator = if named == 0 { ": " } else { ", " };
             if line.len() + separator.len() + file.len() > room {
                 break;
             }
-            line.push_str(separator);
-            line.push_str(file);
+            line.extend([separator, file]);
             named += 1;
         }
         let left_out = files.len() - named;
         room = if left_out > 0 { 0 } else { room - line.len() };
         if named > 0 {
-            lines.insert(folder, (line, left_out));
+            lines.insert(path, (line, left_out));
         } else {
-            let above = folder
-                .rmatch_indices('/')
-                .map(|(end, _)| &folder[..end])
-                .find(|above| lines.contains_key(above))
-                .unwrap_or_else(|| {
-                    let service = folder.match_indices('/').nth(1);
-                    service.map_or(folder, |(end, _)| &folder[..end])
-                });
-            lines
-                .entry(above)
-                .or_insert_with(|| (format!("- {above}"), 0))
-                .1 += left_out * count;
+            let above = (1..path.len()).rev().map(|end| &path[..end]);
+            let above = above
+                .clone()
+                .find(|above| lines.contains_key(*above))
+                .unwrap_or(&path[..path.len().min(2)]);
+            lines.entry(above.to_vec()).or_default().1 += left_out * count;
         }
     }
-    lines
-        .into_values()
-        .map(|(line, left_out)| match left_out {
-            0 => line,
-            _ if line.contains(": ") => format!("{line}, +{left_out}"),
-            _ => format!("{line}: +{left_out}"),
-        })
-        .collect()
+    // Where folders part that have no scripts of their own.
+    let paths = lines.keys().cloned().collect::<Vec<_>>();
+    for pair in paths.windows(2) {
+        let both = pair[0].iter().zip(&pair[1]);
+        let shared = both.take_while(|(one, other)| one == other).count();
+        if shared > 0 {
+            lines.entry(pair[0][..shared].to_vec()).or_default();
+        }
+    }
+    let mut open = Vec::<&[&str]>::new();
+    let tree = lines.iter().map(|(path, (files, left_out))| {
+        while open.last().is_some_and(|above| !path.starts_with(above)) {
+            open.pop();
+        }
+        let above = open.last().map_or(0, |above| above.len());
+        let mut line = format!(
+            "{}{}{files}",
+            " ".repeat(open.len()),
+            path[above..].join("/")
+        );
+        if *left_out > 0 {
+            let separator = if files.contains(": ") { "," } else { ":" };
+            line.push_str(&format!("{separator} +{left_out}"));
+        }
+        open.push(path);
+        line
+    });
+    tree.collect()
 }
 
 fn first_sibling_folder(folder: &str) -> String {
@@ -3007,14 +3031,10 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<(StoreLine, Str
         outline: &outline,
         children: outline.children(root, MAP_LEVELS),
     };
-    let mut line = format!(
-        "- **{service}** ({} instances): {}",
-        outline.len().saturating_sub(1),
-        map.below(root, 0)
-    );
-    if !map.children.contains_key(&root) {
-        line.push_str("empty");
-    }
+    let mut line = match outline.len().saturating_sub(1) {
+        0 => String::new(),
+        count => format!("{service} ({count}): {}", map.below(root, 0)),
+    };
     if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
@@ -3104,12 +3124,26 @@ struct MapSection {
     lines: MapLines,
 }
 
-/// Each store's label with its line.
+/// Each store's label with its line, which is empty for an empty service.
 type MapLines = Vec<(String, String)>;
+
+const COMMON_SERVICES: [&str; 11] = [
+    "Workspace",
+    "ReplicatedStorage",
+    "ServerScriptService",
+    "ServerStorage",
+    "StarterGui",
+    "StarterPlayer",
+    "StarterPack",
+    "Lighting",
+    "SoundService",
+    "Teams",
+    "ReplicatedFirst",
+];
 
 fn project_map_markdown(checks: &[String], sections: &[MapSection]) -> String {
     let mut out = String::from(
-        "# Project map\n\nGenerated by rbx and refreshed after its commands: the script files by folder, then each service's other instances two levels deep. `x3` is that many same-named folders, `Wall1-8` a run of names, `+3` what is left out. `rbx tr SERVICE PATH --depth N` and `rbx in` show more.\n\n",
+        "# Project map\n\nRefreshed by rbx after its commands: the scripts in their folders, `.luau` left out, then the other instances of each service (how many) two levels deep. `x3` is that many same-named folders, `Wall1-8` a run of names, `+3` what is left out. `rbx tr SERVICE PATH --depth N` shows more.\n\n",
     );
     if !checks.is_empty() {
         out.push_str(&format!(
@@ -3142,11 +3176,11 @@ fn project_map_markdown(checks: &[String], sections: &[MapSection]) -> String {
             out.push_str(&format!("## {place}\n\n"));
         }
         if !facts.is_empty() {
-            out.push_str(&format!("- **Place**: {facts}\n"));
+            out.push_str(&format!("Place: {facts}\n"));
         }
         if let Some(condition) = start_condition {
             out.push_str(&format!(
-                "- **Start condition** ({}): every start and test waits for `{}`\n",
+                "Start condition ({}): every start and test waits for `{}`\n",
                 crate::studio::automation::START_CONDITION_FILE,
                 crate::studio::automation::one_line(condition)
             ));
@@ -3155,7 +3189,7 @@ fn project_map_markdown(checks: &[String], sections: &[MapSection]) -> String {
             out.push_str(line);
             out.push('\n');
         }
-        for (_, line) in lines {
+        for (_, line) in lines.iter().filter(|(_, line)| !line.is_empty()) {
             match line.char_indices().nth(widest) {
                 Some((cut, _)) => {
                     let line = &line[..cut];
@@ -3166,27 +3200,23 @@ fn project_map_markdown(checks: &[String], sections: &[MapSection]) -> String {
             }
             out.push('\n');
         }
-        let missing = [
-            "Workspace",
-            "ReplicatedStorage",
-            "ServerScriptService",
-            "ServerStorage",
-            "StarterGui",
-            "StarterPlayer",
-            "StarterPack",
-            "Lighting",
-            "SoundService",
-            "Teams",
-            "ReplicatedFirst",
-        ]
-        .into_iter()
-        .filter(|service| !lines.iter().any(|(with_store, _)| with_store == service))
-        .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            out.push_str(&format!(
-                "- No store yet (pulled from Studio on the first command that needs it): {}\n",
-                missing.join(", ")
-            ));
+        let empty = |service: &str| {
+            let line = lines.iter().find(|(label, _)| label == service);
+            line.map(|(_, line)| line.is_empty())
+        };
+        for (what, state) in [
+            ("Empty", Some(true)),
+            (
+                "No store yet (pulled from Studio on the first command that needs it)",
+                None,
+            ),
+        ] {
+            let services = COMMON_SERVICES.into_iter();
+            let services = services.filter(|service| empty(service) == state);
+            let services = services.collect::<Vec<_>>().join(", ");
+            if !services.is_empty() {
+                out.push_str(&format!("{what}: {services}\n"));
+            }
         }
         if place.is_some() {
             out.push('\n');

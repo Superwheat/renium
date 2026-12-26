@@ -48,16 +48,16 @@ impl StoppedBatches {
         let kept_steps = named(steps.iter().map(|step| step.number));
         let note = if steps.is_empty() {
             format!(
-                ". To keep the batch, send only the corrected {}: {{\"resume\":\"{token}\",\"steps\":[[...]]}}",
+                ". To keep the batch, send only the corrected {} as run, with \"resume\":\"{token}\" beside it",
                 named(gaps.iter().map(|gap| gap.1)),
             )
         } else if gaps.is_empty() {
             format!(
-                ". Once that is put right, {{\"resume\":\"{token}\"}} runs {kept_steps} as first written"
+                ". Once that is put right, \"resume\":\"{token}\" alone runs {kept_steps} as first written"
             )
         } else {
             format!(
-                ". Send only the corrected {}: {{\"resume\":\"{token}\",\"steps\":[[...]]}} also runs {kept_steps} as first written",
+                ". Send only the corrected {} as run, with \"resume\":\"{token}\" beside it: that also runs {kept_steps} as first written",
                 named(gaps.iter().map(|gap| gap.1)),
             )
         };

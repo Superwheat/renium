@@ -54,7 +54,7 @@ pub(super) fn root(cwd: &Path) -> Option<PathBuf> {
 
 /// The next word of a command line, read as a shell reads it, and what
 /// follows; no word at the end of the line.
-fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
+pub(super) fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
     let mut word = None::<String>;
     let mut quote = None;
     let mut chars = text.char_indices().peekable();
@@ -72,6 +72,7 @@ fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
                 let escaped = chars.next_if(|(_, next)| {
                     matches!(next, '"' | '\\')
                         || quote.is_none() && matches!(next, '\'' | ' ' | '\n')
+                        || quote.is_some() && matches!(next, '$' | '`')
                 });
                 match escaped {
                     Some((_, '\n')) => {}

@@ -3427,6 +3427,8 @@ mod conflict_records;
 
 mod live_store_edits;
 
+mod new_rows_in_store;
+
 mod first_pairing_rows;
 
 #[test]
@@ -4848,12 +4850,12 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
                 .map(|change| ("Workspace".to_string(), Arc::new(change.current)))
                 .into_iter()
                 .collect();
-            let mut changes = crate::editor::sync::collect_prepared_editor_changes(
-                &args,
+            let prepared = PreparedEditorDocuments {
                 documents,
-                HashSet::new(),
-            )
-            .map_err(|error| format!("collect: {error:#}"))?;
+                ..Default::default()
+            };
+            let mut changes = crate::editor::sync::collect_prepared_editor_changes(&args, prepared)
+                .map_err(|error| format!("collect: {error:#}"))?;
             super::push_plan::amend_reconciled_changes(&mut changes, plan)
                 .map_err(|error| format!("amend: {error:#}"))?;
             request_text(&changes)
@@ -5388,17 +5390,17 @@ fn an_instance_moved_to_another_store_is_pushed_from_the_changed_instances_as_th
                     (service.to_string(), Arc::new(change.current))
                 })
                 .collect();
-            let sent = crate::editor::sync::collect_prepared_editor_changes(
-                &args,
+            let prepared = PreparedEditorDocuments {
                 documents,
-                HashSet::new(),
-            )
-            .map_err(|error| format!("collect: {error:#}"))
-            .and_then(|mut changes| {
-                super::push_plan::amend_reconciled_changes(&mut changes, plan)
-                    .map_err(|error| format!("amend: {error:#}"))?;
-                request_text(&changes)
-            });
+                ..Default::default()
+            };
+            let sent = crate::editor::sync::collect_prepared_editor_changes(&args, prepared)
+                .map_err(|error| format!("collect: {error:#}"))
+                .and_then(|mut changes| {
+                    super::push_plan::amend_reconciled_changes(&mut changes, plan)
+                        .map_err(|error| format!("amend: {error:#}"))?;
+                    request_text(&changes)
+                });
             said.push(sent.unwrap_or_else(|error| format!("not sent: {error}")));
             Ok((said, alone, targets))
         };

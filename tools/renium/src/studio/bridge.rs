@@ -549,6 +549,9 @@ pub(crate) struct BridgeInfoPayload {
     /// Whether it looks up instances for an edit and takes native writes of
     /// many at once, which the plugin of Renium 0.7.6 does not.
     pub(crate) many_at_once: bool,
+    /// Whether a review takes the number of instances that come in a new one,
+    /// which the plugin of Renium 0.7.7 does not.
+    pub(crate) counts_created: bool,
 }
 
 impl BridgeInfoPayload {
@@ -3555,6 +3558,11 @@ impl BridgeServer {
     /// request where that of Renium 0.7.6 takes one, or finds them itself.
     pub(crate) fn takes_many_at_once(&self) -> bool {
         (self.cached_bridge_info_for_target(BridgeTarget::Edit)).is_ok_and(|info| info.many_at_once)
+    }
+
+    pub(crate) fn counts_created(&self) -> bool {
+        let info = self.cached_bridge_info_for_target(BridgeTarget::Edit);
+        info.is_ok_and(|info| info.counts_created)
     }
 
     pub(crate) fn cached_bridge_info_for_runtime(

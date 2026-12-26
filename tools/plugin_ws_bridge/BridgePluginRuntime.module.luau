@@ -3610,6 +3610,7 @@ function BridgePluginRuntime.start(context)
 			exportAllProperties = EXPORT_ALL_PROPERTIES,
 			bulkPropertyPatch = true,
 			manyAtOnce = true,
+			countsCreated = true,
 		}
 	end
 

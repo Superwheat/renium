@@ -410,7 +410,7 @@ pub(crate) fn read_given_text(stdin: &mut (impl Read + ?Sized)) -> io::Result<St
     stdin.read_to_string(&mut text)?;
     if text.trim().is_empty() {
         return Err(io::Error::other(
-            "stdin was empty. Pipe the text in, or give it as `stdin` beside `args` in the MCP tool",
+            "stdin was empty. Pipe the text in, or in the MCP tool put it below the command, between <<'EOF' and EOF",
         ));
     }
     Ok(text)

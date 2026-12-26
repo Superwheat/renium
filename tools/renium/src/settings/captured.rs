@@ -1,5 +1,7 @@
 use super::*;
-use crate::settings::equivalence::{CanonicalizeCache, DigestSink, SettingsAlignment};
+use crate::settings::equivalence::{
+    CanonicalizeCache, DigestSink, SettingsAlignment, ids_of_added,
+};
 use crate::snapshot::types::NativeSettingsProperty;
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, Hasher};
@@ -1270,24 +1272,22 @@ impl Moved {
     }
 
     /// The ids the state's instances are written under: each the id its
-    /// stored instance has, and an instance the store does not hold yet its
-    /// own, unless the store or an earlier new instance holds that one.
+    /// stored instance has, and an instance the store does not hold yet one
+    /// `ids_of_added` gives.
     fn written_ids(&self, own: &[String], stored: &[String]) -> Vec<String> {
-        let reserved = stored.iter().map(String::as_str).collect::<AHashSet<_>>();
-        let mut used = AHashSet::new();
-        let mut generated = 0_usize;
-        own.iter()
-            .enumerate()
-            .map(|(index, id)| match self.in_store(index) {
+        let all = own.iter().map(String::as_str);
+        let mut added = ids_of_added(
+            &stored.iter().map(String::as_str).collect(),
+            all.clone(),
+            (all.enumerate())
+                .filter(|(index, _)| self.in_store(*index).is_none())
+                .map(|(_, id)| id),
+        )
+        .into_iter();
+        (0..own.len())
+            .map(|index| match self.in_store(index) {
                 Some(stored_index) => stored[stored_index].clone(),
-                None if !reserved.contains(id.as_str()) && used.insert(id.clone()) => id.clone(),
-                None => loop {
-                    let candidate = format!("reconcile:{generated:x}");
-                    generated += 1;
-                    if !reserved.contains(candidate.as_str()) && used.insert(candidate.clone()) {
-                        break candidate;
-                    }
-                },
+                None => added.next().unwrap_or_default(),
             })
             .collect()
     }
@@ -2608,11 +2608,33 @@ fn changed_rows<'a>(
             }
             None => true,
         };
+        // Whether an instance has a namesake in the copy with more of them.
+        let more_in_state = records.len() > ids.len();
+        let namesakes = std::cell::LazyCell::new(|| {
+            if more_in_state {
+                return Some(sibling_namesakes(records.len(), |row| {
+                    let row = &records[row];
+                    (row.parent_index, row.name, row.class_name)
+                }));
+            }
+            let stored = SettingsBytecode::held_structure(file).ok()?;
+            Some(sibling_namesakes(ids.len(), |row| {
+                let row = &stored.instances[row];
+                (row.parent_index, &row.name, &row.class_name)
+            }))
+        });
+        let has_namesake = |index: usize, stored: usize| {
+            let row = if more_in_state { index } else { stored };
+            (namesakes.as_ref()).is_none_or(|namesakes| namesakes[row])
+        };
+        let camera = now.viewport_camera;
+        let matched_alone = |read: &ReadStore<'_>| {
+            places.matched_alone(&ids, read, camera, stored_at, has_namesake)
+        };
         !camera_holds_a_reference
             && read.as_ref().is_some_and(|read| {
                 places.stored_identities_stand(&ids, read, stored_at)
-                    && (camera_alike && same_values.iter().all(|same| *same)
-                        || places.matched_alone(&ids, read, now.viewport_camera, stored_at))
+                    && (camera_alike && same_values.iter().all(|same| *same) || matched_alone(read))
             })
     } else if own_ids {
         // An instance that took another UniqueId under its id became another
@@ -2860,14 +2882,15 @@ impl Places {
     /// Whether the alignment, matching instance by instance, takes each for
     /// the stored one `stored_at` gives: the viewport camera, a sole root, an
     /// instance whose own UniqueId is the stored one's and no other stored
-    /// instance's, and any instance the store holds under an id that is not
-    /// Studio's, which it is matched by once it carries that id.
+    /// instance's, one that comes with the stored one's id where Studio did
+    /// not give that, and one that has no namesake.
     fn matched_alone(
         &self,
         stored_ids: &[String],
         read: &ReadStore,
         viewport_camera: Option<usize>,
         stored_at: impl Fn(usize) -> Option<usize>,
+        has_namesake: impl Fn(usize, usize) -> bool,
     ) -> bool {
         let stored_places = unique_id_places(&read.unique_ids);
         (0..self.ids.len()).all(|index| {
@@ -2876,9 +2899,11 @@ impl Places {
             };
             viewport_camera == Some(index)
                 || self.sole_root == Some(index)
-                || !stored_ids[stored].starts_with("debug:")
                 || self.told_alone[index]
                     && stored_places.get(&read.captured_unique_ids[index]) == Some(&Some(stored))
+                || self.ids[index] == stored_ids[stored]
+                    && !stored_ids[stored].starts_with("debug:")
+                || !has_namesake(index, stored)
         })
     }
 
@@ -2932,20 +2957,31 @@ fn unique_id_places(digests: &[[u8; 16]]) -> AHashMap<[u8; 16], Option<usize>> {
     places
 }
 
-/// For each instance, whether it or an instance above it has a sibling of
-/// its name and class. `None` where an instance stands before its parent,
-/// which the alignment takes for no order at all.
-fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
-    let mut first = AHashMap::with_capacity(records.len());
-    let mut namesakes = vec![false; records.len()];
-    for (index, record) in records.iter().enumerate() {
-        if let Some(earlier) =
-            first.insert((record.parent_index, record.name, record.class_name), index)
-        {
+/// For each of `count` instances, whether a sibling has its name and class,
+/// which `named` gives with its parent.
+fn sibling_namesakes<'a>(
+    count: usize,
+    named: impl Fn(usize) -> (Option<usize>, &'a str, &'a str),
+) -> Vec<bool> {
+    let mut first = AHashMap::with_capacity(count);
+    let mut namesakes = vec![false; count];
+    for index in 0..count {
+        if let Some(earlier) = first.insert(named(index), index) {
             namesakes[earlier] = true;
             namesakes[index] = true;
         }
     }
+    namesakes
+}
+
+/// For each instance, whether it or an instance above it has a sibling of
+/// its name and class. `None` where an instance stands before its parent,
+/// which the alignment takes for no order at all.
+fn namesakes(records: &[SettingsBinaryInstance<'_>]) -> Option<Vec<bool>> {
+    let mut namesakes = sibling_namesakes(records.len(), |index| {
+        let record = &records[index];
+        (record.parent_index, record.name, record.class_name)
+    });
     if namesakes.iter().any(|namesake| *namesake) {
         for (index, record) in records.iter().enumerate() {
             if let Some(parent) = record.parent_index {

@@ -213,6 +213,16 @@ for _, order in { { gone, new, inNew }, { new, inNew, gone } } do
 	)
 end
 
+-- What comes in a new one is told by its number, and only what waits for approval is counted.
+local map, code = group("Folder", { "Map" }, added), group("Folder", { "Code" }, added)
+map.inside, map.counted, code.inside, code.counted = 9, 7, 4, 0
+for threshold, expected in { [0] = "15|15|+ Workspace.Code Folder with 4 inside\n+ Workspace.Map Folder with 9 inside", [6] = "7|7|+ Workspace.Map Folder with 9 inside" } do
+	held = ui.requestEditorPushReview({ changeCount = 15, changesThreshold = threshold, rows = { map, code }, report = true }, {}, helpers)
+	local told = `{held.effectiveCount}|{held.instanceCount}|{table.concat(held.lines, "\n")}`
+	assert(told == expected, told)
+end
+assert(not ui.requestEditorPushReview({ changeCount = 15, changesThreshold = 7, rows = { map, code }, report = true }, {}, helpers).required)
+
 print("review tree workloads passed")
 
 -- New and edited scripts and the folders around them need no approval; what else a row holds does.

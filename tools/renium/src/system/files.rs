@@ -228,8 +228,8 @@ pub(crate) fn discard_directory(path: &Path) {
 /// this before it exits: exiting stops the background threads, and a tree
 /// they had not finished deleting would stay on disk.
 pub(crate) fn wait_for_discards() {
-    let pending = std::mem::take(&mut *PENDING_DISCARDS.lock_recover());
-    for handle in pending {
+    // Another caller waits here until the deletions this one took have ended.
+    for handle in PENDING_DISCARDS.lock_recover().drain(..) {
         let _ = handle.join();
     }
 }

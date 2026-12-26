@@ -860,8 +860,9 @@ local function buildReviewTree(summaryRows, groups, helpers)
 			node.status = "added"
 		end
 		-- A new instance's properties belong to its one addition.
+		node.inside = group.inside
 		node.ownChanges = if node.status == "added"
-			then 1
+			then group.changes or 1
 			else #node.props + ((node.status or node.sourceEdited) and 1 or 0)
 	end
 
@@ -883,7 +884,7 @@ local function buildReviewTree(summaryRows, groups, helpers)
 		end)
 		local total = node.ownChanges or 0
 		if (node.ownChanges or 0) > 0 then
-			instanceCount = instanceCount + 1
+			instanceCount += if node.status == "added" then node.ownChanges else 1
 		end
 		for _, child in ipairs(node.children) do
 			total = total + child.changeTotal
@@ -906,6 +907,9 @@ end
 -- What the script files alone say: a script that is new or has other code, or a folder it lies in.
 -- A push an agent makes does not wait for approval over these; a removed or replaced instance does.
 local function isScriptWork(row)
+	if row.counted then
+		return row.counted == 0
+	end
 	local className = row.className
 	local isScript = className == "Script" or className == "LocalScript" or className == "ModuleScript"
 	if (not isScript and className ~= "Folder") or type(row.entries) ~= "table" then
@@ -938,7 +942,7 @@ local function reviewLines(roots, most)
 		end
 	end
 	local function addedIn(node)
-		local count = 0
+		local count = node.inside or 0
 		for _, child in node.children do
 			count += (if child.status == "added" then 1 else 0) + addedIn(child)
 		end
