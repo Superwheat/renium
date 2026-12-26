@@ -1874,7 +1874,9 @@ fn target_subtrees_contain_scripts(
     false
 }
 
-fn stage_replace_push_paths(
+/// Lays out in the stage what a replacing push reads of `project`. The import
+/// reads a service without a store from its script files there.
+pub(super) fn stage_replace_push_paths(
     (root, stage, composed): (&Path, &ExportProjectStage, bool),
     src_dir: &Path,
     plan: &ReconcilePushPlan,
@@ -1961,10 +1963,16 @@ fn stage_replace_push_paths(
     }
     let native = (plan.initial_native_services.iter()).map(|service| src_rel.join(service));
     let native = native.collect::<Vec<_>>();
+    let stores =
+        (project.entries.keys()).filter(|path| crate::snapshot::export::is_store_path(path));
+    let stored = stores.filter_map(|store| super::merge::service_of(store));
+    let stored = stored
+        .map(|service| src_rel.join(service))
+        .collect::<Vec<_>>();
+    let within = |folders: &[PathBuf], path: &Path| folders.iter().any(|it| path.starts_with(it));
     let holds = |path: &Path| {
-        !composed && super::merge::is_source_path(path)
-            || !crate::snapshot::export::is_store_path(path)
-                && native.iter().any(|folder| path.starts_with(folder))
+        !composed && super::merge::is_source_path(path) && within(&stored, path)
+            || !crate::snapshot::export::is_store_path(path) && within(&native, path)
     };
     let held = hold_in_memory(stage_root, &mut needed, holds, project);
     stage_snapshot_paths(stage_root, &needed, project)?;

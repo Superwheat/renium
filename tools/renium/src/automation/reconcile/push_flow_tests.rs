@@ -51,7 +51,7 @@ impl MutationInput<'_> {
     }
 }
 #[test]
-fn a_push_holds_its_scripts_in_memory_unless_its_stage_is_read_as_a_whole() -> Result<()> {
+fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = Path::new(&fixture.context.root);
     let [new, lua, store] = [
@@ -73,6 +73,25 @@ fn a_push_holds_its_scripts_in_memory_unless_its_stage_is_read_as_a_whole() -> R
         let held = held.map(|files| files.file_bytes(&stage.project_root.join(&new)).is_some());
         assert_eq!(held, (!composed).then_some(true));
     }
+    let bare = PathBuf::from("src/ServerStorage/Bare.luau");
+    let project = ProjectSnapshot {
+        entries: [&new, &store, &bare].map(file).into(),
+    };
+    let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
+    let plan = ReconcilePushPlan {
+        changed_paths: project.entries.keys().cloned().collect(),
+        ..Default::default()
+    };
+    push_flow::stage_replace_push_paths(
+        (root, &stage, false),
+        &root.join("src"),
+        &plan,
+        &HashMap::new(),
+        &project,
+        &ProjectSnapshot::default(),
+    )?;
+    let written = |path: &PathBuf| stage.project_root.join(path).is_file();
+    assert_eq!([&new, &store, &bare].map(written), [false, true, true]);
     Ok(())
 }
 
