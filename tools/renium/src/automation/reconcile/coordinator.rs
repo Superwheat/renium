@@ -791,15 +791,11 @@ fn studio_since(
 
 /// Whether Studio still holds `proof`, and where it moved since.
 fn moved_since(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<Value> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-        BridgeTarget::Edit,
+    studio_change_state(
+        bridge,
         runtime,
-        Some(Duration::from_secs(10)),
-    )?;
-    ensure_plugin_api_ok(&state)?;
-    Ok(state)
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
+    )
 }
 
 /// Where Studio moved since the pull the files of `held` go back to, or why
@@ -2495,8 +2491,9 @@ impl Coordinator {
             None => nothing_held(context, bridge, input)?,
         };
         let synced = (|| {
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
+            let state = studio_change_state(
+                bridge,
+                runtime,
                 json!({
                     "start": false,
                     "includeGenerations": true,
@@ -2504,11 +2501,7 @@ impl Coordinator {
                     "captureLocalPushProof": stop.is_some(),
                     "pulledPushProof": held.pulled_proof(),
                 }),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
             )?;
-            ensure_plugin_api_ok(&state)?;
             let not_kept = |reason: &str| {
                 log_global(
                     5,

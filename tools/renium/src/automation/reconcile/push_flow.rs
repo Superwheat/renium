@@ -4306,8 +4306,9 @@ fn baseline_lease<'a>(
         runtime_id,
         crate::app::timing::current_millis()
     );
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
+    let state = studio_change_state(
+        bridge,
+        runtime_id,
         json!({
             "start": true,
             "trackingGuardId": guard_id,
@@ -4320,11 +4321,7 @@ fn baseline_lease<'a>(
             "requirePushProof": true,
             "scopePushProof": true,
         }),
-        BridgeTarget::Edit,
-        runtime_id,
-        Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&state)?;
     if state["pushProofMatches"] != true {
         log_global(
             5,
