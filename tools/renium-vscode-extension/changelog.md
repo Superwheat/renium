@@ -13,7 +13,7 @@
 - **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
 - **First sync of a big place.** When a project and its open place were never synced and one side got something new, the first `rbx pl` or `rbx ps` reads only what differs. In a place of 222,000 instances on Linux the first pull takes 5 s (was 9.5 s) and the first push 7 s (was 11 s).
 - **First `rbx rm` in a big project.** With 2,000 folders it takes 0.4 s (was 2.6 s).
-- **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s).
+- **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s). With Live Sync, a new folder of 2,000 scripts is in Studio after about 2.5 s (was 6 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
