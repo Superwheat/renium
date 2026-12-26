@@ -594,6 +594,9 @@ pub(crate) struct EditorChangeSet {
     /// The stores read for the pushed instances alone where some may be new:
     /// an import takes those from here.
     pub(crate) partly_read: HashMap<String, Arc<SettingsBytecode>>,
+    /// The services where a push of named files or instances sends one without
+    /// all that stands below it, which an import would take along.
+    pub(crate) partly_sent: HashSet<String>,
     /// Engine-set fields of imported instances, written in a follow-up
     /// transaction of the same push once the import has joined its service.
     pub(crate) deferred_native_rows: Vec<EditorPropertyChange>,

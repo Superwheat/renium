@@ -4758,13 +4758,21 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
--- What `instance` holds under `names`, an attribute's with `@` before it, and
--- those it holds nothing under. One that cannot be read is in neither.
+-- What `instance` holds under `names`, an attribute's with `@` before it and all
+-- of them for `@` alone, and those it holds nothing under. One that cannot be
+-- read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
 	for _, name in ipairs(names) do
 		local okRead, value = true, nil
-		if string.sub(name, 1, 1) == "@" then
+		if name == "@" then
+			for attribute, held in pairs(instance:GetAttributes()) do
+				if string.sub(attribute, 1, 4) ~= "RBX_" then
+					values["@" .. attribute] = ctx.serializeValue(held)
+				end
+			end
+			continue
+		elseif string.sub(name, 1, 1) == "@" then
 			value = instance:GetAttribute(string.sub(name, 2))
 		else
 			okRead, value = readProperty(instance, name)

@@ -88,9 +88,7 @@ pub(super) fn is_whole_project_push(
             .all(|service| all_services.contains(service))
         || !push_args.changed_paths.is_empty()
         || !push_args.changed_paths_files.is_empty()
-        || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_properties.is_empty()
-        || push_args.upsert_instances_only
+        || push_args.sends_parts_of_stores()
     {
         return Ok(false);
     }
@@ -143,11 +141,7 @@ fn named_push(
     services: &[String],
     (push_args, sent_again): (&PushEditorChangesArgs, bool),
 ) -> Result<NamedPush> {
-    if services.is_empty()
-        || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_properties.is_empty()
-        || push_args.upsert_instances_only
-    {
+    if services.is_empty() || push_args.sends_parts_of_stores() {
         return Ok(NamedPush::Part);
     }
     let all_services = sync_services();
@@ -3449,15 +3443,15 @@ pub(crate) fn push_targeted(
     bridge: &BridgeServer,
     mut args: PushEditorChangesArgs,
 ) -> Result<Map<String, Value>> {
-    let mut holders = Vec::new();
+    let mut holders = BTreeSet::new();
     loop {
         let lacks = match push_named(context, bridge, args.clone()) {
             Err(error) => error.downcast::<crate::editor::sync::StudioLacks>()?,
             Ok(mut summary) => {
                 if !holders.is_empty() {
                     let note = format!(
-                        "Studio did not have {}, which holds what was named, so that is part of this push.",
-                        super::conflict::named_paths(&holders)
+                        "This push also sends what holds the named files, as Studio did not have it: {}.",
+                        super::conflict::named_paths(&Vec::from_iter(holders))
                     );
                     super::add_note(&mut summary, note);
                 }
@@ -3492,9 +3486,7 @@ fn push_named(
         .collect::<Vec<_>>();
     let stamped = stamps(root, &paths)?;
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
-    let sends_part_of_a_store = !args.target_settings_ids.is_empty()
-        || !args.target_properties.is_empty()
-        || args.upsert_instances_only
+    let sends_part_of_a_store = args.sends_parts_of_stores()
         || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
     let partly_sent = paths
         .iter()
@@ -3556,11 +3548,22 @@ fn push_named(
         }
     }
     if !push_applied_nothing(&summary) {
-        let source = Path::new(&context.source);
+        let none = Default::default();
+        let (stores, parts) = match &settled {
+            Some(settled) if edit.is_none() && edited.is_empty() => (&*partly_sent, &settled.parts),
+            _ => (&[][..], &none),
+        };
+        let created = summary.get("instanceCreated").and_then(Value::as_f64);
+        let is_new = created == Some(parts.instances.len() as f64);
         let edit = edit.as_ref().map(|edit| edit.entry.as_str());
-        if let Some(id) = history::keep_pushed(root, source, edit, &replaced.lock_recover())? {
-            summary.insert("historyId".into(), json!(id));
-        }
+        let mut replaced = replaced.lock_recover();
+        let sent = (stores, parts, (is_new, &*found.lock_recover()));
+        keep_named_push(
+            context,
+            &synced,
+            (edit, sent),
+            (&mut replaced, &mut summary),
+        )?;
     }
     let took = took_the_push(&summary);
     let verified = services_verified_by(&summary).map(str::to_lowercase);
@@ -3619,6 +3622,68 @@ fn push_named(
         }
     }
     Ok(summary)
+}
+
+/// The history entry of a push of named files: `replaced` has what it wrote
+/// over. Of the stores that it sent `parts` of, all new to Studio or not, it
+/// takes those parts back, to the values `found` in Studio.
+pub(super) fn keep_named_push(
+    context: &BoundContext,
+    synced: &SyncedFiles,
+    (edit, (stores, parts, (is_new, found))): (
+        Option<&str>,
+        (
+            &[PathBuf],
+            &crate::editor::types::SentParts,
+            (bool, &crate::editor::types::FoundValues),
+        ),
+    ),
+    (replaced, summary): (
+        &mut crate::editor::types::ReplacedFiles,
+        &mut Map<String, Value>,
+    ),
+) -> Result<()> {
+    let root = Path::new(&context.root);
+    let (mut own, mut places) = (Vec::new(), Vec::new());
+    for store in stores {
+        let (at, last) = (root.join(store), synced.kept(store));
+        if last.is_none() && !is_new {
+            continue;
+        }
+        let held = match replaced.remove(&at) {
+            Some(held) => held,
+            None => crate::system::files::read_file_if_present(&at)?,
+        };
+        let Some(held) = held else {
+            replaced.insert(at, None);
+            continue;
+        };
+        let (before, lacked) = common_state::before_sent_parts(store, (&held, last), parts)?;
+        let mut of_store = common_state::own_values_found(synced, store, &before, found)?;
+        of_store.lacked = lacked;
+        places.extend(common_state::places_of(&before, &of_store)?);
+        own.push((store, of_store));
+        replaced.insert(at, Some(before));
+    }
+    let id = history::keep_pushed(root, Path::new(&context.source), edit, replaced)?;
+    let Some(id) = id else {
+        return Ok(());
+    };
+    for (store, own) in own
+        .into_iter()
+        .filter(|(_, own)| *own != Default::default())
+    {
+        history::SyncHistory::note_own(root, &id, store, own)?;
+    }
+    summary.insert("historyId".into(), json!(id));
+    if !places.is_empty() {
+        let note = format!(
+            "Studio had changed {} itself; this push replaced that, and its undo brings it back.",
+            super::conflict::named_paths(&places)
+        );
+        super::add_note(summary, note);
+    }
+    Ok(())
 }
 
 /// Whether the files at `paths` hold what a push `sent`, which had these

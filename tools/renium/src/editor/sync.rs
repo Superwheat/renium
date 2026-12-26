@@ -793,6 +793,44 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn a_window_sent_alone_is_told_from_one_sent_with_all_below_it() {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("sent-in-part");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let store = root.join("instances/StarterGui.renium");
+        settings_document(vec![
+            settings_instance("root", "StarterGui", "StarterGui", None),
+            settings_instance("shop", "Shop", "ScreenGui", Some(0)),
+            settings_instance("frame", "Frame", "Frame", Some(1)),
+            settings_instance("other", "Other", "ScreenGui", Some(0)),
+        ])
+        .write_file(&store)
+        .unwrap();
+        for (ids, in_part) in [
+            (&["shop"][..], true),
+            (&["shop", "frame"], false),
+            (&["frame"], false),
+        ] {
+            let mut args = PushEditorChangesArgs::new(
+                ProjectSourceArgs {
+                    project_root: root.clone(),
+                    src_root: root.join("src"),
+                },
+                BridgeConnectionArgs::local(0.1),
+            );
+            args.changed_paths = vec![store.clone()];
+            args.target_settings_ids = ids.iter().map(ToString::to_string).collect();
+            args.exact_target_ids = true;
+            args.told = Some(std::sync::mpsc::channel().0);
+            let (changes, _) = collect_project_editor_changes(&args).unwrap();
+            assert_eq!(!changes.partly_sent.is_empty(), in_part, "{ids:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
@@ -1070,6 +1108,24 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Has Studio tell with the `targets` what it holds where `changes` give values.
+fn ask_for_values(targets: &mut [Value], changes: &EditorChangeSet) {
+    let rows = (changes.property_changes.iter())
+        .filter_map(|change| Some((change.settings_id.as_deref()?, change)));
+    let rows = rows.collect::<HashMap<_, _>>();
+    for target in targets.iter_mut() {
+        let row = target["settingsId"].as_str().and_then(|id| rows.get(id));
+        if let Some(row) = row.filter(|_| target["kind"] == "property") {
+            let attributes = row.attributes.keys().chain(&row.deleted_attributes);
+            let all = row.attributes_complete.then(|| "@".to_string());
+            let names = (row.properties.keys().chain(&row.reset_properties).cloned())
+                .chain(attributes.map(|name| format!("@{name}")))
+                .chain(all);
+            target["held"] = json!(names.collect::<Vec<_>>());
+        }
+    }
+}
+
 /// The packages that the `targets` of the push `args` are in. The places that
 /// Studio lacks go to `missing`; what holds what is sent has to be there.
 fn owners_of_targets(
@@ -1080,6 +1136,9 @@ fn owners_of_targets(
     bridge: &BridgeServer,
 ) -> Result<Vec<EditorPackageTarget>> {
     let own = targets.len();
+    if args.sent_edit.is_none() && args.sends_parts_of_stores() {
+        ask_for_values(&mut targets, changes);
+    }
     let edits = sends_an_edit(args);
     let names_files = !edits
         && args.told.is_some()
@@ -1096,6 +1155,11 @@ fn owners_of_targets(
     }
     let timeout = Some(Duration::from_secs(20));
     let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+    for held in found.held {
+        if let Some(id) = targets[held.number - 1]["settingsId"].as_str() {
+            held.tell(id, args);
+        }
+    }
     let mut lacking = Vec::new();
     let mut above = HashSet::new();
     for number in found.missing {
@@ -2991,12 +3055,16 @@ pub(crate) struct StudioLacks {
     /// and scripts that a store has.
     pub(crate) ids: Vec<String>,
     /// The places of those that hold what is sent.
-    pub(crate) holders: Vec<String>,
+    pub(crate) holders: BTreeSet<String>,
 }
 
 impl std::fmt::Display for StudioLacks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Studio lacks {}", self.holders.join(", "))
+        write!(
+            f,
+            "Studio lacks {}",
+            Vec::from_iter(self.holders.iter().map(String::as_str)).join(", ")
+        )
     }
 }
 impl std::error::Error for StudioLacks {}
@@ -3034,7 +3102,7 @@ impl StudioLacks {
             let mut ids = Vec::new();
             for row in rows.iter().filter(is_new) {
                 ids.push(row.settings_id.clone());
-                lacks.holders.push(row.path_segments.join("."));
+                lacks.holders.insert(row.path_segments.join("."));
                 if is_lua_source_class(&row.class_name) {
                     scripts.extend(row.path_segments.last().map(|name| sanitize_name(name)));
                 }
@@ -9699,6 +9767,9 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             }
         }
     }
+    if args.told.is_some() {
+        changes.partly_sent = services_sent_in_part(&changes, &documents);
+    }
     let read = documents
         .into_iter()
         .filter_map(|(service, document)| Some((service, document?)));
@@ -9718,6 +9789,30 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         }
     });
     Ok(changes)
+}
+
+/// `partly_sent` of `changes` that come from these `documents`.
+fn services_sent_in_part(
+    changes: &EditorChangeSet,
+    documents: &HashMap<String, Option<Arc<SettingsBytecode>>>,
+) -> HashSet<String> {
+    let mut sent = HashMap::<_, HashSet<&str>>::new();
+    let upserts = changes.instance_changes.iter();
+    for change in upserts.filter(|change| change.mode == "upsertInstances") {
+        let rows = change.instances.iter().filter(|row| !row.anchor_only);
+        let ids = rows.map(|row| row.settings_id.as_str());
+        sent.entry(&change.service).or_default().extend(ids);
+    }
+    let in_part = sent.into_iter().filter(|(service, sent)| {
+        let rows = documents.get(*service).and_then(Option::as_ref);
+        let rows = rows.map_or(&[][..], |document| &document.instances);
+        !sent.is_empty()
+            && rows.par_iter().any(|row| {
+                let above = row.parent_index.map(|above| &*rows[above].settings_id);
+                above.is_some_and(|above| sent.contains(above)) && !sent.contains(&*row.settings_id)
+            })
+    });
+    in_part.map(|(service, _)| service.clone()).collect()
 }
 
 /// A targeted id names one instance. A script keeps that meaning (its child
@@ -11608,7 +11703,15 @@ mod saved_field_review_tests {
                                 row
                             })
                             .collect::<Vec<_>>();
-                        json!({"ok":true,"protectedWrites":refused})
+                        let mut counts = Map::new();
+                        for change in (request["params"]["instanceChanges"].as_array())
+                            .into_iter()
+                            .flatten()
+                        {
+                            let count = change["instances"].as_array().map_or(0, Vec::len);
+                            counts.insert(change["service"].as_str().unwrap().into(), json!(count));
+                        }
+                        json!({"ok":true,"protectedWrites":refused,"instancesVerified":counts})
                     }
                     "applyEditorChanges" if request["params"]["verifyOnly"] == true => {
                         let count: usize = request["params"]["propertyChanges"]
@@ -12408,6 +12511,45 @@ mod saved_field_review_tests {
     #[test]
     fn opted_in_push_counts_successful_individual_writes_and_keeps_both_batch_proofs() {
         push_individual_fields(false);
+    }
+
+    #[test]
+    fn instances_sent_one_by_one_are_proved_by_their_count() {
+        let service = "ReplicatedStorage".to_string();
+        for (mode, is_proved) in [
+            ("upsertInstances", true),
+            ("replaceInstances", true),
+            ("deleteInstances", true),
+            ("reconcileService", false),
+        ] {
+            let instance = EditorInstanceDescriptor {
+                class_name: "Folder".into(),
+                path_segments: vec![service.clone(), "Kit".into()],
+                path_ordinals: vec![1, 1],
+                ..Default::default()
+            };
+            let changes = EditorChangeSet {
+                instance_changes: vec![EditorInstanceChange {
+                    mode: mode.into(),
+                    service: service.clone(),
+                    allow_deletes: false,
+                    instances: vec![instance],
+                    preserve_instances: Vec::new(),
+                }],
+                ..Default::default()
+            };
+            let (bridge, _, plugin) = reviewing_bridge("apply");
+            let batch = send_editor_change_batches(&bridge, &changes, None, Some("proof"));
+            let summary = batch.unwrap().summary;
+            let verified = summary.get("fieldVerifiedServices");
+            assert_eq!(
+                verified,
+                is_proved.then(|| json!([service])).as_ref(),
+                "{mode}"
+            );
+            drop(bridge);
+            plugin.join().unwrap();
+        }
     }
 
     #[test]

@@ -12,13 +12,16 @@ use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
 use crate::editor::paths::selected_editor_source_paths;
-use crate::editor::types::{EditedValues, FoundValues, ReplacedFiles, SentParts, StoreWrite};
+use crate::editor::types::{
+    EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
+};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
 use crate::settings::equivalence::{
-    is_engine_managed_attribute, reconciliation_property_values_equal, reconciliation_values_equal,
+    capture_may_omit, is_engine_managed_attribute, reconciliation_property_is_unknown_when_absent,
+    reconciliation_property_values_equal, reconciliation_values_equal,
 };
 use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
@@ -140,6 +143,21 @@ impl SentEdit {
         Ok((!stores.is_empty()).then_some((beside, stores)))
     }
 
+    /// The store at `path` as Studio held it before the edit where the files
+    /// have work in it that nobody sent.
+    pub(super) fn held_before(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let [own, _] = SyncHistory::own_values(root, &self.entry);
+        let last = files.kept(path);
+        let own = last.as_ref().zip(own.get(path));
+        let own = own.map(|(last, own)| with_values(last, &own.values));
+        Ok(own.transpose()?.or(last))
+    }
+
     /// The names of values that Studio may have held otherwise than the files
     /// before what the edit takes back.
     pub(crate) fn lost_own_values(&self, root: &Path) -> BTreeSet<String> {
@@ -155,7 +173,7 @@ impl SentEdit {
         files: &SyncedFiles,
         project: &ProjectSnapshot,
     ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-        let [_, own] = SyncHistory::own_values(root, &self.entry);
+        let [lacked, own] = SyncHistory::own_values(root, &self.entry);
         let mut settled = BTreeMap::new();
         let entry = SyncHistory::of_id(root, &self.entry)?;
         for (path, _) in entry.changed().filter(|(path, _)| is_store_path(path)) {
@@ -171,7 +189,26 @@ impl SentEdit {
             if last == before && synced.is_none() {
                 continue;
             }
-            let mut both = studio_store_after(&last, [&before, now])?;
+            let mut unsent = AHashSet::new();
+            let last = Store::of(last);
+            let mut as_in_studio = |own: &BTreeMap<PathBuf, OwnOfStore>, held: &[u8]| {
+                let held = Store::beside(held.to_vec(), std::slice::from_ref(&last));
+                let lacked = own.get(path).map(|own| &own.lacked);
+                let Some(lacked) = lacked.filter(|lacked| !lacked.is_empty()) else {
+                    return Ok(held);
+                };
+                let left = Arc::clone(&held).without(&lacked.iter().cloned().collect())?;
+                let mut below = gone_between(held.rows()?, left.rows()?);
+                below.retain(|id| !lacked.contains(id));
+                let synced = &last.rows()?.at;
+                if below.iter().any(|id| synced.contains_key(id)) {
+                    return Ok(held);
+                }
+                unsent.extend(below);
+                anyhow::Ok(left)
+            };
+            let sides = [as_in_studio(&lacked, &before)?, as_in_studio(&own, now)?];
+            let mut both = store_after(&last, sides.each_ref(), &unsent)?;
             if let Some(synced) = synced {
                 both = with_values(&both, synced)?;
             }
@@ -311,6 +348,62 @@ pub(super) fn own_values(
         }
     }
     Ok(own)
+}
+
+/// `own_values` of all that a push of a part of the store `found`.
+pub(super) fn own_values_found(
+    files: &SyncedFiles,
+    path: &Path,
+    before: &[u8],
+    found: &FoundValues,
+) -> Result<OwnOfStore> {
+    let mut sent = BTreeMap::<_, EditedValues>::new();
+    for (id, name) in found.values.keys() {
+        let edited = sent.entry(id.clone()).or_default();
+        edited.names.insert(name.clone());
+    }
+    let database = rbx_reflection_database::get()?;
+    let ids = sent.keys().cloned().collect::<Vec<_>>();
+    for (id, row) in Store::of(before.to_vec()).values_of(&ids)? {
+        let edited = sent.entry(id).or_default();
+        for name in row.properties.keys() {
+            let logical = rbx_logical_property_name(database, &row.class_name, name);
+            if logical.is_some_and(|logical| logical != name && edited.names.remove(logical)) {
+                edited.names.insert(name.clone());
+            }
+        }
+        (edited.names).retain(|name| !capture_may_omit(&row.class_name, name));
+    }
+    for (id, edited) in &mut sent {
+        edited.ids.push(id.clone());
+    }
+    let sent = Vec::from_iter(sent.into_values());
+    own_values(files, path, before, (&sent, found))
+}
+
+/// The places in `store` of the values that `own` has otherwise than that says.
+pub(super) fn places_of(store: &[u8], own: &OwnOfStore) -> Result<Vec<String>> {
+    let store = Store::of(store.to_vec());
+    let rows = store.rows()?;
+    let values = store.values_of(own.values.keys().map(|(id, _)| id))?;
+    let database = rbx_reflection_database::get().ok();
+    let is_said = |(id, name): &&(String, String)| {
+        values.get(id).is_some_and(|row| {
+            let class = &row.class_name;
+            value_of(row, name).is_some()
+                || name.starts_with('@')
+                || !reconciliation_property_is_unknown_when_absent(database, class, name)
+        })
+    };
+    let place = |(id, name): &(String, String)| {
+        let above = std::iter::successors(Some(id), |id| rows.parent(id));
+        let names = above.filter_map(|id| rows.get(id).map(|row| row.name.as_str()));
+        let mut names = names.collect::<Vec<_>>();
+        names.reverse();
+        names.push(name);
+        names.join(".")
+    };
+    Ok(own.values.keys().filter(is_said).map(place).collect())
 }
 
 fn values_equal(class: &str, name: &str, one: Option<&Value>, other: Option<&Value>) -> bool {
@@ -780,6 +873,39 @@ pub(super) fn settle_beside_work(
     Ok(())
 }
 
+/// The store `held` from before a push sent `parts` of it: with those as they
+/// were at the last sync, which had the store at `path` as `synced`. Studio had
+/// none of them where there was no such store. What holds an instance that
+/// nobody sent stays, and is given by its id where Studio lacked that.
+pub(super) fn before_sent_parts(
+    path: &Path,
+    (held, synced): (&[u8], Option<Vec<u8>>),
+    parts: &SentParts,
+) -> Result<(Vec<u8>, BTreeSet<String>)> {
+    let held = Store::of(held.to_vec());
+    let sent = sent_rows(parts, path, &held)?;
+    let was = match synced {
+        Some(synced) => Store::beside(synced, std::slice::from_ref(&held)),
+        None => Arc::clone(&held).without(&sent.keys().map(|id| (*id).clone()).collect())?,
+    };
+    let none = AHashSet::new();
+    let is = with_change(&was, [&held, &held], (Some(&sent), &none))?;
+    let [rows, was_rows, is_rows] = [held.rows()?, was.rows()?, is.rows()?];
+    let new = gone_between(is_rows, was_rows);
+    let (mut unsent, mut lacked) = (AHashSet::new(), BTreeSet::new());
+    let own = rows.at.keys().filter(|id| !is_rows.at.contains_key(*id));
+    for id in own.filter(|_| !new.is_empty()) {
+        unsent.insert(id.clone());
+        for above in std::iter::successors(rows.parent(id), |above| rows.parent(above)) {
+            if new.contains(above) && unsent.insert(above.clone()) {
+                lacked.insert(above.clone());
+            }
+        }
+    }
+    let before = with_change(&held, [&is, &was], (None, &unsent))?;
+    Ok((before.bytes.clone(), lacked))
+}
+
 /// The stores among `paths` with the folder of the scripts of each, the
 /// innermost first.
 pub(crate) fn script_folders<'a>(
@@ -1048,9 +1174,55 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 /// `now` of that, in the order Studio has then.
 pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u8>> {
     let [was, now] = &store_sides(sides);
-    let before = Store::beside(held.to_vec(), std::slice::from_ref(was));
-    let after = with_change(&before, [was, now], (None, &AHashSet::new()))?;
-    let ordered = studio_order::stood_behind([held, &after.bytes])?;
+    let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
+    store_after(&held, [was, now], &AHashSet::new())
+}
+
+/// What both sides hold of a store once Studio took of its change from `last` to
+/// `now` what `args` ask for: the values they name, or all but the instances
+/// that went.
+pub(super) fn part_of_change(
+    [last, now]: [&SnapshotEntry; 2],
+    args: &PushEditorChangesArgs,
+) -> Result<Vec<u8>> {
+    let (SnapshotEntry::File(held), SnapshotEntry::File(edited)) = (last, now) else {
+        bail!("a store is a file");
+    };
+    let named = EditorPropertyFilter::from_args(args)?.property_names;
+    if named.is_empty() {
+        let sides = store_sides([held, edited]);
+        let gone = gone_between(sides[0].rows()?, sides[1].rows()?);
+        return store_after(&sides[0], sides.each_ref(), &gone);
+    }
+    let database = rbx_reflection_database::get()?;
+    let [was, is] = instances_apart(Some(last), now)?;
+    let was = was.iter().map(|(row, _)| (row.settings_id.as_str(), row));
+    let was = was.collect::<HashMap<_, _>>();
+    let mut values = BTreeMap::new();
+    for (row, _) in &is {
+        let Some(was) = was.get(row.settings_id.as_str()) else {
+            continue;
+        };
+        for name in row.properties.keys().chain(was.properties.keys()) {
+            let logical = rbx_logical_property_name(database, &row.class_name, name);
+            let is_named = |name: &str| named.contains(&name.to_ascii_lowercase());
+            if is_named(name) || logical.is_some_and(is_named) {
+                let value = row.properties.get(name).cloned();
+                values.insert((row.settings_id.clone(), name.clone()), value);
+            }
+        }
+    }
+    with_values(held, &values)
+}
+
+/// `studio_store_after` without the instances `unsent`.
+fn store_after(
+    held: &Arc<Store>,
+    sides: [&Arc<Store>; 2],
+    unsent: &AHashSet<String>,
+) -> Result<Vec<u8>> {
+    let after = with_change(held, sides, (None, unsent))?;
+    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes])?;
     Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 
