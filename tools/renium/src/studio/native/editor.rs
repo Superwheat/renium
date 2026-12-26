@@ -3796,7 +3796,7 @@ fn editor_binary_export_parts_once<'a>(
                                     conditional_ref_schema.contains_key(class_name)
                                 });
                             let (reference_sender, reference_receiver) = mpsc::sync_channel(1);
-                            let overlay_task = reference_scope.spawn(move || {
+                            let overlay_task = reference_scope.spawn(for_request(move || {
                                 if let Some(receiver) =
                                     overlay_receivers.get(group.service.as_str())
                                 {
@@ -3807,7 +3807,7 @@ fn editor_binary_export_parts_once<'a>(
                                 } else {
                                     fetch_overlay(group)
                                 }
-                            });
+                            }));
                             let native = (|| -> Result<NativeServiceFetch> {
                                 let (native, one_chunk) = if native_capture {
                                     #[cfg(not(target_os = "macos"))]
