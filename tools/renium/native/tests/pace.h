@@ -117,6 +117,25 @@ void TellsMeasuringFromRequests() {
     for (const char* host : {"apis.roblox.com", "assetdelivery.roblox.com", "example.com"}) CHECK(!OnlyMeasures(start + host));
 }
 
+void HoldsWhileItConnects() {
+    const auto holds = [] { return AwaitsAnswer(*shared, Now(), second); };
+    const auto connection = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    for (const std::uint32_t address : {0x7f000001u, 0xc0000201u}) {
+        peer.sin_addr.s_addr = htonl(address);
+        NoteConnects(connection, 9, reinterpret_cast<const sockaddr*>(&peer));
+        CHECK(holds() == (address != 0x7f000001));
+    }
+    Closed(9);
+    CHECK(!holds());
+    for (const char* host : {"apis.roblox.com", "ecsv2.roblox.com"}) {
+        const Search search(host, 9);
+        CHECK(holds() == (host[0] == 'a'));
+    }
+    CHECK(!holds());
+}
+
 // How a program on this system reads its clock and the date, asks the helper
 // and waits. The first of `waits` paces the frames.
 struct System {
@@ -176,5 +195,6 @@ void TestThePace(const System& system) {
     AnotherTestGoesOnFromTheDateOfTheLast();
     TellsMeasuringFromRequests();
     MovesTheClocksOfAProcess(system);
+    HoldsWhileItConnects();
 }
 }

@@ -14,6 +14,7 @@
 #include <mach/clock.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <string>
@@ -57,6 +58,8 @@ decltype(&pthread_cond_timedwait_relative_np) realRelativeWait;
 void (*realTimedWait)(std::condition_variable*, std::unique_lock<std::mutex>*, RealTime);
 decltype(&nanosleep) realSleep;
 void (*realSleepFor)(const std::chrono::nanoseconds*);
+decltype(&getaddrinfo) realSearch;
+decltype(&connect) realConnect;
 decltype(&send) realSend;
 decltype(&recv) realReceive;
 decltype(&close) realClose;
@@ -228,6 +231,18 @@ kern_return_t OnHostClock(clock_serv_t clock, mach_timespec_t* time) {
 
 std::uint64_t Connection(int socket) { return static_cast<std::uint64_t>(getpid()) << 32 | static_cast<std::uint32_t>(socket); }
 
+int OnSearch(const char* host, const char* service, const addrinfo* hints, addrinfo** found) {
+    const Search search(host, static_cast<std::uint64_t>(getpid()) << 32 | pthread_mach_thread_np(pthread_self()));
+    return realSearch(host, service, hints, found);
+}
+
+int OnConnect(int socket, const sockaddr* peer, socklen_t size) {
+    const int error = errno;
+    NoteConnects(socket, Connection(socket), peer);
+    errno = error;
+    return realConnect(socket, peer, size);
+}
+
 ssize_t OnSend(int socket, const void* data, std::size_t size, int flags) {
     const int error = errno;
     NoteSent(socket, Connection(socket), data, size);
@@ -330,6 +345,8 @@ std::vector<Hook> Hooks() {
         Replaces("__ZNSt3__16chrono12system_clock3nowEv", &OnSystem, &realSystem),
         Replaces("_gettimeofday", &OnTimeOfDay, &realTimeOfDay),
         Replaces("_time", &OnTime, &realTime),
+        Replaces("_getaddrinfo", &OnSearch, &realSearch),
+        Replaces("_connect", &OnConnect, &realConnect),
         Replaces("_send", &OnSend, &realSend),
         Replaces("_recv", &OnReceive, &realReceive),
         Replaces("_close", &OnClose, &realClose),

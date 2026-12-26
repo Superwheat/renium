@@ -14,6 +14,7 @@ end
 -- A test with one session, the server when it has `scripts`.
 local function world(helper: boolean, players: number, scripts)
 	local self = { real = 100, skipped = 0, skipping = false, asked = {}, queue = 0, sounds = {} }
+	local learning, reads = false, 0
 	local ready, sleeping, frames = {}, {}, {}
 	local added
 
@@ -99,6 +100,7 @@ local function world(helper: boolean, players: number, scripts)
 		local argument = rest % KIND // ARGUMENT
 		table.insert(self.asked, kind)
 		assert(kind == 0 or rest % ARGUMENT > 0, "a session tells who it is")
+		learning = if kind == 4 then true elseif kind == 5 then false else learning
 		if kind == 1 or kind == 3 then
 			wanted, seen = argument, kind == 3
 			facts = argument // 4 % 4
@@ -118,6 +120,12 @@ local function world(helper: boolean, players: number, scripts)
 				added = handler
 			end },
 		},
+		workspace = { GetServerTimeNow = function()
+			reads += 1
+			assert(learning, "the time of the server is read to show where it comes from")
+			self.taught = self.taught or reads > 2
+			return reads
+		end },
 		task = fake,
 		os = { clock = clock, date = date, time = function()
 			return 0
@@ -128,6 +136,9 @@ local function world(helper: boolean, players: number, scripts)
 	} })()
 	self.task = fake
 	self.clock = clock
+	self.joins = function()
+		self.taught = false
+	end
 
 	-- Frames of the game until `seconds` of it have passed, and how long they
 	-- took outside of it.
@@ -181,12 +192,14 @@ do
 	local pace = test.Pace.create()
 	assert(test.run(1) > 0.98, "a test that nobody waits for takes its time")
 	equal(test.skipped, 0, "what is left out before a command")
+	test.joins()
 
 	local answer = test.command(pace, 3, 1, nil, "three")
 	local took = test.run(3.2)
 	assert(took < 0.45, `3 seconds of waiting took {took}`)
 	equal(table.concat({ answer.values.n, answer.values[2], answer.values[4] }, " "), "4 1 three", "what the command returns")
 	assert(test.skipped > 2.7, `only {test.skipped} seconds were left out`)
+	assert(test.taught, "a client shows the time of its server again once it has joined")
 	assert(math.abs(test.Pace.unixMillis() - 1000000 - test.real * 1000) <= 1, "the date outside of the test")
 	assert(test.run(1) > 0.98, "after the command the test takes its time again")
 
@@ -260,6 +273,16 @@ for _, case in {
 	shot:set("Playing", false)
 	test.command(pace, 1)
 	assert(test.run(1) < 0.2, "a sound that has ended holds nothing")
+end
+
+do
+	local test = world(true, 1, {})
+	local pace = test.Pace.create()
+	test.run(0.5)
+	pace.follow("shot:Play() shot.Ended:Wait()")
+	test.sound({ Playing = true, Looped = false, TimeLength = 2 })
+	test.command(pace, 1)
+	assert(test.run(1) > 0.98, "a sound that a chunk waits for")
 end
 
 for _, case in { { helper = false, players = 1 }, { helper = true, players = 2 } } do

@@ -4843,6 +4843,7 @@ function BridgePluginRuntime.start(context)
 	local walker = requireChildModule("BridgeWalk").create({
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
+		pathOf = RuntimeApi.pathOf,
 	})
 	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
 	Config.bridgeMethodHandlers.planCourse = walker.planCourse
@@ -4899,7 +4900,16 @@ function BridgePluginRuntime.start(context)
 		local moved = if Config.startedInPlayMode then nil
 			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
 		local function run()
+			-- What counts frames is to count those that Studio really draws.
+			local timed = if pace and p.realSeconds then pace.keepReal() else nil
+			if pace then
+				pace.follow(tostring(p.code))
+			end
 			local ok, result = pcall(RuntimeApi.executeLuau, p)
+			if timed then
+				pace.keepReal(p.realSeconds)
+				timed()
+			end
 			if moved ~= nil and Config.studioChanges.noteItem ~= nil then
 				moved(Config.studioChanges.noteItem)
 			end

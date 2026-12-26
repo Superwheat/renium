@@ -18,6 +18,7 @@ local SHORT_SOUND_SECONDS = 10
 local READING_SECONDS = 0.004
 local LOOK_SECONDS = 0.25
 local LOADING_SECONDS = 0.5
+local SERVER_TIME_READS = 100
 local CHECKED_FRAMES = 60
 local TOLERANCE = 0.1
 
@@ -38,8 +39,38 @@ function BridgePace.unixMillis(): number
 	return DateTime.now().UnixTimestampMillis - BridgePace.aheadMs()
 end
 
--- What the scripts of the game wait for or read of a sound. Only the server of
--- a test has their text.
+-- Shows the helper through which functions the game reads the date.
+local function learn(id: number)
+	ask(LEARN, 0, id)
+	local _ = { os.time(), os.date("!%S"), DateTime.now() }
+	-- It takes the date only when its last answer is a microsecond old.
+	local first = workspace:GetServerTimeNow()
+	for _ = 1, SERVER_TIME_READS do
+		if workspace:GetServerTimeNow() > first then
+			break
+		end
+	end
+	ask(LEARN_END, 0, id)
+end
+
+-- What `source` waits for or reads of a sound.
+local function soundsIn(source: string): number
+	local facts = 0
+	for _, pattern in ENDS do
+		if string.find(source, pattern) then
+			facts = bit32.bor(facts, FOLLOWS_ENDS)
+		end
+	end
+	for after in string.gmatch(source, "%.TimePosition%s*(=?=?)") do
+		if after ~= "=" then
+			facts = bit32.bor(facts, FOLLOWS_POSITIONS)
+		end
+	end
+	return facts
+end
+
+-- The same of all scripts of the game. Only the server of a test has their
+-- text.
 local function soundsFollowed(): number
 	local facts, sliceStarted = 0, os.clock()
 	for _, script in game:QueryDescendants("LuaSourceContainer") do
@@ -47,16 +78,7 @@ local function soundsFollowed(): number
 			return script.Source
 		end)
 		if readable then
-			for _, pattern in ENDS do
-				if string.find(source, pattern) then
-					facts = bit32.bor(facts, FOLLOWS_ENDS)
-				end
-			end
-			for after in string.gmatch(source, "%.TimePosition%s*(=?=?)") do
-				if after ~= "=" then
-					facts = bit32.bor(facts, FOLLOWS_POSITIONS)
-				end
-			end
+			facts = bit32.bor(facts, soundsIn(source))
 		end
 		if os.clock() - sliceStarted > READING_SECONDS then
 			task.wait()
@@ -150,6 +172,10 @@ function BridgePace.create()
 			frames, counted, began = 0, 0, os.clock()
 			return
 		end
+		-- A client has the time of its server only some time after it joined.
+		if frames == 0 then
+			learn(id)
+		end
 		frames += 1
 		counted += delta
 		if frames == CHECKED_FRAMES then
@@ -185,6 +211,12 @@ function BridgePace.create()
 		return table.unpack(results, 2, results.n)
 	end
 
+	-- Has the sounds that a chunk follows play in real time as well.
+	function pace.follow(source: string)
+		facts = bit32.bor(facts, soundsIn(source))
+		tell()
+	end
+
 	-- Keeps the test at real time until the returned function is called, or for
 	-- `seconds` at the longest.
 	function pace.keepReal(seconds: number?)
@@ -211,12 +243,10 @@ function BridgePace.create()
 				task.wait(LOOK_SECONDS)
 			end
 		until state
-		ask(LEARN, 0, id)
-		local _ = { os.time(), os.date("!%S"), DateTime.now() }
-		ask(LEARN_END, 0, id)
+		learn(id)
 		if not factsKnown then
 			task.spawn(function()
-				facts = soundsFollowed()
+				facts = bit32.bor(facts, soundsFollowed())
 				factsKnown = true
 			end)
 		end

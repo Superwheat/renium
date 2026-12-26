@@ -30,11 +30,14 @@ DWORD (WINAPI* realTimeGetTime)();
 decltype(&GetSystemTimeAsFileTime) realFileTime;
 decltype(&WaitOnAddress) realWait;
 decltype(&Sleep) realSleep;
+decltype(&getaddrinfo) realSearch;
+decltype(&connect) realConnect;
 decltype(&send) realSend;
 decltype(&recv) realReceive;
 decltype(&closesocket) realClose;
 std::int64_t (__cdecl* realPerformance)();
 std::int64_t (__cdecl* realTime)(std::int64_t*);
+std::int64_t (__cdecl* realSystem)();
 int (__cdecl* realDate)(std::tm*, const std::int64_t*);
 
 std::int64_t Now() {
@@ -94,11 +97,15 @@ __declspec(noinline) std::int64_t WallAhead(DWORD callers) {
     return CaptureStackBackTrace(2, callers, caller.frames, nullptr) == callers ? WallAhead(caller) : 0;
 }
 
+std::int64_t FileTicks(std::int64_t ahead) { return ahead * 10'000 / (second / 1000); }
+
 std::uint64_t FileTime(std::int64_t ahead) {
     FILETIME time;
     realFileTime(&time);
-    return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32 | time.dwLowDateTime) + ahead * 10'000 / (second / 1000);
+    return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32 | time.dwLowDateTime) + FileTicks(ahead);
 }
+
+std::int64_t __cdecl OnSystem() { return realSystem() + FileTicks(WallAhead(kDateCallers)); }
 
 void WINAPI OnFileTime(LPFILETIME time) {
     const auto now = FileTime(WallAhead(kDateCallers));
@@ -114,6 +121,16 @@ std::int64_t __cdecl OnTime(std::int64_t* out) {
 }
 
 std::uint64_t Connection(SOCKET socket) { return static_cast<std::uint64_t>(GetCurrentProcessId()) << 32 | static_cast<std::uint32_t>(socket); }
+
+int WSAAPI OnSearch(PCSTR host, PCSTR service, const ADDRINFOA* hints, PADDRINFOA* found) {
+    const Search search(host, static_cast<std::uint64_t>(GetCurrentProcessId()) << 32 | GetCurrentThreadId());
+    return realSearch(host, service, hints, found);
+}
+
+int WSAAPI OnConnect(SOCKET socket, const sockaddr* peer, int size) {
+    NoteConnects(socket, Connection(socket), peer);
+    return realConnect(socket, peer, size);
+}
 
 int WSAAPI OnSend(SOCKET socket, const char* data, int size, int flags) {
     const auto error = WSAGetLastError();
@@ -207,6 +224,7 @@ Hook hooks[] = {
     Replaces("_gmtime64_s", &OnDate, &realDate, true),
     Replaces("_time64", &OnTime, &realTime, true),
     Replaces("GetSystemTimeAsFileTime", &OnFileTime, &realFileTime, true),
+    Replaces("_Xtime_get_ticks", &OnSystem, &realSystem),
     Replaces("_Query_perf_counter", &OnPerformance, &realPerformance),
     Replaces("GetTickCount", &OnTicks, &realTicks),
     Replaces("GetTickCount64", &OnTicks64, &realTicks64),
@@ -214,6 +232,8 @@ Hook hooks[] = {
     Replaces("Sleep", &OnSleep, &realSleep),
 };
 Hook sockets[] = {
+    Replaces("getaddrinfo", &OnSearch, &realSearch),
+    Replaces("connect", &OnConnect, &realConnect),
     Replaces("send", &OnSend, &realSend),
     Replaces("recv", &OnReceive, &realReceive),
     Replaces("closesocket", &OnClose, &realClose),

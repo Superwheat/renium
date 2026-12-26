@@ -68,14 +68,15 @@ std::int64_t Left(std::int64_t end) { return std::max<std::int64_t>(0, end - Now
 
 // The date moves for the game alone. What Studio itself signs and stores goes
 // by the real one, so calls from Luau are told by the functions they come
-// through, of which `os.time` has one of its own and `DateTime.now` the second.
+// through, of which `os.time` has one of its own and `DateTime.now` and
+// `GetServerTimeNow` the second.
 constexpr std::uint32_t kTimeCallers = 1, kDateCallers = 2;
 struct Caller {
     void* frames[2];
     bool operator==(const Caller&) const = default;
 };
 std::mutex learning;
-Caller learned[8];
+Caller learned[16];
 std::atomic<std::uint32_t> learnedCount{0};
 thread_local bool learns = false;
 
@@ -95,20 +96,26 @@ std::int64_t WallAhead(const Caller& caller) {
     return 0;
 }
 
-// A request to somewhere else takes its real time, so the game gets no less of
-// it, and so does one to this machine for as long as those usually take.
+// A request to somewhere else takes its real time, from the search for its host
+// on, so the game gets no less of it, and so does one to this machine for as
+// long as those usually take.
+template <typename Socket>
+bool IsOutside(Socket socket, const sockaddr* peer) {
+    int kind = 0;
+    socklen_t kindSize = sizeof(kind);
+    if (!peer || getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&kind), &kindSize) || kind != SOCK_STREAM) return false;
+    const auto loops = [](const void* address) { return *static_cast<const unsigned char*>(address) == 127; };
+    if (peer->sa_family == AF_INET) return !loops(&reinterpret_cast<const sockaddr_in*>(peer)->sin_addr);
+    if (peer->sa_family != AF_INET6) return false;
+    const auto& address = reinterpret_cast<const sockaddr_in6*>(peer)->sin6_addr;
+    return !IN6_IS_ADDR_LOOPBACK(&address) && !(IN6_IS_ADDR_V4MAPPED(&address) && loops(address.s6_addr + 12));
+}
+
 template <typename Socket>
 bool IsOutside(Socket socket) {
     sockaddr_storage peer{};
-    int kind = 0;
-    socklen_t size = sizeof(peer), kindSize = sizeof(kind);
-    if (getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size)
-        || getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&kind), &kindSize) || kind != SOCK_STREAM) return false;
-    const auto loops = [](const void* address) { return *static_cast<const unsigned char*>(address) == 127; };
-    if (peer.ss_family == AF_INET) return !loops(&reinterpret_cast<const sockaddr_in&>(peer).sin_addr);
-    if (peer.ss_family != AF_INET6) return false;
-    const auto& address = reinterpret_cast<const sockaddr_in6&>(peer).sin6_addr;
-    return !IN6_IS_ADDR_LOOPBACK(&address) && !(IN6_IS_ADDR_V4MAPPED(&address) && loops(address.s6_addr + 12));
+    socklen_t size = sizeof(peer);
+    return !getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size) && IsOutside(socket, reinterpret_cast<sockaddr*>(&peer));
 }
 
 bool AsksOverHttp(const char* data, std::size_t size) {
@@ -119,11 +126,11 @@ bool AsksOverHttp(const char* data, std::size_t size) {
 // Studio measures the ways to its data centers and reports on itself over
 // connections of their own, whose first message names the host. No answer of
 // theirs reaches a game.
-bool OnlyMeasures(std::string_view first) {
-    return first.starts_with("\x16\x03")
-        && std::ranges::any_of(std::initializer_list<std::string_view>{"-128-116-", "lms-", "lms.", "roblox-poc.", "ecsv2.", "ephemeralcounters.", "client-telemetry.", "metrics."},
-            [&](std::string_view host) { return first.find(host) != first.npos; });
+bool NamesMeasuringHost(std::string_view text) {
+    return std::ranges::any_of(std::initializer_list<std::string_view>{"-128-116-", "lms-", "lms.", "roblox-poc.", "ecsv2.", "ephemeralcounters.", "client-telemetry.", "metrics."},
+        [&](std::string_view host) { return text.find(host) != text.npos; });
 }
+bool OnlyMeasures(std::string_view first) { return first.starts_with("\x16\x03") && NamesMeasuringHost(first); }
 std::atomic<std::uint64_t> measures[64];
 
 // Less than this is no request: it says that a connection is alive or ends.
@@ -133,12 +140,31 @@ template <typename Socket>
 void NoteSent(Socket socket, std::uint64_t connection, const void* data, std::size_t size) {
     if (size < kSmallestRequest || !data) return;
     if (std::ranges::any_of(measures, [&](const auto& place) { return place == connection; })) return;
-    if (OnlyMeasures({static_cast<const char*>(data), size}))
+    if (OnlyMeasures({static_cast<const char*>(data), size})) {
+        Answered(*shared, connection);
         for (auto& place : measures)
             if (std::uint64_t none = 0; place.compare_exchange_strong(none, connection)) return;
+    }
     if (IsOutside(socket)) Sent(*shared, connection, Now());
     else if (AsksOverHttp(static_cast<const char*>(data), size)) Sent(*shared, connection, Now() - kRequestSeconds * second + second / 4);
 }
+
+template <typename Socket>
+void NoteConnects(Socket socket, std::uint64_t connection, const sockaddr* peer) {
+    if (IsOutside(socket, peer)) Sent(*shared, connection, Now());
+}
+
+// A search for a host goes by its thread, which no socket has as its number.
+class Search {
+public:
+    Search(const char* host, std::uint64_t thread) : search_(thread | std::uint64_t{1} << 63) {
+        if (host && !NamesMeasuringHost(host)) Sent(*shared, search_, Now());
+    }
+    ~Search() { Answered(*shared, search_); }
+    Search(const Search&) = delete;
+private:
+    const std::uint64_t search_;
+};
 
 void Closed(std::uint64_t connection) {
     Answered(*shared, connection);

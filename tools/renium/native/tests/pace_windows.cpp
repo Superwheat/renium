@@ -1,10 +1,14 @@
 #include "../renium_pace_windows.cpp"
 #include "pace.h"
+#include <chrono>
 
 namespace {
-// Adding something keeps the two functions from becoming one.
-__declspec(noinline) std::int64_t GameTime() { return _time64(nullptr) + 1; }
-__declspec(noinline) std::int64_t StudioTime() { return _time64(nullptr) + 2; }
+std::int64_t Seconds() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+// Adding something keeps the functions from becoming one.
+__declspec(noinline) std::int64_t GameNow() { return Seconds() + 3; }
+__declspec(noinline) std::int64_t StudioNow() { return Seconds() + 4; }
+__declspec(noinline) std::int64_t GameTime() { return std::min<std::int64_t>(_time64(nullptr), GameNow() - 3) + 1; }
+__declspec(noinline) std::int64_t StudioTime() { return std::max<std::int64_t>(_time64(nullptr), StudioNow() - 4) + 2; }
 
 double Clock() {
     LARGE_INTEGER counter;
@@ -19,6 +23,8 @@ void WaitForAddress(double seconds) {
 }
 
 int main() {
+    WSADATA winsock;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &winsock) == 0);
     LONG coarse = 1;
     Parameters input{sizeof(Parameters), 0, 0, 0, reinterpret_cast<std::uint64_t>(&coarse), {}};
     swprintf_s(input.test, L"renium-pace-test-%lu", GetCurrentProcessId());
