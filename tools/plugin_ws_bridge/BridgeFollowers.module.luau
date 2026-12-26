@@ -11,14 +11,18 @@ export type Followers = {
 	beside: { [Instance]: { [string]: boolean } },
 }
 
--- By the name and class of a value, the one that its setter changes too.
+-- By the name and class of a value, the one that its setter changes too, or
+-- that it sets the bounds of.
 local BESIDE: { [string]: { [string]: string } } = {
 	AcousticSimulationEnabled = { AudioEmitter = "SimulationFidelity", AudioListener = "SimulationFidelity" },
 	BinType = { HopperBin = "TextureContent" },
 	LimitEnabled = { TorsionSpringConstraint = "LimitsEnabled" },
 	LimitsEnabled = { TorsionSpringConstraint = "LimitEnabled" },
+	MaxHealth = { Humanoid = "Health" },
+	MaxValue = { DoubleConstrainedValue = "Value", IntConstrainedValue = "Value" },
 	MeshContent = { SpecialMesh = "MeshType" },
 	MeshId = { SpecialMesh = "MeshType" },
+	MinValue = { DoubleConstrainedValue = "Value", IntConstrainedValue = "Value" },
 	OverlayTextureContent = { CharacterMesh = "OverlayTextureId" },
 	OverlayTextureId = { CharacterMesh = "OverlayTextureContent" },
 	PressedThreshold = { InputBinding = "ReleasedThreshold" },

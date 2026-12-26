@@ -2331,6 +2331,7 @@ fn name_defaults<'a>(
             reset.extend(held.map(|(name, _)| name.clone()));
         }
         row.reset_properties.extend(reset);
+        row.reset_properties.sort();
     }
     Ok(())
 }

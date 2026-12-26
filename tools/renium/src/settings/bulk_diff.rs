@@ -2179,7 +2179,8 @@ pub(super) fn block_property_names<'a>(
 }
 
 /// Whether Studio changes this value with another one of the same instance, or
-/// another one with it (`BESIDE` in the plugin's BridgeFollowers).
+/// another one with it, or takes it only within another one (`BESIDE` in the
+/// plugin's BridgeFollowers).
 fn changes_with_another(class_name: &str, property_name: &str) -> bool {
     matches!(
         (class_name, property_name),
@@ -2189,7 +2190,12 @@ fn changes_with_another(class_name: &str, property_name: &str) -> bool {
                 "CharacterMesh",
                 "OverlayTextureContent" | "OverlayTextureId",
             )
+            | (
+                "DoubleConstrainedValue" | "IntConstrainedValue",
+                "ConstrainedValue" | "Value",
+            )
             | ("HopperBin", "BinType" | "TextureContent")
+            | ("Humanoid", "Health")
             | (
                 "AudioEmitter" | "AudioListener",
                 "AcousticSimulationEnabled" | "SimulationFidelity",
@@ -2198,6 +2204,7 @@ fn changes_with_another(class_name: &str, property_name: &str) -> bool {
             | (
                 "LinearVelocity",
                 "ForceLimitMode"
+                    | "LineDirection"
                     | "PrimaryTangentAxis"
                     | "SecondaryTangentAxis"
                     | "VelocityConstraintMode",

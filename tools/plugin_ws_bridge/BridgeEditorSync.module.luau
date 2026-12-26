@@ -2273,6 +2273,17 @@ local function writePropertyForSync(
 			end
 		end
 	end
+	if propertyName == "LineDirection" and (instance :: any).RelativeTo ~= Enum.ActuatorRelativeTo.World then
+		-- Studio takes no other LineDirection while it is not one in the world.
+		local relativeTo = (instance :: any).RelativeTo
+		local ok, result = writePropertyForSync(instance, "RelativeTo", Enum.ActuatorRelativeTo.World, ctx)
+		if ok then
+			ok, result = writePropertyForSync(instance, propertyName, value, ctx)
+			local isBack, err = writePropertyForSync(instance, "RelativeTo", relativeTo, ctx)
+			return ok and isBack, if ok then err else result
+		end
+		return false, result
+	end
 	local okBefore, before = false, nil
 	if propertyName == "CFrame" then
 		okBefore, before = readProperty(instance, propertyName)

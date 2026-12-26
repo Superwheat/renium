@@ -1671,4 +1671,31 @@ for _, case in {
 	assert(mesh.MeshId == "" and mesh.MeshType == "Head", `the rollback leaves {mesh.MeshId} {mesh.MeshType}`)
 end
 
+-- Studio takes a LineDirection only next to the RelativeTo of the world, and no
+-- Health above the MaxHealth. A push and its rollback give both all the same.
+do
+	local ws = root({})
+	ws.IsDescendantOf = always
+	local relative = roblox.Enum.ActuatorRelativeTo
+	local methods = { IsDescendantOf = always, GetAttributes = empty }
+	local line = fake({ Name = "Line", ClassName = "LinearVelocity", Parent = ws, LineDirection = "x", RelativeTo = relative.Attachment0 }, methods,
+		function(props, key, value)
+			props[key] = if key ~= "LineDirection" or props.RelativeTo == relative.World then value else props[key]
+		end)
+	local humanoid = fake({ Name = "Humanoid", ClassName = "Humanoid", Parent = ws, Health = 100, MaxHealth = 100 }, methods,
+		function(props, key, value)
+			props[key] = if key == "Health" then math.min(value, props.MaxHealth) else value
+		end)
+	ws.children[1], ws.children[2] = line, humanoid
+	local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", { Health = 500, MaxHealth = 500 }) }
+	local call = transaction(sync({ workspace = ws }).api, "tx-bounds", nil, true, changes)
+	local result = call("applyChanges", { services = WS, propertyChanges = changes })
+	assert(result.ok, result.error)
+	assert(line.LineDirection == "y" and line.RelativeTo == relative.Attachment0)
+	assert(humanoid.Health == 500 and humanoid.MaxHealth == 500)
+	assert(call("rollbackTransaction").state == "rolledBack")
+	assert(line.LineDirection == "x" and line.RelativeTo == relative.Attachment0)
+	assert(humanoid.Health == 100 and humanoid.MaxHealth == 100)
+end
+
 print("Bulk plain-property workloads: tree ordinals, binary columns, cache reuse, rollback, ItemChanged fast path, PackageLink guard and review regressions passed")

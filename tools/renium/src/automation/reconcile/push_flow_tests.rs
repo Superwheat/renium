@@ -881,8 +881,7 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
             attributes_complete: true,
         });
         common_state::leave_held_values(&mut changes, &synced.path, &mut found, whole)?;
-        let row = &mut changes.property_changes[0];
-        row.reset_properties.sort();
+        let row = &changes.property_changes[0];
         assert_eq!(
             row.properties.keys().collect::<Vec<_>>(),
             sent,
