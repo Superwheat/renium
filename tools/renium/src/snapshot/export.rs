@@ -1304,6 +1304,7 @@ impl ExportProjectStage {
             mut gone,
             own,
             both,
+            held,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1494,6 +1495,7 @@ impl ExportProjectStage {
                 .iter()
                 .any(|kept| path.starts_with(kept) || kept.starts_with(path))
         });
+        studio_overrides.extend(held);
         Ok(PublishedProjectChanges {
             changed_roots,
             expected,
@@ -1586,7 +1588,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some(pulled) = self.merge_edits(
+            if let Some((pulled, held)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1596,7 +1598,7 @@ impl ExportProjectStage {
                 kept.retain(|path| !scope.contains(path));
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
-                (found.own, found.both) = (pulled.own, pulled.settled);
+                (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 merged = scope;
             }
         }
@@ -1650,7 +1652,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<PulledEdits>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1710,6 +1712,24 @@ impl ExportProjectStage {
                 files.keep(path, bytes, None)?;
             }
         }
+        let both = (pulled.settled.iter())
+            .filter_map(|(path, digest)| Some((path.clone(), digest.clone()?)));
+        let both = SyncedFiles {
+            path: files.path.clone(),
+            hashes: Arc::new(both.collect()),
+        };
+        let own = (pulled.own.iter().chain(&pulled.conflicts)).collect::<HashSet<_>>();
+        let form = crate::automation::reconcile::other_file_form;
+        let held = (unlike.iter())
+            .filter(|path| own.contains(path) || form(path).is_some_and(|form| own.contains(&form)))
+            .map(|path| {
+                let theirs = (studio.entries.get(path)).filter(|entry| {
+                    publish_digest(Some(&entry_publish_state(entry))) == both.digest(path)
+                });
+                let held = (theirs.cloned()).or_else(|| both.kept(path).map(SnapshotEntry::File));
+                (path.clone(), held)
+            })
+            .collect();
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
             match merged.get(path) {
@@ -1717,7 +1737,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some(pulled))
+        Ok(Some((pulled, held)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1819,6 +1839,8 @@ struct Unsynced {
     own: Vec<PathBuf>,
     /// What both sides hold of the files that were merged.
     both: SettledFiles,
+    /// That of those that hold work of their own.
+    held: StudioOverrides,
 }
 
 /// The files `edited` with all else of the services they belong to, without

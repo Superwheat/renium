@@ -2319,7 +2319,7 @@ impl Coordinator {
         if !matches!(side, BaselineSide::Studio) {
             settle_aside(root, key, &scopes, true)?;
         }
-        let mut left = Vec::new();
+        let mut left = (pulled.as_ref()).map_or_else(Vec::new, |(_, conflicts)| conflicts.clone());
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
             let current = capture_snapshot(root, &scopes)?;
             let mut none = StoredSnapshot::default();
