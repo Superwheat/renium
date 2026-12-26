@@ -3510,8 +3510,9 @@ local function writeDecodedProperty(instance, propertyName, decoded, ctx, stats,
 	local okRead, current = readProperty(instance, propertyName)
 	-- A CFrame that only differs by Float32 rounding is what readback would
 	-- accept anyway; rewriting it would re-solve joints and move neighbours.
+	-- Content that names nothing is an empty text in the files.
 	if not nativeFont and okRead and (exactValuesEqual(current, decoded)
-		or propertyName == "CFrame" and propertyValuesEqual(instance, propertyName, current, decoded)) then
+		or (propertyName == "CFrame" or decoded == "") and propertyValuesEqual(instance, propertyName, current, decoded)) then
 		stats.noops += 1
 		return true, nil
 	end
