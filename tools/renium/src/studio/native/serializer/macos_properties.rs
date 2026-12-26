@@ -774,11 +774,8 @@ impl Memory {
             let [begin, end, capacity] = [0, 8, 16].map(|at| read_u64(&vector, at).unwrap());
             let size = end
                 .checked_sub(begin)
-                .filter(|size| {
-                    size.is_multiple_of(16) && *size <= 16 * 1_000_000 && end <= capacity
-                })
-                .context("Invalid or oversized reflection children vector")?
-                as usize;
+                .filter(|size| size.is_multiple_of(16) && end <= capacity)
+                .context("Invalid reflection children vector")? as usize;
             pieces.extend(
                 (0..size)
                     .step_by(PIECE)

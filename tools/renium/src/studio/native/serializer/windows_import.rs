@@ -41,10 +41,6 @@ pub(crate) fn read_service_payload(
         "native import discovery, payload transfer and dispatch preparation",
     );
     let started = Instant::now();
-    anyhow::ensure!(
-        (32..=512 * 1024 * 1024).contains(&bytes.len()),
-        "Invalid native import payload size"
-    );
     let plan = &replacement.plan;
     anyhow::ensure!(
         (1..=4096).contains(&replacement.batches.len()),
@@ -109,10 +105,6 @@ pub(crate) fn read_service_payload(
         .checked_sub(plan.bindings.len())
         .and_then(|count| count.checked_sub(plan.aliases.len()))
         .context("Native import bindings exceed class count")?;
-    anyhow::ensure!(
-        expected_created <= CAPTURE_MAX_ROWS,
-        "Native import class count is oversized"
-    );
     let mut parameters = vec![0; HEADER + plan.classes.len() * CLASS];
     for (index, class) in plan.classes.iter().enumerate() {
         anyhow::ensure!(
@@ -218,8 +210,8 @@ pub(crate) fn read_service_payload(
         }
     }
     anyhow::ensure!(
-        bound.len() == plan.bindings.len() && !targets.is_empty() && targets.len() <= 2_000_000,
-        "Native import target plan is incomplete or oversized"
+        bound.len() == plan.bindings.len() && !targets.is_empty(),
+        "Native import target plan is incomplete"
     );
     for row in &targets {
         parameters.extend_from_slice(row);
@@ -376,7 +368,6 @@ pub(crate) fn read_service_payload(
         count <= expected_created
             && (status != 4 || count == expected_created)
             && engine_removed_count <= count
-            && engine_created_count <= CAPTURE_MAX_ROWS
             && transport.metadata()?.len()
                 >= (RESPONSE
                     + count * CREATED_ROW

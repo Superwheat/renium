@@ -33,7 +33,8 @@ use crate::system::LockRecover;
 
 pub(crate) const DEFAULT_EXPORT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_BRIDGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_BRIDGE_REASSEMBLY_BYTES: usize = 512 * 1024 * 1024;
+/// The longest text Luau can make.
+pub(crate) const MAX_BRIDGE_REASSEMBLY_BYTES: usize = 1 << 30;
 pub(crate) const BRIDGE_DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const BRIDGE_ROLE_EDIT: &str = "edit";
 pub(crate) const BRIDGE_ROLE_PLAY_SERVER: &str = "play-server";

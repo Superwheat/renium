@@ -3,8 +3,6 @@ local BridgeTransactionUpload = {}
 local SESSION_TTL_SECONDS = 120
 local MAX_SESSIONS = 4
 local MAX_CHUNKS = 4096
-local MAX_ROWS = 1000000
-BridgeTransactionUpload.MAX_ROWS = MAX_ROWS
 local ROW_FIELDS = {
 	source = "sourceChanges",
 	property = "propertyChanges",
@@ -79,7 +77,6 @@ function BridgeTransactionUpload.create(beginTransaction, transactionBegan, exac
 			or totalChunks % 1 ~= 0
 			or not rowCount
 			or rowCount < 1
-			or rowCount > MAX_ROWS
 			or rowCount % 1 ~= 0
 		then
 			error("Invalid editor transaction upload")
