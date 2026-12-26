@@ -119,7 +119,7 @@ struct LostTargets {
     base: Arc<SettingsBytecode>,
     merged: Arc<SettingsBytecode>,
     paths: HashMap<usize, EditorInstancePath>,
-    names: InstanceNames,
+    names: InstanceNames<'static>,
     by_id: HashMap<String, usize>,
     by_exact_path: HashMap<String, usize>,
     by_segments: HashMap<String, usize>,

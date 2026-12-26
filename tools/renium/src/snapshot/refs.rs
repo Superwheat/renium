@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
@@ -28,16 +29,58 @@ pub(crate) fn settings_instance_path(document: &SettingsBytecode, index: usize) 
 /// How the instances of a document are named to a person: each of several
 /// siblings of one name with its number, `Part[2]`.
 #[derive(Default)]
-pub(crate) struct InstanceNames {
+pub(crate) struct InstanceNames<'a> {
+    /// Where the document holds only some instances of a store, that store and
+    /// the row of it each of them is.
+    store: Option<(&'a SettingsBytecode, Cow<'a, [usize]>)>,
     /// The number of each instance among its siblings of the same name, 0
     /// where it is the only one.
     numbers: OnceCell<Vec<usize>>,
-    /// The row of each instance by the hash of its id, in order.
-    rows: OnceCell<Vec<(u64, usize)>>,
-    hasher: RandomState,
+    /// The instances of the document and of the store by their ids.
+    rows: [IdRows; 2],
 }
 
-impl InstanceNames {
+/// The row of each instance by the hash of its id, in order.
+#[derive(Default)]
+struct IdRows(OnceCell<(RandomState, Vec<(u64, usize)>)>);
+
+impl IdRows {
+    fn row(&self, document: &SettingsBytecode, id: &str) -> Option<usize> {
+        let (hasher, rows) = self.0.get_or_init(|| {
+            let hasher = RandomState::new();
+            let ids = document.instances.iter().map(|row| &row.settings_id);
+            let mut rows =
+                (ids.map(|id| hasher.hash_one(id.as_str())).zip(0..)).collect::<Vec<_>>();
+            rows.sort_unstable();
+            (hasher, rows)
+        });
+        let wanted = hasher.hash_one(id);
+        let alike = &rows[rows.partition_point(|(hash, _)| *hash < wanted)..];
+        let mut alike = alike.iter().take_while(|(hash, _)| *hash == wanted);
+        let found = alike.find(|(_, row)| document.instances[*row].settings_id == id);
+        found.map(|(_, row)| *row)
+    }
+}
+
+impl<'a> InstanceNames<'a> {
+    pub(crate) fn of_rows(store: &'a SettingsBytecode, rows: &'a [usize]) -> Self {
+        Self {
+            store: Some((store, Cow::Borrowed(rows))),
+            ..Self::default()
+        }
+    }
+
+    /// Follows the document where it loses the instances `gone`, in order.
+    pub(crate) fn lose(&mut self, gone: &[usize]) {
+        if let Some((_, rows)) = &mut self.store {
+            let mut row = 0..;
+            rows.to_mut().retain(|_| {
+                row.next()
+                    .is_none_or(|row| gone.binary_search(&row).is_err())
+            });
+        }
+    }
+
     fn numbers(&self, document: &SettingsBytecode) -> &[usize] {
         self.numbers.get_or_init(|| {
             let mut numbers = vec![0; document.instances.len()];
@@ -56,8 +99,7 @@ impl InstanceNames {
         })
     }
 
-    /// The names down to an instance.
-    pub(crate) fn names(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
+    fn names_in(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
         let numbers = self.numbers(document);
         let above = std::iter::successors(Some(index), |row| document.instances[*row].parent_index);
         let named = |row: usize| {
@@ -72,6 +114,14 @@ impl InstanceNames {
         names
     }
 
+    /// The names down to an instance.
+    pub(crate) fn names(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
+        match &self.store {
+            Some((store, rows)) => self.names_in(store, rows[index]),
+            None => self.names_in(document, index),
+        }
+    }
+
     pub(crate) fn path(&self, document: &SettingsBytecode, index: usize) -> String {
         self.names(document, index).join("/")
     }
@@ -83,18 +133,7 @@ impl InstanceNames {
     }
 
     pub(crate) fn row(&self, document: &SettingsBytecode, id: &str) -> Option<usize> {
-        let hash = |id: &str| self.hasher.hash_one(id);
-        let rows = self.rows.get_or_init(|| {
-            let ids = document.instances.iter().map(|row| hash(&row.settings_id));
-            let mut rows = ids.zip(0..).collect::<Vec<_>>();
-            rows.sort_unstable();
-            rows
-        });
-        let wanted = hash(id);
-        let alike = &rows[rows.partition_point(|(hash, _)| *hash < wanted)..];
-        let mut alike = alike.iter().take_while(|(hash, _)| *hash == wanted);
-        let found = alike.find(|(_, row)| document.instances[*row].settings_id == id);
-        found.map(|(_, row)| *row)
+        self.rows[0].row(document, id)
     }
 
     /// Gives a reference that has the id of its target alone the target's
@@ -105,13 +144,24 @@ impl InstanceNames {
         value: Option<&mut Value>,
         row: impl Fn(&str) -> Option<usize>,
     ) {
-        if let Some(Value::Object(reference)) = value
-            && reference.get("_type").is_some_and(|kind| kind == "Ref")
-            && !reference.contains_key("pathSegments")
-            && let Some(row) = (reference.get("settingsId").and_then(Value::as_str)).and_then(row)
+        let Some(Value::Object(reference)) = value else {
+            return;
+        };
+        if reference.get("_type").is_none_or(|kind| kind != "Ref")
+            || reference.contains_key("pathSegments")
         {
-            let path = self.names(document, row).join(".");
-            reference.insert("path".into(), Value::String(path));
+            return;
+        }
+        let Some(id) = reference.get("settingsId").and_then(Value::as_str) else {
+            return;
+        };
+        let in_store = || {
+            let store = self.store.as_ref()?.0;
+            Some(self.names_in(store, self.rows[1].row(store, id)?))
+        };
+        let names = row(id).map(|row| self.names(document, row));
+        if let Some(names) = names.or_else(in_store) {
+            reference.insert("path".into(), Value::String(names.join(".")));
         }
     }
 }

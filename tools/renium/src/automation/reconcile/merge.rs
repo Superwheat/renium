@@ -711,7 +711,7 @@ pub(crate) fn changed_script_source_ids(
 /// path the files hold the script at, and the script in the merged store.
 fn source_merged_by_identity(
     paths: (&Path, &Path),
-    script: (&str, &SettingsBytecode, &InstanceNames),
+    script: (&str, &SettingsBytecode, &InstanceNames<'_>),
     baseline: Option<&SnapshotEntry>,
     (editor, studio): (Option<&SnapshotEntry>, Option<&SnapshotEntry>),
     conflicts: &mut ConflictLog,
@@ -1596,12 +1596,19 @@ pub(crate) fn merge_settings_entry(
         remove_reconciliation_derived_properties(&mut editor_doc);
         remove_reconciliation_derived_properties(&mut studio_doc);
     });
+    let mut names = (rows.as_ref()).map_or_else(Default::default, |rows| rows.names());
     let editor_script_paths;
     let mut taken_from_files = false;
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
         super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
-        let alignment = align_first_pairing(path, &mut editor_doc, &mut studio_doc, conflicts);
+        let alignment = align_first_pairing(
+            path,
+            &mut editor_doc,
+            &mut studio_doc,
+            &mut names,
+            conflicts,
+        );
         editor_script_paths = script_paths_of(&editor_doc, path)?;
         crate::settings::equivalence::inherit_workspace_viewport_reference(
             &mut editor_doc,
@@ -1620,6 +1627,7 @@ pub(crate) fn merge_settings_entry(
             let merged = merge_reconciliation_settings_documents(
                 path,
                 [&empty, &editor_doc, &studio_doc],
+                &names,
                 conflicts,
                 &no_source_changes,
                 &no_source_changes,
@@ -1688,6 +1696,7 @@ pub(crate) fn merge_settings_entry(
                 Some(&base_doc),
                 &mut editor_doc,
                 &mut studio_doc,
+                &names,
                 conflicts,
             );
         });
@@ -1772,6 +1781,7 @@ pub(crate) fn merge_settings_entry(
                 merge_reconciliation_settings_documents(
                     path,
                     [&base_doc, &editor_doc, &studio_doc],
+                    &names,
                     conflicts,
                     &editor_source_changes,
                     &studio_source_changes,
@@ -1901,6 +1911,7 @@ fn collect_referenced_ids(value: &Value, wanted: &HashSet<&str>, output: &mut Ha
 pub(crate) fn merge_reconciliation_settings_documents(
     store: &Path,
     documents: [&SettingsBytecode; 3],
+    names: &[InstanceNames<'_>; 3],
     conflicts: &mut ConflictLog,
     editor_source_changes: &HashSet<String>,
     studio_source_changes: &HashSet<String>,
@@ -1910,7 +1921,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
     let mut resolver = StoreResolver {
         store,
         documents,
-        names: Default::default(),
+        names,
         log: conflicts,
     };
     let (merged, open) = merge_aligned_settings_documents(
@@ -1918,6 +1929,7 @@ pub(crate) fn merge_reconciliation_settings_documents(
         studio,
         editor,
         &mut resolver,
+        [&names[2], &names[1], &names[0]],
         (studio_source_changes, editor_source_changes),
         &aligned_additions,
     );
@@ -1972,16 +1984,14 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
 struct StoreResolver<'a> {
     store: &'a Path,
     documents: [&'a SettingsBytecode; 3],
-    /// Those of Studio's document and of the files'.
-    names: [InstanceNames; 2],
+    names: &'a [InstanceNames<'a>; 3],
     log: &'a mut ConflictLog,
 }
 
 impl StoreResolver<'_> {
     fn conflict(&self, conflict: &VcMergeConflict) -> Conflict {
-        let [_, editor, studio] = self.documents;
-        let [in_studio, in_files] = [(studio, 0), (editor, 1)].map(|(document, side)| {
-            conflict.rows[side].map(|row| self.names[side].path(document, row))
+        let [in_studio, in_files] = [(0, 2), (1, 1)].map(|(side, at)| {
+            conflict.rows[side].map(|row| self.names[at].path(self.documents[at], row))
         });
         store_conflict(
             self.store,

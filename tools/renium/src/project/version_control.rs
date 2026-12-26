@@ -1191,17 +1191,17 @@ pub(crate) trait VcResolve {
 struct MergeSides<'a> {
     documents: [&'a SettingsBytecode; 3],
     ids: [HashMap<&'a str, usize>; 3],
-    names: [InstanceNames; 3],
+    names: [&'a InstanceNames<'a>; 3],
 }
 
 const BASE: usize = 2;
 
 impl<'a> MergeSides<'a> {
-    fn new(documents: [&'a SettingsBytecode; 3]) -> Self {
+    fn new(documents: [&'a SettingsBytecode; 3], names: [&'a InstanceNames<'a>; 3]) -> Self {
         Self {
             ids: documents.map(settings_ids_by_index),
             documents,
-            names: Default::default(),
+            names,
         }
     }
 
@@ -2311,7 +2311,8 @@ pub(crate) fn restore_removed_instances(
             records.push(merged_instance_from(source, index));
         }
     }
-    let sides = MergeSides::new([source; 3]);
+    let names = InstanceNames::default();
+    let sides = MergeSides::new([source; 3], [&names; 3]);
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
@@ -2523,7 +2524,9 @@ pub(crate) fn merge_settings_documents(
     resolver: &mut dyn VcResolve,
 ) -> (SettingsBytecode, Vec<VcMergeConflict>) {
     let none = HashSet::new();
-    merge_aligned_settings_documents(base, ours, theirs, resolver, (&none, &none), &none)
+    let names = <[InstanceNames; 3]>::default();
+    let names = names.each_ref();
+    merge_aligned_settings_documents(base, ours, theirs, resolver, names, (&none, &none), &none)
 }
 
 // Reconciliation has already matched live/file identities. Unlike independently
@@ -2533,11 +2536,13 @@ pub(crate) fn merge_aligned_settings_documents(
     ours: &SettingsBytecode,
     theirs: &SettingsBytecode,
     resolver: &mut dyn VcResolve,
+    names: [&InstanceNames<'_>; 3],
     source_changes: (&HashSet<String>, &HashSet<String>),
     aligned_additions: &HashSet<String>,
 ) -> (SettingsBytecode, Vec<VcMergeConflict>) {
     merge_prepared_settings_documents(
         prepare_settings_merge(base, ours, theirs, aligned_additions),
+        names,
         resolver,
         source_changes.0,
         source_changes.1,
@@ -2546,6 +2551,7 @@ pub(crate) fn merge_aligned_settings_documents(
 
 fn merge_prepared_settings_documents(
     prepared: PreparedSettingsMerge,
+    names: [&InstanceNames<'_>; 3],
     resolver: &mut dyn VcResolve,
     ours_source_changes: &HashSet<String>,
     theirs_source_changes: &HashSet<String>,
@@ -2565,7 +2571,7 @@ fn merge_prepared_settings_documents(
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
     let mut removals = Removals::new();
-    let sides = MergeSides::new([ours, theirs, base]);
+    let sides = MergeSides::new([ours, theirs, base], names);
     let base_ids = &sides.ids[BASE];
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {

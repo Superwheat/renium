@@ -35,6 +35,7 @@ pub(super) struct CopyRead {
 }
 
 pub(super) struct UnlikeRows {
+    base: CopyRead,
     pub(super) files: CopyRead,
     pub(super) studio: CopyRead,
 }
@@ -167,15 +168,19 @@ pub(super) fn unlike_rows(
         })
         .collect::<Result<Vec<_>>>()?;
     let [
-        (base, _),
+        (base_document, base),
         (studio_document, studio),
         (files_document, files),
     ] = <[_; 3]>::try_from(copies)
         .ok()
         .context("Three copies make three documents")?;
     Ok(Some((
-        [base, files_document, studio_document],
-        UnlikeRows { files, studio },
+        [base_document, files_document, studio_document],
+        UnlikeRows {
+            base,
+            files,
+            studio,
+        },
     )))
 }
 
@@ -499,6 +504,14 @@ fn read_what_tells_them(rows: &mut RowsBeside, stores: [&[u8]; 2]) -> Result<()>
         rows.same[row] = false;
     }
     Ok(())
+}
+
+impl UnlikeRows {
+    /// How the instances of the three documents are named.
+    pub(super) fn names(&self) -> [InstanceNames<'_>; 3] {
+        [&self.base, &self.files, &self.studio]
+            .map(|copy| InstanceNames::of_rows(&copy.structure, &copy.stands))
+    }
 }
 
 impl CopyRead {

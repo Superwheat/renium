@@ -1047,7 +1047,7 @@ pub(super) struct Named<'a> {
     document: &'a SettingsBytecode,
     /// The row of the place each row is, where the document lacks some.
     origin: &'a [usize],
-    names: InstanceNames,
+    names: InstanceNames<'a>,
 }
 
 impl<'a> Named<'a> {

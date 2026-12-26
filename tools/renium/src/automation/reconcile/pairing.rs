@@ -704,7 +704,7 @@ pub(super) fn give_joints_studio_replaced(
 pub(crate) fn drop_joints_studio_migrated(
     editor: &mut SettingsBytecode,
     studio: &SettingsBytecode,
-) {
+) -> Vec<usize> {
     fn sibling_counts(document: &SettingsBytecode) -> HashMap<(Option<usize>, &str), usize> {
         let mut counts = HashMap::new();
         for instance in &document.instances {
@@ -757,7 +757,7 @@ pub(crate) fn drop_joints_studio_migrated(
         entry.1 |= weld;
     }
     if handles.is_empty() {
-        return;
+        return Vec::new();
     }
     let editor_counts = sibling_counts(editor);
     let migrated = editor
@@ -774,22 +774,20 @@ pub(crate) fn drop_joints_studio_migrated(
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    if migrated.is_empty() {
-        return;
-    }
-    let _ = crate::settings::instance::remove_instances_at_indices(editor, &migrated, true);
+    crate::settings::instance::remove_instances_at_indices(editor, &migrated, true)
+        .unwrap_or_default()
 }
 
 pub(crate) fn align_first_pairing(
     path: &Path,
     editor: &mut SettingsBytecode,
     studio: &mut SettingsBytecode,
+    names: &mut [InstanceNames<'_>; 3],
     conflicts: &mut ConflictLog,
 ) -> FirstPairingAlignment {
     let shown = conflict_path(path);
     let mut alignment = FirstPairingAlignment::default();
-    let names = <[InstanceNames; 2]>::default();
-    drop_joints_studio_migrated(editor, studio);
+    names[1].lose(&drop_joints_studio_migrated(editor, studio));
     align_settings_ids_to_reference(editor, studio);
     let mut structural_interner = PathInterner::new();
     let editor_keys = structural_path_ids(editor, &mut structural_interner);
@@ -850,7 +848,7 @@ pub(crate) fn align_first_pairing(
             && editor.instances[editor_index].class_name
                 != studio.instances[studio_index].class_name
         {
-            let at = names[0].path(editor, editor_index);
+            let at = names[1].path(editor, editor_index);
             let [files, live] = [
                 &editor.instances[editor_index],
                 &studio.instances[studio_index],
@@ -893,7 +891,7 @@ pub(crate) fn align_first_pairing(
                 .get(&instance.settings_id)
                 .is_some_and(|editor_key| *editor_key != key)
         {
-            let at = names[1].path(studio, index);
+            let at = names[2].path(studio, index);
             let service = service.as_deref().unwrap_or("SERVICE");
             conflicts.settle(
                 Conflict::new(
@@ -909,7 +907,7 @@ pub(crate) fn align_first_pairing(
                     None,
                     editor_key_by_id
                         .get(&instance.settings_id)
-                        .map(|key| json!(names[0].path(editor, editor_by_key[*key])))
+                        .map(|key| json!(names[1].path(editor, editor_by_key[*key])))
                         .as_ref(),
                     Some(&json!(at)),
                 )
@@ -930,7 +928,7 @@ pub(crate) fn align_first_pairing(
     crate::settings::equivalence::inherit_workspace_viewport_reference(editor, studio);
     align_reconciliation_protected_workspace_cameras(editor, studio);
     align_equivalent_values(editor, studio);
-    protect_package_links(path, None, editor, studio, conflicts);
+    protect_package_links(path, None, editor, studio, names, conflicts);
 
     for (key, editor_index) in &editor_by_key {
         let Some(studio_index) = studio_by_key.get(key).copied() else {
@@ -958,7 +956,7 @@ pub(crate) fn align_first_pairing(
                 })
         };
         if duplicate_slot && !stable_pairs.contains(key) {
-            let at = names[0].path(editor, *editor_index);
+            let at = names[1].path(editor, *editor_index);
             conflicts.settle(
                 Conflict::new(
                     ConflictKind::Pairing,
@@ -975,7 +973,7 @@ pub(crate) fn align_first_pairing(
             path,
             (&mut *editor, *editor_index),
             (&mut *studio, studio_index),
-            &names,
+            names,
             conflicts,
             &mut alignment,
         );
@@ -993,25 +991,25 @@ fn settle_first_pairing_values(
     path: &Path,
     editor: (&mut SettingsBytecode, usize),
     studio: (&mut SettingsBytecode, usize),
-    names: &[InstanceNames; 2],
+    names: &[InstanceNames<'_>; 3],
     conflicts: &mut ConflictLog,
     alignment: &mut FirstPairingAlignment,
 ) {
     let (editor, editor_index) = editor;
     let (studio, studio_index) = studio;
-    let at = names[0].path(editor, editor_index);
+    let at = names[1].path(editor, editor_index);
     let id = editor.instances[editor_index].settings_id.clone();
     let mut differences =
         instance_differences((editor, editor_index), (studio, studio_index), names);
     for difference in &mut differences {
-        names[0].place(editor, difference.files.as_mut(), |id| {
-            names[0].row(editor, id)
+        names[1].place(editor, difference.files.as_mut(), |id| {
+            names[1].row(editor, id)
         });
-        names[1].place(studio, difference.studio.as_mut(), |id| {
-            names[1].row(studio, id)
+        names[2].place(studio, difference.studio.as_mut(), |id| {
+            names[2].row(studio, id)
         });
     }
-    let on_both = place_on_both(&at, Some(&names[1].path(studio, studio_index)));
+    let on_both = place_on_both(&at, Some(&names[2].path(studio, studio_index)));
     let mut records = differences
         .iter()
         .map(|difference| {
@@ -1137,10 +1135,10 @@ pub(crate) fn protect_package_links(
     base: Option<&SettingsBytecode>,
     editor: &mut SettingsBytecode,
     studio: &mut SettingsBytecode,
+    names: &[InstanceNames<'_>; 3],
     conflicts: &mut ConflictLog,
 ) {
     let shown = conflict_path(path);
-    let names = <[InstanceNames; 3]>::default();
     let mut refuse = |id: &str, at: String, detail: String| {
         conflicts.settle(
             Conflict::new(ConflictKind::Package, path, detail)
@@ -1374,7 +1372,7 @@ pub(crate) struct FieldDifference {
 pub(crate) fn instance_differences(
     (editor, editor_index): (&SettingsBytecode, usize),
     (studio, studio_index): (&SettingsBytecode, usize),
-    names: &[InstanceNames; 2],
+    names: &[InstanceNames<'_>; 3],
 ) -> Vec<FieldDifference> {
     let files = &editor.instances[editor_index];
     let live = &studio.instances[studio_index];
@@ -1413,8 +1411,8 @@ pub(crate) fn instance_differences(
         push(
             ConflictKind::Parent,
             "Parent",
-            names[1].parent(studio, studio_index).as_ref(),
-            names[0].parent(editor, editor_index).as_ref(),
+            names[2].parent(studio, studio_index).as_ref(),
+            names[1].parent(editor, editor_index).as_ref(),
         );
     }
     let (live_properties, files_properties) =
