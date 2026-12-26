@@ -345,6 +345,7 @@ do
 	local reset = extract("local function resetProperty(", "local function deleteAttribute(", {
 		Workspace = workspace,
 		classHasProperty = function() return true end,
+		resetValues = {},
 		Instance = { new = function(class)
 			assert(class == "MeshPart")
 			return { CollisionFidelity = constructorDefault, Destroy = function() destroyed += 1 end }

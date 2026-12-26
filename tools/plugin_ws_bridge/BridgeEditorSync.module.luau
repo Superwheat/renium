@@ -1835,6 +1835,9 @@ local function readProperty(instance: Instance, propertyName: string): (boolean,
 	if instance == Workspace and propertyName == "CollisionGroupData" then
 		return true, BridgeCollisionGroups.read()
 	end
+	if propertyName == "Tags" then
+		return true, CollectionService:GetTags(instance)
+	end
 	if instance:IsA("Model") or instance:IsA("WorldModel") then
 		if propertyName == "Scale" then
 			return true, (instance :: any):GetScale()
@@ -3455,9 +3458,10 @@ local PROTECTED_WRITE_ERRORS = {
 }
 
 -- A value Studio keeps another one for does not end the push, which names it
--- as `notKept`; neither does one a script cannot set.
+-- as `notKept`; neither does one a script cannot set, nor one without a
+-- `detail`, which the class does not have.
 local function recordRefusedWrite(stats, change, kind, name, value, detail, message)
-	local kept = string.find(tostring(detail), "did not retain", 1, true) == nil
+	local kept = detail ~= nil and string.find(tostring(detail), "did not retain", 1, true) == nil
 	if kept and not errorContains(detail, PROTECTED_WRITE_ERRORS[kind]) then
 		error(message)
 	end
@@ -3665,7 +3669,9 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 			stats.noops += 1
 			return
 		end
-		error(`{propertyName} is not a property of {instance.ClassName}`)
+		recordRefusedWrite(stats, change, "property", propertyName, rawValue, nil,
+			`{propertyName} is not a property of {instance.ClassName}`)
+		return
 	end
 	if instance:IsA("MeshPart") and isMeshGeometryProperty(propertyName) then
 		if ctx.editorTransaction == nil then
@@ -3738,7 +3744,11 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
 end
 
-local function resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
+-- What a new instance of a class holds under a name.
+local resetValues: { [string]: { [string]: { value: any } } } = {}
+
+-- True where Studio took the default, which `again` it takes uncounted.
+local function resetProperty(instance, propertyName, change, ctx, stats, unreadableNames, again: boolean?): boolean?
 	if propertyName == "Parent" then
 		error("Parent is not a property a push resets; " .. instance:GetFullName() .. " is removed by its path")
 	end
@@ -3751,29 +3761,42 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 	then
 		error(`Property {propertyName} cannot be reset`)
 	end
+	local function refuse(message: string)
+		recordRefusedWrite(stats, change, "property", propertyName, nil, nil, message)
+	end
 	if not classHasProperty(instance, propertyName) then
-		error(`{propertyName} is not a property of {instance.ClassName}`)
+		refuse(`{propertyName} is not a property of {instance.ClassName}`)
+		return
 	end
 	if type(unreadableNames) == "table" and unreadableNames[propertyName] then
-		error(`Cannot reset unreadable property {propertyName} on {instance:GetFullName()}`)
+		refuse(`Cannot reset unreadable property {propertyName} on {instance:GetFullName()}`)
+		return
 	end
-	local okCreate, defaultInstance = pcall(Instance.new, instance.ClassName)
-	if not okCreate or defaultInstance == nil then
-		error(`Cannot determine the default value of {propertyName} on {instance.ClassName}`)
+	local ofClass = resetValues[instance.ClassName] or {}
+	resetValues[instance.ClassName] = ofClass
+	if ofClass[propertyName] == nil then
+		local okCreate, defaultInstance = pcall(Instance.new, instance.ClassName)
+		if not okCreate or defaultInstance == nil then
+			refuse(`Cannot determine the default value of {propertyName} on {instance.ClassName}`)
+			return
+		end
+		local okDefault, value = readProperty(defaultInstance, propertyName)
+		defaultInstance:Destroy()
+		if not okDefault then
+			refuse(`Cannot read the default value of {propertyName} on {instance.ClassName}`)
+			return
+		end
+		ofClass[propertyName] = { value = value }
 	end
-	local okDefault, defaultValue = readProperty(defaultInstance, propertyName)
-	defaultInstance:Destroy()
-	if not okDefault then
-		error(`Cannot read the default value of {propertyName} on {instance.ClassName}`)
-	end
+	local defaultValue = ofClass[propertyName].value
 	if isNativeRootProperty(instance, propertyName) then
 		queueNativeRootWrite(instance, propertyName, ctx.serializeValue(defaultValue), change, ctx, stats)
 		return
 	end
 	local okRead, current = readProperty(instance, propertyName)
 	if okRead and exactValuesEqual(current, defaultValue) then
-		stats.noops += 1
-		return
+		stats.noops += if again then 0 else 1
+		return true
 	end
 	local okWrite, err = writePropertyForSync(instance, propertyName, defaultValue, ctx)
 	if not okWrite then
@@ -3781,7 +3804,8 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 			`Failed to reset {propertyName} on {instance:GetFullName()}: {err}`)
 		return
 	end
-	stats.propertyUpdated += 1
+	stats.propertyUpdated += if again then 0 else 1
+	return true
 end
 
 local function deleteAttribute(instance, attributeName, change, ctx, stats)
