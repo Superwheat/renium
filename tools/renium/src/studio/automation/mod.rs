@@ -3628,7 +3628,7 @@ fn add_test_players_result(bridge: &BridgeServer, count: u32, wait: PollWait<'_>
     }
     let mut watch = LaunchWatch::new(bridge, &edit.runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
-    let _child_guard = watch.protect_children();
+    let _child_guard = watch.protect_children(false);
     let before = runtime_ids(&session_play_clients(bridge, &server));
     let every = sessions::net(&edit.runtime_id);
     let _lent = every.map(network::lend);
@@ -4880,23 +4880,25 @@ impl LaunchWatch {
     #[cfg(windows)]
     fn protect_children(
         &self,
+        early_players: bool,
     ) -> Option<crate::project::workflows::windows_launch::ChildLaunchGuard> {
         self.edit_pid.map(|pid| {
             crate::project::workflows::windows_launch::watch_and_protect_children(
                 pid,
                 self.baseline.clone(),
+                early_players,
             )
         })
     }
 
     #[cfg(target_os = "linux")]
-    fn protect_children(&self) -> Option<impl Sized + use<>> {
+    fn protect_children(&self, early_players: bool) -> Option<impl Sized + use<>> {
         use crate::studio::native::serializer::protect_children;
         let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
         let edit = self.edit_pid.filter(has_window)?;
-        protect_children(edit, true).ok()?;
+        protect_children(edit, true, early_players).ok()?;
         Some(crate::system::files::OnDrop::new(move || {
-            let _ = protect_children(edit, false);
+            let _ = protect_children(edit, false, false);
         }))
     }
 
@@ -5032,13 +5034,15 @@ fn start_timeout_error(
     )
 }
 
-/// What a test with a server of its own holds until that server runs. Studio
-/// without a window saves the place to a file of its own.
+/// What a test with a server of its own holds until that server runs, and
+/// whether its players may start together with it: not while the sign-in is
+/// about to be renewed. Studio without a window saves the place to a file of
+/// its own.
 fn server_turns(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
     wait: PollWait<'_>,
-) -> Result<Vec<std::fs::File>> {
+) -> Result<(Vec<std::fs::File>, bool)> {
     use crate::project::workflows;
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
     let mut turns = Vec::new();
@@ -5046,8 +5050,11 @@ fn server_turns(
         turns.push(workflows::test_server_turn(wait)?);
     }
     #[cfg(target_os = "linux")]
-    turns.extend(workflows::sign_in_turn::take_for_test(edit, wait)?);
-    Ok(turns)
+    if let Some(turn) = workflows::sign_in_turn::take_for_test(edit, wait)? {
+        turns.push(turn);
+        return Ok((turns, false));
+    }
+    Ok((turns, true))
 }
 
 fn launch_play_session(
@@ -5057,14 +5064,15 @@ fn launch_play_session(
     wait: PollWait<'_>,
 ) -> Result<LaunchOutcome> {
     let own_windows = plan.players().is_some();
-    let mut turns = if own_windows {
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    let (mut turns, together) = if own_windows {
         server_turns(bridge, &launch.edit_runtime_id, wait)?
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
-    let _child_guard = matches!(plan, PlayLaunchPlan::Multi(_)).then(|| watch.protect_children());
+    let _child_guard = own_windows.then(|| watch.protect_children(together));
     let start_result = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         plan.request(launch),

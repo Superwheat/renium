@@ -623,6 +623,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
         "native/renium_memory_areas_windows.h".to_string(),
+        "native/renium_players.h".to_string(),
+        "native/renium_players_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
@@ -685,6 +687,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     "-framework",
                     "QuartzCore",
                     "-Wl,-dead_strip",
+                    "-Wl,-U,__ZN10QEventLoop4execE6QFlagsINS_17ProcessEventsFlagEE",
+                    "-Wl,-U,__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE",
                     "-o",
                 ]);
                 helper_command
@@ -744,6 +748,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed={}", helper_source.display());
     println!("cargo:rerun-if-changed=native/renium_audio_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_film_macos.mm");
+    println!("cargo:rerun-if-changed=native/renium_players.h");
+    println!("cargo:rerun-if-changed=native/renium_players_macos.h");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
     println!("cargo:rerun-if-changed={}", launch_guard_source.display());
@@ -1108,6 +1114,7 @@ fn main() {
         }
         if target_os == "macos" {
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
+            tests.push(("players", Path::new("native/tests/players.cpp")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push((
@@ -1131,6 +1138,8 @@ fn main() {
             build_native_test(&out_dir, "sign-in", sign_in, &native_digest);
             let shader_cache = Path::new("native/tests/shader_cache_windows.cpp");
             build_native_test(&out_dir, "shader-cache", shader_cache, &native_digest);
+            let players = Path::new("native/tests/players.cpp");
+            build_native_test(&out_dir, "players", players, &native_digest);
             build_windows(&out_dir, &native_digest);
             embed_windows_manifest(&out_dir);
         }
