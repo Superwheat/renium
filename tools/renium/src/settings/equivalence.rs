@@ -9484,6 +9484,14 @@ fn reconciliation_values_equal_with_ids(
         (Value::Number(left), Value::Number(right)) => {
             reconciliation_numbers_equal(left, right, approximate)
         }
+        // A capture has the text of a property newer than the reflection data
+        // as its bytes.
+        (Value::String(text), Value::Object(bytes))
+        | (Value::Object(bytes), Value::String(text)) => {
+            bytes.get("_type").and_then(Value::as_str) == Some("BinaryString")
+                && bytes.get("base64").and_then(Value::as_str)
+                    == Some(base64::encode(text).as_str())
+        }
         (Value::Array(left), Value::Array(right)) => {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(left, right)| {
@@ -11825,6 +11833,14 @@ mod never_serialized_properties {
             table("AQAAABUAAAAAAAAAAgAAAAsAAAA="),
             table("AgAAABUAAAAAAAAAAgAAAAwAAAA=")
         ));
+        for (text, same) in [("x", true), ("xx", false), ("eA==", false)] {
+            let text = serde_json::json!(text);
+            assert_eq!(
+                equal("PlayerRole", "Text", table("eA=="), text.clone()),
+                same
+            );
+            assert_eq!(equal("PlayerRole", "Text", text, table("eA==")), same);
+        }
         assert!(!equal(
             "AnimationRigData",
             "label",
