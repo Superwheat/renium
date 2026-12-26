@@ -10,6 +10,7 @@ use crate::editor::sync::{collect_editor_changes, send_as_new};
 use crate::editor::types::{EditedValues, EditorChangeSet, SentParts};
 use crate::snapshot::export::{collect_publish_hashes, is_store_path};
 use crate::system::files::{OnDrop, sha256_hex, write_bytes_if_changed};
+use anyhow::ensure;
 
 const SERVICES: [(&str, &str); 2] = [(ROOT, SERVICE), ("root2", "ServerStorage")];
 
@@ -45,8 +46,8 @@ struct Sides {
 
 /// How often a request left the baseline unknown and had it follow, and after
 /// how many steps Studio held what the files do, and the baseline the same.
-static FOLLOWED: [std::sync::atomic::AtomicUsize; 4] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+static FOLLOWED: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
 fn count(index: usize) {
     FOLLOWED[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1136,6 +1137,45 @@ fn synced_project(
     Ok((sides, selection))
 }
 
+/// The instances of a store by their ids, each with that of what holds it.
+fn held_rows(
+    store: Option<&SnapshotEntry>,
+) -> Result<BTreeMap<String, (Option<String>, SettingsBytecodeInstance)>> {
+    let rows = settings_document(store)?.instances;
+    let ids = (rows.iter().map(|row| row.settings_id.clone())).collect::<Vec<_>>();
+    let by_id = rows.into_iter().map(|mut row| {
+        let holder = row.parent_index.take().map(|holder| ids[holder].clone());
+        (row.settings_id.clone(), (holder, row))
+    });
+    Ok(by_id.collect())
+}
+
+/// Whether the last sync knows the files as they are, to the byte. Of a script
+/// that a push of named values made, it may lack the `UniqueId`, which such a
+/// push does not send.
+fn are_known([known, files]: &[ProjectSnapshot; 2]) -> Result<bool> {
+    for path in known.entries.keys().chain(files.entries.keys()) {
+        let [known, files] = [known, files].map(|side| side.entries.get(path));
+        if known == files {
+            continue;
+        }
+        if !is_store_path(path) || known.is_none() || files.is_none() {
+            return Ok(false);
+        }
+        let (known, mut files) = (held_rows(known)?, held_rows(files)?);
+        let mut unsent = false;
+        for (id, (_, row)) in &mut files {
+            if (known.get(id)).is_some_and(|(_, row)| !row.properties.contains_key("UniqueId")) {
+                unsent |= row.properties.remove("UniqueId").is_some();
+            }
+        }
+        if !unsent || known != files {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
     let (mut rng, mut counter) = (Rng(seed), 0);
     let (mut sides, _selection) = synced_project(root, &mut rng, &mut counter)?;
@@ -1214,9 +1254,8 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
             let mut held = [baseline.clone(), capture_snapshot(root, &Sides::scopes())?];
             held.iter_mut()
                 .for_each(|side| side.entries.retain(|path, _| !folders.contains(path)));
-            if held[0] == held[1] {
-                count(3);
-            }
+            let step = log.last().unwrap();
+            ensure!(are_known(&held)?, "{step}: the last sync knows other files");
         }
     }
     Ok(())
@@ -1233,11 +1272,11 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
         &[90, 147, 4505, 4559, 995003702, 996020969, 998028104],
         run_sync_seed,
     );
-    let [lost, followed, alike, same] =
+    let [lost, followed, alike] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(
-        lost > 0 && followed > lost * 4 && alike == same,
-        "{lost} {followed} {alike} {same}"
+        lost > 0 && followed > lost * 4 && alike > 0,
+        "{lost} {followed} {alike}"
     );
 }
 
