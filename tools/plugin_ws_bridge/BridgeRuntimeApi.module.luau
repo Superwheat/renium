@@ -5887,12 +5887,18 @@ updateMouse()
 		return shown.before
 	end
 
+	local function whyPaused(): string?
+		return if RunService.RunState == Enum.RunState.Paused
+			then "This test is paused in Studio and goes on once Resume is pressed there; `rbx play -r` starts a new one"
+			else nil
+	end
+
 	function api.executeLuau(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
 		if (runtimeContext.bridgeRole == "play-server" or runtimeContext.bridgeRole == "play-client")
 			and not RunService:IsRunning() then
-			return { ok = false, error = "This Play runtime is stopping or restarting",
+			return { ok = false, error = whyPaused() or "This Play runtime is stopping or restarting",
 				context = if runtimeContext.bridgeRole == "play-server" then "server" else "client" }
 		end
 		local code = tostring(params.code or "")
@@ -6441,6 +6447,7 @@ updateMouse()
 				ok = true,
 				action = "players",
 				running = RunService:IsRunning(),
+				paused = whyPaused(),
 				players = testPlayerNames(),
 				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,

@@ -79,6 +79,7 @@ local function studio(role)
 			PlayerRemoving = { Connect = function(_, handler) self.leave = handler end },
 		},
 	}
+	self.runService = services.RunService
 	local anyMember = setmetatable({ Connect = function() return { Disconnect = function() end } end }, {
 		__call = function() return {} end,
 	})
@@ -149,7 +150,10 @@ do
 	assert(not server.play({}).running, "a server whose close callbacks run is ending")
 	server = studio("play-server")
 	server.running = false
-	assert(not server.play({ listPlayers = true }).running, "players of a server that does not run yet are not ready")
+	local early = server.play({ listPlayers = true })
+	assert(not early.running and early.paused == nil, "players of a server that does not run yet are not ready")
+	server.runService.RunState = roblox.Enum.RunState.Paused
+	assert(server.play({ listPlayers = true }).paused ~= nil, "a start hears of a test that a person paused")
 
 	server = studio("play-server")
 	server.endTestWorks = false
