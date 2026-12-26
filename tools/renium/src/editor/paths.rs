@@ -265,10 +265,11 @@ pub(crate) fn project_script_path(
     })
 }
 
-/// The files of the folders asked about, each folder listed once: Windows
-/// takes as long to list a folder as to say whether one file is there.
+/// The files of the folders asked about, each listed once a second file of it
+/// is: Windows takes as long to list a folder as to say whether one file is
+/// there.
 #[derive(Default)]
-pub(crate) struct ListedFiles(RefCell<HashMap<PathBuf, HashSet<OsString>>>);
+pub(crate) struct ListedFiles(RefCell<HashMap<PathBuf, Option<HashSet<OsString>>>>);
 
 impl ListedFiles {
     pub(crate) fn has(&self, path: &Path) -> bool {
@@ -276,14 +277,17 @@ impl ListedFiles {
             return false;
         };
         let mut folders = self.0.borrow_mut();
-        if !folders.contains_key(folder) {
+        let Some(files) = folders.get_mut(folder) else {
+            folders.insert(folder.to_path_buf(), None);
+            return path.is_file();
+        };
+        let files = files.get_or_insert_with(|| {
             let entries = fs::read_dir(folder).into_iter().flatten().flatten();
             let files = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
-            let names = files.map(|entry| entry.file_name()).collect();
-            folders.insert(folder.to_path_buf(), names);
-        }
+            files.map(|entry| entry.file_name()).collect()
+        });
         // A link and another spelling of the name lead to a file as well.
-        folders[folder].contains(name) || path.is_file()
+        files.contains(name) || path.is_file()
     }
 }
 
