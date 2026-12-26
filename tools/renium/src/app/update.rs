@@ -3580,18 +3580,52 @@ fn editor_manages(root: &Path, cli: &Path) -> bool {
         .is_none_or(|(root, cli)| root == cli)
 }
 
+/// Where the installers find the command of an editor that is not on PATH.
+fn editor_folders() -> Vec<PathBuf> {
+    let (roots, folders): (_, &[&str]) = if cfg!(windows) {
+        let root = |name| env::var_os(name).map(PathBuf::from);
+        let programs = root("LOCALAPPDATA").map(|root| root.join("Programs"));
+        (
+            [programs, root("ProgramFiles"), root("ProgramFiles(x86)")],
+            &[
+                r"cursor\resources\app\bin",
+                r"Microsoft VS Code\bin",
+                r"Microsoft VS Code Insiders\bin",
+                r"Windsurf\bin",
+            ],
+        )
+    } else if cfg!(target_os = "macos") {
+        let own = home_directory().map(|home| home.join("Applications"));
+        (
+            [Some("/Applications".into()), own, None],
+            &[
+                "Cursor.app/Contents/Resources/app/bin",
+                "Visual Studio Code.app/Contents/Resources/app/bin",
+                "Visual Studio Code - Insiders.app/Contents/Resources/app/bin",
+                "Windsurf.app/Contents/Resources/app/bin",
+                "VSCodium.app/Contents/Resources/app/bin",
+            ],
+        )
+    } else {
+        return Vec::new();
+    };
+    let roots = roots.into_iter().flatten();
+    roots
+        .flat_map(|root| folders.iter().map(move |folder| root.join(folder)))
+        .collect()
+}
+
 fn find_editor_clis() -> Vec<PathBuf> {
     let suffixes: &[&str] = if cfg!(windows) {
         &[".cmd", ".exe"]
     } else {
         &[""]
     };
-    let Some(path) = env::var_os("PATH") else {
-        return Vec::new();
-    };
+    let path = env::var_os("PATH").unwrap_or_default();
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for directory in env::split_paths(&path) {
+    // Of two commands of one editor the later counts.
+    for directory in editor_folders().into_iter().chain(env::split_paths(&path)) {
         for suffix in suffixes {
             for (kind, _) in EDITORS {
                 let candidate = directory.join(format!("{kind}{suffix}"));
@@ -3910,6 +3944,37 @@ mod result_tests {
         assert_eq!(fs::read(&program).unwrap(), b"old");
         assert!(guides.join("sync.md").is_file() && !guides.join("new.md").exists());
         assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 2);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn an_update_finds_an_editor_where_the_installer_does() {
+        let folders = editor_folders();
+        let named: Vec<&str> = if cfg!(windows) {
+            let installer = include_str!("../../package/install.ps1").lines();
+            installer
+                .filter_map(|line| line.split_once('}')?.1.rsplit_once('\\'))
+                .filter(|(folder, file)| folder.ends_with(r"\bin") && file.ends_with(".cmd\""))
+                .map(|(folder, _)| {
+                    folder
+                        .trim_start_matches(r"\Programs")
+                        .trim_start_matches('\\')
+                })
+                .collect()
+        } else {
+            let installer = include_str!("../../package/install.sh").split("app_name=\"");
+            installer
+                .skip(1)
+                .filter_map(|rest| Some(rest.split_once('"')?.0))
+                .collect()
+        };
+        assert!(named.len() >= 5, "{named:?}");
+        for name in named {
+            let known = folders
+                .iter()
+                .any(|folder| folder.to_string_lossy().contains(name));
+            assert!(known, "{name}: {folders:?}");
+        }
     }
 
     #[test]
