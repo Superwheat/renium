@@ -638,18 +638,24 @@ pub(super) struct FollowedBaseline {
 }
 
 impl FollowedBaseline {
-    pub(super) fn with_files(self) -> Option<VerifiedFullPush> {
-        let Some(files) = self.files else {
-            return Some(self.held);
+    /// Waits for its files. Gives whether they are known.
+    pub(super) fn wait_for_files(&mut self) -> bool {
+        let Some(files) = self.files.take() else {
+            return true;
         };
-        let files = files.join().ok()??;
-        Some(VerifiedFullPush {
-            project: files.project,
-            sourcemap: files.sourcemap,
-            pulled: files.pulled,
-            left: files.left,
-            ..self.held
-        })
+        let Some(files) = files.join().ok().flatten() else {
+            self.files = Some(std::thread::spawn(|| None));
+            return false;
+        };
+        self.held.project = files.project;
+        self.held.sourcemap = files.sourcemap;
+        self.held.pulled = files.pulled;
+        self.held.left = files.left;
+        true
+    }
+
+    pub(super) fn with_files(mut self) -> Option<VerifiedFullPush> {
+        self.wait_for_files().then_some(self.held)
     }
 
     /// Holds it for the requests after, as `keep_baseline` does.

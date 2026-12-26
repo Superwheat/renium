@@ -3531,12 +3531,14 @@ fn push_named(
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    if edit.is_none() && edited.is_empty() && !partly_sent.is_empty() {
-        leased = leased.and_then(LeasedBaseline::with_files);
-        found.lock_recover().own_places =
-            (leased.as_ref()).and_then(|leased| leased.own_places(root, &synced, &partly_sent));
-    } else if is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH {
-        leased = leased.and_then(LeasedBaseline::with_files);
+    let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
+    if let Some(leased) = &mut leased
+        && (sends_parts || is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH)
+    {
+        leased.wait_for_files();
+        if sends_parts {
+            found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
+        }
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
@@ -4049,16 +4051,26 @@ impl<'a> LeasedBaseline<'a> {
         Some(places)
     }
 
-    /// This one with its files, or none where they are not known.
-    fn with_files(self) -> Option<Self> {
-        let held = self.followed.with_files()?.settled()?;
-        let followed = FollowedBaseline { held, files: None };
-        Some(Self { followed, ..self })
+    /// Waits for its files, as Studio holds them, where they are known. The
+    /// lease stays either way: the plugin would track the whole place anew.
+    fn wait_for_files(&mut self) {
+        let held = &mut self.followed;
+        if held.wait_for_files()
+            && let Err(error) = held.held.left.settle(&mut held.held.project)
+        {
+            baseline_not_kept(&error);
+            held.files = Some(std::thread::spawn(|| None));
+        }
     }
 
-    /// Studio's copy of the store at `path`.
+    /// Studio's copy of the store at `path`, where it is known.
     fn store(&self, path: &Path) -> Option<&[u8]> {
-        match self.followed.held.project.entries.get(path)? {
+        let known = self
+            .followed
+            .files
+            .is_none()
+            .then_some(&self.followed.held)?;
+        match known.project.entries.get(path)? {
             SnapshotEntry::File(store) => Some(store),
             _ => None,
         }
