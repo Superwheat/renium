@@ -25,6 +25,7 @@ impl Fixture {
         let stream = routing_tests::connect(&bridge, 0, info);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&requests);
+        let held = saved_terrain(&[7; 300]);
         let plugin = std::thread::spawn(move || {
             let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
             while let Ok(message) = socket.read() {
@@ -35,7 +36,16 @@ impl Fixture {
                 assert_eq!(request["method"], "getEditorTransactionState");
                 let params = request["params"].take();
                 let indices = params["nativeRootWrites"].as_array();
-                let result = if params.get("describeNativeRootWrites").is_some() {
+                let result = if params["captureTerrainPayload"] == true {
+                    match many_at_once {
+                        true => json!({"terrainPayloadHeld": true}),
+                        false => json!({"terrainPayload": held}),
+                    }
+                } else if let Some(start) = params["terrainPayloadStart"].as_u64() {
+                    let start = start as usize;
+                    let last = held.len().min(start + 99);
+                    json!({"start": start, "nextStart": last + 1, "total": held.len(), "chunk": held[start - 1..last]})
+                } else if params.get("describeNativeRootWrites").is_some() {
                     json!({"nativeRootTargets": moved})
                 } else if params.get("loadMeshes").is_some() {
                     json!({"failedMeshes": []})
@@ -50,8 +60,11 @@ impl Fixture {
                         "nativeRootWrite": params["nativeRootWrite"],
                         "historyRecording": "test-recording", "terrainBaseline": "test-baseline"})
                 };
+                // The answer that a write of 9 began does not arrive.
+                let lost = params["nativeRootWrites"] == json!([9]);
+                let ok = !lost || params["finishNativeRootWrites"] == true;
                 calls.lock().unwrap().push(params);
-                let answer = json!({"id":request["id"],"ok":true,"result":result});
+                let answer = json!({"id":request["id"],"ok":ok,"result":result,"error":"lost"});
                 socket
                     .send(Message::Text(answer.to_string().into()))
                     .unwrap();
@@ -88,7 +101,14 @@ impl Fixture {
     /// indices, and the changed ones or the fidelity after a `*`.
     fn fences(&self) -> Vec<String> {
         let requests = self.requests.lock().unwrap();
-        let named = requests.iter().skip(1).map(|params| {
+        let reads = [
+            "captureTerrainPayload",
+            "terrainPayloadStart",
+            "describeNativeRootWrites",
+        ];
+        let writes = (requests.iter())
+            .filter(|params| !reads.iter().any(|read| params.get(*read).is_some()));
+        let named = writes.map(|params| {
             assert_eq!(params["transactionId"], "transaction");
             let one = &params["nativeRootWrite"];
             let writes = if one.is_null() {
@@ -111,6 +131,15 @@ impl Fixture {
         });
         named.collect()
     }
+}
+
+fn saved_terrain(voxels: &[u8]) -> String {
+    let voxels = rbx_dom_weak::types::BinaryString::from(voxels);
+    let terrain = rbx_dom_weak::InstanceBuilder::new("Terrain");
+    let dom = rbx_dom_weak::WeakDom::new(terrain.with_property("SmoothGrid", voxels));
+    let mut saved = Vec::new();
+    rbx_binary::to_writer(&mut saved, &dom, &[dom.root_ref()]).unwrap();
+    base64::encode(saved)
 }
 
 impl Drop for Fixture {
@@ -282,6 +311,10 @@ fn a_failed_write_ends_its_fence_with_nothing_done() {
         "{error}"
     );
     assert_eq!(fixture.fences(), ["begin [1,2]", "end []*[1,2]"]);
+    let fixture = Fixture::new(json!([]), &[("Workspace[1].same[9]:SourceAssetId", "-1")]);
+    let lost = fixture.apply(&[write(9, "Part", "SourceAssetId", json!(7))]);
+    assert!(lost.is_err());
+    assert_eq!(fixture.fences(), ["begin [9]", "end []*[9]"]);
 }
 
 #[test]
@@ -293,14 +326,18 @@ fn terrain_is_written_in_a_fence_of_its_own_after_the_rest() -> Result<()> {
         "SmoothGrid":{"_type":"BinaryString","base64":"AA=="},
         "PhysicsGrid":{"_type":"BinaryString","base64":""},
     });
-    fixture.apply(&[terrain, write(2, "Part", "SourceAssetId", json!(7))])?;
+    let written = fixture.apply(&[terrain, write(2, "Part", "SourceAssetId", json!(7))])?;
+    let before = written.before_terrain_grids.unwrap();
+    assert_eq!(before["SmoothGrid"]["base64"], base64::encode([7; 300]));
     assert_eq!(fixture.native.borrow().writes, 1);
     assert_eq!(
         fixture.fences(),
         ["begin [2]", "end [2]*[2]", "begin [1]", "end [1]*[1]"]
     );
     let requests = fixture.requests.lock().unwrap();
-    assert_eq!(requests[3]["captureTerrainPayload"], true);
-    assert_eq!(requests[4]["nativeTerrainBaseline"], "test-baseline");
+    assert_eq!(requests[0]["captureTerrainPayload"], true);
+    assert!(requests[2]["terrainPayloadStart"].is_u64());
+    let last = requests.last().unwrap();
+    assert_eq!(last["nativeTerrainBaseline"], "test-baseline");
     Ok(())
 }
