@@ -1,6 +1,7 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
+local BridgePace = require(script.Parent.BridgePace)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
 	else (if script.Parent and script.Parent:FindFirstChild("BridgeWatchdog")
@@ -4014,7 +4015,7 @@ updateMouse()
 		local actionUnixMs, timedAction
 		local function actsNow(action)
 			if action == timedAction then
-				actionUnixMs = DateTime.now().UnixTimestampMillis
+				actionUnixMs = BridgePace.unixMillis()
 			end
 		end
 		local function restGui(target, action)
@@ -4811,7 +4812,7 @@ updateMouse()
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
 					if actions[1].timed then
-						actionUnixMs, timedAction = DateTime.now().UnixTimestampMillis, action
+						actionUnixMs, timedAction = BridgePace.unixMillis(), action
 					end
 					measure = false
 				end

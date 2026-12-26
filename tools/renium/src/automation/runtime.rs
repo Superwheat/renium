@@ -42,10 +42,10 @@ use crate::snapshot::export::{
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
-    get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
-    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
-    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
-    type_result, ui_result, wait_until_result,
+    fixed_wait_seconds, get_console_output_result, goto_result, input_result, kill_orphans_result,
+    load_view, orphan_summaries, pass_time, press_result, record_end_result, record_start_result,
+    screen_condition, screen_result, sessions, shot_result, start_stop_play_result,
+    studio_change_state_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -3018,6 +3018,9 @@ fn automation_dispatch_operation(
         }
         op::WAIT => {
             let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
+            if let Some(seconds) = fixed_wait_seconds(&parsed.condition) {
+                return Ok(json!({ "waitedSeconds": pass_time(bridge, seconds) }));
+            }
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {

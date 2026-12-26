@@ -678,8 +678,8 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		end },
 		os = virtualOs,
 		task = virtualTask,
-		DateTime = { now = function() return { UnixTimestampMillis = math.round(virtualClock * 1000) } end },
-		script = { Parent = { BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
+			BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()

@@ -1,0 +1,61 @@
+#include "../renium_pace_macos.mm"
+#include "pace.h"
+
+extern "C" bool ReniumStudioIsActive() { return false; }
+
+namespace {
+// Adding something keeps the two functions from becoming one.
+__attribute__((noinline)) std::int64_t GameTime() { return time(nullptr) + 1; }
+__attribute__((noinline)) std::int64_t StudioTime() { return time(nullptr) + 2; }
+
+double Clock() { return static_cast<double>(mach_absolute_time()) / static_cast<double>(second); }
+
+void WaitForAddress(double seconds) {
+    std::uint32_t never = 0;
+    __ulock_wait(kCompare | kNoErrno, &never, 0, static_cast<std::uint32_t>(seconds * 1e6 + 1));
+}
+
+void WaitForCondition(double seconds) {
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
+    const auto length = Spec(static_cast<std::int64_t>(seconds * 1e9));
+    pthread_mutex_lock(&mutex);
+    pthread_cond_timedwait_relative_np(&condition, &mutex, &length);
+    pthread_mutex_unlock(&mutex);
+}
+
+void WaitTillDate(double seconds) {
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    const auto till = Spec(Nanos(now) + static_cast<std::int64_t>(seconds * 1e9));
+    pthread_mutex_lock(&mutex);
+    pthread_cond_timedwait(&condition, &mutex, &till);
+    pthread_mutex_unlock(&mutex);
+}
+
+void WaitForNotice(double seconds) {
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::unique_lock lock(mutex);
+    condition.wait_for(lock, std::chrono::duration<double>(seconds));
+}
+
+void SleepSpec(double seconds) {
+    const auto length = Spec(static_cast<std::int64_t>(seconds * 1e9));
+    nanosleep(&length, nullptr);
+}
+}
+
+int main() {
+    const char* problem = ReniumPace("renium-pace-test-" + std::to_string(getpid()));
+    if (problem) std::fprintf(stderr, "%s\n", problem);
+    CHECK(!problem);
+    TestThePace({
+        &Clock, &GameTime, &StudioTime,
+        [](std::tm& date, std::int64_t asked) { const time_t time = asked; return gmtime_r(&time, &date) != nullptr; },
+        {&WaitForAddress, &WaitForCondition, &WaitTillDate, &WaitForNotice, &SleepSpec,
+            [](double seconds) { std::this_thread::sleep_for(std::chrono::duration<double>(seconds)); }},
+    });
+}

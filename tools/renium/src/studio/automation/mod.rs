@@ -28,7 +28,7 @@ use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    OLDER_PLUGIN, RuntimeGateGuard, is_response_timeout, request_edit_runtime,
+    OLDER_PLUGIN, RuntimeGateGuard, TestClock, is_response_timeout, request_edit_runtime,
 };
 use crate::studio::fps::{self, Lift};
 use crate::studio::input as input_inject;
@@ -2404,6 +2404,7 @@ fn await_console_text(
     args: &StartStopPlayArgs,
 ) -> std::result::Result<(), Unmet> {
     let started = Instant::now();
+    let mut skipped = 0.0;
     let sides = if has_client {
         &["server", "client"][..]
     } else {
@@ -2426,13 +2427,15 @@ fn await_console_text(
             let entry = entries.iter().find(has_text);
             found = found.or_else(|| Some((*side, entry?.clone())));
         }
-        if found.is_some() || watch.ended() || started.elapsed().as_secs_f64() >= args.until_timeout
-        {
+        let waited = started.elapsed().as_secs_f64() + skipped;
+        if found.is_some() || watch.ended() || waited >= args.until_timeout {
             break found;
         }
-        thread::sleep(Duration::from_millis(100));
+        let asked = Instant::now();
+        let passed = fixed_wait_result("100ms", 0.1, &args.bridge)["waitedSeconds"].as_f64();
+        skipped += (passed.unwrap_or_default() - asked.elapsed().as_secs_f64()).max(0.0);
     };
-    let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let seconds = ((started.elapsed().as_secs_f64() + skipped) * 10.0).round() / 10.0;
     if let Some((side, entry)) = matched {
         result["untilConsole"] = json!({
             "text": text,
@@ -5414,7 +5417,7 @@ fn play_virtual_input(
         let awaited = (held.is_empty() && !keys_held)
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
-            .map(|click| (click["step"].as_u64(), Instant::now() + CLICK_TARGET_WAIT));
+            .map(|click| (click["step"].as_u64(), TestClock::start()));
         batch
             .iter()
             .for_each(|action| note_held_input(&mut held, action));
@@ -5456,15 +5459,15 @@ fn play_virtual_input(
             let Some(failure) = virtual_input_failure(&batch, &result) else {
                 break result;
             };
-            let waits = awaited.is_some_and(|(step, deadline)| {
+            let waits = awaited.is_some_and(|(step, clock)| {
                 result.get("failedStep").and_then(Value::as_u64) == step
                     && click_target_may_appear(&failure.message, step, &result)
-                    && Instant::now() < deadline
+                    && clock.seconds() < CLICK_TARGET_WAIT
             });
             if !waits {
                 return Err(failure.into());
             }
-            thread::sleep(CLICK_TARGET_POLL);
+            pause(bridge, CLICK_TARGET_POLL);
         };
         if let Some(native) = result
             .as_object_mut()
@@ -5632,7 +5635,7 @@ fn with_clickable_now(message: &str, source: &Value) -> String {
 }
 
 /// How long a click waits for its target to exist, show and be reachable.
-const CLICK_TARGET_WAIT: Duration = Duration::from_secs(2);
+const CLICK_TARGET_WAIT: f64 = 2.0;
 const CLICK_TARGET_POLL: Duration = Duration::from_millis(150);
 
 const PRESS_ANSWER_MS: u64 = 1_500;
@@ -5901,14 +5904,14 @@ fn gui_input_bounds_settled(
     path: Option<&str>,
     id: Option<&str>,
 ) -> Result<(Value, f64, f64)> {
-    let started = Instant::now();
+    let clock = TestClock::start();
     loop {
         match gui_input_bounds(bridge, player, path, id) {
             Err(error)
                 if error.to_string().contains("matched nothing under")
-                    && started.elapsed() < CLICK_TARGET_WAIT =>
+                    && clock.seconds() < CLICK_TARGET_WAIT =>
             {
-                std::thread::sleep(CLICK_TARGET_POLL);
+                pause(bridge, CLICK_TARGET_POLL);
             }
             outcome => return outcome,
         }
@@ -6264,15 +6267,63 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
 }
 
 /// `rbx wait 30s` waits that long and nothing else: a sampler's window, or
-/// time for the game to move on, without a condition that never holds.
-fn fixed_wait_result(seconds: f64) -> Value {
+/// time for the game to move on, without a condition that never holds. A test
+/// passes them itself. What it does not pass, and all of it without one, is
+/// time in which this process sleeps.
+fn fixed_wait_result(condition: &str, seconds: f64, bridge: &BridgeConnectionArgs) -> Value {
     let started = Instant::now();
-    thread::sleep(Duration::from_secs_f64(seconds));
-    json!({
-        "ok": true,
-        "action": "wait",
-        "waitedSeconds": started.elapsed().as_secs_f64(),
-    })
+    let passed = daemon_result(
+        op::WAIT,
+        None,
+        json!({ "condition": condition, "timeout": seconds }),
+        false,
+        Some(bridge),
+    );
+    let passed = passed
+        .ok()
+        .and_then(|passed| passed["waitedSeconds"].as_f64());
+    let mut waited = passed.unwrap_or(0.0).max(started.elapsed().as_secs_f64());
+    if waited < seconds {
+        let left = Duration::from_secs_f64(seconds - waited);
+        thread::sleep(left);
+        waited += left.as_secs_f64();
+    }
+    json!({ "ok": true, "action": "wait", "waitedSeconds": waited })
+}
+
+/// Lets this many seconds of the running test pass, in turns with other waits.
+/// Answers how many did: none without a test, less when it ends.
+pub(crate) fn pass_time(bridge: &BridgeServer, seconds: f64) -> f64 {
+    let Some(play) = bridge.play_runtime_for_selector(BridgeTarget::Main, None) else {
+        return 0.0;
+    };
+    let lane = format!("{play}/wait");
+    let clock = TestClock::start();
+    loop {
+        let left = seconds - clock.seconds();
+        if left <= 0.0 {
+            return clock.seconds();
+        }
+        let slice = left.min(WAIT_PROBE_SLICE_SECONDS);
+        let passed = wait_turn(bridge, &lane, &clock).and_then(|_turn| {
+            bridge.call_for_selector_with_timeout(
+                "passTime",
+                json!({ "seconds": slice }),
+                BridgeTarget::Main,
+                None,
+                Some(Duration::from_secs_f64(slice + WAIT_PROBE_OVERRUN_SECONDS)),
+            )
+        });
+        if passed.is_err() {
+            return clock.seconds();
+        }
+    }
+}
+
+/// `pass_time` that lasts as long where no test runs.
+fn pause(bridge: &BridgeServer, length: Duration) {
+    let left = length.as_secs_f64() - pass_time(bridge, length.as_secs_f64());
+    thread::sleep(Duration::from_secs_f64(left.max(0.0)));
 }
 
 /// A player's death before the wait for it begins: a chunk is handed a living
@@ -6351,8 +6402,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         .slice
         .map_or(timeout, |slice| timeout.min(args.waited + slice));
     let interval = args.interval.clamp(0.05, WAIT_PROBE_SLICE_SECONDS);
-    let started = Instant::now();
-    let elapsed = || args.waited + started.elapsed().as_secs_f64();
+    let clock = TestClock::start();
+    let elapsed = || args.waited + clock.seconds();
     let mut next_look = if args.waited < 1.0 {
         0.0
     } else {
@@ -6383,7 +6434,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         Err(said.map_or(error.clone(), |said| format!("{error}; {said}")))
     };
     loop {
-        let turn = lane.as_deref().map(|lane| wait_turn(bridge, lane, started));
+        let turn = lane.as_deref().map(|lane| wait_turn(bridge, lane, &clock));
         let turn = turn.transpose()?;
         // What a script did before it ended gets one more check.
         let ended = watch.ended();
@@ -6824,9 +6875,9 @@ fn wait_probe_run_limit(slice: f64, remaining: f64, has_result: bool) -> f64 {
 fn wait_turn<'a>(
     bridge: &'a BridgeServer,
     lane: &str,
-    started: Instant,
+    clock: &TestClock,
 ) -> Result<Option<RuntimeGateGuard<'a>>> {
-    if started.elapsed() > WAIT_TURN_PAUSE {
+    if clock.seconds() > WAIT_TURN_PAUSE.as_secs_f64() {
         thread::sleep(WAIT_TURN_PAUSE);
     }
     let lease = bridge.active_request_lease();
@@ -7677,13 +7728,10 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
 }
 
 pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
-    // A fixed wait is this process sleeping. Sent to the daemon it would hold
-    // its Studio's request gate, and every other command for that Studio
-    // would answer "Studio is busy" until the wait ended.
     let fixed = fixed_wait_seconds(&args.condition)
         .map(run_limit)
         .transpose()?
-        .map(fixed_wait_result);
+        .map(|seconds| fixed_wait_result(&args.condition, seconds, &args.bridge));
     let condition = match fixed.is_some() {
         true => "true".to_string(),
         false => asked_condition(&args),

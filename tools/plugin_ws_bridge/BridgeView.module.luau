@@ -406,7 +406,7 @@ function BridgeView.create(context)
 	-- Follows for a recording how the target or the camera moves and, if asked,
 	-- the sounds, and tells both for the seconds of its video.
 	local function watch(view, params, target)
-		local from = DateTime.now().UnixTimestampMillis
+		local from = context.unixMs()
 		local function follow(report, stop)
 			if report then
 				table.insert(view.undo, stop)
@@ -634,7 +634,7 @@ function BridgeView.create(context)
 					put(view.undo, ...)
 				end
 			end)
-			local at = DateTime.now().UnixTimestampMillis
+			local at = context.unixMs()
 			return { ok = true, actionUnixMs = at, effect = context.effects.tell(view.effects, true) }
 		elseif params.action ~= "prepare" then
 			return { ok = false, error = "cameraCapture action must be prepare, name, play or restore" }
@@ -649,6 +649,9 @@ function BridgeView.create(context)
 		local token = HttpService:GenerateGUID(false)
 		local view = { undo = {}, effects = {}, leaseId = if params.seconds then nil else leaseId }
 		views[token] = view
+		if params.watch then
+			table.insert(view.undo, context.keepReal())
+		end
 		local ok, result = pcall(prepare, params, view)
 		if not ok then
 			finish(token)
