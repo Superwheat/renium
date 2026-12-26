@@ -90,6 +90,9 @@ pub(super) struct OwnOfStore {
     pub(super) synced: BTreeMap<(String, String), Option<Value>>,
     /// The names of those that nothing tells.
     pub(super) unknown: BTreeSet<String>,
+    /// The ids of instances that the files kept and Studio did not have.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) lacked: BTreeSet<String>,
 }
 
 /// What a file held before and after.
@@ -438,6 +441,7 @@ impl SyncHistory {
                     known.values.extend(own.values);
                     known.synced.extend(own.synced);
                     known.unknown.extend(own.unknown);
+                    known.lacked.extend(own.lacked);
                 }
             }
         }
@@ -2459,14 +2463,15 @@ mod tests {
             ids: vec!["part".into()],
         }];
         let found = crate::editor::types::FoundValues {
-            store: None,
             values: own.clone().into(),
+            ..Default::default()
         };
         let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
         let own = OwnOfStore {
             values: own.into(),
             synced: [(named("Transparency"), Some(json!(0.0)))].into(),
             unknown: ["@Unread".to_string()].into(),
+            ..OwnOfStore::default()
         };
         assert!(kept == own);
         SyncHistory::note_own(&root, &set, &store, kept)?;

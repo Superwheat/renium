@@ -546,9 +546,10 @@ impl Control {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let mut state = self.reset_state.lock_recover();
         while state.completed < sequence {
+            // A session that ended reads the files anew when it starts again.
             if *self.finished.lock_recover() {
                 self.release_pause();
-                anyhow::bail!("Live sync watcher stopped before refreshing its project state");
+                return Ok(());
             }
             state = self
                 .reset_event
@@ -4970,6 +4971,14 @@ mod tests {
             session_id: 1,
         };
         stopping.finish();
+        // A push that ends after the session is done all the same.
+        let pushed = Rebase::Captured(CapturedState {
+            full: false,
+            scopes: BTreeSet::new(),
+            entries: BTreeMap::new(),
+            left: BTreeSet::new(),
+        });
+        stopping.rebase_without_resume(pushed).unwrap();
         live.sessions.lock_recover().insert(
             ended.key.clone(),
             Session {

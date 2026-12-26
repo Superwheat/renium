@@ -10,7 +10,7 @@ shift 2
 export XWIN_ACCEPT_LICENSE=1 XWIN_ARCH=x86_64,aarch64
 export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin}"
 sdk="$XWIN_CACHE_DIR/xwin"
-[ -e "$sdk/DONE" ] || cargo xwin cache xwin
+[ -e "$sdk/DONE" ] || cargo xwin cache xwin >&2
 
 for tools in /usr/lib/llvm-*/bin; do
   [ ! -x "$tools/clang-cl" ] || PATH="$tools:$PATH"

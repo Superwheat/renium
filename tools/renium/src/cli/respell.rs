@@ -53,6 +53,8 @@ const SAME: &[(&[&str], &[&str])] = &[
 const ELSEWHERE: &[(&str, &str, &str)] = &[
     ("play", "status", "status"),
     ("lon", "status", "lst"),
+    ("lon", "stop", "lof"),
+    ("lon", "off", "lof"),
     ("lof", "status", "lst"),
     ("rs", "stop", "re"),
     ("re", "start", "rs"),
@@ -804,6 +806,8 @@ mod tests {
                 &["--place", "play", "status"],
             ),
             (&["rs", "stop"], &["re"]),
+            (&["lon", "--stop"], &["lof"]),
+            (&["lon", "off"], &["lof"]),
             (&["dm", "ls"], &["dm", "list"]),
             (
                 &["-w", "30", "l", "return 3"],

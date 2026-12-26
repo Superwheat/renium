@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::system::LockRecover;
+use crate::system::files::read_if_there;
 
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "renium.open-cloud";
@@ -60,12 +61,13 @@ fn store_path() -> Result<PathBuf> {
 }
 
 fn read_store(path: &Path) -> Result<Store> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("{} is not a valid key store", path.display())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
+    read_if_there(path)?.map_or_else(
+        || Ok(Store::default()),
+        |text| {
+            serde_json::from_str(&text)
+                .with_context(|| format!("{} is not a valid key store", path.display()))
+        },
+    )
 }
 
 fn write_store(path: &Path, store: &Store) -> Result<()> {

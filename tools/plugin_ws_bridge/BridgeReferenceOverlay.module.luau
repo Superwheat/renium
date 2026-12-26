@@ -316,7 +316,8 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		prepared: { any },
 		pathSegments: { string },
 		pathOrdinals: { number }?,
-		aliases: { [Instance]: Instance }
+		aliases: { [Instance]: Instance },
+		childIndex: any?
 	): Instance?
 		local selectedGroup = nil
 		local targetLength = 0
@@ -333,10 +334,10 @@ function BridgeReferenceOverlay.create(dependencies: { [string]: any })
 		-- service group must not shadow them or supply stale fallback children.
 		local current = selectedGroup.incomingRootsByPath[incomingRootKey(targetLength, pathSegments, pathOrdinals)]
 		if current == nil then
-			return if selectedGroup.additive then resolvePathSegments(pathSegments, nil, pathOrdinals) else nil
+			return if selectedGroup.additive then resolvePathSegments(pathSegments, nil, pathOrdinals, childIndex) else nil
 		end
 		for index = targetLength + 2, #pathSegments do
-			current = resolveOrdinalChild(current, pathSegments[index], pathOrdinal(pathOrdinals, index))
+			current = resolveOrdinalChild(current, pathSegments[index], pathOrdinal(pathOrdinals, index), childIndex)
 			if current == nil then
 				return nil
 			end

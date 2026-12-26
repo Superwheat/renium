@@ -40,19 +40,31 @@ pub(crate) fn lost_with_a_store(
         })
 }
 
-/// Those of `services` that the last sync with Studio had.
+/// The stores of `services` that the last sync `had` and the files lost, from
+/// the project's root.
+pub(super) fn stores_lost(
+    [root, source]: [&Path; 2],
+    services: &[String],
+    had: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut lost = stores_not_there(root, source, services);
+    lost.retain(|store| had(store));
+    still_gone(root, lost)
+}
+
+/// `stores_lost` since the last sync with Studio.
 pub(super) fn lost_stores(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
 ) -> Result<Vec<PathBuf>> {
-    let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    let mut lost = stores_not_there(root, source, services);
-    if !lost.is_empty() {
-        let synced = synced_files(context, bridge)?;
-        lost.retain(|store| synced.hashes.contains_key(store));
+    let folders = [Path::new(&context.root), Path::new(&context.source)];
+    if stores_not_there(folders[0], folders[1], services).is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(lost)
+    let synced = synced_files(context, bridge)?;
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    Ok(stores_lost(folders, services, had))
 }
 
 /// The files with a store for each of the `differences` where no sync had
@@ -114,8 +126,8 @@ pub(crate) fn gone_with_their_stores(
     followed: &[Followed],
 ) -> HashSet<PathBuf> {
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
-    let mut lost = stores_not_there(root, source, services);
-    lost.retain(|store| synced.hashes.contains_key(store));
+    let had = |store: &Path| synced.hashes.contains_key(store);
+    let lost = stores_lost([root, source], services, had);
     if lost.is_empty() {
         return HashSet::new();
     }

@@ -597,6 +597,9 @@ pub(crate) struct EditorChangeSet {
     /// The stores read for the pushed instances alone where some may be new:
     /// an import takes those from here.
     pub(crate) partly_read: HashMap<String, Arc<SettingsBytecode>>,
+    /// The services where a push of named files or instances sends one without
+    /// all that stands below it, which an import would take along.
+    pub(crate) partly_sent: HashSet<String>,
     /// New instances the push has not told all of: once the import is built,
     /// what it leaves out of them is.
     pub(crate) created: CreatedStores,
@@ -1503,6 +1506,9 @@ pub(crate) type ReplacedFiles = std::collections::BTreeMap<PathBuf, Option<Vec<u
 /// values by the ids of what has them and the names a push sends them under.
 #[derive(Default)]
 pub(crate) struct FoundValues {
+    /// Where alone Studio may hold other values than the last sync, if that is
+    /// known.
+    pub(crate) own_places: Option<HashSet<Vec<String>>>,
     pub(crate) store: Option<Vec<u8>>,
     pub(crate) values: HashMap<(String, String), Option<Value>>,
 }

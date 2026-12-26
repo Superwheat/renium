@@ -18,6 +18,7 @@ use crate::project::config;
 use crate::roblox::services::container_class;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
+use crate::system::files::is_gone;
 
 /// Gives each of `paths` as the base64 text of a model with the instance in
 /// it, or false where Studio has none, or why it cannot, in `refused`. A
@@ -165,10 +166,10 @@ pub(crate) fn add_from_studio(settings_file: &Path, path: &str) -> Result<()> {
 /// there, whole. Nothing the store or a script file holds changes. What
 /// Studio cannot give whole is refused. Says what came from Studio.
 fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Option<String>> {
-    let document = if settings_file.exists() {
-        SettingsBytecode::read_structure_file(settings_file)?
-    } else {
+    let document = if is_gone(settings_file) {
         super::add_batch::new_store_document(settings_file, "")?
+    } else {
+        SettingsBytecode::read_structure_file(settings_file)?
     };
     let missing = paths
         .iter()
@@ -273,7 +274,7 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
         let (Some(source), Some(path)) = (sources.remove(&instance.settings_id), path) else {
             continue;
         };
-        if !path.exists() {
+        if is_gone(&path) {
             writes.insert(path, source);
         } else if fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?
             != source

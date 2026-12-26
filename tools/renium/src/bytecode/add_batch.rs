@@ -63,7 +63,7 @@ use crate::settings::bytecode::{
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
 use crate::settings::tree::editor_service_root_index;
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{exact_path_key, path_key, read_file_if_present};
+use crate::system::files::{exact_path_key, is_gone, path_key, read_file_if_present};
 
 mod keyframes;
 mod limbs;
@@ -1752,7 +1752,7 @@ impl BatchState<'_> {
         let whole = |document| (document, RetainedPropertyColumns::default());
         let (document, stored) = match read {
             Some(read) => read,
-            None if !settings_file.exists() => {
+            None if is_gone(&settings_file) => {
                 whole(new_store_document(&settings_file, service_hint)?)
             }
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
@@ -3570,8 +3570,14 @@ mod tests {
             }
         });
         let store = root.join("instances/ReplicatedStorage.renium");
+        crate::system::files::away_for_a_moment(&store);
+        run(
+            &root,
+            r#"[{"parent":"ReplicatedStorage","name":"Last","class":"Folder"}]"#,
+        )
+        .unwrap();
         let kept = names(&SettingsBytecode::read_file(&store).unwrap());
-        assert_eq!(kept.len(), 1 + EDITORS * EDITS);
+        assert_eq!(kept.len(), 2 + EDITORS * EDITS);
         assert!(
             !root
                 .join("instances/ReplicatedStorage.renium.lock")

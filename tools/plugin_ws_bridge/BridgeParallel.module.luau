@@ -9,6 +9,14 @@ local MAX_SLICE_SECONDS = 0.1
 local REQUEST_SLICE_SECONDS = 0.25
 local MAX_REQUEST_SLICE_SECONDS = 0.5
 
+-- What others changed during the wait is told by deferred signals: they come
+-- before the work goes on.
+local function waitForFrame()
+	task.wait()
+	task.defer(coroutine.running())
+	coroutine.yield()
+end
+
 -- task.spawn runs on the same Luau scheduler: workers must still share frames
 -- with Studio's built-in plugins. Check at item boundaries, keeping small jobs
 -- synchronous and returning whether callers need to invalidate a local cache.
@@ -31,9 +39,9 @@ function BridgeParallel.newWorkBudget(
 		end
 		local started = os.clock()
 		if wrapWait then
-			wrapWait(task.wait)
+			wrapWait(waitForFrame)
 		else
-			task.wait()
+			waitForFrame()
 		end
 		local resumed = os.clock()
 		if observeWait then
@@ -62,9 +70,9 @@ function BridgeParallel.newRequestBudget(wrapWait: ((() -> ()) -> ())?)
 		end
 		local started = os.clock()
 		if wrapWait then
-			wrapWait(task.wait)
+			wrapWait(waitForFrame)
 		else
-			task.wait()
+			waitForFrame()
 		end
 		local resumed = os.clock()
 		if observeWait then

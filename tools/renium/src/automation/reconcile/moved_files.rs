@@ -137,7 +137,8 @@ impl<'a> Folders<'a> {
 /// The stores the last sync had and the files lost, from the project's root.
 fn lost_since<'a>(root: &Path, synced: &'a SyncedFiles) -> impl Iterator<Item = &'a PathBuf> {
     let stores = synced.hashes.keys().filter(|path| is_store_path(path));
-    stores.filter(move |store| !root.join(store).exists())
+    let lost = stores.filter(|store| !root.join(store).exists());
+    still_gone(root, lost.collect()).into_iter()
 }
 
 fn names_of(path: &Path) -> Place {
@@ -424,10 +425,18 @@ fn follow_moves(
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
         files = folders.script_files();
     }
-    let held = files.iter().collect::<HashSet<_>>();
-    let gone = (synced.hashes.iter())
-        .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
-        .collect::<Vec<_>>();
+    let missing = |files: &[PathBuf]| {
+        let held = files.iter().collect::<HashSet<_>>();
+        (synced.hashes.iter())
+            .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
+            .collect::<Vec<_>>()
+    };
+    let mut gone = missing(&files);
+    let paths = gone.iter().map(|(path, _)| path);
+    if still_gone(root, paths.collect()).len() < gone.len() {
+        files = folders.script_files();
+        gone = missing(&files);
+    }
     // A store that gives a script another place than the last sync did, such
     // as after a move no sync has sent.
     let mut edited = folders.named.keys().cloned().collect::<BTreeSet<_>>();
@@ -623,13 +632,17 @@ pub(crate) fn list_where_moved(
 /// `follow_moved_files` before a push of the files, with all their scripts in
 /// place where it sends a store. A push of chosen files follows where one of
 /// them moved, and sends the moved instances too, and the scripts that are
-/// gone from a chosen folder.
+/// gone from a chosen folder. A merged edit leaves the other scripts as they are.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &mut PushEditorChangesArgs,
 ) -> Result<()> {
-    if args.verify || !args.target_settings_ids.is_empty() || !args.target_properties.is_empty() {
+    if args.verify
+        || args.merged_from.is_some()
+        || !args.target_settings_ids.is_empty()
+        || !args.target_properties.is_empty()
+    {
         return Ok(());
     }
     let synced = synced_files(context, bridge)?;

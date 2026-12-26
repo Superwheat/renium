@@ -1576,8 +1576,12 @@ pub(crate) fn make_parent_folders(settings_file: &Path, path: &str) -> Result<()
     let service_hint = crate::project::storage::store_service_name(settings_file);
     let service_hint = service_hint.unwrap_or_default();
     let lock = lock_or_create_service_store(settings_file, &service_hint)?;
-    let document = SettingsBytecode::read_structure_file(settings_file)?;
-    let Some((parent, mut folders)) = Target::path(path).new_place(&document, settings_file) else {
+    let new_place = |store: &SettingsBytecode| Target::path(path).new_place(store, settings_file);
+    if new_place(&SettingsBytecode::read_structure_file(settings_file)?).is_none() {
+        return Ok(());
+    }
+    // A script file may give what the store lacks.
+    let Some((parent, mut folders)) = new_place(&super::read_store(settings_file)?.0) else {
         return Ok(());
     };
     let request = StoreInstanceRequest {

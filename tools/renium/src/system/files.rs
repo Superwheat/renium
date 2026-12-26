@@ -62,6 +62,21 @@ pub(crate) fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Whether nothing is at `path`, also at a second look (`still_gone`).
+pub(crate) fn is_gone(path: &Path) -> bool {
+    !path.exists() && !still_gone(Path::new("."), vec![path]).is_empty()
+}
+
+/// The text of the file at `path`; None where there is none.
+pub(crate) fn read_if_there(path: &Path) -> Result<Option<String>> {
+    let read = || unless_gone(fs::read_to_string(path));
+    let text = match read() {
+        Ok(None) if !is_gone(path) => read(),
+        text => text,
+    };
+    text.with_context(|| format!("Failed to read {}", path.display()))
+}
+
 /// An archive made with another code page unpacks such names on Linux.
 pub(crate) fn check_utf8_name(path: &Path) -> Result<()> {
     anyhow::ensure!(
@@ -490,6 +505,8 @@ impl Recent {
     }
 }
 
+const TEMP_SUFFIX: &str = ".renium-tmp";
+
 /// Where the temporary files of `folder` go.
 pub(crate) fn temp_folder(folder: &Path) -> PathBuf {
     static FOUND: LazyLock<Recent> = LazyLock::new(Default::default);
@@ -520,7 +537,7 @@ fn remove_stale_temps(folder: &Path) {
         };
         // `<file>.<pid>-<sequence>.renium-tmp`, as `temp_path_for` names it.
         let Some((_, owner)) = name
-            .strip_suffix(".renium-tmp")
+            .strip_suffix(TEMP_SUFFIX)
             .and_then(|rest| rest.rsplit_once('.'))
         else {
             continue;
@@ -567,8 +584,9 @@ pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Resu
 /// Windows refuses to replace a file another process holds open for a
 /// moment (an antivirus scan of the file just written, a reader that has not
 /// closed yet) with "Access is denied"; the replacement is retried briefly.
+/// With its log full it did so for up to 2.6 s.
 fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    retry_denied(|| match fs::rename(from, to) {
+    retry_while_denied(100, || match fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             let beside = to.with_file_name(from.file_name().unwrap_or_default());
             let moved = copy_flushed(from, &beside).and_then(|()| fs::rename(&beside, to));
@@ -589,14 +607,18 @@ fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
 
 /// What `act` answers once Windows no longer denies it, asked for a second:
 /// it denies access to a file held open for a moment or about to be gone.
-pub(crate) fn retry_denied<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_while_denied(20, act)
+}
+
+fn retry_while_denied<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt = 0;
     loop {
         match act() {
             Err(error)
                 if cfg!(windows)
                     && error.kind() == io::ErrorKind::PermissionDenied
-                    && attempt < 20 =>
+                    && attempt < tries =>
             {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -604,6 +626,78 @@ pub(crate) fn retry_denied<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Res
             outcome => return outcome,
         }
     }
+}
+
+/// Whether a file can be missing for a moment while it is replaced
+/// (`still_gone`); the tests act as if it could everywhere.
+pub(crate) const FILES_GO_FOR_A_MOMENT: bool = cfg!(any(windows, test));
+
+#[cfg(test)]
+thread_local! {
+    /// What happens beside this test thread while `still_gone` waits.
+    static WHILE_GONE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Takes a file away until this test thread takes a second look, as while it
+/// is replaced.
+#[cfg(test)]
+pub(crate) fn away_for_a_moment(file: &Path) {
+    let (file, away) = (file.to_path_buf(), temp_path_for(file));
+    fs::rename(&file, &away).unwrap();
+    WHILE_GONE.set(Some(Box::new(move || fs::rename(away, file).unwrap())));
+}
+
+/// Those of `gone`, files that the project at `root` had, that are not there
+/// on a second look. While NTFS waits for room in its log, a file that is
+/// replaced has no name, for up to 400 ms. A small write of our own waits for
+/// the same room, and the file is mostly back after it; one that Renium
+/// replaces is waited for as long as what takes its place is there.
+pub(crate) fn still_gone<P: AsRef<Path>>(root: &Path, mut gone: Vec<P>) -> Vec<P> {
+    if gone.is_empty() || !FILES_GO_FOR_A_MOMENT {
+        return gone;
+    }
+    let small = temp_path_for(&root.join(&gone[0]));
+    let _ = fs::write(&small, b"").and_then(|()| fs::remove_file(&small));
+    #[cfg(test)]
+    if let Some(happens) = WHILE_GONE.take() {
+        happens();
+    }
+    for _ in 0..100 {
+        let mut temps = files_in(small.parent());
+        temps.retain(|temp| temp.ends_with(TEMP_SUFFIX));
+        let mut there = HashMap::new();
+        gone.retain(|path| {
+            let folder = path.as_ref().parent();
+            let files = there.entry(folder.map(Path::to_path_buf));
+            let files =
+                files.or_insert_with(|| files_in(folder.map(|path| root.join(path)).as_deref()));
+            !files.contains(&name_of(path.as_ref()))
+        });
+        let replaced = |path: &P| {
+            let name = name_of(path.as_ref());
+            temps.iter().any(|temp| temp.starts_with(&name))
+        };
+        if temps.is_empty() || !gone.iter().any(replaced) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    gone
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// The names of the files in a folder.
+fn files_in(folder: Option<&Path>) -> HashSet<String> {
+    let entries = folder.and_then(|folder| fs::read_dir(folder).ok());
+    (entries.into_iter().flatten().flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Moves `from` to `to` without replacing what is there, which fails with
@@ -675,7 +769,7 @@ pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
-    name.push(format!(".{}-{sequence}.renium-tmp", std::process::id()));
+    name.push(format!(".{}-{sequence}{TEMP_SUFFIX}", std::process::id()));
     temp_folder(path.parent().unwrap_or(Path::new(""))).join(name)
 }
 

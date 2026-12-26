@@ -67,6 +67,23 @@ fn add_instance_creates_scripts_adopts_files_and_refuses_conflicts() {
         local["sourceWrites"],
         json!(["<root>/src/Workspace/Lobby/Client.client.luau"])
     );
+    // A parent that only its file gives is no missing folder.
+    let kit = fx.service_dir("Workspace").join("Kit/init.luau");
+    fs::create_dir_all(kit.parent().unwrap()).unwrap();
+    fs::write(&kit, "return 'kit'\n").unwrap();
+    for (parent, name) in [("Kit", "Pad"), ("Kit.Deep", "Knob")] {
+        fx.text(&["ba", "-f", &store, "-I", parent, "-n", name, "-c", "Part"])
+            .ok();
+    }
+    let rows = fx.read_store("Workspace").instances;
+    let kits = rows.iter().filter(|row| row.name == "Kit");
+    let kits = kits.map(|row| &*row.class_name).collect::<Vec<_>>();
+    assert_eq!(kits, ["ModuleScript"]);
+    let above = |name: &str| {
+        let row = rows.iter().find(|row| row.name == name).unwrap();
+        &*rows[row.parent_index.unwrap()].name
+    };
+    assert_eq!(["Pad", "Knob", "Deep"].map(above), ["Kit", "Deep", "Kit"]);
     let adopted_file = fx.service_dir("Workspace").join("Adopted.luau");
     fs::write(&adopted_file, "return 'adopted'\n").unwrap();
     let adopted = fx

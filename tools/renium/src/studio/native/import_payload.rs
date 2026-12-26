@@ -320,13 +320,15 @@ fn record_cross_batch_properties(
 ) {
     for (referent, name) in fields {
         let (segments, ordinals) = paths.parts(referent);
-        let class = dom.get_by_ref(referent).unwrap().class.as_str();
+        let instance = dom.get_by_ref(referent).unwrap();
+        let class = instance.class.as_str();
         let logical =
             rbx_logical_property_name(database, class, name.as_str()).unwrap_or(name.as_str());
-        post_apply
+        let left = post_apply
             .entry(instance_path_parts_key(&segments, &ordinals))
-            .or_default()
-            .insert(logical.to_string());
+            .or_default();
+        left.insert(logical.to_string());
+        leave_weld_state(instance, &segments[0], left);
     }
 }
 
