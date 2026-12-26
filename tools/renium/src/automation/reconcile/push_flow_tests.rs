@@ -27,7 +27,7 @@ impl MutationInput<'_> {
         for path in &self.plan.changed_paths {
             let held = self.virtual_files.as_ref();
             let held = held.and_then(|files| files.file_bytes(&stage.join(path)));
-            let held = held.map(|bytes| SnapshotEntry::File(bytes.to_vec()));
+            let held = held.map(|bytes| SnapshotEntry::file(bytes.to_vec()));
             sent.entries.extend(held.map(|entry| (path.clone(), entry)));
         }
         Ok(sent)
@@ -60,7 +60,7 @@ fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> R
         "__roblox_sync_settings.renium",
     ]
     .map(|name| Path::new("src/ReplicatedStorage").join(name));
-    let file = |path: &PathBuf| (path.clone(), SnapshotEntry::File(b"return 1".to_vec()));
+    let file = |path: &PathBuf| (path.clone(), SnapshotEntry::file(b"return 1".to_vec()));
     let project = ProjectSnapshot {
         entries: [&new, &lua, &store].map(file).into(),
     };

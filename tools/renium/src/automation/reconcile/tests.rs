@@ -774,6 +774,13 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
         instances: Vec::new(),
     };
     let bytes = encode_settings_bytecode(&document).unwrap();
+    let mut written = document.clone();
+    (written.instances).push(SettingsBytecodeInstance::new(
+        "players".into(),
+        "Players".into(),
+        "Players".into(),
+        None,
+    ));
     for existed in [false, true] {
         for with_snapshot in [false, true] {
             let project = if existed {
@@ -797,7 +804,7 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     fs::remove_file(&destination).unwrap();
                 }
                 let hash = existed.then(|| Sha256::digest(&bytes).into());
-                let mut changes = EditorChangeSet {
+                let writes = |document: &SettingsBytecode| EditorChangeSet {
                     settings_writes: vec![EditorSettingsWrite {
                         path: stage.join(relative),
                         expected_hash: hash,
@@ -806,11 +813,17 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     }],
                     ..Default::default()
                 };
+                let mut changes = writes(&written);
                 let redirect = |changes: &mut EditorChangeSet, kept: &[PathBuf]| {
                     let kept = kept.iter().cloned().collect();
                     redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
                 };
                 redirect(&mut changes, &[]).unwrap();
+                let mut same = writes(&document);
+                let generated = redirect(&mut same, &[]).unwrap();
+                let is_held = existed && with_snapshot;
+                assert_eq!(same.settings_writes.is_empty(), is_held);
+                assert_eq!(generated.entries.is_empty(), is_held);
                 EditorSettingsTransaction::apply(&mut changes).unwrap();
                 if concurrent_edit {
                     assert!(changes.settings_writes.is_empty());
