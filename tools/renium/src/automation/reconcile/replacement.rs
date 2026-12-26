@@ -2574,8 +2574,8 @@ impl DeltaWeight {
 /// Every instance of a replaced service is a new object, so references from
 /// other services into it must be written again, as after any recreation.
 pub(crate) fn extend_replaced_service_references(
-    desired: &ProjectSnapshot,
-    prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
+    (desired, observed): (&ProjectSnapshot, &ProjectSnapshot),
+    prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     promoted: &HashSet<String>,
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
@@ -2583,7 +2583,7 @@ pub(crate) fn extend_replaced_service_references(
         return Ok(());
     }
     plan.replaced_services.clone_from(promoted);
-    for (path, change) in prepared {
+    for (path, change) in &*prepared {
         if promoted.contains(&settings_service_name(
             path,
             &change.current,
@@ -2600,6 +2600,12 @@ pub(crate) fn extend_replaced_service_references(
         }
     }
     append_recreated_reference_pushes(desired, prepared, plan)?;
+    for path in &plan.unread_referrers {
+        if let Some(change) = prepared.get_mut(path) {
+            let copies = (desired.entries.get(path), observed.entries.get(path));
+            super::unlike_rows::read_the_rest(change, copies)?;
+        }
+    }
     plan.changed_paths.sort();
     plan.changed_paths.dedup();
     plan.target_settings_ids.sort();

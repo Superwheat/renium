@@ -60,6 +60,9 @@ struct Day<'a> {
     tracker: Arc<Mutex<super::Tracker>>,
     /// What Git took away of a service.
     away: BTreeMap<String, Away>,
+    /// The references of the stores it brought back, with their holders, whose
+    /// targets the files had moved meanwhile.
+    outdated: Vec<(String, Value)>,
     identity: PairIdentity,
     place: PathBuf,
     /// The seconds the place file was saved and Studio was started at.
@@ -293,7 +296,10 @@ fn sent_node(document: &SettingsBytecode, row: usize, service: &str) -> Node {
         let names = value.get("pathSegments").and_then(Value::as_array);
         let names = names.map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>());
         let path = names.map(|names| format!("/{}", names.join("/")));
-        let target = [target, path].into_iter().flatten().collect::<String>();
+        let session = value.get("debugId").and_then(Value::as_str);
+        let session = session.map(|id| format!("|{id}"));
+        let target = [target, path, session].into_iter().flatten();
+        let target = target.collect::<String>();
         (text(value).map(str::to_string)).or(Some(target).filter(|target| !target.is_empty()))
     });
     Node {
@@ -463,13 +469,20 @@ fn take_push(
         .values_mut()
         .filter_map(|node| node.value.as_mut())
     {
-        let (id, path) = value.split_once('/').unwrap_or((value, ""));
+        let (value_of, session) = value.split_once('|').unwrap_or((value, ""));
+        let (id, path) = value_of.split_once('/').unwrap_or((value_of, ""));
         let own = id.split('~').next().unwrap_or(id);
         let known = [id, own]
             .into_iter()
             .find(|id| placed.nodes.contains_key(*id));
         let path = path.split('/').map(str::to_string).collect::<Vec<_>>();
         let there = || instance_at(&placed, &path).map(String::as_str);
+        let session = session.strip_suffix(placed.session.as_str());
+        let own = if own.is_empty() {
+            session.unwrap_or_default()
+        } else {
+            own
+        };
         *value = known.or_else(there).unwrap_or(own).to_string();
     }
     for ((service, id), (source, path)) in sources {
@@ -504,6 +517,7 @@ impl<'a> Day<'a> {
         let mut counter = 0;
         let mut tree = first_tree(&mut rng, &mut counter);
         add_second_service(&mut tree, &mut rng, &mut counter);
+        tree.session = "#0".into();
         for node in tree.nodes.values_mut().filter(|node| node.source.is_some()) {
             node.source = Some(long_source(&mut counter));
         }
@@ -529,6 +543,7 @@ impl<'a> Day<'a> {
             saved_own: BTreeSet::new(),
             saved_alone: BTreeSet::new(),
             away: BTreeMap::new(),
+            outdated: Vec::new(),
             identity,
             place,
             clock: 1_000,
@@ -588,6 +603,7 @@ impl<'a> Day<'a> {
     fn reopen(&mut self) -> Result<()> {
         let [mut files, before] = self.marks()?;
         *self.studio.borrow_mut() = self.saved.clone();
+        self.studio.borrow_mut().session = format!("#{}", self.clock);
         self.bridge.verified_full_pushes.lock_recover().clear();
         let after = studio_marks(&self.studio.borrow());
         // Studio gave these to the files without them, and does so again.
@@ -634,7 +650,8 @@ impl<'a> Day<'a> {
         let store = self.root.join(&self.scopes[service][0]);
         if let Some(away) = self.away.remove(service) {
             if !store.is_file() {
-                fs::write(&store, away.store)?;
+                fs::write(&store, &away.store)?;
+                self.note_outdated(&decode_settings_bytecode(&away.store)?)?;
                 for script in away.above {
                     let script = self.root.join(script);
                     let plain = script_file_form(&script, false).context("a script above")?;
@@ -672,6 +689,62 @@ impl<'a> Day<'a> {
             self.away.insert(service.to_string(), away);
         }
         Ok(format!("Git: {service} is away"))
+    }
+
+    fn note_outdated(&mut self, back: &SettingsBytecode) -> Result<()> {
+        let mut places = HashSet::new();
+        for [store, _] in self.scopes.values() {
+            if self.root.join(store).is_file() {
+                let store = SettingsBytecode::read_file(&self.root.join(store))?;
+                places.extend((0..store.instances.len()).map(|row| names_down_to(&store, row)));
+            }
+        }
+        for row in &back.instances {
+            let Some(value) = row.properties.get("Value") else {
+                continue;
+            };
+            let path = value.get("pathSegments").and_then(Value::as_array);
+            let path = path.map(|path| path.iter().filter_map(text).map(str::to_string));
+            if path.is_some_and(|path| !places.contains(&path.collect::<Vec<_>>())) {
+                (self.outdated).push((row.settings_id.clone(), value.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The files with Studio's places in those references, which only the
+    /// session finds and the next pull writes.
+    fn found_by_session(&self, studio: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+        let mut files = self.files()?;
+        for (path, entry) in &mut files.entries {
+            if !crate::snapshot::export::is_store_path(path) || self.outdated.is_empty() {
+                continue;
+            }
+            let there = studio.entries.get(path);
+            let there = there
+                .map(|there| settings_document(Some(there)))
+                .transpose()?;
+            let mut document = settings_document(Some(entry))?;
+            let mut found = false;
+            for row in &mut document.instances {
+                let there = there.iter().flat_map(|there| &there.instances);
+                let mut there = there.filter(|other| other.settings_id == row.settings_id);
+                let there = there.find_map(|other| other.properties.get("Value"));
+                let Some((value, there)) = row.properties.get_mut("Value").zip(there) else {
+                    continue;
+                };
+                let outdated = (self.outdated.iter())
+                    .any(|(holder, held)| *holder == row.settings_id && held == value);
+                if outdated && value.get("debugId") == there.get("debugId") {
+                    value.clone_from(there);
+                    found = true;
+                }
+            }
+            if found {
+                *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+            }
+        }
+        Ok(files)
     }
 
     /// The next command takes the scripts whose files Git took out of the
@@ -1345,6 +1418,97 @@ impl<'a> Day<'a> {
         Ok(what)
     }
 
+    /// The instances of the files and of Studio, by id with the id each refers
+    /// to, but for those two services hold.
+    fn references(&self) -> Result<[BTreeMap<String, Option<String>>; 2]> {
+        let studio = self.studio.borrow();
+        let twins = studio.nodes.keys().filter_map(|id| id.split_once('~'));
+        let twins = twins.map(|(id, _)| id).collect::<HashSet<_>>();
+        let alone = |id: &String| !id.contains('~') && !twins.contains(id.as_str());
+        let mut stores = Vec::new();
+        for [store, _] in self.scopes.values() {
+            if self.root.join(store).is_file() {
+                stores.push(SettingsBytecode::read_file(&self.root.join(store))?);
+            }
+        }
+        let rows = || {
+            (stores.iter()).flat_map(|store| {
+                (0..store.instances.len()).map(move |row| (store, row, &store.instances[row]))
+            })
+        };
+        let places = rows()
+            .map(|(store, row, instance)| (names_down_to(store, row), &instance.settings_id))
+            .collect::<HashMap<_, _>>();
+        let ids = places.values().copied().collect::<HashSet<_>>();
+        let target = |store: &SettingsBytecode, value: &Value| {
+            let index = value.get("instanceIndex").and_then(Value::as_u64);
+            if let Some(index) = index {
+                return Some(store.instances[index as usize - 1].settings_id.clone());
+            }
+            if let Some(id) = value.get("settingsId").and_then(Value::as_str) {
+                return ids.get(&id.to_string()).map(|id| (*id).clone());
+            }
+            let path = value.get("pathSegments").and_then(Value::as_array)?;
+            let path = path.iter().filter_map(text).map(str::to_string);
+            let session = value.get("debugId").and_then(Value::as_str);
+            let session = session.and_then(|id| id.strip_suffix(studio.session.as_str()));
+            (places.get(&path.collect::<Vec<_>>()).copied().cloned())
+                .or(session.map(str::to_string))
+        };
+        let files = rows().filter(|(_, _, row)| row.class_name == "ObjectValue");
+        let files = files.map(|(store, _, row)| {
+            let value = row.properties.get("Value");
+            let target = value.and_then(|value| target(store, value));
+            (row.settings_id.clone(), target)
+        });
+        let mut files = files.collect::<BTreeMap<_, _>>();
+        files.extend(
+            (rows().filter(|(_, _, row)| row.class_name != "ObjectValue"))
+                .map(|(_, _, row)| (row.settings_id.clone(), None)),
+        );
+        let mut there = (studio.nodes.iter())
+            .map(|(id, node)| {
+                let refers = node.value.clone().filter(|_| node.class == "ObjectValue");
+                (id.clone(), refers)
+            })
+            .collect::<BTreeMap<_, _>>();
+        for side in [&mut files, &mut there] {
+            side.retain(|id, _| alone(id));
+        }
+        Ok([files, there])
+    }
+
+    /// A reference that both sides had, or one side of an instance the other
+    /// lacked, leads to the same instance where both have that afterwards.
+    fn check_references(
+        &self,
+        before: &[BTreeMap<String, Option<String>>; 2],
+        answer: &Answer,
+    ) -> Result<()> {
+        let after = self.references()?;
+        for side in 0..2 {
+            for (holder, target) in &before[side] {
+                let Some(target) = target else { continue };
+                let other = before[1 - side].get(holder);
+                let agreed = other.is_some_and(|other| other.as_ref() == Some(target));
+                let alone = other.is_none() && answer.live && !answer.held;
+                let held = |id: &String| after.iter().all(|side| side.contains_key(id));
+                if !(agreed || alone) || !held(holder) || !held(target) {
+                    continue;
+                }
+                for (there, after) in ["the files", "Studio"].iter().zip(&after) {
+                    let now = after[holder].as_ref();
+                    anyhow::ensure!(
+                        now == Some(target),
+                        "{holder} refers to {now:?} in {there}, not to {target} as before; it answered {}",
+                        answer.text
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn referred_to(&self, ids: &[&String]) -> Result<bool> {
         let mut found = false;
         for [store, _] in self.scopes.values() {
@@ -1355,7 +1519,9 @@ impl<'a> Day<'a> {
                     .iter()
                     .flat_map(|row| row.properties.values());
                 found |= values.any(|value| {
-                    let named = value.get("settingsId").and_then(Value::as_str);
+                    let named = value.get("settingsId").or_else(|| value.get("debugId"));
+                    let named = named.and_then(Value::as_str);
+                    let named = named.and_then(|named| named.split('#').next());
                     named.is_some_and(|named| ids.iter().any(|id| *id == named))
                 });
             }
@@ -1894,7 +2060,7 @@ impl<'a> Day<'a> {
                 ));
             }
             let studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
-            let files = without_dangling_references(self.files()?)?;
+            let files = without_dangling_references(self.found_by_session(&studio)?)?;
             if twins.is_empty()
                 && let Some(unsettled) = super::super::sim::unsettled(&files, &studio)?
             {
@@ -2461,6 +2627,7 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
             _ => {}
         }
         let before = day.marks()?;
+        let references = day.references()?;
         let answer = day.command(log)?;
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
@@ -2468,6 +2635,7 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
             log.push(day.dump()?);
         }
         day.check(&before, &answer)?;
+        day.check_references(&references, &answer)?;
         day.note_written_again(&answer)?;
     }
     Ok(())

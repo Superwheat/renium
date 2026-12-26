@@ -34,8 +34,9 @@ use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::generate_project_sourcemap;
+use crate::project::storage::store_key;
 use crate::project::structural::{
-    moved_references_between_documents, rewrite_moved_references, store_paths,
+    NamedById, moved_references_between_documents, rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
@@ -1046,14 +1047,17 @@ impl ExportProjectStage {
             let placed =
                 placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
             let moved = moved_references_between_documents(&before, &after, &placed);
-            if moved.is_empty() {
+            let given_back = self.stores_given_back(project_root, published, &stores)?;
+            if moved.is_empty() && given_back.is_empty() {
                 continue;
             }
-            let source_path_segments = moved
+            let mut source_path_segments = moved
                 .keys()
                 .filter_map(|key| key.split_once('\u{1}').map(|(path, _)| path))
                 .map(|path| path.split('\0').map(ToString::to_string).collect())
                 .collect::<Vec<Vec<String>>>();
+            let services = given_back.keys().filter_map(|key| key.split('/').next());
+            source_path_segments.extend(services.map(|service| vec![service.to_string()]));
             for current_path in stores.values() {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
                 // Studio's references of now came with a pulled store.
@@ -1078,12 +1082,16 @@ impl ExportProjectStage {
                 else {
                     continue;
                 };
+                let by_id = NamedById::of([&document], &given_back, &placed);
                 let mut changed = false;
                 for instance in &mut document.instances {
-                    let instance_changed =
-                        rewrite_moved_references(&mut instance.properties, &moved)
-                            | rewrite_moved_references(&mut instance.attributes, &moved);
-                    if instance_changed && instance.class_name == "PackageLink" {
+                    let mut instance_changed = false;
+                    let is_link = instance.class_name == "PackageLink";
+                    for values in [&mut instance.properties, &mut instance.attributes] {
+                        instance_changed |= !is_link && by_id.refer(values);
+                        instance_changed |= rewrite_moved_references(values, &moved, &after);
+                    }
+                    if instance_changed && is_link {
                         bail!(
                             "A PackageLink refers to a moved instance and cannot be edited directly"
                         );
@@ -1107,6 +1115,32 @@ impl ExportProjectStage {
         }
         normalize_owned_paths(&mut self.publish_paths);
         Ok([updated.into_iter().collect(), unsynced])
+    }
+
+    /// The `published` stores that the files lack, of those beside `stores`.
+    fn stores_given_back(
+        &self,
+        project_root: &Path,
+        published: &[PathBuf],
+        stores: &BTreeMap<String, PathBuf>,
+    ) -> Result<BTreeMap<String, SettingsBytecode>> {
+        let mut given_back = BTreeMap::new();
+        for relative in published.iter().filter(|path| is_store_path(path)) {
+            let (file, staged) = (
+                project_root.join(relative),
+                self.project_root.join(relative),
+            );
+            let beside = stores.values().any(|store| store.parent() == file.parent());
+            if beside
+                && !file.exists()
+                && staged.is_file()
+                && let Some(key) = store_key(&file)
+            {
+                let store = SettingsBytecode::decode_structure(&fs::read(staged)?)?;
+                given_back.insert(key, store);
+            }
+        }
+        Ok(given_back)
     }
 
     /// Has the references of the pulled `stores` name the instances of the

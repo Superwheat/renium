@@ -1305,8 +1305,11 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
         sides.note_sources();
         let link = |store: Option<&SnapshotEntry>| {
             let mut rows = settings_document(store)?.instances.into_iter();
-            let link = rows.find(|row| row.settings_id == "link");
-            link.context("no link")
+            let mut link = (rows.find(|row| row.settings_id == "link")).context("no link")?;
+            for id in ["settingsId", "debugId"] {
+                link.properties["Value"].as_object_mut().unwrap().remove(id);
+            }
+            anyhow::Ok(link)
         };
         let beside_later = [root.join(&beside)];
         for (op, sends_link) in [

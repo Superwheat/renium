@@ -38,6 +38,8 @@ pub(super) struct Node {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Tree {
     pub(super) nodes: BTreeMap<String, Node>,
+    /// What the ids of this Studio session end with.
+    pub(super) session: String,
 }
 
 impl Tree {
@@ -118,7 +120,8 @@ impl Tree {
     }
 
     /// An ObjectValue's reference: an id in its own store, or the path and
-    /// id of an instance of another service, and nothing for no target.
+    /// the session's id of an instance of another service, as Studio gives
+    /// one, and nothing for no target.
     fn reference(&self, holder: &str, target: &str) -> Value {
         if target.is_empty() {
             json!({"_type": "Ref"})
@@ -128,7 +131,7 @@ impl Tree {
             let segments = self.name_path(target);
             json!({
                 "_type": "Ref",
-                "settingsId": self.stored(target),
+                "debugId": format!("{}{}", self.stored(target), self.session),
                 "pathOrdinals": vec![1; segments.len()],
                 "pathSegments": segments,
             })

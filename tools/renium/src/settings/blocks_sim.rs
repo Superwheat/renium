@@ -928,12 +928,13 @@ fn damaged(
     Ok(())
 }
 
-/// Law 2 for the search a push plan makes before it decodes a store for the
-/// instances that name one of some ids: both versions of `document`, given a
-/// reference by `long`, a pool entry's length, are found for every id their
-/// decode names by a reference or holds as an instance's, and not for an id
-/// that no string of theirs is.
-fn may_name_any_as_decoded(
+/// Law 2 for the searches a push plan makes for the instances that name one
+/// of some ids, on `document` given a reference by `long`, a pool entry's
+/// length. The v11 file is found for every id its decode names by a reference
+/// or holds as an instance's, and not for an id that no string of it is. In
+/// the v12 file the rows are found that name an id or a path of no instance of
+/// it, and none that the decode does not have name it.
+fn named_as_decoded(
     document: &SettingsBytecode,
     block_rows: usize,
     long: &str,
@@ -963,6 +964,7 @@ fn may_name_any_as_decoded(
     ) else {
         return Ok(());
     };
+    let written = document.clone();
     crate::settings::equivalence::stabilize_settings_reference_ids(&mut document);
     let mut seen = HashSet::new();
     let mut named = Vec::new();
@@ -1010,15 +1012,80 @@ fn may_name_any_as_decoded(
                     .chain(instance.attributes.values());
                 instance.settings_id == id || values.any(|value| value_references_any(value, &ids))
             });
-        for (version, file) in [("v11", &v11), ("v12", &v12)] {
-            let found = may_name_any(file, &ids);
-            if names && !found || absent.contains(&id) && found {
-                return Err(format!(
-                    "law 2: the {version} search for an id of {} bytes says {found}",
-                    id.len()
-                ));
-            }
+        let found = may_name_any(&v11, &ids);
+        if names && !found || absent.contains(&id) && found {
+            return Err(format!(
+                "law 2: the v11 search for an id of {} bytes says {found}",
+                id.len()
+            ));
         }
+        let by_id = |reference: &Map<String, Value>| {
+            (["settingsId", "instanceId", "debugId"].iter())
+                .any(|key| reference.get(*key).and_then(Value::as_str) == Some(id))
+        };
+        let own = (document.instances.iter()).any(|instance| instance.settings_id == id);
+        let sought = SoughtStrings::of([id].into_iter(), [].into_iter(), [].into_iter());
+        led_out_as_written(&v12, (&written, &document), (&sought, own), by_id)?;
+    }
+    let mut paths = Vec::new();
+    for value in (written.instances.iter()).flat_map(|instance| instance.properties.values()) {
+        for_each_reference(value, &mut |reference| {
+            let path = reference.get("pathSegments").and_then(Value::as_array);
+            let path = path.map(|path| path.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+            paths.extend(
+                path.filter(|path| !path.is_empty())
+                    .map(|path| path.join("/")),
+            );
+        });
+    }
+    paths.truncate(8);
+    for path in &paths {
+        let names = path.split('/').collect::<Vec<_>>();
+        let by_path = |reference: &Map<String, Value>| {
+            let segments = reference.get("pathSegments").and_then(Value::as_array);
+            segments.is_some_and(|segments| {
+                let segments = segments.iter().filter_map(Value::as_str);
+                segments.collect::<Vec<_>>().join("/") == *path
+            })
+        };
+        let last = names[names.len() - 1];
+        let sought = SoughtStrings::of([].into_iter(), [names[0]].into_iter(), [last].into_iter());
+        led_out_as_written(&v12, (&written, &document), (&sought, true), by_path)?;
+    }
+    Ok(())
+}
+
+/// Law 2 for the rows `rows_led_out` finds in `file`: each has a reference
+/// that `leads` accepts in `settled`, its document with every reference by
+/// the id of its target, and unless `own` says that the target can be an
+/// instance of it, which is named by its row, each such row of `written` is
+/// among them.
+fn led_out_as_written(
+    file: &[u8],
+    (written, settled): (&SettingsBytecode, &SettingsBytecode),
+    (sought, own): (&SoughtStrings, bool),
+    leads: impl Fn(&Map<String, Value>) -> bool + Sync,
+) -> Result<(), String> {
+    let found = rows_led_out(file, sought, &leads).map_err(failed("law 2: the led out rows"))?;
+    let leads_in = |document: &SettingsBytecode, row: usize| {
+        let instance = &document.instances[row];
+        let mut led = false;
+        for value in (instance.properties.values()).chain(instance.attributes.values()) {
+            for_each_reference(value, &mut |reference| led |= leads(reference));
+        }
+        led
+    };
+    let beside = found
+        .iter()
+        .find(|row| !leads_in(settled, **row) && !leads_in(written, **row));
+    let rows = 0..written.instances.len();
+    let missed = rows
+        .filter(|row| !own && leads_in(written, *row))
+        .find(|row| !found.contains(row));
+    if beside.is_some() || missed.is_some() {
+        return Err(format!(
+            "law 2: rows led out are wrong: {beside:?} beside, {missed:?} missed"
+        ));
     }
     Ok(())
 }
@@ -1102,7 +1169,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    may_name_any_as_decoded(&oracle, block_rows, &texts[2])?;
+    named_as_decoded(&oracle, block_rows, &texts[2])?;
     edits(&store, &whole, block_rows, &texts, &mut rng)?;
     damaged(&store, &whole, &asked[..asked.len().min(3)], &mut rng)
 }

@@ -2400,6 +2400,9 @@ pub(crate) struct ReconcilePushPlan {
     /// so an unchanged instance of another service that shares the string is
     /// not created anew.
     pub(crate) recreated_instances: Arc<HashMap<String, HashSet<String>>>,
+    /// The stores with an instance that differs in nothing and was not read,
+    /// and that is sent for referring to one of them.
+    pub(crate) unread_referrers: HashSet<PathBuf>,
     pub(crate) previous_class_names: HashMap<(String, String), String>,
     pub(crate) previous_paths: HashMap<(String, String), EditorInstancePath>,
     /// The identity Studio's capture gave each instance a previous path names,

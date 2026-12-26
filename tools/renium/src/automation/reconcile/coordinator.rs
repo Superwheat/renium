@@ -1995,7 +1995,9 @@ impl Coordinator {
                 link_enforcement.is_some(),
             ),
         )?;
-        let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
+        let places = PlacesTaken::of((root, &state), [&editor, &studio, &merged], &changes)?;
+        let named = places.name_in(&mut merged)?;
+        changes.editor.extend(named.iter().cloned());
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -2012,6 +2014,9 @@ impl Coordinator {
             if changes.editor.is_empty() {
                 studio
             } else {
+                let mut studio = studio;
+                overlay_snapshot_paths(&mut studio, &merged, &named);
+                apply_snapshot_paths(&stage.project_root, &named, &merged)?;
                 publish_captured_studio(
                     context,
                     bridge,
@@ -2031,7 +2036,8 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            apply_snapshot_paths(&stage.project_root, &changes.studio, &merged)?;
+            let sent = changes.studio.union(&named).cloned().collect();
+            apply_snapshot_paths(&stage.project_root, &sent, &merged)?;
             log_reconcile_timing("staged project write", phase);
             let phase = Instant::now();
             let saved_fields = args.saved_fields.clone();
@@ -2102,7 +2108,6 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
-            places.name_in(&mut merged, &changes.editor)?;
             apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
@@ -2809,8 +2814,8 @@ impl Coordinator {
             plan.bulk_property_patches.extend(patch);
         }
         extend_replaced_service_references(
-            &current,
-            &prepared_settings,
+            (&current, &previous),
+            &mut prepared_settings,
             &promoted_services,
             &mut plan,
         )?;

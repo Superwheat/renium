@@ -2533,38 +2533,6 @@ impl<'a> BlockStore<'a> {
             .any(|set| set.iter().all(|needle| held.contains(needle.as_str()))))
     }
 
-    /// Whether an instance has one of `strings` as its id, or a block or a
-    /// pool entry holds one of them as a whole string. Each frame is read by
-    /// itself, and the pool only for a string as long as its entries.
-    pub(crate) fn holds_any_whole(
-        &self,
-        strings: &std::collections::HashSet<&str>,
-    ) -> Result<bool> {
-        let structure = self.held_structure()?;
-        if structure
-            .instances
-            .iter()
-            .any(|row| strings.contains(row.settings_id.as_str()))
-        {
-            return Ok(true);
-        }
-        let in_blocks = (0..self.blocks.len()).into_par_iter().map(|index| {
-            let open = self.open_block(index)?;
-            Ok((open.strings.iter())
-                .any(|string| matches!(string, BlockString::Own(text) if strings.contains(text.as_str()))))
-        });
-        let long = strings.iter().any(|text| text.len() >= POOL_MIN_BYTES);
-        let in_pool = (0..self.pool.len())
-            .into_par_iter()
-            .filter(|_| long)
-            .map(|index| {
-                let texts = self.pool_texts(index)?;
-                Ok(texts.iter().any(|text| strings.contains(text.as_str())))
-            });
-        let found = in_blocks.chain(in_pool).collect::<Result<Vec<bool>>>()?;
-        Ok(found.contains(&true))
-    }
-
     /// The place of the pool entry of hash `hash`.
     fn entry_of(&self, hash: &[u8; 16]) -> Result<usize> {
         (self.hashes.binary_search(hash).ok()).context("A pool entry the store keeps is missing")
@@ -4624,6 +4592,85 @@ pub(crate) fn rows_referring(
             let place = place.and_then(super::settings_reference_index);
             let path = store.reference_path(reference)?.unwrap_or_default();
             if leads(id.as_deref(), place, &path) {
+                found.push(row);
+            }
+            Ok(())
+        },
+    )?;
+    rows.dedup();
+    Ok(rows)
+}
+
+/// The strings a reference out of a store has where it leads to one of some
+/// instances: an id of that one, or its service and the name of one of
+/// `names` on its path.
+pub(crate) struct SoughtStrings<'s> {
+    kinds: AHashMap<&'s str, u8>,
+    /// The hashes of those as long as a pool entry.
+    pooled: AHashMap<[u8; 16], u8>,
+}
+
+impl<'s> SoughtStrings<'s> {
+    const ID: u8 = 1;
+    const SERVICE: u8 = 2;
+    const NAME: u8 = 4;
+
+    pub(crate) fn of(
+        ids: impl Iterator<Item = &'s str>,
+        services: impl Iterator<Item = &'s str>,
+        names: impl Iterator<Item = &'s str>,
+    ) -> Self {
+        let mut kinds = AHashMap::new();
+        let sought = (ids.map(|text| (text, Self::ID)))
+            .chain(services.map(|text| (text, Self::SERVICE)))
+            .chain(names.map(|text| (text, Self::NAME)));
+        for (text, kind) in sought {
+            *kinds.entry(text).or_default() |= kind;
+        }
+        let pooled = (kinds.iter())
+            .filter(|(text, _)| text.len() >= POOL_MIN_BYTES)
+            .map(|(text, kind)| (digest(&[text.as_bytes()]), *kind))
+            .collect();
+        Self { kinds, pooled }
+    }
+
+    /// The ids and the services.
+    pub(crate) fn leading(&self) -> std::collections::HashSet<&'s str> {
+        (self.kinds.iter())
+            .filter(|(_, kind)| **kind & (Self::ID | Self::SERVICE) != 0)
+            .map(|(text, _)| *text)
+            .collect()
+    }
+
+    fn may_lead(&self, store: &BlockStore, open: &OpenBlock) -> bool {
+        let mut held = 0;
+        open.strings.iter().any(|string| {
+            let kind = match string {
+                BlockString::Own(text) => self.kinds.get(text.as_str()),
+                BlockString::Pool(entry) => self.pooled.get(&store.hashes[*entry]),
+            };
+            held |= kind.copied().unwrap_or_default();
+            held & Self::ID != 0 || held & Self::SERVICE != 0 && held & Self::NAME != 0
+        })
+    }
+}
+
+/// The rows of a v12 file with a reference by an id or a path that `leads`
+/// accepts. Only the strings are read of a block without those `sought`.
+pub(crate) fn rows_led_out(
+    bytes: &[u8],
+    sought: &SoughtStrings,
+    leads: impl Fn(&Map<String, Value>) -> bool + Sync,
+) -> Result<Vec<usize>> {
+    let store = BlockStore::open(bytes)?;
+    let mut rows = store.references(
+        may_refer_out,
+        || false,
+        |open| sought.may_lead(&store, open),
+        |row, reference, found| {
+            let mut reference = reference.clone();
+            unmark(&mut reference, &|hash, _| store.pool_text(&hash).map(Some))?;
+            if leads(&reference) {
                 found.push(row);
             }
             Ok(())
