@@ -1323,6 +1323,36 @@ fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Resu
     })
 }
 
+/// A command removes all that a script holds and makes another instance in it:
+/// until its next push sends that, both sides hold the script without any, whose
+/// file then stands elsewhere.
+#[test]
+fn a_script_holds_nothing_until_the_push_that_sends_what_it_holds() -> Result<()> {
+    // The push comes after the one and stays away after the other.
+    for seed in [0, 6] {
+        in_project(|root| {
+            let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+            let node = |class, parent: &str, number| new_node(class, parent.into(), number, None);
+            let mut files = sides.files.clone();
+            (files.nodes).insert("code".into(), node("ModuleScript", ROOT, 97));
+            (files.nodes).insert("held".into(), node("Folder", "code", 98));
+            sides.write(files.clone())?;
+            let hashes = sides.hashes()?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            (sides.studio, sides.common) = (files.clone(), files.clone());
+            sides.baseline = None;
+            let _command = context::run_as("bs");
+            let removal = Op::Delete("held".into());
+            removal.apply(&mut files);
+            (files.nodes).insert("new".into(), node("Folder", "code", 99));
+            sides.write(files)?;
+            sides.restructure(&removal, &vec![("new".into(), None)], &mut Rng(seed))?;
+            sides.check()
+        })?;
+    }
+    Ok(())
+}
+
 /// Studio lost an instance that a command renames, so the request for that did
 /// nothing: the push of the value it gave another one says nothing of the name.
 #[test]

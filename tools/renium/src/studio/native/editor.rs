@@ -2202,9 +2202,7 @@ mod native_identity_tests {
         let groups =
             serialized_service_roots(&mut reconstructed, &[plugin_place_group(17, 24, 2)]).unwrap();
         let (marker_ref, child_refs) = &groups[0];
-        for child_ref in child_refs {
-            reconstructed.transfer_within(*child_ref, *marker_ref);
-        }
+        reconstructed.transfer_all_within(child_refs, *marker_ref);
 
         assert_eq!(reconstructed.root().children(), &[*marker_ref]);
         assert_eq!(
@@ -5051,9 +5049,7 @@ fn write_editor_export_snapshot(
         let live_tags = marker.properties.get(&tags_key).cloned();
         marker.class = group.service.as_str().into();
         marker.name.clone_from(&group.service);
-        for child_ref in child_refs {
-            dom.transfer_within(child_ref, marker_ref);
-        }
+        dom.transfer_all_within(&child_refs, marker_ref);
         service_roots.push((group.service.clone(), marker_ref));
         live_metadata.push((live_attributes, live_tags));
     }

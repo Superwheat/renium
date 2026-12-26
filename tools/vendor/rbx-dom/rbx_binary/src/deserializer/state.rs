@@ -37,6 +37,9 @@ pub(super) struct DeserializerState<'db, R> {
     /// The input data encoded as a binary model.
     input: R,
 
+    /// How many instances the file header gives, which may be wrong.
+    claimed_instances: usize,
+
     /// The tree that instances should be written into. Eventually returned to
     /// the user.
     tree: WeakDom,
@@ -103,14 +106,21 @@ struct InstanceKeyLookup {
 }
 
 impl InstanceKeyLookup {
-    fn new(capacity: usize, dense: bool) -> Self {
+    fn new(dense: bool) -> Self {
         Self {
-            dense: dense.then(|| vec![None; capacity]),
-            sparse: if dense {
-                HashMap::new()
-            } else {
-                HashMap::with_capacity(capacity)
-            },
+            dense: dense.then(Vec::new),
+            sparse: HashMap::new(),
+        }
+    }
+
+    fn make_room(&mut self, room: usize) {
+        let Some(dense) = &mut self.dense else {
+            return self.sparse.reserve(room - self.sparse.len());
+        };
+        dense.reserve_exact(room - dense.len());
+        dense.resize(room, None);
+        for (referent, key) in core::mem::take(&mut self.sparse) {
+            self.insert(referent, key);
         }
     }
 
@@ -171,6 +181,9 @@ struct Instance {
     /// Whether `Deserializer::keep_below` leaves this instance its listed
     /// properties alone.
     bare: bool,
+
+    /// Whether the PRNT chunk has given this instance its parent.
+    placed: bool,
 }
 
 struct FlatPropChunk {
@@ -440,27 +453,18 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         mut input: R,
         flat: bool,
     ) -> Result<Self, InnerError> {
-        let mut tree = WeakDom::new(InstanceBuilder::new("DataModel"));
-
         let header = FileHeader::decode(&mut input)?;
-
-        let type_infos = HashMap::with_capacity(header.num_types as usize);
-        let instance_key_by_ref = InstanceKeyLookup::new(1 + header.num_instances as usize, flat);
-        let instances = Vec::with_capacity(1 + header.num_instances as usize);
-
-        if !flat {
-            tree.reserve(header.num_instances as usize);
-        }
 
         Ok(DeserializerState {
             deserializer,
             input,
-            tree,
+            claimed_instances: header.num_instances as usize,
+            tree: WeakDom::new(InstanceBuilder::new("DataModel")),
             metadata: HashMap::new(),
             shared_strings: Arc::new(Vec::new()),
-            type_infos,
-            instance_key_by_ref: Arc::new(instance_key_by_ref),
-            instances,
+            type_infos: HashMap::with_capacity((header.num_types as usize).min(1 << 12)),
+            instance_key_by_ref: Arc::new(InstanceKeyLookup::new(flat)),
+            instances: Vec::new(),
             root_instances: Vec::new(),
             unknown_type_ids: Arc::new(Mutex::new(HashSet::new())),
             flat,
@@ -489,7 +493,6 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     #[profiling::function]
     pub(super) fn decode_meta_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
         let len = chunk.read_le_u32()?;
-        self.metadata.reserve(len as usize);
 
         for _ in 0..len {
             let key = chunk.read_string()?;
@@ -561,6 +564,21 @@ impl<'db, R: Read> DeserializerState<'db, R> {
         // TODO: Check object_format and check for service markers if it's 1?
 
         let start = self.instances.len();
+        let count = start + number_instances as usize;
+        if count > self.instances.capacity() {
+            // The header is believed once the file has shown an eighth of what
+            // it claims.
+            let claimed = 1 + self.claimed_instances;
+            let room = if count > claimed {
+                count * 2
+            } else {
+                claimed.min(count * 8)
+            };
+            self.instances.reserve_exact(room - start);
+            Arc::get_mut(&mut self.instance_key_by_ref)
+                .expect("referents cannot be modified while property decoding is active")
+                .make_room(room);
+        }
         for (key, referent) in referents.enumerate() {
             let builder = if self.flat {
                 InstanceBuilder::with_referent_and_property_capacity(
@@ -594,6 +612,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                 record_elided_defaults: self.deserializer.record_elided_defaults,
                 elided_defaults: Vec::new(),
                 bare: false,
+                placed: false,
             });
         }
         let end = self.instances.len();
@@ -1449,7 +1468,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::NumberSequence => {
                     for instance in instances {
                         let keypoint_count = chunk.read_le_u32()?;
-                        let mut keypoints = Vec::with_capacity(keypoint_count as usize);
+                        let mut keypoints = Vec::with_capacity((keypoint_count as usize).min(chunk.len() / 12));
 
                         for _ in 0..keypoint_count {
                             keypoints.push(NumberSequenceKeypoint::new(
@@ -1475,7 +1494,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::ColorSequence => {
                     for instance in instances {
                         let keypoint_count = chunk.read_le_u32()? as usize;
-                        let mut keypoints = Vec::with_capacity(keypoint_count);
+                        let mut keypoints = Vec::with_capacity(keypoint_count.min(chunk.len() / 20));
 
                         for _ in 0..keypoint_count {
                             keypoints.push(ColorSequenceKeypoint::new(
@@ -1860,7 +1879,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     let values = chunk.read_interleaved_i32_array(instances.len())?;
 
                     let uri_count = chunk.read_le_u32()? as usize;
-                    let mut uris = VecDeque::with_capacity(uri_count);
+                    let mut uris = VecDeque::with_capacity(uri_count.min(chunk.len() / 4));
                     for _ in 0..uri_count {
                         uris.push_front(chunk.read_string()?);
                     }
@@ -1870,16 +1889,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                         chunk.read_referent_array(object_count)?.collect();
 
                     let external_count = chunk.read_le_u32()? as usize;
-                    let external_bytes = external_count.checked_mul(4).ok_or_else(|| {
-                        InnerError::InvalidPropData {
-                            type_name: type_name.to_string(),
-                            prop_name: prop_name.clone(),
-                            valid_value: "a valid Content external referent count",
-                            actual_value: external_count.to_string(),
-                        }
-                    })?;
-                    let mut bytes = vec![0; external_bytes];
-                    chunk.read_exact(&mut bytes)?;
+                    chunk.read_interleaved_bytes::<4>(external_count)?;
 
                     for (ty, instance) in values.zip(instances) {
                         let value = match ty {
@@ -2047,6 +2057,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
             let mut state = DeserializerState {
                 deserializer,
                 input: io::empty(),
+                claimed_instances: 0,
                 tree: WeakDom::new(InstanceBuilder::new("DataModel")),
                 metadata: HashMap::new(),
                 shared_strings: Arc::clone(&shared_strings),
@@ -2116,6 +2127,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 .get(&id)
                 .ok_or(InnerError::MissingReferent { referent: id })?
                 .key;
+            if std::mem::replace(&mut self.instances[child_key].placed, true) {
+                return Err(InnerError::DuplicateReferent { referent: id });
+            }
             if parent_ref == -1 {
                 self.root_instances.push((id, child_key));
             } else {
@@ -2198,6 +2212,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
         // tree. Because of the way rbx_dom_weak generally works, we need to
         // start at the top of the tree to begin construction.
         let root_ref = self.tree.root_ref();
+        self.tree.reserve(self.instances.len());
         for &(referent, instance_key) in &self.root_instances {
             instances_to_construct.push_back((referent, instance_key, root_ref));
         }
@@ -2216,6 +2231,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 record_elided_defaults: false,
                 elided_defaults: Vec::new(),
                 bare: false,
+                placed: false,
             };
             let instance = core::mem::replace(&mut self.instances[instance_key], impostor);
             let id = self.tree.insert(parent_ref, instance.builder);
@@ -2254,6 +2270,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     record_elided_defaults: false,
                     elided_defaults: Vec::new(),
                     bare: false,
+                    placed: false,
                 },
             );
             let index = instances.len();

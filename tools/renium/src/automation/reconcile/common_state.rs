@@ -12,6 +12,7 @@ use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
 use crate::bytecode::references::{PlacedStores, follow_edited_references, materialize_referrers};
+use crate::editor::diff::editor_target_indices;
 use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
@@ -481,10 +482,7 @@ fn places_of(store: &Store, own: &OwnOfStore) -> Result<Vec<String>> {
         })
     };
     let place = |(id, name): &(String, String)| {
-        let above = std::iter::successors(Some(id), |id| rows.parent(id));
-        let names = above.filter_map(|id| rows.get(id).map(|row| row.name.as_str()));
-        let mut names = names.collect::<Vec<_>>();
-        names.reverse();
+        let mut names = rows.names(id);
         names.push(name);
         names.join(".")
     };
@@ -1422,6 +1420,136 @@ pub(super) fn part_of_change(
     Ok(rest.iter().any(|rows| !rows.is_empty()).then_some(part))
 }
 
+/// The rows of the store `document` that the push `args` chose by their ids, with
+/// what they hold where all of it goes, and those of them and of what holds them.
+pub(super) fn chosen_rows(
+    document: &SettingsBytecode,
+    args: &PushEditorChangesArgs,
+) -> Result<[HashSet<usize>; 2]> {
+    let filter = EditorPropertyFilter::from_args(args)?;
+    let service = bytecode_service_name(document, Path::new(""), "");
+    let (mut chosen, above) = editor_target_indices(document, &service, &filter, &[]);
+    if filter.property_names.is_empty() && !args.exact_target_ids {
+        let children = settings_children_by_parent(document);
+        let mut below = Vec::new();
+        for row in &chosen {
+            collect_settings_subtree_preorder(&children, *row, &mut below);
+        }
+        chosen.extend(below);
+    }
+    Ok([chosen, above])
+}
+
+/// What a push of instances chosen by their ids goes by in a store.
+pub(super) struct ChosenPart {
+    /// What both sides hold after it, where that is not all the files changed.
+    pub(super) both: Option<Vec<u8>>,
+    /// The last sync with these instances as Studio has them, over which the
+    /// files' go.
+    pub(super) last: Vec<u8>,
+    /// What of them Studio had changed itself.
+    pub(super) places: Vec<String>,
+}
+
+impl ChosenPart {
+    /// Of a store that the files changed from `last` to `now` and Studio to
+    /// `studio`.
+    pub(super) fn of(
+        [last, now, studio]: [&[u8]; 3],
+        args: &PushEditorChangesArgs,
+    ) -> Result<Self> {
+        let [last, now] = store_sides([last, now]);
+        let studio = Store::beside(studio.to_vec(), std::slice::from_ref(&last));
+        let [then, is, has] = [last.rows()?, now.rows()?, studio.rows()?];
+        let id = |row: usize| &is.document.instances[row].settings_id;
+        let [chosen, above] = chosen_rows(&is.document, args)?;
+        // One goes with what holds it where a side lacks that.
+        let lacks = |row: &usize| [then, has].iter().any(|side| side.get(id(*row)).is_none());
+        let chosen = chosen.into_iter().chain(above.into_iter().filter(lacks));
+        let chosen = chosen.map(|row| id(row).clone()).collect::<AHashSet<_>>();
+        let named = EditorPropertyFilter::from_args(args)?.property_names;
+        let of_side = |side: &Arc<Store>| {
+            let (mine, others) = edited_between([&last, side])?
+                .into_iter()
+                .partition::<AHashSet<_>, _>(|id| chosen.contains(id));
+            let values = values_apart([&last, side, &now], &mine, &named)?;
+            anyhow::Ok((mine, others, values))
+        };
+        let (_, others, values) = of_side(&now)?;
+        let both = match named.is_empty() {
+            true => store_after(&last, [&last, &now], &others)?,
+            false => with_values(&last.bytes, &values)?,
+        };
+        let both = Store::beside(both, std::slice::from_ref(&now));
+        let is_all = edited_between([&both, &now])?.is_empty();
+        let (mine, others, values) = of_side(&studio)?;
+        let own = OwnOfStore {
+            values,
+            ..OwnOfStore::default()
+        };
+        let mut places = places_of(&last, &own)?;
+        let mut before = Arc::clone(&last);
+        if named.is_empty() {
+            let stays = |id: &&String| {
+                let above = then.parent(id);
+                above.is_none_or(|above| !mine.contains(above) || has.get(above).is_some())
+            };
+            let moved = mine.iter().filter(|id| then.get(id).is_some());
+            let moved = moved
+                .filter(|id| ![then.place(id), is.place(id)].contains(&has.place(id)))
+                .filter(stays);
+            places.extend(moved.map(|id| then.names(id).join(".")));
+            let none = HashSet::new();
+            let sent = mine.iter().map(|id| (id, Some(&none))).collect();
+            before = with_change(&last, [&last, &studio], (Some(&sent), &others))?;
+        }
+        places.sort();
+        Ok(Self {
+            both: (!is_all).then(|| both.bytes.clone()),
+            last: with_values(&before.bytes, &own.values)?,
+            places,
+        })
+    }
+}
+
+/// The values that `side` has otherwise than `last` and `now` of what the
+/// instances `ids` hold there: those `named`, or all.
+fn values_apart(
+    [last, side, now]: [&Arc<Store>; 3],
+    ids: &AHashSet<String>,
+    named: &HashSet<String>,
+) -> Result<BTreeMap<(String, String), Option<Value>>> {
+    let database = rbx_reflection_database::get()?;
+    let (was, is) = (last.values_of(ids)?, now.values_of(ids)?);
+    let mut values = BTreeMap::new();
+    for (id, held) in side.values_of(ids)? {
+        let (class, was) = (&held.class_name, was.get(&id));
+        let is_named = |name: &str| named.contains(&name.to_ascii_lowercase());
+        let is_meant = |name: &&String| {
+            named.is_empty()
+                || is_named(name)
+                || rbx_logical_property_name(database, class, name).is_some_and(is_named)
+        };
+        let stated = was.into_iter().chain(is.get(&id));
+        let stated = stated.flat_map(|row| {
+            let attributes = row.attributes.keys().map(|name| format!("@{name}"));
+            let properties = row.properties.keys().filter(is_meant).cloned();
+            properties.chain(attributes.filter(|_| named.is_empty()))
+        });
+        for name in stated.collect::<BTreeSet<_>>() {
+            let there = value_of(&held, &name);
+            let is_known = there.is_some() || !capture_may_omit(class, &name);
+            let was = was.and_then(|row| value_of(row, &name));
+            let wanted = is.get(&id).and_then(|row| value_of(row, &name));
+            let is_wanted = !Arc::ptr_eq(side, now) && values_equal(class, &name, wanted, there);
+            if is_known && !is_wanted && !values_equal(class, &name, was, there) {
+                values.insert((id.clone(), name), there.cloned());
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// `studio_store_after` without the instances `unsent`.
 fn store_after(
     held: &Arc<Store>,
@@ -1708,6 +1836,15 @@ impl Rows {
         Some(&self.document.instances[parent].settings_id)
     }
 
+    /// Its name behind the names of what holds it.
+    fn names(&self, id: &String) -> Vec<&str> {
+        let above = std::iter::successors(Some(id), |id| self.parent(id));
+        let names = above.filter_map(|id| self.get(id).map(|row| row.name.as_str()));
+        let mut names = names.collect::<Vec<_>>();
+        names.reverse();
+        names
+    }
+
     /// What the instance at `row` is, and where.
     fn place_at(&self, row: usize) -> [Option<&String>; 3] {
         let instance = &self.document.instances[row];
@@ -1914,6 +2051,8 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
             let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
             if !rows.is_empty() || !unmade.is_empty() {
                 store.on_disk = false;
+                // One that holds the new ones alone is held without any.
+                store.moves_scripts |= !unmade.is_empty();
                 store.after = Some(after.changed(&rows, |store| {
                     for row in &rows {
                         let instance = &mut store.document_mut().instances[*row];
@@ -2417,7 +2556,7 @@ fn settled_beside(
     if !conflicts.iter().any(in_a_store) {
         return Ok(settled);
     }
-    let mut scripts = std::array::from_fn::<_, 5, _>(|_| ScriptFiles::new());
+    let mut stores = Vec::new();
     for store in differences.iter().filter(|path| is_store_path(path)) {
         let entries = sides.map(|side| side.entries.get(store));
         let named = |entries: [Option<&SnapshotEntry>; 4]| {
@@ -2450,9 +2589,6 @@ fn settled_beside(
         if contested {
             files = named(entries)?;
         }
-        for (scripts, files) in scripts.iter_mut().zip(files) {
-            scripts.extend(files);
-        }
         let held = match entries {
             [
                 Some(SnapshotEntry::File(base)),
@@ -2468,23 +2604,31 @@ fn settled_beside(
             _ => None,
         };
         let names = script_paths_of(&scripts_document(held.as_ref().or(entries[1]))?, store)?;
-        scripts[4].extend(script_files(names, |_| true));
+        stores.push((files, script_files(names, |_| true)));
     }
-    let [was, theirs, files, own, both] = scripts;
-    let scripts = was.values().chain(theirs.values());
+    let scripts = stores.iter().flat_map(|(files, _)| &files[..2]);
+    let scripts = scripts.flat_map(HashMap::values);
     settled.extend(scripts.map(|[_, script]| (script.clone(), None)));
-    for (id, [name, _]) in both {
-        let sides = [&was, &theirs, &files, &own].map(|side| side.get(&id));
-        let mut places = sides.into_iter().flatten().flatten();
-        let contested = removed.contains(&id) || places.any(|path| conflicts.contains(path));
-        let text = match theirs.get(&id).filter(|_| !contested) {
-            Some([_, script]) => match studio.entries.get(script) {
-                Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
-                _ => None,
-            },
-            None => was.get(&id).and_then(|[_, script]| synced(script)),
-        };
-        settled.insert(file_in_place(&name, [sides[1], sides[0]]), text);
+    for (here, both) in &stores {
+        for (id, [name, _]) in both {
+            // One that moved is in another store on some side. Two scripts of
+            // two stores may have one id as well.
+            let [was, theirs, files, own] = std::array::from_fn(|side| {
+                let elsewhere = stores.iter().filter(|(_, both)| !both.contains_key(id));
+                let elsewhere = elsewhere.map(|(files, _)| files);
+                (std::iter::once(here).chain(elsewhere)).find_map(|files| files[side].get(id))
+            });
+            let mut places = [was, theirs, files, own].into_iter().flatten().flatten();
+            let contested = removed.contains(id) || places.any(|path| conflicts.contains(path));
+            let text = match theirs.filter(|_| !contested) {
+                Some([_, script]) => match studio.entries.get(script) {
+                    Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
+                    _ => None,
+                },
+                None => was.and_then(|[_, script]| synced(script)),
+            };
+            settled.insert(file_in_place(name, [theirs, was]), text);
+        }
     }
     Ok(settled)
 }

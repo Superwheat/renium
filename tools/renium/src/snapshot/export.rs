@@ -220,9 +220,6 @@ pub(crate) struct ExportProjectStage {
     /// Stores that know the ids of the files' and go there in the order they
     /// stand in, as the script files beside them do.
     placed: HashSet<PathBuf>,
-    /// Stores with work that Studio does not have, which only name what the
-    /// publication moved by its new place.
-    referring: Vec<PathBuf>,
     link_restore: Option<PullLinkRestore>,
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
@@ -655,7 +652,6 @@ impl ExportProjectStage {
             projection,
             settings_already_aligned: false,
             placed: HashSet::new(),
-            referring: Vec::new(),
             link_restore: None,
             restored_links: Vec::new(),
             studio_overrides: BTreeMap::new(),
@@ -990,13 +986,17 @@ impl ExportProjectStage {
         Ok(vec![project_root.join(&self.import_src_dir)])
     }
 
+    /// Has the stores beside the `published` ones name what moves there by its
+    /// new place. Answers those that changes, and which of them have work that
+    /// Studio does not.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
-        settings_candidates: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
+        published: &[PathBuf],
+    ) -> Result<[Vec<PathBuf>; 2]> {
         let mut updated = BTreeSet::new();
-        let changed_stores = settings_candidates
+        let mut unsynced = Vec::new();
+        let changed_stores = published
             .iter()
             .map(|relative| exact_path_key(relative))
             .collect::<HashSet<_>>();
@@ -1099,13 +1099,13 @@ impl ExportProjectStage {
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
                 if !synced {
-                    self.referring.push(relative.clone());
+                    unsynced.push(relative.clone());
                 }
                 self.publish_paths.push(relative);
             }
         }
         normalize_owned_paths(&mut self.publish_paths);
-        Ok(updated.into_iter().collect())
+        Ok([updated.into_iter().collect(), unsynced])
     }
 
     /// Has the references of the pulled `stores` name the instances of the
@@ -1212,7 +1212,7 @@ impl ExportProjectStage {
         let backup_root = self.container.join("previous");
         fs::create_dir_all(&backup_root)
             .with_context(|| format!("Failed to create {}", backup_root.display()))?;
-        let settings_candidates = current
+        let mut settings_candidates = current
             .keys()
             .filter(|path| {
                 path.file_name()
@@ -1252,23 +1252,9 @@ impl ExportProjectStage {
                 }
             }
         }
+        refresh_publish_hashes(&self.project_root, &mut staged, alignments)?;
         log_phase("settings alignment", phase);
         let phase = Instant::now();
-        let repaired = if repair_reference_paths {
-            self.stage_moved_reference_updates(project_root, &settings_candidates)?
-        } else {
-            Vec::new()
-        };
-        refresh_publish_hashes(project_root, &mut current, &repaired)?;
-        log_phase("reference repair", phase);
-        let phase = Instant::now();
-        let mut refreshed = if self.settings_already_aligned {
-            Vec::new()
-        } else {
-            settings_candidates
-        };
-        refreshed.extend(repaired);
-        refresh_publish_hashes(&self.project_root, &mut staged, &refreshed)?;
         let same_text: Vec<PathBuf> = current
             .iter()
             .filter(|(path, state)| {
@@ -1304,12 +1290,25 @@ impl ExportProjectStage {
             mut gone,
             own,
             both,
+            held,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
-        // They would count as sent.
-        gone.append(&mut self.referring);
+        log_phase("local work", phase);
+        let phase = Instant::now();
+        if repair_reference_paths {
+            settings_candidates
+                .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
+            let [repaired, mut unsynced] =
+                self.stage_moved_reference_updates(project_root, &settings_candidates)?;
+            refresh_publish_hashes(project_root, &mut current, &repaired)?;
+            refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
+            // They would count as sent.
+            gone.append(&mut unsynced);
+        }
+        log_phase("reference repair", phase);
+        let phase = Instant::now();
         let (operation_paths, mut preserved) = split_preserved_paths(
             publish_operation_paths(&current, &staged),
             &kept,
@@ -1494,6 +1493,7 @@ impl ExportProjectStage {
                 .iter()
                 .any(|kept| path.starts_with(kept) || kept.starts_with(path))
         });
+        studio_overrides.extend(held);
         Ok(PublishedProjectChanges {
             changed_roots,
             expected,
@@ -1566,9 +1566,6 @@ impl ExportProjectStage {
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
     ) -> Result<Unsynced> {
         let (mut kept, mut conflicts) = guard.changes(current, staged);
-        for paths in [&mut kept, &mut conflicts] {
-            paths.retain(|path| !self.referring.contains(path));
-        }
         let mut found = Unsynced::default();
         let mut merged = ScopeSet::new([]);
         let naming = self
@@ -1586,7 +1583,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some(pulled) = self.merge_edits(
+            if let Some((pulled, held)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1596,7 +1593,7 @@ impl ExportProjectStage {
                 kept.retain(|path| !scope.contains(path));
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
-                (found.own, found.both) = (pulled.own, pulled.settled);
+                (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 merged = scope;
             }
         }
@@ -1650,7 +1647,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<PulledEdits>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1710,6 +1707,23 @@ impl ExportProjectStage {
                 files.keep(path, bytes, None)?;
             }
         }
+        let both = (pulled.settled.iter())
+            .filter_map(|(path, digest)| Some((path.clone(), digest.clone()?)));
+        let both = SyncedFiles {
+            path: files.path.clone(),
+            hashes: Arc::new(both.collect()),
+        };
+        // Without work of their own the files say the same another way.
+        let same = pulled.own.is_empty() && pulled.conflicts.is_empty();
+        let held = (unlike.iter().filter(|_| !same))
+            .map(|path| {
+                let theirs = (studio.entries.get(path)).filter(|entry| {
+                    publish_digest(Some(&entry_publish_state(entry))) == both.digest(path)
+                });
+                let held = (theirs.cloned()).or_else(|| both.kept(path).map(SnapshotEntry::File));
+                (path.clone(), held)
+            })
+            .collect();
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
             match merged.get(path) {
@@ -1717,7 +1731,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some(pulled))
+        Ok(Some((pulled, held)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1819,6 +1833,8 @@ struct Unsynced {
     own: Vec<PathBuf>,
     /// What both sides hold of the files that were merged.
     both: SettledFiles,
+    /// That of those that differ from Studio's, where some hold more.
+    held: StudioOverrides,
 }
 
 /// The files `edited` with all else of the services they belong to, without
@@ -6375,8 +6391,9 @@ mod publication_tests {
                 )?;
                 document(studio).write_file(&stage.project_root.join(&store))?;
                 stage.pull_guard = Some(files.guard());
-                let published = stage.publish(&fixture.root, false)?;
+                let mut published = stage.publish(&fixture.root, false)?;
                 let case = format!("{synced} {local:?} {studio:?} {pull}");
+                assert_taken_as_remembered(&mut published, &case);
                 assert_eq!(published.preserved.contains(&store), kept, "{case}");
                 assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
                 let held = SettingsBytecode::read_file(&fixture.root.join(&store))?;
@@ -6397,6 +6414,25 @@ mod publication_tests {
             }
         }
         Ok(())
+    }
+
+    /// Live Sync takes for synced what the pull remembers both sides hold,
+    /// also of a file with work that Studio does not have.
+    fn assert_taken_as_remembered(published: &mut PublishedProjectChanges, case: &str) {
+        let (paths, taken, _) = published.take_pulled();
+        let paths = ScopeSet::new(&paths);
+        if published.preserved.is_empty() {
+            return;
+        }
+        for (path, both) in &published.both {
+            let entry = taken.entries.get(path).map(entry_publish_state);
+            let kept = published.preserved.contains(path);
+            assert!(!kept || paths.contains(path), "{case}: {}", path.display());
+            if paths.contains(path) {
+                let taken = publish_digest(entry.as_ref());
+                assert_eq!(taken, both.as_deref(), "{case}: {}", path.display());
+            }
+        }
     }
 
     /// Git gave the file of a script the other form, and then its folder moved.
@@ -6475,6 +6511,62 @@ mod publication_tests {
                 assert!(published.conflicts.is_empty(), "{:?}", published.conflicts);
                 assert_eq!(files.instances[3].attributes["Value"], json!(1));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pull_with_conflicts_remembers_two_scripts_of_one_id() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        fs::remove_file(fixture.root.join(SOURCE))?;
+        let project = fixture.root.join("renium.project.jsonc");
+        let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+        let services = ["ReplicatedStorage", "ServerStorage"];
+        let paths = |script: &str| {
+            services.map(|service| {
+                ["instances/{}.renium", script]
+                    .map(|path| PathBuf::from(path.replace("{}", service)))
+            })
+        };
+        let write = |root: &Path, name: &str, text: &str| -> Result<()> {
+            let script = format!("src/{{}}/{name}.luau");
+            for (service, [store, script]) in services.into_iter().zip(paths(&script)) {
+                fs::create_dir_all(root.join("instances"))?;
+                settings_document(vec![
+                    settings_instance("root", service, service, None),
+                    settings_instance("one", name, "ModuleScript", Some(0)),
+                ])
+                .write_file(&root.join(store))?;
+                let script = root.join(script);
+                let _ = fs::remove_dir_all(script.with_file_name(""));
+                crate::system::files::atomic_write_file(&script, text.as_bytes())?;
+            }
+            Ok(())
+        };
+        write(&fixture.root, "Main", "return 1")?;
+        let scopes = paths("src/{}").concat();
+        let held = collect_publish_hashes(&fixture.root, &scopes)?;
+        let last_sync = SyncedFiles {
+            path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+            ..Default::default()
+        };
+        let last_sync = last_sync.remember(&scopes, &[], &held, SettledFiles::new())?;
+        write(&fixture.root, "Main", "return 2")?;
+        let mut stage = ExportProjectStage::create(
+            &fixture.root,
+            Path::new("src"),
+            &services.map(String::from),
+        )?;
+        write(&stage.project_root, "Renamed", "return 3")?;
+        stage.pull_guard = Some(last_sync.guard());
+        let published = stage.publish(&fixture.root, false)?;
+        let moved = paths("src/{}/Renamed.luau");
+        for ([_, was], [_, is]) in paths("src/{}/Main.luau").iter().zip(&moved) {
+            assert_eq!(fs::read(fixture.root.join(is))?, b"return 2");
+            let settled = published.both.get(is).and_then(Option::as_deref);
+            assert_eq!(settled, publish_digest(held.get(was)), "{is:?}");
         }
         Ok(())
     }
@@ -7065,7 +7157,7 @@ mod publication_tests {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
             }
-            let published = stage.publish(root, false)?;
+            let mut published = stage.publish(root, false)?;
             let contested = match *case {
                 "values both sides gave since" => vec![
                     PathBuf::from("renium.project.jsonc/ServerScriptService"),
@@ -7079,6 +7171,7 @@ mod publication_tests {
             )?;
             let changed = !expected.is_empty() && contested.is_empty();
             assert!(undo.is_some() || !changed, "{case}");
+            assert_taken_as_remembered(&mut published, case);
             assert_files_have(root, expected, case);
             let kept = [&published.preserved[..], &published.gone].concat();
             let both = published.both.clone();
@@ -7403,12 +7496,12 @@ mod publication_tests {
 
     #[test]
     fn export_publication_carries_a_renamed_target_into_a_store_the_pull_left_out() {
-        for never_synced in [false, true] {
-            carries_a_renamed_target(never_synced);
+        for (never_synced, renamed_here) in [(false, false), (true, false), (false, true)] {
+            carries_a_renamed_target(never_synced, renamed_here);
         }
     }
 
-    fn carries_a_renamed_target(never_synced: bool) {
+    fn carries_a_renamed_target(never_synced: bool, renamed_here: bool) {
         use crate::tests::support::{settings_document, settings_instance};
         let mut fixture = Fixture::new();
         drop(fixture.stage.take());
@@ -7423,9 +7516,6 @@ mod publication_tests {
             );
             instance
         };
-        settings_document(vec![replicated(), folder("a", "A", 1)])
-            .write_file(&fixture.root.join(store("ReplicatedStorage")))
-            .unwrap();
         let reference = |name: &str| {
             json!({
                 "_type": "Ref",
@@ -7434,16 +7524,29 @@ mod publication_tests {
                 "pathOrdinals": [1, 1],
             })
         };
-        let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
-        holder
-            .properties
-            .insert("Value".to_string(), reference("A"));
-        settings_document(vec![
-            settings_instance("ws", "Workspace", "Workspace", None),
-            holder,
-        ])
-        .write_file(&fixture.root.join(store("Workspace")))
-        .unwrap();
+        let write = |name: &str| {
+            settings_document(vec![replicated(), folder("a", name, 1)])
+                .write_file(&fixture.root.join(store("ReplicatedStorage")))
+                .unwrap();
+            let mut holder = settings_instance("holder", "Holder", "ObjectValue", Some(0));
+            (holder.properties).insert("Value".to_string(), reference(name));
+            let workspace = settings_instance("ws", "Workspace", "Workspace", None);
+            settings_document(vec![workspace, holder])
+                .write_file(&fixture.root.join(store("Workspace")))
+                .unwrap();
+        };
+        write("A");
+        let guard = renamed_here.then(|| {
+            let stores = ["ReplicatedStorage", "Workspace"].map(store);
+            let last_sync = SyncedFiles {
+                path: fixture.root.join(".renium/reconcile/pair.pull.rmp"),
+                ..Default::default()
+            };
+            let held = collect_publish_hashes(&fixture.root, &stores).unwrap();
+            let last_sync = last_sync.remember(&stores, &[], &held, SettledFiles::new());
+            write("Renamed");
+            last_sync.unwrap().guard()
+        });
         let mut stage = ExportProjectStage::create(
             &fixture.root,
             Path::new("src"),
@@ -7453,11 +7556,17 @@ mod publication_tests {
         if never_synced {
             stage.last_sync = Some(SyncedFiles::default());
         }
-        // Studio renamed A and put another instance under its old name.
+        stage.pull_guard = guard;
+        // Studio renamed A and put another instance under its old name, or it
+        // only added one while the files renamed A.
+        let (named, other) = match renamed_here {
+            false => ("Renamed", "A"),
+            true => ("A", "Other"),
+        };
         settings_document(vec![
             replicated(),
-            folder("a", "Renamed", 1),
-            folder("b", "A", 2),
+            folder("a", named, 1),
+            folder("b", other, 2),
         ])
         .write_file(&stage.project_root.join(store("ReplicatedStorage")))
         .unwrap();
@@ -7469,6 +7578,10 @@ mod publication_tests {
             workspace.instances[1].properties["Value"],
             reference("Renamed")
         );
+        let replicated =
+            SettingsBytecode::read_file(&fixture.root.join(store("ReplicatedStorage"))).unwrap();
+        let names = replicated.instances.iter().map(|instance| &instance.name);
+        assert_eq!(names.skip(1).collect::<Vec<_>>(), ["Renamed", other]);
     }
 
     #[test]

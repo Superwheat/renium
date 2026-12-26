@@ -14,8 +14,9 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    self, BaselineSide, NOTHING_SENT, SentEdit, forget_told_changes, push_project_delta,
-    push_project_replacement, selected_push_delta_services, sync_services, synced_files,
+    self, BaselineSide, NOTHING_SENT, NamesakesNotPlaced, SentEdit, forget_told_changes,
+    push_project_delta, push_project_replacement, selected_push_delta_services, sync_services,
+    synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -2739,7 +2740,9 @@ fn push_operation(
         } else {
             let mut merged = args.clone();
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
-                Err(error) if error.is::<StudioChangedScripts>() => {
+                Err(error)
+                    if error.is::<StudioChangedScripts>() || error.is::<NamesakesNotPlaced>() =>
+                {
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
                     push_project_delta(context, bridge, &services, merged, None)

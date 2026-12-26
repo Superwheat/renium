@@ -16,14 +16,6 @@ pub struct ReadInterleavedBufferIter<const N: usize> {
     len: usize,
 }
 
-impl<const N: usize> ReadInterleavedBufferIter<N> {
-    fn new(len: usize) -> Self {
-        let index = 0;
-        let buffer = vec![0; len * N];
-        Self { buffer, index, len }
-    }
-}
-
 impl<const N: usize> Iterator for ReadInterleavedBufferIter<N> {
     type Item = [u8; N];
     fn next(&mut self) -> Option<Self::Item> {
@@ -36,6 +28,10 @@ impl<const N: usize> Iterator for ReadInterleavedBufferIter<N> {
         }
     }
 }
+
+/// A damaged file can claim any length, so no more room than this is made
+/// before the bytes arrive.
+const MOST_ROOM_AHEAD: usize = 1 << 26;
 
 pub trait RbxReadExt: Read {
     fn read_le_u32(&mut self) -> io::Result<u32> {
@@ -103,7 +99,7 @@ pub trait RbxReadExt: Read {
     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
         let length = self.read_le_u32()?;
 
-        let mut value = Vec::with_capacity(length as usize);
+        let mut value = Vec::with_capacity((length as usize).min(MOST_ROOM_AHEAD));
         self.take(length as u64).read_to_end(&mut value)?;
 
         Ok(value)
@@ -114,7 +110,7 @@ pub trait RbxReadExt: Read {
     /// generally aren't dilligent about data being valid Unicode.
     fn read_string(&mut self) -> io::Result<String> {
         let length = self.read_le_u32()?;
-        let mut value = String::with_capacity(length as usize);
+        let mut value = String::with_capacity((length as usize).min(MOST_ROOM_AHEAD));
         self.take(length as u64).read_to_string(&mut value)?;
 
         Ok(value)
@@ -125,14 +121,24 @@ pub trait RbxReadExt: Read {
     }
 
     /// Create an iterator that reads chunks of N interleaved bytes.
-    /// This function allocates `N * len` bytes before reading.
     fn read_interleaved_bytes<const N: usize>(
         &mut self,
         len: usize,
     ) -> io::Result<ReadInterleavedBufferIter<N>> {
-        let mut it = ReadInterleavedBufferIter::new(len);
-        self.read_exact(&mut it.buffer)?;
-        Ok(it)
+        let length = len * N;
+        let mut buffer = Vec::with_capacity(length.min(MOST_ROOM_AHEAD));
+        self.take(length as u64).read_to_end(&mut buffer)?;
+        if buffer.len() < length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        Ok(ReadInterleavedBufferIter {
+            buffer,
+            index: 0,
+            len,
+        })
     }
 
     /// Creates an iterator of `len` big-endian i32 values.

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use ahash::AHashMap;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -339,40 +340,48 @@ impl Tree<'_> {
     }
 
     fn rows(&self, parent: usize, depth: usize) -> Vec<Row> {
+        /// The children with one name.
+        #[derive(Default)]
+        struct Namesakes {
+            count: usize,
+            passed: usize,
+            /// The row that the last one passed is in.
+            row: Option<usize>,
+        }
         let children = self.children_of(parent);
+        let mut named = AHashMap::<&str, Namesakes>::new();
+        for instance in (children.iter()).filter_map(|child| self.document.instances.get(*child)) {
+            named.entry(&instance.name).or_default().count += 1;
+        }
         let mut rows: Vec<Row> = Vec::new();
-        for (position, child) in children.iter().copied().enumerate() {
+        for child in children.iter().copied() {
             let Some(instance) = self.document.instances.get(child) else {
                 continue;
             };
+            let namesakes = named.entry(&instance.name).or_default();
+            namesakes.passed += 1;
             if !self.shown.contains(&child) {
+                namesakes.row = None;
                 continue;
             }
             if let Some(run) = rows.last_mut().filter(|run| run.index == child) {
                 run.last_ordinal += 1;
                 continue;
             }
-            let named = |other: &&usize| {
-                let sibling = self.document.instances.get(**other);
-                sibling.is_some_and(|sibling| sibling.name == instance.name)
-            };
-            let ordinal = children[..position].iter().filter(named).count() + 1;
-            let alone = ordinal == 1 && !children[position + 1..].iter().any(|other| named(&other));
+            let ordinal = namesakes.passed;
+            let alone = namesakes.count == 1;
             let hidden_children = self.hidden_children(child);
             let mut subtree = String::new();
             self.write_children(&mut subtree, child, depth + 1);
             let alike = |row: &&mut Row| {
                 let first = &self.document.instances[row.index];
-                row.last_ordinal + 1 == ordinal
-                    && first.name == instance.name
-                    && first.class_name == instance.class_name
+                first.class_name == instance.class_name
                     && row.hidden_children == hidden_children
                     && self.fields.get(&row.index) == self.fields.get(&child)
                     && row.subtree == subtree
             };
-            if ordinal > 1
-                && let Some(run) = rows.iter_mut().rev().find(alike)
-            {
+            let before = namesakes.row.map(|row| &mut rows[row]);
+            if let Some(run) = before.filter(alike) {
                 run.last_ordinal = ordinal;
                 continue;
             }
@@ -391,6 +400,7 @@ impl Tree<'_> {
                     continue;
                 }
             }
+            namesakes.row = Some(rows.len());
             rows.push(Row {
                 index: child,
                 numbered: Vec::new(),
