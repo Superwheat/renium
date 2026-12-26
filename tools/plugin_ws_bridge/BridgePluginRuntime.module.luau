@@ -28,6 +28,9 @@ type ServiceState = {
 	nativeStructureGeneration: number?,
 	nativeArchivableGeneration: number?,
 	nativeContentGeneration: number?,
+	nativeHierarchyGeneration: number?,
+	outsideReferences: { [Instance]: boolean },
+	siblingOrdinalsByParent: { [Instance]: { [Instance]: number } }?,
 	matchedSettingsIds: { { index: number, id: string } }?,
 	matchedSettingsIdVersion: number?,
 	scriptInstancesByIndex: { [number]: LuaSourceContainer }?,
@@ -1197,6 +1200,14 @@ function BridgePluginRuntime.start(context)
 					table.clear(cached.batchCacheByKey)
 					table.clear(cached.batchCacheKeys)
 				end
+				-- What its instances refer to in another service may have moved.
+				if (not hierarchyWatched or cached.nativeHierarchyGeneration ~= hierarchyGeneration)
+					and IdentityModule.followMovedPaths(cached, cached.outsideReferences)
+				then
+					table.clear(cached.batchCacheByKey)
+					table.clear(cached.batchCacheKeys)
+				end
+				cached.nativeHierarchyGeneration = hierarchyGeneration
 				table.clear(cached.sourceBatchCacheByKey)
 				table.clear(cached.sourceBatchCacheKeys)
 				table.clear(cached.scriptObjects)
@@ -1241,6 +1252,7 @@ function BridgePluginRuntime.start(context)
 			state.nativeStructureGeneration = structureGeneration
 			state.nativeArchivableGeneration = archivableGeneration
 			state.nativeContentGeneration = contentGeneration
+			state.nativeHierarchyGeneration = hierarchyGeneration
 			nativeStateByService[serviceName] = state
 			return state
 		end,
@@ -2375,6 +2387,7 @@ function BridgePluginRuntime.start(context)
 
 		local pathSegments, pathOrdinals
 		if state ~= nil then
+			state.outsideReferences[instance] = true
 			pathSegments, pathOrdinals = IdentityModule.getCachedRefPathParts(state, instance)
 		else
 			pathSegments, pathOrdinals = IdentityModule.getRefPathParts(instance)
@@ -3518,6 +3531,8 @@ function BridgePluginRuntime.start(context)
 			nativeNonArchivableIndices = nativeNonArchivableIndices,
 			nativeStructureGeneration = nil,
 			nativeArchivableGeneration = nil,
+			outsideReferences = {},
+			siblingOrdinalsByParent = nil,
 			matchedSettingsIds = nil,
 			matchedSettingsIdVersion = nil,
 			scriptInstancesByIndex = nil,
@@ -4099,6 +4114,8 @@ function BridgePluginRuntime.start(context)
 			local finishWork
 			observeWait, finishWork = ConnectionModule.profileWaitObserver(
 				`{serviceName}: overlay scheduler yield`, `{serviceName}: overlay row computation`)
+			-- The targets of its references often stand side by side.
+			state.siblingOrdinalsByParent = {}
 			local built = buildPayload()
 			if finishWork then
 				finishWork()
@@ -4106,6 +4123,7 @@ function BridgePluginRuntime.start(context)
 			ConnectionModule.profileStep(`{serviceName}: build overlay rows`, buildStarted, { instances = math.min(take, total - startPos + 1) })
 			return built
 		end, debug.traceback)
+		state.siblingOrdinalsByParent = nil
 		if acquired then
 			Config.releaseDemandSerializerSlot()
 		end

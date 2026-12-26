@@ -9,18 +9,28 @@ local last = assert(source:find("function Config.updateStatusText()", first, tru
 local prepareFirst = assert(source:find("prepareNativeState = function(", last, true)) + #"prepareNativeState = "
 local prepareLast = assert(source:find("\n\t\tincludeExportInstance =", prepareFirst, true))
 local prepareSource = source:sub(prepareFirst, prepareLast - 1):gsub(",%s*$", "")
+local mockGame = {}
+local Identity = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeIdentity.module.luau"), {
+	environment = { game = mockGame },
+})()
 local service = { ClassName = "ServerStorage" }
+local storage = { ClassName = "ReplicatedStorage", Name = "ReplicatedStorage", Parent = mockGame }
+local box = { ClassName = "Folder", Name = "Box", Parent = storage, Archivable = true }
+local tool = { ClassName = "Folder", Name = "Tool", Parent = box, Archivable = true }
 local left = { ClassName = "Folder", Parent = service, Archivable = true }
 local right = { ClassName = "Folder", Parent = service, Archivable = true }
 local target = { ClassName = "NumberValue", Parent = left, Archivable = true }
 local ordered = { service, left, target, right }
 local indexed, onProperty
 local states = {}
+local tracked = true
 local config = { studioChanges = {
 	observeExports = function(_, property) onProperty = property end,
 	noteExportChange = function() end,
-	trackedServiceRoot = function() return service end,
-	isTracking = function() return true end,
+	trackedServiceRoot = function(instance)
+		return if instance == box or instance == tool then storage else service
+	end,
+	isTracking = function() return tracked end,
 	hasNonArchivable = function() return false end,
 	invalidateExportCache = function() indexed = nil end,
 	exportInstances = function()
@@ -31,8 +41,9 @@ local config = { studioChanges = {
 local prepare = luau.load(source:sub(first, last - 1) .. "\nreturn " .. prepareSource, { environment = {
 	Config = config,
 	PropertySchemaModule = { makeExportPropertyFilter = function() return function() return true end end },
-	ALLOWED_SERVICES = { ServerStorage = true },
-	game = { GetService = function() return service end },
+	ALLOWED_SERVICES = { ServerStorage = true, ReplicatedStorage = true },
+	game = { GetService = function(_, name) return if name == "ReplicatedStorage" then storage else service end },
+	IdentityModule = Identity,
 	typeof = function() return "Instance" end,
 	includeExportInstance = function() return true end,
 	nativeStateByService = states,
@@ -40,7 +51,9 @@ local prepare = luau.load(source:sub(first, last - 1) .. "\nreturn " .. prepareS
 	refreshMatchedSettingsIds = function() return false end,
 	prepareService = function(_, _, _, _, instances)
 		return nil, { instances = instances, batchCacheByKey = {}, batchCacheKeys = {},
-			sourceBatchCacheByKey = {}, sourceBatchCacheKeys = {}, scriptObjects = {}, scriptSourcesByIndex = {} }
+			sourceBatchCacheByKey = {}, sourceBatchCacheKeys = {}, scriptObjects = {}, scriptSourcesByIndex = {},
+			pathSegmentsByInstance = {}, pathOrdinalsByInstance = {}, debugIdByInstance = {}, instanceIdByInstance = {},
+			outsideReferences = {} }
 	end,
 } })()
 local cached = prepare("ServerStorage")
@@ -90,6 +103,59 @@ for _, deferred in { false, true } do
 	end
 end
 print("Native export order: 100 within-service moves preserve identity ordering and unchanged cache reuse")
+
+-- What a kept service says of an instance in another one follows that one's
+-- place, and stays as it is while that one does. Without Live Sync nothing
+-- encoded is kept, only the state it is encoded from.
+for _, watched in { true, false } do
+	tracked = watched
+	box.Name = "Box"
+	local inside = { [storage] = { box }, [box] = { tool } }
+	for _, instance in { storage, box, tool } do
+		instance.GetDebugId = function() return "0_1" end
+		instance.IsDescendantOf = function(self)
+			return self == storage or self.Parent ~= nil and self.Parent:IsDescendantOf()
+		end
+	end
+	storage.GetChildren = function() return inside[storage] end
+	box.GetChildren = function() return inside[box] end
+	local referenceFirst = assert(source:find("local function encodeComparableRefValue(", 1, true))
+	local referenceLast = assert(source:find("\n\tencodeSchemaComparableValue = ", referenceFirst, true))
+	local encode = luau.load(source:sub(referenceFirst, referenceLast - 1) .. "\nreturn encodeComparableRefValue", {
+		environment = { IdentityModule = Identity },
+	})()
+	states.ServerStorage = nil
+	local function pulled()
+		local state = prepare("ServerStorage")
+		local kept = state.batchCacheByKey.all
+		local reference = kept or encode(state, tool)
+		state.batchCacheByKey.all = reference
+		return reference and table.concat(reference, "/", 4), kept ~= nil
+	end
+	assert(select(2, pulled()) == false)
+	onProperty(box, "Archivable")
+	local path, kept = pulled()
+	assert(path == "ReplicatedStorage/Box/Tool" and kept == watched, "an unmoved target leaves what is kept")
+	box.Name = "Crate"
+	onProperty(box, "Name")
+	path, kept = pulled()
+	assert(path == "ReplicatedStorage/Crate/Tool" and not kept, "a renamed instance above the target is told")
+	table.insert(inside[storage], 1, { Name = "Other", Parent = storage })
+	onProperty(tool, "Parent")
+	assert(select(2, pulled()) == watched, "another instance beside it changes nothing")
+	inside[storage][1].Name = "Crate"
+	onProperty(tool, "Parent")
+	assert(not select(2, pulled()), "a namesake before it gives it another number")
+	tool.Parent = nil
+	onProperty(tool, "Parent")
+	path, kept = pulled()
+	assert(path == nil and not kept, "a target that is gone is none")
+	tool.Parent = box
+	onProperty(tool, "Parent")
+	assert(pulled() == "ReplicatedStorage/Crate/Tool", "a target that comes back is told again")
+end
+tracked = true
+cached = prepare("ServerStorage")
 
 -- Chosen instances are exported with all below them beside the cached state,
 -- and refer to an instance that is not exported with them by its path.
