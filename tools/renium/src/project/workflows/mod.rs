@@ -2377,9 +2377,10 @@ pub(crate) fn spawn_studio(
         set_aside_recovery_files(place);
     }
     let _turn = launch_turn()?;
+    #[cfg(not(target_os = "linux"))]
+    crate::studio::native::patches::lift_instance_limit(executable);
     #[cfg(windows)]
     {
-        crate::studio::native::patches::lift_instance_limit(executable);
         let pid = windows_launch::spawn(executable, arguments)?;
         crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
         Ok(pid)

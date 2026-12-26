@@ -78,7 +78,7 @@ pub(crate) use gamepad::{
     send_native_input, set_gamepad_connected, set_gamepad_slot,
 };
 pub(crate) use import::read_service_payload;
-pub(crate) use layout::{keep_layout, lift_instance_limit, note_settings_change};
+pub(crate) use layout::{keep_layout, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use package_notice::suppress_package_notices;
 pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
