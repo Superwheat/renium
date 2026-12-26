@@ -126,7 +126,7 @@ In December 2026, Claude Opus 5.6 got the same 8 prompts three times with each t
 
 ### Sync everything Studio actually saves
 
-<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 used 27.45 MB (18 stores and 684 scripts, excluding its 9.67 MB editor sourcemap). Rojo 7.8.1 used 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. Azul 2.7.0 used 371 MB including its 366.87 MB sourcemap and 681 scripts (no Terrain voxels or union geometry). Argon 2.0.29 stopped after 9,952 files.">
+<img src=".github/assets/benchmarks/tool-comparison-disk-size.png" width="100%" alt="Project size on disk for a 202,552-instance, 37.09 MB place with 742 scripts. Renium 0.7.7 used 27.45 MB (18 stores and 684 scripts, excluding its 9.67 MB editor sourcemap). Rojo 7.8.1 used 153 MB across 9,742 files after renaming 13,634 instances, with 325 of 742 scripts inside .rbxm files. Azul 2.7.0 used 371 MB including its 366.87 MB sourcemap and 681 scripts (no Terrain voxels or union geometry). Argon 2.0.29 stopped after 9,952 files in November 2026.">
 
 </div>
 
@@ -138,7 +138,7 @@ Scripts stay in plain `.luau` files. Renium packs the rest of the place into com
 | Protected properties (`MeshId`, `CollisionFidelity`) | ✅ Read & write | ⚠️ Files → Studio & offline only | ⚠️ `MeshId` only (`CollisionFidelity` resets to Box) | ⚠️ `MeshId` via pack/build only (`CollisionFidelity` resets to Default) | ❌ |
 | Terrain voxels, collision hulls & unions | ✅ Full two-way | ⚠️ Hulls & unions files → Studio; voxels offline only | ❌ `MaterialColors` only | ❌ | ❌ |
 | Whole-place sync (202k instances, Nov 2026) | ✅ 2.27 s pull, 7.39 s push (0.6.18) | ❌ Out of memory (7.7.1) | ❌ Stopped / out of memory | ⚠️ 16.1 s scripts, 31.0 s pack; ~26 min projected push (2.5.0) | ❌ |
-| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped after 9,952 files | ⚠️ 371 MB packed (includes sourcemap) | ❌ |
+| Project size (202k instances) | ✅ 27.45 MB (37.12 MB with sourcemap) | ⚠️ 153 MB in 9,742 files (renamed copy) | ❌ Stopped after 9,952 files (Nov 2026) | ⚠️ 371 MB packed (includes sourcemap) | ❌ |
 | Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ | ❌ Needs Studio open |
 | Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ❌ | ⚠️ Keyboard, mouse & nav only |
 | 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ❌ | ⚠️ Playtest video only; no audio control |
