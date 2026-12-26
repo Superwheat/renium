@@ -14,8 +14,8 @@ rbx sp view click Workspace.Wall drag 400,300 520,300    # the 3D view, for the 
 
 - NAME is a text from the list. An answer to an open question comes first, then an item of the open menu, a button, a panel. Where several have the same text the error gives their IDs to use instead.
 - `rbx sp PANEL look` reads a panel and presses nothing; it opens a closed one. `rbx sp PANEL close` closes it. `--all` adds what is scrolled out of view.
-- An item of a panel goes by its name or its text there. ACTIONS are those of `rbx inp` for mouse and keyboard ([input](input.md)). `text` after a click on a box replaces what the box says, `wait-for NAME 20s` waits for a slow plugin. The answer names what changed in the panel.
-- A press can open a menu or a question, and the answer lists its items: `rbx sp "Eat all"`, `rbx sp Yes`. `rbx sp cancel` closes either.
+- An item of a panel goes by its name or its text there. ACTIONS are those of `rbx inp` for mouse and keyboard ([input](input.md)). `text` after a click on a box replaces what the box says, `wait-for NAME 20s` waits for a slow plugin. The answer names what changed in the open panels.
+- A press can open a menu or a question, and the answer lists its items: `rbx sp "Eat all"`, `rbx sp Yes`. `rbx sp Cancel` closes a menu or a file dialog without choosing.
 - `--shot` is a picture of the panel, or of the 3D view where there is none.
 - Many plugins work on the selection: `rbx l --edit 'game.Selection:Set({workspace.Wall})'` first. What they print or get wrong is in `rbx co`, and `rbx pl` brings what they did to the place into the files.
 - In Play `-p 1` is for the plugins in that client.
