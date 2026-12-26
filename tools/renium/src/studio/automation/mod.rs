@@ -20,9 +20,9 @@ use crate::automation::{commands::daemon_result, op, presence};
 use crate::bytecode::{explorer::UI_PROPERTIES, stored_ui_command, tree_text::live_ui_text};
 use crate::cli::{
     BridgeConnectionArgs, CameraArgs, Chunk, EditorReviewDecisionArgs, ExecuteLuauArgs, GotoArgs,
-    ListClientsArgs, PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs, SavesMode,
-    ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs, UiArgs,
-    WaitUntilArgs,
+    ListClientsArgs, LiveStartArgs, PackageActionArgs, PressArgs, RecordEndArgs, RecordStartArgs,
+    SavesMode, ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs,
+    UiArgs, WaitUntilArgs,
 };
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
@@ -2930,27 +2930,34 @@ pub(crate) fn studio_change_state_operation_command(
         args.reset = true;
         args.replace_services = true;
     }
-    let has_preference = args.prefer.is_some();
-    let details = args.details;
+    let has_preference = args.start.prefer.is_some();
+    let details = args.start.details;
     let settle_after_start = args
+        .start
         .settle_wait_seconds
         .filter(|seconds| operation == op::LIVE_START && *seconds > 0.0);
     let parameters = live_operation_parameters(&args);
-    let mut result = daemon_result(operation, project, parameters, false, Some(&args.bridge))?;
+    let mut result = daemon_result(
+        operation,
+        project,
+        parameters,
+        false,
+        Some(&args.start.bridge),
+    )?;
     if let Some(seconds) = settle_after_start
         && result.get("ok").and_then(Value::as_bool) != Some(false)
     {
-        let status = StudioChangeStateArgs {
-            no_start: true,
+        let status = LiveStartArgs {
             settle_wait_seconds: Some(seconds),
-            ..StudioChangeStateArgs::plain(args.bridge.clone(), details)
-        };
+            ..LiveStartArgs::plain(args.start.bridge.clone(), details)
+        }
+        .into();
         let settled = daemon_result(
             op::LIVE_STATUS,
             project,
             live_operation_parameters(&status),
             false,
-            Some(&status.bridge),
+            Some(&args.start.bridge),
         )?;
         merge_settled_status(&mut result, settled);
     }
@@ -2960,17 +2967,18 @@ pub(crate) fn studio_change_state_operation_command(
 /// Runs Live Sync's comparison again, as a plain `rbx lon` does: a review
 /// whose differences are gone clears and Live Sync resumes.
 pub(crate) fn compare_live_sync_again(project: Option<&Path>) -> Result<Value> {
+    let bridge = crate::cli::BridgeConnectionArgs::local(8.0);
     let args = StudioChangeStateArgs {
         reset: true,
         replace_services: true,
-        ..StudioChangeStateArgs::plain(crate::cli::BridgeConnectionArgs::local(8.0), false)
+        ..LiveStartArgs::plain(bridge, false).into()
     };
     daemon_result(
         op::LIVE_START,
         project,
         live_operation_parameters(&args),
         false,
-        Some(&args.bridge),
+        Some(&args.start.bridge),
     )
 }
 
@@ -2986,17 +2994,17 @@ fn live_operation_parameters(args: &StudioChangeStateArgs) -> Value {
         "runtimeId": args.runtime_id,
         "suppressSeconds": args.suppress_seconds,
         "eventWaitSeconds": args.event_wait_seconds,
-        "settleWaitSeconds": args.settle_wait_seconds.map(|seconds| seconds.clamp(0.0, 120.0)),
+        "settleWaitSeconds": args.start.settle_wait_seconds.map(|seconds| seconds.clamp(0.0, 120.0)),
         "contextBound": args.context_bound,
-        "resolveConflictPreference": args.prefer,
-        "resolveConflicts": args.resolve,
-        "initialSyncPriority": args.initial_sync_priority,
-        "initialConflictPreference": args.initial_conflict_preference,
-        "takeOver": args.take_over,
-        "compact": !args.details,
+        "resolveConflictPreference": args.start.prefer,
+        "resolveConflicts": args.start.resolve,
+        "initialSyncPriority": args.start.initial_sync_priority,
+        "initialConflictPreference": args.start.initial_conflict_preference,
+        "takeOver": args.start.take_over,
+        "compact": !args.start.details,
         "manageFiles": true,
-        "bridgeWaitSeconds": args.bridge.wait_seconds,
-        "bridgePorts": args.bridge.ports,
+        "bridgeWaitSeconds": args.start.bridge.wait_seconds,
+        "bridgePorts": args.start.bridge.ports,
     })
 }
 
@@ -3144,7 +3152,7 @@ pub(crate) fn studio_change_state_result(
     bridge: &BridgeServer,
     runtime_id: &str,
 ) -> Result<Value> {
-    let details = args.details;
+    let details = args.start.details;
     let services = parse_services(&args.services)?;
     let action_results: Value = serde_json::from_str(&args.ack_action_results)
         .context("--ack-action-results must be a JSON object")?;
