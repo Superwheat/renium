@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::thread;
 use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
@@ -189,10 +190,18 @@ pub(super) fn has_server(bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
         .is_empty()
 }
 
-/// How the session of a window ended whose server is gone.
+/// How the session of a window ended whose server is gone, or goes: a headless
+/// engine knows at once that its test is over.
 pub(super) fn over(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<String> {
-    if has_server(bridge, edit_runtime_id) {
-        return None;
+    let asked = Instant::now();
+    while has_server(bridge, edit_runtime_id) {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+        let engine = edit.ok().and_then(headless::of);
+        let ends = engine.is_some_and(|engine| engine.in_test() == Some(false));
+        if !ends || asked.elapsed() >= super::TEST_END {
+            return None;
+        }
+        thread::sleep(super::PLAY_POLL);
     }
     let status = super::ended_play_status(bridge, edit_runtime_id)?;
     let sessions = SESSIONS.lock_recover();
