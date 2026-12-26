@@ -253,6 +253,9 @@ assert(tracker.serviceGeneration("ReplicatedStorage") == generation,
 assert(#tracker.drainChangeJournal("corner") == 0)
 for _ = 1, 100 do tracker.samplePropertyChange(terrain, "Decoration") end
 assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "failed synthetic reads must not invent edits")
+gui.CurrentAngle = 1
+gui.Changed:Fire("CurrentAngle")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "Studio turns a motor by itself, which it never saves")
 assert(#tracker.drainChangeJournal("corner") == 0)
 tracker.expectPropertyEvent(terrain, "Decoration", true)
 terrain.Changed:Fire("Decoration")

@@ -159,6 +159,7 @@ local ALWAYS_IGNORED_PROPERTIES: { [string]: boolean } = {
 	absolutecanvassize = true,
 	absolutewindowsize = true,
 	contenttext = true,
+	currentangle = true,
 	textbounds = true,
 	textfits = true,
 	assemblycenterofmass = true,
