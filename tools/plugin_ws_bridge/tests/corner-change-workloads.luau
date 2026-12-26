@@ -443,6 +443,10 @@ tracker.noteWriting(mesh, "Transparency")
 mesh.Color = roblox.Color3.new(0.125, 0.25, 0.5)
 mesh.Changed:Fire("Color")
 assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 1, "No setter changes this value along")
+tracker.noteWriting(gui)
+gui.DisplayOrder = 3
+gui.Changed:Fire("DisplayOrder")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 1, "An event in a setter became an edit of a value nobody had read")
 tracker.noteWriting(nil)
 mesh.Color = roblox.Color3.new(0.25, 0.5, 0.125)
 mesh.Changed:Fire("Color")
@@ -1363,9 +1367,15 @@ do
 	tracker.configurePropertyCandidates({ Part = {
 		"CFrame", "Position", "Orientation", "Rotation", "Color", "BrickColor", "Color3uint8",
 		"AssemblyLinearVelocity", "CurrentPhysicalProperties", "Flag", "Unset",
-	}, Beam = { "Texture", "TextureContent" } })
+	}, Beam = { "Texture", "TextureContent" }, DragDetector = { "Axis", "Orientation" }, AlignOrientation = { "CFrame", "PrimaryAxis" },
+		Attachment = { "CFrame", "WorldAxis" } })
 	tracker.getState({ reset = true })
 	local root = instance("Folder", "CanonicalBaselines")
+	local views = { DragDetector = { "Axis", "Orientation" }, AlignOrientation = { "PrimaryAxis", "CFrame" }, Attachment = { "WorldAxis", "CFrame" } }
+	for class, view in views do
+		view.instance = instance(class, `Viewed{class}`, root)
+		view.instance[view[1]], view.instance[view[2]] = "axis", "saved"
+	end
 	local parts, valuesByPart, readsByPart = {}, {}, {}
 	for i = 1, 100 do
 		local values = { CFrame = roblox.CFrame.new(i, 0, 0), Color = roblox.Color3.new(0.1, 0.2, 0.3), Flag = false }
@@ -1388,6 +1398,15 @@ do
 	add(root, storage, true)
 	tracker.endSuppress(0)
 	tracker.beginChangeJournal("canonical-baselines", { "ReplicatedStorage" })
+	for class, view in views do
+		testGame.ItemChanged:Fire(view.instance, view[1])
+		assert(#tracker.drainChangeJournal("canonical-baselines") == 0, class)
+		view.instance[view[1]], view.instance[view[2]] = "turned", "other"
+		testGame.ItemChanged:Fire(view.instance, view[1])
+		local records = tracker.drainChangeJournal("canonical-baselines")
+		assert(#records == 1 and records[1].properties[view[1]] == nil and records[1].properties[view[2]].value == "other",
+			`{class}.{view[1]} is only another view of {view[2]}`)
+	end
 	for _, part in parts do
 		local propertyReads = readsByPart[part]
 		assert(propertyReads.CFrame == 1 and propertyReads.Color == 1, "canonical baseline read more than once")

@@ -39,6 +39,18 @@ local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
 local DECAL_COLOR_MAP_PROPERTIES = { colormap = true, colormapcontent = true }
+-- Other views of the turn or place that is saved.
+local AXIS_VIEWS = {
+	axis = true, secondaryaxis = true, worldaxis = true, worldsecondaryaxis = true, primaryaxis = true, lookatposition = true,
+}
+local function axisViewOf(instance: Instance, loweredName: string): string?
+	if not AXIS_VIEWS[loweredName] then
+		return nil
+	end
+	return if instance.ClassName == "DragDetector" then "Orientation"
+		elseif instance.ClassName == "AlignOrientation" or instance:IsA("Attachment") then "CFrame"
+		else nil
+end
 local DESCRIPTION_PARTS = { BodyPartDescription = true, AccessoryDescription = true }
 local NIL_PROPERTY_BASELINE = {}
 
@@ -1787,7 +1799,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	-- Between a setter's start and end: what else it changes of `instance` is no
-	-- edit, neither the value `beside` nor a view of what it writes.
+	-- edit: the value `beside`, a view of what it writes, or one that raises an
+	-- event and is not known to have changed.
 	function api.noteWriting(instance: Instance?, beside: string?)
 		state.written.instance, state.written.beside = instance, beside
 	end
@@ -3145,6 +3158,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if instance.ClassName == "Camera" and CAMERA_FOV_PROPERTIES[loweredPropertyName] then
 			return "fieldofview"
 		end
+		local viewed = axisViewOf(instance, loweredPropertyName)
+		if viewed then
+			return string.lower(viewed)
+		end
 		if loweredPropertyName == "brickcolor" or loweredPropertyName == "color3uint8" then
 			if instance:IsA("BasePart") then
 				return "color"
@@ -3739,7 +3756,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function shouldRecordPropertyDirty(
 		instance: Instance,
 		propertyName: string
-	): (boolean, boolean, any, string?, boolean, any, string?)
+	): (boolean, boolean, any, string?, boolean, any, string?, boolean?)
 		if string.lower(propertyName) == "parent" then
 			local parent = instance.Parent
 			local baseline = parent or NIL_PROPERTY_BASELINE
@@ -3750,7 +3767,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local fingerprint, directOk, directValue, valueCaptured, value, readName = readPropertyFingerprint(instance, propertyName)
 		if fingerprint == nil then
-			return true, false, nil, nil, valueCaptured, value
+			return true, false, nil, nil, valueCaptured, value, nil, true
 		end
 
 		local cache = state.propertyFingerprintByInstance[instance]
@@ -3789,7 +3806,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return false, directOk, directValue, fingerprint, valueCaptured, value, readName
 			end
 		end
-		return previous == nil or previous ~= fingerprint, directOk, directValue, fingerprint, valueCaptured, value, readName
+		return previous == nil or previous ~= fingerprint, directOk, directValue, fingerprint, valueCaptured, value, readName,
+			previous == nil
 	end
 
 	local function primeCurrentProperties(instance: Instance)
@@ -4282,7 +4300,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if lowered == "name" then
 			invalidateSiblingOrdinals(instance.Parent)
 		end
-		local shouldRecord, directOk, directValue, fingerprint, valueCaptured, value, readName =
+		local shouldRecord, directOk, directValue, fingerprint, valueCaptured, value, readName, isUnknown =
 			shouldRecordPropertyDirty(instance, property)
 		-- A failed read is not an observed edit. Real engine events still record
 		-- unreadable properties, but our post-setter sample must not invent one.
@@ -4305,7 +4323,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return
 		end
 		if state.written.instance == instance
-			and (property == state.written.beside or BridgeFollowers.isView(instance.ClassName, property)) then
+			and (isUnknown or property == state.written.beside or BridgeFollowers.isView(instance.ClassName, property)) then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then
@@ -4344,7 +4362,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		then
 			return "CFrame"
 		end
-		return nil
+		return axisViewOf(instance, lowered)
 	end
 
 	local function observePropertyChange(instance: Instance, serviceName: string, propertyName: string)
