@@ -5,6 +5,7 @@
 
 use std::thread::JoinHandle;
 
+use super::common_state::with_ids_since;
 use super::*;
 use crate::project::storage;
 use crate::snapshot::export::is_store_path;
@@ -229,6 +230,24 @@ impl PlaceState {
         Ok(read)
     }
 
+    /// Gives what `held` had to name itself the ids it has since the `last` sync.
+    fn name_as(&self, held: &mut SyncedFiles, last: &SyncedFiles) -> Result<()> {
+        let mut named = Vec::new();
+        for (path, digest) in held.hashes.iter().filter(|(path, _)| is_store_path(path)) {
+            if last.hashes.get(path) != Some(digest)
+                && let (Some(store), Some(now)) = (held.kept(path), last.kept(path))
+                && let Some(store) = with_ids_since(&store, &now)?
+            {
+                named.push((path.clone(), held.keep(path, &store, None)?));
+            }
+        }
+        if !named.is_empty() {
+            Arc::make_mut(&mut held.hashes).extend(named);
+            held.copy_to(&self.held)?;
+        }
+        Ok(())
+    }
+
     /// Forgets as missing what a sync found in Studio as the files have it:
     /// Studio makes some of it itself where it opens a place.
     fn leave_found(&mut self, studio: &ProjectSnapshot, files: &ProjectSnapshot) -> Result<()> {
@@ -314,6 +333,9 @@ pub(super) fn changed_digests(
         .collect()
 }
 
+/// What the ids begin with that `as_opened` gives.
+pub(super) const OPENED_ID: &str = "opened:";
+
 /// The store of a place file as Studio opens it, under the ids of the
 /// instances that a sync `known` since has.
 fn as_opened(
@@ -346,7 +368,7 @@ fn as_opened(
         let same = left.get(given.as_str()) == Some(&row.class_name.as_str());
         let id = match assumed == Assumed::All && same {
             true => given,
-            false => format!("opened:{:x}", renamed.len()),
+            false => format!("{OPENED_ID}{:x}", renamed.len()),
         };
         left.remove(id.as_str());
         renamed.insert(std::mem::replace(&mut row.settings_id, id.clone()), id);
@@ -495,7 +517,10 @@ pub(super) fn follow_studio(
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
         let _selection = bound_context::select_for_thread(context);
-        let held = state.settled(context, &mut open)?;
+        let mut held = state.settled(context, &mut open)?;
+        if let Some(last) = &last {
+            state.name_as(&mut held, last)?;
+        }
         if last.as_ref().is_none_or(|last| last.hashes != held.hashes) {
             if let Some(last) = &last {
                 open.lost.extend(missing(context, last, &held)?);
@@ -1282,7 +1307,17 @@ mod tests {
             assert_eq!(found.collect::<Vec<_>>(), names, "{assumed:?}");
             if assumed == Assumed::All {
                 assert_eq!(below[0].settings_id, "debug:2");
-                assert!(below[1].settings_id.starts_with("opened:"));
+                assert!(below[1].settings_id.starts_with(OPENED_ID));
+                let since = store(&[
+                    ("debug:2", "Old", "Folder"),
+                    ("editor:7", "Deleted", "Model"),
+                ]);
+                let [opened, since] = [&opened, &since].map(encode_settings_bytecode);
+                let named = with_ids_since(&opened?, &since?)?.unwrap();
+                let named = decode_settings_bytecode(&named)?;
+                let ids = named.instances[1..].iter().map(|row| &*row.settings_id);
+                let ids = ids.collect::<Vec<_>>();
+                assert_eq!(ids, ["debug:2", "editor:7", "debug:4"]);
             }
         }
         Ok(())
