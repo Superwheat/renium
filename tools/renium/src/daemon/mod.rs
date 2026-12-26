@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod control_reader;
 pub(crate) mod memory;
+pub(crate) mod renewal;
 pub(crate) mod transport;
 
 use crate::app::timing::current_millis;
@@ -143,6 +144,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         }
         return run_stdio_proxy(args.bridge.ports, args.bridge.wait_seconds);
     }
+    if let Some(before) = args.after {
+        renewal::await_end_of(before);
+    }
     let lifecycle_lock = update::acquire_lifecycle_lock()?;
     if shared_daemon_available() {
         drop(lifecycle_lock);
@@ -194,6 +198,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let mut studio_control_check = Instant::now();
     let mut update_check = Instant::now();
     let mut update_install = Instant::now();
+    let mut renewal = renewal::Renewal::new();
     while bridge.alive.load(Ordering::Relaxed) {
         if is_default_daemon() && studio_control_check.elapsed() >= Duration::from_secs(2) {
             let _ = crate::studio::audio::global::resume();
@@ -220,6 +225,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
             update_install = Instant::now();
         }
         memory::release_when_idle();
+        if renewal.done(&bridge, &automation_state) {
+            std::process::exit(0);
+        }
         thread::sleep(Duration::from_millis(250));
     }
     bridge.alive.store(false, Ordering::Relaxed);
@@ -914,7 +922,7 @@ pub(crate) fn is_recorded_process(pid: u32, start_identity: &str) -> bool {
     is_process_alive(pid) && update::process_start_identity(pid).as_deref() == Some(start_identity)
 }
 
-pub(super) fn is_process_alive(pid: u32) -> bool {
+pub(crate) fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }

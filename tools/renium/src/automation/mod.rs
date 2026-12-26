@@ -213,7 +213,15 @@ impl Failure {
         self.0.d = Some(detail);
         self
     }
+
+    /// Of a daemon that ends for another one and did nothing of the request.
+    pub fn handed_over() -> Self {
+        let message = "The Renium daemon is being replaced. Run the command again";
+        Self::new(HANDED_OVER, message, true, "retry").detail(json!(std::process::id()))
+    }
 }
+
+const HANDED_OVER: &str = "handed_over";
 
 #[derive(Serialize, Deserialize)]
 pub struct Response {
@@ -272,6 +280,12 @@ impl Response {
 
     pub fn is_notice(&self) -> bool {
         self.ok == 2
+    }
+
+    /// The daemon that ends without having begun the request.
+    pub fn handed_over_by(&self) -> Option<u32> {
+        let error = self.e.as_ref().filter(|error| error.c == HANDED_OVER)?;
+        u32::try_from(error.d.as_ref()?.as_u64()?).ok()
     }
 
     pub fn notice_text(&self) -> Option<&str> {

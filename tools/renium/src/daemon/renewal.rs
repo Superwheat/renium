@@ -1,0 +1,145 @@
+//! A daemon serves for days, and what Renium, the system or a driver in it
+//! never gives back stays until its process ends. One that holds too much at
+//! rest therefore starts another in its place, which takes over the ports, the
+//! Studios and Live Sync, and ends.
+
+use std::ffi::OsString;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+use super::{is_process_alive, memory, spawn_shared_daemon};
+use crate::app::output::log_global;
+use crate::app::update;
+use crate::automation::State;
+use crate::studio::automation::recording;
+use crate::studio::bridge::{BRIDGE_ROLE_EDIT, BridgeServer};
+
+/// The largest places leave less than a third of this in a daemon at rest.
+const MOST_HELD: u64 = 2 << 30;
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// Then it looks between two requests too, if they leave no quiet moment.
+const LOOK_LATEST: Duration = Duration::from_secs(60);
+const QUIET: Duration = Duration::from_secs(2);
+/// The requests of one command follow each other sooner.
+const BETWEEN: Duration = Duration::from_millis(250);
+/// A place that needs this much by itself must not renew its daemon in a row.
+const SETTLED: Duration = Duration::from_secs(300);
+pub(crate) const TAKES_TO_END: Duration = Duration::from_secs(20);
+
+pub(super) struct Renewal {
+    looked: Instant,
+    most_held: u64,
+}
+
+impl Renewal {
+    /// `RENIUM_MOST_HELD_MB` sets another limit for tests.
+    pub(super) fn new() -> Self {
+        let named = std::env::var("RENIUM_MOST_HELD_MB").ok();
+        let named = named.and_then(|value| value.parse::<u64>().ok());
+        Self {
+            looked: Instant::now(),
+            most_held: named.map_or(MOST_HELD, |megabytes| megabytes << 20),
+        }
+    }
+
+    /// Whether another daemon was started, for which this one has to end.
+    pub(super) fn done(&mut self, bridge: &BridgeServer, state: &State) -> bool {
+        let since = self.looked.elapsed();
+        let quiet = if since < LOOK_LATEST { QUIET } else { BETWEEN };
+        if since < LOOK_EVERY
+            || memory::quiet_for().is_none_or(|passed| passed < quiet)
+            || (memory::uptime() < SETTLED && self.most_held == MOST_HELD)
+            || recording::runs()
+        {
+            return false;
+        }
+        self.looked = Instant::now();
+        let used = || {
+            let mut clients = bridge.list_bridge_clients().into_iter();
+            quiet < QUIET
+                || clients.any(|client| client["role"] != BRIDGE_ROLE_EDIT)
+                || !state.collab().is_idle()
+        };
+        let held = memory::held();
+        if held < self.most_held || (held < 2 * self.most_held && used()) {
+            return false;
+        }
+        memory::drop_caches();
+        let held = memory::held();
+        if held < self.most_held || !memory::stop_serving(quiet) {
+            return false;
+        }
+        let started = start_successor();
+        let said = match &started {
+            Ok(()) => "another one takes over".to_string(),
+            Err(error) => {
+                memory::serve_on();
+                format!("another one could not be started: {error:#}")
+            }
+        };
+        log_global(
+            1,
+            format_args!(
+                "[renium] the daemon holds {} MB at rest after {} minutes: {said}",
+                held >> 20,
+                memory::uptime().as_secs() / 60
+            ),
+        );
+        started.is_ok()
+    }
+}
+
+fn start_successor() -> Result<()> {
+    drop(update::acquire_lifecycle_lock()?);
+    let executable = crate::system::files::resolved_current_executable()
+        .context("Cannot locate the Renium executable")?;
+    let arguments = successor_arguments(std::env::args_os().skip(1), std::process::id());
+    let arguments = arguments.iter().map(OsString::as_os_str);
+    spawn_shared_daemon(&executable, &arguments.collect::<Vec<_>>())?;
+    Ok(())
+}
+
+/// The command line of the daemon after the one with these `arguments`.
+fn successor_arguments(arguments: impl Iterator<Item = OsString>, after: u32) -> Vec<OsString> {
+    let mut arguments = arguments;
+    let mut kept = Vec::new();
+    while let Some(argument) = arguments.next() {
+        if argument == "--report-port" || argument == "--after" {
+            arguments.next();
+        } else {
+            kept.push(argument);
+        }
+    }
+    kept.extend(["--after".into(), after.to_string().into()]);
+    kept
+}
+
+/// Waits until the daemon before this one is gone, whose ports it takes.
+pub(super) fn await_end_of(before: u32) {
+    let started = Instant::now();
+    while is_process_alive(before) && started.elapsed() < TAKES_TO_END {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_successor_gets_the_command_line_of_the_first() {
+        let words = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let first = "bd --ports 8781,8782 --control-port 8780 --report-port 51000";
+        let second = "bd --ports 8781,8782 --control-port 8780 --after 7";
+        assert_eq!(
+            successor_arguments(words(first).into_iter(), 7),
+            words(second)
+        );
+        let third = "bd --ports 8781,8782 --control-port 8780 --after 9";
+        assert_eq!(
+            successor_arguments(words(second).into_iter(), 9),
+            words(third)
+        );
+    }
+}

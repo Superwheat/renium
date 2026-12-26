@@ -1431,6 +1431,8 @@ pub(super) struct BridgeDaemonArgs {
     pub(super) control_port: u16,
     #[arg(long, hide = true)]
     pub(super) report_port: Option<u16>,
+    #[arg(long, hide = true, value_name = "PID")]
+    pub(super) after: Option<u32>,
     #[arg(
         long,
         help = "Proxy editor requests to the shared daemon over JSON stdin"

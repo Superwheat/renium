@@ -228,6 +228,9 @@ static EVIDENCE: OnceLock<Mutex<HashMap<u32, SessionEvidence>>> = OnceLock::new(
 pub(crate) fn record(pid: u32, operation: NativeOperation, result: &Result<Value>) {
     let identity = crate::app::update::process_start_identity(pid).unwrap_or_default();
     let mut sessions = EVIDENCE.get_or_init(Default::default).lock_recover();
+    if !sessions.contains_key(&pid) {
+        sessions.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    }
     let session = sessions.entry(pid).or_default();
     if session.identity != identity {
         *session = SessionEvidence {

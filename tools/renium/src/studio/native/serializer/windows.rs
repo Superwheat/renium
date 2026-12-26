@@ -331,7 +331,9 @@ impl ProcessMemory {
         }
         let loaded: Arc<[ModuleEntry]> = list_modules(self.pid)?.into();
         if let Some(newest) = newest {
-            (LOADED.lock_recover()).insert(self.pid, (newest, Arc::clone(&loaded)));
+            let mut all = LOADED.lock_recover();
+            all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+            all.insert(self.pid, (newest, Arc::clone(&loaded)));
         }
         Ok(loaded)
     }
@@ -1375,7 +1377,9 @@ fn active_data_model_for_path(
         return Ok(data_model);
     }
     let data_model = find_active_data_model(memory, module, layout, &title, required_path)?;
-    cache.lock_recover().insert(
+    let mut known = cache.lock_recover();
+    known.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    known.insert(
         pid,
         CachedDataModel {
             title,

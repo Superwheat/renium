@@ -5141,6 +5141,9 @@ fn automation_execute_request(
     let started = Instant::now();
     let _profile_request = crate::app::profile::request(started);
     let request_guard = crate::daemon::memory::begin_request(served_name(request, state));
+    if crate::daemon::memory::ends() && request.op != op::CAP {
+        return Err(automation::Failure::handed_over());
+    }
     crate::daemon::memory::request_phase(
         "executing",
         request
