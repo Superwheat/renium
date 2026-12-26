@@ -150,6 +150,12 @@ void HoldsWhileItConnects() {
     }
     Closed(9);
     CHECK(!holds());
+    // What a connection is for is asked with its first message alone.
+    const std::string measuring("\x16\x03\x01\0\x44" "ecsv2.roblox.com", 21);
+    CHECK(LeadsTo(connection, 9, "hello") == Leads::Inside && LeadsTo(connection, 9, measuring) == Leads::Inside);
+    Closed(9);
+    CHECK(LeadsTo(connection, 9, measuring) == Leads::Measures && LeadsTo(connection, 9, "hello") == Leads::Measures);
+    Closed(9);
     for (const char* host : {"apis.roblox.com", "ecsv2.roblox.com"}) {
         const Search search(host, 9);
         CHECK(holds() == (host[0] == 'a'));

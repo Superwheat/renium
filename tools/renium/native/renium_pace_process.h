@@ -190,9 +190,9 @@ bool IsOutside(Socket socket) {
     return !getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size) && IsOutside(socket, reinterpret_cast<sockaddr*>(&peer));
 }
 
-bool AsksOverHttp(const char* data, std::size_t size) {
+bool AsksOverHttp(std::string_view sent) {
     return std::ranges::any_of(std::initializer_list<std::string_view>{"GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD "},
-        [&](std::string_view verb) { return std::string_view(data, size).starts_with(verb); });
+        [&](std::string_view verb) { return sent.starts_with(verb); });
 }
 
 // Studio measures the ways to its data centers and reports on itself over
@@ -203,26 +203,52 @@ bool NamesMeasuringHost(std::string_view text) {
         [&](std::string_view host) { return text.find(host) != text.npos; });
 }
 bool OnlyMeasures(std::string_view first) { return first.starts_with("\x16\x03") && NamesMeasuringHost(first); }
-std::atomic<std::uint64_t> measures[64];
+
+// What a connection is for is asked once: Studio sends much in small pieces.
+enum class Leads : std::uint32_t { Outside, Inside, Measures };
+struct Connected {
+    std::atomic<std::uint64_t> connection;
+    std::atomic<Leads> to;
+};
+Connected connected[256];
 
 // Less than this is no request: it says that a connection is alive or ends.
 constexpr std::size_t kSmallestRequest = 50;
 
 template <typename Socket>
+Leads LeadsTo(Socket socket, std::uint64_t connection, std::string_view first) {
+    for (const auto& known : connected)
+        if (known.connection.load(std::memory_order_acquire) == connection) return known.to;
+    const auto to = OnlyMeasures(first) ? Leads::Measures : IsOutside(socket) ? Leads::Outside : Leads::Inside;
+    if (to == Leads::Measures) Answered(*shared, connection);
+    constexpr std::uint64_t kTaken = ~std::uint64_t{0};
+    for (auto& free : connected) {
+        std::uint64_t none = 0;
+        if (free.connection.load(std::memory_order_relaxed) || !free.connection.compare_exchange_strong(none, kTaken)) continue;
+        free.to = to;
+        free.connection.store(connection, std::memory_order_release);
+        break;
+    }
+    return to;
+}
+
+void Forget(std::uint64_t connection) {
+    for (auto& known : connected)
+        if (known.connection == connection) known.connection = 0;
+}
+
+template <typename Socket>
 void NoteSent(Socket socket, std::uint64_t connection, const void* data, std::size_t size) {
     if (size < kSmallestRequest || !data) return;
-    if (std::ranges::any_of(measures, [&](const auto& place) { return place == connection; })) return;
-    if (OnlyMeasures({static_cast<const char*>(data), size})) {
-        Answered(*shared, connection);
-        for (auto& place : measures)
-            if (std::uint64_t none = 0; place.compare_exchange_strong(none, connection)) return;
-    }
-    if (IsOutside(socket)) Sent(*shared, connection, Now());
-    else if (AsksOverHttp(static_cast<const char*>(data), size)) Sent(*shared, connection, Now() - kRequestSeconds * second + second / 4);
+    const std::string_view sent(static_cast<const char*>(data), size);
+    const auto to = LeadsTo(socket, connection, sent);
+    if (to == Leads::Outside) Sent(*shared, connection, Now());
+    else if (to == Leads::Inside && AsksOverHttp(sent)) Sent(*shared, connection, Now() - kRequestSeconds * second + second / 4);
 }
 
 template <typename Socket>
 void NoteConnects(Socket socket, std::uint64_t connection, const sockaddr* peer) {
+    Forget(connection);
     if (IsOutside(socket, peer)) Sent(*shared, connection, Now());
 }
 
@@ -240,8 +266,7 @@ private:
 
 void Closed(std::uint64_t connection) {
     Answered(*shared, connection);
-    for (auto& place : measures)
-        if (place == connection) place = 0;
+    Forget(connection);
 }
 
 bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
