@@ -4126,8 +4126,11 @@ fn cancel_test_launch_best_effort(bridge: &BridgeServer, launch: &TestLaunch, wa
     );
 }
 
+/// When a start of several windows gives up. The players load what the server
+/// loaded, all at the same time, so they get a multiple of what it needed.
 fn multiplayer_start_deadline(started: Instant, last_progress: Instant) -> Instant {
-    (last_progress + Duration::from_secs(60))
+    let patience = (last_progress - started) * 3;
+    (last_progress + patience.max(Duration::from_secs(60)))
         .max(started + Duration::from_secs(90))
         .min(started + Duration::from_secs(240))
 }
@@ -9368,6 +9371,18 @@ mod play_state_tests {
             let plan = PlayLaunchPlan::Multi(2);
             let outcome = launch_status_outcome(&ended, &launch, plan, true, true);
             assert_eq!(matches!(outcome, Ok(None)), goes_on, "{nonce}");
+        }
+    }
+
+    #[test]
+    fn players_get_longer_where_the_server_needed_long() {
+        let started = Instant::now();
+        for (server, gives_up) in [(10, 90), (40, 160), (90, 240)] {
+            let after = |seconds| started + Duration::from_secs(seconds);
+            assert_eq!(
+                multiplayer_start_deadline(started, after(server)),
+                after(gives_up)
+            );
         }
     }
 
