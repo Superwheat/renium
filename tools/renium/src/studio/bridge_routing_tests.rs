@@ -23,7 +23,7 @@ pub(crate) fn fixture() -> BridgeServer {
         active_request_leases: Mutex::new(HashMap::new()),
         runtime_pins: Mutex::new(HashMap::new()),
         routing: Default::default(),
-        desired_devices: Default::default(),
+        kept_devices: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
         projects: Mutex::new(HashMap::new()),
@@ -392,7 +392,7 @@ fn listening_fixture_with_preparation(
         request_session_id: "routing-test".into(),
         next_id: Arc::clone(&bridge.next_id),
         routing: Arc::clone(&bridge.routing),
-        desired_devices: Default::default(),
+        kept_devices: Default::default(),
         device_reconciled_runtimes: Default::default(),
         all_channels: Arc::new(Mutex::new(bridge.channels.clone())),
         expected_channels: 2,
@@ -747,6 +747,30 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
     assert_eq!(bridge.list_bridge_clients()[0]["placeName"], "Renamed");
     drop(bridge);
     edit_worker.join().unwrap();
+}
+
+#[test]
+fn a_device_stays_with_its_studio_until_the_place_is_opened_again() {
+    let bridge = listening_fixture();
+    let device = json!({ "action": "set", "device": "iphone_7" });
+    let taken_over = |runtime: &str| {
+        let sockets = bridge.channels[0].sockets.lock_recover().clone();
+        let connection = (sockets.values()).find(|other| other.bridge_info.runtime_id == runtime);
+        BridgeServer::take_over_device(&bridge.kept_devices, &bridge.channels, connection.unwrap())
+    };
+    let first = handshake(&bridge, 0, &edit_info("first", 7)).unwrap();
+    bridge.keep_device("first", device.clone()).unwrap();
+    let _clone = handshake(&bridge, 0, &edit_info("clone", 7)).unwrap();
+    let _other = handshake(&bridge, 0, &edit_info("other", 8)).unwrap();
+    assert_eq!(taken_over("first"), Some(device.clone()));
+    assert_eq!(taken_over("clone"), None);
+    drop(first);
+    assert_eq!(taken_over("other"), None);
+    assert_eq!(taken_over("clone"), Some(device.clone()));
+
+    let _unsaved = handshake(&bridge, 0, &edit_info("unsaved", 0)).unwrap();
+    bridge.keep_device("unsaved", device).unwrap();
+    assert_eq!(taken_over("unsaved"), None);
 }
 
 #[test]

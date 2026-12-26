@@ -30,7 +30,7 @@ use crate::system::net::SharedTcpStream;
 
 use crate::studio::input as input_inject;
 use crate::system::LockRecover;
-use crate::system::files::OnDrop;
+use crate::system::files::{OnDrop, canonical_path};
 
 pub(crate) const DEFAULT_EXPORT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_BRIDGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -556,12 +556,14 @@ pub(crate) struct BridgeInfoPayload {
 }
 
 impl BridgeInfoPayload {
-    /// The place itself, whichever Studio has it open.
-    fn place_key(&self) -> String {
-        match self.place_id.filter(|id| *id > 0) {
-            Some(id) => id.to_string(),
-            None => self.place_name.trim_end_matches('*').to_string(),
-        }
+    /// The published place or the file that Studio `pid` has open. None for one
+    /// that is neither, which cannot be opened again.
+    fn place_key(&self, pid: Option<u32>) -> Option<String> {
+        let published = self.place_id.filter(|id| *id > 0);
+        published.map(|id| id.to_string()).or_else(|| {
+            let file = crate::editor::review::local_place_path_for_pid(pid?)?;
+            Some(canonical_path(&file).unwrap_or(file).display().to_string())
+        })
     }
 
     /// Whether what a window tells of its launch fits. A test window that did
@@ -819,13 +821,22 @@ impl NativeConnectionPreparation {
     }
 }
 
+/// The device that commands gave the Edit runtime `edit`.
+struct KeptDevice {
+    edit: String,
+    device: Value,
+}
+
+/// Each by the `place_key` of its place.
+type KeptDevices = Arc<Mutex<HashMap<String, KeptDevice>>>;
+
 #[derive(Clone)]
 struct BridgeAcceptState {
     alive: Arc<AtomicBool>,
     request_session_id: String,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     routing: Arc<Mutex<RuntimeRouting>>,
-    desired_devices: Arc<Mutex<HashMap<String, Value>>>,
+    kept_devices: KeptDevices,
     device_reconciled_runtimes: Arc<Mutex<HashSet<String>>>,
     all_channels: Arc<Mutex<Vec<Arc<BridgeChannel>>>>,
     expected_channels: usize,
@@ -861,7 +872,7 @@ pub(crate) struct BridgeServer {
     /// theirs apart.
     pub(crate) runtime_pins: Mutex<HashMap<(Option<String>, RuntimePinKey), RuntimePin>>,
     routing: Arc<Mutex<RuntimeRouting>>,
-    desired_devices: Arc<Mutex<HashMap<String, Value>>>,
+    kept_devices: KeptDevices,
     performance_manager: Option<Arc<crate::studio::performance::Manager>>,
     /// Team Create state per Edit runtime as Studio last reported it, which
     /// outranks the value the plugin registered with.
@@ -2014,7 +2025,7 @@ impl BridgeServer {
         // device state in this daemon; touching the simulator service on a
         // Studio nobody configured is both unnecessary and, on some builds,
         // fatal for Studio.
-        let desired_devices = Arc::new(Mutex::new(HashMap::new()));
+        let kept_devices = Arc::new(Mutex::new(HashMap::new()));
         let device_reconciled_runtimes = Arc::new(Mutex::new(HashSet::new()));
         let performance_manager =
             check_updates_on_connect.then(crate::studio::performance::Manager::load);
@@ -2038,7 +2049,7 @@ impl BridgeServer {
             request_session_id,
             next_id: Arc::clone(&next_id),
             routing: Arc::new(Mutex::new(RuntimeRouting::default())),
-            desired_devices: Arc::clone(&desired_devices),
+            kept_devices: Arc::clone(&kept_devices),
             device_reconciled_runtimes: Arc::clone(&device_reconciled_runtimes),
             all_channels: Arc::clone(&all_channels),
             expected_channels: ports.len(),
@@ -2118,7 +2129,7 @@ impl BridgeServer {
             verified_full_pushes,
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
-            desired_devices,
+            kept_devices,
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
             projects: Mutex::new(HashMap::new()),
@@ -2221,7 +2232,7 @@ impl BridgeServer {
                                 request_session_id,
                                 next_id,
                                 routing,
-                                desired_devices,
+                                kept_devices,
                                 device_reconciled_runtimes,
                                 all_channels,
                                 expected_channels,
@@ -2250,10 +2261,7 @@ impl BridgeServer {
                                     }
                                     let device_runtime = (reconcile_device_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| {
-                                            let info = &socket.bridge_info;
-                                            (info.runtime_id.clone(), info.place_key())
-                                        });
+                                        .then(|| socket.bridge_info.runtime_id.clone());
                                     let update_target = (check_updates_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
@@ -2405,7 +2413,7 @@ impl BridgeServer {
                                     {
                                         input_inject::watch_auto_recovery_dialog_for_pid(pid);
                                     }
-                                    if let Some((runtime_id, place)) = device_runtime {
+                                    if let Some(runtime_id) = device_runtime {
                                         let channels = all_channels.lock_recover().clone();
                                         let ready = channels
                                             .iter()
@@ -2419,10 +2427,12 @@ impl BridgeServer {
                                                 )
                                             })
                                             .count();
-                                        let desired =
-                                            desired_devices.lock_recover().get(&place).cloned();
                                         if ready >= expected_channels
-                                            && let Some(request) = desired
+                                            && let Some(request) = Self::take_over_device(
+                                                &kept_devices,
+                                                &channels,
+                                                &connection,
+                                            )
                                             && device_reconciled_runtimes
                                                 .lock_recover()
                                                 .insert(runtime_id.clone())
@@ -2553,12 +2563,45 @@ impl BridgeServer {
         });
     }
 
-    /// Has a Studio that opens the place of `edit` again start with `device`.
+    /// Has a Studio that opens the place of `edit` again go on with `device`.
     pub(crate) fn keep_device(&self, edit: &str, device: Value) -> Result<()> {
         let info = self.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit)?;
-        let mut devices = self.desired_devices.lock_recover();
-        devices.insert(info.place_key(), device);
+        let pid = self.studio_pid_for_runtime(BridgeTarget::Edit, edit).ok();
+        if let Some(place) = info.place_key(pid) {
+            let edit = edit.to_string();
+            let mut devices = self.kept_devices.lock_recover();
+            devices.insert(place, KeptDevice { edit, device });
+        }
         Ok(())
+    }
+
+    /// The device kept for the place of a new Edit connection, unless the Studio
+    /// that has it is still open.
+    fn take_over_device(
+        devices: &KeptDevices,
+        channels: &[Arc<BridgeChannel>],
+        connection: &BridgeConnection,
+    ) -> Option<Value> {
+        if devices.lock_recover().is_empty() {
+            return None;
+        }
+        let info = &connection.bridge_info;
+        let place = info.place_key(connection.studio_pid)?;
+        let mut devices = devices.lock_recover();
+        let kept = devices.get_mut(&place)?;
+        let open = |channel: &Arc<BridgeChannel>| {
+            let connections = channel.sockets.lock_recover().clone();
+            (connections.values()).any(|other| {
+                other.bridge_info.runtime_id == kept.edit
+                    && kept.edit != info.runtime_id
+                    && other.is_alive()
+            })
+        };
+        if channels.iter().any(open) {
+            return None;
+        }
+        kept.edit.clone_from(&info.runtime_id);
+        Some(kept.device.clone())
     }
 
     pub(crate) fn performance_profile_command(&self, parameters: &Value) -> Result<Value> {
