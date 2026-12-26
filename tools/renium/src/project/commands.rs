@@ -1247,7 +1247,7 @@ fn unlink_package_in_studio(
     store_path: &EditorInstancePath,
 ) -> Result<Option<String>> {
     let code = format!(
-        "{LUAU_AT}local target = {target} local inst = at(target) if not inst then return {{ found = false, missing = label(target) }} end local link = inst:FindFirstChildOfClass('PackageLink') if not link then return {{ found = true, link = false }} end link:Destroy() return {{ found = true, link = true, removed = inst:FindFirstChildOfClass('PackageLink') == nil, path = inst:GetFullName() }}",
+        "local placed {LUAU_AT}local target = {target} local inst = at(target) if not inst then return {{ found = false, missing = label(target) }} end local link = inst:FindFirstChildOfClass('PackageLink') if not link then return {{ found = true, link = false }} end link:Destroy() return {{ found = true, link = true, removed = inst:FindFirstChildOfClass('PackageLink') == nil, path = inst:GetFullName() }}",
         target = luau_target(store_path),
     );
     let bridge = crate::cli::BridgeConnectionArgs::local(8.0);
