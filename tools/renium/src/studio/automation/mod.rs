@@ -8043,10 +8043,14 @@ impl PlayState {
                 return false;
             }
         }
-        let may_end = alone
-            && self.status["mode"] != "run"
-            && self.status["starting"] != true
-            && asked.elapsed() < TEST_END;
+        let engine_ended_it = || {
+            let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+            let engine = edit.ok().and_then(crate::studio::headless::of);
+            engine.is_some_and(|engine| !engine.in_test())
+        };
+        let may_end = self.status["starting"] != true
+            && asked.elapsed() < TEST_END
+            && (alone && self.status["mode"] != "run" || engine_ended_it());
         !may_end && sessions::over(bridge, edit_runtime_id).is_none()
     }
 
