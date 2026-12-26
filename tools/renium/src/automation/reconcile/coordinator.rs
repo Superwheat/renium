@@ -140,13 +140,16 @@ fn capture_for_reconcile(
     } else {
         None
     };
-    let (stage, mut studio, editor) = if let Some(captured) = selective_capture {
+    let (stage, mut studio, mut editor) = if let Some(captured) = selective_capture {
         captured
     } else {
         let (stage, studio) = capture_studio_project_for_comparison(context, bridge)?;
         let editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
         (stage, studio, editor)
     };
+    if misses_a_file(Path::new(&context.root), studio.entries.keys(), &editor) {
+        editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
+    }
     let link_enforcement =
         packing_link_enforcement(Path::new(&context.root), Path::new(&context.source))?;
     if let Some(enforcement) = &link_enforcement {
@@ -2843,11 +2846,12 @@ impl Coordinator {
         });
         log_reconcile_timing("incremental settings release", phase);
         let phase = Instant::now();
-        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
-        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let services = services_for_snapshot_paths(context, &changed);
         let source = bound_context::source_dir(context)?;
-        let lost = stores_not_there(root, Path::new(&context.source), &services);
+        let folders = [root, Path::new(&context.source)];
+        let lost = stores_lost(folders, &services, |store| baseline.holds(store));
+        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
+        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
         let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
@@ -3150,7 +3154,7 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let mut current = capture_snapshot(root, scopes)?;
+    let mut current = capture_since(root, scopes, previous.entries.keys())?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
     let prepare = |current: &ProjectSnapshot| {

@@ -7,6 +7,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -490,6 +491,8 @@ impl Recent {
     }
 }
 
+const TEMP_SUFFIX: &str = ".renium-tmp";
+
 /// Where the temporary files of `folder` go.
 pub(crate) fn temp_folder(folder: &Path) -> PathBuf {
     static FOUND: LazyLock<Recent> = LazyLock::new(Default::default);
@@ -520,7 +523,7 @@ fn remove_stale_temps(folder: &Path) {
         };
         // `<file>.<pid>-<sequence>.renium-tmp`, as `temp_path_for` names it.
         let Some((_, owner)) = name
-            .strip_suffix(".renium-tmp")
+            .strip_suffix(TEMP_SUFFIX)
             .and_then(|rest| rest.rsplit_once('.'))
         else {
             continue;
@@ -567,8 +570,9 @@ pub(crate) fn replace_file(from: &Path, path: &Path, was_readonly: bool) -> Resu
 /// Windows refuses to replace a file another process holds open for a
 /// moment (an antivirus scan of the file just written, a reader that has not
 /// closed yet) with "Access is denied"; the replacement is retried briefly.
+/// With its log full it did so for up to 2.6 s.
 fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    retry_denied(|| match fs::rename(from, to) {
+    retry_while_denied(100, || match fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             let beside = to.with_file_name(from.file_name().unwrap_or_default());
             let moved = copy_flushed(from, &beside).and_then(|()| fs::rename(&beside, to));
@@ -589,14 +593,18 @@ fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
 
 /// What `act` answers once Windows no longer denies it, asked for a second:
 /// it denies access to a file held open for a moment or about to be gone.
-pub(crate) fn retry_denied<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_while_denied(20, act)
+}
+
+fn retry_while_denied<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempt = 0;
     loop {
         match act() {
             Err(error)
                 if cfg!(windows)
                     && error.kind() == io::ErrorKind::PermissionDenied
-                    && attempt < 20 =>
+                    && attempt < tries =>
             {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -604,6 +612,54 @@ pub(crate) fn retry_denied<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Res
             outcome => return outcome,
         }
     }
+}
+
+/// Whether a file can be missing for a moment while it is replaced
+/// (`still_gone`); the tests act as if it could everywhere.
+pub(crate) const FILES_GO_FOR_A_MOMENT: bool = cfg!(any(windows, test));
+
+#[cfg(test)]
+thread_local! {
+    /// What happens beside this test thread while `still_gone` waits.
+    pub(crate) static WHILE_GONE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Those of `gone`, files that the project at `root` had, that are not there
+/// on a second look. While NTFS waits for room in its log, a file that is
+/// replaced has no name, for up to 400 ms. A small write of our own waits for
+/// the same room, and the file is mostly back after it; one that Renium
+/// replaces is waited for as long as what takes its place is there.
+pub(crate) fn still_gone<P: AsRef<Path> + Send>(root: &Path, mut gone: Vec<P>) -> Vec<P> {
+    if gone.is_empty() || !FILES_GO_FOR_A_MOMENT {
+        return gone;
+    }
+    let small = temp_path_for(&root.join(&gone[0]));
+    let _ = fs::write(&small, b"").and_then(|()| fs::remove_file(&small));
+    #[cfg(test)]
+    if let Some(happens) = WHILE_GONE.take() {
+        happens();
+    }
+    for _ in 0..100 {
+        let temps = small.parent().and_then(|folder| fs::read_dir(folder).ok());
+        let temps = (temps.into_iter().flatten().flatten())
+            .map(|temp| temp.file_name().to_string_lossy().into_owned())
+            .filter(|temp| temp.ends_with(TEMP_SUFFIX))
+            .collect::<Vec<_>>();
+        gone = (gone.into_par_iter())
+            .filter(|path| !root.join(path).is_file())
+            .collect();
+        let replaced = |path: &P| {
+            let name = path.as_ref().file_name().unwrap_or_default();
+            let name = name.to_string_lossy();
+            temps.iter().any(|temp| temp.starts_with(&*name))
+        };
+        if temps.is_empty() || !gone.iter().any(replaced) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    gone
 }
 
 /// Moves `from` to `to` without replacing what is there, which fails with
@@ -675,7 +731,7 @@ pub(crate) fn temp_path_for(path: &Path) -> PathBuf {
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
-    name.push(format!(".{}-{sequence}.renium-tmp", std::process::id()));
+    name.push(format!(".{}-{sequence}{TEMP_SUFFIX}", std::process::id()));
     temp_folder(path.parent().unwrap_or(Path::new(""))).join(name)
 }
 
