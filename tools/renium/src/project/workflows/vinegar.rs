@@ -69,8 +69,8 @@ pub(super) fn spawn(launcher: &Path, arguments: &[&OsStr]) -> Result<u32> {
     start(launcher, arguments, &cache.join("logs"))
 }
 
-/// Lifts Studio's limit on open windows. Vinegar writes the flag file beside
-/// Studio anew at every start, from the flags in its own configuration.
+/// Lifts Studio's limit on open windows. When none is open yet, Vinegar writes
+/// the flag file beside Studio anew, from the flags in its own configuration.
 pub(crate) fn lift_instance_limit() {
     if patches::leaves_instance_limit() {
         return;
@@ -79,8 +79,9 @@ pub(crate) fn lift_instance_limit() {
     let [vinegars, configs] = homes;
     for (vinegar, config) in vinegars.zip(configs).filter(|(folder, _)| folder.is_dir()) {
         let shared = vinegar.join("appdata/Roblox").join(patches::FLAG_FILE);
-        if let Ok(Some(flags)) = patches::flags_in(&shared) {
-            patches::add_limit_flags(&shared, flags);
+        let versions = fs::read_dir(vinegar.join("versions"));
+        for version in versions.into_iter().flatten().flatten() {
+            patches::raise_limit_flags(&shared, &version.path().join(patches::FLAG_FILE), false);
         }
         let file = config.join("config.toml");
         // It may be a link to where the user keeps such files.
@@ -998,7 +999,10 @@ pub(crate) mod tests {
             "{error}"
         );
         let [flatpak, logs] = ["flatpak", "logs"].map(|name| home.0.join(name));
-        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
+        // Studios of tests beside this one have other places.
+        let place = home.0.join("My Game.rbxl");
+        let place = [place.as_os_str()];
+        let error = start(&flatpak, &place, &logs).unwrap_err().to_string();
         assert!(
             error.contains("flatpak run org.vinegarhq.Vinegar"),
             "{error}"
@@ -1018,7 +1022,7 @@ sleep 5
 "#,
         )
         .unwrap();
-        let error = start(&flatpak, &[], &logs).unwrap_err().to_string();
+        let error = start(&flatpak, &place, &logs).unwrap_err().to_string();
         assert_eq!(
             error,
             "Vinegar could not start Studio: setup: Get \"https://a.b\": no route"

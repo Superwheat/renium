@@ -526,8 +526,7 @@ pub(crate) fn lift_instance_limit(executable: &Path) {
 /// A shared file hides the one beside a program, where users and Renium Studio
 /// keep flags of their own. So Renium makes one only where a file beside the
 /// program would break its signature (`sealed`), and gives way to such flags.
-#[cfg(any(not(target_os = "linux"), test))]
-fn raise_limit_flags(shared: &Path, beside: &Path, sealed: bool) {
+pub(crate) fn raise_limit_flags(shared: &Path, beside: &Path, sealed: bool) {
     let is_ours = |(name, value): (&String, &serde_json::Value)| {
         INSTANCE_LIMIT_FLAGS.contains(&(name.as_str(), value.as_str().unwrap_or_default()))
     };
@@ -549,7 +548,7 @@ fn raise_limit_flags(shared: &Path, beside: &Path, sealed: bool) {
 }
 
 /// The flags in `file`, which may be missing.
-pub(crate) fn flags_in(file: &Path) -> Result<Option<Flags>> {
+fn flags_in(file: &Path) -> Result<Option<Flags>> {
     match fs::read(file) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -558,7 +557,7 @@ pub(crate) fn flags_in(file: &Path) -> Result<Option<Flags>> {
 }
 
 /// Values the user set stay.
-pub(crate) fn add_limit_flags(file: &Path, mut flags: Flags) {
+fn add_limit_flags(file: &Path, mut flags: Flags) {
     let known = flags.len();
     for (name, value) in INSTANCE_LIMIT_FLAGS {
         flags.entry(name).or_insert_with(|| json!(value));
