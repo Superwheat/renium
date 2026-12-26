@@ -5952,7 +5952,7 @@ fn execute_gated(
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
     if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
         && !bridge.is_connected(runtime_id)
-        && let Some(ended) = sessions::how_it_ended(owner)
+        && let Some(ended) = sessions::how_it_ended(bridge, owner)
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
@@ -6215,7 +6215,7 @@ pub(crate) fn wait_for_play_target(
         }
     }
     let owner = request_edit_runtime();
-    let ended = owner.as_deref().and_then(sessions::how_it_ended);
+    let ended = owner.and_then(|owner| sessions::how_it_ended(bridge, &owner));
     let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
     bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")
 }

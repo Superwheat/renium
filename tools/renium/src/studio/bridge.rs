@@ -1418,7 +1418,7 @@ impl BridgeServer {
             [client, ..] => Some(client.clone()),
         };
         if session.is_none() {
-            return crate::studio::automation::sessions::no_play();
+            return crate::studio::automation::sessions::no_play(self);
         }
         let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
@@ -1475,6 +1475,25 @@ impl BridgeServer {
         runtime.map(|runtime| runtime.id.clone())
     }
 
+    /// Lets go of the Play runtimes of a channel that closed their connection.
+    fn drop_closed_play(&self, channel: &BridgeChannel) {
+        let Ok(sockets) = channel.sockets.try_lock() else {
+            return;
+        };
+        let play = sockets
+            .iter()
+            .filter(|(_, connection)| connection.role != BRIDGE_ROLE_EDIT)
+            .map(|(key, connection)| (key.clone(), connection.clone()))
+            .collect::<Vec<_>>();
+        drop(sockets);
+        for (key, connection) in play {
+            let socket = connection.io.try_lock();
+            if socket.is_ok_and(|mut socket| self.drain_socket_notifications(&mut socket)) {
+                Self::remove_connection(channel, &key, &connection);
+            }
+        }
+    }
+
     /// The routable Play runtimes of `target` that the Edit window `owner`, or
     /// without one the window this request selected, has connected, by number.
     /// Studio numbers the players of a local test and gives no number twice;
@@ -1486,6 +1505,7 @@ impl BridgeServer {
     ) -> Vec<PlayRuntime> {
         let mut found: Vec<(PlayRuntime, Option<i64>)> = Vec::new();
         for channel in &self.channels {
+            self.drop_closed_play(channel);
             let snapshots = match channel.sockets.try_lock() {
                 Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
                 Err(TryLockError::Poisoned(poisoned)) => {
@@ -3217,8 +3237,16 @@ impl BridgeServer {
             || studio.is_some_and(|pid| !crate::daemon::is_process_alive(*pid))
     }
 
-    fn retire_ended_studio(&self, runtime: &str, target: BridgeTarget) -> Result<()> {
-        if self.studio_ended(runtime) {
+    /// Fails once a runtime that is gone cannot come back: its Studio has
+    /// ended, or the Play it was in.
+    fn retire_ended_runtime(&self, runtime: &str, target: BridgeTarget) -> Result<()> {
+        use crate::studio::automation::sessions::how_it_ended;
+        let play_ended = || {
+            let window = request_edit_runtime().or_else(crate::app::context::automation_runtime);
+            let window = window.filter(|window| target != BridgeTarget::Edit && window != runtime);
+            window.is_some_and(|window| how_it_ended(self, &window).is_some())
+        };
+        if self.studio_ended(runtime) || play_ended() {
             self.retire_runtime(runtime);
             bail!(ended_text(target));
         }
@@ -3788,7 +3816,7 @@ impl BridgeServer {
                         &role,
                         error,
                     )?);
-                    self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
+                    self.retire_ended_runtime(&context.runtime_pin.runtime_id, context.target)?;
                 }
             }
         }
@@ -3821,7 +3849,7 @@ impl BridgeServer {
 
         while Instant::now() < lock_deadline {
             if !connected {
-                self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
+                self.retire_ended_runtime(&context.runtime_pin.runtime_id, context.target)?;
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
