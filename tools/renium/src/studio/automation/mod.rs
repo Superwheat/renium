@@ -11,8 +11,8 @@ use full_moon::ast;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{
-    ReportedFailure, automation_token, ensure_luau_api_ok, ensure_plugin_api_ok, log_global,
-    print_json_output, print_json_result, print_tables,
+    ReportedFailure, ensure_luau_api_ok, ensure_plugin_api_ok, log_global, print_json_output,
+    print_json_result, print_tables,
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
@@ -24,11 +24,12 @@ use crate::cli::{
     SavesMode, ScreenReadArgs, ShotArgs, StartStopPlayArgs, StudioChangeStateArgs, TypeArgs,
     UiArgs, WaitUntilArgs,
 };
-use crate::daemon::{daemon_control_request, try_daemon_control_request};
+use crate::daemon::{can_ask_daemon, daemon_control_request, try_daemon_control_request};
 use crate::snapshot::import::parse_services;
 use crate::studio::bridge::{
     BRIDGE_ROLE_EDIT, BRIDGE_ROLE_PLAY_CLIENT, BRIDGE_ROLE_PLAY_SERVER, BridgeServer, BridgeTarget,
-    OLDER_PLUGIN, RuntimeGateGuard, for_request, is_response_timeout, request_edit_runtime,
+    OLDER_PLUGIN, RuntimeGateGuard, TestClock, for_request, is_response_timeout,
+    request_edit_runtime,
 };
 use crate::studio::fps::{self, Lift};
 use crate::studio::input as input_inject;
@@ -656,7 +657,13 @@ fn send_luau(
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     let mut lift = None;
-    let timed = written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target);
+    let timed = written.is_some_and(frames::times_frames);
+    if timed {
+        let kept = request["keepAliveSeconds"].as_f64();
+        let after = kept.filter(|_| written.is_some_and(frames::goes_on));
+        request["realSeconds"] = json!(after.unwrap_or_default());
+    }
+    let timed = timed && !runs_on_server(bridge, target);
     if timed {
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
@@ -2404,6 +2411,7 @@ fn await_console_text(
     args: &StartStopPlayArgs,
 ) -> std::result::Result<(), Unmet> {
     let started = Instant::now();
+    let mut skipped = 0.0;
     let sides = if has_client {
         &["server", "client"][..]
     } else {
@@ -2426,13 +2434,15 @@ fn await_console_text(
             let entry = entries.iter().find(has_text);
             found = found.or_else(|| Some((*side, entry?.clone())));
         }
-        if found.is_some() || watch.ended() || started.elapsed().as_secs_f64() >= args.until_timeout
-        {
+        let waited = started.elapsed().as_secs_f64() + skipped;
+        if found.is_some() || watch.ended() || waited >= args.until_timeout {
             break found;
         }
-        thread::sleep(Duration::from_millis(100));
+        let asked = Instant::now();
+        let passed = fixed_wait_result("100ms", 0.1, &args.bridge)["waitedSeconds"].as_f64();
+        skipped += (passed.unwrap_or_default() - asked.elapsed().as_secs_f64()).max(0.0);
     };
-    let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let seconds = ((started.elapsed().as_secs_f64() + skipped) * 10.0).round() / 10.0;
     if let Some((side, entry)) = matched {
         result["untilConsole"] = json!({
             "text": text,
@@ -5508,7 +5518,7 @@ fn play_virtual_input(
         let awaited = (held.is_empty() && !keys_held)
             .then(|| batch.first().filter(|action| is_click(action)))
             .flatten()
-            .map(|click| (click["step"].as_u64(), Instant::now() + CLICK_TARGET_WAIT));
+            .map(|click| (click["step"].as_u64(), TestClock::start()));
         batch
             .iter()
             .for_each(|action| note_held_input(&mut held, action));
@@ -5550,15 +5560,15 @@ fn play_virtual_input(
             let Some(failure) = virtual_input_failure(&batch, &result) else {
                 break result;
             };
-            let waits = awaited.is_some_and(|(step, deadline)| {
+            let waits = awaited.is_some_and(|(step, clock)| {
                 result.get("failedStep").and_then(Value::as_u64) == step
                     && click_target_may_appear(&failure.message, step, &result)
-                    && Instant::now() < deadline
+                    && clock.seconds() < CLICK_TARGET_WAIT
             });
             if !waits {
                 return Err(failure.into());
             }
-            thread::sleep(CLICK_TARGET_POLL);
+            pause(bridge, CLICK_TARGET_POLL);
         };
         if let Some(native) = result
             .as_object_mut()
@@ -5726,7 +5736,7 @@ fn with_clickable_now(message: &str, source: &Value) -> String {
 }
 
 /// How long a click waits for its target to exist, show and be reachable.
-const CLICK_TARGET_WAIT: Duration = Duration::from_secs(2);
+const CLICK_TARGET_WAIT: f64 = 2.0;
 const CLICK_TARGET_POLL: Duration = Duration::from_millis(150);
 
 const PRESS_ANSWER_MS: u64 = 1_500;
@@ -5995,14 +6005,14 @@ fn gui_input_bounds_settled(
     path: Option<&str>,
     id: Option<&str>,
 ) -> Result<(Value, f64, f64)> {
-    let started = Instant::now();
+    let clock = TestClock::start();
     loop {
         match gui_input_bounds(bridge, player, path, id) {
             Err(error)
                 if error.to_string().contains("matched nothing under")
-                    && started.elapsed() < CLICK_TARGET_WAIT =>
+                    && clock.seconds() < CLICK_TARGET_WAIT =>
             {
-                std::thread::sleep(CLICK_TARGET_POLL);
+                pause(bridge, CLICK_TARGET_POLL);
             }
             outcome => return outcome,
         }
@@ -6358,15 +6368,65 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
 }
 
 /// `rbx wait 30s` waits that long and nothing else: a sampler's window, or
-/// time for the game to move on, without a condition that never holds.
-fn fixed_wait_result(seconds: f64) -> Value {
+/// time for the game to move on, without a condition that never holds. A test
+/// passes them itself. What it does not pass, and all of it without one, is
+/// time in which this process sleeps.
+fn fixed_wait_result(condition: &str, seconds: f64, bridge: &BridgeConnectionArgs) -> Value {
     let started = Instant::now();
-    thread::sleep(Duration::from_secs_f64(seconds));
-    json!({
-        "ok": true,
-        "action": "wait",
-        "waitedSeconds": started.elapsed().as_secs_f64(),
-    })
+    let passed = can_ask_daemon(false)
+        .then(|| {
+            daemon_result(
+                op::WAIT,
+                None,
+                json!({ "condition": condition, "timeout": seconds }),
+                false,
+                Some(bridge),
+            )
+        })
+        .and_then(Result::ok)
+        .and_then(|passed| passed["waitedSeconds"].as_f64());
+    let mut waited = passed.unwrap_or(0.0).max(started.elapsed().as_secs_f64());
+    if waited < seconds {
+        let left = Duration::from_secs_f64(seconds - waited);
+        thread::sleep(left);
+        waited += left.as_secs_f64();
+    }
+    json!({ "ok": true, "action": "wait", "waitedSeconds": waited })
+}
+
+/// Lets this many seconds of the running test pass, in turns with other waits.
+/// Answers how many did: none without a test, less when it ends.
+pub(crate) fn pass_time(bridge: &BridgeServer, seconds: f64) -> f64 {
+    let Some(play) = bridge.play_runtime_for_selector(BridgeTarget::Main, None) else {
+        return 0.0;
+    };
+    let lane = format!("{play}/wait");
+    let clock = TestClock::start();
+    loop {
+        let left = seconds - clock.seconds();
+        if left <= 0.0 {
+            return clock.seconds();
+        }
+        let slice = left.min(WAIT_PROBE_SLICE_SECONDS);
+        let passed = wait_turn(bridge, &lane, &clock).and_then(|_turn| {
+            bridge.call_for_selector_with_timeout(
+                "passTime",
+                json!({ "seconds": slice }),
+                BridgeTarget::Main,
+                None,
+                Some(Duration::from_secs_f64(slice + WAIT_PROBE_OVERRUN_SECONDS)),
+            )
+        });
+        if passed.is_err() {
+            return clock.seconds();
+        }
+    }
+}
+
+/// `pass_time` that lasts as long where no test runs.
+fn pause(bridge: &BridgeServer, length: Duration) {
+    let left = length.as_secs_f64() - pass_time(bridge, length.as_secs_f64());
+    thread::sleep(Duration::from_secs_f64(left.max(0.0)));
 }
 
 /// A player's death before the wait for it begins: a chunk is handed a living
@@ -6445,8 +6505,8 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         .slice
         .map_or(timeout, |slice| timeout.min(args.waited + slice));
     let interval = args.interval.clamp(0.05, WAIT_PROBE_SLICE_SECONDS);
-    let started = Instant::now();
-    let elapsed = || args.waited + started.elapsed().as_secs_f64();
+    let clock = TestClock::start();
+    let elapsed = || args.waited + clock.seconds();
     let mut next_look = if args.waited < 1.0 {
         0.0
     } else {
@@ -6477,7 +6537,7 @@ pub(crate) fn wait_until_result(args: &WaitUntilArgs, bridge: &BridgeServer) -> 
         Err(said.map_or(error.clone(), |said| format!("{error}; {said}")))
     };
     loop {
-        let turn = lane.as_deref().map(|lane| wait_turn(bridge, lane, started));
+        let turn = lane.as_deref().map(|lane| wait_turn(bridge, lane, &clock));
         let turn = turn.transpose()?;
         // What a script did before it ended gets one more check.
         let ended = watch.ended();
@@ -6918,9 +6978,9 @@ fn wait_probe_run_limit(slice: f64, remaining: f64, has_result: bool) -> f64 {
 fn wait_turn<'a>(
     bridge: &'a BridgeServer,
     lane: &str,
-    started: Instant,
+    clock: &TestClock,
 ) -> Result<Option<RuntimeGateGuard<'a>>> {
-    if started.elapsed() > WAIT_TURN_PAUSE {
+    if clock.seconds() > WAIT_TURN_PAUSE.as_secs_f64() {
         thread::sleep(WAIT_TURN_PAUSE);
     }
     let lease = bridge.active_request_lease();
@@ -7183,7 +7243,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         .flatten();
     let output = match &args.output {
         Some(output) => output.clone(),
-        None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
+        None => captures::new_file("shot", "png")?,
     };
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
@@ -7618,11 +7678,12 @@ fn input_command_result(
 }
 
 /// A wait's record without the echo of its request, its seconds rounded to
-/// one decimal and its `--result` value in the short form of a Luau result; a
-/// timed-out wait keeps its last value and error.
+/// one decimal where it had to wait and its `--result` value in the short form
+/// of a Luau result; a timed-out wait keeps its last value and error.
 fn compact_wait_record(record: &mut Map<String, Value>) {
     record.remove("action");
     record.remove("condition");
+    let held = record.get("ok") == Some(&json!(true));
     if let Some(value) = record.get_mut("result") {
         *value = result_text::compact_value(value);
     }
@@ -7630,6 +7691,17 @@ fn compact_wait_record(record: &mut Map<String, Value>) {
         if let Some(seconds) = record.get(key).and_then(Value::as_f64) {
             record.insert(key.to_string(), json!((seconds * 10.0).round() / 10.0));
         }
+    }
+    if held && record.get("elapsedSeconds") == Some(&json!(0.0)) {
+        record.remove("elapsedSeconds");
+    }
+    leave_ok_out(record);
+}
+
+/// A failure says `"ok": false`, so what else an answer says is enough.
+fn leave_ok_out(answer: &mut Map<String, Value>) {
+    if answer.len() > 1 && answer.get("ok") == Some(&json!(true)) {
+        answer.remove("ok");
     }
 }
 
@@ -7670,13 +7742,29 @@ pub(crate) fn compact_input_result(
             {
                 map.remove("path");
             }
+            // It is the picture of a client and has the width a click needs.
+            if map.contains_key("clickAs") {
+                for key in ["target", "width", "height"] {
+                    map.remove(key);
+                }
+            }
+            leave_ok_out(map);
         }
+        op::GOTO => leave_ok_out(map),
         op::INPUT => {
-            // Virtual input is the default method; a null count or list means
-            // no click was sent; a screenshot written where it was asked for
-            // is confirmed without repeating the path.
-            map.remove("action");
-            map.remove("ok");
+            // Virtual input is the default method; `hits` and
+            // `unconfirmedClicks` tell of each click that no button took; a
+            // screenshot written where it was asked for is confirmed without
+            // repeating the path.
+            for key in ["action", "actions", "verifiedClicks"] {
+                map.remove(key);
+            }
+            if let Some(keys) = map.get_mut("keysObserved").and_then(Value::as_object_mut) {
+                keys.retain(|_, observed| *observed != json!(true));
+                if keys.is_empty() {
+                    map.remove("keysObserved");
+                }
+            }
             if map.get("inputMethod") == Some(&json!("virtual")) {
                 map.remove("inputMethod");
             }
@@ -7684,6 +7772,7 @@ pub(crate) fn compact_input_result(
             if requested_output.is_some_and(|output| map.get("shot") == Some(output)) {
                 map.insert("shot".to_string(), Value::Bool(true));
             }
+            leave_ok_out(map);
         }
         _ => {}
     }
@@ -7771,13 +7860,10 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
 }
 
 pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
-    // A fixed wait is this process sleeping. Sent to the daemon it would hold
-    // its Studio's request gate, and every other command for that Studio
-    // would answer "Studio is busy" until the wait ended.
     let fixed = fixed_wait_seconds(&args.condition)
         .map(run_limit)
         .transpose()?
-        .map(fixed_wait_result);
+        .map(|seconds| fixed_wait_result(&args.condition, seconds, &args.bridge));
     let condition = match fixed.is_some() {
         true => "true".to_string(),
         false => asked_condition(&args),
@@ -9624,8 +9710,7 @@ mod compact_result_tests {
             json!({
                 "clients": 1, "ok": true,
                 "shot": {
-                    "ok": true, "path": "a.png", "width": 1654, "height": 760, "target": "studio",
-                    "clickAs": "X,Y@1654",
+                    "path": "a.png", "clickAs": "X,Y@1654",
                 },
             })
         );
@@ -9672,13 +9757,28 @@ mod compact_result_tests {
             "clickAs": "X,Y@2199",
         });
         compact_input_result(op::SHOT, &mut shot, None);
+        assert_eq!(shot, json!({ "path": "a.png", "clickAs": "X,Y@2199" }));
+        let mut studio = json!({
+            "ok": true, "path": "a.png", "width": 2199, "height": 886, "target": "studio",
+        });
+        compact_input_result(op::SHOT, &mut studio, None);
         assert_eq!(
-            shot,
-            json!({
-                "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                "target": "play-client", "clickAs": "X,Y@2199",
-            })
+            studio,
+            json!({ "path": "a.png", "width": 2199, "height": 886, "target": "studio" })
         );
+
+        let mut keys = json!({
+            "ok": true, "action": "input", "actions": 3, "inputMethod": "virtual",
+            "verifiedClicks": 1, "unconfirmedClicks": 1, "keysObserved": { "W": true, "E": false },
+        });
+        compact_input_result(op::INPUT, &mut keys, None);
+        assert_eq!(
+            keys,
+            json!({ "unconfirmedClicks": 1, "keysObserved": { "E": false } })
+        );
+        let mut pause = json!({ "ok": true, "actions": 1, "verifiedClicks": 0 });
+        compact_input_result(op::INPUT, &mut pause, None);
+        assert_eq!(pause, json!({ "ok": true }));
 
         for ok in [true, false] {
             let mut input = json!({
@@ -9690,14 +9790,14 @@ mod compact_result_tests {
                 },
             });
             compact_input_result(op::INPUT, &mut input, None);
-            input.as_object_mut().unwrap().remove("ok");
-            assert_eq!(
-                input,
-                json!({
-                    "actions": 1, "framesReview": "a.mp4.review/selection.png",
-                    "video": "a.mp4", "actionMs": 210,
-                })
-            );
+            let mut expected = json!({
+                "framesReview": "a.mp4.review/selection.png", "video": "a.mp4", "actionMs": 210,
+            });
+            if !ok {
+                expected["ok"] = json!(false);
+                expected["actions"] = json!(1);
+            }
+            assert_eq!(input, expected);
         }
     }
 

@@ -544,21 +544,24 @@ function BridgeWalk.create(context)
 	local RunService = game:GetService("RunService")
 	local api = {}
 
-	local function find(target)
+	-- Of several at one path the nearest to `from` not in `passed`, and their
+	-- number.
+	local function find(target, from, passed)
 		if type(target) == "table" then
 			return if #target == 2 then Vector2.new(target[1], target[2]) else Vector3.new(target[1], target[2], target[3])
 		end
-		local instance, problem = context.resolve(target)
+		local instance, problem, several = context.resolve(target, from, passed)
 		if instance and not instance:IsA("BasePart") and not instance:IsA("Model") then
 			return nil, `{instance:GetFullName()} is not a BasePart or Model`
 		end
-		return instance, problem
+		return instance, problem, several
 	end
 
-	local function labelOf(target)
+	local function labelOf(target, several)
 		return if typeof(target) == "Vector3" then place(target)
 			elseif typeof(target) == "Vector2" then `{target.X}, {target.Y}`
 			elseif type(target) == "string" then target
+			elseif several then `{context.pathOf(target)}, the nearest of {several}`
 			else target:GetFullName()
 	end
 
@@ -603,22 +606,28 @@ function BridgeWalk.create(context)
 			return Vector3.new(top.X, world.floor(top, 1, DEEPEST_DROP) or top.Y, top.Z)
 		end
 
-		local targets = {}
+		local start = workspace:QueryDescendants("SpawnLocation")[1]
+		local targets, labels, passed = {}, {}, {}
+		local last = start and start.Position
 		for index, target in params.targets do
-			local found, problem = find(target)
+			local found, problem, several = find(target, last, passed)
 			if found == nil then
 				return { ok = false, error = problem }
 			end
-			targets[index] = found
+			targets[index], labels[index] = found, labelOf(found, several)
+			if typeof(found) == "Instance" then
+				passed[found], last = true, found:GetPivot().Position
+			end
 		end
-		local start = workspace:QueryDescendants("SpawnLocation")[1] or table.remove(targets, 1)
+		local from = if start then labelOf(start) else table.remove(labels, 1)
+		start = start or table.remove(targets, 1)
 		if #targets == 0 then
-			return { ok = false, error = `There is no SpawnLocation to start from; name the part before {labelOf(start)} too` }
+			return { ok = false, error = `There is no SpawnLocation to start from; name the part before {from} too` }
 		end
-		local from, feet = labelOf(start), standOn(start)
+		local feet = standOn(start)
 		local lines, failed = {}, 0
-		for _, target in targets do
-			local label = labelOf(target)
+		for index, target in targets do
+			local label = labels[index]
 			local goal = goalOf(target, body, params.near)
 			local startedAt, resumeAt = os.clock(), os.clock() + PLAN_SLICE_SECONDS
 			local route, found, gap, everywhere = planRoute(world, body, feet, goal, {}, function()
@@ -631,8 +640,8 @@ function BridgeWalk.create(context)
 			end)
 			local tightest, share, jumps, beside = nil, 0, 0, {}
 			for _, node in route do
-				for _, passed in { node.traps, node.passes or {} } do
-					for trap, cost in passed do
+				for _, along in { node.traps, node.passes or {} } do
+					for trap, cost in along do
 						beside[trap] = math.max(cost, beside[trap] or 0)
 					end
 				end
@@ -674,11 +683,11 @@ function BridgeWalk.create(context)
 		local near = params.near
 		local targets = {}
 		for index, target in params.targets do
-			local found, problem = find(target)
-			if found == nil and not workspace.StreamingEnabled then
+			local found, problem, several = find(target)
+			if found == nil and (several or not workspace.StreamingEnabled) then
 				return { ok = false, error = problem }
 			end
-			targets[index] = found or target
+			targets[index] = if several then target else found or target
 		end
 
 		local model, humanoid, root, walkSpeed, touching
@@ -803,7 +812,7 @@ function BridgeWalk.create(context)
 				end
 				if typeof(target) == "Instance" and not target:IsDescendantOf(workspace) then
 					if lastGap > 3 then
-						error({ `it was removed while the character was {string.format("%.1f", lastGap)} studs away` })
+						error({ `it was removed while the character was {string.format("%.1f", lastGap)} studs away`, false, true })
 					end
 					return true
 				end
@@ -902,6 +911,7 @@ function BridgeWalk.create(context)
 			local function follow(route, found)
 				local index = 1
 				local anchor, anchoredAt = root.Position, os.clock()
+				local nearest, nearestAt = math.huge, os.clock()
 				while true do
 					local node = route[index]
 					local feet = feetNow()
@@ -940,6 +950,12 @@ function BridgeWalk.create(context)
 						anchor, anchoredAt = root.Position, os.clock()
 					elseif os.clock() - anchoredAt > 0.4 and not airborne() then
 						return node == nil and lastGap <= TOUCH_REACH, `blocked at {place(root.Position)}`, node
+					end
+					-- What slides along when it is pushed never stops the character.
+					if node or lastGap < nearest - 0.1 then
+						nearest, nearestAt = lastGap, os.clock()
+					elseif lastGap <= TOUCH_REACH and os.clock() - nearestAt > 0.4 and not airborne() then
+						return true
 					end
 					if node and not airborne() and (spotOf(node) - feet).Magnitude > 4 + body.speed / 30 then
 						table.insert(falls, `strayed from the way to {node.floor:GetFullName()} at {place(root.Position)}`)
@@ -1064,13 +1080,20 @@ function BridgeWalk.create(context)
 		end
 
 		local label
+		local passed = {}
 		local ok, problem = pcall(function()
-			for index, target in targets do
-				label = labelOf(target)
-				local arrived, miss = pcall(function()
-					if type(target) == "string" then
-						local found, missing = find(target)
-						target = found or error({ missing })
+			for index, named in targets do
+				label = labelOf(named)
+				local target, several = named, nil
+				local function reach()
+					if type(named) == "string" then
+						local found, missing
+						found, missing, several = find(named, root.Position, passed)
+						target = found or error({ if several then `there are {several}, and each was a target before` else missing })
+						label = labelOf(target, several)
+					end
+					if typeof(target) == "Instance" then
+						passed[target] = true
 					end
 					if params.tp then
 						put(target)
@@ -1078,9 +1101,15 @@ function BridgeWalk.create(context)
 					else
 						walkTo(target, label)
 					end
-				end)
+				end
+				local arrived, miss = pcall(reach)
+				-- Where any of several will do, one that is gone makes room for the next.
+				while several and not arrived and type(miss) == "table" and miss[3] do
+					arrived, miss = pcall(reach)
+				end
 				if not arrived then
-					-- What a target was missed for, and whether the walk ends with it.
+					-- What a target was missed for, whether the walk ends with it and
+					-- whether it was removed.
 					if type(miss) ~= "table" or miss[2] or index == #targets then
 						error(miss, 0)
 					end

@@ -1797,7 +1797,7 @@ pub(crate) fn start(
     };
     let output = match request.output {
         Some(output) => root.join(output),
-        None => captures::new_file(&format!("{id}.mp4"))?,
+        None => captures::new_file("video", "mp4")?,
     };
     validate_recording_output_path(&output)?;
     if let Some(parent) = output.parent() {

@@ -376,9 +376,6 @@ local environment = {
 	Instance = { new = function(class)
 		return new(class, nil, if class == "Part" then { CFrame = CFrame.new(), Position = Vector3.zero, Transparency = 0 } else nil)
 	end },
-	DateTime = { now = function()
-		return { UnixTimestampMillis = 5000 }
-	end },
 	task = {
 		spawn = function(job)
 			coroutine.wrap(job)()
@@ -454,6 +451,7 @@ function motion.watch(target)
 		watched = false
 	end
 end
+local watchedViews = 0
 view = View.create({
 	find = looks.find,
 	box = looks.box,
@@ -461,6 +459,15 @@ view = View.create({
 		return if across > 0.9 then StarterGui else nil
 	end,
 	motion = motion,
+	unixMs = function()
+		return 5000
+	end,
+	keepReal = function()
+		watchedViews += 1
+		return function()
+			watchedViews -= 1
+		end
+	end,
 	sounds = function()
 		return function(start)
 			return { start }, {}
@@ -1005,7 +1012,9 @@ for index = 2, 4 do
 end
 assert(math.abs(frame().Position.X - lent.from[1] - 10) < 0.01, "It follows what moves")
 assert(view.release("lease") == 0, "A recording keeps its view when its request ends")
+assert(watchedViews == 1, "A recording runs in real time")
 delayed[#delayed]()
+assert(watchedViews == 0, "Only as long as it lasts")
 assert(frame() == CFrame.new(0, 50, 0) and hud.Enabled and not closed.Enabled, "Put back after its time")
 assert(not watched, "Nothing is watched after its time")
 local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)

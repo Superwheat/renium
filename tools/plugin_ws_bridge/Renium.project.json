@@ -7,6 +7,9 @@
       "BridgeMotion": {
         "$path": "BridgeMotion.module.luau"
       },
+      "BridgePace": {
+        "$path": "BridgePace.module.luau"
+      },
       "BridgeSettings": {
         "$path": "BridgeSettings.module.luau"
       },
