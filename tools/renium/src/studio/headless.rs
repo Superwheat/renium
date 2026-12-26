@@ -976,7 +976,10 @@ impl Session {
 
     /// Ends the engine with the test it runs. The place is not saved.
     pub(crate) fn close(&self) -> Result<()> {
-        self.call("close", json!({}), CLOSE_LIMIT).map(drop)
+        self.call("close", json!({}), CLOSE_LIMIT)?;
+        // Its process ends a little later, and nobody shall wait for it then.
+        let _ = fs::remove_file(self.place_file());
+        Ok(())
     }
 }
 
@@ -1172,9 +1175,7 @@ mod tests {
         assert!(session.is_signed_out());
         fs::remove_file(&signed_out).unwrap();
         session.close().unwrap();
-        for file in [&session.0, &session.place_file()] {
-            fs::remove_file(file).unwrap();
-        }
+        fs::remove_file(&session.0).unwrap();
         assert_eq!(windows(), (vec![], vec![pid]), "it is closing");
         workflows::TEST_STUDIO_WINDOWS.set(None);
     }

@@ -793,8 +793,11 @@ impl State {
         );
     }
 
-    pub fn clear_studio_launch(&self, context: &BoundContext) {
-        self.studio_launches.lock_recover().remove(&context.project);
+    /// The Studio `pid` closes: it opens nothing any more, though its process
+    /// is there for a moment yet.
+    pub fn clear_studio_launch(&self, pid: u32) {
+        let mut launches = self.studio_launches.lock_recover();
+        launches.retain(|_, launch| launch.result["pid"] != pid);
     }
 
     pub fn remove_context(&self, id: u64) -> bool {
