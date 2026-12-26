@@ -11,6 +11,7 @@
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
 - **Live Sync in big places.** `rbx lon` goes on from the last sync, and a change made in Studio is read alone instead of with its whole service. In a place of 211,000 instances on Linux, starting after 40 parts were changed in Studio takes 0.9 s (was 10.3 s), and a value changed in Studio is in the files after 0.8 s (was 3.9–4.6 s). Twenty values changed in the files during Live Sync are settled in Studio after 0.5–0.7 s (was 1.5–1.7 s), and starting after new instances or scripts on both sides takes about 5 s (was 7–8 s).
 - **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
+- **First `rbx rm` in a big project.** With 2,000 folders it takes 0.4 s (was 2.6 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 
@@ -35,6 +36,8 @@
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
+- **Many scripts renamed while Live Sync runs.** Renaming hundreds of scripts or their folder no longer leaves old copies in Studio or scripts missing there. In 0.7.7 the next `rbx pl` could then delete those script files; `rbx rev --list` and `rbx rev --sync ID` bring them back.
+- **`rbx ps` beside Live Sync.** It no longer says that changes wait for approval when the running Live Sync sends them anyway.
 - **Scripts renamed or deleted after a push by name.** In a project that was built and never pulled, `rbx ps FILE` or Live Sync could send one new or renamed script and then leave other scripts that were renamed or deleted in the files under their old names in Studio for good, while both sides were called equal. Deleting their folder ended in conflicts.
 - **Attributes that only Studio writes.** `rbx ps`, `rbx pl`, Live Sync, and merges no longer list attributes such as `RBX_OriginalTechnologyOnFileLoad`, which Studio sets itself when it loads a place, as conflicts for you to decide.
 - **Taking back a move or rename.** When you undo in the files a move or rename that is already in Studio, the next `rbx ps` moves the instance back instead of making it anew, so an `ObjectValue` or weld in another service still points to it.
