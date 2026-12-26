@@ -5,8 +5,9 @@ use crate::app::output::log_global;
 use crate::app::timing::log_timing;
 use crate::automation::property_access::property_text_matches;
 use crate::editor::types::EditorPropertyChange;
+use crate::snapshot::export::fetch_text_chunks;
 use crate::studio::automation::property_access::saved_field_text;
-use crate::studio::bridge::BridgeTarget;
+use crate::studio::bridge::{BridgeTarget, DEFAULT_EXPORT_CHUNK_SIZE};
 use crate::studio::native::field_batch::{
     NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
 };
@@ -90,12 +91,19 @@ pub(super) fn apply(
         meshes,
         many: bridge.takes_many_at_once(),
     };
+    let voxels = |write: &RootWrite| write.class_name == "Terrain" && write.name == "SmoothGrid";
+    let held = match known_before_terrain {
+        None if writes.iter().any(voxels) => writer.held_terrain()?,
+        _ => None,
+    };
+    let (before, held_smooth) = held.unzip();
+    let held_smooth = held_smooth.flatten();
+    let known_before_terrain = known_before_terrain.or(held_smooth.as_deref());
     let moved = writer.moved_targets(writes)?;
     let path = |write: &RootWrite| match moved.get(&write.index) {
         Some(moved) => (moved.path_segments.clone(), moved.path_ordinals.clone()),
         None => (write.path_segments.clone(), write.path_ordinals.clone()),
     };
-    let voxels = |write: &RootWrite| write.class_name == "Terrain" && write.name == "SmoothGrid";
     let fields = (writes.iter().zip(texts))
         .filter(|(write, _)| !voxels(write))
         .collect::<Vec<_>>();
@@ -112,11 +120,9 @@ pub(super) fn apply(
         writer.set(&mut batch, &meshes)?;
         writer.set(&mut batch, &others)?;
     }
-    let mut before = None;
     for write in writes.iter().filter(|write| voxels(write)) {
         let (segments, ordinals) = path(write);
-        let held = writer.set_terrain(write, &segments, &ordinals, known_before_terrain)?;
-        before = held.or(before);
+        writer.set_terrain(write, &segments, &ordinals, known_before_terrain)?;
     }
     Ok(before)
 }
@@ -133,6 +139,25 @@ impl Writer<'_> {
         )
     }
 
+    /// The grids Terrain has in Studio, which a write of them compares with
+    /// those the transaction began with.
+    fn held_terrain(&self) -> Result<Option<(Value, Option<Vec<u8>>)>> {
+        let state = self.state(json!({"captureTerrainPayload": true}), 30)?;
+        if state["terrainPayloadHeld"] != true {
+            let payload = state["terrainPayload"].as_str();
+            return payload.map(decode_before_terrain_grids).transpose();
+        }
+        let (payload, _) = fetch_text_chunks(DEFAULT_EXPORT_CHUNK_SIZE, |start, max_len| {
+            self.bridge.call_chunk_for_runtime(
+                "getEditorTransactionState",
+                json!({"transactionId": self.transaction_id, "terrainPayloadStart": start, "maxLen": max_len}),
+                BridgeTarget::Edit,
+                &self.runtime_id,
+            )
+        })?;
+        decode_before_terrain_grids(&payload).map(Some)
+    }
+
     /// The writes whose targets have another path than they were queued with.
     fn moved_targets(&self, writes: &[RootWrite]) -> Result<HashMap<usize, MovedTarget>> {
         let indices = writes.iter().map(|write| write.index).collect::<Vec<_>>();
@@ -147,35 +172,36 @@ impl Writer<'_> {
     fn fenced(
         &self,
         indices: &[usize],
-        reads_terrain: bool,
         work: impl FnOnce(&Value, &str, Instant) -> Result<Fenced>,
     ) -> Result<(Fenced, Vec<usize>)> {
-        let mut begin = json!({"captureTerrainPayload": reads_terrain});
-        let (named, begins) = match self.many {
-            true => ("nativeRootWrites", json!(indices.len())),
-            false => ("nativeRootWrite", json!(indices[0])),
+        let (begin, named, begins) = match self.many {
+            true => {
+                let begin = json!({"nativeRootWrites": indices});
+                (begin, "nativeRootWrites", json!(indices.len()))
+            }
+            false => {
+                let begin = json!({"nativeRootWrite": indices[0]});
+                (begin, "nativeRootWrite", json!(indices[0]))
+            }
         };
-        begin[named] = if self.many {
-            json!(indices)
-        } else {
-            begins.clone()
-        };
-        let begun = self.state(begin, 10)?;
+        let begun = self.state(begin, 10);
         let deadline = Instant::now() + NATIVE_WRITE_FENCE;
-        ensure!(
-            begun[named] == begins,
-            "Studio did not prepare the native root writes"
-        );
-        let result = begun["historyRecording"]
-            .as_str()
-            .context("Studio omitted the native write recording")
-            .and_then(|token| work(&begun, token, deadline));
+        let result = begun.and_then(|begun| {
+            ensure!(
+                begun[named] == begins,
+                "Studio did not prepare the native root writes"
+            );
+            let token = (begun["historyRecording"].as_str())
+                .context("Studio omitted the native write recording")?;
+            work(&begun, token, deadline)
+        });
         let (done, changed, terrain) = match &result {
             Ok(fenced) => (fenced.done, &fenced.changed[..], fenced.terrain.as_deref()),
             Err(_) => (0, indices, None),
         };
-        // Release the plugin's operation fence even after a failed read/write. If
-        // the daemon dies, the bounded plugin fence expires and cancels the recording.
+        // Release the plugin's operation fence even after a failed read/write, or
+        // when the answer that it began was lost. If the daemon dies, the bounded
+        // plugin fence expires and cancels the recording.
         let mut finish = match self.many {
             true => json!({
                 "nativeRootWrites": &indices[..done], "finishNativeRootWrites": true,
@@ -215,7 +241,7 @@ impl Writer<'_> {
                 text: Some(text),
             });
             let fields = fields.collect::<Vec<_>>();
-            let (fenced, uncooked) = self.fenced(&indices, false, |_, token, deadline| {
+            let (fenced, uncooked) = self.fenced(&indices, |_, token, deadline| {
                 let (done, changed) = set_fields(batch, &fields, Some(token), deadline)?;
                 Ok(Fenced {
                     done,
@@ -284,7 +310,7 @@ impl Writer<'_> {
         segments: &[String],
         ordinals: &[usize],
         known_before: Option<&[u8]>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<()> {
         let grid = |name: &str| (write.value.get(name)).map(decode_terrain_grid_value);
         let smooth = grid("SmoothGrid").transpose()?;
         // Beside new voxels an empty cache means that Studio builds its own.
@@ -295,20 +321,14 @@ impl Writer<'_> {
             "Terrain transfer has no grids"
         );
         let mut terrain = access::prepare_terrain(self.pid, &self.title, segments, ordinals)?;
-        let mut before = None;
-        self.fenced(&[write.index], known_before.is_none(), |begun, token, _| {
-            let held = (begun["terrainPayload"].as_str())
-                .map(decode_before_terrain_grids)
-                .transpose()?;
-            let (grids, held_smooth) = held.unzip();
-            before = grids;
+        self.fenced(&[write.index], |begun, token, _| {
             access::register_history(self.pid, &self.title, token)?;
             terrain.expect(
                 begun["terrainBaseline"]
                     .as_str()
                     .context("Studio omitted the Terrain baseline")?,
             )?;
-            let removed = match (held_smooth.flatten().as_deref().or(known_before), &smooth) {
+            let removed = match (known_before, &smooth) {
                 (Some(before), Some(target)) => removed_smooth_grid_chunks(before, target)
                     .ok()
                     .filter(|chunks| !chunks.is_empty() && chunks.len() <= 64),
@@ -328,7 +348,7 @@ impl Writer<'_> {
                 terrain: Some(terrain.fingerprint()),
             })
         })?;
-        Ok(before)
+        Ok(())
     }
 }
 

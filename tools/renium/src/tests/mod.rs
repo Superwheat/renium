@@ -262,23 +262,30 @@ fn importing_a_model_leaves_out_defaults_and_keeps_a_file_of_its_scripts_name() 
     let dir = root.join("src/Workspace");
     fs::create_dir_all(&dir).unwrap();
     let store = service_settings_path(&dir);
-    settings_document(vec![settings_instance(
-        "root",
-        "Workspace",
-        "Workspace",
-        None,
-    )])
+    let mut held = settings_instance("held", "Held", "Folder", Some(0));
+    let unique = |number: u32| rbx_dom_weak::types::UniqueId::new(number, 17, 23);
+    let stored_id = |number| json!({"_type": "UniqueId", "value": unique(number).to_string()});
+    (held.properties).insert("UniqueId".into(), stored_id(1));
+    settings_document(vec![
+        settings_instance("root", "Workspace", "Workspace", None),
+        held,
+    ])
     .write_file(&store)
     .unwrap();
     let model = root.join("model.rbxm");
+    let number = RbxInstanceBuilder::new("NumberValue")
+        .with_property("SourceAssetId", -1i64)
+        .with_property("UniqueId", unique(1))
+        .with_property("Value", 2.0);
     let dom = RbxWeakDom::new(
         RbxInstanceBuilder::new("DataModel").with_children([
             RbxInstanceBuilder::new("ModuleScript")
                 .with_name("Existing")
                 .with_property("Source", "return 1"),
-            RbxInstanceBuilder::new("NumberValue")
-                .with_property("SourceAssetId", -1i64)
-                .with_property("Value", 2.0),
+            RbxInstanceBuilder::new("ObjectValue")
+                .with_property("UniqueId", unique(2))
+                .with_property("Value", number.referent()),
+            number,
         ]),
     );
     rbx_binary::to_writer(File::create(&model).unwrap(), &dom, dom.root().children()).unwrap();
@@ -307,8 +314,14 @@ fn importing_a_model_leaves_out_defaults_and_keeps_a_file_of_its_scripts_name() 
     assert_eq!(
         json!(number.properties),
         json!({"Value": 2.0}),
-        "stored as a pull stores it"
+        "stored as a pull stores it, without the UniqueId of another instance"
     );
+    let mut rows = document.instances.iter();
+    let object = rows.find(|row| row.class_name == "ObjectValue").unwrap();
+    assert_eq!(object.properties["UniqueId"], stored_id(2));
+    let named = object.properties["Value"]["instanceIndex"].as_u64();
+    let named = &document.instances[named.unwrap() as usize - 1];
+    assert_eq!(named.settings_id, number.settings_id);
     fs::remove_dir_all(root).unwrap();
 }
 

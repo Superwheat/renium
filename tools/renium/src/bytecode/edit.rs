@@ -2257,7 +2257,13 @@ pub(crate) fn clone_store_subtree(
     let root_name = name.map_or_else(
         || {
             let requested = &from.unwrap_or(&*document).instances[source_index].name;
-            unique_editor_child_name(document, index.children(parent_index), requested)
+            unique_editor_child_name(requested, &mut 0, |name| {
+                let named = index.named(document, (Some(parent_index), name), None, false);
+                named.iter().any(|&row| {
+                    let sibling = &document.instances[row];
+                    sibling.name == name && sibling.parent_index == Some(parent_index)
+                })
+            })
         },
         str::to_string,
     );
@@ -2405,31 +2411,30 @@ pub(crate) fn reject_package_link_subtree_mutation(
     Ok(())
 }
 
+/// The name of a new instance among siblings of which none has it yet.
+/// `copies` is how many copies of that name are known to be `taken`.
 pub(crate) fn unique_editor_child_name(
-    document: &SettingsBytecode,
-    child_indices: &[usize],
     requested: &str,
+    copies: &mut usize,
+    mut taken: impl FnMut(&str) -> bool,
 ) -> String {
-    let existing = child_indices
-        .iter()
-        .filter_map(|index| document.instances.get(*index))
-        .map(|instance| instance.name.as_str())
-        .collect::<HashSet<_>>();
-    let base = if requested.trim().is_empty() {
-        "Instance"
-    } else {
-        requested.trim()
+    let base = match requested.trim() {
+        "" => "Instance",
+        base => base,
     };
-    if !existing.contains(base) {
+    if !taken(base) {
         return base.to_string();
     }
-    let mut suffix = 2usize;
-    let mut candidate = format!("{base} Copy");
-    while existing.contains(candidate.as_str()) {
-        candidate = format!("{base} Copy {suffix}");
-        suffix += 1;
+    loop {
+        *copies += 1;
+        let candidate = match *copies {
+            1 => format!("{base} Copy"),
+            copy => format!("{base} Copy {copy}"),
+        };
+        if !taken(&candidate) {
+            return candidate;
+        }
     }
-    candidate
 }
 
 /// Where the numbers of the new ids of an edit start: anywhere. Counted from
