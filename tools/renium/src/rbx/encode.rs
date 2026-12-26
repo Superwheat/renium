@@ -2044,12 +2044,13 @@ fn matching_geometry(
     matched
 }
 
-/// The engine geometry a base place holds, by the path of its part and by
-/// the asset it was built from.
+/// The engine geometry a base place holds, by the key of its part's path and
+/// by the asset it was built from.
 #[derive(Default)]
 pub(crate) struct EngineGeometry {
-    by_path: HashMap<(Vec<String>, Vec<usize>), (GeometrySources, GeometryValues)>,
-    by_identity: HashMap<(rbx_dom_weak::Ustr, rbx_dom_weak::Ustr, String), GeometryCandidates>,
+    by_path: AHashMap<u128, (GeometrySources, GeometryValues)>,
+    by_identity:
+        AHashMap<String, AHashMap<(rbx_dom_weak::Ustr, rbx_dom_weak::Ustr), GeometryCandidates>>,
 }
 
 pub(crate) fn capture_engine_geometry(base: &RbxWeakDom) -> EngineGeometry {
@@ -2072,9 +2073,10 @@ pub(crate) fn capture_engine_geometry(base: &RbxWeakDom) -> EngineGeometry {
         }
         let sources = GeometrySources::of(instance);
         if let Some(identity) = &sources.identity {
+            let known = by_identity.entry(identity.clone()).or_default();
             for (key, value) in &values {
-                by_identity
-                    .entry((instance.class, *key, identity.clone()))
+                known
+                    .entry((instance.class, *key))
                     .or_default()
                     .entry(sources.fidelity)
                     .and_modify(|known| {
@@ -2085,8 +2087,7 @@ pub(crate) fn capture_engine_geometry(base: &RbxWeakDom) -> EngineGeometry {
                     .or_insert(Some(value.clone()));
             }
         }
-        let path = base_paths.parts(instance.referent());
-        by_path.insert(path, (sources, values));
+        by_path.insert(base_paths.key(instance.referent()), (sources, values));
     }
     EngineGeometry {
         by_path,
@@ -2118,11 +2119,11 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
                 .iter()
                 .any(|name| !has_data(instance, name))
         })
-        .map(|instance| (instance.referent(), paths.parts(instance.referent())))
+        .map(|instance| (instance.referent(), paths.key(instance.referent())))
         .collect::<Vec<_>>();
     let mut filled: HashMap<rbx_dom_weak::Ustr, usize> = HashMap::new();
     let mut missing: HashMap<rbx_dom_weak::Ustr, usize> = HashMap::new();
-    let mut logged = 0usize;
+    let mut without = Vec::new();
     for (referent, path) in targets {
         let Some(instance) = dom.get_by_ref_mut(referent) else {
             continue;
@@ -2144,9 +2145,7 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
                     sources
                         .identity
                         .as_ref()
-                        .and_then(|identity| {
-                            by_identity.get(&(instance.class, key, identity.clone()))
-                        })
+                        .and_then(|identity| by_identity.get(identity)?.get(&(instance.class, key)))
                         .and_then(|values| matching_geometry(values, sources.fidelity))
                 });
             match value {
@@ -2156,23 +2155,20 @@ pub(crate) fn fill_engine_geometry_from_cache(dom: &mut RbxWeakDom, geometry: &E
                 }
                 None => {
                     *missing.entry(key).or_default() += 1;
-                    if logged < 20 {
-                        logged += 1;
+                    if without.len() < 20 {
                         let reason = match at_path {
                             Some((base_sources, _)) => format!("base part has {base_sources:?}"),
                             None => "no base part at this path".to_string(),
                         };
-                        crate::app::output::log_global(
-                            4,
-                            format_args!(
-                                "[renium] no {name} for {} with {sources:?}: {reason}",
-                                path.0.join(".")
-                            ),
-                        );
+                        without.push((referent, name, format!("{sources:?}: {reason}")));
                     }
                 }
             }
         }
+    }
+    for (referent, name, why) in without {
+        let path = crate::rbx::model::rbx_dom_instance_path_segments(dom, referent).join(".");
+        crate::app::output::log_global(4, format_args!("[renium] no {name} for {path} with {why}"));
     }
     for (key, count) in &filled {
         crate::app::output::log_global(

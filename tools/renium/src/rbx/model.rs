@@ -186,6 +186,7 @@ pub(crate) struct RbxDomPaths<'a> {
     /// The number of an instance among its siblings of one name, and whether
     /// it has any.
     ordinals: AHashMap<RbxRef, (usize, bool)>,
+    keys: AHashMap<RbxRef, u128>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -193,6 +194,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: AHashMap::new(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -206,6 +208,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: ordinals.collect(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -240,6 +243,36 @@ impl<'a> RbxDomPaths<'a> {
         })
     }
 
+    /// A number for the path of an instance, the same in every tree that has
+    /// the path.
+    pub(crate) fn key(&mut self, referent: RbxRef) -> u128 {
+        let mut unknown = Vec::new();
+        let mut key = 0;
+        let mut current = referent;
+        while let Some(instance) = self.dom.get_by_ref(current) {
+            if let Some(known) = self.keys.get(&current) {
+                key = *known;
+                break;
+            }
+            unknown.push(current);
+            current = instance.parent();
+        }
+        for current in unknown.into_iter().rev() {
+            let part = rbx_dom_path_part(self.dom, current, 1, |current, parent, _| {
+                self.number(current, parent).0
+            });
+            if let Some(part) = part {
+                let half = |seed| {
+                    let hash = ahash::RandomState::with_seeds(seed, 2, 3, 4);
+                    u128::from(hash.hash_one((key, part)))
+                };
+                key = half(0) << 64 | half(1);
+            }
+            self.keys.insert(current, key);
+        }
+        key
+    }
+
     /// The names of a path, each with its number where siblings share it, so
     /// that the path leads to this instance alone.
     pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
@@ -251,6 +284,30 @@ impl<'a> RbxDomPaths<'a> {
         let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
         names.into_iter().zip(numbers).collect()
     }
+}
+
+/// The name an instance adds to a path and its number, which is `of_service`
+/// for a service. None for the root of a place.
+fn rbx_dom_path_part<T>(
+    dom: &RbxWeakDom,
+    current: RbxRef,
+    of_service: T,
+    number: impl FnOnce(RbxRef, RbxRef, &str) -> T,
+) -> Option<(&str, T)> {
+    let instance = dom.get_by_ref(current)?;
+    let parent = instance.parent();
+    let in_place = dom.root().class == "DataModel";
+    if current == dom.root_ref() && in_place {
+        return None;
+    }
+    let service_root = (current == dom.root_ref() || parent == dom.root_ref() && in_place)
+        && is_service_class(instance.class.as_str());
+    Some(if service_root {
+        (instance.class.as_str(), of_service)
+    } else {
+        let name = instance.name.as_str();
+        (name, number(current, parent, name))
+    })
 }
 
 /// The names of a path, each with what `number` gives of the instance, or
@@ -268,27 +325,11 @@ where
     let mut ordinals = Vec::new();
     let mut current = referent;
     while let Some(instance) = dom.get_by_ref(current) {
-        let parent = instance.parent();
-        if current != dom.root_ref() || instance.class.as_str() != "DataModel" {
-            let service_root = (current == dom.root_ref()
-                || (parent == dom.root_ref() && dom.root().class.as_str() == "DataModel"))
-                && is_service_class(instance.class.as_str());
-            segments.push(if service_root {
-                instance.class.to_string()
-            } else {
-                instance.name.clone()
-            });
-            let ordinal = if service_root {
-                of_service
-            } else {
-                number(current, parent, &instance.name)
-            };
+        if let Some((name, ordinal)) = rbx_dom_path_part(dom, current, of_service, &mut number) {
+            segments.push(name.to_string());
             ordinals.push(ordinal);
         }
-        if parent.is_none() {
-            break;
-        }
-        current = parent;
+        current = instance.parent();
     }
     segments.reverse();
     ordinals.reverse();
