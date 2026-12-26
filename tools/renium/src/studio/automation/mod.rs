@@ -1607,8 +1607,8 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         answer
     };
     let mut result = if args.restart {
-        // Edits saved during Play wait for Edit mode; stopping first and
-        // letting Live Sync settle makes the restarted session run them.
+        // A running session keeps its scripts; stopping first and letting
+        // Live Sync settle makes the restarted one run the edited ones.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
         let answer = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;

@@ -11,7 +11,7 @@ rbx lof                # stop
 ```
 
 - A new project gets every service from Studio, a partly pulled one those it lacks. After `rbx pi FILE` run `rbx pl` once in the opened place first.
-- Saved files go to Studio by themselves, so push nothing and do not poll. File edits made during Play wait until it ends. Use `rbx lst --wait` (10 s, `--wait 120` at most) only when the next step needs them in Studio.
+- Saved files go to Studio by themselves, so push nothing and do not poll. During Play they reach the Edit place too; the running test keeps its scripts until `rbx play -r`. Use `rbx lst --wait` (10 s, `--wait 120` at most) only when the next step needs them in Studio.
 - After a failure `rbx lst --details` names the cause; fix it, then `rbx rp` tries again. `rbx dp` discards the pending edits.
 - In a Team Create place one collaborator's Renium runs Live Sync and the others get its edits through Team Create. If `lon` is refused, tell the user who runs it (`liveSyncHolder`). `lon --take-over` ends theirs, so ask first. Pushes, pulls and Play work without it.
 - Other files in the source folders, such as notes and pictures, are yours alone: no sync sends or removes them. A symlink counts as one: keep a copy of what it leads to with `rbx lka` and `rbx lk` ([links](links.md)).
