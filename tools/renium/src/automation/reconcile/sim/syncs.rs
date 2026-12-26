@@ -1230,7 +1230,9 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 fn seeded_syncs_keep_what_both_sides_last_held() {
     crate::tests::support::run_seeds_and(
         DEFAULT_SEEDS,
-        &[90, 147, 4505, 4559, 995003702, 996020969, 998028104],
+        &[
+            90, 147, 4505, 4559, 995003702, 996020969, 998028104, 1000018722,
+        ],
         run_sync_seed,
     );
     let [lost, followed, alike, same] =

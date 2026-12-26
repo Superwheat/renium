@@ -2704,7 +2704,10 @@ fn settled_beside(
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
     let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
-    let none = (None, &AHashSet::new());
-    let with_own = with_change(&base, [&studio, &files], none)?;
-    with_change(&base, [&with_own, &files], none)
+    let with_own = with_change(&base, [&studio, &files], (None, &AHashSet::new()))?;
+    // Those below an instance that is new on both sides found no parent there.
+    let mut own = gone_between(files.rows()?, studio.rows()?);
+    let had = base.rows()?;
+    own.retain(|id| had.get(id).is_none());
+    with_change(&base, [&with_own, &files], (None, &own))
 }
