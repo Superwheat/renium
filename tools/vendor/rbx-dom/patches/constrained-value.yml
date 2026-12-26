@@ -1,0 +1,16 @@
+Change:
+  DoubleConstrainedValue:
+    Value:
+      Serialization:
+        Type: SerializesAs
+        As: value
+    value:
+      AliasFor: Value
+
+  IntConstrainedValue:
+    Value:
+      Serialization:
+        Type: SerializesAs
+        As: value
+    value:
+      AliasFor: Value

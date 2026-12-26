@@ -7856,11 +7856,6 @@ pub(crate) fn serialized_only_logical_name(
         "InitialSize" if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") => {
             Some("MeshSize")
         }
-        "FluidFidelityInternal"
-            if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") =>
-        {
-            Some("FluidFidelity")
-        }
         _ => None,
     }
 }
@@ -8068,6 +8063,20 @@ pub(crate) fn canonicalize_settings_property_names_recording(
     Ok(chunks.into_iter().flatten().collect())
 }
 
+/// Gives `properties` a value held under `name`, whose logical name is another
+/// one where it is `renamed`. Stores of older versions hold some values under
+/// both, and every command shows and sets the logical one.
+fn give_logical(
+    properties: &mut Map<String, Value>,
+    (renamed, name): (Option<&str>, String),
+    value: Value,
+) {
+    match renamed {
+        Some(logical) => drop(properties.entry(logical).or_insert(value)),
+        None => drop(properties.insert(name, value)),
+    }
+}
+
 fn canonicalize_instances_recording(
     base_index: usize,
     instances: &mut [SettingsBytecodeInstance],
@@ -8132,16 +8141,7 @@ fn canonicalize_instances_recording(
             }
             let mut canonical = Map::new();
             for (name, value) in std::mem::take(&mut instance.properties) {
-                let name = renamed_property(&name).map_or(name, str::to_string);
-                if let Some(existing) = canonical.get(&name)
-                    && !reconciliation_values_equal(existing, &value, false)
-                {
-                    bail!(
-                        "{} contains conflicting values for property {name}",
-                        instance.name
-                    );
-                }
-                canonical.insert(name, value);
+                give_logical(&mut canonical, (renamed_property(&name), name), value);
             }
             let legacy = canonical
                 .keys()
@@ -8220,16 +8220,7 @@ pub(crate) fn canonicalize_instances(instances: &mut [SettingsBytecodeInstance])
                 }
                 let mut canonical = Map::new();
                 for (name, value) in std::mem::take(&mut instance.properties) {
-                    let name = renamed_property(&name).map_or(name, str::to_string);
-                    if let Some(existing) = canonical.get(&name)
-                        && !reconciliation_values_equal(existing, &value, false)
-                    {
-                        bail!(
-                            "{} contains conflicting values for property {name}",
-                            instance.name
-                        );
-                    }
-                    canonical.insert(name, value);
+                    give_logical(&mut canonical, (renamed_property(&name), name), value);
                 }
                 let legacy = canonical
                     .keys()
@@ -11134,19 +11125,41 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_property_aliases_are_rejected() {
-        let mut document = string_value_with_properties(Map::from_iter([
-            ("Archivable".to_string(), json!(true)),
-            ("archivable".to_string(), json!(false)),
-        ]));
-
-        let error = canonicalize_settings_property_names(&mut document).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("conflicting values for property Archivable")
-        );
+    fn a_value_saved_under_another_name_is_one_with_the_one_scripts_know() {
+        let database = rbx_reflection_database::get().unwrap();
+        for (class, name, saved) in [
+            ("StringValue", "Archivable", "archivable"),
+            ("Humanoid", "Health", "Health_XML"),
+            ("IntConstrainedValue", "Value", "value"),
+            ("DoubleConstrainedValue", "Value", "value"),
+            ("TrussPart", "Style", "style"),
+            ("MeshPart", "FluidFidelity", "FluidFidelityInternal"),
+            (
+                "BallSocketConstraint",
+                "MaxFrictionTorque",
+                "MaxFrictionTorqueXml",
+            ),
+        ] {
+            assert!(!reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                name
+            ));
+            for held in [vec![(saved, 2)], vec![(saved, 1), (name, 2)]] {
+                let held = held
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), json!(value)));
+                let mut document = string_value_with_properties(held.collect());
+                document.instances[0].class_name = class.to_string();
+                let mut recorded = document.clone();
+                canonicalize_settings_property_names(&mut document).unwrap();
+                canonicalize_settings_property_names_recording(&mut recorded).unwrap();
+                for document in [document, recorded] {
+                    let one = Map::from_iter([(name.to_string(), json!(2))]);
+                    assert_eq!(document.instances[0].properties, one, "{class}");
+                }
+            }
+        }
     }
 
     #[test]

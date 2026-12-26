@@ -442,11 +442,6 @@ pub(crate) fn native_property_filter(
     if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") {
         allowed.insert("InitialSize".to_string());
         renamed.insert("InitialSize".to_string(), "MeshSize".to_string());
-        allowed.insert("FluidFidelityInternal".to_string());
-        renamed.insert(
-            "FluidFidelityInternal".to_string(),
-            "FluidFidelity".to_string(),
-        );
     }
     if rbx_reflection_class_is_a(database, class_name, "Model") {
         allowed.insert("WorldPivotData".to_string());
@@ -479,11 +474,6 @@ fn native_overlay_property_is_reconstructed(
     }
     if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart")
         && property_name == "MeshSize"
-    {
-        return true;
-    }
-    if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart")
-        && property_name == "FluidFidelity"
     {
         return true;
     }

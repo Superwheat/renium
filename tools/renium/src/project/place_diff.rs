@@ -82,7 +82,6 @@ fn engine_managed_property(class_name: &str, name: &str, value: &Value) -> bool 
                 | "TriangleCount"
                 | "InitialSize"
                 | "MeshSize"
-                | "FluidFidelityInternal"
                 | "CFrame1"
                 | "Part0Internal"
                 | "Part1Internal"

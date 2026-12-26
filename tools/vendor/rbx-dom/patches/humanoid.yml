@@ -1,0 +1,8 @@
+Change:
+  Humanoid:
+    Health:
+      Serialization:
+        Type: SerializesAs
+        As: Health_XML
+    Health_XML:
+      AliasFor: Health

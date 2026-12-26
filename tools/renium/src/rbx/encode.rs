@@ -209,16 +209,13 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                 .get(name.as_str())
                 .copied()
                 .unwrap_or_else(|| {
-                    let serialized_name =
-                        if class_metadata.triangle_mesh_part && name == "FluidFidelity" {
-                            Some("FluidFidelityInternal")
-                        } else if class_metadata.model && name == "WorldPivot" {
-                            Some("WorldPivotData")
-                        } else if class_metadata.decal && name == "ColorMapContent" {
-                            Some("TextureContent")
-                        } else {
-                            None
-                        };
+                    let serialized_name = if class_metadata.model && name == "WorldPivot" {
+                        Some("WorldPivotData")
+                    } else if class_metadata.decal && name == "ColorMapContent" {
+                        Some("TextureContent")
+                    } else {
+                        None
+                    };
                     let property =
                         rbx_property_descriptor(self.database, &instance.class_name, name);
                     // Attribute maps (StyleRule.Properties) serialize under the
@@ -461,16 +458,13 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     .get(name)
                     .copied()
                     .unwrap_or_else(|| {
-                        let serialized_name =
-                            if class_metadata.triangle_mesh_part && name == "FluidFidelity" {
-                                Some("FluidFidelityInternal")
-                            } else if class_metadata.model && name == "WorldPivot" {
-                                Some("WorldPivotData")
-                            } else if class_metadata.decal && name == "ColorMapContent" {
-                                Some("TextureContent")
-                            } else {
-                                None
-                            };
+                        let serialized_name = if class_metadata.model && name == "WorldPivot" {
+                            Some("WorldPivotData")
+                        } else if class_metadata.decal && name == "ColorMapContent" {
+                            Some("TextureContent")
+                        } else {
+                            None
+                        };
                         let property =
                             rbx_property_descriptor(self.database, &instance.class_name, name);
                         let descriptor = if matches!(
