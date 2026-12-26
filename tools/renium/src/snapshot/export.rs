@@ -3072,6 +3072,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     )?;
     let synced = |state: &Path| LastSync {
         files: Arc::default(),
+        sent: false,
         state: state.into(),
         place: Arc::new({
             let place = place.clone();
@@ -3965,11 +3966,11 @@ pub(crate) fn capture_exported_services<T: Send>(
             &mut |output| {
                 let outputs = &outputs;
                 let project_service = &project_service;
-                scope.spawn(move || {
+                scope.spawn(crate::studio::bridge::for_request(move || {
                     let service = output.span.service;
                     let result = project_service(&service, output.parts);
                     outputs.lock_recover().push(result);
-                });
+                }));
                 Ok(())
             },
             &mut || Ok(()),

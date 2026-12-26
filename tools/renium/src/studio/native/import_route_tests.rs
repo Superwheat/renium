@@ -669,16 +669,100 @@ fn the_plugin_of_an_older_renium_tells_of_roots_right_below_a_service_alone() {
         new_roots(&["Workspace"], &[1], &[("New", "a"), ("Held", "b")]),
         new_roots(&["Workspace", "Map"], &[1, 1], &[("Row", "c")]),
     ];
-    let absent = |reported| confirmed_absent_roots(&json!({ "absentRoots": reported }), &asked);
-    let new = new_roots(&["Workspace"], &[1], &[("New", "a")]);
+    let new = HashSet::from(["New"]);
+    let answer = json!({"absentRoots": [["New"], ["Row"]]});
+    let absent = absent_names(&answer, &asked).unwrap();
+    assert_eq!(absent, [new.clone(), HashSet::from(["Row"])]);
+    let answer = json!({"absentRoots": {"Workspace": ["New"]}});
     assert_eq!(
-        absent(json!([["New"], ["Row"]])).unwrap(),
-        [new.clone(), asked[1].clone()]
+        absent_names(&answer, &asked).unwrap(),
+        [new, HashSet::new()]
     );
-    assert_eq!(absent(json!({"Workspace": ["New"]})).unwrap(), [new]);
-    assert!(absent(json!([])).is_err());
-    let nested = confirmed_absent_roots(&json!({"absentRoots": []}), &asked[1..]);
-    assert!(nested.unwrap().is_empty());
+    let answer = json!({"absentRoots": []});
+    assert!(absent_names(&answer, &asked).is_err());
+    assert_eq!(
+        absent_names(&answer, &asked[1..]).unwrap(),
+        [HashSet::new()]
+    );
+}
+
+#[test]
+fn many_new_roots_are_asked_for_in_parts() {
+    let ids = |from: usize, to: usize| (from..to).map(|id| id.to_string()).collect::<Vec<_>>();
+    let mut part = new_roots(&["Workspace"], &[1], &[("Sign", "s")]);
+    part.roots.insert("Part".into(), ids(0, 2 * ROOT_IDS_ASKED));
+    part.behind.insert("Part".into(), 3);
+    let mut row = new_roots(&["Lighting", "Map"], &[1, 1], &[]);
+    row.roots = ids(0, ROOT_IDS_ASKED)
+        .into_iter()
+        .map(|id| (id.clone(), vec![id]))
+        .collect();
+    let bridge = fixture();
+    let stream = connect(&bridge, 0, edit_info("roots-in-parts", 21));
+    let peer = std::thread::spawn(move || {
+        let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
+        let mut asked = Vec::new();
+        while let Ok(message) = socket.read() {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let params = &request["params"];
+            // Studio has the instance of one id of the second part.
+            let absent = params["roots"].as_array().unwrap().iter().map(|above| {
+                let roots = above["roots"].as_object().unwrap().iter();
+                let held = json!((ROOT_IDS_ASKED + 5).to_string());
+                let absent = roots.filter(|(_, ids)| !ids.as_array().unwrap().contains(&held));
+                absent.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+            });
+            let absent = absent.collect::<Vec<_>>();
+            let services = params["services"].as_array().unwrap().iter();
+            let services = services
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            let generation = asked.len();
+            let generations = services
+                .iter()
+                .map(|name| (name.clone(), json!(generation)));
+            let result = json!({
+                "generations": generations.collect::<Map<_, _>>(),
+                "absentRoots": absent,
+            });
+            let by_service = &params["rootIds"]["Workspace"];
+            match asked.is_empty() {
+                true => assert_eq!(*by_service, params["roots"][0]["roots"]),
+                false => assert!(by_service.is_null(), "this plugin needs it once"),
+            }
+            asked.push((services, params["roots"].clone()));
+            let answer = json!({"id": request["id"], "ok": true, "result": result});
+            socket
+                .send(Message::Text(answer.to_string().into()))
+                .unwrap();
+        }
+        asked
+    });
+    let services = ["Workspace", "Lighting"].map(String::from);
+    let found =
+        editor_service_change_generations(&bridge, &services, &[part, row.clone()]).unwrap();
+    drop(bridge);
+    let asked = peer.join().unwrap();
+    assert_eq!(
+        found.generations.values().copied().collect::<Vec<_>>(),
+        [0, 0],
+        "the first answer counts"
+    );
+    let sign = new_roots(&["Workspace"], &[1], &[("Sign", "s")]);
+    assert_eq!(
+        found
+            .absent_roots
+            .iter()
+            .map(|above| &above.roots)
+            .collect::<Vec<_>>(),
+        [&sign.roots, &row.roots]
+    );
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[1].0, ["Workspace"]);
+    assert_eq!(asked[1].1[0]["behind"], json!({"Part": 3}));
 }
 
 #[test]

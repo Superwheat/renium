@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -71,6 +72,21 @@ fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
     assert_eq!(&received, b"ours");
 }
 
+/// The folders a test made, which go when its thread ends.
+struct Made(RefCell<Vec<PathBuf>>);
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        for folder in self.0.get_mut() {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+thread_local! {
+    static MADE: Made = const { Made(RefCell::new(Vec::new())) };
+}
+
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -80,6 +96,7 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         .as_nanos();
     let path = std::env::temp_dir().join(format!("renium-test-{tag}-{timestamp}-{sequence}"));
     fs::create_dir_all(&path).unwrap();
+    MADE.with(|made| made.0.borrow_mut().push(path.clone()));
     crate::system::files::canonical_path(&path)
         .map(crate::system::files::strip_extended_prefix)
         .unwrap_or(path)

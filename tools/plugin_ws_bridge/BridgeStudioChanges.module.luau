@@ -6462,7 +6462,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			state.persistentTracking = false
 			table.clear(state.trackingGuards)
 			local proof = if params.keepCachedProof == true then verifiedPushProof else nil
-			if proof ~= nil and proof.localObservation ~= nil and matchesPushState(proof) then
+			if proof ~= nil and matchesPushState(proof) then
+				retainedProof, retainedProofLocal = proof.id, proof.localObservation ~= nil
+				keptPushProof = if retainedProofLocal then nil else proof
+			end
+			if retainedProofLocal then
 				-- The next lease continues the proof's listeners, as after a pull.
 				releaseNativeTerrainRelay()
 				localPushObservation.cached, localPushObservation.stopped = true, true

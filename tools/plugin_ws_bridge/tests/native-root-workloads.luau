@@ -35,7 +35,7 @@ do
 		FindFirstChildWhichIsA = function() scans += 1; return nil end,
 		FindFirstChild = function(_, name)
 			lookups += 1
-			return if name == "LuauLSP_Settings" then {} else nil
+			return if name == "LuauLSP_Settings" or name == "Row7" then {} else nil
 		end,
 	}
 	local generations = extract("\tfunction api.getServiceChangeGenerations(", "\tlocal function hasDirectPackageLink(", {
@@ -73,6 +73,12 @@ do
 	local absent = generations({ services = { "TestService" }, roots = { beside } }).absentRoots[1]
 	table.sort(absent)
 	assert(table.concat(absent, " ") == "Held NewBook", "New ones come behind as many of their name as the push knows of")
+	service.GetChildren = function() return { { Name = "Row7" } } end
+	local rows = {}
+	for index = 1, 60 do rows[index] = `Row{index}` end
+	lookups = 0
+	local many = generations({ services = { "TestService" }, roots = { asked({ "TestService" }, table.unpack(rows)) } }).absentRoots[1]
+	assert(lookups == 16 and #many == 59 and table.find(many, "Row7") == nil, "Many names are looked for in one pass over the children")
 	for _, roots in { { asked({ "Workspace" }, "x") }, { { service = "TestService" } }, { named = asked({ "TestService" }, "x") } } do
 		assert(not pcall(generations, { services = { "TestService" }, roots = roots }))
 	end
@@ -145,7 +151,8 @@ do
 	load("local function matchedSettingsInstance(", "local function rememberMatchedSettingsInstance(", "matchedSettingsInstance")
 	load("local function getStateForService(", "local function parseInstanceIndexId(", "getStateForService")
 	load("local function settingsIdLookupForService(", "local function resolveInstanceBySettingsId(", "settingsIdLookupForService")
-	local service = { FindFirstChildWhichIsA = function() return nil end, FindFirstChild = function() return nil end }
+	local nothing = function() return nil end
+	local service = { FindFirstChildWhichIsA = nothing, FindFirstChild = nothing, GetChildren = function() return {} end }
 	local function generationsFor(ctx)
 		local environment = table.clone(helpers)
 		environment.api, environment.ctx = {}, ctx

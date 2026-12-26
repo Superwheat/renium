@@ -505,23 +505,25 @@ local function reviewClassIconData(className)
 end
 
 local function compareReviewNodes(a, b)
-	local an = string.lower(a.name)
-	local bn = string.lower(b.name)
-	local ap, ad = string.match(an, "^(.-)(%d+)$")
-	local bp, bd = string.match(bn, "^(.-)(%d+)$")
-	if an == bn then
-		if a.ordinal == b.ordinal then
-			return a.status == "removed" and b.status ~= "removed"
-		end
+	if a.stem ~= b.stem then
+		return a.stem < b.stem
+	elseif a.number ~= b.number then
+		return a.number < b.number
+	elseif a.lowerName ~= b.lowerName then
+		return a.lowerName < b.lowerName
+	elseif a.ordinal ~= b.ordinal then
 		return a.ordinal < b.ordinal
-	elseif ap and bp and ap == bp then
-		return tonumber(ad) < tonumber(bd)
 	end
-	return an < bn
+	return a.status == "removed" and b.status ~= "removed"
 end
 
 local function newReviewNode(name, className, instance, ordinal)
+	local lowerName = string.lower(name)
+	local stem, digits = string.match(lowerName, "^(.-)(%d+)$")
 	return {
+		lowerName = lowerName,
+		stem = stem or lowerName,
+		number = tonumber(digits) or -1,
 		name = name,
 		displayName = name,
 		ordinal = ordinal or 1,
