@@ -7,8 +7,12 @@ local function find(name)
 	for _, group in groups do if group.name == name then return group end end
 end
 local physics = {
-	GetCollisionGroups = function() return table.clone(groups) end,
-	GetRegisteredCollisionGroups = function() return table.clone(groups) end,
+	GetCollisionGroups = function() error("Studio prints a warning for this") end,
+	GetRegisteredCollisionGroups = function()
+		local copies = {}
+		for _, group in groups do table.insert(copies, { name = group.name, mask = group.mask }) end
+		return copies
+	end,
 	IsCollisionGroupRegistered = function(_, name) return find(name) ~= nil end,
 	UnregisterCollisionGroup = function(_, name)
 		assert(name ~= "Default")
@@ -44,8 +48,20 @@ local physics = {
 		writes += 1
 	end,
 }
+local coreGui = {}
+local function newInstance(className)
+	if className == "WorldModel" then return {} end
+	return setmetatable({}, { __index = function(part, name)
+		assert(name == "CollisionGroupId")
+		local world = part.Parent
+		return if world.Parent == coreGui and world.UseWorkspaceCollisionGroups then find(part.CollisionGroup).id else 0
+	end })
+end
 local module = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeCollisionGroups.module.luau"), {
-	environment = { game = { GetService = function(_, name) assert(name == "PhysicsService") return physics end } },
+	environment = {
+		game = { GetService = function(_, name) return assert(({ PhysicsService = physics, CoreGui = coreGui })[name]) end },
+		Instance = { new = newInstance },
+	},
 })()
 -- Exact CollisionGroupData bytes from the user's original RBXL.
 local original = "\x01\x05\x00\x04\xfb\xff\xff\xff\x07\x44\x65\x66\x61\x75\x6c\x74\x01\x04\xfb\xff\xff\xff\x10\x53\x74\x75\x64\x69\x6f\x53\x65\x6c\x65\x63\x74\x61\x62\x6c\x65\x02\x04\xfc\xff\xff\xff\x19\x50\x6c\x75\x67\x69\x6e\x5f\x55\x6e\x73\x65\x6c\x65\x63\x74\x61\x62\x6c\x65\x5f\x47\x72\x6f\x75\x70\x03\x04\xe7\xff\xff\xff\x03\x43\x61\x72\x04\x04\xe7\xff\xff\xff\x09\x43\x68\x61\x72\x61\x63\x74\x65\x72"

@@ -3739,6 +3739,57 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     Ok(())
 }
 
+/// A store goes whole, with the names of all its scripts.
+#[test]
+fn a_push_of_one_renamed_script_takes_the_others_of_its_store_along() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let store = root.join("instances/ReplicatedStorage.renium");
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let file = |name: &str| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau"));
+    for name in ["One", "Two"] {
+        (document.instances).push(settings_instance(name, name, "ModuleScript", Some(0)));
+        let text = format!("return '{name}'");
+        crate::system::files::atomic_write_file(&root.join(file(name)), text.as_bytes())?;
+    }
+    document.write_file(&store)?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    for name in ["One", "Two"] {
+        let to = file(&format!("{name}2"));
+        fs::rename(root.join(file(name)), root.join(to))?;
+    }
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, _| {
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    let paths = ["One", "One2"].map(file);
+    coordinator.push_editor_changes(context, &setup.key, bridge, &paths, None)?;
+    let record = load_record(context, &setup.key)?.unwrap();
+    let last = record.baseline.unwrap();
+    assert_eq!(
+        ["One", "One2", "Two", "Two2"].map(|name| last.holds(&file(name))),
+        [false, true, false, true]
+    );
+    Ok(())
+}
+
 #[test]
 fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
     use crate::tests::support::settings_instance;
