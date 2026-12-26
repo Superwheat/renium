@@ -1,6 +1,8 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
+use ahash::{AHashMap, RandomState};
+use serde_json::{Map, Value, json};
 
 use crate::settings::bytecode::{
     SettingsBytecode, reference_leads_out_of, visit_reference_objects_mut,
@@ -21,6 +23,97 @@ pub(crate) fn settings_instance_path(document: &SettingsBytecode, index: usize) 
     }
     parts.reverse();
     parts.join("/")
+}
+
+/// How the instances of a document are named to a person: each of several
+/// siblings of one name with its number, `Part[2]`.
+#[derive(Default)]
+pub(crate) struct InstanceNames {
+    /// The number of each instance among its siblings of the same name, 0
+    /// where it is the only one.
+    numbers: OnceCell<Vec<usize>>,
+    /// The row of each instance by the hash of its id, in order.
+    rows: OnceCell<Vec<(u64, usize)>>,
+    hasher: RandomState,
+}
+
+impl InstanceNames {
+    fn numbers(&self, document: &SettingsBytecode) -> &[usize] {
+        self.numbers.get_or_init(|| {
+            let mut numbers = vec![0; document.instances.len()];
+            let mut named = AHashMap::with_capacity(numbers.len());
+            for (row, instance) in document.instances.iter().enumerate() {
+                let (first, count) = named
+                    .entry((instance.parent_index, instance.name.as_str()))
+                    .or_insert((row, 0));
+                *count += 1;
+                if *count > 1 {
+                    numbers[*first] = 1;
+                    numbers[row] = *count;
+                }
+            }
+            numbers
+        })
+    }
+
+    /// The names down to an instance.
+    pub(crate) fn names(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
+        let numbers = self.numbers(document);
+        let above = std::iter::successors(Some(index), |row| document.instances[*row].parent_index);
+        let named = |row: usize| {
+            let name = &document.instances[row].name;
+            match numbers[row] {
+                0 => name.clone(),
+                number => format!("{name}[{number}]"),
+            }
+        };
+        let mut names = (above.take(numbers.len()).map(named)).collect::<Vec<_>>();
+        names.reverse();
+        names
+    }
+
+    pub(crate) fn path(&self, document: &SettingsBytecode, index: usize) -> String {
+        self.names(document, index).join("/")
+    }
+
+    /// The path of an instance's parent.
+    pub(crate) fn parent(&self, document: &SettingsBytecode, index: usize) -> Option<Value> {
+        let parent = document.instances[index].parent_index?;
+        Some(json!(self.path(document, parent)))
+    }
+
+    pub(crate) fn row(&self, document: &SettingsBytecode, id: &str) -> Option<usize> {
+        let hash = |id: &str| self.hasher.hash_one(id);
+        let rows = self.rows.get_or_init(|| {
+            let ids = document.instances.iter().map(|row| hash(&row.settings_id));
+            let mut rows = ids.zip(0..).collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        });
+        let wanted = hash(id);
+        let alike = &rows[rows.partition_point(|(hash, _)| *hash < wanted)..];
+        let mut alike = alike.iter().take_while(|(hash, _)| *hash == wanted);
+        let found = alike.find(|(_, row)| document.instances[*row].settings_id == id);
+        found.map(|(_, row)| *row)
+    }
+
+    /// Gives a reference that has the id of its target alone the target's
+    /// `path` too. `row` finds an instance of the document by its id.
+    pub(crate) fn place(
+        &self,
+        document: &SettingsBytecode,
+        value: Option<&mut Value>,
+        row: impl Fn(&str) -> Option<usize>,
+    ) {
+        if let Some(Value::Object(reference)) = value
+            && reference.get("_type").is_some_and(|kind| kind == "Ref")
+            && !reference.contains_key("pathSegments")
+            && let Some(row) = (reference.get("settingsId").and_then(Value::as_str)).and_then(row)
+        {
+            let path = self.names(document, row).join(".");
+            reference.insert("path".into(), Value::String(path));
+        }
+    }
 }
 
 pub(crate) fn stabilize_record_references(

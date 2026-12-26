@@ -13,7 +13,6 @@
 
 use super::*;
 use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
-use crate::bytecode::explorer::compact_path_string;
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
 use crate::project::version_control::restore_removed_instances;
 use crate::settings::bytecode::blocks::same_structure_frame;
@@ -120,6 +119,7 @@ struct LostTargets {
     base: Arc<SettingsBytecode>,
     merged: Arc<SettingsBytecode>,
     paths: HashMap<usize, EditorInstancePath>,
+    names: InstanceNames,
     by_id: HashMap<String, usize>,
     by_exact_path: HashMap<String, usize>,
     by_segments: HashMap<String, usize>,
@@ -184,6 +184,7 @@ impl LostTargets {
                 base,
                 merged,
                 paths,
+                names: InstanceNames::default(),
                 by_id,
                 by_exact_path,
                 by_segments,
@@ -249,13 +250,7 @@ impl LostTargets {
     }
 
     fn label(&self, index: usize) -> String {
-        self.paths.get(&index).map_or_else(
-            || self.base.instances[index].name.clone(),
-            |path| {
-                compact_path_string(&path.path_segments, Some(&path.path_ordinals))
-                    .unwrap_or_else(|| path.path_segments.join("."))
-            },
-        )
+        self.names.names(&self.base, index).join(".")
     }
 }
 
@@ -625,11 +620,10 @@ struct Settlement {
 fn reference_conflict(
     reference: &BrokenReference,
     targets: &LostTargets,
-    holders: &BTreeMap<PathBuf, SettingsBytecode>,
+    (holders, names): (&SettingsBytecode, &InstanceNames),
     held: [bool; 2],
 ) -> Conflict {
-    let holder_document = &holders[&reference.store];
-    let holder = &holder_document.instances[reference.instance];
+    let at = names.path(holders, reference.instance);
     let target_id = &targets.base.instances[reference.target].settings_id;
     let label = targets.label(reference.target);
     let [on_editor, on_studio] = held;
@@ -650,17 +644,14 @@ fn reference_conflict(
         format!(
             "{}: {}: {} refers to {label} (id={target_id}), which {} removed; deciding studio {}; deciding editor {}",
             conflict_path(&reference.store),
-            holder.name,
+            at,
             reference.field,
             if on_studio { "the files" } else { "Studio" },
             effect(on_studio),
             effect(on_editor)
         ),
     )
-    .instance(
-        &holder.settings_id,
-        settings_instance_path(holder_document, reference.instance),
-    )
+    .instance(&holders.instances[reference.instance].settings_id, at)
     .field(&reference.field)
     .values(
         Some(&json!(label)),
@@ -684,6 +675,7 @@ fn decide(
     let mut editor = Side::new(sides.editor);
     let mut studio = Side::new(sides.studio);
     let mut settlement = Settlement::default();
+    let mut names = HashMap::<PathBuf, InstanceNames>::new();
     for reference in broken {
         let targets = &lost[&reference.service];
         let valid_on = |side: &mut Side<'_>| -> Result<bool> {
@@ -699,6 +691,8 @@ fn decide(
             editor.has_target(targets, &reference.service, reference.target)?,
             studio.has_target(targets, &reference.service, reference.target)?,
         ];
+        let names = names.entry(reference.store.clone()).or_default();
+        let holders = (&holders[&reference.store], &*names);
         let mut conflict = reference_conflict(&reference, targets, holders, held);
         let Some(side) = conflicts.consult(&mut conflict, reference.follows) else {
             conflicts.record(conflict);

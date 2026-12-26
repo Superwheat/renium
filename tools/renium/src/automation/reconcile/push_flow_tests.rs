@@ -3923,7 +3923,7 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             studio: another_class,
             deletes: &[],
             conflict: Some(
-                "has different classes for ReplicatedStorage.Kept: Studio has \"Model\", the files have \"Folder\"",
+                "has different classes for ReplicatedStorage/Kept: Studio has \"Model\", the files have \"Folder\"",
             ),
             ..first
         },

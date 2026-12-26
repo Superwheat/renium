@@ -1020,7 +1020,7 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
     let mut studio = files.clone();
     studio.instances[0].attributes = marker;
     (studio.instances[0].attributes).insert("Own".into(), json!(1));
-    let listed = instance_differences(&files, 0, &studio, 0);
+    let listed = instance_differences((&files, 0), (&studio, 0), &Default::default());
     let listed = listed.iter().map(|difference| difference.field.as_str());
     assert_eq!(listed.collect::<Vec<_>>(), ["Own"]);
 }
@@ -1373,7 +1373,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (names, value, conflicts, changes) = merge(ConflictPreference::Editor);
@@ -1393,7 +1393,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     assert_eq!(
         changes.preferred.as_deref(),
         Some(
-            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
+            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
         )
     );
     assert_eq!(names, ["Workspace"]);
@@ -1558,7 +1558,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (targets, value, conflicts) = merge(ConflictPreference::Editor);

@@ -42,7 +42,9 @@ use crate::settings::{
         stabilize_settings_reference_ids, take_settings_ids,
     },
 };
-use crate::snapshot::refs::{remap_record_reference_ids, stabilize_record_references};
+use crate::snapshot::refs::{
+    InstanceNames, remap_record_reference_ids, stabilize_record_references,
+};
 use crate::system::LockRecover;
 
 const UNIFIED_LIGHTING_MARKER: &str = "RBX_LightingTechnologyUnifiedMigration";
@@ -1040,31 +1042,12 @@ fn location_text(value: &Value) -> Option<(String, String)> {
     Some((class, path))
 }
 
-/// The number of each instance among its siblings of the same name, 0 where it
-/// has none.
-fn sibling_ordinals(document: &SettingsBytecode) -> Vec<usize> {
-    let mut counts = AHashMap::new();
-    let mut ordinals = Vec::with_capacity(document.instances.len());
-    for row in &document.instances {
-        let count = counts.entry((row.parent_index, &row.name)).or_insert(0);
-        *count += 1;
-        ordinals.push(*count);
-    }
-    for (row, ordinal) in document.instances.iter().zip(&mut ordinals) {
-        if counts[&(row.parent_index, &row.name)] == 1 {
-            *ordinal = 0;
-        }
-    }
-    ordinals
-}
-
 /// One place of a comparison, whose instances an answer names.
 pub(super) struct Named<'a> {
     document: &'a SettingsBytecode,
     /// The row of the place each row is, where the document lacks some.
     origin: &'a [usize],
-    ordinals: std::cell::OnceCell<Vec<usize>>,
-    rows: std::cell::OnceCell<AHashMap<&'a str, usize>>,
+    names: InstanceNames,
 }
 
 impl<'a> Named<'a> {
@@ -1072,29 +1055,14 @@ impl<'a> Named<'a> {
         Self {
             document,
             origin: &[],
-            ordinals: Default::default(),
-            rows: Default::default(),
+            names: InstanceNames::default(),
         }
     }
 
     /// The names down to an instance, each with its number among siblings of
     /// the same name as `--path` takes it: `Part[2]`.
     pub(super) fn path(&self, index: usize) -> Vec<String> {
-        let ordinals = self
-            .ordinals
-            .get_or_init(|| sibling_ordinals(self.document));
-        let mut path = Vec::new();
-        let mut current = Some(index);
-        while let Some(index) = current {
-            let instance = &self.document.instances[index];
-            path.push(match ordinals[index] {
-                0 => instance.name.clone(),
-                ordinal => format!("{}[{ordinal}]", instance.name),
-            });
-            current = instance.parent_index;
-        }
-        path.reverse();
-        path
+        self.names.names(self.document, index)
     }
 
     fn location(&self, index: usize) -> Value {
@@ -1124,13 +1092,9 @@ impl<'a> Named<'a> {
         if value["_type"] != "Ref" {
             return;
         }
-        let rows = self.rows.get_or_init(|| {
-            (self.document.instances.iter().enumerate())
-                .map(|(row, instance)| (instance.settings_id.as_str(), row))
-                .collect()
-        });
-        if let Some(row) = value["settingsId"].as_str().and_then(|id| rows.get(id)) {
-            *value = json!(self.path(*row).join("."));
+        let id = value["settingsId"].as_str();
+        if let Some(row) = id.and_then(|id| self.names.row(self.document, id)) {
+            *value = json!(self.path(row).join("."));
         }
     }
 }

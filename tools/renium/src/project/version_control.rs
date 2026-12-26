@@ -39,7 +39,7 @@ use crate::settings::equivalence::{
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::{
-    remap_store_reference_ids, settings_instance_path, stabilize_record_references, store_service,
+    InstanceNames, remap_store_reference_ids, stabilize_record_references, store_service,
 };
 use crate::system::files::{
     fnv1a_hex, resolve_link_project_root, strip_extended_prefix, write_bytes_if_changed,
@@ -1129,17 +1129,16 @@ pub(crate) struct VcConflictValues {
     pub(crate) theirs: Option<Value>,
 }
 
-/// One conflict of a store merge. `path` and `detail` are the text
-/// `vc-merge` prints; the other fields say what it is about.
+/// One conflict of a store merge.
 #[derive(Clone)]
 pub(crate) struct VcMergeConflict {
-    pub(crate) path: String,
+    /// What happened, where the values do not say it.
     pub(crate) detail: String,
     pub(crate) kind: VcConflictKind,
     /// The instance's id, as the merge uses it.
     pub(crate) settings_id: String,
-    /// The instance's path on a side that has it.
-    pub(crate) instance_path: String,
+    /// The row each side holds the instance in, ours first.
+    pub(crate) rows: [Option<usize>; 2],
     /// The property, attribute or referring field.
     pub(crate) field: Option<String>,
     pub(crate) values: Option<VcConflictValues>,
@@ -1157,6 +1156,27 @@ pub(crate) struct VcMergeConflict {
     pub(crate) effects: Option<[String; 2]>,
 }
 
+impl VcMergeConflict {
+    /// The text `vc-merge` prints.
+    pub(crate) fn words(&self) -> String {
+        let (field, Some(values)) = (self.field.as_deref().unwrap_or_default(), &self.values)
+        else {
+            return self.detail.clone();
+        };
+        let label = match self.kind {
+            VcConflictKind::Property => "property",
+            VcConflictKind::Attribute => "attribute",
+            _ => return self.detail.clone(),
+        };
+        format!(
+            "{label} {field}: ours={} theirs={} (base={})",
+            vc_render_short(values.ours.as_ref()),
+            vc_render_short(values.theirs.as_ref()),
+            vc_render_short(values.base.as_ref())
+        )
+    }
+}
+
 /// Settles the conflicts of a store merge as the merge meets them.
 pub(crate) trait VcResolve {
     /// The side a conflict takes (`true` ours), or `None` to leave it open.
@@ -1167,17 +1187,21 @@ pub(crate) trait VcResolve {
     fn restored(&mut self, _settings_id: &str, _by: &VcMergeConflict) {}
 }
 
-/// The two sides a merge takes records from, ours first.
+/// The two sides a merge takes records from, ours first, and their base.
 struct MergeSides<'a> {
-    documents: [&'a SettingsBytecode; 2],
-    ids: [HashMap<&'a str, usize>; 2],
+    documents: [&'a SettingsBytecode; 3],
+    ids: [HashMap<&'a str, usize>; 3],
+    names: [InstanceNames; 3],
 }
 
+const BASE: usize = 2;
+
 impl<'a> MergeSides<'a> {
-    fn new(documents: [&'a SettingsBytecode; 2]) -> Self {
+    fn new(documents: [&'a SettingsBytecode; 3]) -> Self {
         Self {
             ids: documents.map(settings_ids_by_index),
             documents,
+            names: Default::default(),
         }
     }
 
@@ -1201,23 +1225,32 @@ impl<'a> MergeSides<'a> {
 
     /// Where a side holds an instance.
     fn path_on(&self, ours: bool, id: &str) -> Option<String> {
-        self.index(ours, id)
-            .map(|index| settings_instance_path(self.document(ours), index))
+        let names = &self.names[usize::from(!ours)];
+        (self.index(ours, id)).map(|index| names.path(self.document(ours), index))
+    }
+
+    /// Where a side holds an instance's parent.
+    fn parent_path(&self, ours: bool, index: usize) -> Option<Value> {
+        self.names[usize::from(!ours)].parent(self.document(ours), index)
+    }
+
+    fn base_parent_path(&self, index: usize) -> Option<Value> {
+        self.names[BASE].parent(self.documents[BASE], index)
+    }
+
+    /// Gives a reference of a document the path of its target there.
+    fn place_in(&self, side: usize, value: Option<&mut Value>) {
+        let ids = &self.ids[side];
+        self.names[side].place(self.documents[side], value, |id| ids.get(id).copied());
+    }
+
+    fn rows(&self, id: &str) -> [Option<usize>; 2] {
+        [true, false].map(|ours| self.index(ours, id))
     }
 
     /// Where the first side that has an instance holds it.
-    fn instance_path(&self, id: &str, name: &str) -> String {
-        self.path_on(true, id)
-            .or_else(|| self.path_on(false, id))
-            .unwrap_or_else(|| name.to_string())
-    }
-
-    /// Where an instance stands under a parent, on the first side that has
-    /// the parent.
-    fn child_path(&self, parent: &str, name: &str) -> String {
-        self.path_on(true, parent)
-            .or_else(|| self.path_on(false, parent))
-            .map_or_else(|| name.to_string(), |parent| format!("{parent}/{name}"))
+    fn place(&self, id: &str) -> String {
+        (self.path_on(true, id).or_else(|| self.path_on(false, id))).unwrap_or_default()
     }
 
     /// Where each side holds an instance.
@@ -1293,17 +1326,22 @@ fn vc_render_short(value: Option<&Value>) -> String {
 
 struct VcMergeContext<'a> {
     resolver: &'a mut dyn VcResolve,
-    document: &'a SettingsBytecode,
+    sides: &'a MergeSides<'a>,
     index: usize,
     service: &'a str,
     conflicts: &'a mut Vec<VcMergeConflict>,
 }
 
-impl VcMergeContext<'_> {
+impl<'a> VcMergeContext<'a> {
+    /// Our record of the instance.
+    fn instance(&self) -> &'a SettingsBytecodeInstance {
+        &self.sides.document(true).instances[self.index]
+    }
+
     fn property_is_engine_state(&self, name: &str, value: &Value) -> bool {
         crate::settings::equivalence::reconciliation_property_is_engine_state(
             rbx_reflection_database::get().ok(),
-            &self.document.instances[self.index].class_name,
+            &self.instance().class_name,
             name,
             value,
         )
@@ -1316,13 +1354,12 @@ impl VcMergeContext<'_> {
         values: VcConflictValues,
         detail: String,
     ) -> VcMergeConflict {
-        let path = settings_instance_path(self.document, self.index);
+        let settings_id = self.instance().settings_id.clone();
         VcMergeConflict {
-            instance_path: path.clone(),
-            path,
+            rows: self.sides.rows(&settings_id),
             detail,
             kind,
-            settings_id: self.document.instances[self.index].settings_id.clone(),
+            settings_id,
             field: field.map(str::to_string),
             values: Some(values),
             follows: None,
@@ -1371,7 +1408,7 @@ impl VcMergeContext<'_> {
         theirs: &Map<String, Value>,
         label: &str,
     ) -> Map<String, Value> {
-        let (document, nothing) = (self.document, Map::new());
+        let (class_name, nothing) = (&self.instance().class_name, Map::new());
         let (known, base) = (base.is_some(), base.unwrap_or(&nothing));
         if ours == theirs || theirs == base {
             return ours.clone();
@@ -1396,7 +1433,7 @@ impl VcMergeContext<'_> {
                 label == "property"
                     && reconciliation_store_property_values_equal(
                         Some(self.service),
-                        &document.instances[self.index].class_name,
+                        class_name,
                         key,
                         one,
                         other,
@@ -1428,22 +1465,19 @@ impl VcMergeContext<'_> {
                         let database = rbx_reflection_database::get().ok();
                         crate::settings::equivalence::reflection_default_settings_value(
                             database.filter(|_| label == "property")?,
-                            &document.instances[self.index].class_name,
+                            class_name,
                             key,
                         )
                     };
                     value.cloned().or_else(default)
                 };
-                let base = known.then(|| held(b)).flatten();
-                let (ours, theirs) = (held(o), held(t));
-                let words = format!(
-                    "{label} {key}: ours={} theirs={} (base={})",
-                    vc_render_short(ours.as_ref()),
-                    vc_render_short(theirs.as_ref()),
-                    vc_render_short(base.as_ref())
-                );
+                let mut values = [held(o), held(t), known.then(|| held(b)).flatten()];
+                for (side, value) in values.iter_mut().enumerate() {
+                    self.sides.place_in(side, value.as_mut());
+                }
+                let [ours, theirs, base] = values;
                 let values = VcConflictValues { base, ours, theirs };
-                let conflict = self.conflict(kind, Some(key), values, words);
+                let conflict = self.conflict(kind, Some(key), values, String::new());
                 match self.settle(conflict) {
                     Some(false) => t.cloned(),
                     _ => o.cloned(),
@@ -1798,18 +1832,20 @@ fn orphan_conflict(
         sides.index(ours, &record.settings_id),
     ) {
         (Some(parent), _) => format!("keeps it, bringing {parent} back if removed"),
-        (None, Some(own)) => match parent_path(sides.document(ours), own) {
+        (None, Some(own)) => match sides.parent_path(ours, own) {
             Some(Value::String(path)) => format!("puts it under {path}"),
             _ => "keeps it where that side holds it".to_string(),
         },
         (None, None) => "removes it".to_string(),
     };
     VcMergeConflict {
-        path: record.name.clone(),
-        detail: format!("added under a parent (id={parent}) deleted on the other side"),
+        detail: format!(
+            "added under {}, deleted on the other side",
+            sides.place(parent)
+        ),
         kind: VcConflictKind::Orphan,
         settings_id: record.settings_id.clone(),
-        instance_path: sides.child_path(parent, &record.name),
+        rows: sides.rows(&record.settings_id),
         field: None,
         values: Some(sides.paths(parent)),
         follows: removals.get(parent).and_then(|removal| removal.side),
@@ -1852,17 +1888,14 @@ fn orphan_side(
 /// The conflict of an instance one side changed and the other removed.
 /// Its values are the fields the changing side changed since the base.
 fn removal_conflict(
-    base: (&SettingsBytecode, usize),
-    edited: (&SettingsBytecode, usize),
     sides: &MergeSides<'_>,
-    ours_edited: bool,
+    base_index: usize,
+    edited: (bool, usize),
     source_changed: bool,
 ) -> VcMergeConflict {
-    let (base_document, base_index) = base;
-    let (document, index) = edited;
-    let (before, after) = changed_fields(base, edited, source_changed);
-    let path = settings_instance_path(document, index);
-    let id = &base_document.instances[base_index].settings_id;
+    let ours_edited = edited.0;
+    let (before, after) = changed_fields(sides, base_index, edited, source_changed);
+    let id = &sides.documents[BASE].instances[base_index].settings_id;
     let keep = match sides
         .parent_of(ours_edited, id)
         .filter(|parent| sides.index(!ours_edited, parent).is_none())
@@ -1873,8 +1906,7 @@ fn removal_conflict(
     };
     let remove = "removes it unless another decision brings it back".to_string();
     VcMergeConflict {
-        instance_path: path.clone(),
-        path,
+        rows: sides.rows(id),
         detail: if ours_edited {
             "modified here but deleted on the other side"
         } else {
@@ -1905,15 +1937,14 @@ fn removal_conflict(
 /// property, `@` and each attribute, and `Source` when only its script
 /// text changed.
 fn changed_fields(
-    base: (&SettingsBytecode, usize),
-    edited: (&SettingsBytecode, usize),
+    sides: &MergeSides<'_>,
+    base_index: usize,
+    (ours, index): (bool, usize),
     source_changed: bool,
 ) -> (Value, Value) {
-    let (base_document, base_index) = base;
-    let (document, index) = edited;
     let (old, new) = (
-        &base_document.instances[base_index],
-        &document.instances[index],
+        &sides.documents[BASE].instances[base_index],
+        &sides.document(ours).instances[index],
     );
     let mut before = Map::new();
     let mut after = Map::new();
@@ -1933,11 +1964,14 @@ fn changed_fields(
         Some(&json!(old.class_name)),
         Some(&json!(new.class_name)),
     );
-    compare(
-        "Parent".into(),
-        parent_path(base_document, base_index).as_ref(),
-        parent_path(document, index).as_ref(),
-    );
+    let parent = settings_parent_id(sides.document(ours), index);
+    if parent != settings_parent_id(sides.documents[BASE], base_index) {
+        compare(
+            "Parent".into(),
+            sides.base_parent_path(base_index).as_ref(),
+            sides.parent_path(ours, index).as_ref(),
+        );
+    }
     for (prefix, left, right) in [
         ("", &old.properties, &new.properties),
         ("@", &old.attributes, &new.attributes),
@@ -1983,18 +2017,16 @@ fn cycle_conflict(
     let parent_on = |ours: bool| {
         sides
             .index(ours, &record.settings_id)
-            .and_then(|index| sides.document(ours).instances[index].parent_index)
-            .map(|parent| json!(settings_instance_path(sides.document(ours), parent)))
+            .and_then(|index| sides.parent_path(ours, index))
     };
     VcMergeConflict {
-        path: names.first().copied().unwrap_or_default().to_string(),
         detail: format!(
             "Parent: combined moves create a cycle among {}",
             names.join(", ")
         ),
         kind: VcConflictKind::Cycle,
         settings_id: record.settings_id.clone(),
-        instance_path: sides.instance_path(&record.settings_id, &record.name),
+        rows: sides.rows(&record.settings_id),
         field: None,
         values: Some(VcConflictValues {
             base: None,
@@ -2065,19 +2097,20 @@ fn valid_references(side: &SettingsBytecode, service: &str, valid: &mut HashSet<
 
 /// The conflict of a reference to an instance the other side removed.
 fn reference_conflict(
-    referring: (&str, &str),
+    referring: &str,
     field: &str,
     target: &str,
     sides: &MergeSides<'_>,
     follows: Option<bool>,
 ) -> VcMergeConflict {
-    let (referring, name) = referring;
     VcMergeConflict {
-        path: name.to_string(),
-        detail: format!("{field}: refers to an instance (id={target}) removed on the other side"),
+        detail: format!(
+            "{field}: refers to {}, removed on the other side",
+            sides.place(target)
+        ),
         kind: VcConflictKind::Reference,
         settings_id: referring.to_string(),
-        instance_path: sides.instance_path(referring, name),
+        rows: sides.rows(referring),
         field: Some(field.to_string()),
         values: Some(sides.paths(target)),
         follows,
@@ -2106,12 +2139,8 @@ struct ReferenceSettlement<'a> {
 
 impl ReferenceSettlement<'_> {
     /// The side a reference's conflict takes, asked once per reference.
-    fn side(&mut self, referring: (&str, &str), field: &str, target: &str) -> Option<bool> {
-        let key = (
-            referring.0.to_string(),
-            field.to_string(),
-            target.to_string(),
-        );
+    fn side(&mut self, referring: &str, field: &str, target: &str) -> Option<bool> {
+        let key = (referring.to_string(), field.to_string(), target.to_string());
         if let Some(side) = self.decided.get(&key) {
             return *side;
         }
@@ -2120,7 +2149,7 @@ impl ReferenceSettlement<'_> {
             field,
             target,
             self.sides,
-            self.placement.follows.get(referring.0).copied(),
+            self.placement.follows.get(referring).copied(),
         );
         let side = self.resolver.resolve(&conflict);
         self.decided.insert(key, side);
@@ -2177,7 +2206,7 @@ fn settle_references_to_removed_instances(
                     {
                         return;
                     }
-                    let referring = (record.settings_id.as_str(), record.name.as_str());
+                    let referring = record.settings_id.as_str();
                     if let Some(side) = settlement.side(referring, field, target)
                         && let Some(index) = sides.index(side, target)
                         && present.insert(target.to_string())
@@ -2212,7 +2241,6 @@ fn settle_references_to_removed_instances(
     };
     for record in merged.iter_mut() {
         let referring = record.settings_id.clone();
-        let name = record.name.clone();
         for (field, value) in record
             .properties
             .iter_mut()
@@ -2229,7 +2257,7 @@ fn settle_references_to_removed_instances(
                 {
                     return;
                 }
-                match settlement.side((&referring, &name), field, &target) {
+                match settlement.side(&referring, field, &target) {
                     Some(side) if sides.index(side, &target).is_none() => {
                         for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
                             object.remove(selector);
@@ -2237,7 +2265,7 @@ fn settle_references_to_removed_instances(
                     }
                     Some(_) => {}
                     None => conflicts.push(reference_conflict(
-                        (&referring, &name),
+                        &referring,
                         field,
                         &target,
                         sides,
@@ -2283,7 +2311,7 @@ pub(crate) fn restore_removed_instances(
             records.push(merged_instance_from(source, index));
         }
     }
-    let sides = MergeSides::new([source, source]);
+    let sides = MergeSides::new([source; 3]);
     reattach_orphans(&mut records, &sides, &mut Placement::default(), |_| {
         Some((true, None))
     });
@@ -2533,12 +2561,12 @@ fn merge_prepared_settings_documents(
     let ours = &ours;
     let theirs = &theirs;
     let mut conflicts: Vec<VcMergeConflict> = Vec::new();
-    let base_ids = settings_ids_by_index(base);
 
     let mut merged: Vec<VcMergedInstance> = Vec::new();
     let mut merged_ids: HashSet<&str> = HashSet::new();
     let mut removals = Removals::new();
-    let sides = MergeSides::new([ours, theirs]);
+    let sides = MergeSides::new([ours, theirs, base]);
+    let base_ids = &sides.ids[BASE];
 
     for (ours_index, instance) in ours.instances.iter().enumerate() {
         let id = &instance.settings_id;
@@ -2551,7 +2579,7 @@ fn merge_prepared_settings_documents(
                 let theirs_inst = &theirs.instances[theirs_index];
                 let mut merge_context = VcMergeContext {
                     resolver: &mut *resolver,
-                    document: ours,
+                    sides: &sides,
                     index: ours_index,
                     service: &service,
                     conflicts: &mut conflicts,
@@ -2602,9 +2630,9 @@ fn merge_prepared_settings_documents(
                             VcConflictKind::Parent,
                             None,
                             VcConflictValues {
-                                base: base_index.and_then(|index| parent_path(base, index)),
-                                ours: parent_path(ours, ours_index),
-                                theirs: parent_path(theirs, theirs_index),
+                                base: base_index.and_then(|index| sides.base_parent_path(index)),
+                                ours: sides.parent_path(true, ours_index),
+                                theirs: sides.parent_path(false, theirs_index),
                             },
                             "Parent: moved to different parents on both sides".to_string(),
                         )
@@ -2644,10 +2672,9 @@ fn merge_prepared_settings_documents(
                     continue;
                 }
                 let conflict = removal_conflict(
-                    (base, base_index),
-                    (ours, ours_index),
                     &sides,
-                    true,
+                    base_index,
+                    (true, ours_index),
                     ours_source_changes.contains(id),
                 );
                 let side = resolver.resolve(&conflict);
@@ -2685,10 +2712,9 @@ fn merge_prepared_settings_documents(
                 continue;
             }
             let conflict = removal_conflict(
-                (base, base_index),
-                (theirs, theirs_index),
                 &sides,
-                false,
+                base_index,
+                (false, theirs_index),
                 theirs_source_changes.contains(id),
             );
             let side = resolver.resolve(&conflict);
@@ -2790,13 +2816,6 @@ fn merge_prepared_settings_documents(
                 .then(|| orphan_conflict(record, &sides, &removals))
         }),
     )
-}
-
-/// Where a document holds an instance's parent.
-fn parent_path(document: &SettingsBytecode, index: usize) -> Option<Value> {
-    document.instances[index]
-        .parent_index
-        .map(|parent| json!(settings_instance_path(document, parent)))
 }
 
 fn stabilize_settings_document_references(document: &mut SettingsBytecode) {

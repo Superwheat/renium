@@ -788,6 +788,7 @@ pub(crate) fn align_first_pairing(
 ) -> FirstPairingAlignment {
     let shown = conflict_path(path);
     let mut alignment = FirstPairingAlignment::default();
+    let names = <[InstanceNames; 2]>::default();
     drop_joints_studio_migrated(editor, studio);
     align_settings_ids_to_reference(editor, studio);
     let mut structural_interner = PathInterner::new();
@@ -849,7 +850,7 @@ pub(crate) fn align_first_pairing(
             && editor.instances[editor_index].class_name
                 != studio.instances[studio_index].class_name
         {
-            let at = render_pairing_key(&pairing_interner, *key);
+            let at = names[0].path(editor, editor_index);
             let [files, live] = [
                 &editor.instances[editor_index],
                 &studio.instances[studio_index],
@@ -892,7 +893,7 @@ pub(crate) fn align_first_pairing(
                 .get(&instance.settings_id)
                 .is_some_and(|editor_key| *editor_key != key)
         {
-            let at = settings_instance_path(studio, index);
+            let at = names[1].path(studio, index);
             let service = service.as_deref().unwrap_or("SERVICE");
             conflicts.settle(
                 Conflict::new(
@@ -908,7 +909,7 @@ pub(crate) fn align_first_pairing(
                     None,
                     editor_key_by_id
                         .get(&instance.settings_id)
-                        .map(|key| json!(render_structural_key(&structural_interner, **key)))
+                        .map(|key| json!(names[0].path(editor, editor_by_key[*key])))
                         .as_ref(),
                     Some(&json!(at)),
                 )
@@ -957,7 +958,7 @@ pub(crate) fn align_first_pairing(
                 })
         };
         if duplicate_slot && !stable_pairs.contains(key) {
-            let at = render_structural_key(&structural_interner, *key);
+            let at = names[0].path(editor, *editor_index);
             conflicts.settle(
                 Conflict::new(
                     ConflictKind::Pairing,
@@ -974,6 +975,7 @@ pub(crate) fn align_first_pairing(
             path,
             (&mut *editor, *editor_index),
             (&mut *studio, studio_index),
+            &names,
             conflicts,
             &mut alignment,
         );
@@ -991,21 +993,32 @@ fn settle_first_pairing_values(
     path: &Path,
     editor: (&mut SettingsBytecode, usize),
     studio: (&mut SettingsBytecode, usize),
+    names: &[InstanceNames; 2],
     conflicts: &mut ConflictLog,
     alignment: &mut FirstPairingAlignment,
 ) {
     let (editor, editor_index) = editor;
     let (studio, studio_index) = studio;
-    let at = settings_instance_path(editor, editor_index);
+    let at = names[0].path(editor, editor_index);
     let id = editor.instances[editor_index].settings_id.clone();
-    let differences = instance_differences(editor, editor_index, studio, studio_index);
+    let mut differences =
+        instance_differences((editor, editor_index), (studio, studio_index), names);
+    for difference in &mut differences {
+        names[0].place(editor, difference.files.as_mut(), |id| {
+            names[0].row(editor, id)
+        });
+        names[1].place(studio, difference.studio.as_mut(), |id| {
+            names[1].row(studio, id)
+        });
+    }
+    let on_both = place_on_both(&at, Some(&names[1].path(studio, studio_index)));
     let mut records = differences
         .iter()
         .map(|difference| {
             let subject = match difference.kind {
-                ConflictKind::Property => format!("{at}: property {}", difference.field),
-                ConflictKind::Attribute => format!("{at}: attribute {}", difference.field),
-                other => format!("{at}: {}", other.name()),
+                ConflictKind::Property => format!("{on_both}: property {}", difference.field),
+                ConflictKind::Attribute => format!("{on_both}: attribute {}", difference.field),
+                other => format!("{on_both}: {}", other.name()),
             };
             let conflict = Conflict::new(
                 difference.kind,
@@ -1033,7 +1046,7 @@ fn settle_first_pairing_values(
                 ConflictKind::Pairing,
                 path,
                 format!(
-                    "{} has different values for {at}{}",
+                    "{} has different values for {on_both}{}",
                     conflict_path(path),
                     describe_unlisted_difference(editor, editor_index, studio, studio_index)
                 ),
@@ -1127,6 +1140,7 @@ pub(crate) fn protect_package_links(
     conflicts: &mut ConflictLog,
 ) {
     let shown = conflict_path(path);
+    let names = <[InstanceNames; 3]>::default();
     let mut refuse = |id: &str, at: String, detail: String| {
         conflicts.settle(
             Conflict::new(ConflictKind::Package, path, detail)
@@ -1155,11 +1169,8 @@ pub(crate) fn protect_package_links(
         .map(|(index, instance)| (instance.settings_id.clone(), index))
         .collect::<HashMap<_, _>>();
 
-    let base_path = |index: usize| {
-        base.map_or_else(String::new, |document| {
-            settings_instance_path(document, index)
-        })
-    };
+    let base_path =
+        |index: usize| base.map_or_else(String::new, |document| names[0].path(document, index));
     for (id, (base_index, base_instance)) in &base_by_id {
         // A PackageLink gone from both sides (unlinked in Studio by `upl` and
         // stripped from the files by a shared link) is agreement, not a
@@ -1202,7 +1213,7 @@ pub(crate) fn protect_package_links(
             if !base_by_id.contains_key(&id) {
                 refuse(
                     &id,
-                    settings_instance_path(editor, editor_index),
+                    names[1].path(editor, editor_index),
                     format!("{shown} cannot create a PackageLink from project files"),
                 );
             }
@@ -1218,7 +1229,7 @@ pub(crate) fn protect_package_links(
         {
             refuse(
                 &id,
-                settings_instance_path(studio, studio_index),
+                names[2].path(studio, studio_index),
                 format!(
                     "{shown} directly renames or reparents PackageLink {}",
                     studio_instance.name
@@ -1361,10 +1372,9 @@ pub(crate) struct FieldDifference {
 /// under the rules the comparison applies. A parent differs by its id and
 /// is shown by its path, as the merge that follows shows it.
 pub(crate) fn instance_differences(
-    editor: &SettingsBytecode,
-    editor_index: usize,
-    studio: &SettingsBytecode,
-    studio_index: usize,
+    (editor, editor_index): (&SettingsBytecode, usize),
+    (studio, studio_index): (&SettingsBytecode, usize),
+    names: &[InstanceNames; 2],
 ) -> Vec<FieldDifference> {
     let files = &editor.instances[editor_index];
     let live = &studio.instances[studio_index];
@@ -1400,16 +1410,11 @@ pub(crate) fn instance_differences(
         settings_parent_id(editor, editor_index),
     );
     if live_parent != files_parent {
-        let parent_path = |document: &SettingsBytecode, index: usize| {
-            document.instances[index]
-                .parent_index
-                .map(|parent| json!(settings_instance_path(document, parent)))
-        };
         push(
             ConflictKind::Parent,
             "Parent",
-            parent_path(studio, studio_index).as_ref(),
-            parent_path(editor, editor_index).as_ref(),
+            names[1].parent(studio, studio_index).as_ref(),
+            names[0].parent(editor, editor_index).as_ref(),
         );
     }
     let (live_properties, files_properties) =
@@ -1506,42 +1511,14 @@ pub(crate) fn copy_settings_instance(
 }
 
 pub(crate) fn render_structural_key(interner: &PathInterner<StructuralPart>, id: PathId) -> String {
-    render_path(interner, id, |part| {
-        if part.ordinal == 1 {
-            part.name.clone()
-        } else {
-            format!("{}[{}]", part.name, part.ordinal)
-        }
-    })
-}
-
-pub(crate) fn render_pairing_key(interner: &PathInterner<PairingPart>, id: PathId) -> String {
-    render_path(interner, id, |part| {
-        if part.ordinal == 1 {
-            part.name.clone()
-        } else {
-            format!("{}[{}]", part.name, part.ordinal)
-        }
-    })
-}
-
-pub(crate) fn render_path<P>(
-    interner: &PathInterner<P>,
-    mut id: PathId,
-    render: impl Fn(&P) -> String,
-) -> String
-where
-    P: Clone + Eq + std::hash::Hash,
-{
-    let mut parts = Vec::new();
-    loop {
-        let node = interner.node(id);
-        parts.push(render(&node.part));
-        let Some(parent) = node.parent else {
-            break;
-        };
-        id = parent;
-    }
+    let above = std::iter::successors(Some(interner.node(id)), |node| {
+        node.parent.map(|parent| interner.node(parent))
+    });
+    let named = |part: &StructuralPart| match part.ordinal {
+        1 => part.name.clone(),
+        ordinal => format!("{}[{ordinal}]", part.name),
+    };
+    let mut parts = above.map(|node| named(&node.part)).collect::<Vec<_>>();
     parts.reverse();
     parts.join(".")
 }

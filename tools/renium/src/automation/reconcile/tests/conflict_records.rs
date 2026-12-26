@@ -226,6 +226,74 @@ fn a_decision_for_values_that_changed_since_is_refused_with_what_is_open_now() {
     );
 }
 
+/// A conflict says which of the siblings of one name it is about, and where a
+/// reference leads on each side.
+#[test]
+fn a_conflict_tells_siblings_of_one_name_and_targets_apart() {
+    let part = |id: &str, name: &str, under| instance(id, name, "Part", Some(under), json!({}));
+    let item = |id: u8| {
+        let unique = json!({"_type": "UniqueId", "value": format!("{id:032x}")});
+        let properties = json!({"UniqueId": unique});
+        instance(&id.to_string(), "Item", "Part", Some(0), properties)
+    };
+    let held = |light: u8, target: &str, trunk: &str| {
+        let to = json!({"Value": {"_type": "Ref", "settingsId": target}});
+        let mut body = part("body", "Body", 3);
+        body.attributes.insert("Light".into(), json!(light));
+        document(vec![
+            root(),
+            item(1),
+            part("trunk", trunk, 1),
+            item(2),
+            body,
+            instance("near", "Near", "ObjectValue", Some(3), to),
+        ])
+    };
+    let base = held(1, "gone", "Body");
+    let (files, studio) = (held(2, "body", "Body"), held(3, "trunk", "Body"));
+    let texts = |open: &[Conflict]| {
+        let paths = open.iter().map(|one| &one.instance.as_ref().unwrap().path);
+        let texts = (paths.zip(open)).map(|(path, one)| {
+            let detail = one.detail.strip_prefix(path.as_str());
+            assert!(detail.is_some(), "{path}: {}", one.detail);
+            one.detail.clone()
+        });
+        texts.collect::<BTreeSet<_>>()
+    };
+    let open = store_merge([&base, &files, &studio], ConflictPreference::None.into()).1;
+    let open = open.unwrap();
+    assert_eq!(
+        texts(&open),
+        BTreeSet::from([
+            "Workspace/Item[2]/Body: attribute Light: Studio has 3, the files have 2, the last sync had 1".into(),
+            "Workspace/Item[2]/Near: property Value: Studio has Workspace.Item[1].Body, the files have Workspace.Item[2].Body, the last sync had an instance that is gone (id gone)".into(),
+        ])
+    );
+    // The name of the target tells nothing about what the two sides hold.
+    let named = held(3, "trunk", "Trunk");
+    let renamed = store_merge([&base, &files, &named], ConflictPreference::None.into()).1;
+    let ids = |open: &[Conflict]| open.iter().map(|one| one.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&renamed.unwrap()), ids(&open));
+
+    // Studio holds the two the other way round.
+    let mut opened = held(3, "debug:0_9", "Trunk");
+    opened.instances[2].settings_id = "debug:0_9".into();
+    opened.instances[1..].rotate_left(2);
+    for (row, parent) in [(2, 1), (3, 1), (5, 4)] {
+        opened.instances[row].parent_index = Some(parent);
+    }
+    let [files, studio] = [&files, &opened].map(store_snapshot);
+    let none: ConflictDecisions = ConflictPreference::None.into();
+    let (_, open, _) = merge_snapshots_with_changes(None, &files, &studio, none, None).unwrap();
+    assert_eq!(
+        texts(&open),
+        BTreeSet::from([
+            "Workspace/Item[2]/Body (in Studio Workspace/Item[1]/Body): attribute Light: Studio has 3, the files have 2".into(),
+            "Workspace/Item[2]/Near (in Studio Workspace/Item[1]/Near): property Value: Studio has Workspace.Item[2].Trunk, the files have Workspace.Item[2].Body".into(),
+        ])
+    );
+}
+
 #[test]
 fn a_first_sync_names_a_conflict_alike_whatever_else_is_decided() {
     let held = |id: u8, name: &str, parent| {
