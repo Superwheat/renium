@@ -5437,9 +5437,13 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
         let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                let held = input.sent()?;
                 let staged = |path: &PathBuf| {
-                    let text = fs::read_to_string(input.args.project.project_root.join(path));
-                    (path.clone(), text.ok())
+                    let text = match held.entries.get(path) {
+                        Some(SnapshotEntry::File(text)) => String::from_utf8(text.clone()).ok(),
+                        _ => None,
+                    };
+                    (path.clone(), text)
                 };
                 let paths = input.plan.changed_paths.iter();
                 let scripts = paths.filter(|path| is_source_path(path)).map(staged);

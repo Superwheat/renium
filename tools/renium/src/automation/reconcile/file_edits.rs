@@ -317,8 +317,8 @@ struct ScriptsBeside<'a> {
     studio: &'a ProjectSnapshot,
     /// What a command's edit found, where the push is of one.
     changed: Option<&'a crate::editor::types::ReplacedFiles>,
-    /// Whether the push is for a file.
-    names: &'a dyn Fn(&Path) -> bool,
+    /// Whether the push is for a script file.
+    sends: &'a dyn Fn(&Path) -> bool,
 }
 
 impl ScriptsBeside<'_> {
@@ -369,7 +369,7 @@ impl ScriptsBeside<'_> {
                     let was = was.get(id).and_then(|path| found(path));
                     !entries_equivalent(file, was.as_ref(), project.get(file))
                 }
-                (Some(file), None) => (self.names)(file),
+                (Some(file), None) => (self.sends)(file),
                 (None, _) => was.contains_key(id),
             };
             let texts = is.iter().filter_map(|(id, script)| {
@@ -480,6 +480,8 @@ pub(super) fn edits_over_studio(
     let names = named_by(context, args)?;
     let sends_parts = args.merged_from.is_none() && args.sends_parts_of_stores();
     let by_id = args.chooses_by_id();
+    let only_named =
+        args.only_named || args.merged_from.is_some() || !args.target_properties.is_empty();
     let (mut stayed, mut replaced) = (Vec::new(), Vec::new());
     for path in differences.iter().filter(|path| !is_source_path(path)) {
         let last = baseline.entries.get(path).or(aligned.entries.get(path));
@@ -513,7 +515,7 @@ pub(super) fn edits_over_studio(
             project,
             studio,
             changed: args.merged_from.as_deref(),
-            names: &names,
+            sends: &|path| !only_named || names(path),
         };
         scripts = beside.settle(&settled, [both.to_mut(), &mut baseline])?;
     }
@@ -558,8 +560,6 @@ pub(super) fn edits_over_studio(
         };
     }
     let source = Path::new(&context.source);
-    let only_named =
-        args.only_named || args.merged_from.is_some() || !args.target_properties.is_empty();
     let given = match replace {
         true => None,
         false => {
