@@ -5148,6 +5148,53 @@ from the whole documents:
     }
 }
 
+/// A push that only adds and updates sends of a store the instances Studio
+/// holds another way or not at all: none where the two hold the same, and none
+/// told where every one goes. What Studio alone has does not count.
+#[test]
+fn an_upsert_names_the_instances_studio_does_not_hold_as_the_files_do() -> Result<()> {
+    use crate::settings::bytecode::blocks::sim::in_blocks;
+    use crate::tests::support::settings_instance;
+    type Parts<'a> = &'a [(&'a str, u8, f64)];
+    let store = |ids: &str, parts: Parts| {
+        let root = settings_instance(format!("{ids}root"), "Workspace", "Workspace", None);
+        let parts = parts.iter().map(|(name, unique, transparency)| {
+            let id = format!("{ids}{unique}");
+            let mut part = settings_instance(id, *name, "Part", Some(0));
+            let unique = format!("{unique:032x}");
+            (part.properties).insert(
+                "UniqueId".into(),
+                json!({"_type": "UniqueId", "value": unique}),
+            );
+            (part.properties).insert("Transparency".into(), json!(transparency));
+            part
+        });
+        let document = SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: std::iter::once(root).chain(parts).collect(),
+        };
+        in_blocks(&document, 2)
+    };
+    let files = [("Twin", 1, 0.0), ("Twin", 2, 0.5), ("Other", 3, 0.25)];
+    let named = |ids: &[&str]| Some(ids.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let cases: [(Parts, _); 5] = [
+        (&files, named(&[])),
+        (
+            &[files[0], ("Mine", 4, 0.0), files[1], files[2]],
+            named(&[]),
+        ),
+        (&[files[1], files[2]], named(&["f1"])),
+        (&[files[1], files[0], ("Other", 3, 0.75)], named(&["f3"])),
+        (&[files[0], files[1]], named(&["f3"])),
+    ];
+    let files = store("f", &files)?;
+    for (studio, expected) in cases {
+        let apart = super::unlike_rows::ids_apart(&files, &store("s", studio)?)?;
+        assert_eq!(apart, expected, "{studio:?}");
+    }
+    Ok(())
+}
+
 /// An instance the files hold in another store than Studio does is removed
 /// from one and created in the other. Prepared from the instances that
 /// differ, with what refers to the moved one, the push says and sends what
