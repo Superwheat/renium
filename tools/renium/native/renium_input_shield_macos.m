@@ -12,7 +12,8 @@ static NSPanel *panel;
 static atomic_bool shield_active;
 static CGRect target_rect;
 static os_unfair_lock target_rect_lock = OS_UNFAIR_LOCK_INIT;
-static volatile sig_atomic_t stopping;
+static CFMachPortRef tap;
+static dispatch_source_t stops[2];
 static const int64_t event_marker = 0x52454e49554d;
 
 @interface ReniumShieldView : NSView
@@ -76,13 +77,20 @@ static CGEventRef filter_event(CGEventTapProxy proxy, CGEventType type, CGEventR
     return event;
 }
 
+// macOS can keep the filter of a process that ends while it sets it up, and then holds the user's next click for over a second.
+static void finish(void) {
+    if (tap != NULL) {
+        CGEventTapEnable(tap, false);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
+    exit(0);
+}
+
 static void update_shield(CFRunLoopTimerRef timer, void *context) {
     (void)timer;
     (void)context;
-    if (stopping || kill(parent_pid, 0) != 0) {
-        [NSApp terminate:nil];
-        return;
-    }
+    if (kill(parent_pid, 0) != 0) finish();
     CGRect bounds;
     NSRunningApplication *frontmost = NSWorkspace.sharedWorkspace.frontmostApplication;
     bool visible = frontmost.processIdentifier == target_pid && read_target_bounds(&bounds);
@@ -100,11 +108,6 @@ static void update_shield(CFRunLoopTimerRef timer, void *context) {
     [panel orderWindow:NSWindowAbove relativeTo:(NSInteger)target_window];
 }
 
-static void stop_handler(int signal_number) {
-    (void)signal_number;
-    stopping = 1;
-}
-
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc != 5) return 2;
@@ -112,8 +115,6 @@ int main(int argc, const char *argv[]) {
         target_window = (CGWindowID)strtoul(argv[2], NULL, 10);
         parent_pid = (pid_t)strtol(argv[3], NULL, 10);
         if (target_pid <= 0 || target_window == 0 || parent_pid <= 0) return 2;
-        signal(SIGTERM, stop_handler);
-        signal(SIGINT, stop_handler);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
@@ -133,7 +134,14 @@ int main(int argc, const char *argv[]) {
             CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp) |
             CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp) |
             CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-        CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, filter_event, NULL);
+        for (int i = 0; i < 2; i++) {
+            int number = i == 0 ? SIGTERM : SIGINT;
+            stops[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)number, 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(stops[i], ^{ finish(); });
+            dispatch_resume(stops[i]);
+            signal(number, SIG_IGN);
+        }
+        tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, filter_event, NULL);
         if (tap == NULL) {
             fputs("Accessibility permission is required\n", stderr);
             return 3;
@@ -146,11 +154,6 @@ int main(int argc, const char *argv[]) {
         puts("ready");
         fflush(stdout);
         [NSApp run];
-        CFRunLoopTimerInvalidate(timer);
-        CFRunLoopSourceInvalidate(source);
-        CFRelease(timer);
-        CFRelease(source);
-        CFRelease(tap);
     }
     return 0;
 }
