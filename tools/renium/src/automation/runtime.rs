@@ -6791,7 +6791,14 @@ mod tests {
         let (_, answer) = ro((&state, &bridge), &root, (None, false), None);
         assert_eq!(answer["runtimeId"], "own");
         opened(None);
-        assert!(bound().unwrap_err().starts_with("More than one Studio"));
+        let several = bound().unwrap_err();
+        assert!(
+            several.ends_with(
+                "`rbx so <file|placeId>` takes one of them for the commands that follow"
+            )
+        );
+        ro((&state, &bridge), &root, (None, false), Some("10:5"));
+        assert!(matches!(bound(), Ok(Some(_))));
         std::fs::remove_dir_all(root).unwrap();
     }
 

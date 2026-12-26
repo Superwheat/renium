@@ -25,6 +25,7 @@
 - **Moving thousands of instances whose old parents go away.** Such a push no longer stops with "Could not uniquely identify".
 - **Working right after Studio opened.** On Windows and Linux, `rbx ps` and `rbx pl` no longer fail with "0 exact service roots" or "has 0 matches" until Studio is closed, which could happen when Renium looked at a place that was still loading.
 - **Choosing one of several open places by name.** `--place game` no longer means every open place file in a folder called `game`, which ended with "More than one Studio runtime matches", and the alias of a place that is not published also finds it when its file has another name. In a project with several places, a place file that was opened for one of them names that place. `rbx sx --pid PID` needs no `--place` there.
+- **The same place open in two Studios.** Commands stay in the Studio that `rbx so` opened when somebody opens the same place in another one too. Before, every command then failed with "More than one Studio runtime matches".
 - **Tests that end themselves.** When a game ends its test with `EndTest`, `rbx play -s`, `rbx test`, and the commands after them say at once that it ended and with which value. They waited 8 to 90 seconds before and then said that no Play session was running or that it never started.
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.

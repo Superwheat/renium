@@ -87,13 +87,16 @@ fn ambiguous_studios(candidates: &[Value]) -> Failure {
                 _ => name.to_string(),
             }
         })
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    let choose = if names.windows(2).all(|pair| pair[0] == pair[1]) {
+        "`rbx so <file|placeId>` takes one of them for the commands that follow"
+    } else {
+        "Pass --place <placeId|window name> before the command (or set RENIUM_PLACE); --runtime-id does not choose"
+    };
+    let names = names.join(", ");
     Failure::new(
         "ambiguous_place",
-        format!(
-            "More than one Studio runtime matches this project: {names}. Pass --place <placeId|window name> before the command (or set RENIUM_PLACE); --runtime-id does not choose"
-        ),
+        format!("More than one Studio runtime matches this project: {names}. {choose}"),
         false,
         "studios",
     )
@@ -845,6 +848,9 @@ fn bind_with(
         {
             candidates.retain(|entry| client_matches_saved_target(bridge, entry, target, known));
         }
+        if let (Some(bridge), None) = (bridge, &requested_runtime) {
+            stay_in_opened_studio(bridge, &project_root, &mut candidates, known);
+        }
         // Older sessions may predate the persisted `rbx so` target. An OS-reported
         // absolute document path in this root still identifies its local project.
         if (candidates.len() > 1 || !names_place) && requested_runtime.is_none() {
@@ -852,9 +858,6 @@ fn bind_with(
                 prefer_project_local_file(candidates, &project_root, !names_place, |entry| {
                     client_local_file(bridge?, entry, known)
                 });
-        }
-        if let (Some(bridge), None) = (bridge, &requested_runtime) {
-            stay_in_opened_studio(bridge, &project_root, &mut candidates, known);
         }
         Ok(candidates)
     })?;
@@ -1065,6 +1068,7 @@ fn own_project_candidates(
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
         let root = canonical_path(Path::new(&context.root))
             .unwrap_or_else(|_| PathBuf::from(&context.root));
+        stay_in_opened_studio(bridge, &root, &mut candidates, known);
         if candidates.len() > 1 || context.selector.is_empty() {
             candidates = prefer_project_local_file(
                 candidates,
@@ -1073,7 +1077,6 @@ fn own_project_candidates(
                 |entry| client_local_file(bridge, entry, known),
             );
         }
-        stay_in_opened_studio(bridge, &root, &mut candidates, known);
         Ok(candidates)
     })
 }
