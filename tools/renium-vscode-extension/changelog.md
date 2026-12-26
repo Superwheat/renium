@@ -4,6 +4,10 @@
 
 ### Improvements
 
+- **AI agents write and read less for the same work.** The MCP tool takes its commands as plain lines, with scripts, Luau, and instances below them as they are, instead of lists of quoted words. In a project with hundreds of scripts `RENIUM/map.md` is about 40% shorter and still names every script. Answers no longer repeat a batch the agent has just sent, or the file of a picture it already sees. The work of the published comparison with Studio MCP, written this way, takes 16% fewer tokens to write. Agents that still send `args` and `steps` are understood.
+- **Instances written as a tree.** `rbx ba - --push` takes the text that `rbx tr` and `rbx ui` print: one line per instance with its name, class, and values, indented below its parent. An error names the line. JSON batches work as before.
+- **Paths of players and of things with the same name.** `rbx go`, `rbx sc --look-at`, and clicks in the world take `Workspace.me`, `Workspace.p2`, or `Workspace.Player2` for a player's character. Where several siblings share a name (`Workspace.Coins.Coin`) they take the nearest one instead of asking for a number.
+- **More ways to say it.** `rbx sc --device "iPhone SE"` takes the picture on that device, and colors can be written as `rgb(255, 136, 0)`.
 - **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes under a minute instead of two. `rbx ps -i ID` of such a folder takes 18 s (was two minutes).
 - **`rbx ps -u` of a whole service.** It sends only what changed in the files, and so does `-t PROPERTY`. In a place of 205,000 instances on Linux it takes 0.7 s after one value changed, and 0.1 s when nothing did (was about two minutes).
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–14 s), and a push that gives 55,800 parts a value takes 2.2 s (was 15 s).

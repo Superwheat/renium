@@ -3026,6 +3026,33 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 	end
 
+	-- The character that `me`, `p2` or, as a test names its players, `Player2`
+	-- stands for where nothing in Workspace has that name.
+	local function characterOf(name: string)
+		local called = string.gsub(name, "^Player(%d)$", "p%1")
+		if called ~= "me" and not string.match(called, "^p%d$") then
+			return nil
+		end
+		local _, player = require(script.Parent.BridgePlayNames)(nil, { called })
+		return player and player.Character
+	end
+
+	-- The one of `instances` nearest to the player here, or else to the camera.
+	local function nearestOf(instances)
+		local player = game:GetService("Players").LocalPlayer
+		local body = player and player.Character and player.Character.PrimaryPart
+		local from = if body then body.Position else workspace.CurrentCamera.CFrame.Position
+		local nearest, least = nil, math.huge
+		for _, instance in instances do
+			local at = if instance:IsA("BasePart") then instance.Position elseif instance:IsA("Model") then instance:GetPivot().Position else nil
+			local away = if at then (at - from).Magnitude else math.huge
+			if away < least then
+				nearest, least = instance, away
+			end
+		end
+		return nearest
+	end
+
 	function api.resolveWorldInstance(pathText)
 		if pathText == "" then
 			return nil, "Missing world instance path"
@@ -3045,17 +3072,20 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		while index <= #segments do
 			local name, ordinal = parseGuiSegment(segments[index])
 			local matches = sameNameChildren(current, name)
-			local nextInstance = if ordinal ~= nil then matches[ordinal] else matches[1]
-			if nextInstance == nil then
-				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
-			end
-			if ordinal == nil and #matches > 1 then
+			local nextInstance = if ordinal ~= nil
+				then matches[ordinal]
+				elseif #matches > 1 then nearestOf(matches)
+				else matches[1] or current == workspace and characterOf(name)
+			if nextInstance == nil and ordinal == nil and #matches > 1 then
 				return nil,
 					("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
 						name,
 						#matches,
 						current:GetFullName()
 					)
+			end
+			if not nextInstance then
+				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
 			end
 			current = nextInstance
 			index += 1
