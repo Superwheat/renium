@@ -551,17 +551,27 @@ fn told_alone(
     told_alone_with_reference(&reference, state, records, lookup)
 }
 
+/// How the instances of a pulled state stand beside those of the stored file.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Beside {
+    /// Each but the viewport camera is the same as the one at its place.
+    Same,
+    /// What differs is neither one of same-named siblings nor below one.
+    InPlace,
+    Unsure,
+}
+
 /// What a pull of `state` leaves of the stored file `stored` where no pull
 /// remembers that file: the digests of the two documents' instances say
-/// which of them differ, and those alone are compared. Whether every
-/// instance but the viewport camera is the same in both comes with the
-/// answer. `None` where the pull has to align the whole documents.
+/// which of them differ, and those alone are compared. How the two stand
+/// beside each other comes with the answer. `None` where the pull has to
+/// align the whole documents.
 pub(super) fn changed_document_rows(
     state: &ServiceState,
     now: &PulledRows,
     stored: &[u8],
     store_gate: Option<&Mutex<()>>,
-) -> Result<Option<(SettingsAlignment, bool)>> {
+) -> Result<Option<(SettingsAlignment, Beside)>> {
     let _span = crate::app::profile::span("captured store compared by instance");
     if !comparable_by_instance(state, now) {
         return whole("the state is written another way than its document");
@@ -711,6 +721,7 @@ pub(super) fn changed_document_rows(
     };
     let mut changed = Vec::new();
     let mut renamed = false;
+    let mut of_other_ids = Vec::new();
     let mut exact_row_match = if opened_store.is_some()
         && moved.is_none()
         && !paired
@@ -735,8 +746,12 @@ pub(super) fn changed_document_rows(
                 exact[index] = false;
             }
         } else {
-            let uid_diff = stored_rows.unique_ids[stored_index] != *unique_id;
+            let ids = [stored_rows.unique_ids[stored_index], *unique_id];
+            let uid_diff = ids[0] != ids[1];
             renamed |= uid_diff;
+            if uid_diff && !ids.contains(&[0; 16]) {
+                of_other_ids.push(index);
+            }
             if let Some(exact) = exact_row_match.as_mut()
                 && (uid_diff || stored_rows.engine_digests[stored_index] != *engine)
             {
@@ -764,8 +779,21 @@ pub(super) fn changed_document_rows(
             long_hashes: Some(long_hashes),
         }),
     };
-    // A store kept with its instances at other places is not the state's
-    // rows in their order.
+    let namesakes = || namesakes(&records);
+    let beside = if paired {
+        Beside::Unsure
+    } else if changed.is_empty() && !renamed {
+        // A store kept with its instances at other places is not the state's
+        // rows in their order.
+        Beside::Same
+    } else if changed.is_empty() && of_other_ids.is_empty()
+        || namesakes()
+            .is_some_and(|of| !(changed.iter().chain(&of_other_ids)).any(|index| of[*index]))
+    {
+        Beside::InPlace
+    } else {
+        Beside::Unsure
+    };
     let rows = (records, &places, &told_in_place as &dyn Fn() -> bool);
     Ok(changed_rows(
         state,
@@ -776,7 +804,7 @@ pub(super) fn changed_document_rows(
         Some(&lookup),
         store_gate,
     )?
-    .map(|alignment| (alignment, changed.is_empty() && !renamed && !paired)))
+    .map(|alignment| (alignment, beside)))
 }
 
 /// Replaces stabilized `settingsId` references inside a saved viewport camera

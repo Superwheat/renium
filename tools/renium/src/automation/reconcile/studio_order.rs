@@ -13,13 +13,16 @@ use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::settings::bytecode::blocks::{
     EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
 };
-use crate::settings::bytecode::{for_each_reference, for_each_reference_mut};
+use crate::settings::bytecode::{
+    for_each_reference, for_each_reference_mut, settings_bytecode_from_service_state,
+};
 use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
 use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::is_store_path;
+use crate::snapshot::types::ServiceState;
 use crate::system::files::{read_file_if_present, write_bytes_if_changed};
 
 /// The stores whose siblings Studio has in another order than the files.
@@ -731,8 +734,7 @@ fn ids_as_kept(
 
 /// Puts the siblings of the store at `path` in the stage at `root` in the
 /// order that is kept beside the `last` sync, so that a capture that gives
-/// `studio` finds each of them at its place. Of a store that no sync knows,
-/// what they hold tells the order, and it is kept.
+/// `studio` finds each of them at its place.
 pub(crate) fn stage_in_kept_order(
     last: &LastSync,
     (root, path): (&Path, &Path),
@@ -741,21 +743,14 @@ pub(crate) fn stage_in_kept_order(
     let state = &last.state;
     let kept = kept_order(state)?.remove(path);
     let kept = kept.filter(|apart| apart.namesakes);
-    let known = last.knows(path);
-    if known && kept.is_none() {
+    let Some(apart) = kept.filter(|_| last.knows(path)) else {
         return Ok(());
-    }
+    };
     let staged = root.join(path);
     let Some(store) = read_file_if_present(&staged)? else {
         return Ok(());
     };
     let files = SettingsBytecode::held_structure(&store)?;
-    if !known {
-        return stage_by_contents(state, (&staged, path), (&store, &files), &studio()?);
-    }
-    let Some(apart) = kept else {
-        return Ok(());
-    };
     let Some(order) = in_studios_order(&files, &as_kept(&files, &apart)) else {
         return Ok(());
     };
@@ -778,22 +773,32 @@ fn stage_in_order(staged: &Path, store: &[u8], order: InStudio) -> Result<()> {
     write_bytes_if_changed(staged, &ordered)
 }
 
-fn stage_by_contents(
-    state: &Path,
-    (staged, path): (&Path, &Path),
-    (store, files): (&[u8], &SettingsBytecode),
-    studio: &SettingsBytecode,
-) -> Result<()> {
-    let Some(told) = under_ids_of(store, &encode_settings_bytecode(studio)?)? else {
-        return Ok(());
+/// The same for a store that no sync knows: what its same-named siblings hold
+/// tells the order, and it is kept. Answers whether they stood in another one.
+pub(crate) fn stage_by_contents(
+    last: &LastSync,
+    (root, path): (&Path, &Path),
+    studio: &ServiceState,
+) -> Result<bool> {
+    let staged = root.join(path);
+    let Some(store) = read_file_if_present(&staged)?.filter(|_| !last.knows(path)) else {
+        return Ok(false);
     };
-    let told = SettingsBytecode::held_structure(&told)?;
-    let order = in_studios_order(files, &told).filter(|order| order.apart.namesakes);
-    let Some(order) = order else {
-        return Ok(());
+    let studio = encode_settings_bytecode(&settings_bytecode_from_service_state(studio)?)?;
+    let Some(told) = under_ids_of(&store, &studio)? else {
+        return Ok(false);
     };
-    keep_new_order(state, vec![(path.to_path_buf(), Some(order.apart.clone()))])?;
-    stage_in_order(staged, store, order)
+    let read = |store: &[u8]| SettingsBytecode::held_structure(store);
+    let order = in_studios_order(&*read(&store)?, &*read(&told)?);
+    let Some(order) = order.filter(|order| order.apart.namesakes) else {
+        return Ok(false);
+    };
+    keep_new_order(
+        &last.state,
+        vec![(path.to_path_buf(), Some(order.apart.clone()))],
+    )?;
+    stage_in_order(&staged, &store, order)?;
+    Ok(true)
 }
 
 /// `studio` with the ids of the files', once it names its instances as those

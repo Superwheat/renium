@@ -5650,7 +5650,7 @@ mod publication_tests {
             &stage_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
@@ -5703,7 +5703,7 @@ mod publication_tests {
             &copied.import_project_root.join(&copied.import_src_dir),
             None,
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             None,
         )
         .unwrap();
@@ -5739,7 +5739,7 @@ mod publication_tests {
             &stage_inline_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs_inline),
         )
         .unwrap();
@@ -5768,7 +5768,7 @@ mod publication_tests {
             &stage2_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs2),
         )
         .unwrap();
@@ -5837,7 +5837,7 @@ mod publication_tests {
             &stage_src,
             Some(&fixture.root),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
@@ -5895,7 +5895,7 @@ mod publication_tests {
             &stage_src,
             Some(&case_fixture.root),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
