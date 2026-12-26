@@ -2178,6 +2178,33 @@ pub(super) fn block_property_names<'a>(
         .collect()
 }
 
+/// Whether Studio changes this value with another one of the same instance, or
+/// another one with it (`BESIDE` in the plugin's BridgeFollowers).
+fn changes_with_another(class_name: &str, property_name: &str) -> bool {
+    matches!(
+        (class_name, property_name),
+        ("AlignOrientation", "PrimaryAxisOnly" | "AlignType")
+            | (
+                "AudioEmitter" | "AudioListener",
+                "AcousticSimulationEnabled" | "SimulationFidelity",
+            )
+            | ("InputBinding", "PressedThreshold" | "ReleasedThreshold")
+            | (
+                "LinearVelocity",
+                "ForceLimitMode"
+                    | "PrimaryTangentAxis"
+                    | "SecondaryTangentAxis"
+                    | "VelocityConstraintMode",
+            )
+            | ("SpecialMesh", "MeshType" | "TextureContent" | "TextureId")
+            | ("TorsionSpringConstraint", "LimitEnabled" | "LimitsEnabled")
+            | (
+                "VehicleSeat",
+                "Steer" | "SteerFloat" | "Throttle" | "ThrottleFloat",
+            )
+    )
+}
+
 fn is_bulk_plain_property_class_eligible(
     database: &ReflectionDatabase<'_>,
     service: &str,
@@ -2224,7 +2251,8 @@ fn is_bulk_plain_property_class_eligible(
             | "FluidFidelity"
             | "Font"
             | "FontFace"
-    ) {
+    ) || changes_with_another(class_name, property_name)
+    {
         return false;
     }
     if matches!(property_name, "Position" | "Orientation" | "Rotation")
@@ -4566,6 +4594,27 @@ mod tests {
             "Sound",
             "SoundId"
         ));
+        // Those that change each other go through the writer that sees it.
+        let plugin = include_str!("../../../plugin_ws_bridge/BridgeFollowers.module.luau");
+        let table = plugin.split_once("local BESIDE").unwrap().1;
+        let table = table
+            .split_once("= {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        for row in table.trim().lines() {
+            let (name, classes) = row.trim().split_once(" = { ").unwrap();
+            for pair in classes.trim_end_matches(" },").split(", ") {
+                let (class, other) = pair.split_once(" = ").unwrap();
+                for name in [name, other.trim_matches('"')] {
+                    let columns =
+                        is_bulk_plain_property_class_eligible(db, "Workspace", class, name);
+                    assert!(!columns, "{class}.{name}");
+                }
+            }
+        }
     }
 
     #[test]

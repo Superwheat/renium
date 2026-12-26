@@ -245,7 +245,7 @@ type State = {
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
 	expectedDescriptions: { [Instance]: boolean },
-	givenRow: { instance: Instance, names: { [string]: boolean } }?,
+	written: { instance: Instance?, beside: string? },
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -425,6 +425,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedTags = {},
 		expectedFreshInstances = {},
 		expectedDescriptions = {},
+		written = {},
 		-- Came and left again before its arrival was reported.
 		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
@@ -1785,10 +1786,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		)
 	end
 
-	-- What a setter does to another value of the row it writes is no edit:
-	-- the row gives that one as well, as a MeshType beside a MeshId.
-	function api.noteGivenRow(row: any)
-		state.givenRow = row
+	-- Between a setter's start and end: what else it changes of `instance` is no
+	-- edit, neither the value `beside` nor a view of what it writes.
+	function api.noteWriting(instance: Instance?, beside: string?)
+		state.written.instance, state.written.beside = instance, beside
 	end
 
 	function api.expectAttributeEvent(instance: Instance, attributeName: string, value: any)
@@ -4303,8 +4304,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
 			return
 		end
-		local given = state.givenRow
-		if given ~= nil and given.instance == instance and given.names[string.lower(property)] then
+		if state.written.instance == instance
+			and (property == state.written.beside or BridgeFollowers.isView(instance.ClassName, property)) then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then

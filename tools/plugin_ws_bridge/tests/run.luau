@@ -158,6 +158,7 @@ do
 			propertyValuesEqual = function(_, _, a, b) return a == b end,
 			markLiveMutation = function() end,
 			cancelExpectedEvent = function(_, token) equal(token, expected, "write token"); cancelled += 1 end,
+			BridgeFollowers = { beside = function() end },
 			os = { clock = function() return elapsed end },
 			RunService = { Heartbeat = { Wait = function()
 				waits += 1
@@ -167,6 +168,7 @@ do
 		} })()
 		local ok = write(instance, case.property, "Hull", {
 			expectPropertyEvent = function() return expected end,
+			noteWriting = function() end,
 			samplePropertyChange = function(target, property)
 				equal(target, instance, "sample verified instance")
 				equal(property, "CollisionFidelity", "sample asynchronous geometry only")

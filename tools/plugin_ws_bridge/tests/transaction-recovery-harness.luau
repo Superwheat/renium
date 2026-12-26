@@ -185,6 +185,7 @@ return BridgeEditorSync
 	h.r.state.captureSnapshot = function() return { properties = {}, metadata = {}, scriptDocuments = {} } end
 	h.attributeObservation = { active = true, generation = 0 }
 	h.ctx = {
+		noteWriting = function() end,
 		stats = {}, allowedServices = { Workspace = true }, maxChangesPerRequest = 5000,
 		runtimeId = "recovery-test-plugin-session",
 		assertSessionOwnership = function() end,

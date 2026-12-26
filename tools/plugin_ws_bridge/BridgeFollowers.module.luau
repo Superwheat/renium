@@ -2,9 +2,34 @@ local RbxDomModule = require(script.Parent.RbxDom)
 local BridgeFollowers = {}
 
 -- What Studio changes along with a value a push writes: the parts joined to a
--- moved part, for which it raises no event, and what a scaled model holds. A
--- push keeps what they held before its writes.
-export type Followers = { instances: { Instance }, before: { [Instance]: { [string]: any } } }
+-- moved part, for which it raises no event, what a scaled model holds, and
+-- another saved value of the same instance, which `beside` names. A push keeps
+-- what they held before its writes.
+export type Followers = {
+	instances: { Instance },
+	before: { [Instance]: { [string]: any } },
+	beside: { [Instance]: { [string]: boolean } },
+}
+
+-- By the name and class of a value, the one that its setter changes too.
+local BESIDE: { [string]: { [string]: string } } = {
+	AcousticSimulationEnabled = { AudioEmitter = "SimulationFidelity", AudioListener = "SimulationFidelity" },
+	LimitEnabled = { TorsionSpringConstraint = "LimitsEnabled" },
+	LimitsEnabled = { TorsionSpringConstraint = "LimitEnabled" },
+	MeshContent = { SpecialMesh = "MeshType" },
+	MeshId = { SpecialMesh = "MeshType" },
+	PressedThreshold = { InputBinding = "ReleasedThreshold" },
+	PrimaryAxisOnly = { AlignOrientation = "AlignType" },
+	PrimaryTangentAxis = { LinearVelocity = "SecondaryTangentAxis" },
+	SimulationFidelity = { AudioEmitter = "AcousticSimulationEnabled", AudioListener = "AcousticSimulationEnabled" },
+	Steer = { VehicleSeat = "SteerFloat" },
+	SteerFloat = { VehicleSeat = "Steer" },
+	TextureContent = { SpecialMesh = "MeshType" },
+	TextureId = { SpecialMesh = "MeshType" },
+	Throttle = { VehicleSeat = "ThrottleFloat" },
+	ThrottleFloat = { VehicleSeat = "Throttle" },
+	VelocityConstraintMode = { LinearVelocity = "ForceLimitMode" },
+}
 
 local PLACE = { "CFrame" }
 local JOINT = { "C0", "C1" }
@@ -24,7 +49,40 @@ local SCALED_TYPES = {
 }
 
 function BridgeFollowers.new(): Followers
-	return { instances = {}, before = {} }
+	return { instances = {}, before = {}, beside = {} }
+end
+
+-- Whether a value is only another view of what is saved, as the axes of an
+-- attachment are. Enabled is saved under other names.
+function BridgeFollowers.isView(className: string, name: string): boolean
+	local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(className, name)
+	return descriptor ~= nil and descriptor.serialization == "DoesNotSerialize" and name ~= "Enabled"
+end
+
+function BridgeFollowers.beside(instance: Instance, name: string): string?
+	local classes = BESIDE[name]
+	return if classes ~= nil then classes[instance.ClassName] else nil
+end
+
+-- Whether the value `name` goes ahead of those that it can change.
+function BridgeFollowers.leads(name: string): boolean
+	return BESIDE[name] ~= nil
+end
+
+-- Called after a write that changed the value `name` of `instance` too, which
+-- was `old`.
+function BridgeFollowers.noteBeside(followers: Followers, instance: Instance, name: string, old: any)
+	local before = followers.before[instance]
+	if before == nil then
+		before = {}
+		followers.before[instance] = before
+		table.insert(followers.instances, instance)
+	end
+	if before[name] == nil then
+		before[name] = old
+		followers.beside[instance] = followers.beside[instance] or {}
+		followers.beside[instance][name] = true
+	end
 end
 
 function BridgeFollowers.mayLead(name: string): boolean

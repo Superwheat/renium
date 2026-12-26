@@ -29,6 +29,7 @@ local first = assert(source:find("local function changedPropertyNames(", 1, true
 local last = assert(source:find("local function isMeshGeometryProperty(", first, true))
 local retained, assigned = "old", 0
 local functions = luau.load(source:sub(first, last - 1) .. "\nreturn { changedPropertyNames, writeDecodedProperty }", { environment = {
+	BridgeFollowers = { leads = function(name) return name == "MeshId" or name == "MeshContent" end },
 	readProperty = function() return true, retained end,
 	exactValuesEqual = function(a, b) return a == b end,
 	writePropertyForSync = function(_, _, value) assigned += 1; retained = value; return true end,

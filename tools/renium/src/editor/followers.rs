@@ -1,8 +1,9 @@
-//! What Studio moved or resized along with the values a push wrote: the
-//! parts joined to a moved part and what a scaled model holds. The files take
-//! the values Studio gave them.
+//! What Studio changed along with the values a push wrote: the parts joined to
+//! a moved part, what a scaled model holds, and other values of the same
+//! instance, as the MeshType beside a MeshId. The files take the values Studio
+//! gave them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -27,11 +28,31 @@ struct Follower {
     path: EditorInstancePath,
     before: Map<String, Value>,
     after: Map<String, Value>,
+    /// Those that changed with another value of the instance itself.
+    #[serde(default)]
+    beside: Vec<String>,
+}
+
+impl Follower {
+    /// Takes the values out that `beside` names.
+    fn split_beside(&mut self) -> Option<Self> {
+        let mut beside = Self {
+            before: Map::new(),
+            after: Map::new(),
+            ..self.clone()
+        };
+        for name in self.beside.drain(..) {
+            beside.before.extend(self.before.remove_entry(&name));
+            beside.after.extend(self.after.remove_entry(&name));
+        }
+        (!beside.after.is_empty()).then_some(beside)
+    }
 }
 
 /// Writes what followed the values of an open push to the stores, and names
-/// it in the summary as `movedAlong`. A store that held another value than
-/// Studio before the push keeps it, and the summary names that `notInFiles`.
+/// it in the summary as `movedAlong`, and as `changedAlong` where it is of the
+/// instance the push wrote to. A store that held another value than Studio
+/// before the push keeps it, and the summary names that `notInFiles`.
 pub(crate) fn adopt(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
@@ -43,7 +64,7 @@ pub(crate) fn adopt(
         return Ok(());
     }
     let transaction_id = transaction_id.context("Studio kept no transaction for this push")?;
-    let mut services = BTreeMap::<String, Vec<Follower>>::new();
+    let mut services = BTreeMap::<(bool, String), Vec<Follower>>::new();
     let mut next = Some(1);
     while let Some(first) = next {
         let mut state = bridge.call_for_target(
@@ -54,33 +75,47 @@ pub(crate) fn adopt(
         next = state["nextFollower"].as_u64();
         let page: Vec<Follower> = serde_json::from_value(state["followers"].take())
             .context("Invalid moved instances from Studio")?;
-        for follower in page {
-            let service = follower.path.path_segments[0].clone();
-            services.entry(service).or_default().push(follower);
+        for mut follower in page {
+            let beside = follower.split_beside().map(|row| (true, row));
+            let moved = (!follower.after.is_empty()).then_some((false, follower));
+            for (is_beside, row) in moved.into_iter().chain(beside) {
+                let service = row.path.path_segments[0].clone();
+                services.entry((is_beside, service)).or_default().push(row);
+            }
         }
     }
-    let (mut moved, mut kept) = (Vec::new(), Vec::new());
-    for (service, followers) in &services {
-        let path = service_settings_path(&src_root.join(service));
-        if path.is_file() {
-            changes.edit_store_values(path, |document, read| {
-                take_values(document, service, read, followers, &mut moved, &mut kept)
-            })?;
+    for (is_beside, key) in [(false, "movedAlong"), (true, "changedAlong")] {
+        let (mut changed, mut kept) = (Vec::new(), Vec::new());
+        for ((_, service), followers) in services.iter().filter(|((of, _), _)| *of == is_beside) {
+            let path = service_settings_path(&src_root.join(service));
+            if path.is_file() {
+                changes.edit_store_values(path, |document, read| {
+                    take_values(document, service, read, followers, &mut changed, &mut kept)
+                })?;
+            }
         }
-    }
-    if !moved.is_empty() || !kept.is_empty() {
-        let mut along = counted_paths(&moved);
+        if changed.is_empty() && kept.is_empty() {
+            continue;
+        }
+        let paths = |rows: &[&Follower]| {
+            counted_paths(&rows.iter().map(|row| &row.path).collect::<Vec<_>>())
+        };
+        let mut along = paths(&changed);
+        if is_beside {
+            let names = changed.iter().chain(&kept).flat_map(|row| row.after.keys());
+            along["properties"] = json!(names.collect::<BTreeSet<_>>());
+        }
         if !kept.is_empty() {
-            along["notInFiles"] = counted_paths(&kept);
+            along["notInFiles"] = paths(&kept);
         }
-        summary.insert("movedAlong".to_string(), along);
+        summary.insert(key.to_string(), along);
     }
     Ok(())
 }
 
 /// Gives the instances of `document` the values of `followers`, and returns
-/// whether it changed any: `moved` takes those that moved or changed their
-/// size, `kept` those that hold values of their own. The store may
+/// whether it changed any: `moved` takes those that did, without the joints
+/// fitted to them, `kept` those that hold values of their own. The store may
 /// hold children of one name in another order than Studio, so an instance
 /// whose values are not the ones Studio had is looked for among the others.
 fn take_values<'f>(
@@ -88,8 +123,8 @@ fn take_values<'f>(
     service: &str,
     read: &mut ReadRows<'_>,
     followers: &'f [Follower],
-    moved: &mut Vec<&'f EditorInstancePath>,
-    kept: &mut Vec<&'f EditorInstancePath>,
+    moved: &mut Vec<&'f Follower>,
+    kept: &mut Vec<&'f Follower>,
 ) -> Result<bool> {
     let root = editor_service_root_index(document, service).context("Store has no root")?;
     let mut names = HashMap::<&str, usize>::new();
@@ -161,7 +196,7 @@ fn take_values<'f>(
     let mut changed_any = false;
     for (found, row) in found.into_iter().zip(followers) {
         let Some(index) = found else {
-            kept.push(&row.path);
+            kept.push(row);
             continue;
         };
         let stored = &mut document.instances[index].properties;
@@ -175,7 +210,7 @@ fn take_values<'f>(
         changed_any |= changed;
         // A joint stays where it is; Studio only fitted it to its parts.
         if changed && !row.after.contains_key("C0") && !row.after.contains_key("C1") {
-            moved.push(&row.path);
+            moved.push(row);
         }
     }
     Ok(changed_any)
@@ -217,6 +252,7 @@ mod tests {
             },
             before: Map::from_iter([("CFrame".into(), at(before))]),
             after: Map::from_iter([("CFrame".into(), at(after))]),
+            beside: Vec::new(),
         };
         // Each row: the wheels the store holds, what Studio moved (which
         // wheel, from, to), what the store holds then, how many moved along
@@ -297,5 +333,14 @@ mod tests {
             );
             assert_eq!((moved.len(), kept.len()), (moves, own), "{held:?}");
         }
+        // A value of the instance itself is told apart from its place.
+        let mut row = follower(1, 1.0, 11.0);
+        assert!(row.split_beside().is_none());
+        row.before.insert("MeshType".into(), json!("Head"));
+        row.after.insert("MeshType".into(), json!("FileMesh"));
+        row.beside = vec!["MeshType".into()];
+        let beside = row.split_beside().unwrap();
+        assert!(row.after.keys().eq(["CFrame"]) && row.before.keys().eq(["CFrame"]));
+        assert!(beside.after["MeshType"] == "FileMesh" && beside.before.len() == 1);
     }
 }

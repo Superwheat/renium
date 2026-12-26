@@ -725,6 +725,7 @@ fn compact_push_summary(
         "next",
         "note",
         "movedAlong",
+        "changedAlong",
         "collisionGroups",
         "sourceVerified",
         "sourceVerifyFailed",

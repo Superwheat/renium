@@ -513,7 +513,7 @@ local function editorSync(w: any, overrides: { [string]: any }): any
 	for name in string.gmatch("requests lastMs lastAtUnix propertyUpdated attributeUpdated noops errors sourceCreated sourceUpdated sourceDeleted instanceCreated instanceReplaced instanceDeleted", "%a+") do
 		ctx.stats[name] = 0
 	end
-	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange noteGivenRow beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
+	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange noteWriting beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
 		ctx[name] = noop
 	end
 	for name in string.gmatch("drainStudioChangeJournal finishStudioChangeJournal finishNativeImportObservations", "%a+") do
@@ -1632,6 +1632,37 @@ for _, route in { "rows", "columns" } do
 			assert(off.Magnitude < 1e-4, `{route}: {name} stays {off} off after the rollback`)
 		end
 	end
+end
+
+-- Studio changes the MeshType with a MeshId. The push says so unless it gives
+-- both, and a rollback puts both back.
+for _, case in {
+	{ push = { MeshId = "leg" }, ends = "FileMesh", beside = "MeshType" },
+	{ push = { MeshId = "leg", MeshType = "Brick" }, ends = "Brick", beside = "MeshType" },
+	{ push = { MeshId = "leg", MeshType = "Head" }, ends = "Head" },
+} do
+	local ws = root({})
+	ws.IsDescendantOf = always
+	local mesh = fake({ Name = "Mesh", ClassName = "SpecialMesh", Parent = ws, MeshId = "", MeshType = "Head" }, {
+		IsDescendantOf = always,
+		GetAttributes = empty,
+	}, function(props, key, value)
+		props[key] = value
+		if key == "MeshId" then
+			props.MeshType = "FileMesh"
+		end
+	end)
+	ws.children[1] = mesh
+	local changes = { change("Mesh", "SpecialMesh", case.push) }
+	local call = transaction(sync({ workspace = ws }).api, "tx-beside", nil, true, changes)
+	local result = call("applyChanges", { services = WS, propertyChanges = changes })
+	assert(result.ok, result.error)
+	assert(mesh.MeshId == "leg" and mesh.MeshType == case.ends, `MeshType is {mesh.MeshType}`)
+	local row = call("getTransactionState", { followers = 1 }).followers[1]
+	assert((if row then table.concat(row.beside) else nil) == case.beside)
+	assert(row == nil or row.before.MeshType == "Head" and row.after.MeshType == case.ends)
+	assert(call("rollbackTransaction").state == "rolledBack")
+	assert(mesh.MeshId == "" and mesh.MeshType == "Head", `the rollback leaves {mesh.MeshId} {mesh.MeshType}`)
 end
 
 print("Bulk plain-property workloads: tree ordinals, binary columns, cache reuse, rollback, ItemChanged fast path, PackageLink guard and review regressions passed")

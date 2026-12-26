@@ -32,8 +32,9 @@ local write = extract("local function writePropertyForSync(", "local function se
 		return true
 	end,
 	markLiveMutation = function() end,
+	BridgeFollowers = { beside = function() end },
 }, "writePropertyForSync")
-local ctx = { expectPropertyEvent = function() tokens += 1 end }
+local ctx = { expectPropertyEvent = function() tokens += 1 end, noteWriting = function() end }
 for _ = 1, 100 do
 	local before = current
 	assert(write(instance, "FontFace", desired, ctx))
