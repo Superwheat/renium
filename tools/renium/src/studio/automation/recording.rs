@@ -888,6 +888,7 @@ fn open_video(
             quality: options.quality * 0.875,
             key_frame_every: key_frame_every(options),
             audio: want_audio,
+            sound_last: options.filmed,
         };
         match MediaFile::start(temp_path, &settings) {
             Ok(video) => return Ok((Box::new(video), None)),
