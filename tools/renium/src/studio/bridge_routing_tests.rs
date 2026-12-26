@@ -1099,7 +1099,7 @@ fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
     for responder in responders {
         responder.join().unwrap();
     }
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

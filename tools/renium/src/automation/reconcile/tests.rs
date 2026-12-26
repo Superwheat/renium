@@ -3424,6 +3424,8 @@ mod conflict_records;
 
 mod live_store_edits;
 
+mod first_pairing_rows;
+
 #[test]
 fn a_file_identity_reused_for_another_class_is_a_new_instance_not_a_replacement() {
     let instance =

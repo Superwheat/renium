@@ -1564,13 +1564,9 @@ pub(crate) fn merge_settings_entry(
     }
     let open_before = conflicts.open().len();
     let unlike = pass("store merge: instances that differ read", || {
-        if first_pairing {
-            Ok(None)
-        } else {
-            let paired = sides.paired.and_then(|changes| changes.get(path));
-            let aligned = sides.aligned.and_then(|studio| studio.entries.get(path));
-            unlike_rows([base, editor, studio], paired, aligned)
-        }
+        let paired = sides.paired.and_then(|changes| changes.get(path));
+        let aligned = sides.aligned.and_then(|studio| studio.entries.get(path));
+        unlike_rows([base, editor, studio], paired, aligned)
     })
     .with_context(|| format!("Could not merge {}", path.display()))?;
     let (rows, base_doc, mut editor_doc, mut studio_doc) = match unlike {

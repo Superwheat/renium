@@ -396,6 +396,7 @@ struct Parameters
     std::uint32_t batchCount, reserved;
     std::uint32_t aliasCount, batchPauseMs;
     std::uint32_t parentOffset, pad0;
+    char recording[128];
 };
 struct ClassWire { char name[256]; std::uint32_t count, reserved; };
 struct TargetWire
@@ -405,7 +406,7 @@ struct TargetWire
     char debugId[48];
     std::uint32_t ordinal, roles; // bit 0: retained snapshot container.
 };
-static_assert(sizeof(Parameters) == 1456);
+static_assert(sizeof(Parameters) == 1584);
 static_assert(sizeof(Alias) == 12);
 static_assert(sizeof(ClassWire) == 264);
 static_assert(sizeof(TargetWire) == 80);
@@ -429,6 +430,7 @@ struct Task
     BatchMutationTracker mutations;
     std::vector<std::uint32_t> engineRemovedIndices;
     std::vector<std::array<char, 48>> engineCreatedIds;
+    std::string made;
     HANDLE output = INVALID_HANDLE_VALUE;
     std::uint64_t identityMicros = 0;
     std::uint32_t phaseState = 0;
@@ -665,6 +667,30 @@ inline void CaptureCreatedCaught(Task* task)
     __try { CaptureCreatedFinally(task); }
     __except (ReaderFault(GetExceptionInformation(), &task->result)) {}
 }
+// Called where a batch would run, so none does, and what is left of the read does
+// not begin any more.
+inline const std::string& EndRead(Task* task)
+{
+    if (task->result.status == 1)
+    {
+        task->result.status = 0xE50F;
+        strncpy_s(task->result.error, "The push of this read has ended", _TRUNCATE);
+        task->scope.Restore();
+        CaptureCreatedCaught(task);
+    }
+    if (!(task->phaseState & 8)) throw std::runtime_error(task->result.error);
+    if (task->made.empty())
+    {
+        const auto tell = [task](char kind, const char* id, const std::string& name) {
+            ((task->made += kind) += id) += ' ';
+            (task->made += name) += '\n';
+        };
+        for (const auto& row : task->receipt) tell('c', row.debugId, task->classes[row.classIndex].name);
+        for (const auto index : task->engineRemovedIndices) tell('r', task->receipt[index].debugId, {});
+        for (const auto& id : task->engineCreatedIds) tell('e', id.data(), {});
+    }
+    return task->made;
+}
 inline DWORD Queue(Parameters* parameters)
 {
     LARGE_INTEGER callStarted{};
@@ -681,7 +707,8 @@ inline DWORD Queue(Parameters* parameters)
         || parameters->selfOffset > 0x80 || parameters->selfOffset % 8
         || !parameters->parentOffset || parameters->parentOffset > 0x200 || parameters->parentOffset % 8
         || !parameters->outputPath[0]
-        || wmemchr(parameters->outputPath, 0, 520) == nullptr)
+        || wmemchr(parameters->outputPath, 0, 520) == nullptr
+        || !memchr(parameters->recording, 0, sizeof(parameters->recording)))
         throw std::runtime_error("Invalid native import parameters");
     const auto owner = reinterpret_cast<void*>(parameters->owner);
     if (!AddOwnerReference(owner)) throw std::runtime_error("Native import DataModel expired");
@@ -723,6 +750,9 @@ inline DWORD Queue(Parameters* parameters)
     if (offset != parameters->inputLength)
         throw std::runtime_error("Native import batches do not cover the payload");
     task->result.status = 1;
+    if (parameters->recording[0])
+        renium_history::KeepRead(parameters->dataModel, parameters->recording,
+            [task]() -> const std::string& { return EndRead(task.get()); });
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     BatchPacer pacer(parameters->batchPauseMs != 0 && task->inputs.size() > 1);
@@ -742,9 +772,11 @@ inline DWORD Queue(Parameters* parameters)
             task->clock.Next(ReaderPhase::TargetAndHookSetup);
             try
             {
-                if (!RemainingMilliseconds(task->deadline))
-                    throw std::runtime_error("Native import expired before execution");
-                ExecuteCaught(task.get());
+                if (task->result.status == 1) {
+                    if (!RemainingMilliseconds(task->deadline))
+                        throw std::runtime_error("Native import expired before execution");
+                    ExecuteCaught(task.get());
+                }
                 if (task->result.status == 1 && (task->phaseState & 4))
                 {
                     task->scope.Verify();
@@ -766,7 +798,7 @@ inline DWORD Queue(Parameters* parameters)
             task->result.readMicros += ElapsedMicros(begin, end, frequency);
             try { if (task->result.status != 1) {
                 task->clock.Next(ReaderPhase::IdentityRelease);
-                CaptureCreatedCaught(task.get());
+                if (!(task->phaseState & 8)) CaptureCreatedCaught(task.get());
                 task->clock.Next(ReaderPhase::ResponseWrite);
                 task->Publish();
             } }
@@ -799,6 +831,7 @@ inline DWORD Queue(Parameters* parameters)
             task->clock.Next(ReaderPhase::Producer);
         }
     }
+    task->inputs.clear();
     parameters->status = task->result.status;
     task->clock.value.factoryTicks = task->scope.FactoryTicks();
     task->clock.value.constructorTicks = task->scope.ConstructorTicks();

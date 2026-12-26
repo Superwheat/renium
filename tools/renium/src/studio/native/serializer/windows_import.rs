@@ -7,7 +7,8 @@ use crate::editor::types::EditorNativeReplacement;
 use serde::Deserialize;
 use serde_json::Value;
 
-const HEADER: usize = 1456;
+const HEADER: usize = 1584;
+const RECORDING: usize = 128;
 const CLASS: usize = 264;
 const TARGET: usize = 80;
 const RESPONSE: usize = 312;
@@ -258,6 +259,13 @@ pub(crate) fn read_service_payload(
     put_u32(&mut parameters, 1444, NATIVE_BATCH_PAUSE_MS);
     let parent_offset = properties::parent_offset(&memory, &model)?;
     put_u32(&mut parameters, 1448, u32::try_from(parent_offset)?);
+    let recording = held["recording"].as_str().unwrap_or_default().as_bytes();
+    anyhow::ensure!(
+        recording.len() < RECORDING,
+        "The name of the push's recording is too long"
+    );
+    let start = HEADER - RECORDING;
+    parameters[start..start + recording.len()].copy_from_slice(recording);
     for batch in &replacement.batches {
         parameters.extend_from_slice(&(batch.bytes.len() as u64).to_le_bytes());
     }

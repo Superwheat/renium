@@ -6086,8 +6086,8 @@ end
 
 function TransactionState.recoverSession(session, ctx)
 	session.recoveryAttempts = (session.recoveryAttempts or 0) + 1
-	if session.finishUninvokedNative and not TransactionState.cleanupStep(session,
-		"uninvoked native observations", session.finishUninvokedNative) then return end
+	if session.takeEndedRead and not TransactionState.cleanupStep(session,
+		"ended native read", session.takeEndedRead) then return end
 	if session.journalActive then
 		TransactionState.cleanupStep(session, "recovery journal finish", function()
 			TransactionState.finishJournal(session, ctx)
@@ -7695,6 +7695,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 		for transactionId, session in pairs(editorTransactions) do
+			if session.leaseId == leaseId and session.endNativeRead then
+				local ended, detail = pcall(session.withOwnership, session.endNativeRead)
+				if not ended then
+					recordCleanupFailure("ended native read", detail)
+				end
+			end
 			if session.leaseId == leaseId and retireInvalidatedTransaction(session) then
 				if transactionOutcomeOrNotFound(transactionId).rolledBack then
 					rolledBack += 1
@@ -8617,9 +8623,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		session.onExpire = function()
 			session.assertOwnership()
 			if session.pendingTerminal or session.commitFence then return resumeTerminalTransaction(session) end
-			if session.finishUninvokedNative and not TransactionState.cleanupStep(session,
-				"uninvoked native observations", session.finishUninvokedNative) then
-				error("Uninvoked native observation cleanup failed; retain outside edits before rollback")
+			if session.takeEndedRead and not TransactionState.cleanupStep(session,
+				"ended native read", session.takeEndedRead) then
+				error("What Studio had read cannot be told from outside edits yet; both are kept")
 			end
 			local ok, result = pcall(runWithStudioChangeSuppression, ctx, function()
 				return TransactionState.rollbackSession(session, ctx)
@@ -8985,6 +8991,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if retireInvalidatedTransaction(session) then return transactionOutcomeOrNotFound(transactionId) end
 		assertTransactionLease(session, true)
 		if session.pendingTerminal or session.commitFence then return resumeTerminalTransaction(session) end
+		if session.endNativeRead then
+			session.endNativeRead()
+		end
 		if nativeWorkPending(session) then
 			error("Native work is pending; rollback has not been attempted")
 		end
@@ -10217,6 +10226,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		for instance in pairs(containers) do
 			retainedReferences[instance] = true
 		end
+		targets.recording = transaction.historyRecording
 		return targets, {
 			containers = containers, outgoing = outgoing, bound = bound, boundPaths = boundPaths,
 			referenceOverlay = ReferenceOverlay.capture(retainedReferences, true),
@@ -10421,6 +10431,68 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return { ok = true, receivedBytes = decodedBytes }
 	end
 
+	local function takeNativeRead(transaction, createdById, engineRemovedById, engineCreatedById)
+		transaction.nativeEngineCreatedById = engineCreatedById
+		local additions = ctx.finishNativeImportObservations(
+			transaction.transactionId,
+			createdById,
+			engineRemovedById,
+			engineCreatedById
+		)
+		local byTarget = {}
+		for _, group in ipairs(transaction.nativeUndo.prepared) do
+			byTarget[group.target] = group
+		end
+		for _, instances in pairs(additions) do
+			for instance, parent in pairs(instances) do
+				local group = byTarget[parent]
+				if group ~= nil then
+					group.incoming[#group.incoming + 1] = instance
+				end
+			end
+		end
+		return additions
+	end
+
+	-- The helper in Studio reads on when the one who asked for it is gone. It
+	-- answers through the undo history, a part at a time.
+	local function endReadInStudio(recording: string)
+		local text = ""
+		repeat
+			local _, answer = pcall(
+				ChangeHistoryService.FinishRecording,
+				ChangeHistoryService,
+				`__ReniumEndRead:{recording}:{#text}`,
+				Enum.FinishRecordingOperation.Cancel
+			)
+			local part = string.match(tostring(answer), "^ReniumRead:(.*)$")
+			if part == nil then
+				error(`Studio did not say what it has read: {answer}`)
+			end
+			text ..= part
+		until part == ""
+		local created, engineRemoved, engineCreated = {}, {}, {}
+		for kind, id, class in string.gmatch(text, "(%l)(%S+) (%w*)\n") do
+			if kind == "c" then
+				created[id] = class
+			elseif kind == "r" then
+				engineRemoved[id] = true
+			else
+				engineCreated[id] = true
+			end
+		end
+		return created, engineRemoved, engineCreated
+	end
+
+	local function releaseNativeFence(session)
+		local native = session.nativeHeld
+		if native.operationFence and native.readerFinished then
+			native.operationFence = nil
+			endSessionOperation(binaryImports, native.importId, session)
+			endSessionOperation(editorTransactions, session.transactionId, session.transaction)
+		end
+	end
+
 	local function finishNativeServiceImport(session, transaction, params)
 		local native = session.nativeHeld
 		if params.nativePhase == "prepare" then
@@ -10521,22 +10593,33 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			native.operationFence = true
 			beginSessionOperation(session)
 			beginSessionOperation(transaction)
+			-- Whatever Studio has read then is the push's own and goes with it.
+			transaction.endNativeRead = function()
+				if native.readerFinished then return end
+				local created, engineRemoved, engineCreated = {}, nil, nil
+				if native.invocationAuthorized then
+					created, engineRemoved, engineCreated = endReadInStudio(transaction.historyRecording)
+					-- Deferred signals tell of the last instances only then.
+					RunService.Heartbeat:Wait()
+				end
+				native.readerFinished = true
+				transaction.takeEndedRead = function()
+					takeNativeRead(transaction, created, engineRemoved, engineCreated)
+					transaction.takeEndedRead = nil
+				end
+				local taken = TransactionState.cleanupStep(transaction, "ended native read", transaction.takeEndedRead)
+				transaction.expireRequested = true
+				session.expireRequested = true
+				releaseNativeFence(session)
+				if not taken then
+					error("What Studio had read cannot be told from outside edits yet; both are kept")
+				end
+			end
 			task.delay(NATIVE_PREPARE_SECONDS, function()
 				transaction.scheduleExpiry(function()
-					if native.readerFinished or native.invocationAuthorized then return end
-					-- The invoke RPC is the only permission to run native code. At
-					-- this deadline there is proof no native write was authorized.
-					native.readerFinished = true
-					native.operationFence = nil
-					transaction.finishUninvokedNative = function()
-						ctx.finishNativeImportObservations(transaction.transactionId, {})
-						transaction.finishUninvokedNative = nil
+					if not native.invocationAuthorized then
+						transaction.endNativeRead()
 					end
-					TransactionState.cleanupStep(transaction, "uninvoked native observations", transaction.finishUninvokedNative)
-					transaction.expireRequested = true
-					session.expireRequested = true
-					endSessionOperation(binaryImports, native.importId, session)
-					endSessionOperation(editorTransactions, transaction.transactionId, transaction)
 				end)
 			end)
 			return { ok = true, nativeReaderReady = true, nativeHandoff = 1 }
@@ -10581,31 +10664,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			return set
 		end
-		local engineRemovedById = stringIdSet(params.nativeEngineRemoved)
-		local engineCreatedById = stringIdSet(params.nativeEngineCreated)
-		transaction.nativeEngineCreatedById = engineCreatedById
-		local additions = ctx.finishNativeImportObservations(
-			transaction.transactionId,
+		local additions = takeNativeRead(
+			transaction,
 			native.createdById,
-			engineRemovedById,
-			engineCreatedById
+			stringIdSet(params.nativeEngineRemoved),
+			stringIdSet(params.nativeEngineCreated)
 		)
 		finishPhase("observations")
 		transaction.assertOwnership()
 		native.readerFinished = true
 		local undo = transaction.nativeUndo
-		local byTarget = {}
-		for _, group in ipairs(undo.prepared) do
-			byTarget[group.target] = group
-		end
-		for _, instances in pairs(additions) do
-			for instance, parent in pairs(instances) do
-				local group = byTarget[parent]
-				if group ~= nil then
-					group.incoming[#group.incoming + 1] = instance
-				end
-			end
-		end
 		if params.nativeStatus ~= 4 or params.nativeState ~= 14 or native.receivedCreated ~= native.expectedCreated then
 			error(`Native insertion failed: {tostring(params.nativeError or params.nativeStatus)}`)
 		end
@@ -10727,11 +10795,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			beginSessionOperation(session)
 			beginSessionOperation(transaction)
 			local ok, response = pcall(finishNativeServiceImport, session, transaction, params)
-			if session.nativeHeld.operationFence and session.nativeHeld.readerFinished then
-				session.nativeHeld.operationFence = nil
-				endSessionOperation(binaryImports, importId, session)
-				endSessionOperation(editorTransactions, transactionId, transaction)
-			end
+			releaseNativeFence(session)
 			endSessionOperation(binaryImports, importId, session)
 			endSessionOperation(editorTransactions, transactionId, transaction)
 			if not ok then
