@@ -45,12 +45,13 @@ impl Renewal {
 
     /// Whether another daemon was started, for which this one has to end.
     pub(super) fn done(&mut self, bridge: &BridgeServer, state: &State) -> bool {
+        let works = || recording::runs() || bridge.works();
         let since = self.looked.elapsed();
         let quiet = if since < LOOK_LATEST { QUIET } else { BETWEEN };
         if since < LOOK_EVERY
             || memory::quiet_for().is_none_or(|passed| passed < quiet)
             || (memory::uptime() < SETTLED && self.most_held == MOST_HELD)
-            || recording::runs()
+            || works()
         {
             return false;
         }
@@ -67,7 +68,7 @@ impl Renewal {
         }
         memory::drop_caches();
         let held = memory::held();
-        if held < self.most_held || !memory::stop_serving(quiet) {
+        if held < self.most_held || works() || !memory::stop_serving(quiet) {
             return false;
         }
         let started = start_successor();
