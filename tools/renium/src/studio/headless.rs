@@ -869,6 +869,11 @@ impl Session {
         play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
     }
 
+    /// Whether its window waits for a person to sign in. The place opens then.
+    pub(crate) fn is_signed_out(&self) -> bool {
+        (self.status()).is_ok_and(|status| status["signed_in"] == false)
+    }
+
     /// The place that is open or opens. The one in a window is asked for, since
     /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
@@ -955,6 +960,7 @@ mod tests {
                         thread::sleep(Duration::from_millis(200));
                     }
                     json!({ "result": {
+                        "signed_in": !place.with_file_name("signed-out").exists(),
                         "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
                         "play": "Running(Solo)",
                         "processes": [
@@ -1075,6 +1081,11 @@ mod tests {
         }));
         let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
         assert_eq!(windows(), (vec![pid], vec![]));
+        assert!(!session.is_signed_out());
+        let signed_out = session.0.with_file_name("../signed-out");
+        fs::write(&signed_out, "").unwrap();
+        assert!(session.is_signed_out());
+        fs::remove_file(&signed_out).unwrap();
         session.close().unwrap();
         for file in [&session.0, &session.place_file()] {
             fs::remove_file(file).unwrap();
