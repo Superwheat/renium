@@ -1770,7 +1770,6 @@ pub(crate) fn expect_launched_studio(pid: u32) {
         }
         return;
     };
-    #[cfg(not(target_os = "macos"))]
     thread::spawn(move || crate::studio::native::serializer::search_ahead(pid));
     if ports == DEFAULT_BRIDGE_PORTS {
         return;
