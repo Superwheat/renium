@@ -1396,7 +1396,8 @@ fn named_daemon_block_taken<Bound>(
 }
 
 fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) -> Result<()> {
-    let executable = std::env::current_exe().context("Cannot locate the Renium executable")?;
+    let executable = crate::system::files::resolved_current_executable()
+        .context("Cannot locate the Renium executable")?;
     let reports = TcpListener::bind(("127.0.0.1", 0)).context("No local port is free")?;
     reports.set_nonblocking(true)?;
     let report_port = reports.local_addr()?.port();

@@ -1304,6 +1304,7 @@ impl ExportProjectStage {
             mut gone,
             own,
             both,
+            held,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1494,6 +1495,7 @@ impl ExportProjectStage {
                 .iter()
                 .any(|kept| path.starts_with(kept) || kept.starts_with(path))
         });
+        studio_overrides.extend(held);
         Ok(PublishedProjectChanges {
             changed_roots,
             expected,
@@ -1586,7 +1588,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some(pulled) = self.merge_edits(
+            if let Some((pulled, held)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1596,7 +1598,7 @@ impl ExportProjectStage {
                 kept.retain(|path| !scope.contains(path));
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
-                (found.own, found.both) = (pulled.own, pulled.settled);
+                (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 merged = scope;
             }
         }
@@ -1650,7 +1652,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<PulledEdits>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1710,6 +1712,23 @@ impl ExportProjectStage {
                 files.keep(path, bytes, None)?;
             }
         }
+        let both = (pulled.settled.iter())
+            .filter_map(|(path, digest)| Some((path.clone(), digest.clone()?)));
+        let both = SyncedFiles {
+            path: files.path.clone(),
+            hashes: Arc::new(both.collect()),
+        };
+        // Without work of their own the files say the same another way.
+        let same = pulled.own.is_empty() && pulled.conflicts.is_empty();
+        let held = (unlike.iter().filter(|_| !same))
+            .map(|path| {
+                let theirs = (studio.entries.get(path)).filter(|entry| {
+                    publish_digest(Some(&entry_publish_state(entry))) == both.digest(path)
+                });
+                let held = (theirs.cloned()).or_else(|| both.kept(path).map(SnapshotEntry::File));
+                (path.clone(), held)
+            })
+            .collect();
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
             match merged.get(path) {
@@ -1717,7 +1736,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some(pulled))
+        Ok(Some((pulled, held)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1819,6 +1838,8 @@ struct Unsynced {
     own: Vec<PathBuf>,
     /// What both sides hold of the files that were merged.
     both: SettledFiles,
+    /// That of those that differ from Studio's, where some hold more.
+    held: StudioOverrides,
 }
 
 /// The files `edited` with all else of the services they belong to, without
@@ -6375,8 +6396,9 @@ mod publication_tests {
                 )?;
                 document(studio).write_file(&stage.project_root.join(&store))?;
                 stage.pull_guard = Some(files.guard());
-                let published = stage.publish(&fixture.root, false)?;
+                let mut published = stage.publish(&fixture.root, false)?;
                 let case = format!("{synced} {local:?} {studio:?} {pull}");
+                assert_taken_as_remembered(&mut published, &case);
                 assert_eq!(published.preserved.contains(&store), kept, "{case}");
                 assert_eq!(published.conflicts.contains(&store), conflict, "{case}");
                 let held = SettingsBytecode::read_file(&fixture.root.join(&store))?;
@@ -6397,6 +6419,25 @@ mod publication_tests {
             }
         }
         Ok(())
+    }
+
+    /// Live Sync takes for synced what the pull remembers both sides hold,
+    /// also of a file with work that Studio does not have.
+    fn assert_taken_as_remembered(published: &mut PublishedProjectChanges, case: &str) {
+        let (paths, taken, _) = published.take_pulled();
+        let paths = ScopeSet::new(&paths);
+        if published.preserved.is_empty() {
+            return;
+        }
+        for (path, both) in &published.both {
+            let entry = taken.entries.get(path).map(entry_publish_state);
+            let kept = published.preserved.contains(path);
+            assert!(!kept || paths.contains(path), "{case}: {}", path.display());
+            if paths.contains(path) {
+                let taken = publish_digest(entry.as_ref());
+                assert_eq!(taken, both.as_deref(), "{case}: {}", path.display());
+            }
+        }
     }
 
     /// Git gave the file of a script the other form, and then its folder moved.
@@ -7065,7 +7106,7 @@ mod publication_tests {
                 let side = fs::read(stage.project_root.join("src/kit/Plain.meta.json"))?;
                 assert_eq!(side, b"{}", "{case}");
             }
-            let published = stage.publish(root, false)?;
+            let mut published = stage.publish(root, false)?;
             let contested = match *case {
                 "values both sides gave since" => vec![
                     PathBuf::from("renium.project.jsonc/ServerScriptService"),
@@ -7079,6 +7120,7 @@ mod publication_tests {
             )?;
             let changed = !expected.is_empty() && contested.is_empty();
             assert!(undo.is_some() || !changed, "{case}");
+            assert_taken_as_remembered(&mut published, case);
             assert_files_have(root, expected, case);
             let kept = [&published.preserved[..], &published.gone].concat();
             let both = published.both.clone();
