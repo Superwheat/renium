@@ -10,9 +10,10 @@
 - **More ways to say it.** `rbx sc --device "iPhone SE"` takes the picture on that device, and colors can be written as `rgb(255, 136, 0)`.
 - **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes under a minute instead of two. `rbx ps -i ID` of such a folder takes 18 s (was two minutes).
 - **`rbx ps -u` of a whole service.** It sends only what changed in the files, and so does `-t PROPERTY`. In a place of 205,000 instances on Linux it takes 0.7 s after one value changed, and 0.1 s when nothing did (was about two minutes).
+- **Several Studios at the same time.** Commands for different projects no longer wait for each other: pushes, pulls, Play starts, and starts of Live Sync run side by side, also when several agents work at once. Two pushes of 1,500 scripts each, started at the same moment for two Studios on Linux, are both done after 3 s (was 7.5 s). Commands for the same Studio or the same project still follow one another.
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–14 s), and a push that gives 55,800 parts a value takes 2.2 s (was 15 s).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (3.2–3.7 s in 0.7.6). `rbx lon` and `rbx cmp studio` do the same.
-- **Searches in big place files.** `rbx q` reads only what the query asks for. In a file with 603,000 instances on macOS it takes about 1 s and 0.5 GB of memory (was 2 s and 3.5 GB).
+- **Searches in big place files.** `rbx q` reads only what the query asks for. In a file with 603,000 instances on macOS it takes about 1 s and 0.5 GB of memory (was 2 s and 3.5 GB). Listing properties of every instance there takes 4.6 s (was 13.3 s).
 - **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Wrong paths and full trees in very big places.** A path that does not exist is answered at once: in 0.5 s with 300,000 parts directly in Workspace on macOS (was 6.5 s). `rbx tr` shows such a parent in 0.3 s, which took it minutes before.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
@@ -32,6 +33,7 @@
 
 ### Bug fixes
 
+- **Device of another place.** A device you set with `rbx dev` in one Studio no longer appears in the next Studio you open with another place.
 - **Opening several Studios on macOS no longer signs you out.** Renium 0.7.7 promised this for macOS too, but it did not recognize the form in which Studio stores the sign-in there, so nothing was protected. From this version on it holds for every Studio that runs with Renium's helper, including the players of a test.
 - **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **New files beside a new `init.luau`.** Adding `Kit/init.luau` and other new files to `Kit/` in one push now brings all of them to Studio. In 0.7.7 the others were missing there although the push said it was verified, and Live Sync then removed their files from the project.
@@ -57,6 +59,7 @@
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
+- **Updates on Windows.** An update no longer fails with "Access is denied" when another program, such as a virus scanner, reads the new files at that moment. Renium kept the old version then, and an update that it did by itself was tried again only after six hours.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
 - **Studio's changes after a refused push.** When `rbx ps` stopped at a conflict in a project that was never synced here, and Studio was then closed and opened again, the next `rbx ps` wrote the files over Studio's values and scripts without asking. It stops at the conflict again now.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
@@ -105,7 +108,7 @@
 - **Scripts saved at that very moment on a busy Windows.** While Windows has no room to note a change of its disk, a file that is replaced is gone for up to 0.4 s. Renium could take that for a deletion: the script left its store or went in Studio and came back as a new one. In a shared session it was deleted for everyone, and an edit could begin a service, the API keys or the settings of another program anew. It looks again now before it takes a file for deleted. A save that Windows refuses for a moment is tried for 5 s instead of 1.
 - **Notes for agents in another encoding.** `rbx setup` leaves a `CLAUDE.md` or `AGENTS.md` that is not UTF-8 as it is. Before, it replaced the file with its own note.
 - **Empty values in `rbx cmp`.** A property that is empty in one place and missing in the other counts as equal, and the answer no longer names it under "not compared" at times.
-- **Approval of very many new instances.** `rbx ps` that waits for approval names each new topmost instance once, with the number that comes in it, and is about ten times as fast for hundreds of thousands of them.
+- **Approval of very many new instances.** `rbx ps` that waits for approval names each new topmost instance once, with the number that comes in it, and is about ten times as fast for hundreds of thousands of them. With 300,000 new parts right below one service the list is there after about 14 s, with half the memory. It used to fail there with "Editor push review is unavailable".
 - **Memory of large pushes.** A push of very many new instances beside others needs about 30 % less memory.
 - **Names offered for one that is not there.** They are the same each time. Before, of two names that differ only in upper and lower case a random one was offered.
 

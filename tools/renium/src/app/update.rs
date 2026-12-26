@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
-use crate::system::files::{hex, home_directory, resolved_current_executable, sha256_hex};
+use crate::system::files::{
+    hex, home_directory, resolved_current_executable, retry_while_denied, sha256_hex,
+};
 use crate::system::tools::child_command;
 
 const DEFAULT_UPDATE_MANIFEST: &str =
@@ -2244,7 +2246,7 @@ fn recover_core_install(target_root: &Path) -> Result<()> {
             stages.first()
         };
         if let Some(recovery) = recovery {
-            fs::rename(recovery, target_root).with_context(|| {
+            move_folder(recovery, target_root).with_context(|| {
                 format!(
                     "Failed to restore Renium core from {} to {}",
                     recovery.display(),
@@ -2406,6 +2408,12 @@ fn remove_retired_images(parent: &Path) {
     }
 }
 
+/// Moves a folder of programs once Windows no longer denies it: a virus scanner
+/// holds a new program while it asks its server, Defender for up to 10 s.
+fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_while_denied(300, || fs::rename(from, to))
+}
+
 /// Puts a copy of the folder `source` in place of `target` once all of it is
 /// written.
 fn install_directory(source: &Path, target: &Path) -> Result<()> {
@@ -2413,7 +2421,7 @@ fn install_directory(source: &Path, target: &Path) -> Result<()> {
     let installed = if target.is_dir() {
         replace_core_directory(target, &prepared)
     } else {
-        fs::rename(&prepared, target)
+        move_folder(&prepared, target)
             .with_context(|| format!("Failed to install {}", target.display()))
     };
     if installed.is_err() {
@@ -2433,10 +2441,10 @@ fn replace_core_directory(target_root: &Path, prepared: &Path) -> Result<()> {
         std::process::id(),
         current_millis()
     ));
-    fs::rename(target_root, &backup)
+    move_folder(target_root, &backup)
         .with_context(|| format!("Failed to stage {}", target_root.display()))?;
-    if let Err(error) = fs::rename(prepared, target_root) {
-        let restore = fs::rename(&backup, target_root);
+    if let Err(error) = move_folder(prepared, target_root) {
+        let restore = move_folder(&backup, target_root);
         return Err(error)
             .with_context(|| format!("Failed to install {}", target_root.display()))
             .context(restore.err().map_or_else(
@@ -3840,6 +3848,31 @@ mod result_tests {
             [Some(root.join("gone")), None]
         ));
         assert!(!is_installed_program(&extension, folders("core")));
+    }
+
+    #[test]
+    fn a_new_program_folder_waits_for_a_program_that_reads_it() {
+        let root = crate::tests::support::temp_dir("held-program");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let [installed, new] = ["installed", "new"].map(|name| {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("program"), name).unwrap();
+            root.join(name)
+        });
+        let held = fs::File::open(new.join("program")).unwrap();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let replaced = replace_core_directory(&installed, &new);
+        reader.join().unwrap();
+        replaced.unwrap();
+        assert_eq!(
+            fs::read_to_string(installed.join("program")).unwrap(),
+            "new"
+        );
     }
 
     #[test]

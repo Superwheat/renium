@@ -465,7 +465,7 @@ fn look(args: &MonitorArgs, top: usize) -> Result<Value> {
                 })
             };
             thread::scope(|scope| {
-                let server = scope.spawn(|| side(true));
+                let server = scope.spawn(crate::studio::bridge::for_request(|| side(true)));
                 let to_client = client.then(|| side(false)).transpose()?;
                 let mut result = server.join().expect("the server's count")?;
                 let sent =
@@ -719,7 +719,9 @@ fn download(first: &Value, call: impl Fn(Value) -> Result<Value> + Sync) -> Resu
     };
     let mut bytes = decoded(first)?;
     let pages: Vec<_> = (2..=total.div_ceil(PAGE_BYTES)).collect();
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
     let page = |page| {
+        let _request = request.enter();
         decoded(&call(
             json!({"action": "page", "captureId": id, "page": page}),
         )?)

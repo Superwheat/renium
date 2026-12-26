@@ -1,7 +1,9 @@
 use super::ThreadDpiAwareness;
+use crate::system::LockRecover;
 use anyhow::{Result, bail};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::cell::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, DEFAULT_GUI_FONT, DT_CENTER, DT_SINGLELINE,
@@ -31,10 +33,57 @@ const OUTLINE_WIDTH: usize = 3;
 const PLACEMENT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 const BADGE_TEXT: &str = concat!("Renium ", env!("CARGO_PKG_VERSION"));
 
-static KEYBOARD_TARGET: AtomicIsize = AtomicIsize::new(0);
-static VIEWPORT: AtomicIsize = AtomicIsize::new(0);
-static SHIELD_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static YIELDING: AtomicBool = AtomicBool::new(false);
+/// A shield that is up, over the `viewport` of the Studio window `top`.
+struct Shield {
+    viewport: isize,
+    top: isize,
+    window: isize,
+    yielding: AtomicBool,
+}
+
+static SHIELDS: Mutex<Vec<Arc<Shield>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The shield this thread keeps up. Windows calls its hooks on it.
+    static OWN: OnceCell<Arc<Shield>> = const { OnceCell::new() };
+}
+
+impl Shield {
+    /// None where the window has one already.
+    fn raise(viewport: isize, top: isize, window: isize) -> Option<Arc<Self>> {
+        let mut shields = SHIELDS.lock_recover();
+        if shields.iter().any(|shield| shield.top == top) {
+            return None;
+        }
+        let shield = Arc::new(Self {
+            viewport,
+            top,
+            window,
+            yielding: AtomicBool::new(false),
+        });
+        shields.push(Arc::clone(&shield));
+        OWN.with(|own| _ = own.set(Arc::clone(&shield)));
+        Some(shield)
+    }
+
+    fn is_up(&self) -> bool {
+        (SHIELDS.lock_recover().iter()).any(|shield| shield.window == self.window)
+    }
+
+    fn lower(&self) {
+        SHIELDS
+            .lock_recover()
+            .retain(|shield| shield.window != self.window);
+    }
+
+    fn rect(&self) -> Option<RECT> {
+        viewport_rect(self.viewport as HWND, self.top as HWND)
+    }
+
+    fn is_in_front(&self) -> bool {
+        unsafe { GetForegroundWindow() as isize == self.top }
+    }
+}
 
 pub(super) struct InputShield {
     stop: Arc<AtomicBool>,
@@ -51,20 +100,18 @@ impl Drop for InputShield {
 }
 
 pub(super) struct MouseYield {
-    shield: isize,
+    shield: Option<Arc<Shield>>,
 }
 
 impl Drop for MouseYield {
     fn drop(&mut self) {
-        if self.shield == 0 {
+        let Some(shield) = &self.shield else {
             return;
+        };
+        if shield.is_up() && shield.rect().is_some() {
+            unsafe { ShowWindow(shield.window as HWND, SW_SHOWNOACTIVATE) };
         }
-        let viewport = VIEWPORT.load(Ordering::Acquire);
-        let top = KEYBOARD_TARGET.load(Ordering::Acquire);
-        if viewport_rect(viewport as HWND, top as HWND).is_some() {
-            unsafe { ShowWindow(self.shield as HWND, SW_SHOWNOACTIVATE) };
-        }
-        YIELDING.store(false, Ordering::Release);
+        shield.yielding.store(false, Ordering::Release);
     }
 }
 
@@ -78,30 +125,27 @@ pub(super) fn yield_mouse(viewport: isize, message: u32) -> MouseYield {
             | WM_RBUTTONUP
             | WM_MOUSEWHEEL
     );
-    let shield = if is_mouse && VIEWPORT.load(Ordering::Acquire) == viewport {
-        SHIELD_WINDOW.load(Ordering::Acquire)
-    } else {
-        0
-    };
-    if shield != 0 {
-        YIELDING.store(true, Ordering::Release);
-        unsafe { ShowWindow(shield as HWND, SW_HIDE) };
+    let shields = SHIELDS.lock_recover();
+    let of_viewport = |shield: &&Arc<Shield>| is_mouse && shield.viewport == viewport;
+    let shield = shields.iter().find(of_viewport).cloned();
+    drop(shields);
+    if let Some(shield) = &shield {
+        shield.yielding.store(true, Ordering::Release);
+        unsafe { ShowWindow(shield.window as HWND, SW_HIDE) };
     }
     MouseYield { shield }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if code >= 0 {
-        let target = KEYBOARD_TARGET.load(Ordering::Acquire);
         let input = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let system_key = input.vkCode == VK_MENU as u32
             || input.vkCode == VK_LWIN as u32
             || input.vkCode == VK_RWIN as u32
             || input.vkCode == VK_TAB as u32 && input.flags & LLKHF_ALTDOWN != 0;
-        if target != 0
-            && input.flags & LLKHF_INJECTED == 0
+        if input.flags & LLKHF_INJECTED == 0
             && !system_key
-            && unsafe { GetForegroundWindow() } as isize == target
+            && OWN.with(|own| own.get().is_some_and(|shield| shield.is_in_front()))
         {
             return 1;
         }
@@ -127,12 +171,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         )
     {
         let input = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        let viewport = VIEWPORT.load(Ordering::Acquire);
-        let top = KEYBOARD_TARGET.load(Ordering::Acquire);
+        let front = OWN.with(|own| own.get().filter(|shield| shield.is_in_front()).cloned());
         if input.flags & LLMHF_INJECTED == 0
-            && top != 0
-            && unsafe { GetForegroundWindow() } as isize == top
-            && viewport_rect(viewport as HWND, top as HWND).is_some_and(|rect| {
+            && front.and_then(|shield| shield.rect()).is_some_and(|rect| {
                 input.pt.x >= rect.left
                     && input.pt.x < rect.right
                     && input.pt.y >= rect.top
@@ -186,13 +227,6 @@ fn viewport_rect(viewport: HWND, top: HWND) -> Option<RECT> {
             right: end.x,
             bottom: end.y,
         })
-}
-
-fn clear_state() {
-    SHIELD_WINDOW.store(0, Ordering::Release);
-    VIEWPORT.store(0, Ordering::Release);
-    KEYBOARD_TARGET.store(0, Ordering::Release);
-    YIELDING.store(false, Ordering::Release);
 }
 
 unsafe extern "system" fn outline_window_proc(
@@ -370,25 +404,14 @@ fn run(
             return;
         }
     };
-    let owns_viewport = VIEWPORT
-        .compare_exchange(0, viewport, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok();
-    let owns_keyboard = owns_viewport
-        && KEYBOARD_TARGET
-            .compare_exchange(0, top, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-    if !owns_keyboard {
-        if owns_viewport {
-            VIEWPORT.store(0, Ordering::Release);
-        }
+    let Some(own) = Shield::raise(viewport, top, shield as isize) else {
         unsafe {
             DestroyWindow(outline);
             DestroyWindow(shield);
         }
         let _ = ready.send(Err("Another viewport input shield is active".to_string()));
         return;
-    }
-    SHIELD_WINDOW.store(shield as isize, Ordering::Release);
+    };
     let keyboard = unsafe {
         SetWindowsHookExW(
             WH_KEYBOARD_LL,
@@ -412,7 +435,7 @@ fn run(
         if !mouse.is_null() {
             unsafe { UnhookWindowsHookEx(mouse) };
         }
-        clear_state();
+        own.lower();
         unsafe {
             DestroyWindow(outline);
             DestroyWindow(shield);
@@ -432,7 +455,7 @@ fn run(
                 UnhookWindowsHookEx(mouse);
                 UnhookWindowsHookEx(keyboard);
             }
-            clear_state();
+            own.lower();
             unsafe {
                 DestroyWindow(outline);
                 DestroyWindow(shield);
@@ -447,7 +470,7 @@ fn run(
     }
     let _ = ready.send(Ok(()));
     while !stop.load(Ordering::Acquire) && unsafe { IsWindow(viewport as HWND) } != 0 {
-        if !YIELDING.load(Ordering::Acquire) {
+        if !own.yielding.load(Ordering::Acquire) {
             if let Some(rect) = viewport_rect(viewport as HWND, top as HWND) {
                 let next = unsafe { GetWindow(shield, GW_HWNDNEXT) };
                 let outline_next = unsafe { GetWindow(outline, GW_HWNDNEXT) };
@@ -500,7 +523,7 @@ fn run(
         UnhookWindowsHookEx(mouse);
         UnhookWindowsHookEx(keyboard);
     }
-    clear_state();
+    own.lower();
     unsafe {
         DestroyWindow(outline);
         DestroyWindow(shield);

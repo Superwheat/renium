@@ -123,7 +123,7 @@ pub(crate) fn push_staged_project(
         });
     }
     let staged = staged_context(context, stage, &push_args.project.src_root)?;
-    let _selection = bound_context::select(&staged);
+    let _selection = bound_context::select_for_thread(&staged);
     pin_edit_runtime(&staged, bridge)?;
     push_args
         .project
@@ -2052,19 +2052,6 @@ mod review_threshold_tests {
 
     #[test]
     fn a_staged_push_reviews_against_the_authored_projects_threshold() {
-        // Pinning the staged context selects it process-wide; keep this isolated.
-        if std::env::var_os("RENIUM_TEST_STAGED_REVIEW").is_none() {
-            let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "automation::reconcile::push_plan::review_threshold_tests::a_staged_push_reviews_against_the_authored_projects_threshold",
-                ])
-                .env("RENIUM_TEST_STAGED_REVIEW", "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
         let root = crate::tests::support::temp_dir("staged-review-threshold");
         fs::write(
             root.join("renium.project.jsonc"),

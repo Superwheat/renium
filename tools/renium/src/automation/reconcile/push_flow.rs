@@ -1591,7 +1591,7 @@ pub(super) fn try_zero_capture_bulk_restore(
         return Ok(Some(pushed.summary));
     }
     let replacement = reopened_push_context(zctx.context, &pushed.summary)?;
-    let _replacement_selection = replacement.as_ref().map(bound_context::select);
+    let _replacement_selection = replacement.as_ref().map(bound_context::select_for_thread);
     let active_context = replacement.as_ref().unwrap_or(zctx.context);
     let mut active_guard = zctx.guard.clone();
     if replacement.is_some() {
@@ -3051,7 +3051,7 @@ fn push_compared_project(
     }
 
     let replacement = reopened_push_context(context, &pushed.summary)?;
-    let _replacement_selection = replacement.as_ref().map(bound_context::select);
+    let _replacement_selection = replacement.as_ref().map(bound_context::select_for_thread);
     let context = replacement.as_ref().unwrap_or(context);
     if replacement.is_some() {
         // The old process and its observation epoch ended intentionally. Never
