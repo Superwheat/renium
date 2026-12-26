@@ -598,6 +598,11 @@ pub(crate) fn is_foreign(program: &str, pid: u32) -> bool {
         })
 }
 
+fn is_older(file: &Path, limit: Duration) -> bool {
+    let at = fs::metadata(file).and_then(|file| file.modified());
+    at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
+}
+
 fn folder() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("headless"))
 }
@@ -712,11 +717,17 @@ impl Session {
     ) -> Result<Self> {
         fs::create_dir_all(sessions)?;
         let left = fs::read_dir(sessions)?.flatten().map(|left| left.path());
-        let mut left = left.collect::<Vec<_>>();
-        left.retain(|file| file.extension() == Some(OsStr::new("place")));
+        let left = left.collect::<Vec<_>>();
         thread::spawn(move || {
-            for place in left {
-                Self(place.with_extension("json")).forget_dead();
+            for file in left {
+                match file.extension().and_then(OsStr::to_str) {
+                    Some("place") => Self(file.with_extension("json")).forget_dead(),
+                    // Of a film whose Renium was ended.
+                    Some("png" | "wav" | "part") if is_older(&file, FAILURE_KEPT) => {
+                        let _ = fs::remove_file(file);
+                    }
+                    _ => {}
+                }
             }
         });
         let now = std::time::UNIX_EPOCH.elapsed()?.as_millis();
@@ -769,10 +780,6 @@ impl Session {
     /// Removes the files of a program that has ended or failed. One that was
     /// killed left them, and its place tells that where it opens next.
     fn forget_dead(&self) {
-        let older = |file: &Path, limit| {
-            let at = fs::metadata(file).and_then(|file| file.modified());
-            at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
-        };
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
             Ok(Some(Ready::Listens { port, .. })) => {
@@ -784,9 +791,9 @@ impl Session {
                 false
             }
             // Its place may still open again, which tells why it ended.
-            Ok(Some(Ready::Failed { .. })) => older(&self.0, FAILURE_KEPT),
+            Ok(Some(Ready::Failed { .. })) => is_older(&self.0, FAILURE_KEPT),
             // Another Renium may still start it.
-            Ok(None) => older(&self.place_file(), START_LIMIT),
+            Ok(None) => is_older(&self.place_file(), START_LIMIT),
             Err(_) => false,
         };
         if ended {
@@ -1207,6 +1214,9 @@ mod tests {
                 [PROGRAM, "Renium.rbxm", "sessions"].map(|name| home.0.join(name));
             open_with(&program, &plugin, &sessions, &target(home, file), started)
         };
+        fs::create_dir(home.0.join("sessions")).unwrap();
+        let of_a_film = fs::File::create(home.0.join("sessions/1-1.2-3-00001.png"));
+        (of_a_film.unwrap().set_modified(SystemTime::UNIX_EPOCH)).unwrap();
         let mut told = None;
         let mut starts = |pid| told = Some((pid, vinegar::place_file(pid)));
         let pid = start(&home, "My Game.rbxl", &mut starts).unwrap();
