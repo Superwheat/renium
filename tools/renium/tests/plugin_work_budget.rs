@@ -6,7 +6,8 @@ fn fallback_enumeration_publishes_only_after_its_last_yield() -> mlua::Result<()
     lua.load(r#"
         local now, generation = 0, 0
         os.clock = function() return now end
-        task = {wait = function() generation += 1 end}
+        task = {wait = function() generation += 1 end, defer = function() end}
+        coroutine = {running = function() end, yield = function() end}
         Config = {LUA_SOURCE_CLASS={Script=true}, studioChanges={serviceGeneration=function() return generation end}}
         ALLOWED_SERVICES = {Workspace=true}
         stateByService = {}
@@ -52,13 +53,16 @@ fn bulk_instance_reconcile_checks_ownership_after_yielding() -> mlua::Result<()>
         now, yields, writes, owned = 0, 0, 0, true
         BridgeIdentity = {newChildIndex = function() return {} end}
         os.clock = function() return now end
-        task = {wait = function() yields += 1; owned = false end}
+        task = {wait = function() yields += 1; owned = false end, defer = function() end}
+        coroutine = {running = function() end, yield = function() end}
         local entries = {}
         for i=1,200 do entries[i] = {previousPathSegments={}, key=tostring(i), className="Part", pathSegments={"Workspace", tostring(i)}} end
         sortedInstanceEntries = function() return entries end
         validatedChangeService = function() return "Workspace", {Name="Workspace"} end
         liveHydrateEnabled = function() return true end
         resolveEntryParent = function() return "parent" end
+        liveInstance = function() end
+        resolveEntryInstance = function() end
         syncDesiredEntry = function(entry, _, _, stats)
             assert(owned, "must never mutate after losing ownership")
             writes += 1
@@ -109,7 +113,8 @@ fn fallback_serialization_yields_and_rejects_interleaved_edits() -> mlua::Result
             yields += 1
             now += 0.03
             if editOnYield then generation += 1 end
-        end}
+        end, defer = function() end}
+        coroutine = {running = function() end, yield = function() end}
         Config = {
             studioChanges = {serviceGeneration = function() return generation end},
             getCompactInstanceBatchVariantCacheKey = function() return "batch" end,
