@@ -7968,6 +7968,13 @@ pub(crate) fn holds_unread_instances(document: &SettingsBytecode) -> bool {
         .any(|instance| crate::settings::held::stands_unchanged(&instance.properties))
 }
 
+/// The ids of the instances a document left in its store file.
+pub(crate) fn unread_ids(document: &SettingsBytecode) -> impl Iterator<Item = &str> {
+    (document.instances.iter())
+        .filter(|instance| crate::settings::held::stands_unchanged(&instance.properties))
+        .map(|instance| instance.settings_id.as_str())
+}
+
 const STORE_CHANGED: &str = "A store changed while its push was being prepared; retry the sync";
 
 /// Reads every instance a document left in its store file: afterwards it is
@@ -8000,6 +8007,38 @@ pub(crate) fn read_unread_instances(document: &mut SettingsBytecode, store: &[u8
     Ok(())
 }
 
+/// Reads the instances at `rows`, which a document left in its store file,
+/// each as a whole decode of the file gives it.
+pub(crate) fn read_rows(
+    document: &mut SettingsBytecode,
+    store: &[u8],
+    rows: &[usize],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let (read, ids) = crate::settings::bytecode::property_edit::decode_rows(store, rows)?;
+    let same_place = |(row, read): (&usize, &SettingsBytecodeInstance)| {
+        let held = &document.instances[*row];
+        read.name == held.name
+            && read.class_name == held.class_name
+            && read.parent_index == held.parent_index
+    };
+    let held = document
+        .instances
+        .iter()
+        .map(|instance| &instance.settings_id);
+    anyhow::ensure!(
+        ids.iter().eq(held) && rows.iter().zip(&read).all(same_place),
+        STORE_CHANGED
+    );
+    let read = crate::automation::reconcile::rows_as_whole(&document.instances, read, false)?;
+    for (row, read) in rows.iter().zip(read) {
+        document.instances[*row] = read;
+    }
+    Ok(())
+}
+
 /// The document of a store file with only some of its instances read: the
 /// ones `document` has read, and the ones at `rows`, each as a whole decode
 /// of the file gives it. Every other instance holds no value.
@@ -8017,15 +8056,6 @@ pub(crate) fn read_instances(
         .copied()
         .filter(|row| document.instances.get(*row).is_some_and(unread))
         .collect::<Vec<_>>();
-    let (read, ids) = crate::settings::bytecode::property_edit::decode_rows(store, &rows)?;
-    anyhow::ensure!(
-        ids.len() == document.instances.len()
-            && ids
-                .iter()
-                .zip(&document.instances)
-                .all(|(id, instance)| *id == instance.settings_id),
-        STORE_CHANGED
-    );
     let mut partly = SettingsBytecode {
         version: document.version,
         instances: document
@@ -8045,21 +8075,7 @@ pub(crate) fn read_instances(
             })
             .collect(),
     };
-    for (index, mut row) in rows.iter().zip(read) {
-        let held = &partly.instances[*index];
-        anyhow::ensure!(
-            row.name == held.name
-                && row.class_name == held.class_name
-                && row.parent_index == held.parent_index,
-            STORE_CHANGED
-        );
-        crate::settings::held::hold_payloads(&mut row.properties);
-        partly.instances[*index] = row;
-    }
-    for &index in &rows {
-        stabilize_rows(&mut partly, index..index + 1, &ids);
-        canonicalize_instances(std::slice::from_mut(&mut partly.instances[index]))?;
-    }
+    read_rows(&mut partly, store, &rows)?;
     Ok(partly)
 }
 

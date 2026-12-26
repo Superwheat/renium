@@ -272,17 +272,20 @@ pub(crate) fn prepare_project_replacement_importing(
                     retained
                 }
             };
-            // Instances stay in their store file only for the import of a
-            // whole service, which reads that file: every other push creates
-            // the files' instances one by one from what each holds, and a
-            // store that took its viewport camera from Studio is another
-            // document than its file gives.
+            // Instances stay in their store file only for an import, which
+            // reads that file: that of a whole service, or of the new ones
+            // below another. A store that took its viewport camera from Studio
+            // is another document than its file gives, so its service is not
+            // imported from there.
             if crate::settings::equivalence::holds_unread_instances(&current)
-                && (!service_has_only_native_containers(&previous)
-                    || !stated && states_viewport(&current))
                 && let Some(SnapshotEntry::File(bytes)) = desired.entries.get(path)
             {
-                crate::settings::equivalence::read_unread_instances(&mut current, bytes)?;
+                let is_whole = service_has_only_native_containers(&previous);
+                if !is_whole && imported.is_some() && mapped_store_target(path).is_none() {
+                    read_beside_new(&mut current, &previous, bytes)?;
+                } else if !is_whole || !stated && states_viewport(&current) {
+                    crate::settings::equivalence::read_unread_instances(&mut current, bytes)?;
+                }
             }
             Ok((
                 path.clone(),
@@ -302,6 +305,33 @@ pub(crate) fn prepare_project_replacement_importing(
         }
     }
     Ok(unchanged)
+}
+
+/// Reads the instances the files' copy left in its store file, but those below
+/// a new one that nothing of `previous` stands below: what imports that one
+/// reads the file.
+fn read_beside_new(
+    current: &mut SettingsBytecode,
+    previous: &SettingsBytecode,
+    store: &[u8],
+) -> Result<()> {
+    let held = (previous.instances.iter())
+        .map(|instance| instance.settings_id.as_str())
+        .collect::<HashSet<_>>();
+    let below_new = crate::editor::diff::below_new_roots(current, |id| !held.contains(id));
+    let rows = (current.instances.iter().zip(below_new).enumerate())
+        .filter(|(_, (instance, below_new))| {
+            crate::settings::held::stands_unchanged(&instance.properties)
+                && (!below_new || instance.class_name == "PackageLink")
+        })
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    let read = super::unlike_rows::instances_at(store, &current.instances, &rows)?;
+    let read = rows_as_whole(&current.instances, read, false)?;
+    for (row, read) in rows.into_iter().zip(read) {
+        current.instances[row] = read;
+    }
+    Ok(())
 }
 
 /// Whether a Workspace store names the camera of its viewport.

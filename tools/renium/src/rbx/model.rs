@@ -2451,7 +2451,8 @@ pub(crate) fn prepare_rbx_place<'a>(
                     crate::rbx::encode::json_to_rbx_property_variant(value,
                         crate::rbx::encode::rbx_property_descriptor(database, &service, "CurrentCamera"), database, &refs)
                 }).and_then(|value| match value { RbxVariant::Ref(target) if target.is_some() => Some(target), _ => None });
-                crate::rbx::import_rows::reference_scopes(&document, &service, root_index, &children, &refs, limit, viewport)
+                let imported = import_properties.additive_imported_rows.get(&service);
+                crate::rbx::import_rows::reference_scopes(&document, &service, root_index, &children, &refs, (limit, viewport, imported))
             }).unwrap_or_default();
         // One very large service must not serialize all conversion work
         // onto one worker. Indexed chunks preserve the original order;

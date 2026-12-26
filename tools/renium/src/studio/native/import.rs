@@ -37,7 +37,7 @@ use crate::settings::bytecode::{
 };
 use crate::settings::equivalence::{
     align_settings_ids_to_reference, holds_unread_instances, settings_documents_equivalent,
-    stabilize_settings_reference_ids,
+    stabilize_settings_reference_ids, unread_ids,
 };
 use crate::settings::held::stands_unchanged;
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
@@ -2432,14 +2432,17 @@ pub(crate) fn build_editor_binary_import_with_documents(
             )
         })
         .collect::<HashSet<_>>();
-    let unread_rows = changes
-        .native_property_documents
-        .iter()
-        .filter(|(service, document)| {
-            !(selection.additive_roots.iter()).any(|above| above.service == **service)
-                && crate::settings::equivalence::holds_unread_instances(document)
-                && !written_services.contains(*service)
-        })
+    let replaced = (changes.native_property_documents.iter()).filter(|(service, document)| {
+        !selection.adds_to(service) && holds_unread_instances(document)
+    });
+    let added_to = changes.partly_read.iter().filter(|(service, document)| {
+        let created = changes.created.ids.get(*service);
+        selection.adds_to(service)
+            && created.is_some_and(|created| unread_ids(document).any(|id| created.contains(id)))
+    });
+    let unread_rows = replaced
+        .chain(added_to)
+        .filter(|(service, _)| !written_services.contains(*service))
         .map(|(service, document)| {
             (
                 service.clone(),
@@ -3131,6 +3134,7 @@ fn build_editor_binary_import_for_services(
             .cmp(&explorer_service_order(b).unwrap_or(usize::MAX))
             .then_with(|| a.cmp(b))
     });
+    let left_in_file = (properties.unread_rows.keys().cloned()).collect::<HashSet<_>>();
     let prepare = || {
         let started = Instant::now();
         let mut by_service = BTreeMap::<_, Vec<_>>::new();
@@ -3150,9 +3154,21 @@ fn build_editor_binary_import_for_services(
             let mut whole = false;
             if let Some(document) = document_overrides.get(service) {
                 let rows = additive_subtree(document, service, &roots);
+                let added = rows.as_ref().map(imported);
+                if left_in_file.contains(service) {
+                    // Without a document the build reads the store file.
+                    additive_imported.extend(added.map(|added| (service.clone(), added)));
+                    document_overrides.remove(service);
+                    continue;
+                }
+                whole = !holds_unread_instances(document);
+                // Where most of a store is new, the rest of it takes less than
+                // a copy of what is.
+                let most = document.instances.len() / 2;
                 if let Some(rows) = rows.as_ref()
-                    && !(rows.selected.iter())
-                        .filter(|row| !rows.anchors.contains(row))
+                    && let Some(added) = &added
+                    && !(whole && added.len() > most)
+                    && !(added.iter())
                         .any(|&row| stands_unchanged(&document.instances[row].properties))
                     && additive_references_stand_alone(document, service, rows)?
                 {
@@ -3161,9 +3177,8 @@ fn build_editor_binary_import_for_services(
                     document_overrides.insert(service.clone(), document);
                     continue;
                 }
-                whole = !holds_unread_instances(document);
-                if whole && let Some(rows) = rows.as_ref() {
-                    additive_imported.insert(service.clone(), imported(rows));
+                if whole {
+                    additive_imported.extend(added.map(|added| (service.clone(), added)));
                 }
             }
             let path = service_settings_path(&service_dir);
@@ -3171,7 +3186,7 @@ fn build_editor_binary_import_for_services(
                 crate::app::output::log_global(
                     5,
                     format_args!(
-                        "[renium] additive {service} needs the complete reference index; keeping its prepared document"
+                        "[renium] additive {service} is built from its whole prepared document"
                     ),
                 );
             } else if path.is_file() {

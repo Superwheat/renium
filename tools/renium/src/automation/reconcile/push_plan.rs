@@ -955,7 +955,7 @@ fn solid_geometry_replaced(
 }
 
 /// `store_target` of a store that holds one folder of a service.
-fn mapped_store_target(path: &Path) -> Option<Vec<String>> {
+pub(super) fn mapped_store_target(path: &Path) -> Option<Vec<String>> {
     crate::project::storage::store_target(path).filter(|target| target.len() > 1)
 }
 
