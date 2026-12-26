@@ -10,6 +10,14 @@ __declspec(noinline) std::int64_t StudioNow() { return Seconds() + 4; }
 __declspec(noinline) std::int64_t GameTime() { return std::min<std::int64_t>(_time64(nullptr), GameNow() - 3) + 1; }
 __declspec(noinline) std::int64_t StudioTime() { return std::max<std::int64_t>(_time64(nullptr), StudioNow() - 4) + 2; }
 
+// The way of a server's time and of the packets that carry it.
+__declspec(noinline) std::int64_t Wall() { return Seconds() + 5; }
+__declspec(noinline) std::int64_t ServerTime() { return Wall() - 4; }
+__declspec(noinline) std::int64_t PacketTime() {
+    if (second < 0) std::puts("[Test] The negotiated peer clock could not open its channel");
+    return Wall() - 3;
+}
+
 double Clock() {
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
@@ -31,7 +39,7 @@ int main() {
     ReniumPace(&input);
     CHECK(input.status == kRuns && coarse == 0);
     TestThePace({
-        &Clock, &GameTime, &StudioTime,
+        &Clock, &GameTime, &ServerTime, &PacketTime, &StudioTime,
         [](std::tm& date, std::int64_t time) { return _gmtime64_s(&date, &time) == 0; },
         {&WaitForAddress, [](double seconds) { Sleep(static_cast<DWORD>(seconds * 1000)); }},
     });

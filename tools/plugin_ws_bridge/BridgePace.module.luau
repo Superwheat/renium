@@ -13,6 +13,7 @@ local FIRST, KIND, ARGUMENT, YEAR = 5e15, 1e12, 1e6, 6200
 local STATE, WANTS, FRAME_BEGINS, FRAME_ENDS, LEARN, LEARN_END = 0, 1, 2, 3, 4, 5
 local WAITS, REAL_TIME, FACT, SESSIONS = 1, 2, 4, 16
 local FOLLOWS_ENDS, FOLLOWS_POSITIONS = 1, 2
+local SERVER_TIME = 1
 local ENDS = { "%.Ended%f[^%w_]", "%.DidLoop%f[^%w_]", "until[^\n]-%.I?s?Playing", "while[^\n]-%.I?s?Playing" }
 local SHORT_SOUND_SECONDS = 10
 local READING_SECONDS = 0.004
@@ -43,6 +44,7 @@ end
 local function learn(id: number)
 	ask(LEARN, 0, id)
 	local _ = { os.time(), os.date("!%S"), DateTime.now() }
+	ask(LEARN, SERVER_TIME, id)
 	-- It takes the date only when its last answer is a microsecond old.
 	local first = workspace:GetServerTimeNow()
 	for _ = 1, SERVER_TIME_READS do

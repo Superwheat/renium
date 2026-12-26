@@ -100,7 +100,7 @@ local function world(helper: boolean, players: number, scripts)
 		local argument = rest % KIND // ARGUMENT
 		table.insert(self.asked, kind)
 		assert(kind == 0 or rest % ARGUMENT > 0, "a session tells who it is")
-		learning = if kind == 4 then true elseif kind == 5 then false else learning
+		learning = if kind == 4 then argument == 1 elseif kind == 5 then false else learning
 		if kind == 1 or kind == 3 then
 			wanted, seen = argument, kind == 3
 			facts = argument // 4 % 4

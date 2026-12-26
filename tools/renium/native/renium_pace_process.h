@@ -2,6 +2,7 @@
 // What the clock of a test needs in each of its processes, alike on every
 // system. The file that includes this has included the system's sockets, and
 // gives it the real clock in `Now` and what ends a wait in `Skipped`.
+#include <cstring>
 #include <initializer_list>
 #include <mutex>
 #include <string_view>
@@ -75,25 +76,90 @@ struct Caller {
     void* frames[2];
     bool operator==(const Caller&) const = default;
 };
+enum class Learns : std::uint32_t { Dates, ServerTime, Nothing };
+struct Known {
+    Caller caller;
+    Learns by;
+    bool moves;
+};
 std::mutex learning;
-Caller learned[16];
-std::atomic<std::uint32_t> learnedCount{0};
-thread_local bool learns = false;
+Known known[32];
+std::atomic<std::uint32_t> knownCount{0};
+thread_local Learns learns = Learns::Nothing;
 
-bool AsksForCaller() { return shared->wall.load(std::memory_order_acquire) || learns; }
+bool AsksForCaller() { return shared->wall.load(std::memory_order_acquire) || learns != Learns::Nothing; }
+
+struct Range {
+    const char* begin;
+    const char* end;
+    bool Holds(const void* at) const { return at >= begin && at < end; }
+};
+Range StudioCode();
+Range StudioTexts();
+
+// The place that an instruction, or two of them, name relative to themselves.
+#if defined(__aarch64__) || defined(_M_ARM64)
+constexpr std::ptrdiff_t kInstruction = 4;
+const char* NamedBy(const char* instruction) {
+    std::uint32_t words[2];
+    std::memcpy(words, instruction, sizeof(words));
+    const auto [adrp, add] = words;
+    const auto into = adrp & 31;
+    if ((adrp & 0x9f000000) != 0x90000000 || (add & 0xffc003ff) != (0x91000000 | into << 5 | into)) return nullptr;
+    const auto pages = static_cast<std::int32_t>((adrp & 0xffffe0) << 8 | (adrp >> 29 & 3) << 11) >> 11;
+    return reinterpret_cast<const char*>((reinterpret_cast<std::uintptr_t>(instruction) & ~0xfffull) + pages * 4096ll + (add >> 10 & 0xfff));
+}
+#else
+constexpr std::ptrdiff_t kInstruction = 1;
+const char* NamedBy(const char* lea) {
+    std::int32_t distance;
+    std::memcpy(&distance, lea + 3, sizeof(distance));
+    const auto* bytes = reinterpret_cast<const unsigned char*>(lea);
+    return (bytes[0] & 0xfb) == 0x48 && bytes[1] == 0x8d && (bytes[2] & 0xc7) == 5 ? lea + 7 + distance : nullptr;
+}
+#endif
+
+// A server dates packets for its clients, by which `GetServerTimeNow` goes
+// there, and no script can make it do so to learn from. It reads the date
+// through the function that `GetServerTimeNow` uses, in the files that log
+// these. What else goes through that function dates timers, and those must not
+// jump.
+constexpr std::string_view kPacketTexts[] = {"peer clock could not open", "Accepted new H3 connection"};
+constexpr std::ptrdiff_t kSameFile = 0x8000;
+constexpr std::size_t kTextLength = 128;
+
+bool DatesPackets(const void* call) {
+    const auto code = StudioCode(), texts = StudioTexts();
+    if (!code.Holds(call)) return false;
+    const auto* const at = static_cast<const char*>(call);
+    const auto* const last = at + std::min(kSameFile, code.end - at);
+    for (const auto* place = at - std::min(kSameFile, at - code.begin); place < last; place += kInstruction) {
+        const auto* text = NamedBy(place);
+        if (!texts.Holds(text)) continue;
+        const std::string_view said(text, std::min<std::size_t>(kTextLength, texts.end - text));
+        for (const auto wanted : kPacketTexts)
+            if (said.substr(0, said.find('\0')).find(wanted) != said.npos) return true;
+    }
+    return false;
+}
 
 std::int64_t WallAhead(const Caller& caller) {
-    const auto count = learnedCount.load(std::memory_order_acquire);
-    if (std::find(learned, learned + count, caller) != learned + count) return shared->wall.load(std::memory_order_acquire);
-    if (learns) {
-        const std::lock_guard lock(learning);
-        const auto last = learnedCount.load();
-        if (last < std::size(learned)) {
-            learned[last] = caller;
-            learnedCount.store(last + 1, std::memory_order_release);
-        }
+    const auto wall = shared->wall.load(std::memory_order_acquire);
+    const auto count = knownCount.load(std::memory_order_acquire);
+    bool likeServerTime = false;
+    for (const auto* one = known; one < known + count; ++one) {
+        if (one->caller == caller) return one->moves ? wall : 0;
+        likeServerTime |= one->by == Learns::ServerTime && one->caller.frames[0] == caller.frames[0];
     }
-    return 0;
+    const bool taught = learns != Learns::Nothing;
+    if (count == std::size(known) || !(taught || likeServerTime)) return 0;
+    const bool moves = taught || DatesPackets(caller.frames[1]);
+    const std::lock_guard lock(learning);
+    if (knownCount.load() == count) {
+        known[count] = {caller, learns, moves};
+        knownCount.store(count + 1, std::memory_order_release);
+    }
+    return moves ? wall : 0;
 }
 
 // A request to somewhere else takes its real time, from the search for its host
@@ -184,8 +250,8 @@ bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
     case Ask::Wants:
         if (!Wants(*shared, question.id, question.argument, Now(), second)) Skipped();
         break;
-    case Ask::Learn: learns = true; break;
-    case Ask::LearnEnd: learns = false; break;
+    case Ask::Learn: learns = question.argument ? Learns::ServerTime : Learns::Dates; break;
+    case Ask::LearnEnd: learns = Learns::Nothing; break;
     case Ask::Count: break;
     }
     Answer(*shared, *date, second);

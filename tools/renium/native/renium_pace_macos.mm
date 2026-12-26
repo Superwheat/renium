@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach/clock.h>
@@ -39,6 +40,7 @@ constexpr double kPresentSeconds = 60;
 
 using RealTime = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>;
 mach_timebase_info_data_t timebase;
+const mach_header_64* studio = nullptr;
 clock_serv_t uptimeClock = MACH_PORT_NULL;
 
 // What the helper calls itself has a start that is right before Studio is looked at.
@@ -175,6 +177,14 @@ void OnSleepFor(const std::chrono::nanoseconds* length) {
 std::uint64_t OnTicks() { return static_cast<std::uint64_t>(Now() + Ahead()); }
 double OnMediaTime() { return realMediaTime() + static_cast<double>(Nanos(Ahead())) / kNanos; }
 std::int64_t OnSteady() { return realSteady() + Nanos(Ahead()); }
+
+Range Section(const char* wanted) {
+    unsigned long size = 0;
+    const auto* begin = reinterpret_cast<const char*>(getsectiondata(studio, "__TEXT", wanted, &size));
+    return {begin, begin + size};
+}
+Range StudioCode() { return Section("__text"); }
+Range StudioTexts() { return Section("__cstring"); }
 
 // The functions of Studio that this call came through, from the innermost.
 __attribute__((always_inline)) inline std::int64_t WallNanosAhead(std::uint32_t callers) {
@@ -411,16 +421,16 @@ struct Import {
 
 // The slots of Studio through which it reads its clock and waits. Null: they are all there.
 const char* FindImports(std::vector<Import>& found) {
-    const mach_header_64* header = nullptr;
     std::intptr_t slide = 0;
-    for (std::uint32_t at = 0; at < _dyld_image_count() && !header; ++at)
+    for (std::uint32_t at = 0; at < _dyld_image_count(); ++at)
         if (const auto* image = _dyld_get_image_header(at); image && image->filetype == MH_EXECUTE) {
-            header = reinterpret_cast<const mach_header_64*>(image);
+            studio = reinterpret_cast<const mach_header_64*>(image);
             slide = _dyld_get_image_vmaddr_slide(at);
+            break;
         }
-    if (!header) return "Studio has no main image";
+    if (!studio) return "Studio has no main image";
     const auto hooks = Hooks();
-    EachImport(header, slide, [&](void** slot, const char* name) {
+    EachImport(studio, slide, [&](void** slot, const char* name) {
         for (const auto& hook : hooks)
             if (!std::strcmp(name, hook.name)) found.push_back({slot, hook});
     });

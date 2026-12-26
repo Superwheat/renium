@@ -141,6 +141,8 @@ void HoldsWhileItConnects() {
 struct System {
     double (*clock)();
     std::int64_t (*gameTime)();
+    std::int64_t (*serverTime)();
+    std::int64_t (*packetTime)();
     std::int64_t (*studioTime)();
     bool (*date)(std::tm&, std::int64_t);
     std::vector<void (*)(double)> waits;
@@ -168,6 +170,8 @@ void MovesTheClocksOfAProcess(const System& system) {
     std::thread server(session, 1), client(session, 2);
     tell(Ask::Learn, 0);
     system.gameTime();
+    tell(Ask::Learn, 0, 1);
+    system.serverTime();
     tell(Ask::LearnEnd, 0);
     const auto takes = [&](void (*wait)(double), double length) {
         const auto game = system.clock();
@@ -181,7 +185,7 @@ void MovesTheClocksOfAProcess(const System& system) {
     for (std::size_t i = 0; i < 6; ++i) waited += takes(system.waits[i % system.waits.size()], 0.9);
     std::printf("5.4 s of a test in %.2f s, %d long frames, %u skips\n", waited, longFrames.load(), shared->skips.load());
     CHECK(waited < 3);
-    CHECK(system.gameTime() - system.studioTime() >= 2);
+    for (const auto followed : {system.gameTime, system.serverTime, system.packetTime}) CHECK(followed() - system.studioTime() >= 2);
     tell(Ask::Wants, 2, wants[2] = kRealTime);
     CHECK(takes(system.waits[0], 0.1) > 0.09);
     ends = true;

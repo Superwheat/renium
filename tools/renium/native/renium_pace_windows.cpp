@@ -91,6 +91,18 @@ DWORD WINAPI OnTicks() { return realTicks() + static_cast<DWORD>(AheadMs()); }
 ULONGLONG WINAPI OnTicks64() { return realTicks64() + AheadMs(); }
 DWORD WINAPI OnTimeGetTime() { return realTimeGetTime() + static_cast<DWORD>(AheadMs()); }
 
+Range Section(const char* wanted) {
+    const auto* image = reinterpret_cast<const char*>(GetModuleHandleW(nullptr));
+    const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
+    const auto* section = IMAGE_FIRST_SECTION(header);
+    for (int left = header->FileHeader.NumberOfSections; left; --left, ++section)
+        if (!std::strncmp(reinterpret_cast<const char*>(section->Name), wanted, sizeof(section->Name)))
+            return {image + section->VirtualAddress, image + section->VirtualAddress + section->Misc.VirtualSize};
+    return {};
+}
+Range StudioCode() { return Section(".text"); }
+Range StudioTexts() { return Section(".rdata"); }
+
 __declspec(noinline) std::int64_t WallAhead(DWORD callers) {
     if (!AsksForCaller()) return 0;
     Caller caller{};
