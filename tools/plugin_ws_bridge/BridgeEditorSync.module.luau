@@ -22,6 +22,7 @@ local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
+local ReflectionService = game:GetService("ReflectionService")
 local EncodingService = game:GetService("EncodingService")
 local RunService = game:GetService("RunService")
 local Selection = game:GetService("Selection")
@@ -4835,9 +4836,18 @@ function TransactionState.classDefaults(className: string, ctx: { [string]: any 
 	if defaults == nil then
 		local isMade, new = pcall(Instance.new, className)
 		defaults = { { name = "Tags", value = {} } }
+		local function add(name: string)
+			local value = if isMade then select(2, readProperty(new, name)) else nil
+			defaults[#defaults + 1] = { name = name, value = value }
+		end
 		for _, entry in ipairs(ctx.getPropertySchema(className)) do
-			local value = if isMade then select(2, readProperty(new, entry[1])) else nil
-			defaults[#defaults + 1] = { name = entry[1], value = value }
+			add(entry[1])
+		end
+		-- Those that Studio is ahead of the reflection data with.
+		for _, property in ipairs(ReflectionService:GetPropertiesOfClass(className) or {}) do
+			if property.Serialized and RbxDomModule.findCanonicalPropertyDescriptor(className, property.Name) == nil then
+				add(property.Name)
+			end
 		end
 		if isMade then
 			new:Destroy()
@@ -4852,6 +4862,17 @@ end
 -- what else a new instance does not hold. One that cannot be read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
+	-- The files have no type for an enum item under a name the reflection data
+	-- lacks, only its number.
+	local function saved(name: string, value: any): any
+		if type(value) == "table" then
+			return value
+		elseif typeof(value) == "EnumItem" and string.sub(name, 1, 1) ~= "@"
+			and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, name) == nil then
+			return { _type = "EnumItem", name = tostring(value.Value) }
+		end
+		return ctx.serializeValue(value)
+	end
 	for _, name in ipairs(names) do
 		local okRead, value = true, nil
 		if name == "@" then
@@ -4865,7 +4886,7 @@ function TransactionState.heldValues(instance: any, names: { string }, ctx: { [s
 			for _, default in ipairs(TransactionState.classDefaults(instance.ClassName, ctx)) do
 				local isRead, other = readProperty(instance, default.name)
 				if isRead and other ~= nil and values[default.name] == nil and not exactValuesEqual(other, default.value) then
-					values[default.name] = if type(other) == "table" then other else ctx.serializeValue(other)
+					values[default.name] = saved(default.name, other)
 				end
 			end
 			continue
@@ -4877,7 +4898,7 @@ function TransactionState.heldValues(instance: any, names: { string }, ctx: { [s
 		if okRead and (value == nil or type(value) == "table" and next(value) == nil) then
 			none[#none + 1] = name
 		elseif okRead then
-			values[name] = if type(value) == "table" then value else ctx.serializeValue(value)
+			values[name] = saved(name, value)
 		end
 	end
 	return { values = if next(values) ~= nil then values else nil, none = none }

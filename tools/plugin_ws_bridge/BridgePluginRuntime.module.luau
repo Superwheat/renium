@@ -1581,7 +1581,11 @@ function BridgePluginRuntime.start(context)
 				maxY = components[4],
 			}
 		elseif valueType == "EnumItem" then
-			return { _type = "EnumItem", enumType = tostring(value.EnumType), name = value.Name }
+			-- A place file takes an item that the reflection data lacks by its number.
+			local enumType = tostring(value.EnumType)
+			local enum = RbxDomDatabase.Enums[enumType]
+			local isKnown = enum ~= nil and enum.items[value.Name] ~= nil
+			return { _type = "EnumItem", enumType = enumType, name = if isKnown then value.Name else tostring(value.Value) }
 		elseif valueType == "Font" then
 			return {
 				_type = "Font",
