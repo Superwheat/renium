@@ -341,6 +341,57 @@ mod structure_tests {
     use std::io::Write;
 
     #[test]
+    fn a_file_that_places_an_instance_twice_is_refused() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let folder = InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("Part"));
+        dom.insert(dom.root_ref(), folder);
+        let mut bytes = Vec::new();
+        crate::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let at = |name: &[u8]| bytes.windows(4).rposition(|window| window == name).unwrap();
+        let (places, end) = (at(b"PRNT"), at(b"END\0"));
+        let twice = [&bytes[..end], &bytes[places..]].concat();
+
+        let reader = Deserializer::new();
+        assert!(reader.deserialize(bytes.as_slice()).is_ok());
+        let refused = [
+            reader.deserialize(twice.as_slice()).err(),
+            reader.deserialize_sparse(twice.as_slice()).err(),
+            reader.deserialize_flat_structure(twice.as_slice()).err(),
+        ];
+        for error in refused {
+            let error = error.expect("the file was read").to_string();
+            assert!(error.contains("has already appeared"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_given_room_for_what_it_holds_and_not_for_what_it_claims() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for index in 0..200 {
+            let class = ["Folder", "Part", "Model"][index % 3];
+            dom.insert(dom.root_ref(), InstanceBuilder::new(class));
+        }
+        let mut bytes = Vec::new();
+        crate::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let reader = Deserializer::new();
+        for claimed in [0, 200, u32::MAX] {
+            bytes[16..20].copy_from_slice(&claimed.to_le_bytes());
+            bytes[20..24].copy_from_slice(&claimed.to_le_bytes());
+            let tree = reader.deserialize(bytes.as_slice()).unwrap();
+            assert_eq!(tree.instance_count(), 201);
+            let flat = reader.deserialize_flat(bytes.as_slice()).unwrap();
+            assert_eq!(flat.instances.len(), 200);
+        }
+
+        let mut chunk = ChunkBuilder::new(b"META", CompressionType::None);
+        chunk.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        let mut entries = bytes[..32].to_vec();
+        chunk.dump(&mut entries).unwrap();
+        entries.extend_from_slice(&bytes[32..]);
+        assert!(reader.deserialize(entries.as_slice()).is_err());
+    }
+
+    #[test]
     fn deserialize_flat_structure_rejects_unknown_prop_type_id() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
