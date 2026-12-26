@@ -2200,9 +2200,9 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
                 kept.proof = json!({"expired": true});
                 kept.pulled = None;
             }
-            // This Studio does not tell the order of same-named siblings.
-            let asks =
-                !studio_order::kept_namesakes(&pull_state_path(root, &setup.key))?.is_empty();
+            // What Studio moved comes with its order of same-named siblings.
+            let asks = studio_moved
+                && !studio_order::kept_namesakes(&pull_state_path(root, &setup.key))?.is_empty();
             let mut again = coordinator.prepare(context, bridge, writing_pair())?;
             coordinator.reconcile_with_gate_held(context, bridge, &mut again)?;
             anyhow::ensure!(
@@ -4101,6 +4101,80 @@ fn studios_order_is_kept_once_it_took_the_push() -> Result<()> {
     Ok(())
 }
 
+/// A push by id needs no comparison to tell same-named siblings apart where
+/// Studio still holds the last sync, unless the files made or removed some and
+/// it chose another.
+#[test]
+fn a_push_by_id_follows_the_order_studio_is_known_to_have() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let stores = [PathBuf::from("instances/ReplicatedStorage.renium")];
+    let mut document = SettingsBytecode::read_file(&root.join(&stores[0]))?;
+    document.instances.truncate(1);
+    let cars = ["a", "b", "c", "d"].map(|id| settings_instance(id, "Car", "IntValue", Some(0)));
+    document.instances.extend(cars);
+    document.write_file(&root.join(&stores[0]))?;
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let project = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &project)?;
+    let state = pair_state(context, bridge)?.state;
+    let apart = studio_order::Apart {
+        ids: ["a", "d", "c", "b"].map(String::from).into(),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&state, vec![(stores[0].clone(), Some(apart))])?;
+    let args = automation_push_args(context, &json!({}), false)?;
+    let value = json!(5);
+    document.instances[2]
+        .properties
+        .insert("Value".into(), value);
+    let edited = document.clone();
+    let car = settings_instance("e", "Car", "IntValue", Some(0));
+    document.instances.push(car);
+    for (files, is_alike) in [(edited, true), (document, false)] {
+        files.write_file(&root.join(&stores[0]))?;
+        let mut left = LeftAlone::default();
+        left.stands = studio_order::kept_namesakes(&state)?;
+        bridge.verified_full_pushes.lock_recover().insert(
+            "push-fixture".into(),
+            VerifiedFullPush {
+                connections: bridge.runtime_connection_signature("push-fixture"),
+                input: plain_push_input(&args)?,
+                project: project.clone(),
+                paths: scopes.to_vec(),
+                proof: json!({"test": true}),
+                expires: Instant::now() + Duration::from_secs(600),
+                sourcemap: None,
+                pulled: None,
+                left,
+                relay: None,
+            },
+        );
+        let mut leased =
+            LeasedBaseline::take(context, bridge, &args)?.context("nothing is held")?;
+        leased.wait_for_files();
+        let synced = synced_files(context, bridge)?;
+        assert_ne!(leased.store(&stores[0]), synced.kept(&stores[0]).as_deref());
+        assert!(leased.hold_last_sync(&synced, &stores));
+        let places = leased.own_places(root, &synced, &stores);
+        assert_eq!(places, is_alike.then(HashSet::new));
+        for (id, is_known, compares) in [("b", true, true), ("e", false, true), ("e", true, false)]
+        {
+            let mut args = args.clone();
+            args.target_settings_ids = vec![id.into()];
+            let unplaced = chose_unplaced(root, &args, (&stores, &synced), is_known)?;
+            assert_eq!(unplaced.is_some(), compares, "{id}, {is_known}, {is_alike}");
+            if is_alike {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Live Sync names same-named siblings by their order in Studio, which it keeps
 /// with what a push tells of it.
 #[test]
@@ -4747,7 +4821,7 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
     const SERVICES: [&str; 2] = ["ReplicatedStorage", "ServerStorage"];
     let services = SERVICES;
     let stores = services.map(|service| PathBuf::from(format!("instances/{service}.renium")));
-    let scripts = services.map(|service| PathBuf::from(format!("src/{service}/Kit/Main.luau")));
+    let scripts = services.map(|service| PathBuf::from(format!("src/{service}/Tools/Main.luau")));
     let held = |service: &str, kit: Option<[&str; 2]>, others: &[&str]| {
         let mut rows = vec![settings_instance("root", service, service, None)];
         for other in others {
@@ -4755,7 +4829,7 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
         }
         if let Some([kit, main]) = kit {
             let top = rows.len();
-            rows.push(settings_instance(kit, "Kit", "Folder", Some(0)));
+            rows.push(settings_instance(kit, "Tools", "Folder", Some(0)));
             rows.push(settings_instance(main, "Main", "ModuleScript", Some(top)));
             for (row, own) in rows[top..].iter_mut().zip(["one", "two"]) {
                 let own = json!({"_type": "UniqueId", "value": own});
@@ -4802,10 +4876,11 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
             write(&stores[1], &encode_settings_bytecode(&store)?)?;
             let after = capture_snapshot(root, &scopes)?;
             let entry = entry.commit(&after, &ProjectSnapshot::default())?;
-            write(&stores[1], &was)?;
             let edit = json!({"entry": entry, "later": [], "taken_in": []});
             let edit = serde_json::from_value::<SentEdit>(edit)?;
-            edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)
+            let moved = edit.moved_from_elsewhere(root, &synced_files(context, bridge)?);
+            write(&stores[1], &was)?;
+            moved
         };
         assert!(edited(there[0])?.is_none());
         let sent = edited("main")?.context("the edit goes alone")?;
@@ -4838,7 +4913,7 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
         let plan = sent().context("nothing was sent")?;
         let gone = (plan.instance_deletes.iter()).flat_map(|change| &change.instances);
         let gone = gone.map(|instance| instance.path_segments.join("."));
-        assert_eq!(gone.collect::<Vec<_>>(), ["ReplicatedStorage.Kit"]);
+        assert_eq!(gone.collect::<Vec<_>>(), ["ReplicatedStorage.Tools"]);
         let last = synced_files(context, bridge)?;
         let names = |store| -> Result<Vec<String>> {
             let store = SettingsBytecode::decode_structure(&last.kept(store).context("no store")?)?;
@@ -4847,7 +4922,7 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
                 .collect())
         };
         assert_eq!(names(&stores[0])?, ["Gone", "Stays"]);
-        assert_eq!(names(&stores[1])?, [there, &["Kit", "Main"]].concat());
+        assert_eq!(names(&stores[1])?, [there, &["Tools", "Main"]].concat());
         assert!(
             scripts
                 .each_ref()

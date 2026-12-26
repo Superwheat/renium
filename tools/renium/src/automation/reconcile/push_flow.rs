@@ -3569,6 +3569,17 @@ fn push_named(
             is_known = is_unchanged && leased.hold_last_sync(&synced, &partly_sent);
         }
     }
+    let stores = synced.hashes.keys();
+    for path in stores.filter(|path| crate::snapshot::export::is_store_path(path)) {
+        let target = crate::project::storage::store_target(path).unwrap_or_default();
+        if let Some(service) = target.first().filter(|service| services.contains(service)) {
+            let parents = leased.as_ref().and_then(|leased| leased.reordered(path));
+            let mut found = found.lock_recover();
+            let held = found.reordered.entry(service.clone());
+            let held = held.or_insert_with(|| Some(Vec::new()));
+            *held = (held.take().zip(parents)).map(|(held, parents)| [held, parents].concat());
+        }
+    }
     let unplaced = match &edit {
         Some(edit) => edit
             .names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?
@@ -3584,8 +3595,14 @@ fn push_named(
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
-    let (mut summary, mut settled) =
-        settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
+    let pushed = settled_while(context, &synced, (edit.as_ref(), Some(push)), send);
+    if let Err(error) = &pushed
+        && error.is::<NamesakesNotPlaced>()
+        && let Some(leased) = leased.take()
+    {
+        leased.follow(context, bridge, (None, &Map::new()), None);
+    }
+    let (mut summary, mut settled) = pushed?;
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
         let at = root.join(store);
         let before = edit.as_ref().map(|edit| edit.before(root, &at));
@@ -3707,7 +3724,7 @@ impl std::fmt::Display for NamesakesNotPlaced {
 /// same-named siblings or another name, parent or service than at the last
 /// sync, or something in it or above it has. New ones come behind their
 /// siblings where `is_known` that Studio holds the last sync.
-fn chose_unplaced(
+pub(super) fn chose_unplaced(
     root: &Path,
     args: &PushEditorChangesArgs,
     (stores, synced): (&[PathBuf], &SyncedFiles),
@@ -4245,7 +4262,7 @@ impl<'a> LeasedBaseline<'a> {
     /// Where alone Studio may hold other values than the last sync `synced` in
     /// the `stores`, by paths that the files have too. `None` where that is not
     /// known.
-    fn own_places(
+    pub(super) fn own_places(
         &self,
         root: &Path,
         synced: &SyncedFiles,
@@ -4280,7 +4297,7 @@ impl<'a> LeasedBaseline<'a> {
 
     /// Whether the `stores` are those of the last sync `synced`, which Studio may
     /// hold in another order.
-    fn hold_last_sync(&self, synced: &SyncedFiles, stores: &[PathBuf]) -> bool {
+    pub(super) fn hold_last_sync(&self, synced: &SyncedFiles, stores: &[PathBuf]) -> bool {
         stores.iter().all(|path| {
             let held = self.store_of_files(path);
             held.is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
@@ -4300,7 +4317,7 @@ impl<'a> LeasedBaseline<'a> {
 
     /// Waits for its files, as Studio holds them, where they are known. The
     /// lease stays either way: the plugin would track the whole place anew.
-    fn wait_for_files(&mut self) {
+    pub(super) fn wait_for_files(&mut self) {
         let held = &mut self.followed;
         if held.wait_for_files()
             && let Err(error) = held.held.left.settle(&mut held.held.project)
@@ -4311,7 +4328,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 
     /// Studio's copy of the store at `path`, where it is known.
-    fn store(&self, path: &Path) -> Option<&[u8]> {
+    pub(super) fn store(&self, path: &Path) -> Option<&[u8]> {
         let known = self
             .followed
             .files

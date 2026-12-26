@@ -73,6 +73,17 @@ impl SentEdit {
         })
     }
 
+    /// The files that the command changed.
+    pub(crate) fn files(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let entry = SyncHistory::of_id(root, &self.entry)?;
+        Ok(entry.changed().map(|(path, _)| root.join(path)).collect())
+    }
+
+    /// Whether another request sends the rest of what the command changed.
+    pub(crate) fn goes_in_parts(&self) -> bool {
+        !self.later.is_empty()
+    }
+
     /// Notes what the request before answered, which was to rename, move and
     /// remove instances.
     pub(crate) fn follows(&mut self, applied: &Value) {

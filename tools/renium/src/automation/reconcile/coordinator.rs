@@ -302,7 +302,7 @@ impl HeldFiles {
         let reason = if let Some(reason) = unusable {
             reason.to_string()
         } else {
-            let entry = take_baseline(context, bridge, &input)?;
+            let entry = take_baseline_as_held(context, bridge, &input)?;
             let phase = Instant::now();
             let sent = entry.sourcemap.is_none()
                 && !(entry.left.files.is_empty()
@@ -576,6 +576,8 @@ fn compared_capture(
                 ..
             } = *held;
             let mut studio = entry.project.clone();
+            let order = studio_order::stores_as_kept(&studio, &entry.left.stands)?;
+            studio_order::stand_in_order(&mut studio, &order)?;
             studio.exchange(&mut unkept::as_captured(context, bridge, &studio)?);
             let ancestor = if synced {
                 if let Some(runtime) = context.runtime_id.as_deref() {
@@ -2580,7 +2582,7 @@ impl Coordinator {
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<PathBuf>)> {
         let pair_lock = self.pair_lock(key);
         let _pair = pair_lock.lock_recover();
         let mut record = load_record(context, key)?.context("Reconciliation state is missing")?;
@@ -2593,15 +2595,16 @@ impl Coordinator {
         let scopes = stage.publish_paths().to_vec();
         let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
-        if !baseline.matches(&current) {
-            baseline.replace_pushed(root, key, &scopes, &current)?;
-        }
+        let left = match baseline.matches(&current) {
+            true => Vec::new(),
+            false => baseline.replace_pushed(root, key, &scopes, &current)?,
+        };
         drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
         settle_aside(root, key, &scopes, true)?;
-        Ok(settled)
+        Ok((settled, left))
     }
 
     pub(crate) fn validate_editor_changes(

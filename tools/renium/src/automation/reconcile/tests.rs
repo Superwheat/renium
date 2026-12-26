@@ -418,13 +418,17 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     let synced = saved_synced_files(&root, "pull-test")?.unwrap();
     synced.remember(&sources, &[], &sent, BTreeMap::new())?;
     let bridge = crate::studio::bridge::routing_tests::fixture();
-    for text in ["return 'edited since'", "return 'saved meanwhile'"] {
+    for (text, left) in [
+        ("return 'edited since'", Vec::new()),
+        ("return 'saved meanwhile'", vec![source.clone()]),
+    ] {
         fs::write(root.join(&source), text)?;
-        Coordinator::default().record_full_editor_push_with_gate_held(
+        let pushed = Coordinator::default().record_full_editor_push_with_gate_held(
             &context,
             "pull-test",
             &bridge,
         )?;
+        assert_eq!(pushed.1, left, "{text}");
         let sent = SnapshotEntry::File(b"return 'edited since'".to_vec());
         assert!(recorded()?.entries[&source] == sent, "{text}");
     }
