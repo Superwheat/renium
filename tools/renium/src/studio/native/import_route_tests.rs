@@ -1352,15 +1352,21 @@ fn weld_import(service: &'static str, held: Value) -> Result<EditorBinaryImport>
 }
 
 #[test]
-fn an_import_leaves_the_state_of_an_apart_weld_to_a_later_write() -> Result<()> {
+fn an_import_leaves_the_state_of_a_weld_to_a_later_write_with_its_parts() -> Result<()> {
     let place = json!({"_type":"CFrame","components":[0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
     let held = |state| json!({"CFrame0": place, "State": state});
-    for (service, state, later) in [
-        ("ServerStorage", 3, true),
-        ("ServerStorage", 1, false),
-        ("Workspace", 3, false),
+    let elsewhere = json!({"_type":"Ref","pathSegments":["Lighting","Part"],"pathOrdinals":[1,1]});
+    for (service, state, part, later) in [
+        ("ServerStorage", 3, Some(&elsewhere), true),
+        ("ServerStorage", 1, Some(&elsewhere), false),
+        ("Workspace", 3, Some(&elsewhere), false),
+        ("ServerStorage", 3, None, false),
     ] {
-        let import = weld_import(service, held(state))?;
+        let mut held = held(state);
+        if let Some(part) = part {
+            held["Part1"] = part.clone();
+        }
+        let import = weld_import(service, held)?;
         let mut names = import.post_apply_properties_by_path.values().flatten();
         assert_eq!(
             names.any(|name| name == "State"),

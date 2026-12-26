@@ -91,6 +91,18 @@ fn service_import_fallback(
     }
 }
 
+/// Leaves the State to a later write too where `left` has a part of a weld:
+/// Studio resets it as that is set.
+fn leave_weld_state(weld: &rbx_dom_weak::Instance, service: &str, left: &mut HashSet<String>) {
+    let state = weld.properties.get(&rbx_dom_weak::Ustr::from("State"));
+    if weld.class == "WeldConstraint"
+        && state == Some(&RbxVariant::Int32(3))
+        && service != "Workspace"
+    {
+        left.insert("State".into());
+    }
+}
+
 fn externalize_imported_references(
     dom: &mut RbxWeakDom,
     imported_refs: &HashSet<RbxRef>,
@@ -126,6 +138,7 @@ fn externalize_imported_references(
         if let Some(unresolved) = unresolved_names {
             names.extend(unresolved.iter().map(|name| name.as_str().to_string()));
         }
+        leave_weld_state(instance, &segments[0], names);
         removed.extend(external_names.into_iter().map(|name| (referent, name)));
     }
     drop(paths);
@@ -3324,21 +3337,6 @@ fn build_editor_binary_import_for_services(
             .or_default()
             .extend(names);
     }
-    for referent in imported_refs.iter().copied() {
-        let Some(weld) = (build.dom.get_by_ref(referent)).filter(|weld| {
-            let state = weld.properties.get(&rbx_dom_weak::Ustr::from("State"));
-            weld.class == "WeldConstraint" && state == Some(&RbxVariant::Int32(3))
-        }) else {
-            continue;
-        };
-        let (segments, ordinals) = omitted_paths.parts(weld.referent());
-        if segments[0] != "Workspace" {
-            post_apply_properties_by_path
-                .entry(instance_path_parts_key(&segments, &ordinals))
-                .or_default()
-                .insert("State".into());
-        }
-    }
     drop(omitted_paths);
     log_timing("native editor import group preparation", phase_started);
     let replacement_groups = pending_groups
@@ -3447,10 +3445,11 @@ fn build_editor_binary_import_for_services(
                 continue;
             }
             let (segments, ordinals) = paths.parts(referent);
-            post_apply_properties_by_path
+            let left = post_apply_properties_by_path
                 .entry(instance_path_parts_key(&segments, &ordinals))
-                .or_default()
-                .extend(names.iter().cloned());
+                .or_default();
+            left.extend(names.iter().cloned());
+            leave_weld_state(instance, &segments[0], left);
             retained_reference_properties.extend(names.into_iter().map(|name| (referent, name)));
         }
         drop(paths);
