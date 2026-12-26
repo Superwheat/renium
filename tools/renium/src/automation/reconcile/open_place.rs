@@ -595,6 +595,23 @@ pub(super) struct Learned {
 }
 
 impl Learned {
+    /// Keeps it after a push, of what the last sync has now: a file that the
+    /// push left alone was never the same on both sides.
+    pub(super) fn keep_synced(
+        mut self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+    ) -> Result<()> {
+        if self.changed.is_empty() && self.stores.is_empty() {
+            return Ok(());
+        }
+        let last = synced_files(context, bridge)?;
+        let synced = |path: &Path| last.hashes.contains_key(path);
+        (self.changed).retain(|path, digest| digest.is_none() || synced(path));
+        self.stores.retain(|(path, _)| synced(path));
+        self.keep(context, bridge)
+    }
+
     pub(super) fn keep(mut self, context: &BoundContext, bridge: &BridgeServer) -> Result<()> {
         let identity = PairIdentity::from_context(context, bridge)?;
         let state = state_of(context, &identity)?;
