@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -35,6 +36,39 @@ pub(crate) fn settings_instance(
 /// without the drive Windows reads it from.
 pub(crate) fn source_dir() -> PathBuf {
     std::path::absolute(env!("CARGO_MANIFEST_DIR")).unwrap()
+}
+
+/// Both ends of a new connection within this computer.
+pub(crate) fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let served = accept_from(&listener, &client);
+    (client, served)
+}
+
+/// The listener's end of the connection of `client`. A client of another
+/// program that still tries the port's last owner can come before it.
+fn accept_from(listener: &TcpListener, client: &TcpStream) -> TcpStream {
+    let own = client.local_addr().unwrap();
+    loop {
+        let (served, from) = listener.accept().unwrap();
+        if from == own {
+            return served;
+        }
+    }
+}
+
+#[test]
+fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let [mut stranger, mut client] =
+        [(); 2].map(|()| TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    client.write_all(b"ours").unwrap();
+    let mut received = [0; 4];
+    let mut served = accept_from(&listener, &client);
+    served.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"ours");
 }
 
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
