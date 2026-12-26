@@ -1805,6 +1805,11 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 		local ok, same = pcall(BridgeValueEquality.localizationsEqual, current, expected)
 		return ok and same
 	end
+	-- A DragDetector holds the angle of a half turn as -180 degrees.
+	if name == "Orientation" and typeof(current) == "Vector3" and typeof(expected) == "Vector3" then
+		local turns = (current - expected) / 360
+		return (turns - Vector3.new(math.round(turns.X), math.round(turns.Y), math.round(turns.Z))).Magnitude < 1e-6
+	end
 	if name == "TimeOfDay" and type(current) == "string" and type(expected) == "string" then
 		local currentSeconds = timeOfDaySeconds(current)
 		if currentSeconds ~= nil and currentSeconds == timeOfDaySeconds(expected) then

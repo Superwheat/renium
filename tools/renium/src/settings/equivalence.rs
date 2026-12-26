@@ -8848,6 +8848,12 @@ fn studio_rewritten_values_match(
             (Some(left), Some(right)) => left == right,
             _ => false,
         },
+        // It holds the angle of a half turn as -180 degrees.
+        ("DragDetector", "Orientation") => ["x", "y", "z"].iter().all(|axis| {
+            let turns = [left, right].map(|value| Some(value.get(axis)?.as_f64()? / 360.0));
+            matches!(turns, [Some(one), Some(other)]
+                if (one - other - (one - other).round()).abs() < 1e-6)
+        }),
         ("AnimationRigData", _) => rig_tables_match(left, right),
         ("LocalizationTable", "Contents") => {
             crate::project::localization::same_entries(left, right)
@@ -9949,7 +9955,7 @@ pub(crate) fn reconciliation_property_value_is_default(
         value,
         &default,
         reconciliation_property_uses_f32(class_name, name, value, &default),
-    )
+    ) || studio_rewritten_values_match(class_name, name, value, &default)
 }
 
 /// Whether the instance has no value that a new one of its class lacks.
@@ -11792,6 +11798,12 @@ mod never_serialized_properties {
             Some("14:00:00")
         );
         assert_eq!(canonical_time_of_day("noon"), None);
+        let turned = |x: f64, z: f64| {
+            let angles = serde_json::json!({"_type": "Vector3", "x": x, "y": -179.999_984, "z": z});
+            let half = serde_json::json!({"_type": "Vector3", "x": 0.0, "y": 180.0, "z": 90.0});
+            equal("DragDetector", "Orientation", angles, half)
+        };
+        assert!(turned(-0.0, 90.0) && !turned(1.0, 90.0) && !turned(0.0, -90.0));
 
         let table = |base64: &str| serde_json::json!({"_type": "BinaryString", "base64": base64});
         assert!(equal(
