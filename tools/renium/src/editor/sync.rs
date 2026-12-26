@@ -1931,10 +1931,10 @@ impl<'a> EditorTransaction<'a> {
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
             let id = &id;
             let lease = bridge.active_request_lease();
-            let begin_handle = scope.spawn(move || {
+            let begin_handle = scope.spawn(crate::studio::bridge::for_request(move || {
                 let _lease = bridge.inherit_request_lease(lease)?;
                 begin_editor_transaction(bridge, id, parameters)
-            });
+            }));
             let prewarmed = terrain_prewarm.map(|(pid, title, segments, ordinals)| -> Result<_> {
                 let paths = [crate::studio::native::field_batch::NativePropertyPath {
                     segments: &segments,
@@ -7292,6 +7292,7 @@ fn fetch_live_editor_sources(
         batches.push(&indexes[batch_start..]);
     }
     let request_lease = bridge.active_request_lease();
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
     let workers = bridge.channel_count().clamp(1, batches.len().max(1));
     let fetched = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -7301,6 +7302,7 @@ fn fetch_live_editor_sources(
             batches
                 .par_iter()
                 .map(|batch| {
+                    let _request = request.enter();
                     let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     fetch_live_source_batch(bridge, changes, batch, transaction_id)
                 })

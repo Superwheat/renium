@@ -1069,7 +1069,7 @@ pub(crate) struct Manager {
     sessions: Mutex<HashMap<String, Session>>,
     aliases: Mutex<HashMap<u64, SessionAlias>>,
     starts: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    transitions: Arc<Mutex<()>>,
+    transitions: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     next_session: AtomicU64,
     coordinator: Arc<Coordinator>,
     restore_failures: Mutex<HashMap<PathBuf, String>>,
@@ -1104,8 +1104,10 @@ impl Manager {
         self.coordinator.saved_local_file(context)
     }
 
-    pub(crate) fn transition_lock(&self) -> Arc<Mutex<()>> {
-        Arc::clone(&self.transitions)
+    /// Held while Live Sync of the project at `root` starts or stops.
+    pub(crate) fn transition_lock(&self, root: &Path) -> Arc<Mutex<()>> {
+        let mut transitions = self.transitions.lock_recover();
+        Arc::clone(transitions.entry(root.to_path_buf()).or_default())
     }
 
     pub(crate) fn note_restore_failure(&self, context: &BoundContext, message: String) {
@@ -1209,7 +1211,7 @@ impl Manager {
         runtime: &str,
         [was, now]: [&PairIdentity; 2],
     ) -> Result<()> {
-        let transition = self.transition_lock();
+        let transition = self.transition_lock(root);
         let _transition = transition.lock_recover();
         if let Some(alias) = self.running(root, Some(runtime)) {
             self.stop_session(&alias);
@@ -1405,6 +1407,7 @@ impl Manager {
                     worker_control.finish();
                     return;
                 }
+                let _selection = bound_context::select_for_thread(&context);
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(Worker {
                         context,
@@ -2404,7 +2407,7 @@ fn push_full(
     guard: Option<&StudioChangeGuard>,
 ) -> Result<LivePushResult> {
     let parameters = json!({ "verifySources": true, "yes": true });
-    let _selection = bound_context::select(context);
+    let _selection = bound_context::select_for_thread(context);
     bridge.clear_runtime_pins();
     if let Some(runtime_id) = context.runtime_id.as_deref() {
         bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
@@ -2493,7 +2496,7 @@ fn pull_studio_changes(
         .as_str()
         .context("Studio change state did not include runtimeId")?
         .to_string();
-    let _selection = bound_context::select(context);
+    let _selection = bound_context::select_for_thread(context);
     bridge.clear_runtime_pins();
     bridge.pin_runtime(BridgeTarget::Edit, runtime_id);
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
@@ -2643,6 +2646,7 @@ fn start_studio_event_waiter(
         .name(format!("renium-studio-events-{}", context.id))
         .spawn(move || {
             let control = observer_control;
+            let _selection = bound_context::select_for_thread(&context);
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
                     Ok(state) => StudioEvent::State(state),
@@ -3602,10 +3606,11 @@ impl LiveLoop {
             format_args!("[renium] reconcile reason: concurrent editor and Studio changes"),
         );
         let generation = self.control.generation.load(Ordering::Acquire);
-        let Some(_gate) = self
-            .bridge
-            .try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")
-        else {
+        let Some(_gate) = self.bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        ) else {
             return Ok(None);
         };
         let Some(_activity) = self.control.begin_sync(generation) else {
@@ -3756,9 +3761,11 @@ impl LiveLoop {
 
     fn execute_push(&self, push: &PreparedPush) -> Option<Result<LivePushResult>> {
         let generation = self.control.generation.load(Ordering::Acquire);
-        let gate = self
-            .bridge
-            .try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")?;
+        let gate = self.bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        )?;
         let _activity = self.control.begin_sync(generation)?;
         if self.control.generation.load(Ordering::Acquire) != generation
             || self.control.file_pause_count.load(Ordering::Acquire) > 0
@@ -4321,9 +4328,11 @@ impl LiveLoop {
         let generation = self.control.generation.load(Ordering::Acquire);
         let control = Arc::clone(&self.control);
         let bridge = Arc::clone(&self.bridge);
-        let Some(_gate) =
-            bridge.try_acquire_edit_gate(self.context.runtime_id.as_deref(), "live-sync")
-        else {
+        let Some(_gate) = bridge.try_acquire_edit_gate(
+            self.context.runtime_id.as_deref(),
+            &self.context.root,
+            "live-sync",
+        ) else {
             return Ok(true);
         };
         let Some(_activity) = control.begin_sync(generation) else {
@@ -4432,6 +4441,16 @@ fn is_concurrent_edit_message(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_sync_of_two_projects_starts_at_the_same_time() {
+        let live = Manager::default();
+        let start = |root: &str| live.transition_lock(Path::new(root));
+        let (one, two, again) = (start("one"), start("two"), start("one"));
+        let _starts = one.lock_recover();
+        assert!(two.try_lock().is_ok());
+        assert!(again.try_lock().is_err());
+    }
 
     #[test]
     fn edits_racing_a_reconcile_are_retried_quietly_and_real_failures_are_not() {

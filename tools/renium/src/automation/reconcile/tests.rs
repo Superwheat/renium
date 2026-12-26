@@ -6618,7 +6618,6 @@ fn target_ownership_ends_with_the_live_pair() {
 
 #[test]
 fn a_stripped_package_link_stays_in_studio_on_the_first_comparison() {
-    let _serial = PROJECT_SELECTION.lock_recover();
     let root = crate::tests::support::temp_dir("stripped-link-comparison");
     let _cleanup = OnDrop::new(|| {
         crate::project::storage::forget(&root);
@@ -6878,7 +6877,3 @@ fn workspace_with_outside_holder(
         instances,
     }
 }
-
-/// The automation selection is process-wide; tests that select a project
-/// take this lock so a concurrent one does not restore a deleted selection.
-static PROJECT_SELECTION: Mutex<()> = Mutex::new(());

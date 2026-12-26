@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -114,16 +115,29 @@ impl ActiveRecording {
 
 /// Ends the watching in the runtimes that are about to go with their Play.
 pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
-    for active in ACTIVE.lock_recover().iter_mut() {
-        let ends = |view: &View| {
-            ending
-                .iter()
-                .any(|client| client["runtimeId"] == view.runtime)
-        };
-        if active.view.as_ref().is_some_and(ends) {
-            active.said = active.judge(bridge, 0);
-        }
+    let project = crate::app::context::project_override().unwrap_or_default();
+    let turn = turn(project.parent().unwrap_or(&project));
+    let _turn = turn.lock_recover();
+    let ends = |view: &View| {
+        ending
+            .iter()
+            .any(|client| client["runtimeId"] == view.runtime)
+    };
+    let ended = ACTIVE
+        .lock_recover()
+        .extract_if(.., |active| active.view.as_ref().is_some_and(ends))
+        .collect::<Vec<_>>();
+    for mut active in ended {
+        active.said = active.judge(bridge, 0);
+        ACTIVE.lock_recover().push(active);
     }
+}
+
+/// What starts, judges or ends a recording of the project at `root` takes its
+/// turn, for the list of all recordings is held for no longer than an entry.
+fn turn(root: &Path) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    Arc::clone(TURNS.lock_recover().entry(root.into()).or_default())
 }
 
 /// Frames per second the file actually holds, and whether the recording fell
@@ -1682,7 +1696,8 @@ pub(crate) fn start(
         bail!("--size goes up to {LARGEST} pixels a side, which is more than 4K (3840x2160) needs");
     }
     let windowless = super::is_windowless(bridge);
-    let mut active = ACTIVE.lock_recover();
+    let turn = turn(root);
+    let _turn = turn.lock_recover();
     let player = request.player.as_deref();
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, wait_seconds)?;
@@ -1733,7 +1748,7 @@ pub(crate) fn start(
                 "{refused}, so nothing was recorded. Take pictures instead: `rbx sc A.png`, or `rbx inp click PATH shot A.png` after an action"
             );
         }
-        active.push(ActiveRecording {
+        let recording = ActiveRecording {
             id: id.clone(),
             root: root.to_path_buf(),
             output: PathBuf::new(),
@@ -1747,7 +1762,8 @@ pub(crate) fn start(
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, watched(None))?,
             said: None,
-        });
+        };
+        ACTIVE.lock_recover().push(recording);
         return Ok(json!({
             "recordingId": id,
             "target": target,
@@ -1755,7 +1771,8 @@ pub(crate) fn start(
             "note": format!("{refused}, so there is no video; `rbx re` tells what is wrong with the motion and the sounds"),
         }));
     }
-    if let Some(current) = active.iter().find(|recording| recording.pid == Some(pid)) {
+    let same = |recording: &&ActiveRecording| recording.pid == Some(pid);
+    if let Some(current) = ACTIVE.lock_recover().iter().find(same) {
         bail!("Recording conflict: {} is still active", current.id);
     }
     // Meanwhile the view gets ready.
@@ -1872,7 +1889,7 @@ pub(crate) fn start(
         .as_ref()
         .filter(|_| request.play)
         .map(|view| view.play(bridge));
-    active.push(ActiveRecording {
+    ACTIVE.lock_recover().push(ActiveRecording {
         id: id.clone(),
         root: root.to_path_buf(),
         output: output.clone(),
@@ -1929,6 +1946,8 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
     let request: EndRequest =
         serde_json::from_value(parameters.clone()).context("Invalid record-end payload")?;
     let mut active = {
+        let turn = turn(root);
+        let _turn = turn.lock_recover();
         let mut slot = ACTIVE.lock_recover();
         let ids = |of: &dyn Fn(&ActiveRecording) -> bool| {
             let ids = slot.iter().filter(|recording| of(recording));
@@ -2389,6 +2408,8 @@ mod tests {
         let bridge = crate::studio::bridge::routing_tests::fixture();
         let root = std::env::temp_dir().join(automation_token("recording-end"));
         fs::create_dir_all(&root).unwrap();
+        let started_elsewhere = turn(Path::new("a third project"));
+        let _starts = started_elsewhere.lock_recover();
         for (name, review, bad_review) in [
             ("normal", true, false),
             ("system", true, false),

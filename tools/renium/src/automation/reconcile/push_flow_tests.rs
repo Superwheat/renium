@@ -5160,7 +5160,7 @@ fn a_push_of_a_part_of_a_store_leaves_the_rest_and_so_does_its_undo() -> Result<
 #[test]
 fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     let fixture = Fixture::new()?;
-    let _selection = bound_context::select(&fixture.context);
+    let _selection = bound_context::select_for_thread(&fixture.context);
     let paths = ["Workspace", "ReplicatedStorage"]
         .map(|service| PathBuf::from(format!("instances/{service}.renium")));
     let row = |id: &str, name: &str, class: &str, parent| {

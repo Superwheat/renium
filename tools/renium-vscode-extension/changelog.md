@@ -10,6 +10,7 @@
 - **More ways to say it.** `rbx sc --device "iPhone SE"` takes the picture on that device, and colors can be written as `rgb(255, 136, 0)`.
 - **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes under a minute instead of two. `rbx ps -i ID` of such a folder takes 18 s (was two minutes).
 - **`rbx ps -u` of a whole service.** It sends only what changed in the files, and so does `-t PROPERTY`. In a place of 205,000 instances on Linux it takes 0.7 s after one value changed, and 0.1 s when nothing did (was about two minutes).
+- **Several Studios at the same time.** Commands for different projects no longer wait for each other: pushes, pulls, Play starts, and starts of Live Sync run side by side, also when several agents work at once. Two pushes of 1,500 scripts each, started at the same moment for two Studios on Linux, are both done after 3 s (was 7.5 s). Commands for the same Studio or the same project still follow one another.
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–14 s), and a push that gives 55,800 parts a value takes 2.2 s (was 15 s).
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (3.2–3.7 s in 0.7.6). `rbx lon` and `rbx cmp studio` do the same.
 - **Searches in big place files.** `rbx q` reads only what the query asks for. In a file with 603,000 instances on macOS it takes about 1 s and 0.5 GB of memory (was 2 s and 3.5 GB). Listing properties of every instance there takes 4.6 s (was 13.3 s).
@@ -31,6 +32,7 @@
 
 ### Bug fixes
 
+- **Device of another place.** A device you set with `rbx dev` in one Studio no longer appears in the next Studio you open with another place.
 - **Opening several Studios on macOS no longer signs you out.** Renium 0.7.7 promised this for macOS too, but it did not recognize the form in which Studio stores the sign-in there, so nothing was protected. From this version on it holds for every Studio that runs with Renium's helper, including the players of a test.
 - **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **New files beside a new `init.luau`.** Adding `Kit/init.luau` and other new files to `Kit/` in one push now brings all of them to Studio. In 0.7.7 the others were missing there although the push said it was verified, and Live Sync then removed their files from the project.
