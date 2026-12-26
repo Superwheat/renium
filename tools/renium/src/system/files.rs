@@ -611,7 +611,10 @@ pub(crate) fn retry_denied<T>(act: impl FnMut() -> io::Result<T>) -> io::Result<
     retry_while_denied(20, act)
 }
 
-fn retry_while_denied<T>(tries: u32, mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_while_denied<T>(
+    tries: u32,
+    mut act: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut attempt = 0;
     loop {
         match act() {

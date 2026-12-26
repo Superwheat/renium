@@ -52,6 +52,7 @@
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
+- **Updates on Windows.** An update no longer fails with "Access is denied" when another program, such as a virus scanner, reads the new files at that moment. Renium kept the old version then, and an update that it did by itself was tried again only after six hours.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
 - **Studio's changes after a refused push.** When `rbx ps` stopped at a conflict in a project that was never synced here, and Studio was then closed and opened again, the next `rbx ps` wrote the files over Studio's values and scripts without asking. It stops at the conflict again now.
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
