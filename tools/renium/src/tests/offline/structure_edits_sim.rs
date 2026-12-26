@@ -33,7 +33,7 @@ use crate::settings::bytecode::blocks::sim::{
 };
 use crate::settings::bytecode::decode_settings_bytecode;
 use crate::settings::instance::remap_ref_indices_in_value;
-use crate::tests::support::{SimRng, run_seeds};
+use crate::tests::support::{SimRng, run_seeds_and};
 
 const SEEDS: u64 = 24;
 const STEPS: usize = 14;
@@ -627,8 +627,9 @@ pub(super) fn run_on(fixture: &Fixture, args: &[String]) -> Outcome {
 }
 
 /// Keeps the project of `fixture` as it is now in a folder of its own, its
-/// instances under ids of their own where `captured_apart`.
-fn keep_before(fixture: &Fixture, captured_apart: bool) {
+/// instances under ids of their own where `captured_apart`, and the store of
+/// the service `older` in version 11.
+fn keep_before(fixture: &Fixture, captured_apart: bool, older: Option<&&str>) {
     let before = fixture.root.join("before");
     let _ = fs::remove_dir_all(&before);
     for (name, mut content) in files_of(fixture, &fixture.root) {
@@ -636,6 +637,9 @@ fn keep_before(fixture: &Fixture, captured_apart: bool) {
             let rows = decode_settings_bytecode(&content).unwrap().instances.len();
             let ids = (0..rows).map(|row| format!("c{row}")).collect::<Vec<_>>();
             content = crate::automation::reconcile::with_ids(&content, &ids).unwrap();
+        }
+        if older.is_some_and(|service| name.ends_with(&format!("/{service}.renium"))) {
+            content = (FORMATS[0].encode)(&decode_settings_bytecode(&content).unwrap()).unwrap();
         }
         let path = before.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -706,7 +710,8 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
     let mut compared = SimRng(seed ^ 0xc09);
     for step in 0..STEPS {
         if compares && step % 4 == 0 {
-            keep_before(&sparse, captured_apart);
+            let older = SERVICES.get((seed / 4 % 6) as usize);
+            keep_before(&sparse, captured_apart, older);
         }
         let kind = rng.below(KINDS.len() + MORE.len());
         let mut renamed = false;
@@ -982,7 +987,7 @@ fn a_failed_case_move_stops_an_edit_before_its_store() {
 
 #[test]
 fn structure_edits_of_stores_in_blocks_match_whole_documents() {
-    run_seeds(SEEDS, run_seed);
+    run_seeds_and(SEEDS, &[999_000_880, 1_001_000_252], run_seed);
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
         return;
     }

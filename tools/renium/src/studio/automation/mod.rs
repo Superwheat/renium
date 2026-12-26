@@ -3183,6 +3183,8 @@ pub(crate) fn studio_change_state_result(
         "stop": args.stop,
         "keepCachedProof": args.stop,
         "retainSeconds": args.stop.then_some(BASELINE_IDLE.as_secs()),
+        // The session's last report can still hold an error it had.
+        "liveSyncStatus": args.stop.then(crate::automation::live::PluginLiveStatus::default),
         "lazyTracking": !args.no_start && !args.stop,
         "deferNativeTracking": !args.no_start && !args.stop,
         "ackSeq": args.ack_seq,
@@ -3273,6 +3275,8 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
         "fullSyncServices",
         "liveSyncHolder",
         "olderReniums",
+        "retainedPushProof",
+        "retainedPushProofLocal",
     ] {
         if let Some(value) = source.get(key) {
             result.insert(key.to_string(), value.clone());

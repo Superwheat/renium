@@ -936,7 +936,6 @@ fn follow_project_files(
             while let Ok(event) = watcher.receiver().recv_timeout(quiet) {
                 changed.push(event);
             }
-            watcher.renew()?;
             let mut changed = changed.iter().flatten().flat_map(|event| &event.paths);
             if watcher.take_overflowed() || changed.any(relevant) {
                 break;

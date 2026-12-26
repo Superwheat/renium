@@ -381,14 +381,11 @@ impl Mirror {
             return Ok(false);
         }
         let (files, directories) = watch_inputs(&self.root)?;
-        if files == self.watched_files && directories == self.watched_directories {
-            return Ok(false);
-        }
+        self.watcher.set_inputs(&files, &directories)?;
+        let changed = files != self.watched_files || directories != self.watched_directories;
         self.watched_files = files;
         self.watched_directories = directories;
-        self.watcher
-            .set_inputs(&self.watched_files, &self.watched_directories)?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn write_file(&mut self, key: &str, content: &Content, source: Source) -> Result<bool> {
@@ -560,7 +557,7 @@ impl Mirror {
             if rescan && last_event.elapsed() >= SETTLE {
                 rescan = false;
                 pending.clear();
-                if let Err(error) = self.watcher.renew().and_then(|()| self.rescan()) {
+                if let Err(error) = self.rescan() {
                     *self.stats.error.lock_recover() = Some(format!("{error:#}"));
                 }
             } else if !pending.is_empty() && last_event.elapsed() >= SETTLE {
