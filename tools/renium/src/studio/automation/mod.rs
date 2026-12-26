@@ -9083,28 +9083,28 @@ mod play_state_tests {
     fn a_test_that_ended_by_itself_is_told_with_its_value_and_not_waited_for() {
         let told = |last: Value| {
             let bridge = fixture();
-            data_model(
-                &bridge,
-                edit_info("ends-itself", 20),
-                move |_| json!({ "ok": true, "running": false, "lastResult": last }),
-            );
+            for window in ["ends-itself", "a-person-s"] {
+                let last = last.clone();
+                data_model(
+                    &bridge,
+                    edit_info(window, 20),
+                    move |_| json!({ "ok": true, "running": false, "lastResult": last }),
+                );
+            }
             let saves = Saves {
                 mode: SavesMode::Real,
                 block_http: false,
             };
             let plan = PlayLaunchPlan::Play;
             sessions::began(Instant::now(), 0, "ends-itself", plan, saves, None);
-            let mut result = json!({ "mode": "play" });
-            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]);
+            let args = <StartStopPlayArgs as clap::Parser>::try_parse_from(["play", "-s"]).unwrap();
+            for window in ["ends-itself", "a-person-s"] {
+                let mut result = json!({ "mode": "play" });
+                let wait = |_| panic!("it waited");
+                attach_play_readiness(&bridge, window, plan, &args, &wait, &mut result);
+                assert!(sessions::over(&bridge, window).is_some());
+            }
             let window = "ends-itself";
-            attach_play_readiness(
-                &bridge,
-                window,
-                plan,
-                &args.unwrap(),
-                &|_| panic!("it waited"),
-                &mut result,
-            );
             let ended = sessions::over(&bridge, window).unwrap();
             let _bound = crate::studio::bridge::bind_request_edit_runtime(window);
             assert_eq!(
