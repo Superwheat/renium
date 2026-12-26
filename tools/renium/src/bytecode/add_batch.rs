@@ -2253,7 +2253,7 @@ impl BatchState<'_> {
             "stores": touched,
             "changedPaths": changed_paths,
         });
-        if receipts.len() < self.receipts.len() {
+        if receipts.len() < self.receipts.len() || receipts.len() > LISTED {
             result["applied"] = json!(self.receipts.len());
         }
         if receipts.len() > LISTED {
