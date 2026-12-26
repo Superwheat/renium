@@ -1101,19 +1101,16 @@ pub(crate) fn verified_full_push_proof_matches_with_options(
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
     pin_edit_runtime(context, bridge)?;
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
+    let state = studio_change_state(
+        bridge,
+        runtime,
         json!({
             "start": false,
             "verifyPushProof": proof,
             "deferTerrainProof": defer_terrain_proof,
             "retainSeconds": retain.map(|retain| retain.as_secs()),
         }),
-        BridgeTarget::Edit,
-        runtime,
-        Some(Duration::from_secs(10)),
     )?;
-    ensure_plugin_api_ok(&state)?;
     if state["pushProofMatches"] == true {
         return Ok(true);
     }
@@ -1133,14 +1130,11 @@ pub(crate) fn capture_push_proof(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
 ) -> Result<Option<Value>> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({ "start": false, "capturePushProof": true }),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         &guard.runtime_id,
-        Some(Duration::from_secs(10)),
+        json!({ "start": false, "capturePushProof": true }),
     )?;
-    ensure_plugin_api_ok(&state)?;
     Ok(state
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
@@ -1151,14 +1145,11 @@ pub(crate) fn capture_push_proof_for_settlement(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
 ) -> Result<Option<Value>> {
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         &guard.runtime_id,
-        Some(Duration::from_secs(10)),
+        json!({ "start": false, "capturePushProof": true, "keepForSettlement": true }),
     )?;
-    ensure_plugin_api_ok(&state)?;
     Ok(state
         .get("verifiedPushProof")
         .filter(|value| !value.is_null())
@@ -2097,14 +2088,11 @@ pub(crate) fn plan_scoped_pull(
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let state = bridge.call_for_runtime_with_timeout(
-        "getStudioChangeState",
-        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
-        BridgeTarget::Edit,
+    let state = studio_change_state(
+        bridge,
         runtime,
-        Some(Duration::from_secs(10)),
+        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
     )?;
-    ensure_plugin_api_ok(&state)?;
     let not_scoped = |reason: &str| {
         log_global(
             5,
@@ -2242,14 +2230,11 @@ impl ScopedPull {
                 premise = ScopedPremise::Held;
                 return files_held(&pulled);
             }
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
-                BridgeTarget::Edit,
+            let state = studio_change_state(
+                bridge,
                 runtime,
-                Some(Duration::from_secs(10)),
+                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
             )?;
-            ensure_plugin_api_ok(&state)?;
             premise = if state["pushProofMatches"] == true {
                 ScopedPremise::Held
             } else {
@@ -2326,14 +2311,11 @@ impl ScopedPull {
             if live {
                 return Ok(None);
             }
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-                BridgeTarget::Edit,
+            let state = studio_change_state(
+                bridge,
                 runtime,
-                Some(Duration::from_secs(10)),
+                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
             )?;
-            ensure_plugin_api_ok(&state)?;
             if state.get("retainedPushProof") != Some(proof) {
                 return Ok(Some("Studio changed during the pull"));
             }
