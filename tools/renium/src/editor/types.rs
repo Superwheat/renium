@@ -1511,6 +1511,16 @@ pub(crate) struct FoundValues {
     pub(crate) own_places: Option<HashSet<Vec<String>>>,
     pub(crate) store: Option<Vec<u8>>,
     pub(crate) values: HashMap<(String, String), Option<Value>>,
+    /// The ids of what told that, also where none of it could be read.
+    pub(crate) told: HashSet<String>,
+}
+
+impl FoundValues {
+    /// Whether Studio is known to have changed nothing of the instance at
+    /// `path` since the last sync.
+    pub(crate) fn leaves(&self, path: &[String]) -> bool {
+        (self.own_places.as_ref()).is_some_and(|places| !places.contains(path))
+    }
 }
 
 pub(crate) struct StoreWrite {

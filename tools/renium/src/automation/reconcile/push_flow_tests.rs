@@ -754,7 +754,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
 }
 
 #[test]
-fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set() -> Result<()> {
+fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
     use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
     use crate::tests::support::{settings_document, settings_instance};
     let fixture = Fixture::new()?;
@@ -763,8 +763,13 @@ fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set()
     let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
     let mut decal = settings_instance("Decal", "Decal", "Decal", Some(0));
     decal.properties.extend([
+        ("TextureContent".to_string(), json!("rbxassetid://1")),
         ("TexturePack".to_string(), json!("")),
         ("Transparency".to_string(), json!(0.5)),
+        (
+            "UVScale".to_string(),
+            json!({"_type": "Vector2", "x": 2.0, "y": 2.0}),
+        ),
         ("ZIndex".to_string(), json!(2)),
     ]);
     decal.attributes.insert("Kept".into(), json!(1));
@@ -772,39 +777,53 @@ fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set()
     let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held, None)?))]);
     let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
     let place = vec!["ReplicatedStorage".to_string(), "Decal".to_string()];
-    let told = |names: &[&str]| {
-        let told = names
-            .iter()
-            .map(|name| (("Decal".into(), name.to_string()), None));
-        told.collect()
-    };
-    let all = ["Transparency", "ZIndex"];
-    for (pack, own_places, asked, left) in [
-        ("", Some(vec![]), &[][..], &["ZIndex"][..]),
+    let (pack, others) = (
+        "TexturePackContent",
+        ["TextureContent", "Transparency", "ZIndex"],
+    );
+    let given = ["TextureContent", pack, "Transparency", "ZIndex"];
+    // Studio has what it tells under another name too, and a default.
+    let told = json!({
+        "Texture": "rbxassetid://1", "TextureContent": "rbxassetid://1", "Transparency": 0.5,
+        "ZIndex": 2, "Color3": {"_type": "Color3", "r": 1.0, "g": 0.0, "b": 0.0}, "UVOffset":
+        {"_type": "Vector2", "x": 0.0, "y": 0.0}, "Tags": ["Own"],
+    });
+    let own = ["Color3", "Tags"];
+    for (packed, own_places, told, whole, sent, reset) in [
+        (
+            "",
+            Some(vec![]),
+            json!({}),
+            true,
+            &["ZIndex"][..],
+            &["UVScale"][..],
+        ),
+        ("", Some(vec![]), json!({}), false, &["ZIndex"], &[]),
         (
             "",
             Some(vec![place.clone()]),
-            &all,
-            &["Transparency", "ZIndex"],
+            told.clone(),
+            true,
+            &others,
+            &own,
         ),
-        ("", None, &all, &["Transparency", "ZIndex"]),
-        (
-            "",
-            None,
-            &[],
-            &["TexturePackContent", "Transparency", "ZIndex"],
-        ),
-        (
-            "rbxassetid://5",
-            None,
-            &all,
-            &["TexturePackContent", "Transparency", "ZIndex"],
-        ),
+        ("", None, told.clone(), true, &others, &own),
+        ("", None, told.clone(), false, &others, &[]),
+        ("rbxassetid://5", None, told, true, &given, &own),
+        ("", None, Value::Null, true, &given, &[]),
     ] {
-        let is_whole = own_places != Some(vec![]);
-        let found = FoundValues {
+        let is_left = own_places == Some(vec![]);
+        let values = told.as_object().into_iter().flatten();
+        let mut found = FoundValues {
             own_places: own_places.map(HashSet::from_iter),
-            values: told(asked),
+            values: values
+                .map(|(name, value)| (("Decal".into(), name.clone()), Some(value.clone())))
+                .collect(),
+            told: told
+                .is_object()
+                .then(|| "Decal".into())
+                .into_iter()
+                .collect(),
             ..FoundValues::default()
         };
         let mut changes = EditorChangeSet::default();
@@ -815,7 +834,8 @@ fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set()
             path_ordinals: vec![1, 1],
             class_name: "Decal".into(),
             properties: Map::from_iter([
-                ("TexturePackContent".into(), json!(pack)),
+                ("TextureContent".into(), json!("rbxassetid://1")),
+                (pack.into(), json!(packed)),
                 ("Transparency".into(), json!(0.5)),
                 ("ZIndex".into(), json!(3)),
             ]),
@@ -824,14 +844,23 @@ fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set()
             deleted_attributes: Vec::new(),
             attributes_complete: true,
         });
-        common_state::leave_held_values(&mut changes, &synced.path, &found)?;
-        let sent = &changes.property_changes[0];
-        assert!(
-            sent.properties.keys().eq(left),
-            "{asked:?}: {:?}",
-            sent.properties
+        common_state::leave_held_values(&mut changes, &synced.path, &mut found, whole)?;
+        let row = &mut changes.property_changes[0];
+        row.reset_properties.sort();
+        assert_eq!(
+            row.properties.keys().collect::<Vec<_>>(),
+            sent,
+            "{told}, {whole}"
         );
-        assert_eq!(sent.attributes_complete, is_whole);
+        assert_eq!(row.reset_properties, reset, "{told}, {whole}");
+        assert_eq!(row.attributes_complete, !is_left);
+        if whole {
+            let left = found.values.keys().map(|(_, name)| name.as_str());
+            let left = left
+                .filter(|name| !given.contains(name))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(left, reset.iter().copied().filter(|_| !is_left).collect());
+        }
     }
     Ok(())
 }

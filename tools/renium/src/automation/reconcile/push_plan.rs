@@ -1125,81 +1125,37 @@ pub(crate) fn append_aligned_settings_push_plan(
                 });
             };
             let observed_instance = &observed.instances[observed_index];
-            let (reset_properties, deleted_attributes) =
-                if observed_instance.class_name == instance.class_name {
-                    (
-                        observed_instance
-                            .properties
-                            .keys()
-                            .filter(|name| {
-                                name.as_str() != "ScriptGuid"
-                                    && instance.parent_index.is_some()
-                                    && crate::rbx::decode::property_has_serialized_form(
-                                        database,
-                                        &instance.class_name,
-                                        name,
-                                    )
-                                    && !reconciliation_property_is_derived(name)
-                                    // A field the files may leave out without saying
-                                    // anything (InputSinkEnabled, the newer Lighting
-                                    // fields) is never reset to a default.
-                                    && !crate::settings::equivalence::capture_may_omit(
-                                        &instance.class_name,
-                                        name,
-                                    )
-                                    // Lighting states its clock through TimeOfDay; a
-                                    // reset of ClockTime is answered with the same
-                                    // value and fails verification.
-                                    && !(instance.class_name == "Lighting"
-                                        && name.as_str() == "ClockTime")
-                                    // A union's triangle count is the engine's; Studio
-                                    // refuses the write.
-                                    && !(name.as_str() == "TriangleCount"
-                                        && crate::rbx::encode::is_solid_model_operation(
-                                            &instance.class_name
-                                        ))
-                                    // Studio packs the textures of a decal itself
-                                    // and takes no write of that.
-                                    && (name.as_str() != crate::roblox::schema::TEXTURE_PACK_PROPERTY
-                                        || crate::editor::native_roots::is_property(
-                                            &instance.class_name,
-                                            name,
-                                        ))
-                                    // Resets obey the same capability rules as writes.
-                                    // Engine-derived fields (for example cooked mesh
-                                    // data after switching to Box) still participate
-                                    // in the complete post-push verification.
-                                    && !crate::editor::review::is_engine_managed_editor_property(
-                                        &instance.class_name, name, database,
-                                    )
-                                    && !instance.properties.contains_key(*name)
-                                    && !crate::rbx::encode::states_other_content_uri(
-                                        &instance.class_name,
-                                        name,
-                                        &instance.properties,
-                                    )
-                                    // A store written with the legacy spelling
-                                    // still states the script's enabled flag.
-                                    && !(name.as_str() == "Enabled"
-                                        && instance.properties.contains_key("Disabled"))
-                            })
-                            .cloned()
-                            .collect(),
-                        observed_instance
-                            .attributes
-                            .keys()
-                            .filter(|name| {
-                                !instance.attributes.contains_key(*name)
-                                    && !crate::settings::equivalence::is_engine_managed_attribute(
-                                        name,
-                                    )
-                            })
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
+            let (reset_properties, deleted_attributes) = if observed_instance.class_name
+                == instance.class_name
+            {
+                (
+                    observed_instance
+                        .properties
+                        .keys()
+                        .filter(|name| {
+                            instance.parent_index.is_some()
+                                && takes_default(
+                                    database,
+                                    &instance.class_name,
+                                    name,
+                                    &instance.properties,
+                                )
+                        })
+                        .cloned()
+                        .collect(),
+                    observed_instance
+                        .attributes
+                        .keys()
+                        .filter(|name| {
+                            !instance.attributes.contains_key(*name)
+                                && !crate::settings::equivalence::is_engine_managed_attribute(name)
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             Some(InstanceDelta {
                 desired_index,
                 observed_index: Some(observed_index),
@@ -2407,4 +2363,39 @@ mod review_threshold_tests {
         assert!(remaining.contains_key("Gravity"));
         Ok(())
     }
+}
+
+/// Whether an instance of `class` that Studio has takes the default of the
+/// property `name` where the files, which give it `properties`, leave that out.
+pub(super) fn takes_default(
+    database: &rbx_reflection::ReflectionDatabase<'_>,
+    class: &str,
+    name: &str,
+    properties: &Map<String, Value>,
+) -> bool {
+    name != "ScriptGuid"
+        && crate::rbx::decode::property_has_serialized_form(database, class, name)
+        && !reconciliation_property_is_derived(name)
+        // A field the files may leave out without saying anything
+        // (InputSinkEnabled, the newer Lighting fields) is never reset to a
+        // default.
+        && !crate::settings::equivalence::capture_may_omit(class, name)
+        // Lighting states its clock through TimeOfDay; a reset of ClockTime is
+        // answered with the same value and fails verification.
+        && (class, name) != ("Lighting", "ClockTime")
+        // A union's triangle count is the engine's; Studio refuses the write.
+        && !(name == "TriangleCount" && crate::rbx::encode::is_solid_model_operation(class))
+        // Studio packs the textures of a decal itself and takes no write of
+        // that.
+        && (name != crate::roblox::schema::TEXTURE_PACK_PROPERTY
+            || crate::editor::native_roots::is_property(class, name))
+        // Resets obey the same capability rules as writes. Engine-derived
+        // fields (for example cooked mesh data after switching to Box) still
+        // participate in the complete post-push verification.
+        && !crate::editor::review::is_engine_managed_editor_property(class, name, database)
+        && !properties.contains_key(name)
+        && !crate::rbx::encode::states_other_content_uri(class, name, properties)
+        // A store written with the legacy spelling still states the script's
+        // enabled flag.
+        && !(name == "Enabled" && properties.contains_key("Disabled"))
 }

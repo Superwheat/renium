@@ -4757,9 +4757,30 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
+TransactionState.defaultsByClass = {}
+
+-- What a new instance of a class holds, by the names its properties are saved
+-- under: nothing for a class that has no new ones.
+function TransactionState.classDefaults(className: string, ctx: { [string]: any }): { any }
+	local defaults = TransactionState.defaultsByClass[className]
+	if defaults == nil then
+		local isMade, new = pcall(Instance.new, className)
+		defaults = { { name = "Tags", value = {} } }
+		for _, entry in ipairs(ctx.getPropertySchema(className)) do
+			local value = if isMade then select(2, readProperty(new, entry[1])) else nil
+			defaults[#defaults + 1] = { name = entry[1], value = value }
+		end
+		if isMade then
+			new:Destroy()
+		end
+		TransactionState.defaultsByClass[className] = defaults
+	end
+	return defaults
+end
+
 -- What `instance` holds under `names`, an attribute's with `@` before it and all
--- of them for `@` alone, and those it holds nothing under. One that cannot be
--- read is in neither.
+-- of them for `@` alone, and those it holds nothing under. For `*` it is also
+-- what else a new instance does not hold. One that cannot be read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
 	for _, name in ipairs(names) do
@@ -4768,6 +4789,14 @@ function TransactionState.heldValues(instance: any, names: { string }, ctx: { [s
 			for attribute, held in pairs(instance:GetAttributes()) do
 				if string.sub(attribute, 1, 4) ~= "RBX_" then
 					values["@" .. attribute] = ctx.serializeValue(held)
+				end
+			end
+			continue
+		elseif name == "*" then
+			for _, default in ipairs(TransactionState.classDefaults(instance.ClassName, ctx)) do
+				local isRead, other = readProperty(instance, default.name)
+				if isRead and other ~= nil and values[default.name] == nil and not exactValuesEqual(other, default.value) then
+					values[default.name] = if type(other) == "table" then other else ctx.serializeValue(other)
 				end
 			end
 			continue

@@ -249,7 +249,9 @@ impl HeldValues {
         });
         let values = values.chain(self.none.into_iter().map(|name| (name, None)));
         let values = values.map(|(name, value)| ((id.to_string(), name), value));
-        found.lock_recover().values.extend(values);
+        let mut found = found.lock_recover();
+        found.values.extend(values);
+        found.told.insert(id.to_string());
     }
 }
 
@@ -1109,12 +1111,24 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Whether a push of `args` gives instances that somebody chose all that the
+/// files have of them, defaults too.
+fn sends_whole_instances(args: &PushEditorChangesArgs, changes: &EditorChangeSet) -> bool {
+    args.found.is_some()
+        && args.chooses_by_id()
+        && !args.exact_target_ids
+        && args.edited_values.is_empty()
+        && !changes.files_to_studio_filters_active
+}
+
 /// Has Studio tell with the `targets` what it holds where `changes` give values,
-/// at the `places` alone if there are such.
+/// and what is no default where they are `whole`, at the `places` alone if there
+/// are such.
 fn ask_for_values(
     targets: &mut [Value],
     changes: &EditorChangeSet,
     places: Option<&HashSet<Vec<String>>>,
+    whole: bool,
 ) {
     let is_asked = |target: &Value| {
         let path = Vec::deserialize(&target["pathSegments"]);
@@ -1128,7 +1142,8 @@ fn ask_for_values(
         let row = row.filter(|_| target["kind"] == "property" && is_asked(target));
         if let Some(row) = row {
             let attributes = row.attributes.keys().chain(&row.deleted_attributes);
-            let all = row.attributes_complete.then(|| "@".to_string());
+            let all = (row.attributes_complete).then(|| ["@", "*"].map(str::to_string));
+            let all = all.into_iter().flatten().take(1 + usize::from(whole));
             let names = (row.properties.keys().chain(&row.reset_properties).cloned())
                 .chain(attributes.map(|name| format!("@{name}")))
                 .chain(all);
@@ -1155,6 +1170,7 @@ fn owners_of_targets(
             &mut targets,
             changes,
             found.lock_recover().own_places.as_ref(),
+            sends_whole_instances(args, changes),
         );
     }
     let edits = sends_an_edit(args);
@@ -5747,8 +5763,10 @@ fn push_with_reader_platform(
     if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
         && args.edited_values.is_empty()
     {
+        let whole = sends_whole_instances(&args, &changes);
         let leave = crate::automation::reconcile::leave_held_values;
-        leave(&mut changes, &last.state, &found.lock_recover())?;
+        leave(&mut changes, &last.state, &mut found.lock_recover(), whole)?;
+        super::native_roots::normalize_resets(&mut changes)?;
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None

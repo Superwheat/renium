@@ -405,6 +405,7 @@ impl Sides {
                 node.value.clone_from(&files.value);
             }
             if change.attributes_complete {
+                node.value.clone_from(&files.value);
                 node.attributes.clone_from(&files.attributes);
             }
         }
