@@ -19,6 +19,7 @@
 - **Pushes of a very large number of new instances.** They are about a quarter faster and need about a third less memory: 603,000 new parts take about 45 s (was 60 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Fast pulls after moving welded parts or a whole model.** `rbx pl` reads what moved along with them instead of the whole service. In a place of 211,000 instances on Linux it takes 1.1 s (was 4.1 s).
+- **Studio starts fast again on Windows with an NVIDIA card.** NVIDIA's driver saves the shaders it makes for Studio and reads all of them before Studio draws. On one PC they had grown to 16 GB in two days: an Edit window opened up to a minute later, and each Studio of a test with several players started 10 to 15 s later and took up to 10 s longer to end. Renium now deletes such a file of more than 256 MB once no Studio uses it, and the driver begins a new one. The first start after the update can still be slow.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
 - **Clearer conflicts.** A conflict says which of several instances with the same name it is about, where Studio has that instance if it is another place, and what a reference points to on each side. `rbx vcm` names the targets of references by their place too, no longer by an ID.
 
