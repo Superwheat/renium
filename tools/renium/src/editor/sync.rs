@@ -5320,9 +5320,13 @@ pub(crate) fn take_unretained_writes(
 /// makes, so that the plugin got it only where that part was out of reach.
 fn waits_for_native(row: &Value) -> bool {
     let [class, name] = ["className", "name"].map(|key| row[key].as_str().unwrap_or_default());
-    row["kind"] != "attribute"
-        && (super::native_roots::is_property(class, name)
-            || super::native_geometry::is_mesh_geometry_property(class, name))
+    row["kind"] != "attribute" && is_native_property(class, name)
+}
+
+/// Whether Renium's native part writes the property `name` of a `class`.
+pub(crate) fn is_native_property(class: &str, name: &str) -> bool {
+    super::native_roots::is_property(class, name)
+        || super::native_geometry::is_mesh_geometry_property(class, name)
 }
 
 /// Leaves fields to the next push, which finds them changed: neither the last
@@ -5739,6 +5743,12 @@ fn push_with_reader_platform(
             instances,
             filtered,
         });
+    }
+    if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
+        && args.edited_values.is_empty()
+    {
+        let leave = crate::automation::reconcile::leave_held_values;
+        leave(&mut changes, &last.state, &found.lock_recover())?;
     }
     let edited_saved_fields = if args.edited_values.is_empty() {
         None

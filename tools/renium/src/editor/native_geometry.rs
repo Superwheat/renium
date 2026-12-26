@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::rbx::encode::json_f64;
 use crate::studio::bridge::BridgeServer;
 
 const GENERATED_PROPERTIES: [&str; 5] = [
@@ -215,6 +216,13 @@ struct GeometryWrite {
 }
 
 impl GeometryWrite {
+    /// Whether this is what the engine has of a part without a mesh, where
+    /// there is nothing to set.
+    fn is_unmeasured(&self) -> bool {
+        let is_nan = |value| json_f64(value).is_some_and(f64::is_nan);
+        is_nan(&self.value) || ["x", "y", "z"].iter().any(|axis| is_nan(&self.value[axis]))
+    }
+
     fn text(&self) -> Result<String> {
         ensure!(
             is_mesh_geometry_property(&self.class_name, &self.name),
@@ -265,8 +273,9 @@ pub(crate) fn apply(
     let Some(rows) = summary.remove("nativeGeometryWrites") else {
         return Ok(());
     };
-    let writes: Vec<GeometryWrite> =
+    let mut writes: Vec<GeometryWrite> =
         serde_json::from_value(rows).context("Invalid mesh geometry writes from Studio")?;
+    writes.retain(|write| !write.is_unmeasured());
     if writes.is_empty() {
         return Ok(());
     }
@@ -352,6 +361,34 @@ mod tests {
             assert_eq!(names.collect::<Vec<_>>(), ["One", "Two", "Three"]);
             let asked = peer.join().unwrap();
             assert_eq!(asked[0]["meshGeometry"].is_array(), many_at_once);
+        }
+    }
+
+    #[test]
+    fn a_part_without_a_mesh_has_no_measures_to_set() {
+        use crate::automation::property_access::property_text_matches;
+        use crate::studio::automation::property_access::saved_field_text;
+        let float = |value: f64| crate::rbx::decode::json_number_f64(value);
+        let vector = |x| json!({"_type": "Vector3", "x": float(x), "y": 2.0, "z": 3.0});
+        for (name, value, held, unmeasured) in [
+            ("UnscaledVolume", float(f64::NAN), "nan", true),
+            ("UnscaledVolume", float(4.5), "4.5", false),
+            ("UnscaledCofm", vector(f64::NAN), "nan, 2, 3", true),
+            ("UnscaledCofm", vector(1.0), "1, 2, 3", false),
+        ] {
+            let text = saved_field_text(&value, "MeshPart", name).unwrap();
+            assert!(property_text_matches("MeshPart", name, &text, held));
+            assert!(!property_text_matches("MeshPart", name, &text, "7, 7, 7"));
+            assert!(!property_text_matches("MeshPart", name, &text, "7"));
+            let write = GeometryWrite {
+                class_name: "MeshPart".into(),
+                path_segments: vec!["Workspace".into(), "Part".into()],
+                path_ordinals: vec![1, 1],
+                name: name.into(),
+                value,
+            };
+            assert_eq!(write.is_unmeasured(), unmeasured);
+            assert_eq!(write.text().is_err(), unmeasured);
         }
     }
 

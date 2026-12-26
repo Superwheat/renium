@@ -14,12 +14,13 @@ use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preo
 use crate::bytecode::references::{PlacedStores, follow_edited_references, materialize_referrers};
 use crate::editor::diff::editor_target_indices;
 use crate::editor::paths::selected_editor_source_paths;
+use crate::editor::sync::is_native_property;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
 };
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
-use crate::rbx::encode::rbx_logical_property_name;
+use crate::rbx::encode::{other_content_uri_name, rbx_logical_property_name};
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{for_each_reference, holds_any_string_set, reference_leads_out_of};
@@ -2196,6 +2197,59 @@ fn with_moved(
 fn gives_the_same(one: &SettingsBytecodeInstance, other: &SettingsBytecodeInstance) -> bool {
     (&one.class_name, &one.properties, &one.attributes)
         == (&other.class_name, &other.properties, &other.attributes)
+}
+
+/// Leaves out of `changes` the values that the last sync, whose state is at
+/// `state`, holds as the files do: those that Studio has too, by what the push
+/// `found`, and those that neither the plugin nor the native writer can set.
+pub(crate) fn leave_held_values(
+    changes: &mut EditorChangeSet,
+    state: &Path,
+    found: &FoundValues,
+) -> Result<()> {
+    let _span = crate::app::profile::span("values Studio has left out");
+    let mut ids = HashMap::<String, Vec<&String>>::new();
+    for row in &changes.property_changes {
+        let of_service = ids.entry(row.service.clone()).or_default();
+        of_service.extend(&row.settings_id);
+    }
+    let mut held = HashMap::new();
+    for (service, ids) in ids {
+        if let Some(store) = last_synced_store(state, &service) {
+            held.insert(service, Store::of(store).values_of(ids)?);
+        }
+    }
+    changes.property_changes.retain_mut(|row| {
+        let id = row.settings_id.as_ref();
+        let held = (held.get(&row.service)).and_then(|held| held.get(id?));
+        let Some((id, held)) = id.zip(held.filter(|held| held.class_name == row.class_name)) else {
+            return true;
+        };
+        let is_left =
+            (found.own_places.as_ref()).is_some_and(|places| !places.contains(&row.path_segments));
+        let class = row.class_name.as_str();
+        let is_told = |name: &String| found.values.contains_key(&(id.clone(), name.clone()));
+        let was_asked = row.properties.keys().any(is_told);
+        row.properties.retain(|name, value| {
+            let is_out_of_reach =
+                || was_asked && !is_told(name) && !is_native_property(class, name);
+            let held = held.properties.get(name).or_else(|| {
+                let other = other_content_uri_name(class, name)?;
+                held.properties.get(other)
+            });
+            held != Some(value) || !is_left && !is_out_of_reach()
+        });
+        if is_left && row.attributes_complete && row.attributes == held.attributes {
+            row.attributes.clear();
+            row.attributes_complete = false;
+        }
+        row.attributes_complete
+            || !(row.properties.is_empty()
+                && row.reset_properties.is_empty()
+                && row.attributes.is_empty()
+                && row.deleted_attributes.is_empty())
+    });
+    Ok(())
 }
 
 /// Gives `values` what differs between `before` and `after`.

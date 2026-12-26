@@ -754,6 +754,89 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
 }
 
 #[test]
+fn a_push_of_an_instance_leaves_out_what_studio_holds_and_what_nothing_can_set() -> Result<()> {
+    use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let synced = synced_files(&fixture.context, fixture.bridge.as_ref().unwrap())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+    let mut decal = settings_instance("Decal", "Decal", "Decal", Some(0));
+    decal.properties.extend([
+        ("TexturePack".to_string(), json!("")),
+        ("Transparency".to_string(), json!(0.5)),
+        ("ZIndex".to_string(), json!(2)),
+    ]);
+    decal.attributes.insert("Kept".into(), json!(1));
+    let held = encode_settings_bytecode(&settings_document(vec![service, decal]))?;
+    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held, None)?))]);
+    let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+    let place = vec!["ReplicatedStorage".to_string(), "Decal".to_string()];
+    let told = |names: &[&str]| {
+        let told = names
+            .iter()
+            .map(|name| (("Decal".into(), name.to_string()), None));
+        told.collect()
+    };
+    let all = ["Transparency", "ZIndex"];
+    for (pack, own_places, asked, left) in [
+        ("", Some(vec![]), &[][..], &["ZIndex"][..]),
+        (
+            "",
+            Some(vec![place.clone()]),
+            &all,
+            &["Transparency", "ZIndex"],
+        ),
+        ("", None, &all, &["Transparency", "ZIndex"]),
+        (
+            "",
+            None,
+            &[],
+            &["TexturePackContent", "Transparency", "ZIndex"],
+        ),
+        (
+            "rbxassetid://5",
+            None,
+            &all,
+            &["TexturePackContent", "Transparency", "ZIndex"],
+        ),
+    ] {
+        let is_whole = own_places != Some(vec![]);
+        let found = FoundValues {
+            own_places: own_places.map(HashSet::from_iter),
+            values: told(asked),
+            ..FoundValues::default()
+        };
+        let mut changes = EditorChangeSet::default();
+        changes.property_changes.push(EditorPropertyChange {
+            service: "ReplicatedStorage".into(),
+            settings_id: Some("Decal".into()),
+            path_segments: place.clone(),
+            path_ordinals: vec![1, 1],
+            class_name: "Decal".into(),
+            properties: Map::from_iter([
+                ("TexturePackContent".into(), json!(pack)),
+                ("Transparency".into(), json!(0.5)),
+                ("ZIndex".into(), json!(3)),
+            ]),
+            reset_properties: Vec::new(),
+            attributes: Map::from_iter([("Kept".into(), json!(1))]),
+            deleted_attributes: Vec::new(),
+            attributes_complete: true,
+        });
+        common_state::leave_held_values(&mut changes, &synced.path, &found)?;
+        let sent = &changes.property_changes[0];
+        assert!(
+            sent.properties.keys().eq(left),
+            "{asked:?}: {:?}",
+            sent.properties
+        );
+        assert_eq!(sent.attributes_complete, is_whole);
+    }
+    Ok(())
+}
+
+#[test]
 fn committed_deferred_failures_survive_full_push_readback_without_masking_other_fields()
 -> Result<()> {
     use crate::editor::types::PendingImportFields;

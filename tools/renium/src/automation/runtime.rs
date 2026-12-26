@@ -804,6 +804,20 @@ fn compact_push_summary(
                 .iter()
                 .any(|key| summary.get(*key).is_some_and(automation_value_is_non_empty)));
     result.insert("verified".to_string(), Value::Bool(verified));
+    let unproven = summary.get(crate::studio::native::editor::UNPROVEN);
+    if let Some(Value::Array(named)) = unproven.filter(|_| !verified) {
+        let mut names = (named.iter().filter_map(Value::as_str))
+            .take(NAMED_UNWRITTEN)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if named.len() > NAMED_UNWRITTEN {
+            names = format!("{names} and {} more", named.len() - NAMED_UNWRITTEN);
+        }
+        let note = format!(
+            "Not verified: the open place does not show {names}; `rbx cmp studio` compares all of it"
+        );
+        crate::automation::reconcile::add_note(&mut result, note);
+    }
     result
 }
 

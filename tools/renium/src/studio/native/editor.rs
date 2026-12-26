@@ -6999,6 +6999,10 @@ fn container_setting_rows(
         .collect()
 }
 
+/// Where a push's summary names the values that nothing could read back from
+/// the open place.
+pub(crate) const UNPROVEN: &str = "unprovenProperties";
+
 fn verify_native_property_rows(
     bridge: &BridgeServer,
     rows: &[EditorPropertyChange],
@@ -7089,7 +7093,18 @@ fn verify_native_property_rows(
         mismatches.join(", ")
     );
     let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
-    verified += held.into_iter().filter(|held| *held).count() as u64;
+    verified += held.iter().filter(|held| **held).count() as u64;
+    let mut unproven = (unread.iter().enumerate())
+        .filter(|(at, _)| held.get(*at) != Some(&true))
+        .map(|(_, (row, name))| json!(format!("{}.{name}", rows[*row].path_segments.join("."))))
+        .peekable();
+    if unproven.peek().is_some() {
+        let named = summary.entry(UNPROVEN).or_insert_with(|| json!([]));
+        named
+            .as_array_mut()
+            .into_iter()
+            .for_each(|named| named.extend(&mut unproven));
+    }
     summary.insert("nativePropertiesVerified".to_string(), json!(verified));
     Ok(verified)
 }

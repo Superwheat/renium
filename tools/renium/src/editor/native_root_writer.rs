@@ -473,16 +473,17 @@ pub(crate) fn held_fields<N: AsRef<str>>(
         let matches = value.and_then(|value| {
             let wanted = saved_field_text(&rows[*row].properties[name], class, name)?;
             let (property, text) = (field.property, &value.text);
-            Ok(property_text_matches(class, property, &wanted, text))
+            let matches = property_text_matches(class, property, &wanted, text);
+            ensure!(matches, "it holds {text:.80} and not {wanted:.80}");
+            Ok(())
         });
-        let held = matches!(matches, Ok(true));
-        if !held {
+        if let Err(error) = &matches {
             log_global(
                 5,
-                format_args!("[renium] {class}.{name} is not as saved in Studio: {matches:?}"),
+                format_args!("[renium] {class}.{name} is not as saved in Studio: {error:#}"),
             );
         }
-        held
+        matches.is_ok()
     });
     let held = held.collect();
     log_timing("native reads of saved fields", started);
