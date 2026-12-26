@@ -1016,6 +1016,13 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         changed_map_mismatch(&marker, &Map::new(), &marker, false, &part),
         None
     );
+    let files = twin_document();
+    let mut studio = files.clone();
+    studio.instances[0].attributes = marker;
+    (studio.instances[0].attributes).insert("Own".into(), json!(1));
+    let listed = instance_differences(&files, 0, &studio, 0);
+    let listed = listed.iter().map(|difference| difference.field.as_str());
+    assert_eq!(listed.collect::<Vec<_>>(), ["Own"]);
 }
 
 #[test]

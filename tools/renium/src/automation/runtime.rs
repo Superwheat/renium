@@ -288,8 +288,8 @@ pub(super) fn automation_pull_args(
     })
 }
 
-/// Says of an edit that Studio changed itself what it removes: only a merge
-/// tells whether that may go.
+/// Says of an edit that Studio changed itself what it removes, or that no sync
+/// tells what it names there: only a merge tells whether that may go.
 pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
 
 /// The command whose edit a request has Studio take.
@@ -2582,6 +2582,12 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
+    if let Some(edit) = &edit
+        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
+    {
+        return Ok(by_merge());
+    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2595,7 +2601,7 @@ fn luau_operation(
         let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(by_merge());
         }
         leased = Some(held);
     }
@@ -2683,10 +2689,21 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    let root = Path::new(&context.root);
+    let untold = match &args.sent_edit {
+        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
+        None => false,
+    };
+    if untold {
+        args = PushEditorChangesArgs {
+            sent_edit: args.sent_edit.map(SentEdit::merging),
+            read_back: args.read_back,
+            yes: args.yes,
+            override_packages: args.override_packages,
+            ..automation_push_args(context, &json!({}), reviewed)?
+        };
+    }
+    let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
@@ -2695,7 +2712,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = untold || !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {
@@ -3377,7 +3394,7 @@ fn automation_dispatch_managed(
     // A direct edit arrives on a context of its own; only a context attached
     // to the running session can pause it and pull the edit into the files.
     if writes_studio_directly {
-        let _ = state.live_sync().attach(context, bridge);
+        let _ = state.live_sync().attach(context);
     }
     if pauses_file_watcher {
         state.live_sync().pause(context.id);
@@ -4120,7 +4137,7 @@ fn automation_live_operation_result(
     let attached_session = if options.manage_files {
         state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     } else {
         false
@@ -4455,7 +4472,7 @@ fn restore_persisted_live_sync(
             .map_err(automation_failure)?
         || state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     {
         return Ok(());
@@ -6802,6 +6819,43 @@ mod tests {
         assert!(matches!(bound(), Ok(Some(_))));
         persons.kill().unwrap();
         persons.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_goes_on_with_its_open_place_under_another_name() {
+        use crate::automation::reconcile::synced_files;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
+        let root = reopen_project("renamed-place", Some("published:10:5"));
+        let (bridge, state) = (fixture(), automation::State::default());
+        let bound = || bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        let open = automation::OpenStudio {
+            target: published(10, 5),
+            studio: Kind::Headless,
+            pid: None,
+        };
+        automation::write_studio_target_for_root(&root, &open).unwrap();
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        let last = synced_files(&bound(), &bridge).unwrap();
+        let file = PathBuf::from("src/Main.luau");
+        let synced = [(file.clone(), "what both sides held".to_owned())];
+        let folder = [PathBuf::from("src")];
+        (last.advance(&folder, &[], synced.into_iter(), Default::default())).unwrap();
+        name_places(&bridge, 7);
+        let told = crate::daemon::fixture_request_notices(Default::default());
+        let now = bound();
+        assert!(told()[0].contains("open as place 7 of universe 10 now"));
+        assert_eq!(
+            (now.runtime_id.as_deref(), now.place_id),
+            (Some("own"), Some(7))
+        );
+        let last = synced_files(&now, &bridge).unwrap();
+        assert_eq!(last.digest(&file), Some("what both sides held"));
+        assert!(state.live_sync().enabled(&now, &bridge).unwrap());
+        assert_eq!(
+            automation::studio_target_for_root(&root),
+            Some(published(10, 7))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -240,12 +240,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         const auto found = renium_history::registrations.find(token);
         if (found == renium_history::registrations.end() || found->second.model != model)
             throw std::runtime_error("Terrain write has no registered history transaction");
-        const auto previous = found->second.rollbackTerrain;
-        found->second.rollbackTerrain = [write, previous, history] {
-            renium_history::SuppressionGuard suppressHistory(history);
-            write->Rollback();
-            if (previous) previous();
-        };
+        found->second.undo.push_back([write] { write->Rollback(); });
         found->second.preparedTerrain = write;
         return {false, fingerprint};
     }
@@ -258,12 +253,7 @@ static Result Apply(void* terrain, std::shared_ptr<void> owner, std::uintptr_t m
         const auto found = renium_history::registrations.find(token);
         if (found == renium_history::registrations.end() || found->second.model != model)
             throw std::runtime_error("Terrain write has no registered history transaction");
-        const auto previous = found->second.rollbackTerrain;
-        found->second.rollbackTerrain = [write, previous, history] {
-            renium_history::SuppressionGuard suppressHistory(history);
-            write->Rollback();
-            if (previous) previous();
-        };
+        found->second.undo.push_back([write] { write->Rollback(); });
     }
     // Capture the actual accepted state even if an engine setter throws. A
     // daemon timeout cannot drop the restoration stored with its history token.

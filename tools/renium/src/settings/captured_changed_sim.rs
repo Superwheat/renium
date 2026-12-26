@@ -854,7 +854,9 @@ fn a_pull_of_changed_values_answers_what_the_whole_alignment_answers() {
             rows = match (&aligned.alignment, answered.is_some(), &unremembered) {
                 (SettingsAlignment::Equivalent, true, _) => rows,
                 (_, true, _) => Some(now.rows),
-                (SettingsAlignment::Equivalent, false, Some((_, same))) => same.then_some(now.rows),
+                (SettingsAlignment::Equivalent, false, Some((_, beside))) => {
+                    (*beside == super::captured::Beside::Same).then_some(now.rows)
+                }
                 (SettingsAlignment::Changed(_), false, Some(_)) => Some(now.rows),
                 (_, false, None) => aligned.stored_as_observed.then_some(now.rows),
             };

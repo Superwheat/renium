@@ -220,6 +220,9 @@ pub(crate) struct ExportProjectStage {
     /// Stores that know the ids of the files' and go there in the order they
     /// stand in, as the script files beside them do.
     placed: HashSet<PathBuf>,
+    /// Stores with work that Studio does not have, which only name what the
+    /// publication moved by its new place.
+    referring: Vec<PathBuf>,
     link_restore: Option<PullLinkRestore>,
     restored_links: Vec<Value>,
     studio_overrides: StudioOverrides,
@@ -652,6 +655,7 @@ impl ExportProjectStage {
             projection,
             settings_already_aligned: false,
             placed: HashSet::new(),
+            referring: Vec::new(),
             link_restore: None,
             restored_links: Vec::new(),
             studio_overrides: BTreeMap::new(),
@@ -1058,7 +1062,6 @@ impl ExportProjectStage {
                 let staged_path = self.project_root.join(&relative);
                 let baseline =
                     collect_publish_hashes(project_root, std::slice::from_ref(&relative))?;
-                // One with work Studio does not have would count as sent.
                 let held = baseline.get(&relative);
                 let synced = match (&self.last_sync, &self.pull_guard) {
                     (Some(last), _) => {
@@ -1067,9 +1070,6 @@ impl ExportProjectStage {
                     (None, Some(guard)) => guard.synced(&relative, held),
                     (None, None) => true,
                 };
-                if !synced {
-                    continue;
-                }
                 let Some(mut document) = SettingsBytecode::read_file_if_contains_any_string_set(
                     current_path,
                     &source_path_segments,
@@ -1098,6 +1098,9 @@ impl ExportProjectStage {
                 }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
+                if !synced {
+                    self.referring.push(relative.clone());
+                }
                 self.publish_paths.push(relative);
             }
         }
@@ -1298,13 +1301,15 @@ impl ExportProjectStage {
         let Unsynced {
             kept,
             conflicts,
-            gone,
+            mut gone,
             own,
             both,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
+        // They would count as sent.
+        gone.append(&mut self.referring);
         let (operation_paths, mut preserved) = split_preserved_paths(
             publish_operation_paths(&current, &staged),
             &kept,
@@ -1561,6 +1566,9 @@ impl ExportProjectStage {
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
     ) -> Result<Unsynced> {
         let (mut kept, mut conflicts) = guard.changes(current, staged);
+        for paths in [&mut kept, &mut conflicts] {
+            paths.retain(|path| !self.referring.contains(path));
+        }
         let mut found = Unsynced::default();
         let mut merged = ScopeSet::new([]);
         let naming = self
@@ -2171,7 +2179,7 @@ pub(crate) struct PublishedProjectChanges {
     /// Project paths the publish left alone because their edits are unsynced.
     pub(crate) preserved: Vec<PathBuf>,
     /// Script files the last sync still tells of that the files do not have,
-    /// or not in that form.
+    /// or not in that form, and the stores `referring` to what moved.
     pub(crate) gone: Vec<PathBuf>,
     pub(crate) conflicts: Vec<PathBuf>,
     /// Whether one of the `conflicts` had synced with this place before.
@@ -3031,6 +3039,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
         r#"<roblox version="4"><Item class="Workspace" referent="RBX0"><Properties><string name="Name">Workspace</string><token name="ModelStreamingBehavior">0</token></Properties></Item></roblox>"#,
     )?;
     let synced = |state: &Path| LastSync {
+        files: Arc::default(),
         state: state.into(),
         place: Arc::new({
             let place = place.clone();
@@ -4286,14 +4295,9 @@ fn export_snapshots_core(
             Some(path) => UnkeptValues::Known(KnownUnkept::read(path)?),
             None => UnkeptValues::Changed,
         });
-        if let Some(last) = &args.pair_state {
-            project_stage.order = kept_order(&last.state)?;
-        }
     }
     let pulled = project_stage.publish_paths.clone();
     let pulled = |path: &Path| pulled.iter().any(|pulled| path.starts_with(pulled));
-    let repair_reference_paths =
-        repair_reference_paths || project_stage.order.keys().any(|path| pulled(path));
     let ServiceExportRun {
         spans: service_export_spans,
         cumulative_latency_ms: cumulative_service_latency_ms,
@@ -4335,6 +4339,13 @@ fn export_snapshots_core(
         dispatcher_drain_ms,
         sourcemap_finalize_ms,
     } = finish_export_import(direct_import_dispatcher, sourcemap_writer)?;
+    if purpose.is_pull()
+        && let Some(last) = &args.pair_state
+    {
+        project_stage.order = kept_order(&last.state)?;
+    }
+    let repair_reference_paths =
+        repair_reference_paths || project_stage.order.keys().any(|path| pulled(path));
     add_to_stage(&mut project_stage)?;
     let (published, sync_completion_ms) = finish_export_publication(
         Some(project_stage),
@@ -5644,7 +5655,7 @@ mod publication_tests {
             &stage_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
@@ -5697,7 +5708,7 @@ mod publication_tests {
             &copied.import_project_root.join(&copied.import_src_dir),
             None,
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             None,
         )
         .unwrap();
@@ -5733,7 +5744,7 @@ mod publication_tests {
             &stage_inline_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs_inline),
         )
         .unwrap();
@@ -5762,7 +5773,7 @@ mod publication_tests {
             &stage2_src,
             Some(&fixture.root.join("src")),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs2),
         )
         .unwrap();
@@ -5831,7 +5842,7 @@ mod publication_tests {
             &stage_src,
             Some(&fixture.root),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
@@ -5889,7 +5900,7 @@ mod publication_tests {
             &stage_src,
             Some(&case_fixture.root),
             "ReplicatedStorage",
-            &store_gate,
+            (&store_gate).into(),
             Some(&vs),
         )
         .unwrap();
@@ -7345,6 +7356,12 @@ mod publication_tests {
 
     #[test]
     fn export_publication_carries_a_renamed_target_into_a_store_the_pull_left_out() {
+        for never_synced in [false, true] {
+            carries_a_renamed_target(never_synced);
+        }
+    }
+
+    fn carries_a_renamed_target(never_synced: bool) {
         use crate::tests::support::{settings_document, settings_instance};
         let mut fixture = Fixture::new();
         drop(fixture.stage.take());
@@ -7380,12 +7397,15 @@ mod publication_tests {
         ])
         .write_file(&fixture.root.join(store("Workspace")))
         .unwrap();
-        let stage = ExportProjectStage::create(
+        let mut stage = ExportProjectStage::create(
             &fixture.root,
             Path::new("src"),
             &["ReplicatedStorage".into()],
         )
         .unwrap();
+        if never_synced {
+            stage.last_sync = Some(SyncedFiles::default());
+        }
         // Studio renamed A and put another instance under its old name.
         settings_document(vec![
             replicated(),
@@ -7394,7 +7414,8 @@ mod publication_tests {
         ])
         .write_file(&stage.project_root.join(store("ReplicatedStorage")))
         .unwrap();
-        stage.publish(&fixture.root, true).unwrap();
+        let published = stage.publish(&fixture.root, true).unwrap();
+        assert_eq!(published.gone.contains(&store("Workspace")), never_synced);
         let workspace =
             SettingsBytecode::read_file(&fixture.root.join(store("Workspace"))).unwrap();
         assert_eq!(

@@ -4139,8 +4139,12 @@ fn prepare_subtree_levels(
 
 #[inline]
 fn property_name_is_stable_no_ref(name: &str, value: &Value) -> bool {
-    // Studio adds the last two to a mesh the files made, once it has loaded.
-    !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
+    // Studio adds the last two to a mesh the files made, once it has loaded,
+    // and an empty Content where a place it opens has none.
+    let is_no_content =
+        name.ends_with("Content") && value["_type"] == "Content" && value["value"] == "";
+    !is_no_content
+        && !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
         && !reconciliation_property_is_derived(name)
         && !reconciliation_property_is_metadata(name, value)
 }

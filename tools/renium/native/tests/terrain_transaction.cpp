@@ -109,7 +109,7 @@ int main() {
     unsigned rollbacks = 0;
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
+        {[&] { ++rollbacks; write->Rollback(); }}, [write] { write->Check(); }, true, {}});
     renium_history::originalFinish = [](void* target, std::string*, std::uint32_t, renium_history::Options*) {
         ++*static_cast<int*>(target);
     };
@@ -123,7 +123,7 @@ int main() {
     terrain.smooth = write->writtenSmooth; terrain.physics = "rebuilt cache";
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
+        {[&] { ++rollbacks; write->Rollback(); }}, [write] { write->Check(); }, true, {}});
     renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
     assert(history == 2 && rollbacks == 1 && !renium_history::registrations.contains(token));
     assert(terrain.smooth == write->writtenSmooth && terrain.physics == "rebuilt cache");
@@ -137,7 +137,7 @@ int main() {
     terrain.physicsSetCalled = false;
     renium_history::registrations.emplace(token, renium_history::Registration{
         &history, reinterpret_cast<std::uintptr_t>(shared.instance), weak,
-        [&] { ++rollbacks; write->Rollback(); }, [write] { write->Check(); }, true, {}});
+        {[&] { ++rollbacks; write->Rollback(); }}, [write] { write->Check(); }, true, {}});
     renium_history::ReniumHistoryFinish(&history, &token, 1, &options);
     assert(history == 3 && rollbacks == 1 && !renium_history::registrations.contains(token));
     assert(terrain.physicsSetCalled && terrain.physicsReadsBeforeSet == 0);
@@ -256,12 +256,34 @@ int main() {
         &terrain, model, modelAddr, makePayload(base2.fingerprint, 3, Grid(2), "first physics"), readMem);
     terrain.physics = "rebuilt cache after first write";
     // Strip write 1's rollback so cancelling runs ONLY write 2's rollback.
-    renium_history::registrations.at(token).rollbackTerrain = {};
+    renium_history::registrations.at(token).undo.clear();
     const auto w2 = renium_terrain::Apply(
         &terrain, model, modelAddr, makePayload(w1.fingerprint, 3, Grid(3), "second physics"), readMem);
     assert(w2.changed);
     renium_history::ReniumHistoryFinish(&history, &token, 0, &options);
     assert(terrain.smooth == Grid(2) && terrain.physics == "first physics");
+
+    // A push that makes no step of its own is known by a token Studio never
+    // sees. Cancelled, it sets back all it wrote, the last first, though one fails.
+    std::string pushed = "__RTx:00000001", setBack;
+    const auto keepUndo = [&](char name) {
+        renium_history::KeepUndo(modelAddr, pushed, [&setBack, name] {
+            setBack += name;
+            if (name == 'b') throw std::runtime_error("not taken back");
+        });
+    };
+    keepUndo('a');
+    assert(renium_history::registrations.empty());
+    renium_history::modelHistories[modelAddr] = {&history, weak};
+    const auto engineCalls = history;
+    for (const auto name : {'a', 'b', 'c'}) keepUndo(name);
+    renium_history::ReniumHistoryFinish(&history, &pushed, 1, &options);
+    keepUndo('a'); keepUndo('b'); keepUndo('c');
+    assert(setBack.empty());
+    assert(Rejected([&] { renium_history::ReniumHistoryFinish(&history, &pushed, 0, &options); }));
+    renium_history::ReniumHistoryFinish(&history, &pushed, 0, &options);
+    assert(setBack == "cba" && history == engineCalls && renium_history::registrations.empty());
+    renium_history::modelHistories.clear();
 
     // Lock-baseline + external chunk clear + post-clear write: no Clear/Set
     // when cleared grid already matches target, outside edits are rejected,
@@ -416,7 +438,7 @@ int main() {
     bool rollbackSawSuppressed = false;
     renium_history::registrations.emplace(synthToken, renium_history::Registration{
         fakeHistory, modelAddr, weak,
-        [&] { rolledBack = true; },
+        {[&] { rolledBack = true; }},
         [&] { checked = true; },
         true, {}});
     renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 1, &options);
@@ -424,7 +446,7 @@ int main() {
 
     renium_history::registrations.emplace(synthToken, renium_history::Registration{
         fakeHistory, modelAddr, weak,
-        [&] { rolledBack = true; rollbackSawSuppressed = suppressed(); },
+        {[&] { rolledBack = true; rollbackSawSuppressed = suppressed(); }},
         {},
         true, {}});
     renium_history::ReniumHistoryFinish(fakeHistory, &synthToken, 0, &options);

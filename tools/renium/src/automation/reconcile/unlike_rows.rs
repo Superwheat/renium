@@ -327,7 +327,7 @@ fn ids_stand(rows: &RowsBeside) -> bool {
     in_base.par_iter().enumerate().all(stands)
 }
 
-fn ids_of(document: &SettingsBytecode) -> Vec<String> {
+pub(super) fn ids_of(document: &SettingsBytecode) -> Vec<String> {
     let ids = document.instances.iter();
     ids.map(|instance| instance.settings_id.clone()).collect()
 }

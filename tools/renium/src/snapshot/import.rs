@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::profile;
 use crate::app::timing::{elapsed_ms, log_timing, log_timing_ms, verbose_timing_logs};
-use crate::automation::reconcile::{LastSync, stage_in_kept_order};
+use crate::automation::reconcile::{LastSync, stage_by_contents, stage_in_kept_order};
 use crate::bytecode::acquire_settings_file_lock;
 use crate::editor::paths::{project_script_file_names_in_layout, script_file_names};
 use crate::project::sourcemap::{
@@ -23,6 +23,7 @@ use crate::project::sourcemap::{
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::EXTERNAL_SOURCE_MARKER;
+use crate::settings::bytecode::captured::Beside;
 use crate::settings::bytecode::{
     PulledDigest, PulledRows, SettingsBytecode, child_indices_for_instance,
     decode_settings_bytecode_holding, encode_service_settings_binary,
@@ -272,6 +273,35 @@ pub(crate) struct DirectImportRoots {
     pub(crate) last_sync: Option<LastSync>,
 }
 
+/// What the stores of an import share: the gate they are encoded under, and
+/// the last sync of the project at a root.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StoreImport<'a> {
+    gate: Option<&'a Mutex<()>>,
+    last: Option<(&'a LastSync, &'a Path)>,
+}
+
+impl StoreImport<'_> {
+    /// Has the stored file of a service that no sync knows hold same-named
+    /// siblings in the order of `state`, and answers whether it did not.
+    fn stand_as_studio(&self, settings_path: &Path, state: &ServiceState) -> Result<bool> {
+        let Some((last, root)) = self.last else {
+            return Ok(false);
+        };
+        let _encoding = self.gate.map(LockRecover::lock_recover);
+        stage_by_contents(last, (root, settings_path.strip_prefix(root)?), state)
+    }
+}
+
+impl<'a> From<&'a Mutex<()>> for StoreImport<'a> {
+    fn from(gate: &'a Mutex<()>) -> Self {
+        Self {
+            gate: Some(gate),
+            last: None,
+        }
+    }
+}
+
 /// Tracks staged script entries in memory for plain layouts so unchanged
 /// scripts are neither copied into the stage nor written or re-hashed on disk.
 pub(crate) struct VirtualScriptStage {
@@ -491,7 +521,7 @@ impl DirectImportWorker {
                     let store = service_settings_path(&src_root.join(sanitize_name(&service)));
                     let store = (root.as_path(), store.strip_prefix(root)?);
                     let studio = || settings_bytecode_from_service_state(&state);
-                    stage_in_kept_order(&last.state, store, studio)?;
+                    stage_in_kept_order(last, store, studio)?;
                 }
                 import_service_state_with_sourcemap_virtual(
                     state,
@@ -499,7 +529,11 @@ impl DirectImportWorker {
                     &src_root,
                     self.roots.layout_src_root.as_deref(),
                     &service,
-                    &self.store_gate,
+                    StoreImport {
+                        gate: Some(&self.store_gate),
+                        last: (self.roots.last_sync.as_ref())
+                            .map(|last| (last, self.roots.project_root.as_path())),
+                    },
                     self.roots.virtual_scripts.as_ref(),
                 )
             });
@@ -680,7 +714,7 @@ pub(crate) fn import_service_state_with_sourcemap_virtual(
     src_root: &Path,
     layout_src_root: Option<&Path>,
     service: &str,
-    store_gate: &Mutex<()>,
+    stores: StoreImport<'_>,
     virtual_scripts: Option<&Arc<VirtualScriptStage>>,
 ) -> Result<SourcemapNode> {
     let import_started = Instant::now();
@@ -691,7 +725,7 @@ pub(crate) fn import_service_state_with_sourcemap_virtual(
         src_root,
         layout_src_root,
         service,
-        Some(store_gate),
+        stores,
         virtual_scripts,
     )?;
     log_timing(&format!("{service}: write src tree"), write_tree_started);
@@ -1444,7 +1478,7 @@ fn import_service_tree(
         src_root,
         layout_src_root,
         service,
-        None,
+        StoreImport::default(),
         None,
     )
 }
@@ -1467,7 +1501,7 @@ fn import_service_tree_owned_with_store_gate(
     src_root: &Path,
     layout_src_root: Option<&Path>,
     service: &str,
-    store_gate: Option<&Mutex<()>>,
+    stores: StoreImport<'_>,
     virtual_scripts: Option<&Arc<VirtualScriptStage>>,
 ) -> Result<SourcemapNode> {
     let service_dir = src_root.join(sanitize_name(service));
@@ -1548,7 +1582,7 @@ fn import_service_tree_owned_with_store_gate(
             &service_dir,
             &expected_paths,
             fresh_service_dir,
-            store_gate,
+            stores,
         )?;
 
         log_timing_ms(
@@ -1570,7 +1604,7 @@ fn import_service_tree_owned_with_store_gate(
         src_root,
         layout_src_root,
         service,
-        store_gate,
+        stores,
         virtual_scripts,
     );
     rayon::spawn(move || par_drop_service_state(state));
@@ -1583,7 +1617,7 @@ fn import_service_tree_with_store_gate(
     src_root: &Path,
     layout_src_root: Option<&Path>,
     service: &str,
-    store_gate: Option<&Mutex<()>>,
+    stores: StoreImport<'_>,
     virtual_scripts: Option<&Arc<VirtualScriptStage>>,
 ) -> Result<SourcemapNode> {
     let service_dir = src_root.join(sanitize_name(service));
@@ -1607,7 +1641,7 @@ fn import_service_tree_with_store_gate(
                 &service_dir,
                 &expected_paths,
                 fresh_service_dir,
-                store_gate,
+                stores,
             )
         });
 
@@ -1863,6 +1897,32 @@ fn read_stored_settings_file(service: &str, settings_path: &Path) -> Result<Opti
     Ok(Some((bytes, digest, remembered)))
 }
 
+/// Where values changed since a pull left the file as a state's own document,
+/// and where no pull remembers the file, the instances that differ are
+/// compared alone. With the answer come the rows the file goes on to hold,
+/// where it stays.
+fn compared_by_instance(
+    state: &ServiceState,
+    (bytes, _, remembered): &StoredFile,
+    pulled: &PulledDigest,
+    store_gate: Option<&Mutex<()>>,
+) -> Option<(SettingsAlignment, Option<Arc<PulledRows>>, Beside)> {
+    // What the pull remembers of the file says which instances changed where
+    // Studio still numbers them as it did; a file it remembers nothing of, or
+    // a place Studio opened again, is read for it.
+    let before = (remembered.as_ref()).and_then(|remembered| remembered.rows.clone());
+    let of_remembered = before.and_then(|before| {
+        let changed = pull_changed_values(state, &before, &pulled.rows, bytes, store_gate);
+        Some((changed.ok()??, Some(before), Beside::Unsure))
+    });
+    of_remembered.or_else(|| {
+        let changed = pull_changed_document_rows(state, &pulled.rows, bytes, store_gate);
+        let (alignment, beside) = changed.ok()??;
+        let same = beside == Beside::Same;
+        Some((alignment, same.then(|| pulled.rows.clone()), beside))
+    })
+}
+
 fn write_service_settings_file_owned(
     service: &str,
     mut owned_state: Option<ServiceState>,
@@ -1870,8 +1930,9 @@ fn write_service_settings_file_owned(
     service_dir: &Path,
     expected_paths: &ImportPathSets,
     fresh_stage: bool,
-    store_gate: Option<&Mutex<()>>,
+    stores: StoreImport<'_>,
 ) -> Result<()> {
+    let store_gate = stores.gate;
     fn state_ref<'a>(
         owned: &'a Option<ServiceState>,
         borrowed: Option<&'a ServiceState>,
@@ -1912,7 +1973,7 @@ fn write_service_settings_file_owned(
         }
     } else {
         let lock_started = Instant::now();
-        let _lock = acquire_settings_file_lock(&settings_path)?;
+        let lock = acquire_settings_file_lock(&settings_path)?;
         log_timing(
             &format!("{service}: acquire settings file lock"),
             lock_started,
@@ -1945,47 +2006,34 @@ fn write_service_settings_file_owned(
             (&stored_file, &pulled),
             (Ok(Some((_, _, Some(remembered)))), Some(pulled)) if remembered.digest == pulled.digest
         );
-        // Where values changed since a pull left the file as a state's own
-        // document, and where no pull remembers the file, the instances that
-        // differ are compared alone. With the answer come the rows the file
-        // goes on to hold, where it stays.
-        let changed_values = match (&stored_file, &pulled) {
-            (Ok(Some((bytes, _, remembered))), Some(pulled))
-                if !unchanged_again && !pull_aligns_whole_documents() =>
-            {
+        let changed_values = (stored_file.as_ref().ok().and_then(Option::as_ref))
+            .zip(pulled.as_ref())
+            .filter(|_| !unchanged_again && !pull_aligns_whole_documents())
+            .and_then(|(stored, pulled)| {
                 let _comparing = profile::span(&format!("{service}: changed values"));
-                // What the pull remembers of the file says which instances
-                // changed where Studio still numbers them as it did; a file
-                // it remembers nothing of, or a place Studio opened again,
-                // is read for it.
-                remembered
-                    .as_ref()
-                    .and_then(|remembered| remembered.rows.clone())
-                    .and_then(|before| {
-                        pull_changed_values(
-                            state_to_write,
-                            &before,
-                            &pulled.rows,
-                            bytes,
-                            store_gate,
-                        )
-                        .ok()
-                        .flatten()
-                        .map(|alignment| (alignment, Some(before)))
-                    })
-                    .or_else(|| {
-                        pull_changed_document_rows(state_to_write, &pulled.rows, bytes, store_gate)
-                            .ok()
-                            .flatten()
-                            .map(|(alignment, same)| (alignment, same.then(|| pulled.rows.clone())))
-                    })
-            }
-            _ => None,
-        };
+                compared_by_instance(state_to_write, stored, pulled, store_gate)
+            });
         let stored_digest = match &stored_file {
             Ok(Some((_, digest, _))) => Some(*digest),
             _ => None,
         };
+        let in_place = unchanged_again
+            || matches!(&changed_values, Some((_, _, beside)) if *beside != Beside::Unsure);
+        if has_stored_file && !in_place && stores.stand_as_studio(&settings_path, state_to_write)? {
+            drop(lock);
+            return write_service_settings_file_owned(
+                service,
+                owned_state,
+                borrowed_state,
+                service_dir,
+                expected_paths,
+                false,
+                StoreImport {
+                    last: None,
+                    ..stores
+                },
+            );
+        }
         let streamed_alignment = if !unchanged_again && changed_values.is_none() {
             try_streamed_alignment(
                 state_to_write,
@@ -2083,7 +2131,7 @@ fn write_service_settings_file_owned(
                 );
                 return Ok(None);
             }
-            if let (Some((alignment, rows)), Some(stored), Some(pulled)) =
+            if let (Some((alignment, rows, _)), Some(stored), Some(pulled)) =
                 (changed_values, stored_digest, &pulled)
             {
                 return Ok(match alignment {

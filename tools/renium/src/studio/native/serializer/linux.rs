@@ -963,10 +963,13 @@ impl NativePropertyBatch {
     pub(crate) fn run_fields(
         &mut self,
         fields: &[NativeField<'_>],
+        recording: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         type Values = Vec<std::result::Result<NativeFieldValue, Problem>>;
-        let values = self.kept.ask::<Values>("batch.fields", (fields, timeout))?;
+        let values = self
+            .kept
+            .ask::<Values>("batch.fields", (fields, recording, timeout))?;
         Ok(values
             .into_iter()
             .map(|value| value.map_err(anyhow::Error::from))

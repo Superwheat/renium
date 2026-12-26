@@ -138,6 +138,12 @@ fn read_only_probes_refuse_non_studio_processes_without_loading_a_helper() -> Re
 }
 
 #[test]
+fn a_studio_that_has_not_opened_its_sound_yet_has_no_defect() {
+    let silent = probes::audio_probe(&unopened(true), &[]).unwrap_err();
+    assert!(silent.is::<Unjudged>(), "{silent:#}");
+}
+
+#[test]
 fn property_paths_use_service_class_before_display_name() -> Result<()> {
     let memory = ProcessMemory::open_read_only(std::process::id())?;
     let mut fixture = PathFixture::default();

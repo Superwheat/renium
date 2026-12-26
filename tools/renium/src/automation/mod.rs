@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
+use crate::system::files::canonical_path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -419,7 +420,7 @@ pub struct StudioReopenTarget {
 
 impl StudioReopenTarget {
     /// A new place that was never saved has neither a file nor an id.
-    fn names_a_place(&self) -> bool {
+    pub(crate) fn names_a_place(&self) -> bool {
         self.file.is_some() || self.place_id.is_some()
     }
 }
@@ -662,6 +663,28 @@ impl State {
         self.studio_reopen_targets
             .lock_recover()
             .insert(context.project.clone(), open.target);
+    }
+
+    /// The place `was`, where it is the one that the project opened, is `now`.
+    fn follow_studio_target(
+        &self,
+        project: &Path,
+        root: &Path,
+        was: &StudioReopenTarget,
+        now: StudioReopenTarget,
+    ) {
+        let opened = last_open(root).filter(|open| {
+            let file = open.target.file.as_deref();
+            let file = file.map(|file| canonical_path(file).unwrap_or_else(|_| file.into()));
+            (&file, open.target.place_id) == (&was.file, was.place_id)
+        });
+        if let Some(open) = opened {
+            let target = now.clone();
+            let _ = write_studio_target_for_root(root, &OpenStudio { target, ..open });
+            self.studio_reopen_targets
+                .lock_recover()
+                .insert(project.to_string_lossy().into_owned(), now);
+        }
     }
 
     pub fn studio_target(&self, context: &BoundContext) -> Option<StudioReopenTarget> {

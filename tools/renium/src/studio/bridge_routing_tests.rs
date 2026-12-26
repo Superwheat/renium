@@ -523,6 +523,14 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
     }
 }
 
+/// What the connected Studios have open is `place` from now on.
+pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
+    for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {
+        connection.bridge_info.place_id = Some(place);
+        connection.io.lock().unwrap().bridge_info.place_id = Some(place);
+    }
+}
+
 /// A play runtime the Edit window `owner` launched.
 pub(crate) fn play_info(
     runtime: &str,
