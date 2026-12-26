@@ -286,17 +286,18 @@ struct GivenValues {
 fn parse_block_group_specs<'a>(
     open: &'a OpenBlock,
     prop_names: &[&'a str],
+    budget: &DecodeBudget,
 ) -> Result<(Vec<BlockGroupSpec<'a>>, Vec<usize>, Vec<usize>)> {
     let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-    let group_count = reader.read_collection_len("property group count")?;
-    let mut specs: Vec<BlockGroupSpec<'a>> = Vec::with_capacity(reader.capacity(group_count, 4));
+    let (group_count, mut specs) =
+        reader.read_table::<BlockGroupSpec<'a>>("property group count", 4, budget)?;
     for _ in 0..group_count {
         let property_id = reader.read_len("property id")?;
         let property_name = *prop_names
             .get(property_id)
             .with_context(|| format!("Invalid property id {property_id}"))?;
         let kind = reader.read_u8().context("Missing property kind")?;
-        let value_count = reader.read_collection_len("property value count")?;
+        let value_count = reader.read_len("property value count")?;
         let body_len = reader.read_len("property group byte length")?;
         let body = reader.read_bytes(body_len)?;
         if !SETTINGS_RECORD_FIELDS.contains(&property_name) {
@@ -349,7 +350,7 @@ fn try_digest_string_array_wire(
 ) -> Option<[u8; 16]> {
     use super::captured::{RowHasher, StrOrHash};
     use crate::settings::equivalence::digest_text;
-    let arr_len = reader.read_collection_len("array length").ok()?;
+    let arr_len = reader.read_len("array length").ok()?;
     let mut h = RowHasher::new();
     h.update(&[6]);
     h.update(&(arr_len as u64).to_le_bytes());
@@ -384,7 +385,7 @@ fn try_digest_two_string_object_wire(
     pair_obj_digests: &mut AHashMap<(usize, usize, usize, usize), [u8; 16]>,
 ) -> Option<[u8; 16]> {
     use super::captured::{StrOrHash, digest_two_string_object_with_hashes};
-    let field_count = reader.read_collection_len("object field count").ok()?;
+    let field_count = reader.read_len("object field count").ok()?;
     if field_count != 2 {
         return None;
     }
@@ -491,7 +492,7 @@ pub(crate) struct BlockStore<'a> {
     slots: Vec<(usize, usize)>,
     blocks: Vec<Block>,
     rows: usize,
-    budget: DecodeBudget,
+    pub(super) budget: DecodeBudget,
     read_pool: Vec<Mutex<Option<Arc<Vec<String>>>>>,
     /// What `positions` learned of the blocks, with what hashed their texts
     /// and the service of the store.
@@ -900,44 +901,6 @@ fn write_store<'a, 's>(
     assemble(structure, &listed, &pool, &blocks)
 }
 
-/// A provable lower bound on the compressed v12 file size of `records` and its
-/// pooled long strings: the sum of the compressed structure frame and the
-/// compressed pool frames (each included verbatim in the assembled v12 file).
-pub(super) fn min_encoded_file_bytes<'a>(
-    records: &'a [SettingsBinaryInstance<'a>],
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    long_strings: &[&'a str],
-) -> Result<usize> {
-    let _span = crate::app::profile::span("captured store lower bound");
-    let (structure_bytes, pool_bytes) = rayon::join(
-        || -> Result<usize> {
-            let collected = collected_records(records, collect_settings_binary_record_strings);
-            let raw = encode_prepared_service_payload(records, lookup, collected)?;
-            Ok((compressed_with(&raw, &mut FrameCodec::threaded())?.bytes).len())
-        },
-        || -> Result<usize> {
-            let mut entries = PoolEntries::new();
-            for &text in long_strings {
-                let hash = digest(&[text.as_bytes()]);
-                let (count, held) = entries.entry(hash).or_default();
-                *count += 1;
-                anyhow::ensure!(
-                    held.is_none_or(|prev| prev == text),
-                    "Two strings of a store share a hash"
-                );
-                *held = Some(text);
-            }
-            if entries.is_empty() {
-                return Ok(0);
-            }
-            let listed = listed(&entries, None)?;
-            let frames = pool_frames(&entries, &listed, None)?;
-            Ok(frames.iter().map(|frame| frame.bytes.len()).sum())
-        },
-    );
-    Ok(structure_bytes?.saturating_add(pool_bytes?))
-}
-
 /// The rows of each block of a store of `count` instances.
 fn block_ranges(count: usize, block_rows: usize) -> Vec<Range<usize>> {
     (0..count)
@@ -991,7 +954,6 @@ fn framed_with<'s>(
 
 fn compressed_with(content: &[u8], codec: &mut FrameCodec) -> Result<Section<'static>> {
     let _span = crate::app::profile::span("frame compressed");
-    check_settings_payload_len(content.len(), "Decoded")?;
     let bytes = codec.compress_frame(content)?;
     Ok(Section {
         decoded: content.len(),
@@ -1405,7 +1367,6 @@ fn unpack_hull(reader: &mut BytecodeReader<'_>, len: usize) -> Result<Vec<u8>> {
 
 fn compressed(content: &[u8]) -> Result<Section<'static>> {
     let _span = crate::app::profile::span("frame compressed");
-    check_settings_payload_len(content.len(), "Decoded")?;
     let bytes = compress_store_frame(content, 1, true)?;
     Ok(Section {
         decoded: content.len(),
@@ -1459,9 +1420,7 @@ fn assemble(
     let frames = std::iter::once(&structure)
         .chain(pool)
         .chain(blocks.iter().map(|(_, frame)| frame));
-    check_settings_payload_len(frames.clone().map(|frame| frame.decoded).sum(), "Decoded")?;
     let size = head.len() + frames.clone().map(|frame| frame.bytes.len()).sum::<usize>();
-    check_settings_file_len(size)?;
     head.reserve_exact(size - head.len());
     for frame in frames {
         head.extend_from_slice(&frame.bytes);
@@ -1513,7 +1472,6 @@ impl<'a> BlockStore<'a> {
     /// where its last frame ends.
     fn open_head(bytes: impl Into<Cow<'a, [u8]>>) -> Result<(Self, usize)> {
         let bytes = bytes.into();
-        check_settings_file_len(bytes.len())?;
         let mut reader = BytecodeReader::new(&bytes);
         reader.read_magic()?;
         let version = reader
@@ -1531,7 +1489,7 @@ impl<'a> BlockStore<'a> {
                 .context("Missing block store writer")?,
         ];
         let mut structure = read_frame(&mut reader)?;
-        let entries = reader.read_collection_len("pool entry count")?;
+        let entries = reader.read_len("pool entry count")?;
         let mut hashes = Vec::with_capacity(reader.capacity(entries, 17));
         let mut counts = Vec::with_capacity(reader.capacity(entries, 17));
         let mut alone = Vec::with_capacity(reader.capacity(entries, 17));
@@ -1561,11 +1519,11 @@ impl<'a> BlockStore<'a> {
                 entries,
             });
         }
-        let block_count = reader.read_collection_len("block count")?;
+        let block_count = reader.read_len("block count")?;
         let mut blocks = Vec::with_capacity(reader.capacity(block_count, 19));
         let mut rows = 0;
         for _ in 0..block_count {
-            let count = reader.read_collection_len("block row count")?;
+            let count = reader.read_len("block row count")?;
             anyhow::ensure!(count > 0, "A value block holds no rows");
             let frame = read_frame(&mut reader)?;
             blocks.push(Block {
@@ -1573,8 +1531,10 @@ impl<'a> BlockStore<'a> {
                 first: rows,
                 count,
             });
-            rows = checked_settings_collection_len(rows + count, "instance count")?;
+            rows = usize::saturating_add(rows, count);
         }
+        // Readers make room for the rows before they read the structure.
+        DecodeBudget::for_store(bytes.len()).instances(rows)?;
         anyhow::ensure!(
             counts.iter().all(|count| *count <= blocks.len()),
             "A pool entry of the block store is named by more blocks than it has"
@@ -1584,7 +1544,6 @@ impl<'a> BlockStore<'a> {
             bail!("The head of the block store does not match its digest");
         }
         let mut at = reader.position();
-        let mut decoded = 0_usize;
         for frame in std::iter::once(&mut structure)
             .chain(pool.iter_mut().map(|pool| &mut pool.frame))
             .chain(blocks.iter_mut().map(|block| &mut block.frame))
@@ -1593,12 +1552,9 @@ impl<'a> BlockStore<'a> {
             at = at
                 .checked_add(frame.len)
                 .context("The frames of the block store run past its end")?;
-            decoded = decoded.saturating_add(frame.decoded);
         }
-        // A store holds as much as a v11 store's one frame might.
-        check_settings_payload_len(decoded, "Decoded")?;
         let read_pool = pool.iter().map(|_| Mutex::new(None)).collect();
-        let budget = DecodeBudget::for_file(bytes.len());
+        let budget = DecodeBudget::for_store(bytes.len());
         let store = Self {
             bytes,
             writer,
@@ -1636,7 +1592,7 @@ impl<'a> BlockStore<'a> {
     /// The store whose whole reads hold each payload of some size once, by
     /// its handle (see `settings::held`).
     pub(crate) fn holding(mut self) -> Self {
-        self.budget = DecodeBudget::for_file(self.bytes.len()).holding_payloads();
+        self.budget = DecodeBudget::for_store(self.bytes.len()).holding_payloads();
         self
     }
 
@@ -1729,7 +1685,7 @@ impl<'a> BlockStore<'a> {
         };
         const COMPACT_BLOCKS_AT_ONCE: usize = 4;
         let _span = crate::app::profile::span("store compact decode");
-        self.budget.renew(self.bytes.len());
+        self.budget.renew();
         let structure = self.content(self.structure)?;
         let mut document = self.structure_of(structure)?;
         let ids: Vec<String> = document
@@ -1819,7 +1775,7 @@ impl<'a> BlockStore<'a> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        self.budget.renew(self.bytes.len());
+        self.budget.renew();
         let rows = self.chosen(rows)?;
         let groups: Vec<&[usize]> = rows
             .chunk_by(|left, right| self.block_of(*left) == self.block_of(*right))
@@ -2020,7 +1976,7 @@ impl<'a> BlockStore<'a> {
         let mut written = Vec::with_capacity(indices.len());
         let checking = crate::app::profile::span("store blocks checked");
         for batch in indices.chunks(STANDING_BATCH) {
-            self.budget.renew(self.bytes.len());
+            self.budget.renew();
             let _batch = crate::app::profile::span("store block batch checked");
             let standing = (batch.par_iter())
                 .map(|index| self.standing(edit, *index))
@@ -2033,7 +1989,7 @@ impl<'a> BlockStore<'a> {
             .collect::<Vec<_>>();
         let writing = crate::app::profile::span("store blocks written anew");
         for batch in rest.chunks(RESTRUCTURED_BATCH.max(rayon::current_num_threads())) {
-            self.budget.renew(self.bytes.len());
+            self.budget.renew();
             let _batch = crate::app::profile::span("store block batch written");
             // Blocks whose rows stay put can be read, rebuilt and dropped
             // independently. Moved rows still share one read of their sources.
@@ -2156,7 +2112,7 @@ impl<'a> BlockStore<'a> {
                 content.extend_from_slice(&open.content[..open.rest]);
             } else {
                 let mut reader = BytecodeReader::new(&open.content);
-                reader.read_collection_len("string count")?;
+                reader.read_len("string count")?;
                 write_var_u64(&mut content, (table.len() + added.len()) as u64)?;
                 for string in &open.strings {
                     let from = reader.position();
@@ -2184,11 +2140,11 @@ impl<'a> BlockStore<'a> {
             let mut reader = BytecodeReader::new(&open.content[open.rest..]);
             let mut kept = Vec::new();
             let mut count = 0;
-            for _ in 0..reader.read_collection_len("property group count")? {
+            for _ in 0..reader.read_len("property group count")? {
                 let from = reader.position();
                 let property = reader.read_len("property id")?;
                 reader.read_u8()?;
-                reader.read_collection_len("property value count")?;
+                reader.read_len("property value count")?;
                 let body = reader.read_len("property group byte length")?;
                 reader.read_bytes(body)?;
                 if !names(&table[open.properties[property]]) {
@@ -2462,7 +2418,7 @@ impl<'a> BlockStore<'a> {
         let indices = (0..self.blocks.len()).collect::<Vec<_>>();
         let mut rows = Vec::new();
         for batch in indices.chunks(STANDING_BATCH) {
-            self.budget.renew(self.bytes.len());
+            self.budget.renew();
             let _batch = crate::app::profile::span("store rows batch searched");
             let found = (batch.par_iter())
                 .map(|index| {
@@ -2494,7 +2450,7 @@ impl<'a> BlockStore<'a> {
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let indices = (0..self.blocks.len()).collect::<Vec<_>>();
         for batch in indices.chunks(STANDING_BATCH) {
-            self.budget.renew(self.bytes.len());
+            self.budget.renew();
             let read = batch.par_iter().map(|index| {
                 let open = self.open_block(*index)?;
                 let (named, alike) = self.block_references((&open, *index), root_service)?;
@@ -2754,7 +2710,7 @@ impl<'a> BlockStore<'a> {
         let Some((str_opts, prop_names)) = build_block_string_meta(&open) else {
             return self.extract_block_unique_ids_fallback(index, &open, root_cameras);
         };
-        let (specs, _, _) = parse_block_group_specs(&open, &prop_names)?;
+        let (specs, _, _) = parse_block_group_specs(&open, &prop_names, &self.budget)?;
         for (name, kind, value_count, body) in specs {
             if name != UNIQUE_ID {
                 continue;
@@ -3135,7 +3091,8 @@ impl<'a> BlockStore<'a> {
         }
         opts.budget.take(table_bytes)?;
 
-        let (specs, mut attr_groups, mut prop_order) = parse_block_group_specs(open, &prop_names)?;
+        let (specs, mut attr_groups, mut prop_order) =
+            parse_block_group_specs(open, &prop_names, opts.budget)?;
         if opts.unique_ids_alone {
             attr_groups.clear();
             prop_order.retain(|group| specs[*group].0 == UNIQUE_ID);
@@ -3842,7 +3799,6 @@ impl<'a> BlockStore<'a> {
                 first
             };
             let (len, binary) = (tag >> 1, tag & 1 == 1);
-            check_settings_string_len(if binary { len.div_ceil(3) * 4 } else { len })?;
             let text = if first < 2 {
                 self.budget.take(len)?;
                 BASE64.encode(if first == 0 {
@@ -3881,8 +3837,7 @@ impl<'a> BlockStore<'a> {
     fn open_block(&self, index: usize) -> Result<OpenBlock> {
         let content = self.content(self.blocks[index].frame)?;
         let mut reader = BytecodeReader::new(&content);
-        let count = reader.read_collection_len("string count")?;
-        let mut strings = Vec::with_capacity(reader.capacity(count, 1));
+        let (count, mut strings) = reader.read_table("string count", 1, &self.budget)?;
         for _ in 0..count {
             let tag = reader.read_len("string")?;
             let (index, pooled) = (tag >> 1, tag & 1 == 1);
@@ -3903,8 +3858,7 @@ impl<'a> BlockStore<'a> {
                 String::from_utf8(text).context("Invalid UTF-8 settings string")?,
             ));
         }
-        let count = reader.read_collection_len("property count")?;
-        let mut properties = Vec::with_capacity(reader.capacity(count, 1));
+        let (count, mut properties) = reader.read_table("property count", 1, &self.budget)?;
         for _ in 0..count {
             let id = reader.read_len("property string id")?;
             anyhow::ensure!(id < strings.len(), "Invalid property string id {id}");
@@ -3941,7 +3895,7 @@ impl<'a> BlockStore<'a> {
         self.budget.take(copied.fold(0, usize::saturating_add))?;
         let names = names.into_iter().map(str::to_string).collect::<Vec<_>>();
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-        let groups = read_settings_property_groups(&mut reader, &names)?;
+        let groups = read_settings_property_groups(&mut reader, &names, &self.budget)?;
         let heads = (groups.into_iter())
             .map(|(name, kind, ..)| (name.as_str(), kind))
             .collect::<AHashSet<_>>();
@@ -4008,7 +3962,7 @@ impl<'a> BlockStore<'a> {
             .collect::<Vec<_>>();
         let scope = ValueScope::from_borrowed(&texts, self.rows, &budget, None);
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-        let groups = read_settings_property_groups(&mut reader, &names)?;
+        let groups = read_settings_property_groups(&mut reader, &names, &self.budget)?;
         reader.finish()?;
         let (mut named, mut alike) = (Vec::new(), true);
         for (name, kind, count, body) in groups {
@@ -4084,7 +4038,7 @@ impl<'a> BlockStore<'a> {
             .map(|id| table[*id].to_string())
             .collect::<Vec<_>>();
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-        let specs = read_settings_property_groups(&mut reader, &properties)?;
+        let specs = read_settings_property_groups(&mut reader, &properties, &self.budget)?;
         reader.finish()?;
         let budget = self.budget.drawing();
         let scope = ValueScope::from_borrowed(&table, self.rows, &budget, None);
@@ -4131,7 +4085,7 @@ impl<'a> BlockStore<'a> {
     }
 
     pub(crate) fn renew_budget(&self) {
-        self.budget.renew(self.bytes.len());
+        self.budget.renew();
     }
 
     /// Gives `rows`, the rows of one block in order, the values the block
@@ -4175,7 +4129,7 @@ impl<'a> BlockStore<'a> {
             .map(|id| string_refs[*id].to_string())
             .collect::<Vec<_>>();
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
-        let specs = read_settings_property_groups(&mut reader, &properties)?;
+        let specs = read_settings_property_groups(&mut reader, &properties, &self.budget)?;
         reader.finish()?;
         let specs = specs
             .into_iter()
@@ -4301,7 +4255,7 @@ impl<'a> BlockStore<'a> {
         names: impl Fn(&str) -> bool + Sync,
         mut each: impl FnMut(usize, DecodedRowValues) -> Result<bool>,
     ) -> Result<()> {
-        self.budget.renew(self.bytes.len());
+        self.budget.renew();
         let rows = self.chosen(rows)?;
         let blocks = rows
             .chunk_by(|left, right| self.block_of(*left) == self.block_of(*right))
@@ -4483,7 +4437,7 @@ impl BlockStore<'_> {
             if stop() {
                 break;
             }
-            self.budget.renew(self.bytes.len());
+            self.budget.renew();
             let found = batch
                 .par_iter()
                 .map(|&index| -> Result<Vec<T>> {
@@ -4844,7 +4798,7 @@ impl<'a> RowBatches<'a> {
     }
 
     pub(crate) fn read(&self, rows: &[usize]) -> Result<Vec<SettingsBytecodeInstance>> {
-        self.store.budget.renew(self.store.bytes.len());
+        self.store.budget.renew();
         rows_of(&self.store, self.structure(), rows)
     }
 
@@ -4864,7 +4818,7 @@ impl<'a> RowBatches<'a> {
     ) -> Result<Vec<super::captured::FastCompareEntry>> {
         use crate::settings::equivalence::CanonicalizeCache;
         let _span = crate::app::profile::span("changed rows fast compare");
-        self.store.budget.renew(self.store.bytes.len());
+        self.store.budget.renew();
         let new = BlockStore::open(encoded)?;
         let mut order = (0..changed.len()).collect::<Vec<_>>();
         order.sort_unstable_by_key(|at| changed[*at]);
@@ -4906,7 +4860,9 @@ impl<'a> RowBatches<'a> {
         let mut references = vec![(false, false); count];
         let mut unscanned = AHashSet::new();
         let mut groups = BytecodeReader::new(&open_stored.content[open_stored.rest..]);
-        for (name, kind, values, body) in read_settings_property_groups(&mut groups, &names)? {
+        for (name, kind, values, body) in
+            read_settings_property_groups(&mut groups, &names, &self.store.budget)?
+        {
             let scanned = match (name.as_str(), kind) {
                 ("Attributes", 8) => plain_attributes(values, body)?,
                 ("Attributes", _) => false,
@@ -5018,7 +4974,7 @@ fn read_two_string_object_header<'a>(
     reader: &mut BytecodeReader<'_>,
     str_opts: &[Option<&'a str>],
 ) -> Option<(&'a str, usize, &'a str, usize)> {
-    if reader.read_collection_len("object field count").ok()? != 2 {
+    if reader.read_len("object field count").ok()? != 2 {
         return None;
     }
     let k0_id = reader.read_len("object key string id").ok()?;
@@ -5325,7 +5281,7 @@ impl EditedStore {
             document.instances.len() >= self.records().len(),
             "An edit of values changed how many instances the store holds"
         );
-        self.store.budget.renew(self.store.bytes.len());
+        self.store.budget.renew();
         for (row, values) in self.store.rows(indices)? {
             document.instances[row].properties = values.properties;
             document.instances[row].attributes = values.attributes;
@@ -5494,7 +5450,7 @@ impl EditedStore {
         let moving = crate::app::profile::span("store moved strings");
         let moved = self.moved(document, placed, in_place)?;
         drop(moving);
-        self.store.budget.renew(self.store.bytes.len());
+        self.store.budget.renew();
         if self.store.writer != writer() {
             return self.whole(document, placed, patch);
         }
@@ -5733,7 +5689,7 @@ impl RowBlocks {
         project: impl Fn(&SettingsBytecodeInstance, &str, Value) -> Option<Value>,
     ) -> Result<()> {
         let store = &self.store;
-        store.budget.renew(store.bytes.len());
+        store.budget.renew();
         anyhow::ensure!(
             document.instances.len() == store.rows,
             "Store structure changed during row decoding; restart the store read"
@@ -5770,7 +5726,7 @@ impl RowBlocks {
                 }
             }
         }
-        store.budget.renew(store.bytes.len());
+        store.budget.renew();
         Ok(())
     }
 
@@ -5792,7 +5748,7 @@ impl RowBlocks {
             return Ok(());
         }
         drop(held_back);
-        self.store.budget.renew(self.store.bytes.len());
+        self.store.budget.renew();
         let read = self
             .store
             .blocks
@@ -5939,7 +5895,7 @@ impl RowReader {
         mut visit: impl FnMut(&SettingsBytecode, &[usize]) -> Result<()>,
     ) -> Result<()> {
         for turn in rows.chunks(at_once.max(1)) {
-            self.store.budget.renew(self.store.bytes.len());
+            self.store.budget.renew();
             let mut held = Vec::with_capacity(turn.len());
             for (row, values) in self.store.rows(turn)? {
                 let instance = &mut document.instances[row];

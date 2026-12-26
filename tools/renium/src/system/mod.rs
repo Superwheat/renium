@@ -12,6 +12,57 @@ pub(crate) mod watch;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// The memory programs can still take without the computer swapping, in bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn free_memory() -> usize {
+    let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let free = memory
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:")?.strip_suffix("kB"));
+    free.and_then(|free| free.trim().parse::<usize>().ok())
+        .map_or(0, |free| free << 10)
+}
+
+#[cfg(windows)]
+pub(crate) fn free_memory() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the structure is plain numbers and tells its own size.
+    unsafe {
+        let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
+        memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        match GlobalMemoryStatusEx(&mut memory) {
+            0 => 0,
+            _ => memory.ullAvailPhys.min(memory.ullAvailPageFile) as usize,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn free_memory() -> usize {
+    fn number<T: Default>(name: &std::ffi::CStr) -> T {
+        let mut value = T::default();
+        let mut size = size_of::<T>();
+        // SAFETY: the kernel writes at most `size` bytes of the number.
+        unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        value
+    }
+    let percent = number::<u32>(c"kern.memorystatus_level");
+    (number::<u64>(c"hw.memsize") / 100 * u64::from(percent)) as usize
+}
+
+#[test]
+fn the_free_memory_is_known() {
+    assert!(free_memory() > 1 << 20);
+}
+
 // A poisoned lock still guards valid data here: every holder either finished
 // its update or left state a later request re-validates, so waiting callers
 // recover the guard instead of propagating the panic.

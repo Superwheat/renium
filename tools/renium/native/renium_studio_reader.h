@@ -434,11 +434,10 @@ struct Task
     HANDLE output = INVALID_HANDLE_VALUE;
     std::uint64_t identityMicros = 0;
     std::uint32_t phaseState = 0;
-    std::uint64_t deadline;
+    std::uint64_t deadline = 0;
     HANDLE completed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     explicit Task(const Parameters& value, LARGE_INTEGER started) : result(value),
-        clock(value.reserved != 0, started), scope(value.contract, value.reserved != 0),
-        deadline(GetTickCount64() + value.timeoutMs)
+        clock(value.reserved != 0, started), scope(value.contract, value.reserved != 0)
     {
         identity.deallocate = reinterpret_cast<Deallocator>(value.deallocator);
         identity.params = &identityResult;
@@ -702,7 +701,7 @@ inline DWORD Queue(Parameters* parameters)
         || !parameters->targetCount || parameters->targetCount > CaptureMaxRows
         || parameters->batchPauseMs > 16 || parameters->aliasCount > CaptureMaxRows
         || parameters->classCount > 4096
-        || parameters->inputLength < 32 || parameters->inputLength > CaptureMaxBytes
+        || parameters->inputLength < 32
         || parameters->childrenOffset > 0x200 || parameters->childrenOffset % 8
         || parameters->selfOffset > 0x80 || parameters->selfOffset % 8
         || !parameters->parentOffset || parameters->parentOffset > 0x200 || parameters->parentOffset % 8
@@ -764,6 +763,9 @@ inline DWORD Queue(Parameters* parameters)
         LARGE_INTEGER queued{};
         QueryPerformanceCounter(&queued);
         ResetEvent(task->completed);
+        // A place takes as long as it is big; a Studio that does not take the
+        // next batch in this time does not answer.
+        task->deadline = GetTickCount64() + parameters->timeoutMs;
         std::function<void()> work{[task, modelHold, queued, frequency]() {
             renium_functions::MainThreadRelease::TaskScope engineTask;
             LARGE_INTEGER begin{}, end{};

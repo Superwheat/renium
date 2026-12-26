@@ -43,7 +43,10 @@ impl Outline {
     ) -> Result<(Self, RowValues)> {
         let mut values = HashMap::new();
         if !blocks::is_block_store(bytes) {
-            let outline = Self::of(decode_settings_bytecode_container(bytes)?.1)?;
+            let outline = Self::of(
+                decode_settings_bytecode_container(bytes)?.1,
+                &DecodeBudget::for_store(bytes.len()),
+            )?;
             let rows = of(&outline);
             if !rows.is_empty() {
                 let mut whole = decode_settings_bytecode(bytes)?.instances;
@@ -53,7 +56,7 @@ impl Outline {
             return Ok((outline, values));
         }
         let store = blocks::BlockStore::open(bytes)?;
-        let outline = Self::of(store.structure_frame()?)?;
+        let outline = Self::of(store.structure_frame()?, &store.budget)?;
         store.read(&of(&outline), 1, &names, |row, held| {
             values.insert(row, held.properties);
             Ok(true)
@@ -62,26 +65,23 @@ impl Outline {
     }
 
     /// The outline of the payload of a store.
-    fn of(content: Vec<u8>) -> Result<Self> {
+    fn of(content: Vec<u8>, budget: &DecodeBudget) -> Result<Self> {
         let mut reader = BytecodeReader::new(&content);
-        let count = reader.read_collection_len("string count")?;
-        let mut texts = Vec::with_capacity(reader.capacity(count, 1));
+        let (count, mut texts) = reader.read_table("string count", 1, budget)?;
         for _ in 0..count {
             let len = reader.read_len("string byte length")?;
             let from = reader.position();
             reader.read_bytes(len)?;
             texts.push(from..from + len);
         }
-        let count = reader.read_collection_len("class count")?;
-        let mut classes = Vec::with_capacity(reader.capacity(count, 1));
+        let (count, mut classes) = reader.read_table("class count", 1, budget)?;
         for _ in 0..count {
             classes.push(reader.read_len("class string id")?);
         }
-        for _ in 0..reader.read_collection_len("property count")? {
+        for _ in 0..reader.read_len("property count")? {
             reader.read_len("property string id")?;
         }
-        let count = reader.read_collection_len("instance count")?;
-        let mut rows = Vec::with_capacity(reader.capacity(count, 4));
+        let (count, mut rows) = reader.read_table("instance count", 4, budget)?;
         for row in 0..count {
             reader.read_var_u64()?;
             let name = reader.read_len("instance name")?;
