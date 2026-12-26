@@ -3762,8 +3762,10 @@ pub(super) fn pulled_over(
     let moved = (laid.into_iter())
         .map(|(from, to)| (pulled.entries.remove(&from), from, to))
         .collect::<Vec<_>>();
+    // The folder of a service stands whether or not it holds a script.
+    let in_service = |folder: &&Path| folder.components().count() > 2;
     for (entry, from, to) in moved {
-        for folder in from.ancestors().skip(1) {
+        for folder in from.ancestors().skip(1).take_while(in_service) {
             let mut below = pulled.entries.range(folder.to_path_buf()..).skip(1);
             if below
                 .next()
@@ -3773,11 +3775,12 @@ pub(super) fn pulled_over(
             }
             pulled.entries.remove(folder);
         }
-        for folder in to.ancestors().skip(1).filter(|_| entry.is_some()) {
+        let Some(entry) = entry else { continue };
+        for folder in to.ancestors().skip(1).take_while(in_service) {
             let held = pulled.entries.entry(folder.to_path_buf());
             held.or_insert(SnapshotEntry::Directory);
         }
-        pulled.entries.extend(entry.map(|entry| (to, entry)));
+        pulled.entries.insert(to, entry);
     }
     Ok(pulled)
 }

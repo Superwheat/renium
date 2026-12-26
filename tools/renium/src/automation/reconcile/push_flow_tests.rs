@@ -2359,7 +2359,7 @@ fn same_drawn_end(
 fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     crate::tests::support::run_seeds_and(
         120,
-        &[200, 440, 911, 1141, 1496, 5382, 997_101_354],
+        &[200, 440, 911, 1141, 1496, 5382, 997_101_354, 998_008_940],
         run_drawn_start_seed,
     );
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
