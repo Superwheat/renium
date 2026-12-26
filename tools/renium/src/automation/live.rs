@@ -2852,6 +2852,7 @@ fn reconcile_published_changes(
                 .map(|path| project.root.join(path)),
         )
         .collect::<BTreeSet<_>>();
+    let kept = (published.preserved.iter().map(PathBuf::as_path)).collect::<BTreeSet<_>>();
     for path in candidates {
         // Publication also contains generated sourcemaps, link locks and
         // displaced-file backups, which are not editor inputs to this watcher.
@@ -2862,7 +2863,7 @@ fn reconcile_published_changes(
         }
         let relative = path.strip_prefix(&project.root).unwrap_or(&path);
         let expected = published.expected.get(relative);
-        if expected.is_some() && published.preserved.iter().any(|kept| kept == relative) {
+        if expected.is_some() && kept.contains(relative) {
             // A merged file holds what both sides do and work of its own, so
             // no state of it is known to be Studio's.
             baseline.remove(&path);
