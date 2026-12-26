@@ -1280,6 +1280,16 @@ mod tests {
         }
     }
 
+    fn waits_until_another_file_does(root: &Path, alone: impl Fn() -> Result<bool>) -> Result<()> {
+        let other = root.join("src/ReplicatedStorage/Other.luau");
+        let before = alone()?;
+        fs::write(&other, "return 1")?;
+        let beside = alone()?;
+        fs::remove_file(&other)?;
+        assert_eq!([before, beside, alone()?], [true, false, true]);
+        Ok(())
+    }
+
     /// What a Studio is synced from, and what is then said to be sent again,
     /// after `syncs` of the texts named, saves (`*`) and Studios (their start).
     #[test]
@@ -1373,13 +1383,9 @@ mod tests {
             let missing = lost()?;
             assert_eq!(missing.paths, FILES.map(PathBuf::from));
             assert!(missing.as_synced);
-            let alone = || is_all_that_waits(&context, &identity, &missing);
-            assert!(alone()?);
-            let other = root.join("src/ReplicatedStorage/Other.luau");
-            fs::write(&other, "return 1")?;
-            assert!(!alone()?, "another file waits");
-            fs::remove_file(&other)?;
-            assert!(alone()?);
+            waits_until_another_file_does(&root, || {
+                is_all_that_waits(&context, &identity, &missing)
+            })?;
             let told = missing.told();
             assert!(
                 told.ends_with("instances/ReplicatedStorage.renium. `rbx ps` sends it again."),
