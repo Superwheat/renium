@@ -3251,7 +3251,10 @@ fn push_lost_work(
     let left = find()?;
     Ok(match left.paths.is_empty() {
         true => json!({ "ok": true, "note": sent["note"] }),
-        false => json!({ "ok": false, "note": left.told() }),
+        false => {
+            state.first_told_lost(context);
+            json!({ "ok": false, "note": left.told() })
+        }
     })
 }
 
@@ -4609,7 +4612,7 @@ fn restore_studio_for_request(
     {
         let lost =
             automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
-        if !lost.paths.is_empty() {
+        if !lost.paths.is_empty() && state.first_told_lost(&context) {
             crate::daemon::emit_request_notice(&lost.told());
         }
     }
