@@ -529,10 +529,10 @@ fn follow_moves(
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script
-/// that moved from or to one of those, the files that took another name along,
-/// and the files gone from there, each with the other form its script's file has
-/// now, but for those gone with a store. One that moved to such a service is
-/// refused.
+/// that moved from or to one of those, and of each other that moved in such a
+/// store, the files that took another name along, and the files gone from there,
+/// each with the other form its script's file has now, but for those gone with a
+/// store. One that moved to such a service is refused.
 pub(crate) fn with_moved(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -546,18 +546,28 @@ pub(crate) fn with_moved(
         (store.strip_prefix(root)).is_ok_and(|store| lost.contains(&store.to_path_buf()))
     };
     let mut paths = BTreeSet::new();
-    let (along, scripts) =
+    let mut left = HashSet::new();
+    let (along, mut scripts) =
         (followed.into_iter()).partition::<Vec<_>, _>(|script| script.from.is_empty());
-    for script in scripts {
-        let gone = script.from == script.to && chosen.has_folder(&script.from);
-        if !gone && !chosen.has(&script.from) && !chosen.has(&script.to) {
-            continue;
+    loop {
+        let sent = |script: &mut Followed| {
+            let gone = script.from == script.to && chosen.has_folder(&script.from);
+            gone || chosen.has(&script.from)
+                || chosen.has(&script.to)
+                || script.stores.iter().any(|store| paths.contains(store))
+        };
+        let sent = scripts.extract_if(.., sent).collect::<Vec<_>>();
+        if sent.is_empty() {
+            break;
         }
-        if is_lost(&script.stores[1]) {
-            return Err(script.refused(root));
+        for script in sent {
+            if is_lost(&script.stores[1]) {
+                return Err(script.refused(root));
+            }
+            paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
+            paths.insert(script.file);
+            left.insert(place_key(&script.from));
         }
-        paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
-        paths.insert(script.file);
     }
     let along = (along.into_iter())
         .filter(|script| paths.contains(&script.stores[0]))
@@ -568,7 +578,10 @@ pub(crate) fn with_moved(
         .filter(|path| is_source_path(path))
         .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
-        .filter(|path| script_place(root, path).is_some_and(|place| chosen.has(&place)))
+        .filter(|path| {
+            script_place(root, path)
+                .is_some_and(|place| chosen.has(&place) || left.contains(&place_key(&place)))
+        })
         .filter(|path| !path.exists())
         .flat_map(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
