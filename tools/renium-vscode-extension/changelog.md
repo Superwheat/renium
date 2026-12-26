@@ -31,6 +31,7 @@
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.
+- **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
 - **`rbx cmp` of references between same-named instances.** When an `ObjectValue`, a weld, or another reference now points to a different one of several identical instances with the same name, `rbx cmp HEAD` and comparisons of two project folders report it instead of calling the project unchanged.
 - **Content that exists only at runtime.** A place that holds the result of `AssetService:CreateDataModelContentAsync`, such as a picture or mesh that a plugin made, no longer stops Live Sync, `rbx pl`, `rbx ps`, and `rbx cmp studio` with "'Content' type 3 is not implemented". The files keep its address, which leads to the picture or mesh only while that Studio runs.
 - **Live Sync that cannot go on.** A pull that fails again and again now waits longer each time, up to 5 seconds, instead of running four times a second.
