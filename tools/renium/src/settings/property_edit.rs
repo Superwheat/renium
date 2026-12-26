@@ -960,6 +960,35 @@ impl RetainedPropertyColumns {
         }
     }
 
+    /// `encode_restructured`, where the new instances `patch` names, which
+    /// the document holds without values, get them as they are written.
+    pub(crate) fn encode_filling(
+        &self,
+        document: &SettingsBytecode,
+        patch: super::blocks::RowPatch<'_>,
+    ) -> Result<Vec<u8>> {
+        if let Some(store) = &self.blocks {
+            return store.encode_filling(document, patch);
+        }
+        let mut whole = document.clone();
+        let (rows, fill) = patch;
+        (whole.instances.par_iter_mut().enumerate())
+            .filter(|(row, _)| rows[*row])
+            .for_each(|(row, instance)| fill(row, instance));
+        encode_settings_bytecode(&whole)
+    }
+
+    /// The UniqueIds of the instances the store holds, of which `document` is
+    /// what was read.
+    pub(crate) fn unique_ids(&self, document: &SettingsBytecode) -> Result<AHashSet<Box<str>>> {
+        match &self.blocks {
+            Some(store) => store.unique_ids(),
+            None => Ok(crate::settings::equivalence::persistent_identities(
+                document,
+            )),
+        }
+    }
+
     /// `encode_restructured`, and the instances the document holds without
     /// values that referred by position to one that is gone.
     pub(crate) fn encode_cutting(

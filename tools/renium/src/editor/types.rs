@@ -642,6 +642,13 @@ pub(crate) struct CreatedStore {
     pub(crate) below: Vec<bool>,
 }
 
+impl CreatedStore {
+    pub(crate) fn untold_ids(&self) -> impl Iterator<Item = &str> {
+        let rows = self.document.instances.iter().zip(&self.untold);
+        rows.filter_map(|(row, untold)| untold.then_some(&*row.settings_id))
+    }
+}
+
 impl EditorPropertyChange {
     /// `properties` of the same instance, and nothing else of it.
     pub(crate) fn only(&self, properties: Map<String, Value>) -> Self {

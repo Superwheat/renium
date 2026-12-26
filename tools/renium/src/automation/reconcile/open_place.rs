@@ -172,15 +172,15 @@ impl PlaceState {
         let started = Instant::now();
         let read = match open.file.digest == self.file.digest {
             true => self.read(context, &held, &assumed),
-            false => Ok(BTreeMap::new()),
+            false => Ok(Default::default()),
         };
-        let read = read.unwrap_or_else(|error| {
+        let (read, renamed) = read.unwrap_or_else(|error| {
             let place = self.place.display();
             log_global(2, format_args!("[renium] {place} was not read: {error:#}"));
-            BTreeMap::new()
+            Default::default()
         });
         let mut hashes = Arc::unwrap_or_clone(std::mem::take(&mut held.hashes));
-        hashes.retain(|path, _| !assumed.contains_key(path));
+        hashes.retain(|path, _| !assumed.contains_key(path) && !renamed.contains(path));
         for (path, digest) in read {
             hashes.entry(path).or_insert(digest);
         }
@@ -189,13 +189,14 @@ impl PlaceState {
         held.copy_to(&self.held)
     }
 
-    /// What the place file holds of what `held` was `assumed` to.
+    /// What the place file holds of what `held` was `assumed` to, and the files
+    /// of the scripts of it that had another name there.
     fn read(
         &self,
         context: &BoundContext,
         held: &SyncedFiles,
         assumed: &BTreeMap<PathBuf, Assumed>,
-    ) -> Result<BTreeMap<PathBuf, String>> {
+    ) -> Result<(BTreeMap<PathBuf, String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
         let place = crate::snapshot::place_import::place_files(
             (
@@ -209,9 +210,9 @@ impl PlaceState {
             Some(SnapshotEntry::File(bytes)) => Some(bytes),
             _ => None,
         };
-        let mut read = BTreeMap::new();
-        let mut stores = BTreeMap::new();
-        for (path, assumed) in assumed {
+        let (mut read, mut renamed) = (BTreeMap::new(), HashSet::new());
+        let (mut stores, mut named) = (BTreeMap::new(), HashSet::new());
+        for (path, how) in assumed {
             let Some(bytes) = file(path) else {
                 continue;
             };
@@ -229,9 +230,18 @@ impl PlaceState {
                 false => Vec::new(),
             };
             let now = now.into_iter().map(|row| row.settings_id).collect();
-            if let Some(opened) = as_opened(&known, (bytes, &now), *assumed)? {
-                stores.insert(path.clone(), (known, opened));
-            }
+            let Some(opened) = as_opened(&known, (bytes, &now), *how)? else {
+                continue;
+            };
+            let scripts = source_paths_by_settings_index(&known, path)?;
+            let scripts = known.instances.iter().zip(scripts);
+            let scripts = scripts.filter(|(_, script)| {
+                script
+                    .as_ref()
+                    .is_some_and(|script| assumed.contains_key(script))
+            });
+            named.extend(scripts.map(|(row, _)| row.settings_id.clone()));
+            stores.insert(path.clone(), (known, opened));
         }
         name_moved(&mut stores);
         for (path, (_, opened)) in &mut stores {
@@ -243,6 +253,9 @@ impl PlaceState {
         for (path, (known, mut opened)) in stores {
             align_equivalent_values(&known, &mut opened);
             let scripts = source_paths_by_settings_index(&opened, &path)?;
+            let there = opened.instances.iter().zip(&scripts);
+            let there = there.filter(|(row, _)| named.contains(&row.settings_id));
+            renamed.extend(there.filter_map(|(_, script)| script.clone()));
             read.extend(scripts.into_iter().flatten().filter_map(|script| {
                 let digest = crate::system::files::sha256_hex(file(&script)?);
                 Some((script, digest))
@@ -250,7 +263,7 @@ impl PlaceState {
             let digest = held.keep(&path, &encode_settings_bytecode(&opened)?, None)?;
             read.insert(path, digest);
         }
-        Ok(read)
+        Ok((read, renamed))
     }
 
     /// Gives what `held` had to name itself the ids it has since the `last` sync.

@@ -425,6 +425,7 @@ local fences = extract("\tlocal function captureStudioGenerations(", "\tfunction
 		resolvePathSegments = function() return target end,
 	},
 }, "{ describe = describeNativeRootTargets, queued = queuedNativeRootWrite, begin = beginNativeRootWrites, finish = finishNativeRootWrites }")
+local terrainSaved = buffer.fromstring("small")
 local api = extract("\tfunction api.getTransactionState(", "\tfunction api.cancelRequestLease(", {
 	api = {}, ctx = {}, editorTransactions = sessions,
 	describeNativeRootTargets = fences.describe,
@@ -435,7 +436,24 @@ local api = extract("\tfunction api.getTransactionState(", "\tfunction api.cance
 	nativeWorkPending = extract("local function nativeWorkPending(", "local function expireSession(", {}, "nativeWorkPending"),
 	transactionOutcomes = { get = function() return nil end },
 	assertTransactionLease = function() assert(leaseActive, "cancelled lease") end,
+	Workspace = { FindFirstChildOfClass = function() return lighting end },
+	SerializationService = { SerializeInstancesAsync = function() return terrainSaved end },
+	EncodingService = { Base64Encode = function(_, saved) return saved end },
 }, "api")
+do
+	local function read(start)
+		return api.getTransactionState({ transactionId = "test", terrainPayloadStart = start, maxLen = 4 * 1024 * 1024 })
+	end
+	local small = api.getTransactionState({ transactionId = "test", captureTerrainPayload = true })
+	assert(small.terrainPayload == "small" and small.terrainPayloadHeld == nil)
+	terrainSaved = buffer.create(5 * 1024 * 1024)
+	local large = api.getTransactionState({ transactionId = "test", captureTerrainPayload = true })
+	assert(large.terrainPayload == nil and large.terrainPayloadHeld, "One answer holds no large Terrain")
+	local first = read(1)
+	local last = read(first.nextStart)
+	assert(#first.chunk + #last.chunk == first.total and last.nextStart == last.total + 1 and first.total == 5 * 1024 * 1024)
+	assert(not pcall(read, 1), "What was read is not kept")
+end
 local function begin(...)
 	return api.getTransactionState({ transactionId = "test", nativeRootWrites = { ... } })
 end
