@@ -27,7 +27,8 @@ pub(super) struct MergedEdits {
     unsent: Vec<PathBuf>,
     own: BTreeMap<PathBuf, String>,
     undecided: Vec<PathBuf>,
-    /// Edits of files that an `only_named` push does not name.
+    /// Edits of files that an `only_named` push does not name, and removals
+    /// of scripts that are no part of the push.
     unnamed: Vec<PathBuf>,
     /// The stores that both sides hold otherwise than the files after it.
     settled: BTreeMap<PathBuf, Vec<u8>>,
@@ -315,6 +316,7 @@ pub(super) fn edits_over_studio(
     };
     let names = named_by(context, args)?;
     let sends_parts = args.merged_from.is_none() && args.sends_parts_of_stores();
+    let mut stayed = Vec::new();
     for path in differences {
         if is_source_path(path) {
             // The removal of a script is no part of the push.
@@ -324,14 +326,17 @@ pub(super) fn edits_over_studio(
                 && baseline.entries.remove(path).is_some()
             {
                 kept.push(path.clone());
+                stayed.push(path.clone());
             }
             continue;
         }
         let last = baseline.entries.get(path).or(aligned.entries.get(path));
         let sides = last.zip(project.entries.get(path));
         let is_part = sends_parts && is_store_path(path) && names(path);
-        if let Some((last, now)) = sides.filter(|_| is_part) {
-            settled.insert(path.clone(), part_of_change([last, now], args)?);
+        let part = sides.filter(|_| is_part);
+        let part = part.map(|sides| part_of_change(sides.into(), args));
+        if let Some(part) = part.transpose()?.flatten() {
+            settled.insert(path.clone(), part);
         }
     }
     settled.retain(|path, _| differences.contains(path));
@@ -436,7 +441,7 @@ pub(super) fn edits_over_studio(
     undecided.sort();
     undecided.dedup();
     let is_given = |path: &PathBuf| given.iter().any(|(_, stores)| stores.contains(path));
-    let unnamed = (changes.studio.iter())
+    let mut unnamed = (changes.studio.iter())
         .filter(|path| only_named && !names(path) && !is_given(path))
         .cloned()
         .collect::<Vec<_>>();
@@ -450,6 +455,7 @@ pub(super) fn edits_over_studio(
         (merged, conflicts, changes) = merge(&baseline)?;
         kept.extend(undecided.iter().chain(&unnamed).cloned());
     }
+    unnamed.extend(stayed);
     if let Some(moved) = moved {
         (changes.aligned_studio).retain(|path, _| !moved.contains(path));
     }

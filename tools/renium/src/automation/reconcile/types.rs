@@ -594,6 +594,9 @@ pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
 ) -> Result<Value> {
+    if args.sends_parts_of_stores() {
+        return plain_push_input(args);
+    }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     let links = crate::project::package_links::link_cache_fingerprint(
         &args.project.project_root,

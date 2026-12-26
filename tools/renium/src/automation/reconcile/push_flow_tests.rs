@@ -721,11 +721,19 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         held(&[("Old", 0, "2"), ("New", 0, "3")])?,
     ];
     let changed = changed.map(SnapshotEntry::File);
+    let alone = [
+        held(&[("Old", 0, "1")])?,
+        held(&[("Old", 0, "2"), ("New", 0, "3")])?,
+        held(&[("Old", 0, "3"), ("New", 0, "3")])?,
+    ];
+    let alone = alone.map(SnapshotEntry::File);
     let mut args = Fixture::new()?.push_args();
     args.upsert_instances_only = true;
-    for part in ["Gone New3 Old2", "Gone Old2"] {
+    for (from, part) in [(0, "Gone New3 Old2"), (1, "Gone Old2")] {
         let taken = common_state::part_of_change(changed.each_ref(), &args)?;
-        assert_eq!(named(&taken)?, part);
+        assert_eq!(named(&taken.context("the rest stays")?)?, part);
+        let all = common_state::part_of_change([&alone[from], &alone[from + 1]], &args)?;
+        assert!(all.is_none(), "nothing else changed from {from}");
         args.target_properties = vec!["value".into()];
     }
     Ok(())

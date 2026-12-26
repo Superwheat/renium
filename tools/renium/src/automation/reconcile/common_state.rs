@@ -1319,11 +1319,11 @@ pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u
 
 /// What both sides hold of a store once Studio took of its change from `last` to
 /// `now` what `args` ask for: the values they name, or all but the instances
-/// that went.
+/// that went. `None` where that is all of it.
 pub(super) fn part_of_change(
     [last, now]: [&SnapshotEntry; 2],
     args: &PushEditorChangesArgs,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let (SnapshotEntry::File(held), SnapshotEntry::File(edited)) = (last, now) else {
         bail!("a store is a file");
     };
@@ -1331,7 +1331,9 @@ pub(super) fn part_of_change(
     if named.is_empty() {
         let sides = store_sides([held, edited]);
         let gone = gone_between(sides[0].rows()?, sides[1].rows()?);
-        return store_after(&sides[0], sides.each_ref(), &gone);
+        return (!gone.is_empty())
+            .then(|| store_after(&sides[0], sides.each_ref(), &gone))
+            .transpose();
     }
     let database = rbx_reflection_database::get()?;
     let [was, is] = instances_apart(Some(last), now)?;
@@ -1351,7 +1353,9 @@ pub(super) fn part_of_change(
             }
         }
     }
-    with_values(held, &values)
+    let part = with_values(held, &values)?;
+    let rest = instances_apart(Some(&SnapshotEntry::File(part.clone())), now)?;
+    Ok(rest.iter().any(|rows| !rows.is_empty()).then_some(part))
 }
 
 /// `studio_store_after` without the instances `unsent`.

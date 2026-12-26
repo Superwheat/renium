@@ -236,26 +236,6 @@ fn reuses_an_id(base: &[u8], files: &[u8]) -> Result<bool> {
     }))
 }
 
-/// The ids of the instances of `files` that `studio`, another copy of the
-/// store, holds another way or not at all. None where that has to be read of
-/// the whole documents, and where it is every instance.
-pub(super) fn ids_apart(files: &[u8], studio: &[u8]) -> Result<Option<Vec<String>>> {
-    if files == studio {
-        return Ok(Some(Vec::new()));
-    }
-    if !is_block_store(files) || !is_block_store(studio) {
-        return Ok(None);
-    }
-    let Some(studio) = under_ids_of(files, studio)? else {
-        return Ok(None);
-    };
-    let apart = rows_apart(files, &studio)?.map(|[(files, apart), _]| {
-        let ids = apart.iter().map(|row| &files.instances[*row].settings_id);
-        (apart.len() < files.instances.len()).then(|| ids.cloned().collect())
-    });
-    Ok(apart.flatten())
-}
-
 /// `copy` with the ids `align_observation_ids_to_baseline` gives its
 /// instances.
 pub(crate) fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> {
