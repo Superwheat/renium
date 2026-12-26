@@ -2327,7 +2327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filmed_recording_begins_with_the_first_picture_and_its_time() -> Result<()> {
+    fn a_filmed_recording_shows_each_picture_when_it_was_drawn() -> Result<()> {
         let output = std::env::temp_dir().join(automation_token("recording-filmed"));
         let options = RecordingOptions {
             filmed: true,
@@ -2335,24 +2335,37 @@ mod tests {
         };
         let temp = temp_path_for(&output);
         let video = Box::new(written(&options, &temp, false)?);
-        let first = picture(64, 32, |x, _| [x as u8, 80, 160, 255]);
-        let at = Instant::now() - Duration::from_millis(50);
+        let drawn = |shade| picture(64, 32, |x, _| [x as u8, shade, 160, 255]);
+        let at = Instant::now() - Duration::from_secs(1);
+        // Drawn so slowly, though 60 a second were asked for.
+        let shown = [0, 300, 500, 900];
+        let mut late = shown[1..].iter();
         let (ready, began) = mpsc::sync_channel(1);
         let finished = drive_recording(
             video,
             (None, None, None),
             |take| match take {
                 Take::Next => bail!("it takes another picture"),
-                Take::Held => Ok(None),
+                Take::Held => Ok(late
+                    .next()
+                    .map(|late| (drawn(*late as u8), at + Duration::from_millis(*late)))),
             },
-            (first, at),
+            (drawn(0), at),
             &options,
             (&AtomicBool::new(true), ready, &temp),
         )?;
-        fs::remove_file(&output)?;
         assert_eq!(began.recv()??, at);
-        assert_eq!((finished.frames, finished.ended_early), (1, None));
-        assert!(finished.duration_ms >= 50);
+        assert_eq!((finished.frames, finished.ended_early), (4, None));
+        assert!(finished.duration_ms >= 1000);
+        let file = File::open(&output)?;
+        let length = file.metadata()?.len();
+        let mut read = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), length)?;
+        for (sample, shown) in (1..).zip(shown) {
+            let sample = read.read_sample(1, sample)?.context("no sample")?;
+            let at = sample.start_time as i64 + i64::from(sample.rendering_offset);
+            assert_eq!(at, shown as i64 * 90);
+        }
+        fs::remove_file(&output)?;
         Ok(())
     }
 
