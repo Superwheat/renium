@@ -1603,9 +1603,6 @@ impl<'a> EditorTransaction<'a> {
         for row in rows {
             let row_bytes =
                 crate::settings::held::payload_len(&row)? + usize::from(!chunk.is_empty());
-            if row_bytes + 65536 > MAX_BRIDGE_REQUEST_BYTES {
-                bail!("One editor transaction row exceeds the bridge request limit");
-            }
             if !chunk.is_empty() && chunk_bytes.saturating_add(row_bytes) > MAX_BRIDGE_CHUNK_BYTES {
                 chunks.push(std::mem::take(&mut chunk));
                 chunk_bytes = 2;
