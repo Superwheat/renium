@@ -3,6 +3,7 @@
 //! edit renames, moves or removes instances.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -692,23 +693,41 @@ impl PlacedStores {
 }
 
 /// What the references in some values name their targets by: each id (a
-/// debug id as the id it stands for), the last name of each path, and each
+/// debug id as the id it stands for), each path with its last name, and each
 /// position, under the service of the store that holds the reference. Only
-/// an instance with one of these, or with the id or name of an instance
+/// an instance with one of these, or with the id or path of an instance
 /// that has one, can be the target of such a reference, so a lookup of
-/// targets reads the paths of those instances alone.
+/// targets builds the paths of those instances alone.
 #[derive(Default)]
 pub(crate) struct ReferenceKeys {
     ids: AHashSet<String>,
     names: AHashSet<String>,
+    paths: AHashSet<u64>,
     rows: HashMap<String, HashSet<usize>>,
 }
 
-/// The last name of the path an object holds, the name of the instance the
-/// path leads to.
-fn last_path_segment(object: &Map<String, Value>) -> Option<&str> {
-    let segments = object.get("pathSegments").and_then(Value::as_array)?;
-    segments.last().and_then(Value::as_str)
+/// The names of the path an object holds, from the instance it leads to up.
+fn path_upwards(object: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    let segments = object.get("pathSegments").and_then(Value::as_array);
+    (segments.into_iter().flatten().rev()).map_while(Value::as_str)
+}
+
+/// A number for each end of the path that `names` gives from its last one up.
+fn path_ends<'a>(names: impl Iterator<Item = &'a str>) -> impl Iterator<Item = u64> {
+    names.scan(DefaultHasher::new(), |end, name| {
+        name.hash(end);
+        Some(end.finish())
+    })
+}
+
+/// The end of the path of the instance at `row` that starts below its
+/// service, whose name a mapped store does not give.
+fn path_below_service(document: &SettingsBytecode, row: usize) -> Option<u64> {
+    let above = |row: &usize| document.instances[*row].parent_index;
+    let rows = std::iter::successors(Some(row), |row| {
+        above(row).filter(|row| above(row).is_some())
+    });
+    path_ends(rows.map(|row| document.instances[row].name.as_str())).last()
 }
 
 impl ReferenceKeys {
@@ -734,9 +753,8 @@ impl ReferenceKeys {
                     if let Some(id) = object.get("debugId").and_then(Value::as_str) {
                         self.ids.insert(format!("debug:{id}"));
                     }
-                    if let Some(name) = last_path_segment(object) {
-                        self.names.insert(name.to_string());
-                    }
+                    (self.names).extend(path_upwards(object).next().map(str::to_string));
+                    self.paths.extend(path_ends(path_upwards(object)));
                     if let Some(row) = object
                         .get("instanceIndex")
                         .and_then(settings_reference_index)
@@ -762,7 +780,7 @@ impl ReferenceKeys {
             .chain(id("instanceId"))
             .any(|id| self.ids.contains(id))
             || id("debugId").is_some_and(|id| self.ids.contains(&format!("debug:{id}")))
-            || last_path_segment(object).is_some_and(|name| self.names.contains(name))
+            || path_ends(path_upwards(object)).any(|end| self.paths.contains(&end))
             || (object
                 .get("instanceIndex")
                 .and_then(settings_reference_index))
@@ -812,14 +830,16 @@ impl ReferenceKeys {
         (document.instances.iter().enumerate())
             .filter(|(row, instance)| {
                 self.ids.contains(&instance.settings_id)
-                    || self.names.contains(&instance.name)
+                    || (self.names.contains(&instance.name)
+                        && path_below_service(document, *row)
+                            .is_some_and(|path| self.paths.contains(&path)))
                     || rows.is_some_and(|rows| rows.contains(row))
             })
             .map(|(row, _)| row)
             .collect()
     }
 
-    /// Takes the id and name of each instance at `rows` of `document` as
+    /// Takes the id and path of each instance at `rows` of `document` as
     /// keys too: a reference that takes the selectors of its target names
     /// the instances that share them.
     pub(crate) fn add_instances(&mut self, document: &SettingsBytecode, rows: &[usize]) {
@@ -827,6 +847,7 @@ impl ReferenceKeys {
             let instance = &document.instances[*row];
             self.ids.insert(instance.settings_id.clone());
             self.names.insert(instance.name.clone());
+            self.paths.extend(path_below_service(document, *row));
         }
     }
 }

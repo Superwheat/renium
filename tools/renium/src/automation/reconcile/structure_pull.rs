@@ -4,8 +4,8 @@
 //! leaves the pull to the capture of the services.
 
 use super::instance_pull::{
-    INSTANCE_PULL_ROWS, camera_names, children_of, names_refused, refused, stands_within, subtree,
-    too_many,
+    INSTANCE_PULL_ROWS, camera_names, children_of, files_of_other_text, names_refused, refused,
+    stands_within, subtree, too_many,
 };
 use super::*;
 use crate::settings::bytecode::blocks::{UnlikeValues, decode_rows_with_structure};
@@ -58,6 +58,8 @@ pub(crate) struct CapturedRows {
     pub(crate) rows: Vec<(u64, Option<usize>, SettingsBytecodeInstance)>,
     /// The other instances of the service the captured ones refer to.
     pub(crate) outside: Vec<u64>,
+    /// The text of each script among the rows.
+    pub(crate) texts: Vec<(usize, String)>,
 }
 
 /// A store that pushes changed the instances of since the last pull, which
@@ -147,7 +149,7 @@ impl<'t> StructurePull<'t> {
         };
         let mut touched = Vec::new();
         for entry in entries {
-            if let Some(name) = names_refused(entry) {
+            if let Some(name) = names_refused(entry, true) {
                 return Err(format!("{name} changed"));
             }
             match entry.kind.as_str() {
@@ -220,7 +222,7 @@ impl<'t> StructurePull<'t> {
     pub(crate) fn holds(&self, entry: &TouchedInstance) -> bool {
         entry.kind == "values"
             && entry.fields.is_some()
-            && names_refused(entry).is_none()
+            && names_refused(entry, true).is_none()
             && (self.camera.as_ref() == Some(&entry.path_segments)
                 || (self.roots.iter()).any(|root| {
                     root.entry.path_segments == entry.path_segments
@@ -253,6 +255,61 @@ impl<'t> StructurePull<'t> {
         self.retained.positions_held()
     }
 
+    /// The files of `held`, the store at `store` and those of the captured
+    /// scripts, that hold something else than Studio does, and what changed
+    /// places in the store: `captured` and the rest as `apply` takes them. Of a
+    /// script that took a new place Studio does not say whether its text
+    /// changed too.
+    pub(crate) fn files(
+        &mut self,
+        (held, store): (&ProjectSnapshot, &Path),
+        mut captured: CapturedRows,
+        known: KnownIds<'_>,
+        as_pulled: (&[(usize, usize)], Option<&UnlikeValues>, bool),
+        pushed: Option<&PushedStore<'_>>,
+    ) -> Taken<(Vec<TouchedStore>, Vec<StructuralPathChange>)> {
+        let texts = (std::mem::take(&mut captured.texts).into_iter())
+            .map(|(at, text)| {
+                let id = unique_id_text(&captured.rows[at].2.properties);
+                let row = id.and_then(|id| self.rows.get(id.trim()).copied().flatten());
+                Ok((
+                    row.ok_or("a captured script is none the store holds")?,
+                    text,
+                ))
+            })
+            .collect::<Taken<Vec<_>>>()?;
+        let scripts = files_of_other_text(
+            (&mut self.document, &mut self.retained),
+            (held, store),
+            texts,
+        )?;
+        let (_, _, for_files) = as_pulled;
+        let (mut files, mut changed) = (Vec::new(), Vec::new());
+        if let Some((now, changes)) = self.apply(captured, known, as_pulled, pushed)? {
+            let document = std::mem::take(&mut self.document);
+            let restructured = if for_files {
+                Some(document)
+            } else {
+                drop_settings_document(document);
+                None
+            };
+            files.push(TouchedStore {
+                service: self.service.to_string(),
+                path: store.to_path_buf(),
+                now,
+                restructured,
+            });
+            changed = changes;
+        }
+        files.extend(scripts.into_iter().map(|(path, now)| TouchedStore {
+            service: self.service.to_string(),
+            path,
+            now,
+            restructured: None,
+        }));
+        Ok((files, changed))
+    }
+
     /// The store with `captured`, all the plugin holds of the roots, in place
     /// of what it held of them, its rows in the order a capture gives them
     /// where `in_order` says so; `None` where a pull counts that as no change.
@@ -272,7 +329,7 @@ impl<'t> StructurePull<'t> {
                 (database.superclasses_iter(class)).any(|class| bases.contains(&class.name))
             })
         };
-        let CapturedRows { rows, outside } = captured;
+        let CapturedRows { rows, outside, .. } = captured;
         let outside = self.rows_of(&outside, known)?;
         let count = self.document.instances.len();
         let mut below = vec![Vec::new(); rows.len()];
@@ -866,8 +923,17 @@ impl CapturedRows {
             (ids.map(|id| debug_number(id?)).collect::<Option<Vec<_>>>())
                 .context("The plugin names an instance by no debug id")
         };
-        let captured = &parts.instances[1..];
+        let captured = &mut parts.instances[1..];
         let debug = numbers(&mut captured.iter().map(|row| row.debug_id.as_deref()))?;
+        let texts = (captured.iter_mut().enumerate())
+            .filter(|(_, row)| crate::editor::sync::is_lua_source_class(&row.class_name))
+            .map(|(at, row)| match row.properties.remove("Source") {
+                Some(Value::String(text)) if text != crate::settings::EXTERNAL_SOURCE_MARKER => {
+                    Ok((at, text))
+                }
+                _ => anyhow::bail!("A script came without its text"),
+            })
+            .collect::<Result<_>>()?;
         for index in 0..outside.len() {
             parts.instances.push(SnapshotInstance {
                 class_name: "Folder".into(),
@@ -902,6 +968,7 @@ impl CapturedRows {
         Ok(Self {
             rows,
             outside: numbers(&mut outside.iter().map(|id| Some(id.as_str())))?,
+            texts,
         })
     }
 }
@@ -1015,41 +1082,32 @@ pub(super) fn restructured_stores(
             None => CapturedRows {
                 rows: Vec::new(),
                 outside: Vec::new(),
+                texts: Vec::new(),
             },
         };
         let as_pulled = (&*references, sent.values.get(service), for_files);
         let pushed = pushed.flatten();
-        match plan.apply(
+        match plan.files(
+            (held, store),
             captured,
             &|ids| known(service, ids),
             as_pulled,
             pushed.as_ref(),
         ) {
-            Ok(Some((now, changes))) => {
-                let changes = StructuralChanges::from([(service.to_string(), changes)]);
-                whole.append(&mut referring_services_for_changes(held, &changes)?);
-                let document = std::mem::take(&mut plan.document);
-                let restructured = if for_files {
-                    Some(document)
-                } else {
-                    drop_settings_document(document);
-                    None
-                };
-                stores.push(TouchedStore {
-                    service: service.to_string(),
-                    path: store.to_path_buf(),
-                    now,
-                    restructured,
-                });
+            Ok((files, changes)) => {
+                if !changes.is_empty() {
+                    let changes = StructuralChanges::from([(service.to_string(), changes)]);
+                    whole.append(&mut referring_services_for_changes(held, &changes)?);
+                }
+                stores.extend(files);
             }
-            Ok(None) => {}
             Err(reason) => return refused(Refused::of(service, reason)),
         }
     }
     log_global(
         5,
         format_args!(
-            "[renium] baseline: {roots} instances and what left settled in {} stores: planned in {planned_ms:.1}ms, captured after {captured_ms:.1}ms, {:.1}ms in all",
+            "[renium] baseline: {roots} instances and what left settled in {} files: planned in {planned_ms:.1}ms, captured after {captured_ms:.1}ms, {:.1}ms in all",
             stores.len(),
             elapsed_ms(started)
         ),

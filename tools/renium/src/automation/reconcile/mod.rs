@@ -58,12 +58,12 @@ use crate::snapshot::export::{
     ExportProjectStage, PublishEntryState, PullGuard, SyncedFiles, capture_exported_services,
     export_snapshots_with_warm_bridge, publish_digest,
 };
-use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
+use crate::snapshot::refs::{InstanceNames, remap_record_reference_ids, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,
-    check_utf8_name, create_unique_directory, is_service_settings_file_name, retry_denied,
-    service_settings_path, unless_gone,
+    FILES_GO_FOR_A_MOMENT, OnDrop, absolutize_under, atomic_write_file, atomic_write_note,
+    canonical_path, check_utf8_name, create_unique_directory, is_service_settings_file_name,
+    retry_denied, service_settings_path, still_gone, unless_gone,
 };
 
 mod aside;
@@ -139,7 +139,7 @@ pub(crate) use staging::*;
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
-    stage_in_kept_order,
+    stage_by_contents, stage_in_kept_order,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;

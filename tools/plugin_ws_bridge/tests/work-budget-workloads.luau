@@ -4,7 +4,8 @@ local now, waits, frame = 0, 0, 0.1
 local parallel = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeParallel.module.luau"), {
 	environment = {
 		os = { clock = function() return now end },
-		task = { wait = function() waits += 1; now += frame end },
+		task = { wait = function() waits += 1; now += frame end, defer = function() end },
+		coroutine = { running = function() end, yield = function() end },
 		math = math,
 	},
 })()

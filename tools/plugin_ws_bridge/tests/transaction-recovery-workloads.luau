@@ -47,7 +47,7 @@ for _, completionFailure in { "none", "receipt", "observations", "native" } do
 	local h = harness()
 	local s = h.begin("native")
 	local native = { outgoing = {}, containers = {}, boundPaths = {}, containerSettings = {}, untaggedClasses = {}, referenceOverlay = {}, receivedCreated = 0, expectedCreated = 0 }
-	local import = { transactionId = "native", leaseId = "owner", nativeHeld = native, groups = {}, updatedAt = 0 }
+	local import = { transaction = s, transactionId = "native", leaseId = "owner", nativeHeld = native, groups = {}, updatedAt = 0 }
 	h.r.imports.import = import
 	local ready = h.api.withRequestLease("owner", false, h.api.finishBinaryImport, {importId = "import", nativePhase = "prepare", nativeHandoff = 1})
 	assert(ready.nativeReaderReady and s.activeOperations == 1 and import.activeOperations == 1)

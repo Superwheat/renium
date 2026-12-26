@@ -3,6 +3,7 @@ local BridgeScriptDocuments = require(script.Parent.BridgeScriptDocuments)
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeContent = require(script.Parent.BridgeContent)
+local BridgeFollowers = require(script.Parent.BridgeFollowers)
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
 local RbxDomModule = require(script.Parent.RbxDom)
 local CHANGE_TRACKER_VERSION = 4
@@ -132,6 +133,7 @@ local ALWAYS_RELEVANT_PROPERTIES: { [string]: boolean } = {
 	name = true,
 	parent = true,
 	source = true,
+	collisiongroupdata = true,
 	attributes = true,
 	attributereplicate = true,
 	attributesreplicate = true,
@@ -525,12 +527,13 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- What was touched in a service since `proof`, unless that is the whole
 	-- of it: `came` and `left` hold the ids of what stands there now or stood
 	-- there at the proof alone, `arrivals` counts the instances that took a new
-	-- place as they did, and `unplaced` says that nothing told an old place.
+	-- place as they did, `unplaced` says that nothing told an old place, and
+	-- `parted` holds the parts of the joints that left.
 	function proofNotes.touched(proof, serviceName: string): any
 		local touched = proof.touched[serviceName]
 		if touched == nil then
 			touched = { count = 0, kinds = {}, children = {}, fields = {}, came = {}, left = {}, members = 0,
-				arrivals = {}, arrived = 0, unplaced = false }
+				arrivals = {}, arrived = 0, unplaced = false, parted = {} }
 			proof.touched[serviceName] = touched
 		end
 		return if touched == true then nil else touched
@@ -681,6 +684,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		elseif not now[id] then
 			now[id] = true
 			touched.members += 1
+		end
+		if not came and (instance:IsA("WeldConstraint") or instance:IsA("JointInstance")) then
+			for _, part in { (instance :: any).Part0, (instance :: any).Part1 } do
+				touched.parted[part] = true
+			end
 		end
 	end
 	function proofNotes.unplaced(proof, serviceName: string)
@@ -1085,34 +1093,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for instance, service in pairs(laid) do
 			noteTouched(proof, service, instance, "values", if instance == Workspace.Terrain then "@terrain" else nil)
 		end
-		-- Studio moves what a joint holds, a model's pivot with its primary
-		-- part, and a package's link, with no event on what it changes: an
-		-- entry of a part with a joint or a part joined to it, of a joint, a
-		-- constraint or an attachment of such a part, of a model's primary
-		-- part, or of anything in a package names nothing. Studio lists a part
-		-- among its own connected parts. The look of a part moves none of them.
+		-- Studio moves a package's link with no event on it: an entry of anything
+		-- in a package names nothing.
 		local packaged = {}
-		local function joined(instance: any, fields: any): boolean
-			local moves = false
-			for name in pairs(fields.names) do
-				moves = moves or PART_LOOK_FIELDS[name] == nil
-			end
-			if moves and (instance:IsA("JointInstance") or instance:IsA("Constraint") or instance:IsA("WeldConstraint")
-				or instance:IsA("NoCollisionConstraint")) then
-				return true
-			end
-			local part = if instance:IsA("Attachment") then instance.Parent else instance
-			if moves and part ~= nil and part:IsA("BasePart")
-				and (#part:GetJoints() > 0 or #part:GetConnectedParts() > 1) then
-				return true
-			end
+		local function inPackage(instance: any): boolean
 			local above = instance
 			while above.Parent ~= nil and above.Parent ~= game do
 				if packaged[above] == nil then
 					packaged[above] = above:FindFirstChildOfClass("PackageLink") ~= nil
 				end
-				if packaged[above]
-					or moves and above ~= instance and above:IsA("Model") and above.PrimaryPart == instance then
+				if packaged[above] then
 					return true
 				end
 				above = above.Parent
@@ -1148,17 +1138,52 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			services[#services + 1] = service
 			local entries = proof.touched[service]
 			local list = {}
-			for instance, kind in pairs(if type(entries) == "table" then entries.kinds else {}) do
+			local kinds = if type(entries) == "table" then table.clone(entries.kinds) else {}
+			-- What changed of an instance, by name. The look of a part changes
+			-- nothing else; what follows anything else, or a joint that is gone,
+			-- is named beside it.
+			local named, followed = {}, { parts = 0, named = {} }
+			for instance, kind in pairs(kinds) do
+				local fields = if kind == "values" then entries.fields[instance] else nil
+				local sure = fields and select(2, pcall(scaled, instance, fields)) == false
+				if sure then
+					for name in pairs(fields.names) do
+						if PART_LOOK_FIELDS[name] == nil then
+							local ok, all = pcall(BridgeFollowers.name, followed, instance, fields.names, PROOF_TOUCHED_LIMIT)
+							sure = ok and all
+							break
+						end
+					end
+				end
+				named[instance] = if sure then table.clone(fields.names) else nil
+			end
+			for part in pairs(if type(entries) == "table" then entries.parted else {}) do
+				if proofServiceOf(part) == service and not BridgeFollowers.name(followed, part, {}, PROOF_TOUCHED_LIMIT) then
+					-- One that names nothing already stands for the whole service.
+					kinds[part] = kinds[part] or "values"
+					named[part] = nil
+					break
+				end
+			end
+			for instance, names in pairs(followed.named) do
+				if kinds[instance] == nil then
+					kinds[instance] = "values"
+					named[instance] = table.clone(names)
+				elseif named[instance] ~= nil then
+					for name in pairs(names) do
+						named[instance][name] = true
+					end
+				end
+			end
+			for instance, kind in pairs(kinds) do
 				local entry = placed(service, instance, kind)
 				if entry ~= nil then
-					-- What changed, by name, with the instance's identity: a pull
-					-- may then capture the instance alone.
-					local fields = if kind == "values" then entries.fields[instance] else nil
+					-- With the instance's identity a pull may then capture it alone.
+					local names = named[instance]
 					local ok, debugId = pcall(instance.GetDebugId, instance, 32)
-					if fields and ok and type(debugId) == "string" and select(2, pcall(joined, instance, fields)) == false
-						and select(2, pcall(scaled, instance, fields)) == false then
+					if names and ok and type(debugId) == "string" and select(2, pcall(inPackage, instance)) == false then
 						local properties = {}
-						for name in pairs(fields.names) do
+						for name in pairs(names) do
 							if string.sub(name, 1, 1) ~= "@" then
 								properties[#properties + 1] = name
 							end
@@ -1166,8 +1191,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 						table.sort(properties)
 						entry.debugId = debugId
 						entry.properties = properties
-						entry.attributes = fields.names["@attributes"] == true
-						entry.tags = fields.names["@tags"] == true
+						entry.attributes = names["@attributes"] == true
+						entry.tags = names["@tags"] == true
 					elseif kind == "subtree" and ok then
 						entry.debugId = debugId
 						entry.parentDebugId = instance.Parent:GetDebugId(32)
@@ -2092,7 +2117,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end)
 			end
 		end)
-		task.delay(duration, function()
+		task.spawn(function()
+			while not done and os.clock() < deadline do
+				task.wait(math.min(1, deadline - os.clock()))
+				api.noteCollisionGroups()
+			end
 			if not done then
 				timedOut = true
 				wakeEvent:Fire("timeout")
@@ -3663,6 +3692,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return propertyValueFingerprint(instance, "Source", source), directOk, directValue, true, source
 		end
 
+		if propertyName == "CollisionGroupData" then
+			local groups = config.collisionGroups.read()
+			return propertyValueFingerprint(instance, propertyName, groups), true, config.collisionGroups.encode(groups), true, groups
+		end
 		local okValue, value, fingerprintName = readPropertyValue(instance, propertyName)
 		if not okValue then
 			return nil, false, nil, false, nil
@@ -4961,7 +4994,25 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
+	-- Studio signals no change of the collision groups, so whoever asks for
+	-- what changed has them compared first.
+	function api.noteCollisionGroups()
+		if not config.collisionGroups.haveChanged() then
+			return
+		end
+		if changedAt then
+			noteChange()
+		end
+		if exportPropertyObserver then
+			exportPropertyObserver(Workspace, "CollisionGroupData")
+		end
+		if state.watchedServices.Workspace then
+			observePropertyChange(Workspace, "Workspace", "CollisionGroupData")
+		end
+	end
+
 	function api.watchChanges()
+		api.noteCollisionGroups()
 		lastStep = undoStep()
 		changedAt = 0
 		if lastStep then
@@ -5097,7 +5148,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if propertySignal ~= nil then return true end
 		local itemChanged = (game :: any).ItemChanged
 		if itemChanged == nil then return false end
-		propertySignal = itemChanged:Connect(function(instance: Instance, propertyName: any)
+		local function noteItem(instance: Instance, propertyName: any)
 			local isInst = typeof(instance) == "Instance"
 			local propStr = if type(propertyName) == "string" then propertyName else tostring(propertyName)
 			local className: string? = if isInst then instance.ClassName else nil
@@ -5212,17 +5263,19 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					markTagChange(instance, "Tags", true)
 				end
 			end
-		end)
+		end
+		propertySignal, api.noteItem = itemChanged:Connect(noteItem), noteItem
 		return true
 	end
 
 	-- Export invalidation remains active when Live Sync/transaction tracking stops.
 	-- Sharing the engine subscriptions avoids dispatching each event into Lua twice.
+	-- Whether both are told of all changes.
 	function api.observeExports(
 		structure: (string, Instance) -> boolean?,
 		property: (Instance, any) -> (),
 		propertyRelevant: ((string, string) -> boolean)?
-	)
+	): boolean
 		exportStructureObserver = structure
 		exportPropertyObserver = property
 		exportPropertyRelevant = propertyRelevant
@@ -5230,7 +5283,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		for serviceName in pairs(allowedServices) do
 			ensureServiceSignals(serviceName)
 		end
-		ensurePropertySignal()
+		return ensurePropertySignal()
 	end
 
 	local function reconcileServiceConnections(descendants: { Instance }, serviceName: string)

@@ -216,11 +216,7 @@ impl Writer<'_> {
             });
             let fields = fields.collect::<Vec<_>>();
             let (fenced, uncooked) = self.fenced(&indices, false, |_, token, deadline| {
-                // A native import can start a new recording after its insertion phase.
-                if !token.starts_with("__RTx:") {
-                    access::register_history(self.pid, &self.title, token, false)?;
-                }
-                let (done, changed) = set_fields(batch, &fields, deadline)?;
+                let (done, changed) = set_fields(batch, &fields, Some(token), deadline)?;
                 Ok(Fenced {
                     done,
                     changed: changed.into_iter().map(|at| indices[at]).collect(),
@@ -306,7 +302,7 @@ impl Writer<'_> {
                 .transpose()?;
             let (grids, held_smooth) = held.unzip();
             before = grids;
-            access::register_history(self.pid, &self.title, token, true)?;
+            access::register_history(self.pid, &self.title, token)?;
             terrain.expect(
                 begun["terrainBaseline"]
                     .as_str()
@@ -338,10 +334,12 @@ impl Writer<'_> {
 
 /// Sets as many of the first `fields` as the first half of the fence has time
 /// for, and reads back until each holds its text. Gives how many these are,
-/// and the places of those that held something else.
+/// and the places of those that held something else. Once `recording` is
+/// cancelled, Studio sets them back.
 fn set_fields(
     batch: &mut access::Batch,
     fields: &[NativeField<'_>],
+    recording: Option<&str>,
     deadline: Instant,
 ) -> Result<(usize, Vec<usize>)> {
     let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -361,7 +359,7 @@ fn set_fields(
     );
     let (mut done, mut open, mut changed) = (0, Vec::new(), Vec::new());
     while done < fields.len() && (done == 0 || remaining() > NATIVE_WRITE_FENCE / 2) {
-        for value in batch.run(&fields[done..], remaining())? {
+        for value in batch.run(&fields[done..], recording, remaining())? {
             let value = value.with_context(|| format!("Could not write {}", named(done)))?;
             if value.set {
                 open.push(done);
@@ -387,7 +385,7 @@ fn set_fields(
             text: None,
             ..fields[*at]
         });
-        let values = batch.run(&reads.collect::<Vec<_>>(), remaining())?;
+        let values = batch.run(&reads.collect::<Vec<_>>(), None, remaining())?;
         let read = values.len();
         let mut left = Vec::new();
         for (at, value) in open.iter().zip(values) {
@@ -410,16 +408,18 @@ fn set_fields(
 }
 
 /// Sets `fields` of the instances at `paths` in Studio, without the plugin.
+/// Once `recording` is cancelled, Studio sets back what they held.
 pub(in crate::editor) fn set_native_fields(
     bridge: &BridgeServer,
     paths: &[NativePropertyPath<'_>],
     mut fields: &[NativeField<'_>],
+    recording: Option<&str>,
 ) -> Result<()> {
     let (_, pid, title) = access::studio(bridge)?;
     let mut batch = access::Batch::new(pid, &title, paths)?;
     while !fields.is_empty() {
         let deadline = Instant::now() + NATIVE_WRITE_FENCE;
-        fields = &fields[set_fields(&mut batch, fields, deadline)?.0..];
+        fields = &fields[set_fields(&mut batch, fields, recording, deadline)?.0..];
     }
     Ok(())
 }
@@ -455,7 +455,7 @@ pub(crate) fn held_fields<N: AsRef<str>>(
         let mut batch = access::Batch::new(pid, &title, &paths.collect::<Vec<_>>())?;
         let mut values = Vec::with_capacity(reads.len());
         while values.len() < reads.len() {
-            values.extend(batch.run(&reads[values.len()..], NATIVE_LIMIT)?);
+            values.extend(batch.run(&reads[values.len()..], None, NATIVE_LIMIT)?);
         }
         anyhow::Ok(values)
     };

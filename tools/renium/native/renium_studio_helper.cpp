@@ -33,8 +33,8 @@ extern "C" __declspec(dllexport) const std::uint32_t ReniumSerializerAbiVersion 
 
 #include "renium_capture_roots.h"
 
-static constexpr std::size_t CaptureMaxRows = 2000000;
-static constexpr std::size_t CaptureMaxBytes = 512ull * 1024 * 1024;
+// 32 bits tell an instance's row, and all of them set tell none.
+static constexpr std::size_t CaptureMaxRows = UINT32_MAX - 1;
 
 // MSVC release basic_string returned by the engine. Never destroy its heap
 // storage using this /MT helper's allocator.
@@ -506,8 +506,8 @@ static DWORD RunCore(RunState* state)
     if (params->captureMode)
     {
         const auto size = state->stream->view().size();
-        if ((size < 32 && !(params->selectedRoots && !params->count && !size)) || size > CaptureMaxBytes)
-            throw std::runtime_error("Native capture exceeds its byte bound");
+        if (size < 32 && !(params->selectedRoots && !params->count && !size))
+            throw std::runtime_error("Native capture is empty");
         QueryPerformanceCounter(&started);
         if (params->selectedRoots) {
             const auto& selected = *reinterpret_cast<const CaptureRoots*>(params->selectedRoots);
@@ -1521,6 +1521,13 @@ struct PropertyManyEngine
     bool Set(const renium_property_many::Binding& binding, std::uint64_t target, const std::string& text) const {
         task->stage = "setter"; task->entry = binding.setter;
         return SetPropertyText(binding.setter, binding.descriptor, target, text);
+    }
+    std::shared_ptr<std::vector<renium_property_many::Held>> SetsBack(const std::string& recording) const {
+        auto fields = std::make_shared<std::vector<renium_property_many::Held>>();
+        renium_history::KeepUndo(model, recording, [fields] {
+            renium_property_many::SetBack(*fields, PropertyText, SetPropertyText);
+        });
+        return fields;
     }
 };
 

@@ -327,6 +327,9 @@ fn reference_text(object: &Map<String, Value>, place: Place) -> Option<String> {
     if object.len() == 1 {
         return Some("nil".to_string());
     }
+    if let Some(path) = object.get("path") {
+        return Some(string_text(path.as_str()?, place));
+    }
     let segments = object
         .get("pathSegments")?
         .as_array()?

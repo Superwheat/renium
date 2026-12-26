@@ -38,9 +38,10 @@ use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
 };
 use crate::editor::paths::{
-    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_with_children,
-    build_editor_source_paths_by_index, build_editor_source_paths_by_index_with_children,
-    editor_run_context_value, infer_source_script,
+    ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
+    build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
+    build_editor_source_paths_by_index_with_children, editor_run_context_value,
+    infer_source_script,
 };
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
@@ -186,6 +187,7 @@ pub(crate) struct RbxDomPaths<'a> {
     /// The number of an instance among its siblings of one name, and whether
     /// it has any.
     ordinals: AHashMap<RbxRef, (usize, bool)>,
+    keys: AHashMap<RbxRef, u128>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -193,6 +195,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: AHashMap::new(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -206,6 +209,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: ordinals.collect(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -240,6 +244,36 @@ impl<'a> RbxDomPaths<'a> {
         })
     }
 
+    /// A number for the path of an instance, the same in every tree that has
+    /// the path.
+    pub(crate) fn key(&mut self, referent: RbxRef) -> u128 {
+        let mut unknown = Vec::new();
+        let mut key = 0;
+        let mut current = referent;
+        while let Some(instance) = self.dom.get_by_ref(current) {
+            if let Some(known) = self.keys.get(&current) {
+                key = *known;
+                break;
+            }
+            unknown.push(current);
+            current = instance.parent();
+        }
+        for current in unknown.into_iter().rev() {
+            let part = rbx_dom_path_part(self.dom, current, 1, |current, parent, _| {
+                self.number(current, parent).0
+            });
+            if let Some(part) = part {
+                let half = |seed| {
+                    let hash = ahash::RandomState::with_seeds(seed, 2, 3, 4);
+                    u128::from(hash.hash_one((key, part)))
+                };
+                key = half(0) << 64 | half(1);
+            }
+            self.keys.insert(current, key);
+        }
+        key
+    }
+
     /// The names of a path, each with its number where siblings share it, so
     /// that the path leads to this instance alone.
     pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
@@ -251,6 +285,30 @@ impl<'a> RbxDomPaths<'a> {
         let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
         names.into_iter().zip(numbers).collect()
     }
+}
+
+/// The name an instance adds to a path and its number, which is `of_service`
+/// for a service. None for the root of a place.
+fn rbx_dom_path_part<T>(
+    dom: &RbxWeakDom,
+    current: RbxRef,
+    of_service: T,
+    number: impl FnOnce(RbxRef, RbxRef, &str) -> T,
+) -> Option<(&str, T)> {
+    let instance = dom.get_by_ref(current)?;
+    let parent = instance.parent();
+    let in_place = dom.root().class == "DataModel";
+    if current == dom.root_ref() && in_place {
+        return None;
+    }
+    let service_root = (current == dom.root_ref() || parent == dom.root_ref() && in_place)
+        && is_service_class(instance.class.as_str());
+    Some(if service_root {
+        (instance.class.as_str(), of_service)
+    } else {
+        let name = instance.name.as_str();
+        (name, number(current, parent, name))
+    })
 }
 
 /// The names of a path, each with what `number` gives of the instance, or
@@ -268,27 +326,11 @@ where
     let mut ordinals = Vec::new();
     let mut current = referent;
     while let Some(instance) = dom.get_by_ref(current) {
-        let parent = instance.parent();
-        if current != dom.root_ref() || instance.class.as_str() != "DataModel" {
-            let service_root = (current == dom.root_ref()
-                || (parent == dom.root_ref() && dom.root().class.as_str() == "DataModel"))
-                && is_service_class(instance.class.as_str());
-            segments.push(if service_root {
-                instance.class.to_string()
-            } else {
-                instance.name.clone()
-            });
-            let ordinal = if service_root {
-                of_service
-            } else {
-                number(current, parent, &instance.name)
-            };
+        if let Some((name, ordinal)) = rbx_dom_path_part(dom, current, of_service, &mut number) {
+            segments.push(name.to_string());
             ordinals.push(ordinal);
         }
-        if parent.is_none() {
-            break;
-        }
-        current = parent;
+        current = instance.parent();
     }
     segments.reverse();
     ordinals.reverse();
@@ -375,9 +417,13 @@ impl RbxPlaceFormat {
 
     /// `read` without the values of a binary file that are their reflection
     /// default bit for bit: those are named by instance instead, so that a
-    /// reader states them again where it needs them. An XML file is read
-    /// whole.
-    pub(crate) fn read_sparse(self, path: &Path) -> Result<rbx_binary::SparseDom> {
+    /// reader states them again where it needs them. What `left_out` names of
+    /// a class is not read. An XML file is read whole.
+    pub(crate) fn read_sparse(
+        self,
+        path: &Path,
+        left_out: &dyn Fn(&str) -> HashSet<String>,
+    ) -> Result<rbx_binary::SparseDom> {
         let (Self::Binary, reader) = self.open(path)? else {
             return Ok(rbx_binary::SparseDom {
                 dom: self.read(path)?,
@@ -385,7 +431,7 @@ impl RbxPlaceFormat {
             });
         };
         rbx_binary::Deserializer::new()
-            .deserialize_sparse(reader)
+            .deserialize_sparse_without(reader, left_out)
             .with_context(|| format!("Failed to read {}", path.display()))
     }
 
@@ -540,7 +586,6 @@ pub(crate) struct BytecodeModelImportRefs {
     pub(crate) new_index_by_ref: AHashMap<RbxRef, usize>,
     pub(crate) new_index_by_dense_ref: Option<Vec<usize>>,
     pub(crate) settings_id_by_ref: HashMap<RbxRef, String>,
-    pub(crate) path_segments_by_index: Vec<Option<Vec<String>>>,
     pub(crate) path_segments_by_ref: Arc<HashMap<RbxRef, Vec<String>>>,
     pub(crate) path_ordinals_by_ref: Arc<HashMap<RbxRef, Vec<usize>>>,
 }
@@ -640,17 +685,8 @@ pub(crate) fn rbx_dom_path_import_refs(
     } else {
         AHashMap::new()
     };
-    let path_segments_by_index = if include_indices {
-        refs_preorder
-            .iter()
-            .map(|referent| path_segments_by_ref.get(referent).cloned())
-            .collect()
-    } else {
-        Vec::new()
-    };
     BytecodeModelImportRefs {
         new_index_by_ref,
-        path_segments_by_index,
         path_segments_by_ref: Arc::new(path_segments_by_ref),
         path_ordinals_by_ref: Arc::new(path_ordinals_by_ref),
         ..Default::default()
@@ -1796,6 +1832,7 @@ fn read_place_chunk_values(
                 )
             });
             let initial_size = crate::rbx::encode::synthesized_mesh_initial_size_from_values(
+                &row.class_name,
                 &values.properties,
                 mesh,
                 || ancestor_scales[index],
@@ -2610,6 +2647,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                             });
                                         let initial_size =
                                             crate::rbx::encode::synthesized_mesh_initial_size_from_raw(
+                                                &instance.class_name,
                                                 &row_props[local],
                                                 mesh,
                                                 || ancestor_scales[index],
@@ -3665,14 +3703,10 @@ pub(crate) fn import_rbx_dom_into_document(
         collect_rbx_subtree_preorder(dom, *root_ref, &mut refs_preorder);
     }
 
-    let children_before = settings_children_by_parent(document);
-    let mut target_child_indices = match target_parent_index {
-        Some(parent_index) => children_before
-            .get(parent_index)
-            .cloned()
-            .unwrap_or_default(),
-        None => settings_root_indices(document),
-    };
+    let instances_before = document.instances.len();
+    let mut target_child_indices = (0..instances_before)
+        .filter(|index| document.instances[*index].parent_index == target_parent_index)
+        .collect::<Vec<_>>();
     let root_ref_set = root_refs.iter().copied().collect::<HashSet<_>>();
     let mut existing_settings_ids = document
         .instances
@@ -3722,37 +3756,20 @@ pub(crate) fn import_rbx_dom_into_document(
         settings_id_by_ref.insert(referent, settings_id);
     }
 
-    let path_parts_by_index = build_editor_instance_paths(document, service);
-    let path_segments_by_index = path_parts_by_index
-        .iter()
-        .map(|path| path.as_ref().map(|path| path.path_segments.clone()))
-        .collect::<Vec<_>>();
+    let imported = (instances_before..document.instances.len()).collect::<Vec<_>>();
+    let mut paths = build_editor_instance_paths_for_indices(document, service, &imported);
+    let (mut path_segments_by_ref, mut path_ordinals_by_ref) = (HashMap::new(), HashMap::new());
+    for (referent, index) in &new_index_by_ref {
+        if let Some(path) = paths.remove(index) {
+            path_segments_by_ref.insert(*referent, path.path_segments);
+            path_ordinals_by_ref.insert(*referent, path.path_ordinals);
+        }
+    }
     let import_refs = BytecodeModelImportRefs {
-        path_segments_by_ref: Arc::new(
-            new_index_by_ref
-                .iter()
-                .filter_map(|(referent, index)| {
-                    path_segments_by_index
-                        .get(*index)
-                        .and_then(std::clone::Clone::clone)
-                        .map(|path| (*referent, path))
-                })
-                .collect(),
-        ),
-        path_ordinals_by_ref: Arc::new(
-            new_index_by_ref
-                .iter()
-                .filter_map(|(referent, index)| {
-                    path_parts_by_index
-                        .get(*index)
-                        .and_then(Option::as_ref)
-                        .map(|path| (*referent, path.path_ordinals.clone()))
-                })
-                .collect(),
-        ),
+        path_segments_by_ref: Arc::new(path_segments_by_ref),
+        path_ordinals_by_ref: Arc::new(path_ordinals_by_ref),
         new_index_by_ref,
         settings_id_by_ref,
-        path_segments_by_index,
         ..Default::default()
     };
     // A model exported from this store comes back as other instances: none

@@ -1,6 +1,7 @@
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
+use crate::settings::bytecode::blocks::instance_count;
 
 /// A failed push can leave the pair record holding its conflicts; the next
 /// write names the ways out instead of stopping at the state.
@@ -147,6 +148,8 @@ fn capture_for_reconcile(
         let editor = capture_snapshot(Path::new(&context.root), stage.publish_paths())?;
         (stage, studio, editor)
     };
+    let (root, before) = (Path::new(&context.root), studio.entries.keys());
+    let editor = seen_whole(root, stage.publish_paths(), before, editor)?;
     let link_enforcement =
         packing_link_enforcement(Path::new(&context.root), Path::new(&context.source))?;
     if let Some(enforcement) = &link_enforcement {
@@ -625,15 +628,15 @@ fn in_another_order(
     key: &str,
     (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
 ) -> Result<Option<(ProjectSnapshot, ProjectSnapshot)>> {
-    let kept = kept_order(&super::types::pull_state_path(root, key))?;
-    let Some(synced) = (kept.values().any(|apart| apart.namesakes))
-        .then(|| saved_synced_files(root, key))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(None);
-    };
+    let state = super::types::pull_state_path(root, key);
+    let synced = super::types::last_synced_files(&state).unwrap_or_else(|| SyncedFiles {
+        path: state,
+        ..Default::default()
+    });
     let apart = studio_order::stores_in_kept_order(files, studio, &synced)?;
+    if apart.entries.is_empty() {
+        return Ok(None);
+    }
     let mut standing = files.clone();
     studio_order::stand_as_studio(&mut standing, files, &apart)?;
     Ok((standing != *files).then_some((apart, standing)))
@@ -1387,7 +1390,13 @@ pub(super) fn build_reconcile_push_plan(
     if !unprepared.is_empty() {
         if stores_read == StoresRead::ChangedOfBoth && !side_prepared.is_empty() {
             unprepared.retain(|path| {
+                // An import is prepared from less than Studio holds.
+                let of_all = |change: &PreparedEditorSettingsChange| {
+                    matches!(studio.entries.get(path), Some(SnapshotEntry::File(held))
+                        if instance_count(held) == Some(change.previous.instances.len()))
+                };
                 if merged.entries.get(path) == editor.entries.get(path)
+                    && side_prepared.get(path).is_some_and(of_all)
                     && let Some(change) = side_prepared.remove(path)
                 {
                     prepared.insert(path.clone(), change);
@@ -1397,12 +1406,13 @@ pub(super) fn build_reconcile_push_plan(
             });
         }
         if !unprepared.is_empty() {
-            let unchanged = prepare_project_replacement_from(
+            let unchanged = prepare_project_replacement_importing(
                 merged,
                 studio,
                 &unprepared,
                 &mut prepared,
-                stores_read,
+                (stores_read, false),
+                None,
             )?;
             changes.studio.retain(|path| !unchanged.contains(path));
         }
@@ -1831,7 +1841,8 @@ impl Coordinator {
         let _pair = pair_lock.lock_recover();
         self.reconcile_sides(context, bridge, setup)?;
         if setup.error.is_none() && !setup.resolution_required {
-            remember_mapped(context, bridge, &sync_services())?;
+            let root = Path::new(&context.root);
+            remember_mapped(root, &pull_state_path(root, &setup.key), &sync_services())?;
         }
         let unkept = unkept_note(Path::new(&context.root), &setup.key)?;
         setup.note = joined([setup.note.take(), unkept]);
@@ -1847,7 +1858,9 @@ impl Coordinator {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
         let _selection = bound_context::select(context);
-        refuse_unmapped(context, bridge, &sync_services())?;
+        let root = Path::new(&context.root);
+        let state = pull_state_path(root, &setup.key);
+        refuse_unmapped(bridge, (root, &state), &sync_services())?;
         settle_script_files(context, bridge, setup.mode)?;
         let one_side = takes_one_side(setup, &record);
         let (studio_guard, studio_state, start) =
@@ -1924,7 +1937,7 @@ impl Coordinator {
                 Ok(baseline)
             },
         )?;
-        let (mut merged, conflicts, mut changes) = match comparison {
+        let (mut merged, mut conflicts, mut changes) = match comparison {
             Comparison::Merged {
                 merged,
                 conflicts,
@@ -1951,6 +1964,10 @@ impl Coordinator {
         log_reconcile_timing("merge", phase);
 
         if !conflicts.is_empty() {
+            if let Some((there, standing)) = &apart {
+                let sides = [standing, &editor];
+                studio_order::name_scripts_as_the_files(&mut conflicts, there, sides)?;
+            }
             return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
         }
 
@@ -2312,7 +2329,7 @@ impl Coordinator {
         if !matches!(side, BaselineSide::Studio) {
             settle_aside(root, key, &scopes, true)?;
         }
-        let mut left = Vec::new();
+        let mut left = (pulled.as_ref()).map_or_else(Vec::new, |(_, conflicts)| conflicts.clone());
         if matches!(side, BaselineSide::Pushed) && !scopes.is_empty() {
             let current = capture_snapshot(root, &scopes)?;
             let mut none = StoredSnapshot::default();
@@ -2839,11 +2856,12 @@ impl Coordinator {
         });
         log_reconcile_timing("incremental settings release", phase);
         let phase = Instant::now();
-        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
-        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let services = services_for_snapshot_paths(context, &changed);
         let source = bound_context::source_dir(context)?;
-        let lost = stores_not_there(root, Path::new(&context.source), &services);
+        let folders = [root, Path::new(&context.source)];
+        let lost = stores_lost(folders, &services, |store| baseline.holds(store));
+        let supporting_scopes = supporting_settings_scopes(context, &changed)?;
+        let mut supporting = capture_snapshot(root, &supporting_scopes)?;
         let lost = baseline.load_scopes(root, key, &lost)?.entries;
         let kept_stores = lost.keys().cloned().collect::<HashSet<_>>();
         supporting.entries.extend(lost);
@@ -3146,7 +3164,8 @@ fn incremental_push_inputs(
     let previous = baseline.load_scopes(root, key, scopes)?;
     log_reconcile_timing("incremental baseline load", phase);
     let phase = Instant::now();
-    let mut current = capture_snapshot(root, scopes)?;
+    let current = capture_snapshot(root, scopes)?;
+    let mut current = seen_whole(root, scopes, previous.entries.keys(), current)?;
     log_reconcile_timing("incremental project capture", phase);
     let phase = Instant::now();
     let prepare = |current: &ProjectSnapshot| {

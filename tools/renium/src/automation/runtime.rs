@@ -14,8 +14,9 @@ use crate::automation::local;
 use crate::automation::places;
 use crate::automation::presence::{self, DEFAULT_WAIT_SECONDS, waits_for_turn};
 use crate::automation::reconcile::{
-    self, BaselineSide, NOTHING_SENT, SentEdit, forget_told_changes, push_project_delta,
-    push_project_replacement, selected_push_delta_services, sync_services, synced_files,
+    self, BaselineSide, NOTHING_SENT, NamesakesNotPlaced, SentEdit, forget_told_changes,
+    push_project_delta, push_project_replacement, selected_push_delta_services, sync_services,
+    synced_files,
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
@@ -288,8 +289,8 @@ pub(super) fn automation_pull_args(
     })
 }
 
-/// Says of an edit that Studio changed itself what it removes: only a merge
-/// tells whether that may go.
+/// Says of an edit that Studio changed itself what it removes, or that no sync
+/// tells what it names there: only a merge tells whether that may go.
 pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
 
 /// The command whose edit a request has Studio take.
@@ -679,6 +680,9 @@ pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
         || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
 }
 
+/// How many of the values that a push could not write its answer names.
+const NAMED_UNWRITTEN: usize = 20;
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -742,6 +746,12 @@ fn compact_push_summary(
         if let Some(value) = value.filter(|value| automation_value_is_non_empty(value)) {
             result.insert(key.to_string(), value.clone());
         }
+    }
+    if let Some(Value::Array(names)) = result.get_mut("unsupportedProperties")
+        && names.len() > NAMED_UNWRITTEN
+    {
+        let more = names.split_off(NAMED_UNWRITTEN).len();
+        names.push(json!(format!("and {more} more")));
     }
     if result.get("packageModified").and_then(Value::as_bool) == Some(true)
         && let Some(value) = summary.get("packageDialogAccepted")
@@ -926,7 +936,8 @@ pub(crate) fn pull_into_files(
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        refuse_unmapped(context, bridge, &parsed_services)?;
+        let root = Path::new(&context.root);
+        refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
@@ -949,7 +960,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    remember_mapped(context, bridge, &parsed_services)?;
+    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
@@ -2582,6 +2593,12 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
+    if let Some(edit) = &edit
+        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
+    {
+        return Ok(by_merge());
+    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2595,7 +2612,7 @@ fn luau_operation(
         let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(by_merge());
         }
         leased = Some(held);
     }
@@ -2683,10 +2700,21 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    let root = Path::new(&context.root);
+    let untold = match &args.sent_edit {
+        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
+        None => false,
+    };
+    if untold {
+        args = PushEditorChangesArgs {
+            sent_edit: args.sent_edit.map(SentEdit::merging),
+            read_back: args.read_back,
+            yes: args.yes,
+            override_packages: args.override_packages,
+            ..automation_push_args(context, &json!({}), reviewed)?
+        };
+    }
+    let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
@@ -2695,7 +2723,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = untold || !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {
@@ -2712,7 +2740,9 @@ fn push_operation(
         } else {
             let mut merged = args.clone();
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
-                Err(error) if error.is::<StudioChangedScripts>() => {
+                Err(error)
+                    if error.is::<StudioChangedScripts>() || error.is::<NamesakesNotPlaced>() =>
+                {
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
                     push_project_delta(context, bridge, &services, merged, None)
@@ -3359,6 +3389,10 @@ fn automation_dispatch_managed(
     {
         return Ok(result);
     }
+    let approved = (operation == op::PUSH)
+        .then(|| approved_by_live_sync(context, parameters, state))
+        .flatten();
+    let parameters = approved.as_ref().unwrap_or(parameters);
     let writes_project = matches!(
         operation,
         op::PULL
@@ -5648,6 +5682,22 @@ fn left_to_live_sync(
     })
 }
 
+/// A push of file edits beside a Live Sync that is writing asks for no approval:
+/// it sends the same edits by itself, whatever the answer is.
+fn approved_by_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+) -> Option<Value> {
+    let sends =
+        parameters["replaceStudio"] != true && state.live_sync().delivers_file_edits(context.id);
+    sends.then(|| {
+        let mut approved = parameters.clone();
+        approved["yes"] = json!(true);
+        approved
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -6433,6 +6483,12 @@ mod tests {
             let said = said.into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(said, [(says.0, &json!(says.1))]);
         }
+        let names = (1..=25).map(|at| format!("Workspace.Part.Value{at}"));
+        let names = json!(names.collect::<Vec<_>>());
+        let summary = Map::from_iter([("unsupportedProperties".to_string(), names)]);
+        let answer = compact_push_summary(&summary, &json!({}), true);
+        let named = answer["unsupportedProperties"].as_array().unwrap();
+        assert_eq!((named.len(), &named[20]), (21, &json!("and 5 more")));
     }
 
     #[test]
@@ -7661,7 +7717,11 @@ mod tests {
         }
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
+        let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
+        assert!(approved(json!({})).is_none());
         (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
+        assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = studios
             .bridge
             .acquire_edit_gate(Some("gate-a"), "live-sync");

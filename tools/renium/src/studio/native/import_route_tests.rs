@@ -583,11 +583,15 @@ fn failed_unread_preparation_stops_before_snapshot_export() -> Result<()> {
     Ok(())
 }
 
+/// How the added value of `check_scoped_additive_route` names the added part.
+static INSIDE: std::sync::LazyLock<Value> =
+    std::sync::LazyLock::new(|| json!({"_type":"Ref","instanceIndex":4}));
+
 #[test]
 fn existing_additive_root_reads_no_store_and_builds_nothing() -> Result<()> {
     FORMATS
         .iter()
-        .try_for_each(|format| check_scoped_additive_route(format, false, false, Prepared::Not))
+        .try_for_each(|format| check_scoped_additive_route(format, false, &INSIDE, Prepared::Not))
 }
 
 #[test]
@@ -595,17 +599,24 @@ fn absent_additive_root_materializes_its_subtree_with_internal_references() -> R
     FORMATS.iter().try_for_each(|format| {
         [Prepared::Not, Prepared::Whole, Prepared::InPart]
             .into_iter()
-            .try_for_each(|prepared| check_scoped_additive_route(format, true, false, prepared))
+            .try_for_each(|prepared| check_scoped_additive_route(format, true, &INSIDE, prepared))
     })
 }
 
 #[test]
-fn additive_external_reference_keeps_the_complete_import_index() -> Result<()> {
-    FORMATS.iter().try_for_each(|format| {
-        [Prepared::Not, Prepared::InPart]
-            .into_iter()
-            .try_for_each(|prepared| check_scoped_additive_route(format, true, true, prepared))
-    })
+fn an_added_instance_that_refers_outside_reads_no_other_rows() -> Result<()> {
+    for reference in [
+        json!({"_type":"Ref","settingsId":"old"}),
+        json!({"_type":"Ref","instanceIndex":2}),
+        json!({"_type":"Ref","pathSegments":["Workspace","Unrelated"],"pathOrdinals":[1,7]}),
+    ] {
+        for format in FORMATS {
+            for prepared in [Prepared::Not, Prepared::InPart] {
+                check_scoped_additive_route(&format, true, &reference, prepared)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -778,7 +789,7 @@ fn check_additive_source_layout(
         ..new_roots(&[service], &[1], &[])
     };
     let rows = additive_subtree(&document, service, &[&above]).unwrap();
-    assert!(additive_references_stay_inside(&document, service, &rows)?);
+    assert!(additive_references_stand_alone(&document, service, &rows)?);
     let mut expected = None;
     for input in [
         RbxPlaceDocument::from_file_bytes(path.clone(), std::fs::read(&path)?)?,
@@ -863,9 +874,10 @@ enum Prepared {
 fn check_scoped_additive_route(
     format: &Format,
     absent: bool,
-    external: bool,
+    reference: &Value,
     prepared: Prepared,
 ) -> Result<()> {
+    let external = *reference != *INSIDE;
     let service = "Workspace";
     let root = crate::tests::support::temp_dir("scoped-additive-route");
     let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -913,14 +925,7 @@ fn check_scoped_additive_route(
     document.instances[3]
         .properties
         .insert("Transparency".into(), json!(0.375));
-    document.instances[4].properties.insert(
-        "Value".into(),
-        if external {
-            json!({"_type":"Ref","settingsId":"old"})
-        } else {
-            json!({"_type":"Ref","instanceIndex":4})
-        },
-    );
+    (document.instances[4].properties).insert("Value".into(), reference.clone());
     document.instances[5].properties.insert(
         "Source".into(),
         json!(crate::settings::EXTERNAL_SOURCE_MARKER),
@@ -1010,8 +1015,8 @@ fn check_scoped_additive_route(
         assert_eq!(
             reads,
             match prepared {
-                Prepared::Not => (1, if external { 0 } else { 4 }, external),
-                _ => (usize::from(external), 0, external),
+                Prepared::Not => (1, 4, false),
+                _ => (0, 0, false),
             },
             "selected rows or a compressed-file streaming fallback"
         );
@@ -1114,6 +1119,17 @@ fn check_additive_legacy_fallbacks(
     path: &std::path::Path,
     dir: &std::path::Path,
 ) -> Result<()> {
+    let elsewhere = json!({"_type":"Ref", "settingsId":"old-0",
+        "pathSegments":[service, "Map"], "pathOrdinals":[1, 1]});
+    let unnumbered = json!({"_type":"Ref", "pathSegments":[service, "Map"]});
+    for reference in [elsewhere, unnumbered] {
+        let mut ambiguous = (*document).clone();
+        (ambiguous.instances[5].properties).insert("PrimaryPart".into(), reference);
+        let rows = additive_subtree(&ambiguous, service, &[above]).unwrap();
+        assert!(!additive_references_stand_alone(
+            &ambiguous, service, &rows
+        )?);
+    }
     // Ambiguous legacy selectors must use the complete file-backed stream.
     for duplicate in [false, true] {
         let mut ambiguous = (*document).clone();
@@ -1128,7 +1144,7 @@ fn check_additive_legacy_fallbacks(
             .properties
             .insert("PrimaryPart".into(), reference);
         let rows = additive_subtree(&ambiguous, service, &[above]).unwrap();
-        assert!(!additive_references_stay_inside(
+        assert!(!additive_references_stand_alone(
             &ambiguous, service, &rows
         )?);
         if duplicate {
@@ -1262,13 +1278,13 @@ fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources(
     Ok(())
 }
 
-#[test]
-fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
+/// The import of a service with a weld of two parts 5 studs apart.
+fn weld_import(service: &'static str, held: Value) -> Result<EditorBinaryImport> {
     let root = crate::tests::support::temp_dir("import-weld-offset");
     let _cleanup = crate::system::files::OnDrop::new(|| {
         let _ = std::fs::remove_dir_all(&root);
     });
-    std::fs::create_dir_all(root.join("src/Workspace"))?;
+    std::fs::create_dir_all(root.join("src").join(service))?;
     let args = PushEditorChangesArgs::new(
         ProjectSourceArgs {
             project_root: root.clone(),
@@ -1290,15 +1306,11 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
         .insert("Part0".into(), json!({"_type":"Ref","settingsId":"a"}));
     weld.properties
         .insert("Part1".into(), json!({"_type":"Ref","settingsId":"b"}));
+    weld.properties.extend(held.as_object().cloned().unwrap());
     let document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![
-            SettingsBytecodeInstance::new(
-                "ws".into(),
-                "Workspace".into(),
-                "Workspace".into(),
-                None,
-            ),
+            SettingsBytecodeInstance::new("ws".into(), service.into(), service.into(), None),
             SettingsBytecodeInstance::new("m".into(), "Rig".into(), "Model".into(), Some(0)),
             part("a", "PartA", 50.0),
             part("b", "PartB", 55.0),
@@ -1307,7 +1319,7 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
     };
     let mut changes = EditorChangeSet {
         instance_changes: vec![EditorInstanceChange {
-            service: "Workspace".into(),
+            service: service.into(),
             mode: "reconcileService".into(),
             allow_deletes: true,
             instances: Vec::new(),
@@ -1317,11 +1329,11 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
     };
     changes
         .native_property_documents
-        .insert("Workspace".into(), std::sync::Arc::new(document.clone()));
+        .insert(service.into(), std::sync::Arc::new(document.clone()));
     let bridge = fixture();
-    let peer = preflight_peer(&bridge, "Workspace", false)?;
+    let peer = preflight_peer(&bridge, service, false)?;
     let selected = BinaryImportSelection {
-        services: HashSet::from(["Workspace".into()]),
+        services: HashSet::from([service.into()]),
         additive_roots: Vec::new(),
         fallback_reason: None,
         first_generation: None,
@@ -1331,11 +1343,43 @@ fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
         &changes,
         &bridge,
         selected,
-        HashMap::from([("Workspace".into(), RbxPlaceDocument::Borrowed(&document))]),
+        HashMap::from([(service.into(), RbxPlaceDocument::Borrowed(&document))]),
     )?
-    .context("native service import missing")?;
+    .context("native service import missing");
     drop(bridge);
     peer.join().unwrap();
+    import
+}
+
+#[test]
+fn an_import_leaves_the_state_of_a_weld_to_a_later_write_with_its_parts() -> Result<()> {
+    let place = json!({"_type":"CFrame","components":[0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+    let held = |state| json!({"CFrame0": place, "State": state});
+    let elsewhere = json!({"_type":"Ref","pathSegments":["Lighting","Part"],"pathOrdinals":[1,1]});
+    for (service, state, part, later) in [
+        ("ServerStorage", 3, Some(&elsewhere), true),
+        ("ServerStorage", 1, Some(&elsewhere), false),
+        ("Workspace", 3, Some(&elsewhere), false),
+        ("ServerStorage", 3, None, false),
+    ] {
+        let mut held = held(state);
+        if let Some(part) = part {
+            held["Part1"] = part.clone();
+        }
+        let import = weld_import(service, held)?;
+        let mut names = import.post_apply_properties_by_path.values().flatten();
+        assert_eq!(
+            names.any(|name| name == "State"),
+            later,
+            "{service} {state}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_service_import_finishes_weld_offset_for_parts() -> Result<()> {
+    let import = weld_import("Workspace", json!({}))?;
     let (bytes, _, _) = import
         .pending_encode
         .context("pending encode missing")?

@@ -119,7 +119,6 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -426,6 +425,7 @@ function BridgePluginRuntime.start(context)
 		})
 		return epoch
 	end
+	Config.collisionGroups = CollisionGroupsModule
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -1013,6 +1013,7 @@ function BridgePluginRuntime.start(context)
 	local nativeArchivableGenerationByService: { [string]: number } = {}
 	local nativeLastChangeByService: { [string]: string } = {}
 	local nativeServiceNames: { [Instance]: string } = {}
+	local hierarchyGeneration, hierarchyWatched = 0, false
 	local exportPropertyRelevant = PropertySchemaModule.makeExportPropertyFilter(RbxDomDatabase, EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
 	for serviceName in pairs(ALLOWED_SERVICES) do
 		nativeStructureGenerationByService[serviceName] = 0
@@ -1057,6 +1058,7 @@ function BridgePluginRuntime.start(context)
 			editor.TextDocumentDidClose:Connect(changed) }
 	end
 	local function markStructureChanged(serviceName: string, instance: Instance)
+		hierarchyGeneration += 1
 		local included = includeExportInstance(serviceName, instance)
 		if included then
 			nativeStructureGenerationByService[serviceName] += 1
@@ -1070,7 +1072,7 @@ function BridgePluginRuntime.start(context)
 	-- Nothing exports a play session, and watching every property a running game
 	-- writes would take part of each frame.
 	if not Config.startedInPlayMode then
-		Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
+		hierarchyWatched = Config.studioChanges.observeExports(markStructureChanged, function(instance, propertyName)
 			if typeof(instance) == "Instance" and exportPropertyRelevant(instance.ClassName, tostring(propertyName)) then
 				local root = Config.studioChanges.trackedServiceRoot(instance)
 				if root == nil then
@@ -1090,6 +1092,7 @@ function BridgePluginRuntime.start(context)
 					else
 						nativeContentGenerationByService[serviceName] += 1
 						if propertyName == "Parent" or propertyName == "Name" then
+							hierarchyGeneration += 1
 							nativeStructureGenerationByService[serviceName] += 1
 							Config.studioChanges.invalidateExportCache(serviceName)
 						end
@@ -1145,6 +1148,11 @@ function BridgePluginRuntime.start(context)
 		hasBulkSideEffectObserved = Config.studioChanges.hasBulkSideEffectObserved,
 		structureGeneration = function(serviceName: string): number
 			return nativeStructureGenerationByService[serviceName] or 0
+		end,
+		-- Rises with whatever is added, removed, renamed or moved; nil where
+		-- nobody watches for it.
+		hierarchyGeneration = function(): number?
+			return if hierarchyWatched then hierarchyGeneration else nil
 		end,
 		captureTerrainProof = Config.captureTerrainProof,
 		savedArchivable = Config.savedArchivable,
@@ -1301,6 +1309,7 @@ function BridgePluginRuntime.start(context)
 		expectParentChange = Config.studioChanges.expectParentChange,
 		expectPropertyEvent = Config.studioChanges.expectPropertyEvent,
 		samplePropertyChange = Config.studioChanges.samplePropertyChange,
+		noteCollisionGroups = Config.studioChanges.noteCollisionGroups,
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
@@ -2140,10 +2149,7 @@ function BridgePluginRuntime.start(context)
 			local collisionGroups = if state.nativeRootPropertyValues ~= nil
 				then state.nativeRootPropertyValues.CollisionGroupData
 				else CollisionGroupsModule.read()
-			properties.CollisionGroupData = {
-				_type = "BinaryString",
-				base64 = buffer.tostring(EncodingService:Base64Encode(buffer.fromstring(collisionGroups))),
-			}
+			properties.CollisionGroupData = CollisionGroupsModule.encode(collisionGroups)
 			-- Persist the viewport role as a reference, never as an editable setting.
 			-- Names and sibling ordinals cannot identify it after Studio reopens.
 			properties.CurrentCamera = serializeValue(service.CurrentCamera, state)
@@ -4461,13 +4467,13 @@ function BridgePluginRuntime.start(context)
 		if uploadId == "" or not totalChunks or totalChunks < 1 or totalChunks > 4096 or totalChunks % 1 ~= 0 then
 			error("Invalid editor review upload")
 		end
-		if not changeCount or changeCount < 0 or changeCount > MAX_EDITOR_REVIEW_CHANGES or changeCount % 1 ~= 0 then
+		if not changeCount or changeCount < 0 or changeCount % 1 ~= 0 then
 			error("Invalid editor review change count")
 		end
 		if changesThreshold and (changesThreshold < 0 or changesThreshold % 1 ~= 0) then
 			error("Invalid editor review change threshold")
 		end
-		if not rowCount or rowCount < 1 or rowCount > MAX_EDITOR_REVIEW_CHANGES or rowCount % 1 ~= 0 then
+		if not rowCount or rowCount < 1 or rowCount % 1 ~= 0 then
 			error("Invalid editor review row count")
 		end
 		if not Config.editorReviewUploads[uploadId] and editorReviewUploadCount() >= MAX_EDITOR_REVIEW_UPLOADS then
@@ -4871,11 +4877,21 @@ function BridgePluginRuntime.start(context)
 		if p.expected then
 			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
+		local moved = if Config.startedInPlayMode then nil
+			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
+		local function run()
+			local ok, result = pcall(RuntimeApi.executeLuau, p)
+			if moved ~= nil and Config.studioChanges.noteItem ~= nil then
+				moved(Config.studioChanges.noteItem)
+			end
+			return ok, result
+		end
 		if not p.timesFrames then
-			return RuntimeApi.executeLuau(p)
+			local ok, result = run()
+			return if ok then result else error(result, 0)
 		end
 		local drawing, started = watchDrawing(), os.clock()
-		local ok, result = pcall(RuntimeApi.executeLuau, p)
+		local ok, result = run()
 		-- A chunk that only connects its counters returns at once.
 		local left = 0.2 - (os.clock() - started)
 		if left > 0 then
@@ -5009,6 +5025,7 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		Config.studioChanges.noteCollisionGroups()
 		local answer = editorSync.withRequestLease(
 			leaseId,
 			allowCancelled,
@@ -5154,7 +5171,6 @@ function BridgePluginRuntime.start(context)
 		fastReconnectWindowSeconds = FAST_RECONNECT_WINDOW_SECONDS,
 		connectSessionTimeoutSeconds = CONNECT_SESSION_TIMEOUT_SECONDS,
 		debugBridgeConnection = DEBUG_BRIDGE_CONNECTION,
-		maxRequestBytes = 16 * 1024 * 1024,
 		maxQueuedExclusiveRequests = 16,
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)

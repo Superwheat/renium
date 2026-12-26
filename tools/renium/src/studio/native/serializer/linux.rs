@@ -292,7 +292,7 @@ fn place_program(folder: &Path) -> Result<()> {
     // Two windows of a test can ask for it at the same moment.
     static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = PLACING.lock();
-    let own = std::env::current_exe()?.with_file_name(PROGRAM);
+    let own = crate::system::files::resolved_current_executable()?.with_file_name(PROGRAM);
     let packaged = fs::metadata(&own)
         .with_context(|| format!("{} is missing; run `rbx upd apply`", own.display()))?;
     let placed = folder.join(PROGRAM);
@@ -963,10 +963,13 @@ impl NativePropertyBatch {
     pub(crate) fn run_fields(
         &mut self,
         fields: &[NativeField<'_>],
+        recording: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         type Values = Vec<std::result::Result<NativeFieldValue, Problem>>;
-        let values = self.kept.ask::<Values>("batch.fields", (fields, timeout))?;
+        let values = self
+            .kept
+            .ask::<Values>("batch.fields", (fields, recording, timeout))?;
         Ok(values
             .into_iter()
             .map(|value| value.map_err(anyhow::Error::from))

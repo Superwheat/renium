@@ -364,6 +364,7 @@ fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
         .retain_defaults_for_classes(services.iter().cloned().collect())
         .deserialize_flat(Cursor::new(bytes))
         .with_context(|| format!("{} is not a valid place file", path.display()))?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     if let Some(hulls) = xml_hulls {
         let paths = PlacePaths::new(&flat, |instance| {
             (instance.properties.iter())

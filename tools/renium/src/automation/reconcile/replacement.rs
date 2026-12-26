@@ -52,7 +52,7 @@ pub(crate) fn prepare_project_replacement_from(
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     read: StoresRead,
 ) -> Result<HashSet<PathBuf>> {
-    prepare_project_replacement_importing(desired, observed, paths, prepared, read, None)
+    prepare_project_replacement_importing(desired, observed, paths, prepared, (read, true), None)
 }
 
 /// The stores a push imports anew although Studio holds their instances
@@ -87,13 +87,14 @@ pub(crate) fn imported_services(
 
 /// `prepare_project_replacement_from` for a project whose stores may be
 /// imported anew where most of their instances differ: `imported` takes the
-/// paths of those.
+/// paths of those. Without `imports` the plan imports no store, so each is
+/// compared with all that Studio holds.
 pub(crate) fn prepare_project_replacement_importing(
     desired: &ProjectSnapshot,
     observed: &ProjectSnapshot,
     paths: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    read: StoresRead,
+    (read, imports): (StoresRead, bool),
     imported: Option<&ImportedStores>,
 ) -> Result<HashSet<PathBuf>> {
     let documents = paths
@@ -244,20 +245,21 @@ pub(crate) fn prepare_project_replacement_importing(
                     .enumerate()
                     .map(|(index, instance)| (instance.settings_id.as_str(), index))
                     .collect::<HashMap<_, _>>();
-                let reusable = previous
-                    .instances
-                    .iter()
-                    .enumerate()
-                    .any(|(index, instance)| {
-                        instance.parent_index.is_some()
-                            && !is_protected_engine_container(&previous, index)
-                            && !is_reconciliation_protected_workspace_camera(&previous, index)
-                            && current_by_id
-                                .get(instance.settings_id.as_str())
-                                .is_some_and(|&other| {
-                                    settings_instances_equal(&current, other, &previous, index)
-                                })
-                    });
+                let reusable = !imports
+                    || previous
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .any(|(index, instance)| {
+                            instance.parent_index.is_some()
+                                && !is_protected_engine_container(&previous, index)
+                                && !is_reconciliation_protected_workspace_camera(&previous, index)
+                                && current_by_id
+                                    .get(instance.settings_id.as_str())
+                                    .is_some_and(|&other| {
+                                        settings_instances_equal(&current, other, &previous, index)
+                                    })
+                        });
                 // With no incoming authored objects there is no native payload
                 // to replace this service. Keep outgoing identities so the delta
                 // planner can remove them, including children of locked containers.
@@ -346,10 +348,7 @@ pub(crate) fn moved_between_stores(plan: &ReconcilePushPlan) -> Option<HashSet<S
             if !plan.recreated_settings_ids.contains(id) {
                 continue;
             }
-            if plan
-                .recreated_instances
-                .contains(&(change.service.clone(), id.clone()))
-            {
+            if plan.recreates(&change.service, id) {
                 return None;
             }
             moved.insert(id.clone());

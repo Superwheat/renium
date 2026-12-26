@@ -98,7 +98,16 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
         Some(_) => bail!("p.ackActionResults must be an object or JSON string"),
     };
     Ok(StudioChangeStateArgs {
-        bridge: bridge(object)?,
+        start: crate::cli::LiveStartArgs {
+            bridge: bridge(object)?,
+            settle_wait_seconds: optional_number(object, "settleWaitSeconds")?,
+            details: object.get("compact").and_then(Value::as_bool) != Some(true),
+            prefer: string(object, "resolveConflictPreference"),
+            resolve: strings(object, "resolveConflicts")?,
+            initial_sync_priority: string(object, "initialSyncPriority"),
+            initial_conflict_preference: string(object, "initialConflictPreference"),
+            take_over: boolean(object, "takeOver")?,
+        },
         services: strings(object, "services")?,
         reset: boolean(object, "reset")?,
         replace_services: boolean(object, "replaceServices")?,
@@ -112,14 +121,7 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
         runtime_id: string(object, "runtimeId"),
         suppress_seconds: optional_number(object, "suppressSeconds")?,
         event_wait_seconds: optional_number(object, "eventWaitSeconds")?,
-        settle_wait_seconds: optional_number(object, "settleWaitSeconds")?,
         context_bound: boolean(object, "contextBound")?,
-        details: object.get("compact").and_then(Value::as_bool) != Some(true),
-        prefer: string(object, "resolveConflictPreference"),
-        resolve: strings(object, "resolveConflicts")?,
-        initial_sync_priority: string(object, "initialSyncPriority"),
-        initial_conflict_preference: string(object, "initialConflictPreference"),
-        take_over: boolean(object, "takeOver")?,
     })
 }
 

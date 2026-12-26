@@ -921,14 +921,17 @@ fn moved_file(
     if sanitize_name(new) != *new {
         bail!("No file can have the name {new}");
     }
-    let mut staged = place.iter().collect::<PathBuf>();
-    if name.starts_with("init.") {
-        staged.push(name);
+    let within = |place: &[String]| {
+        let folder = place.iter().collect::<PathBuf>();
+        staged_path_to_project_source(loaded, &folder.join(name))
+    };
+    let to = if within(target)? == file {
+        within(place)?
     } else {
         let rest = (name.strip_prefix(old.as_str())).context("The file has a name of its own")?;
-        staged.set_file_name(format!("{new}{rest}"));
-    }
-    let to = staged_path_to_project_source(loaded, &staged)?;
+        let staged = place.iter().collect::<PathBuf>();
+        staged_path_to_project_source(loaded, &staged.with_file_name(format!("{new}{rest}")))?
+    };
     if to != file && to.exists() {
         bail!("{} is there already", to.display());
     }

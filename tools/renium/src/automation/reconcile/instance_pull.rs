@@ -4,6 +4,8 @@
 
 use super::structure_pull::restructured_stores;
 use super::*;
+use crate::project::package_links::LinkCFrame;
+use crate::rbx::encode::weld_stand;
 use crate::settings::bytecode::blocks::UnlikeValues;
 
 /// The most stored instances a pull of chosen instances captures and compares
@@ -11,8 +13,8 @@ use crate::settings::bytecode::blocks::UnlikeValues;
 /// takes about as long.
 pub(super) const INSTANCE_PULL_ROWS: usize = 4_096;
 
-/// What a store or a script file a pull of chosen instances does not write
-/// depends on: an instance's place, its file and whether it is exported.
+/// What the stores and files a pull of chosen instances does not write depend
+/// on: an instance's place, its file and whether it is exported.
 const INSTANCE_PULL_REFUSED: [&str; 6] = [
     "Name",
     "Parent",
@@ -23,9 +25,10 @@ const INSTANCE_PULL_REFUSED: [&str; 6] = [
 ];
 
 /// What `entry` names that a pull of instances does not take: a refused
-/// property, or anything of the session lock's folder, whose attribute
-/// decides whether it is exported.
-pub(super) fn names_refused(entry: &TouchedInstance) -> Option<&str> {
+/// property, unless it is the text of a script the pull `reads`, or anything
+/// of the session lock's folder, whose attribute decides whether it is
+/// exported.
+pub(super) fn names_refused(entry: &TouchedInstance, reads: bool) -> Option<&str> {
     if entry
         .path_segments
         .iter()
@@ -35,10 +38,29 @@ pub(super) fn names_refused(entry: &TouchedInstance) -> Option<&str> {
     }
     let fields = entry.fields.as_ref()?;
     fields.properties.iter().map(String::as_str).find(|name| {
-        INSTANCE_PULL_REFUSED
-            .iter()
-            .any(|refused| refused.eq_ignore_ascii_case(name))
+        !(reads && name.eq_ignore_ascii_case("Source"))
+            && INSTANCE_PULL_REFUSED
+                .iter()
+                .any(|refused| refused.eq_ignore_ascii_case(name))
     })
+}
+
+fn names_text_alone(fields: &TouchedFields) -> bool {
+    let is_text = |name: &String| name.eq_ignore_ascii_case("Source");
+    !fields.properties.is_empty()
+        && fields.properties.iter().all(is_text)
+        && !fields.attributes
+        && !fields.tags
+}
+
+fn path_of(entry: &TouchedInstance) -> EditorInstancePath {
+    EditorInstancePath {
+        path_segments: entry.path_segments.clone(),
+        path_ordinals: (entry.path_ordinals.iter())
+            .map(|ordinal| *ordinal as usize)
+            .collect(),
+        settings_id: None,
+    }
 }
 
 /// One store's part of a pull of the instances Studio changed values of
@@ -51,9 +73,20 @@ pub(crate) struct StoreInstancePull {
     /// Each touched instance: the rows its names lead to, what changed, and
     /// which of the roots it stands at or under.
     touched: Vec<(Vec<usize>, TouchedFields, usize)>,
+    scripts: Vec<EditedScript>,
     pub(crate) roots: Vec<InstanceRoot>,
     /// The viewport camera's names where they lead to it alone.
     camera: Option<Vec<String>>,
+}
+
+/// A script Studio gave another text.
+struct EditedScript {
+    /// The rows its names lead to.
+    rows: Vec<usize>,
+    /// Which of the touched instances it is, unless its text alone changed and
+    /// its names tell its row.
+    touched: Option<usize>,
+    path: EditorInstancePath,
 }
 
 /// A touched instance no other touched one stands above, which a capture
@@ -140,12 +173,17 @@ impl StoreInstancePull {
         let viewport = crate::settings::equivalence::workspace_current_camera_index(&document);
         let camera = viewport.and_then(|row| camera_names(&document, &children, row));
         let mut touched = Vec::<(&TouchedInstance, Vec<usize>, TouchedFields)>::new();
+        let mut scripts = Vec::new();
         for entry in entries {
             let fields = entry
                 .fields
                 .as_ref()
                 .ok_or("an instance changed that Studio named nothing of")?;
-            if let Some(name) = names_refused(entry) {
+            let rows = leading_to(&document, &children, &entry.path_segments);
+            let is_script = !rows.is_empty()
+                && (rows.iter())
+                    .all(|row| is_lua_source_class(&document.instances[*row].class_name));
+            if let Some(name) = names_refused(entry, is_script) {
                 return Err(format!("{name} changed"));
             }
             if entry.path_segments.first().map(String::as_str) != Some(service)
@@ -156,9 +194,19 @@ impl StoreInstancePull {
             if camera.as_ref() == Some(&entry.path_segments) {
                 continue;
             }
-            let rows = leading_to(&document, &children, &entry.path_segments);
             if rows.is_empty() {
                 return Err("a touched instance is none the store holds".into());
+            }
+            if names_refused(entry, false).is_some() {
+                let alone = rows.len() == 1 && names_text_alone(fields);
+                scripts.push(EditedScript {
+                    rows: rows.clone(),
+                    touched: (!alone).then_some(touched.len()),
+                    path: path_of(entry),
+                });
+                if alone {
+                    continue;
+                }
             }
             if touched.iter().any(|(other, ..)| {
                 other.path_segments == entry.path_segments
@@ -174,13 +222,14 @@ impl StoreInstancePull {
                     .iter()
                     .any(|(outer, ..)| stands_within(entry, outer))
             })
-            .map(|(at, (entry, _, fields))| InstanceRoot {
-                segments: entry.path_segments.clone(),
-                ordinals: (entry.path_ordinals.iter())
-                    .map(|ordinal| *ordinal as usize)
-                    .collect(),
-                debug_id: fields.debug_id.clone(),
-                touched: at,
+            .map(|(at, (entry, _, fields))| {
+                let path = path_of(entry);
+                InstanceRoot {
+                    segments: path.path_segments,
+                    ordinals: path.path_ordinals,
+                    debug_id: fields.debug_id.clone(),
+                    touched: at,
+                }
             })
             .collect::<Vec<_>>();
         // The rows under each row the names of a root lead to, one of which
@@ -233,8 +282,22 @@ impl StoreInstancePull {
             retained,
             children,
             touched,
+            scripts,
             roots,
             camera,
+        })
+    }
+
+    /// The scripts whose text the pull reads.
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = (String, EditorInstancePath)> + '_ {
+        (self.scripts.iter()).map(|script| (self.service.clone(), script.path.clone()))
+    }
+
+    fn script_at(&self, entry: &TouchedInstance) -> Option<&EditedScript> {
+        let at = path_of(entry);
+        self.scripts.iter().find(|script| {
+            script.path.path_segments == at.path_segments
+                && script.path.path_ordinals == at.path_ordinals
         })
     }
 
@@ -253,10 +316,14 @@ impl StoreInstancePull {
     /// capture what a whole pull would capture: values it names of a
     /// captured instance or one under it, or of the viewport camera.
     fn holds(&self, entry: &TouchedInstance) -> bool {
+        let read = self.script_at(entry).is_some();
         entry.kind == "values"
-            && entry.fields.is_some()
-            && names_refused(entry).is_none()
-            && (self.camera.as_ref() == Some(&entry.path_segments) || self.root_of(entry).is_some())
+            && (entry.fields.as_ref()).is_some_and(|fields| {
+                names_refused(entry, read).is_none()
+                    && (self.camera.as_ref() == Some(&entry.path_segments)
+                        || read && names_text_alone(fields)
+                        || self.root_of(entry).is_some())
+            })
     }
 
     /// Takes what Studio names of the captured instances in `entries`, its
@@ -267,7 +334,10 @@ impl StoreInstancePull {
         entries: &[TouchedInstance],
     ) -> std::result::Result<(), String> {
         for entry in entries {
-            if self.camera.as_ref() == Some(&entry.path_segments) {
+            if self.camera.as_ref() == Some(&entry.path_segments)
+                || self.script_at(entry).is_some()
+                    && entry.fields.as_ref().is_some_and(names_text_alone)
+            {
                 continue;
             }
             let (Some(fields), Some(at)) = (&entry.fields, self.root_of(entry)) else {
@@ -343,10 +413,9 @@ impl StoreInstancePull {
             return Err(SENT_ELSEWHERE.into());
         }
         let mut named = HashMap::<usize, TouchedFields>::new();
-        for (rows, fields, root) in &self.touched {
-            let mut found =
-                (rows.iter()).filter(|row| paired.get(row).is_some_and(|(index, _)| index == root));
-            let (Some(row), None) = (found.next(), found.next()) else {
+        for (rows, fields, root) in &mut self.touched {
+            rows.retain(|row| paired.get(row).is_some_and(|(index, _)| index == root));
+            let [row] = rows.as_slice() else {
                 return Err("a touched instance is not told from its namesakes".into());
             };
             match named.get_mut(row) {
@@ -410,6 +479,79 @@ impl StoreInstancePull {
             .map(Some)
             .map_err(|_| "the store does not encode".into())
     }
+
+    /// The files of `held`, the store at `store` and those of its scripts, that
+    /// hold something else than Studio does: `captured` and `sent` as `apply`
+    /// takes them, and the `texts` of `scripts`.
+    pub(crate) fn files(
+        &mut self,
+        (held, store): (&ProjectSnapshot, &Path),
+        (captured, texts): (&[Vec<CapturedInstance>], Vec<Option<String>>),
+        sent: &UnlikeValues,
+    ) -> std::result::Result<Vec<TouchedStore>, String> {
+        let mut files = (self.apply(captured, sent)?.into_iter())
+            .map(|now| (store.to_path_buf(), now))
+            .collect::<Vec<_>>();
+        let texts = (self.scripts.iter().zip(texts))
+            .map(|(script, text)| {
+                let rows = (script.touched).map_or(&script.rows, |at| &self.touched[at].0);
+                Ok((rows[0], text.ok_or("the text of a script did not read")?))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        files.extend(files_of_other_text(
+            (&mut self.document, &mut self.retained),
+            (held, store),
+            texts,
+        )?);
+        Ok((files.into_iter())
+            .map(|(path, now)| TouchedStore {
+                service: self.service.clone(),
+                path,
+                now,
+                restructured: None,
+            })
+            .collect())
+    }
+}
+
+/// The files of `held` that hold another text than Studio does, which `texts`
+/// says of the scripts at some rows of `document`, the store at `store`.
+pub(super) fn files_of_other_text(
+    (document, retained): (
+        &mut SettingsBytecode,
+        &mut crate::settings::bytecode::property_edit::RetainedPropertyColumns,
+    ),
+    (held, store): (&ProjectSnapshot, &Path),
+    texts: Vec<(usize, String)>,
+) -> std::result::Result<Vec<(PathBuf, Vec<u8>)>, String> {
+    use crate::system::text::normalized_source_bytes as normalized;
+    let rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+    let mut in_order = rows.clone();
+    in_order.sort_unstable();
+    retained
+        .give(
+            document,
+            &in_order,
+            crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
+        )
+        .map_err(|_| "the store's instances do not read")?;
+    let paths = super::merge::source_paths_of_rows(document, store, &rows)
+        .map_err(|error| format!("{error:#}"))?;
+    let mut files = Vec::new();
+    for (path, (_, text)) in paths.into_iter().zip(texts) {
+        let (path, was) = (path.into_iter())
+            .flat_map(|path| [Some(path.clone()), other_file_form(&path)])
+            .flatten()
+            .find_map(|path| match held.entries.get(&path)? {
+                SnapshotEntry::File(was) => Some((path, was)),
+                _ => None,
+            })
+            .ok_or("a script with another text has no file")?;
+        if !normalized(was).eq(normalized(text.as_bytes())) {
+            files.push((path, text.into_bytes()));
+        }
+    }
+    Ok(files)
 }
 
 /// The rows right below each row.
@@ -515,8 +657,8 @@ fn accepted_row(
     (fields, sent): (Option<&TouchedFields>, Option<&BTreeSet<String>>),
 ) -> std::result::Result<SettingsBytecodeInstance, String> {
     use crate::settings::equivalence::{
-        pull_leaves_value, reconciliation_store_values_map_equal,
-        reconciliation_value_contains_reference as refers,
+        pull_leaves_value, reconciliation_property_is_always_engine_state as is_engine_state,
+        reconciliation_store_values_map_equal, reconciliation_value_contains_reference as refers,
     };
     let class = held.class_name.as_str();
     let named =
@@ -543,13 +685,20 @@ fn accepted_row(
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());
         if name == "UniqueId" || carried && !named {
-            if name == "UniqueId" || !pull_leaves_value(Some(service), class, name, (was, now)) {
+            if name != "UniqueId" && pull_leaves_value(Some(service), class, name, (was, now)) {
+                continue;
+            }
+            // Studio keeps some values up to date itself, such as the bounds
+            // of the meshes in a model that moved, and says nothing of them.
+            if name == "UniqueId" || now.is_none() || !is_engine_state(Some(database), class, name)
+            {
                 return Err(format!("{name} differs where Studio named no change"));
             }
-            continue;
         }
         if !carried {
-            if named {
+            // The file of a script holds its text.
+            let in_file = name.eq_ignore_ascii_case("Source") && is_lua_source_class(class);
+            if named && !in_file {
                 return Err(format!("{name} changed, which the capture does not hold"));
             }
             if sent.is_some_and(|sent| sent.contains(name)) {
@@ -821,7 +970,7 @@ impl StudioMoved {
     }
 }
 
-/// A store Studio moved.
+/// A store or the file of a script Studio moved.
 pub(crate) struct TouchedStore {
     pub(crate) service: String,
     pub(crate) path: PathBuf,
@@ -886,6 +1035,101 @@ pub(super) fn refused(reason: impl Into<Refused>) -> Result<Taken> {
     Ok(Err(reason.into()))
 }
 
+/// Names the State of the welds in `store` whose parts moved since `before`, as
+/// a capture of the whole service does: see `name_state_of_apart_welds`. False
+/// where only that capture tells the offset Studio has of one.
+fn settles_weld_states(before: &[u8], store: &mut TouchedStore) -> Result<bool> {
+    use crate::settings::bytecode::property_edit::decode_for_property_edit;
+    if store.service == "Workspace" {
+        return Ok(true);
+    }
+    let (mut document, mut retained) = decode_for_property_edit(&store.now)?;
+    let welds = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| instance.class_name == "WeldConstraint")
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if welds.is_empty() {
+        return Ok(true);
+    }
+    for name in ["Part0", "Part1", "CFrame0", "State"] {
+        retained.give(&mut document, &welds, name)?;
+    }
+    let held = (welds.into_iter())
+        .filter_map(|weld| {
+            let values = &document.instances[weld].properties;
+            let state = values.get("State").and_then(crate::rbx::encode::json_i64);
+            let part = |name| {
+                let part = values.get(name)?.get("instanceIndex")?;
+                crate::settings::bytecode::settings_reference_index(part)
+            };
+            (state.unwrap_or(3) == 3).then_some((weld, [part("Part0")?, part("Part1")?]))
+        })
+        .collect::<Vec<_>>();
+    let parts = held.iter().flat_map(|(_, parts)| *parts);
+    retained.give(&mut document, &parts.collect::<Vec<_>>(), "CFrame")?;
+
+    let (mut earlier, mut columns) = decode_for_property_edit(before)?;
+    let id = |row: usize| document.instances[row].settings_id.as_str();
+    let mut rows = (held.iter())
+        .flat_map(|(weld, [part0, part1])| [*weld, *part0, *part1])
+        .map(|row| (id(row), None))
+        .collect::<HashMap<_, _>>();
+    for (row, instance) in earlier.instances.iter().enumerate() {
+        if let Some(found) = rows.get_mut(instance.settings_id.as_str()) {
+            *found = Some(row);
+        }
+    }
+    let found = rows.values().flatten().copied().collect::<Vec<_>>();
+    columns.give(&mut earlier, &found, "CFrame")?;
+
+    let mut changed = Vec::new();
+    for (weld, parts) in held {
+        let was = |row: usize| Some(&earlier.instances[rows[id(row)]?]);
+        let place = |part: &SettingsBytecodeInstance| part.properties.get("CFrame").cloned();
+        let now = parts.map(|part| Some(&document.instances[part]));
+        if was(weld).is_none()
+            || parts.map(was).map(|part| part.map(place)) == now.map(|part| part.map(place))
+        {
+            continue;
+        }
+        let values = &document.instances[weld].properties;
+        let offset = values.get("CFrame0").and_then(LinkCFrame::from_json);
+        let apart = |[part0, part1]: [Option<&SettingsBytecodeInstance>; 2]| {
+            let place = |part| {
+                place(part).map_or(Some(LinkCFrame::IDENTITY), |place| {
+                    LinkCFrame::from_json(&place)
+                })
+            };
+            Some(weld_stand(offset?, [place(part0?)?, place(part1?)?]).1)
+        };
+        let named = values.contains_key("State");
+        match (apart(parts.map(was)), apart(now)) {
+            (None, _) | (_, None) => return Ok(false),
+            (Some(true), _) if !named => return Ok(false),
+            (_, Some(apart)) if apart != named => changed.push((weld, apart)),
+            _ => {}
+        }
+    }
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    if store.restructured.is_some() {
+        return Ok(false);
+    }
+    let rows = changed.iter().map(|(weld, _)| *weld).collect::<Vec<_>>();
+    retained.materialize(&mut document, &rows)?;
+    for (weld, apart) in changed {
+        let values = &mut document.instances[weld].properties;
+        if apart {
+            values.insert("State".into(), json!(3));
+        } else {
+            values.remove("State");
+        }
+    }
+    store.now = retained.encode(&document)?;
+    Ok(true)
+}
+
 /// The stores of `held` as Studio holds them now, where the instances it
 /// touched, which are all that pushes `sent`, tell it to `take`; the rest of
 /// what `moved` names is for a capture of whole services.
@@ -915,6 +1159,15 @@ pub(crate) fn taken_in_parts(
         match take(&named)? {
             Ok(mut taken) => {
                 whole.append(&mut taken.whole);
+                let stores = (taken.stores.iter_mut()).filter(|store| is_store_path(&store.path));
+                for store in stores {
+                    if let Some(SnapshotEntry::File(before)) = held.entries.get(&store.path)
+                        && !settles_weld_states(before, store)?
+                    {
+                        log_not_taken(&format!("{}: the offset of a weld", store.service));
+                        whole.insert(store.service.clone());
+                    }
+                }
                 whole = moved.with_referring(whole, held)?;
                 if !whole.is_empty() && taken.premise != ScopedPremise::Held {
                     return Ok(TouchedStores::none(moved.captured()));
@@ -1005,6 +1258,16 @@ fn stores_of_touched(
     let Ok(subtrees) = capture_touched_instances(bridge, runtime, &plans) else {
         return refused("the capture failed");
     };
+    let scripts = (plans.iter())
+        .flat_map(|(_, plan)| plan.scripts())
+        .collect::<Vec<_>>();
+    let texts = match scripts.is_empty() {
+        true => Ok(Vec::new()),
+        false => crate::editor::sync::live_source_texts(bridge, scripts),
+    };
+    let Ok(texts) = texts else {
+        return refused("the texts of the scripts did not read");
+    };
     let captured_ms = elapsed_ms(started);
     let classes = (subtrees.iter().flatten().flatten())
         .map(|(instance, _)| instance.class.as_str())
@@ -1057,13 +1320,17 @@ fn stores_of_touched(
             (&with_the_rest, false),
         );
     }
-    let schemas = (state.get("propertySchemaByClass"))
-        .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas)));
+    let schemas = match classes.is_empty() {
+        true => Some(Ok(Default::default())),
+        false => (state.get("propertySchemaByClass"))
+            .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas))),
+    };
     let Some(Ok(schemas)) = schemas else {
         return refused("Studio gave no property schemas");
     };
     let conversions = class_conversions(rbx_reflection_database::get()?, &schemas, classes);
     let mut written = Vec::new();
+    let mut texts = texts.into_iter();
     for ((store, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
         let service = plan.service.clone();
         if let Some(ProofScope::Services { touched, .. }) = &since
@@ -1081,21 +1348,17 @@ fn stores_of_touched(
                 "a captured instance does not convert",
             ));
         };
-        match plan.apply(&captured, sent.values.get(&service).unwrap_or(&none)) {
-            Ok(Some(now)) => written.push(TouchedStore {
-                service,
-                path: (*store).clone(),
-                now,
-                restructured: None,
-            }),
-            Ok(None) => {}
+        let texts = (&mut texts).take(plan.scripts.len()).collect();
+        let sent = sent.values.get(&service).unwrap_or(&none);
+        match plan.files((held, store), (&captured, texts), sent) {
+            Ok(files) => written.extend(files),
             Err(reason) => return refused(Refused::of(&service, reason)),
         }
     }
     log_global(
         5,
         format_args!(
-            "[renium] baseline: {roots} instances captured in {captured_ms:.1}ms, {} of {} stores moved, {:.1}ms in all",
+            "[renium] baseline: {roots} instances captured in {captured_ms:.1}ms, {} files of {} services moved, {:.1}ms in all",
             written.len(),
             plans.len(),
             elapsed_ms(started)
@@ -1138,7 +1401,7 @@ pub(super) fn stage_instance_stores(
         };
         anyhow::ensure!(
             read.is_some() && current.get(path) == read.as_ref(),
-            "A store changed since the pull read it"
+            "A file changed since the pull read it"
         );
         let staged = stage.project_root.join(path);
         if let Some(parent) = staged.parent() {
@@ -1218,7 +1481,7 @@ pub(crate) fn captured_subtrees(
     capture: crate::studio::native::serializer::NativeInstances,
 ) -> Result<Vec<CapturedSubtree>> {
     use rbx_dom_weak::types::Variant;
-    let flat = rbx_binary::Deserializer::new()
+    let mut flat = rbx_binary::Deserializer::new()
         .elide_defaults(true)
         .retain_defaults_for_properties(
             (crate::rbx::encode::RETAINED_DEFAULT_PROPERTIES.iter())
@@ -1227,6 +1490,7 @@ pub(crate) fn captured_subtrees(
         )
         .flat_property_filter(Arc::new(HashMap::new()))
         .deserialize_flat(std::io::Cursor::new(capture.bytes.as_slice()))?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     let unique_id = |instance: &rbx_binary::FlatInstance| {
         instance
             .properties

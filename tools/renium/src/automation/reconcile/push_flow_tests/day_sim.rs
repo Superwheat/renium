@@ -2000,8 +2000,8 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 14] = [
-        95, 154, 186, 247, 318, 524, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
+    const FAILED: [u64; 15] = [
+        95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2010,7 +2010,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[9, 11, 202, 455, 813, 1017], |seed, log| {
+    run_seeds_and(6, &[9, 11, 202, 455, 588, 813, 1017], |seed, log| {
         run_day(seed, true, log).map_err(|error| format!("{error:#}"))
     });
 }

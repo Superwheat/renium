@@ -190,6 +190,9 @@ fn native_import_consumes_values_without_losing_ancestor_geometry_or_other_owner
         .properties
         .insert("Scale".into(), json!(0.5));
     document.instances[6].parent_index = Some(3);
+    document.instances[6]
+        .properties
+        .insert("MeshId".into(), json!("rbxassetid://5"));
     document.instances[6].properties.insert(
         "Size".into(),
         json!({"_type":"Vector3", "x":2, "y":4, "z":6}),

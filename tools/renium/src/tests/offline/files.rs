@@ -653,6 +653,15 @@ fn export_place_builds_the_project_and_queries_read_the_saved_values() {
     );
     let saved = fx.root.join("saved.rbxl");
     write_place_file(&saved, &sample_place_dom());
+    for (asked, held) in [
+        ("all", json!({"Anchored": false, "Transparency": 0.0})),
+        ("Anchored", json!({"Anchored": false})),
+    ] {
+        let pad = ["-n", "Pad", "--props", asked];
+        let pad = place_query(&fx, &saved.to_string_lossy(), &pad, CaptureMode::Json).ok();
+        let pad = &pad["matches"][0];
+        assert_eq!((&pad["props"], &pad["defaulted"]), (&held, &Value::Null));
+    }
     let with_base = fx
         .text(&[
             "bep",
@@ -1678,6 +1687,43 @@ fn place_of_every_class() -> rbx_dom_weak::WeakDom {
             .insert("Attributes".into(), attributes.clone().into());
         row.properties.insert("Tags".into(), tags.clone().into());
     }
+    // Parts that stand 10 studs apart, and welds that hold them as they stand
+    // or elsewhere.
+    let at = |y: f32| CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity());
+    let ends = [50.0, 60.0].map(|y| {
+        let part = InstanceBuilder::new("Part").with_property("CFrame", at(y));
+        dom.insert(folder, part.with_name(format!("At{y}")))
+    });
+    for state in [0, 1, 3] {
+        for held in [0.0, 3.0, 10.0] {
+            let weld = InstanceBuilder::new("WeldConstraint")
+                .with_name(format!("Weld{state}Holds{held}"))
+                .with_property("Part0", Variant::Ref(ends[0]))
+                .with_property("Part1", Variant::Ref(ends[1]))
+                .with_property("CFrame0", at(held))
+                .with_property("State", state);
+            dom.insert(folder, weld);
+        }
+    }
+    let stored = InstanceBuilder::new("Part").with_property("CFrame", at(80.0));
+    let mut services = dom.root().children().iter();
+    let storage = services.find(|at| dom.get_by_ref(**at).unwrap().class == "ReplicatedStorage");
+    let stored = dom.insert(*storage.unwrap(), stored.with_name("InStorage"));
+    let weld = InstanceBuilder::new("WeldConstraint").with_name("WeldToStorage");
+    let weld = (weld.with_property("Part0", Variant::Ref(ends[0])))
+        .with_property("Part1", Variant::Ref(stored))
+        .with_property("CFrame0", at(3.0));
+    dom.insert(folder, weld);
+    let mesh = InstanceBuilder::new("MeshPart").with_name("NoMesh");
+    dom.insert(
+        folder,
+        mesh.with_property("Size", Vector3::new(4.0, 5.0, 6.0)),
+    );
+    let link = InstanceBuilder::new("PackageLink").with_name("NoAttributes");
+    dom.insert(
+        folder,
+        link.with_property("SerializedDefaultAttributes", BinaryString::new()),
+    );
     dom
 }
 

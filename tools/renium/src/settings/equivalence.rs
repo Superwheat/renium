@@ -2910,7 +2910,6 @@ fn align_settings_documents(
             phases.end("encode after structural matching");
             return Ok(SettingsAlignment::Changed(aligned));
         }
-        ContiguousStructuralAlignment::PreparedMismatch => {}
         ContiguousStructuralAlignment::NotApplicable => {
             rayon::join(
                 || stabilize_settings_reference_ids(&mut reference),
@@ -4139,8 +4138,12 @@ fn prepare_subtree_levels(
 
 #[inline]
 fn property_name_is_stable_no_ref(name: &str, value: &Value) -> bool {
-    // Studio adds the last two to a mesh the files made, once it has loaded.
-    !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
+    // Studio adds the last two to a mesh the files made, once it has loaded,
+    // and an empty Content where a place it opens has none.
+    let is_no_content =
+        name.ends_with("Content") && value["_type"] == "Content" && value["value"] == "";
+    !is_no_content
+        && !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
         && !reconciliation_property_is_derived(name)
         && !reconciliation_property_is_metadata(name, value)
 }
@@ -7593,7 +7596,6 @@ fn positional_values_equivalent(
 
 enum ContiguousStructuralAlignment {
     NotApplicable,
-    PreparedMismatch,
     /// With whether every observed instance kept the id it came with.
     Aligned {
         ids_kept: bool,
@@ -7798,16 +7800,14 @@ fn align_settings_ids_for_contiguous_structural_change(
             remap.insert(current.to_string(), desired.to_string());
         }
     }
-    let mut ids_kept = true;
+    let mut own_ids = Vec::with_capacity(observed.instances.len());
     for (index, instance) in observed.instances.iter_mut().enumerate() {
-        if let Some(reference_index) = index_map.observed_to_reference(index) {
-            let id = &reference.instances[reference_index].settings_id;
-            ids_kept &= instance.settings_id == *id;
-            instance.settings_id.clone_from(id);
-        } else if let Some(replacement) = inserted_replacements[index - changed_at].take() {
-            ids_kept = false;
-            instance.settings_id = replacement;
-        }
+        let id = match index_map.observed_to_reference(index) {
+            Some(index) => Some(reference.instances[index].settings_id.clone()),
+            None => inserted_replacements[index - changed_at].take(),
+        };
+        let id = id.unwrap_or_else(|| instance.settings_id.clone());
+        own_ids.push(std::mem::replace(&mut instance.settings_id, id));
     }
     rayon::join(
         || stabilize_settings_reference_ids_with_remap(reference, None, true),
@@ -7860,9 +7860,17 @@ fn align_settings_ids_for_contiguous_structural_change(
                 reference.class_name, reference.name, observed.class_name, observed.name
             );
         }
-        return ContiguousStructuralAlignment::PreparedMismatch;
+        // What tells the instances apart then goes by the ids they came with.
+        let mut own = HashMap::with_capacity(own_ids.len());
+        for (instance, id) in observed.instances.iter_mut().zip(own_ids) {
+            let given = std::mem::replace(&mut instance.settings_id, id);
+            own.insert(given, instance.settings_id.clone());
+        }
+        stabilize_settings_reference_ids_with_remap(observed, Some(&own), true);
+        return ContiguousStructuralAlignment::NotApplicable;
     }
-
+    let ids = observed.instances.iter().map(|row| &row.settings_id);
+    let ids_kept = ids.eq(&own_ids);
     ContiguousStructuralAlignment::Aligned { ids_kept }
 }
 
@@ -9894,13 +9902,15 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     class_name: &str,
     name: &str,
 ) -> bool {
-    // Every capture and store spells a script's Disabled flag as Enabled and
-    // carries it only for a disabled script, so a record without it says the
-    // script is enabled; reflection alone would call the field unserialized.
+    // Every capture and store spells a script's Disabled flag and a weld's
+    // State of 0 as Enabled and carries it only for a disabled one, so a record
+    // without it says it is enabled; reflection alone would call the field
+    // unserialized.
     if name == "Enabled"
-        && database.is_some_and(|database| {
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-        })
+        && (class_name == "WeldConstraint"
+            || database.is_some_and(|database| {
+                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
+            }))
     {
         return false;
     }
@@ -11535,6 +11545,44 @@ mod tests {
         assert_eq!(aligned.instances[1].settings_id, "kept");
         assert_eq!(held_value(&aligned, "Holder"), outside);
         assert_eq!(held_value(&aligned, "Second")["settingsId"], "kept");
+    }
+
+    #[test]
+    fn the_namesakes_left_of_several_keep_their_ids() {
+        let mut reference = duplicate_geometry(4);
+        let mut holder = SettingsBytecodeInstance::new(
+            "editor:holder".into(),
+            "Holder".into(),
+            "ObjectValue".into(),
+            Some(0),
+        );
+        let last = json!({"_type": "Ref", "settingsId": "editor:3"});
+        holder.properties.insert("Value".into(), last);
+        reference.instances.push(holder);
+        for lost in [&[1, 3][..], &[2], &[1], &[1, 2, 3]] {
+            let mut observed = reference.clone();
+            let mut at = 0..;
+            observed
+                .instances
+                .retain(|_| !lost.contains(&at.next().unwrap()));
+            let expected = encode_settings_bytecode(&observed).unwrap();
+            for instance in &mut observed.instances[1..] {
+                instance.settings_id = instance.settings_id.replace("editor", "debug");
+            }
+            let holder = observed.instances.last_mut().unwrap();
+            let last = json!({"_type": "Ref", "settingsId": "debug:3"});
+            holder.properties.insert("Value".into(), last);
+            let SettingsAlignment::Changed(aligned) = align_settings_bytes_to_reference(
+                &encode_settings_bytecode(&reference).unwrap(),
+                &encode_settings_bytecode(&observed).unwrap(),
+            )
+            .unwrap() else {
+                panic!("a lost instance must change the store");
+            };
+            let [aligned, expected] =
+                [&aligned, &expected].map(|store| decoded_test_document(store).instances);
+            assert_eq!(aligned, expected, "{lost:?}");
+        }
     }
 
     #[test]

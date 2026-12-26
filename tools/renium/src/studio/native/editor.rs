@@ -635,7 +635,6 @@ fn receive_editor_binary_export_bytes_with_cache(
     cache_slot: &str,
     read: impl Fn(Value) -> Result<BridgeChunk> + Sync,
 ) -> Result<Vec<u8>> {
-    const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
     let service_label = service.map_or(String::new(), |value| format!("{value} "));
     // Retain the advertised allocation until Studio replies. Parallel service
     // exports may evict it from the bounded shared cache during this request.
@@ -658,7 +657,7 @@ fn receive_editor_binary_export_bytes_with_cache(
     let first = read(first_parameters)?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_EXPORT_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export size");
     }
     if first.payload_cache_hit {
@@ -757,7 +756,6 @@ fn receive_editor_binary_export_batch_payload(
     services: &[String],
     serialization_complete: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
-    const MAX_BATCH_BYTES: usize = 512 * 1024 * 1024 + 1024;
     let raw_chunk_bytes = NATIVE_BINARY_CHUNK_BYTES;
     let first = bridge.call_chunk(
         "readEditorBinaryExportBatch",
@@ -772,7 +770,7 @@ fn receive_editor_binary_export_batch_payload(
     )?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_BATCH_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export batch size");
     }
     let first_length = raw_chunk_bytes.min(total_bytes);
@@ -2204,9 +2202,7 @@ mod native_identity_tests {
         let groups =
             serialized_service_roots(&mut reconstructed, &[plugin_place_group(17, 24, 2)]).unwrap();
         let (marker_ref, child_refs) = &groups[0];
-        for child_ref in child_refs {
-            reconstructed.transfer_within(*child_ref, *marker_ref);
-        }
+        reconstructed.transfer_all_within(child_refs, *marker_ref);
 
         assert_eq!(reconstructed.root().children(), &[*marker_ref]);
         assert_eq!(
@@ -2475,6 +2471,7 @@ fn decode_native_service_dom(
                 group.service
             )
         })?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", group.service),
         decode_started,
@@ -2706,6 +2703,7 @@ fn decode_native_serialization_batch(
             error
         ),
     };
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", batch.id),
         decode_started,
@@ -3218,7 +3216,6 @@ fn convert_native_service_output(
         path_ordinals_by_ref,
         new_index_by_ref: Default::default(),
         new_index_by_dense_ref: Some(new_index_by_dense_ref),
-        path_segments_by_index: Vec::new(),
     };
     drop(prepare);
     let open_root_fields = crate::rbx::decode::open_service_fields(
@@ -5052,9 +5049,7 @@ fn write_editor_export_snapshot(
         let live_tags = marker.properties.get(&tags_key).cloned();
         marker.class = group.service.as_str().into();
         marker.name.clone_from(&group.service);
-        for child_ref in child_refs {
-            dom.transfer_within(child_ref, marker_ref);
-        }
+        dom.transfer_all_within(&child_refs, marker_ref);
         service_roots.push((group.service.clone(), marker_ref));
         live_metadata.push((live_attributes, live_tags));
     }
@@ -5390,9 +5385,7 @@ fn send_editor_service_replacement(
                     (1, 8, error.to_string()),
                 ),
                 Err(error) => {
-                    return Err(error.context(format!(
-                    "Native insertion outcome is unknown (transaction {transaction_id}, import {import_id}); rollback remains blocked because a native write may still be running. Restart Studio to clear this operation"
-                )));
+                    return Err(error.context("Studio did not say how its native read ended, so this push is taken back; run it again"));
                 }
             };
         log_timing("native import load", import_step_started);
@@ -6821,7 +6814,10 @@ fn verify_in_place_editor_fields(
                 })
                 && !changes.instance_changes.iter().any(|change| {
                     change.service == *service
-                        && !matches!(change.mode.as_str(), "upsertInstances" | "deleteInstances")
+                        && !matches!(
+                            change.mode.as_str(),
+                            "upsertInstances" | "replaceInstances" | "deleteInstances"
+                        )
                 })
                 && !changes
                     .source_changes
@@ -7022,6 +7018,7 @@ fn verify_native_property_rows(
     let not_kept = (refused.into_iter().flatten())
         .filter(|write| write.get("notKept").is_some())
         .collect::<Vec<_>>();
+    let mut empty = 0;
     // Credit the native setter's exact readback once. Ask the plugin to read
     // the remaining fields, including native setters that were already equal
     // and therefore needed no native invocation.
@@ -7036,7 +7033,9 @@ fn verify_native_property_rows(
                     && ordinals == json!(row.path_ordinals)
                     && let Some(name) = write["name"].as_str()
                 {
-                    row.properties.remove(name);
+                    let sent = row.properties.remove(name).is_some();
+                    // The plugin wrote that a reference has no target there.
+                    empty += u64::from(sent && write["missing"] == true);
                     row.attributes.remove(name);
                     row.deleted_attributes.retain(|deleted| deleted != name);
                 }
@@ -7049,6 +7048,7 @@ fn verify_native_property_rows(
                 || !row.deleted_attributes.is_empty()
         })
         .collect::<Vec<_>>();
+    verified += empty;
     let mut unread = Vec::new();
     let mut sent = 0;
     for batch in property_batches(&rows)? {

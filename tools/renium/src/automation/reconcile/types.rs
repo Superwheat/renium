@@ -594,6 +594,9 @@ pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
 ) -> Result<Value> {
+    if args.sends_parts_of_stores() {
+        return plain_push_input(args);
+    }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     let links = crate::project::package_links::link_cache_fingerprint(
         &args.project.project_root,
@@ -635,18 +638,24 @@ pub(super) struct FollowedBaseline {
 }
 
 impl FollowedBaseline {
-    pub(super) fn with_files(self) -> Option<VerifiedFullPush> {
-        let Some(files) = self.files else {
-            return Some(self.held);
+    /// Waits for its files. Gives whether they are known.
+    pub(super) fn wait_for_files(&mut self) -> bool {
+        let Some(files) = self.files.take() else {
+            return true;
         };
-        let files = files.join().ok()??;
-        Some(VerifiedFullPush {
-            project: files.project,
-            sourcemap: files.sourcemap,
-            pulled: files.pulled,
-            left: files.left,
-            ..self.held
-        })
+        let Some(files) = files.join().ok().flatten() else {
+            self.files = Some(std::thread::spawn(|| None));
+            return false;
+        };
+        self.held.project = files.project;
+        self.held.sourcemap = files.sourcemap;
+        self.held.pulled = files.pulled;
+        self.held.left = files.left;
+        true
+    }
+
+    pub(super) fn with_files(mut self) -> Option<VerifiedFullPush> {
+        self.wait_for_files().then_some(self.held)
     }
 
     /// Holds it for the requests after, as `keep_baseline` does.
@@ -696,6 +705,8 @@ pub(crate) struct LastSync {
     pub(crate) state: PathBuf,
     /// The file the Studio has open.
     pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Read once somebody asks for it.
+    pub(crate) files: Arc<std::sync::OnceLock<Option<SyncedFiles>>>,
 }
 
 impl LastSync {
@@ -705,7 +716,14 @@ impl LastSync {
         Self {
             state,
             place: Arc::new(place),
+            files: Arc::default(),
         }
+    }
+
+    /// Whether it had the file at `path`.
+    pub(super) fn knows(&self, path: &Path) -> bool {
+        let files = self.files.get_or_init(|| last_synced_files(&self.state));
+        (files.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
     }
 
     /// What the place file holds of `service` itself, where it was saved
@@ -888,6 +906,26 @@ pub(super) fn remember_pushed(
     remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
 }
 
+/// `remember_pushed` where the files may have been edited since: what the
+/// stores held then is kept of `project`.
+pub(super) fn remember_beside_edits(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    paths: &[PathBuf],
+    project: &ProjectSnapshot,
+) -> Result<()> {
+    let root = Path::new(&context.root);
+    let edited = project.entries.iter().filter_map(|(path, entry)| {
+        let SnapshotEntry::File(sent) = entry else {
+            return None;
+        };
+        let is_edited =
+            is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
+        is_edited.then(|| (path.clone(), sent.clone()))
+    });
+    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
+}
+
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
 /// the stores that they hold as they were `settled`.
 pub(super) fn remember_sent(
@@ -899,10 +937,30 @@ pub(super) fn remember_sent(
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
-    let settled = (settled.iter())
+    let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
         .collect::<Result<_>>()?;
-    files.advance(paths, unsent, digests, settled).map(drop)
+    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+    let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
+    if (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
+        let root = Path::new(&context.root);
+        let mut moved = BTreeMap::new();
+        for (path, entry) in &project.entries {
+            if let SnapshotEntry::File(now) = entry
+                && is_store_path(path)
+                && !left(path)
+                && let Some(was) = files.kept(path)
+                && let now = settled.get(path).unwrap_or(now)
+                && !same_structure_frame(&was, now)
+            {
+                let versions = [&was[..], now].map(SettingsBytecode::held_structure);
+                let [was, now] = versions;
+                moved.insert(root.join(path), [was?, now?]);
+            }
+        }
+        super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
+    }
+    files.advance(paths, unsent, digests, both).map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
@@ -2303,7 +2361,7 @@ pub(crate) struct ReconcilePushPlan {
     /// The recreated identities by service: identities repeat across stores,
     /// so an unchanged instance of another service that shares the string is
     /// not created anew.
-    pub(crate) recreated_instances: HashSet<(String, String)>,
+    pub(crate) recreated_instances: Arc<HashMap<String, HashSet<String>>>,
     pub(crate) previous_class_names: HashMap<(String, String), String>,
     pub(crate) previous_paths: HashMap<(String, String), EditorInstancePath>,
     /// The identity Studio's capture gave each instance a previous path names,
@@ -2351,7 +2409,9 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
-    /// What the preference overwrote, as an answer says it.
+    /// The conflicts the preference settled, and what it overwrote as an
+    /// answer says it.
+    pub(crate) settled: Vec<Conflict>,
     pub(crate) preferred: Option<String>,
 }
 
@@ -2413,7 +2473,7 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            if !self.recreated_instances.contains(&id) {
+            if !self.recreates(&id.0, &id.1) {
                 self.previous_paths.entry(id).or_insert(path);
             }
         }
@@ -2429,6 +2489,10 @@ impl ReconcilePushPlan {
         self.property_removals.extend(other.property_removals);
         self.extra_property_changes
             .extend(other.extra_property_changes);
+    }
+
+    pub(crate) fn recreates(&self, service: &str, settings_id: &str) -> bool {
+        (self.recreated_instances.get(service)).is_some_and(|ids| ids.contains(settings_id))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

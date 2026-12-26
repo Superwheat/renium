@@ -36,7 +36,7 @@ fn review_renamed_unique_id_cannot_be_reassigned_by_content() {
     );
     assert!(
         conflicts.iter().any(|value| value
-            == "Workspace/OldName: name: Studio has \"Twin\", the files have \"OldName\""),
+            == "Workspace/OldName (in Studio Workspace/Twin[1]): name: Studio has \"Twin\", the files have \"OldName\""),
         "known identity was silently reassigned: {conflicts:?}"
     );
     assert_eq!(
@@ -280,7 +280,7 @@ fn moved_unique_id_keeps_its_partner_and_reports_the_move() {
     let conflicts = twin_align(&mut editor, &mut studio);
     assert!(
         conflicts.iter().any(|c| c
-            == "Workspace/Left/Twin: parent: Studio has \"Workspace/Right\", the files have \"Workspace/Left\""),
+            == "Workspace/Left/Twin (in Studio Workspace/Right/Twin): parent: Studio has \"Workspace/Right\", the files have \"Workspace/Left\""),
         "{conflicts:?}"
     );
     assert_eq!(

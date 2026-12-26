@@ -4,7 +4,6 @@
 //! parse back to the original plus or minus that entry before it is written,
 //! and the original is kept beside it as `<file>.renium.bak`.
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +12,7 @@ use serde_json::{Value, json};
 use crate::app::agent_hints::agent_path;
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::project::config::{jsonc_holding, parse_jsonc_value};
-use crate::system::files::{canonical_path, home_directory, write_shared_file};
+use crate::system::files::{canonical_path, home_directory, read_if_there, write_shared_file};
 
 const NAME: &str = "renium";
 /// Codex stops waiting for a tool after 60 seconds unless told otherwise.
@@ -227,13 +226,7 @@ fn apply(home: &Path, edit: impl Fn(&str, Kind) -> Result<Option<String>>) -> Re
 }
 
 fn edit_file(path: &Path, edit: impl Fn(&str) -> Result<Option<String>>) -> Result<bool> {
-    let current = match fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
-        }
-    };
+    let current = read_if_there(path)?;
     let Some(updated) = edit(current.as_deref().unwrap_or_default())
         .with_context(|| format!("Could not update {}", path.display()))?
     else {
@@ -439,6 +432,14 @@ mod tests {
             original
         );
         assert!(json_remove(original, "mcpServers").unwrap().is_none());
+
+        let home = crate::system::files::create_unique_directory(&std::env::temp_dir(), "servers");
+        let file = home.unwrap().join("settings.json");
+        fs::write(&file, original).unwrap();
+        crate::system::files::away_for_a_moment(&file);
+        assert!(edit_file(&file, |text| json_add(text, "mcpServers", standard())).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), added);
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[test]

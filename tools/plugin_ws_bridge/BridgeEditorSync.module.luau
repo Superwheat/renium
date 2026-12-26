@@ -18,7 +18,6 @@ local BridgeCollisionGroups = require(script.Parent.BridgeCollisionGroups)
 local BridgeReferenceOverlay = require(script.Parent.BridgeReferenceOverlay)
 local BridgeReferenceRetarget = require(script.Parent.BridgeReferenceRetarget)
 local BridgeScriptDocuments = require(script.Parent.BridgeScriptDocuments)
-local BridgeTransactionUpload = require(script.Parent.BridgeTransactionUpload)
 local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
@@ -89,9 +88,7 @@ local TRANSACTION_OUTCOME_TTL_SECONDS = 300
 local MAX_TRANSACTION_OUTCOMES = 64
 local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
 local MAX_RECONCILE_SESSIONS = 16
-local MAX_RECONCILE_ENTRIES = 1000000
 local MAX_BINARY_IMPORT_SESSIONS = 4
-local MAX_BINARY_IMPORT_BUFFERED_BYTES = 536870912
 local BINARY_IMPORT_CHUNK_BYTES = 2097152
 local COMPLETED_BINARY_IMPORT_TTL_SECONDS = 300
 local MAX_COMPLETED_BINARY_IMPORTS = 64
@@ -368,7 +365,6 @@ end
 BridgeEditorSync._undoHistory = {
 	pauseToken = "__ReniumPause",
 	resumeToken = "__ReniumResume",
-	nextId = 0,
 	depth = 0,
 }
 
@@ -450,14 +446,6 @@ function BridgeEditorSync._undoHistory.withUnpaused(waitFn)
 		error(results[2], 0)
 	end
 	return table.unpack(results, 2, results.n)
-end
-
-local function beginHistoryRecording(_label: string, nativeHistorySuppress: boolean?): any?
-	if nativeHistorySuppress ~= true then
-		return nil
-	end
-	BridgeEditorSync._undoHistory.nextId += 1
-	return string.format("__RTx:%08x", BridgeEditorSync._undoHistory.nextId)
 end
 
 local function finishHistoryRecording(recording: any?, operation: any?)
@@ -1250,7 +1238,7 @@ local function resolveInstance(
 	end
 	if type(pathSegments) == "table" and ctx.resolveStagedPath ~= nil then
 		local staged = matchingChangeInstance(
-			ctx.resolveStagedPath(pathSegments, change.pathOrdinals),
+			ctx.resolveStagedPath(pathSegments, change.pathOrdinals, ctx.resolveChildIndex),
 			change,
 			allowClassMismatch
 		)
@@ -1577,7 +1565,7 @@ end
 
 local function assertChangeInstanceInService(instance, service, change, ctx)
 	local staged = if ctx.resolveStagedPath ~= nil
-		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals)
+		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals, ctx.resolveChildIndex)
 		else nil
 	if staged ~= instance then
 		assertInstanceInService(instance, service)
@@ -1603,7 +1591,7 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		then tostring(raw.pathSegments[1])
 		else serviceName
 	if ctx ~= nil and ctx.resolveStagedPath ~= nil and hasPath then
-		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals)
+		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals, ctx.resolveChildIndex)
 		if staged ~= nil then
 			return staged
 		end
@@ -2293,6 +2281,9 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
+	if ctx ~= nil and propertyName == "CollisionGroupData" then
+		ctx.noteCollisionGroups()
+	end
 	if token ~= nil then
 		token.writing = nil
 	end
@@ -2340,7 +2331,11 @@ local function writePropertyForSync(
 					`Roblox did not retain CFrame; the part is held by {joint:GetFullName()}, so move the assembly root or recreate the model instead`
 			end
 		end
-		local detail = `wanted {tostring(value)}; has {tostring(current)}`
+		-- An answer carries text alone.
+		local function shown(held: any): string
+			return if type(held) == "string" and utf8.len(held) == nil then `{#held} bytes` else tostring(held)
+		end
+		local detail = `wanted {shown(value)}; has {shown(current)}`
 		if propertyName == "CFrame" then
 			detail ..= `; had {tostring(before)}; anchored {tostring((instance :: any).Anchored)}`
 		end
@@ -3147,7 +3142,6 @@ local function applyInstanceReconcileChunk(
 			resolvedEntries = {},
 			claimedInstances = {},
 			failed = false,
-			entryCount = 0,
 			updatedAt = os.clock(),
 		}
 		clearMatchedSettingsInstances(serviceName, ctx)
@@ -3169,20 +3163,6 @@ local function applyInstanceReconcileChunk(
 	local beforeReplaced = stats.instanceReplaced
 	local beforePropertyUpdated = stats.propertyUpdated
 	local entries = sortedInstanceEntries(change, serviceName)
-	local newEntries = 0
-	for _, entry in ipairs(entries) do
-		if ctx.yieldForBudget then
-			ctx.yieldForBudget()
-		end
-		if not session.desiredKeys[entry.key] then
-			newEntries += 1
-		end
-	end
-	if session.entryCount + newEntries > MAX_RECONCILE_ENTRIES then
-		session.failed = true
-		error("Editor reconcile session exceeds the supported instance count")
-	end
-	session.entryCount += newEntries
 	for _, entry in ipairs(entries) do
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
@@ -3239,30 +3219,48 @@ local TransactionState = {}
 
 -- Calls `visit` for each item, with a pause between items when a frame's
 -- share of work is spent. The paths `visit` resolves list the children of a
--- parent once between two pauses, and whatever runs during such a pause sees
--- the caller's index, not this one. An item that `changes` the hierarchy
--- resolves without it, and what was listed before is forgotten.
+-- parent once, until something is added, removed, renamed or moved, and
+-- whatever runs during a pause sees the caller's index, not this one. An item
+-- that `changes` the hierarchy resolves without it, and what was listed before
+-- is forgotten.
 function TransactionState.eachResolving(
 	items: { any },
 	ctx: { [string]: any },
 	visit: (any, number) -> (),
 	changes: ((any) -> boolean)?
 )
-	local budget = ctx.yieldForBudget or BridgeParallel.newWorkBudget()
+	local outerBudget, outerChildIndex = ctx.yieldForBudget, ctx.resolveChildIndex
+	local budget = outerBudget or BridgeParallel.newWorkBudget()
 	local childIndex = BridgeIdentity.newChildIndex()
-	local outerChildIndex = ctx.resolveChildIndex
+	local generation = nil
+	local function forget()
+		table.clear(childIndex)
+		if ctx.resolveCache ~= nil then
+			table.clear(ctx.resolveCache)
+		end
+	end
+	local function pause(): boolean
+		ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
+		local paused = budget()
+		local now = if ctx.hierarchyGeneration then ctx.hierarchyGeneration() else nil
+		if now ~= generation or paused and now == nil then
+			generation = now
+			forget()
+		end
+		ctx.resolveChildIndex, ctx.yieldForBudget = childIndex, pause
+		return paused
+	end
 	local ok, visitError = pcall(function()
 		for index, item in ipairs(items) do
-			local changed = changes ~= nil and changes(item)
-			if budget() or changed then
-				table.clear(childIndex)
+			pause()
+			if changes ~= nil and changes(item) then
+				forget()
+				ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 			end
-			ctx.resolveChildIndex = if changed then outerChildIndex else childIndex
 			visit(item, index)
-			ctx.resolveChildIndex = outerChildIndex
 		end
 	end)
-	ctx.resolveChildIndex = outerChildIndex
+	ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 	if not ok then
 		error(visitError, 0)
 	end
@@ -3307,15 +3305,23 @@ local function applyInstanceUpserts(
 			)
 		end
 	end)
-	TransactionState.eachResolving(entries, ctx, function(entry)
-		local instance = syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)
-		if instance ~= nil and instance.ClassName == entry.className
+	local function isPlaced(entry: any, instance: Instance?): boolean
+		return instance ~= nil and instance.ClassName == entry.className
 			and instance.Name == entry.pathSegments[#entry.pathSegments]
-			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx) then
+			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx)
+	end
+	TransactionState.eachResolving(entries, ctx, function(entry)
+		if isPlaced(entry, syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)) then
 			verified += 1
 		end
 	end, function(entry)
-		return not entry.anchorOnly
+		if entry.anchorOnly then
+			return false
+		end
+		local instance = liveInstance(resolvedEntries[entry.key])
+			or resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
+		resolvedEntries[entry.key] = instance
+		return not isPlaced(entry, instance)
 	end)
 	stats.instancesVerified = stats.instancesVerified or {}
 	stats.instancesVerified[serviceName] = (stats.instancesVerified[serviceName] or 0) + verified
@@ -3503,8 +3509,9 @@ local function writeDecodedProperty(instance, propertyName, decoded, ctx, stats,
 	local okRead, current = readProperty(instance, propertyName)
 	-- A CFrame that only differs by Float32 rounding is what readback would
 	-- accept anyway; rewriting it would re-solve joints and move neighbours.
+	-- Content that names nothing is an empty text in the files.
 	if not nativeFont and okRead and (exactValuesEqual(current, decoded)
-		or propertyName == "CFrame" and propertyValuesEqual(instance, propertyName, current, decoded)) then
+		or (propertyName == "CFrame" or decoded == "") and propertyValuesEqual(instance, propertyName, current, decoded)) then
 		stats.noops += 1
 		return true, nil
 	end
@@ -3533,6 +3540,7 @@ local function isNativeRootProperty(instance: Instance, propertyName: string): b
 	) or (propertyName == "LightingStyle" or propertyName == "PrioritizeLightingQuality")
 		and instance == game:GetService("Lighting")
 		or propertyName == "TexturePack" and instance.ClassName == "SurfaceAppearance"
+		or propertyName == "State" and instance.ClassName == "WeldConstraint"
 		or propertyName == "ChatVersion" and instance == game:GetService("TextChatService")
 		or propertyName == "Use2022Materials" and instance == game:GetService("MaterialService")
 		or (propertyName == "ModelStreamingBehavior" or propertyName == "StreamOutBehavior"
@@ -3571,8 +3579,11 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local held = if okRead
 		then propertyValuesEqual(instance, propertyName, current, value)
 		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
-	-- The mesh an import named is still to load.
-	if held and propertyName ~= "MeshId" and propertyName ~= "MeshContent" then
+	-- The mesh an import named is still to load, and the State of a weld went as
+	-- its parts were set. Without the native setter that one stays as it is.
+	local kept = if propertyName == "State" then session.nativePropertiesAvailable == false
+		else held and propertyName ~= "MeshId" and propertyName ~= "MeshContent"
+	if kept then
 		stats.noops += 1
 		return
 	end
@@ -3715,6 +3726,12 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	end
 	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
 	if okWrite then
+		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
+			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
+			local row = stats.protectedWrites[#stats.protectedWrites]
+			row.missing = true
+			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
+		end
 		return
 	end
 	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
@@ -3961,9 +3978,6 @@ local function applyPropertyChange(
 	stats: { [string]: any },
 	touchedServices: { [string]: boolean }
 )
-	if ctx.yieldForBudget and ctx.yieldForBudget() then
-		table.clear(ctx.resolveCache)
-	end
 	local serviceName, service = validatedChangeService(change, ctx)
 	if not stats.verifyOnly then
 		touchedServices[serviceName] = true
@@ -4426,7 +4440,7 @@ local function validateMutationRequest(
 	-- batch limit still applies when validating an actual mutation payload.
 	local maxChanges = if sourcePayloadRequired
 		then tonumber(ctx.maxChangesPerRequest) or 5000
-		else BridgeTransactionUpload.MAX_ROWS
+		else math.huge
 	validateChangeList(params.instanceChanges, "instance", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
 	validateChangeList(params.sourceChanges, "source", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
 	validateChangeList(params.propertyChanges, "property", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
@@ -4743,13 +4757,21 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
--- What `instance` holds under `names`, an attribute's with `@` before it, and
--- those it holds nothing under. One that cannot be read is in neither.
+-- What `instance` holds under `names`, an attribute's with `@` before it and all
+-- of them for `@` alone, and those it holds nothing under. One that cannot be
+-- read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
 	for _, name in ipairs(names) do
 		local okRead, value = true, nil
-		if string.sub(name, 1, 1) == "@" then
+		if name == "@" then
+			for attribute, held in pairs(instance:GetAttributes()) do
+				if string.sub(attribute, 1, 4) ~= "RBX_" then
+					values["@" .. attribute] = ctx.serializeValue(held)
+				end
+			end
+			continue
+		elseif string.sub(name, 1, 1) == "@" then
 			value = instance:GetAttribute(string.sub(name, 2))
 		else
 			okRead, value = readProperty(instance, name)
@@ -6087,8 +6109,8 @@ end
 
 function TransactionState.recoverSession(session, ctx)
 	session.recoveryAttempts = (session.recoveryAttempts or 0) + 1
-	if session.finishUninvokedNative and not TransactionState.cleanupStep(session,
-		"uninvoked native observations", session.finishUninvokedNative) then return end
+	if session.takeEndedRead and not TransactionState.cleanupStep(session,
+		"ended native read", session.takeEndedRead) then return end
 	if session.journalActive then
 		TransactionState.cleanupStep(session, "recovery journal finish", function()
 			TransactionState.finishJournal(session, ctx)
@@ -6232,14 +6254,7 @@ function NativeSerialization.completePayload(
 		end
 	else
 		local totalBytes = buffer.len(payload)
-		if totalBytes > 536870912 then
-			local message = "Native export exceeds the supported size"
-			if payloadKey then
-				session.payloadErrors[payloadKey] = message
-			else
-				session.error = message
-			end
-		elseif payloadKey then
+		if payloadKey then
 			local payloadHash = buffer.tostring(
 				EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
 			)
@@ -7696,6 +7711,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 		end
 		for transactionId, session in pairs(editorTransactions) do
+			if session.leaseId == leaseId and session.endNativeRead then
+				local ended, detail = pcall(session.withOwnership, session.endNativeRead)
+				if not ended then
+					recordCleanupFailure("ended native read", detail)
+				end
+			end
 			if session.leaseId == leaseId and retireInvalidatedTransaction(session) then
 				if transactionOutcomeOrNotFound(transactionId).rolledBack then
 					rolledBack += 1
@@ -8194,7 +8215,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Invalid editor mutation package request")
 		end
 		local packages, missing, unsure, held = {}, {}, {}, {}
-		local packageKeys, services = {}, {}
+		local packageKeys, services, passed = {}, {}, {}
 		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
 				error(`Editor mutation package target {index} must be an object`)
@@ -8258,7 +8279,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if exact and descriptor.includeSelf ~= true and instance ~= nil then
 				instance = instance.Parent
 			end
-			while instance ~= nil and instance ~= service do
+			while instance ~= nil and instance ~= service and not passed[instance] do
+				passed[instance] = true
 				if hasDirectPackageLink(instance) then
 					local packageSegments, packageOrdinals = BridgeIdentity.getRefPathParts(instance)
 					if packageSegments == nil then
@@ -8359,10 +8381,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if rawChanges == nil then
 			return {}
 		end
-		local changesAreArray, changeCount = denseArrayLength(rawChanges)
-		-- Chunked uploads reassemble these rows, so the bound is the transaction's.
-		if not changesAreArray or changeCount > BridgeTransactionUpload.MAX_ROWS then
-			error("Editor post-commit property changes must be a bounded array")
+		if not denseArrayLength(rawChanges) then
+			error("Editor post-commit property changes must be an array")
 		end
 		for changeIndex, change in ipairs(rawChanges) do
 			if type(change) ~= "table" then
@@ -8549,7 +8569,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local nativeImportServices = includedNativeImportServices(params.nativeImportServices, includedServices)
 		local mutationPackageRoots = mutationPackages(
 			activeMutationPackageTargets(params),
-			BridgeTransactionUpload.MAX_ROWS
+			math.huge
 		)
 		local snapshotSourceChanges = changesWithoutNativeImport(params.sourceChanges or {}, nativeImportServices)
 		local snapshotPropertyChanges = changesWithoutNativeImport(params.propertyChanges or {}, nativeImportServices, true)
@@ -8590,7 +8610,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			postCommitPropertyChanges = postCommitPropertyChanges,
 			studioGenerations = studioGenerations,
 			nativeHistorySuppress = params.nativeHistorySuppress == true,
-			historyRecording = beginHistoryRecording("Sync from filesystem", params.nativeHistorySuppress == true),
+			historyRecording = if params.nativeHistorySuppress == true then `__RTx:{transactionId}` else nil,
 			journalActive = false,
 		}
 		local okJournal, journalError = pcall(ctx.beginStudioChangeJournal, transactionId, serviceNames)
@@ -8618,9 +8638,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		session.onExpire = function()
 			session.assertOwnership()
 			if session.pendingTerminal or session.commitFence then return resumeTerminalTransaction(session) end
-			if session.finishUninvokedNative and not TransactionState.cleanupStep(session,
-				"uninvoked native observations", session.finishUninvokedNative) then
-				error("Uninvoked native observation cleanup failed; retain outside edits before rollback")
+			if session.takeEndedRead and not TransactionState.cleanupStep(session,
+				"ended native read", session.takeEndedRead) then
+				error("What Studio had read cannot be told from outside edits yet; both are kept")
 			end
 			local ok, result = pcall(runWithStudioChangeSuppression, ctx, function()
 				return TransactionState.rollbackSession(session, ctx)
@@ -8986,6 +9006,9 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if retireInvalidatedTransaction(session) then return transactionOutcomeOrNotFound(transactionId) end
 		assertTransactionLease(session, true)
 		if session.pendingTerminal or session.commitFence then return resumeTerminalTransaction(session) end
+		if session.endNativeRead then
+			session.endNativeRead()
+		end
 		if nativeWorkPending(session) then
 			error("Native work is pending; rollback has not been attempted")
 		end
@@ -9735,7 +9758,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	local function validatedBinaryImportSize(params: { [string]: any }): (string, number, number)
 		local importId = tostring(params.importId or "")
 		local totalBytes = tonumber(params.totalBytes)
-		if importId == "" or not totalBytes or totalBytes < 1 or totalBytes > 536870912 or totalBytes % 1 ~= 0 then
+		if importId == "" or not totalBytes or totalBytes < 1 or totalBytes % 1 ~= 0 then
 			error("Invalid native import size")
 		end
 		local totalChunks = tonumber(params.totalChunks)
@@ -9759,21 +9782,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return instanceCount
 	end
 
-	local function assertBinaryImportCapacity(importId: string, totalBytes: number)
+	local function assertBinaryImportCapacity(importId: string)
 		if completedBinaryImports[importId] ~= nil then
 			error("Native import id was already completed")
 		end
 		if binaryImports[importId] == nil and countEntries(binaryImports) >= MAX_BINARY_IMPORT_SESSIONS then
 			error("Too many active native import sessions")
-		end
-		local bufferedBytes = totalBytes
-		for activeId, active in pairs(binaryImports) do
-			if activeId ~= importId then
-				bufferedBytes += tonumber(active.totalBytes) or 0
-			end
-		end
-		if bufferedBytes > MAX_BINARY_IMPORT_BUFFERED_BYTES then
-			error("Native import sessions exceed the aggregate buffered-byte limit")
 		end
 	end
 
@@ -9972,12 +9986,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local expectedStructure = rawGroup.expectedStructure
 		if expectedStructure ~= nil then
 			validateObjectTable(expectedStructure, "Native payload structure")
-			local isArray, stringCount = denseArrayLength(expectedStructure.strings)
-			if not isArray or stringCount > MAX_RECONCILE_ENTRIES * 2 + 2
-				or type(expectedStructure.nodes) ~= "string"
-				or #expectedStructure.nodes > (MAX_RECONCILE_ENTRIES + 1) * 16
-			then
-				error("Native payload structure is invalid or oversized")
+			if not denseArrayLength(expectedStructure.strings) or type(expectedStructure.nodes) ~= "string" then
+				error("Native payload structure is invalid")
 			end
 			for _, value in ipairs(expectedStructure.strings) do
 				if type(value) ~= "string" then
@@ -10218,6 +10228,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		for instance in pairs(containers) do
 			retainedReferences[instance] = true
 		end
+		targets.recording = transaction.historyRecording
 		return targets, {
 			containers = containers, outgoing = outgoing, bound = bound, boundPaths = boundPaths,
 			referenceOverlay = ReferenceOverlay.capture(retainedReferences, true),
@@ -10262,7 +10273,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Native import viewport reference policy is invalid")
 		end
 		local instanceCount = validatedBinaryImportInstanceCount(params)
-		assertBinaryImportCapacity(importId, totalBytes)
+		assertBinaryImportCapacity(importId)
 		local wholeServices = params.nativeReplacement ~= nil
 		if wholeServices and params.nativeHandoff ~= 1 then
 			error("Update the Renium CLI for the native invocation handoff")
@@ -10422,6 +10433,68 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return { ok = true, receivedBytes = decodedBytes }
 	end
 
+	local function takeNativeRead(transaction, createdById, engineRemovedById, engineCreatedById)
+		transaction.nativeEngineCreatedById = engineCreatedById
+		local additions = ctx.finishNativeImportObservations(
+			transaction.transactionId,
+			createdById,
+			engineRemovedById,
+			engineCreatedById
+		)
+		local byTarget = {}
+		for _, group in ipairs(transaction.nativeUndo.prepared) do
+			byTarget[group.target] = group
+		end
+		for _, instances in pairs(additions) do
+			for instance, parent in pairs(instances) do
+				local group = byTarget[parent]
+				if group ~= nil then
+					group.incoming[#group.incoming + 1] = instance
+				end
+			end
+		end
+		return additions
+	end
+
+	-- The helper in Studio reads on when the one who asked for it is gone. It
+	-- answers through the undo history, a part at a time.
+	local function endReadInStudio(recording: string)
+		local text = ""
+		repeat
+			local _, answer = pcall(
+				ChangeHistoryService.FinishRecording,
+				ChangeHistoryService,
+				`__ReniumEndRead:{recording}:{#text}`,
+				Enum.FinishRecordingOperation.Cancel
+			)
+			local part = string.match(tostring(answer), "^ReniumRead:(.*)$")
+			if part == nil then
+				error(`Studio did not say what it has read: {answer}`)
+			end
+			text ..= part
+		until part == ""
+		local created, engineRemoved, engineCreated = {}, {}, {}
+		for kind, id, class in string.gmatch(text, "(%l)(%S+) (%w*)\n") do
+			if kind == "c" then
+				created[id] = class
+			elseif kind == "r" then
+				engineRemoved[id] = true
+			else
+				engineCreated[id] = true
+			end
+		end
+		return created, engineRemoved, engineCreated
+	end
+
+	local function releaseNativeFence(session)
+		local native = session.nativeHeld
+		if native.operationFence and native.readerFinished then
+			native.operationFence = nil
+			endSessionOperation(binaryImports, native.importId, session)
+			endSessionOperation(editorTransactions, session.transactionId, session.transaction)
+		end
+	end
+
 	local function finishNativeServiceImport(session, transaction, params)
 		local native = session.nativeHeld
 		if params.nativePhase == "prepare" then
@@ -10434,11 +10507,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if transaction.nativeUndo ~= nil then
 				error("This transaction already has a prepared import")
 			end
-			-- Native insertion owns its old roots explicitly. Studio's Cancel
-			-- cannot undo engine-created services (their Parent is locked).
-			-- Keep only the subsequent protected setters in a Studio recording.
-			finishHistoryRecording(transaction.historyRecording)
-			transaction.historyRecording = nil
 			local prepared, byTarget = {}, {}
 			local paths = BridgeIdentity.newPathSnapshot()
 			local phaseStarted = os.clock()
@@ -10463,13 +10531,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				group.outgoingRootSet[instance] = true
 				group.outgoingRootPaths[instance] = { pathSegments = segments, pathOrdinals = ordinals }
 			end
-			local function resolveStagedPath(segments, ordinals)
+			local function resolveStagedPath(segments, ordinals, childIndex)
 				local bound = native.boundPaths[pathCacheKey(segments, ordinals)]
 				if bound ~= nil then return bound end
 				for _, group in ipairs(prepared) do
 					if pathKey(segments) == pathKey(group.targetPath) then return group.target end
 				end
-				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {})
+				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {}, childIndex)
 			end
 			local replacements = ReferenceOverlay.lazyReplacements(prepared, resolveStagedPath)
 			for instance in pairs(native.containers) do
@@ -10527,22 +10595,33 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			native.operationFence = true
 			beginSessionOperation(session)
 			beginSessionOperation(transaction)
+			-- Whatever Studio has read then is the push's own and goes with it.
+			transaction.endNativeRead = function()
+				if native.readerFinished then return end
+				local created, engineRemoved, engineCreated = {}, nil, nil
+				if native.invocationAuthorized then
+					created, engineRemoved, engineCreated = endReadInStudio(transaction.historyRecording)
+					-- Deferred signals tell of the last instances only then.
+					RunService.Heartbeat:Wait()
+				end
+				native.readerFinished = true
+				transaction.takeEndedRead = function()
+					takeNativeRead(transaction, created, engineRemoved, engineCreated)
+					transaction.takeEndedRead = nil
+				end
+				local taken = TransactionState.cleanupStep(transaction, "ended native read", transaction.takeEndedRead)
+				transaction.expireRequested = true
+				session.expireRequested = true
+				releaseNativeFence(session)
+				if not taken then
+					error("What Studio had read cannot be told from outside edits yet; both are kept")
+				end
+			end
 			task.delay(NATIVE_PREPARE_SECONDS, function()
 				transaction.scheduleExpiry(function()
-					if native.readerFinished or native.invocationAuthorized then return end
-					-- The invoke RPC is the only permission to run native code. At
-					-- this deadline there is proof no native write was authorized.
-					native.readerFinished = true
-					native.operationFence = nil
-					transaction.finishUninvokedNative = function()
-						ctx.finishNativeImportObservations(transaction.transactionId, {})
-						transaction.finishUninvokedNative = nil
+					if not native.invocationAuthorized then
+						transaction.endNativeRead()
 					end
-					TransactionState.cleanupStep(transaction, "uninvoked native observations", transaction.finishUninvokedNative)
-					transaction.expireRequested = true
-					session.expireRequested = true
-					endSessionOperation(binaryImports, native.importId, session)
-					endSessionOperation(editorTransactions, transaction.transactionId, transaction)
 				end)
 			end)
 			return { ok = true, nativeReaderReady = true, nativeHandoff = 1 }
@@ -10587,39 +10666,20 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			end
 			return set
 		end
-		local engineRemovedById = stringIdSet(params.nativeEngineRemoved)
-		local engineCreatedById = stringIdSet(params.nativeEngineCreated)
-		transaction.nativeEngineCreatedById = engineCreatedById
-		local additions = ctx.finishNativeImportObservations(
-			transaction.transactionId,
+		local additions = takeNativeRead(
+			transaction,
 			native.createdById,
-			engineRemovedById,
-			engineCreatedById
+			stringIdSet(params.nativeEngineRemoved),
+			stringIdSet(params.nativeEngineCreated)
 		)
 		finishPhase("observations")
 		transaction.assertOwnership()
 		native.readerFinished = true
 		local undo = transaction.nativeUndo
-		local byTarget = {}
-		for _, group in ipairs(undo.prepared) do
-			byTarget[group.target] = group
-		end
-		for _, instances in pairs(additions) do
-			for instance, parent in pairs(instances) do
-				local group = byTarget[parent]
-				if group ~= nil then
-					group.incoming[#group.incoming + 1] = instance
-				end
-			end
-		end
 		if params.nativeStatus ~= 4 or params.nativeState ~= 14 or native.receivedCreated ~= native.expectedCreated then
 			error(`Native insertion failed: {tostring(params.nativeError or params.nativeStatus)}`)
 		end
-		transaction.historyRecording = beginHistoryRecording(
-			"Sync properties from filesystem",
-			transaction.nativeHistorySuppress == true
-		)
-		finishPhase("rootsAndHistory")
+		finishPhase("roots")
 		for _, group in ipairs(undo.prepared) do
 			local byName, indices, ordered = {}, {}, {}
 			local incomingSet = {}
@@ -10737,11 +10797,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			beginSessionOperation(session)
 			beginSessionOperation(transaction)
 			local ok, response = pcall(finishNativeServiceImport, session, transaction, params)
-			if session.nativeHeld.operationFence and session.nativeHeld.readerFinished then
-				session.nativeHeld.operationFence = nil
-				endSessionOperation(binaryImports, importId, session)
-				endSessionOperation(editorTransactions, transactionId, transaction)
-			end
+			releaseNativeFence(session)
 			endSessionOperation(binaryImports, importId, session)
 			endSessionOperation(editorTransactions, transactionId, transaction)
 			if not ok then
@@ -11324,14 +11380,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 		local propertyChanges = params.propertyChanges
 		if not aborted and type(propertyChanges) == "table" then
-			if not aborted then
-				for index, change in ipairs(propertyChanges) do
-					stats.verificationRow = if verifyOnly then index else nil
-					if not runStep(applyPropertyChange, change, ctx, stats, touchedServices) then
-						break
-					end
-				end
-			end
+			runStep(TransactionState.eachResolving, propertyChanges, ctx, function(change, index)
+				stats.verificationRow = if verifyOnly then index else nil
+				runWithSessionOwnership(operationGeneration, assertReconcileActive, applyPropertyChange, change, ctx, stats, touchedServices)
+			end, function(change)
+				return not verifyOnly and change.properties ~= nil and change.properties.Name ~= nil
+			end)
 		end
 		stats.verificationRow = nil
 

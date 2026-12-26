@@ -97,6 +97,7 @@ fn twin_align(editor: &mut SettingsBytecode, studio: &mut SettingsBytecode) -> V
         Path::new("instances/Workspace.renium"),
         editor,
         studio,
+        &mut Default::default(),
         &mut conflicts,
     );
     conflicts
@@ -1016,6 +1017,13 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         changed_map_mismatch(&marker, &Map::new(), &marker, false, &part),
         None
     );
+    let files = twin_document();
+    let mut studio = files.clone();
+    studio.instances[0].attributes = marker;
+    (studio.instances[0].attributes).insert("Own".into(), json!(1));
+    let listed = instance_differences((&files, 0), (&studio, 0), &Default::default());
+    let listed = listed.iter().map(|difference| difference.field.as_str());
+    assert_eq!(listed.collect::<Vec<_>>(), ["Own"]);
 }
 
 #[test]
@@ -1366,7 +1374,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (names, value, conflicts, changes) = merge(ConflictPreference::Editor);
@@ -1386,7 +1394,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     assert_eq!(
         changes.preferred.as_deref(),
         Some(
-            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
+            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
         )
     );
     assert_eq!(names, ["Workspace"]);
@@ -1551,7 +1559,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (targets, value, conflicts) = merge(ConflictPreference::Editor);
@@ -2565,6 +2573,7 @@ fn new_duplicates_keep_persistent_identity_after_edits_and_reordering() {
         Path::new("instances/Workspace.renium"),
         &mut editor.clone(),
         &mut first_pair,
+        &mut Default::default(),
         &mut first_pair_conflicts,
     );
     let first_pair_conflicts = first_pair_conflicts.open();
@@ -2587,6 +2596,7 @@ fn new_duplicates_keep_persistent_identity_after_edits_and_reordering() {
     let merged = merge_reconciliation_settings_documents(
         Path::new("instances/Workspace.renium"),
         [&base, &editor, &studio],
+        &Default::default(),
         &mut conflicts,
         &HashSet::new(),
         &HashSet::new(),
@@ -3417,6 +3427,8 @@ mod conflict_records;
 
 mod live_store_edits;
 
+mod first_pairing_rows;
+
 #[test]
 fn a_file_identity_reused_for_another_class_is_a_new_instance_not_a_replacement() {
     let instance =
@@ -3875,6 +3887,24 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
 
+    // Where Studio only renamed it, the preference had nothing to settle.
+    let studio = scripts_snapshot(
+        &[("a", "B", "ModuleScript")],
+        &[("B.luau", "return 'base'")],
+    );
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &editor,
+        &studio,
+        ConflictPreference::Editor,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(changes.preferred, None);
+    let text = script_text(&merged, "B.luau");
+    assert_eq!(text.as_deref(), Some("return 'edit'"));
+
     // Studio can hold a copy of the script at its new name already: the text
     // goes to the script, whatever stands at the path.
     let files = scripts_snapshot(
@@ -4105,7 +4135,12 @@ fn plan_text(plan: &ReconcilePushPlan) -> String {
         ),
         plan.target_settings_ids.join(" | "),
         sorted(plan.recreated_settings_ids.iter().cloned()),
-        sorted(plan.recreated_instances.iter().map(pair)),
+        sorted(
+            (plan.recreated_instances.iter()).flat_map(|(service, ids)| {
+                ids.iter()
+                    .map(move |id| pair(&(service.clone(), id.clone())))
+            }),
+        ),
         sorted(
             plan.previous_class_names
                 .iter()
@@ -6477,6 +6512,7 @@ fn matched_new_property_conflicts_do_not_become_copies() {
     let merged = merge_reconciliation_settings_documents(
         Path::new("instances/StarterGui.renium"),
         [&base, &editor, &studio],
+        &Default::default(),
         &mut conflicts,
         &HashSet::new(),
         &HashSet::new(),
@@ -6517,6 +6553,7 @@ fn a_first_pairing_keeps_the_ids_of_references_into_other_services() {
         Path::new("instances/Workspace.renium"),
         &mut editor,
         &mut studio,
+        &mut Default::default(),
         &mut conflicts,
     );
     assert!(conflicts.open().is_empty(), "{:?}", conflicts.open());

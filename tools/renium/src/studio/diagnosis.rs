@@ -1369,14 +1369,15 @@ fn diagnose_windows(
     }
     unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
     let installed = plugin.as_ref().and_then(|(_, modified)| *modified);
-    let loads_plugin = installed.is_some_and(|at| now.saturating_sub(at) < PLUGIN_LOAD_SECONDS);
+    let is_new = installed.is_some_and(|at| now.saturating_sub(at) < PLUGIN_LOAD_SECONDS);
     let without_plugin = unconnected
         .iter()
         .filter(|process| {
             let opened = studio_log_startup(process.pid, process.started_unix)
                 .and_then(|text| opened_without_plugin_in_log(&text));
             let age = process.started_unix.map(|at| now.saturating_sub(at));
-            !loads_plugin && pending_for_the_hold_period(age, opened)
+            let loads_it = is_new && Kind::of(process.pid) == Kind::Renium;
+            !loads_it && pending_for_the_hold_period(age, opened)
         })
         .map(|process| (process.pid, process.started_unix))
         .collect::<Vec<_>>();

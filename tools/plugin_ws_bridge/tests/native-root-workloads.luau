@@ -273,6 +273,7 @@ end
 assert(not predicate({ ClassName = "MeshPart" }, "TextureContent"))
 assert(predicate({ ClassName = "SurfaceAppearance" }, "TexturePack"))
 assert(not predicate({ ClassName = "MaterialVariant" }, "TexturePack"))
+assert(predicate({ ClassName = "WeldConstraint" }, "State"))
 assert(not predicate({ ClassName = "SurfaceAppearance" }, "ColorMap"))
 assert(predicate({ ClassName = "Sky" }, "SourceAssetId"))
 assert(predicate({ ClassName = "Model" }, "SourceAssetId"))
@@ -316,6 +317,13 @@ do
 	assert(result.noops == 1 and result.nativeRootWrites == nil)
 	queue(rock, "MeshId", "rock", target, owned, result)
 	assert(#result.nativeRootWrites == 1, "The mesh of a part an import brought is still to load")
+	local weld = { ClassName = "WeldConstraint" }
+	owned.editorTransaction.createdInstances = { [weld] = "loaded" }
+	queue(weld, "State", 3, target, owned, result)
+	assert(#result.nativeRootWrites == 2, "Studio resets the State of a weld as its parts are set")
+	owned.editorTransaction.nativePropertiesAvailable = false
+	queue(weld, "State", 3, target, owned, result)
+	assert(#result.nativeRootWrites == 2 and result.protected == nil, "No approval is asked for a State")
 end
 local stats = { noops = 0, propertyUpdated = 0 }
 local change = { service = "Lighting", pathSegments = { "Lighting" }, pathOrdinals = { 1 } }
@@ -928,6 +936,7 @@ do
 		assertSessionOwnership = function(generation) assert(generation == 1) end,
 		armSessionExpiry = function() end, beginSessionOperation = function() end,
 		endSessionOperation = function() end,
+		releaseNativeFence = function() end,
 		finishNativeServiceImport = function()
 			assert(receipts == 1, "Completion must validate the receipt first")
 			finishes += 1

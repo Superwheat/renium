@@ -768,30 +768,48 @@ impl Memory {
         let held = parents.iter().map(|(at, _)| (at + self.place.children, 8));
         let vectors = self.read_each(&held.collect::<Vec<_>>())?;
         let vectors = vectors.iter().map(|at| (read_u64(at, 0).unwrap(), 24));
-        let mut pieces = Vec::new();
-        let mut counts = Vec::with_capacity(parents.len());
+        let mut spans = Vec::with_capacity(parents.len());
         for vector in self.read_each(&vectors.collect::<Vec<_>>())? {
             let [begin, end, capacity] = [0, 8, 16].map(|at| read_u64(&vector, at).unwrap());
             let size = end
                 .checked_sub(begin)
-                .filter(|size| {
-                    size.is_multiple_of(16) && *size <= 16 * 1_000_000 && end <= capacity
-                })
-                .context("Invalid or oversized reflection children vector")?
-                as usize;
-            pieces.extend(
+                .filter(|size| size.is_multiple_of(16) && end <= capacity)
+                .context("Invalid reflection children vector")? as usize;
+            spans.push((begin, size));
+        }
+        let mut pieces = (spans.iter())
+            .flat_map(|&(begin, size)| {
                 (0..size)
                     .step_by(PIECE)
-                    .map(|at| (begin + at as u64, (size - at).min(PIECE))),
-            );
-            counts.push(size / 16);
+                    .map(move |at| (begin + at as u64, (size - at).min(PIECE)))
+            })
+            .peekable();
+        let mut children = Vec::new();
+        // A vector caught while it changes can seem terabytes long, so nothing
+        // is listed or read beyond the first piece without children.
+        while pieces.peek().is_some() {
+            let mut bytes = 0;
+            let batch = std::iter::from_fn(|| {
+                pieces.next_if(|(_, length)| {
+                    bytes += length + 1;
+                    bytes <= 2 * PIECE
+                })
+            });
+            for piece in self.read_each(&batch.collect::<Vec<_>>())? {
+                for child in piece.as_chunks::<16>().0 {
+                    let child = [0, 8].map(|at| read_u64(child, at).unwrap());
+                    anyhow::ensure!(
+                        !child.contains(&0),
+                        "Studio hierarchy changed during lookup"
+                    );
+                    children.push((child[0], child[1]));
+                }
+            }
         }
-        let pieces = self.read_each(&pieces)?.concat();
-        let mut children = (pieces.as_chunks::<16>().0.iter())
-            .map(|child| (read_u64(child, 0).unwrap(), read_u64(child, 8).unwrap()));
-        Ok(counts
+        let mut children = children.into_iter();
+        Ok(spans
             .into_iter()
-            .map(|count| children.by_ref().take(count).collect())
+            .map(|(_, size)| children.by_ref().take(size / 16).collect())
             .collect())
     }
 
@@ -880,12 +898,6 @@ impl NativeProperty {
         input.bytes[24..32].copy_from_slice(&function.to_le_bytes());
         self.put_input(&input.bytes);
         Ok(())
-    }
-
-    /// Discovery, fencing and history registration spend the budget set at
-    /// preparation; the engine calls that follow get their own.
-    pub(crate) fn restart_deadline(&mut self, timeout: Duration) {
-        self.memory.deadline = Instant::now() + timeout;
     }
 
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {

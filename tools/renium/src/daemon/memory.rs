@@ -183,7 +183,7 @@ pub(crate) fn release_when_idle() {
         .map_or(IDLE_BEFORE_RELEASE, Duration::from_millis);
     if RELEASE_PENDING.load(Ordering::Relaxed) && idle_for >= idle_before_release {
         RELEASE_PENDING.store(false, Ordering::Relaxed);
-        bulk_diff::hold_trees_of(bulk_diff::IDLE_HELD_ROWS);
+        bulk_diff::rest_held_trees();
         release_now();
     }
     if PAYLOAD_CACHES_HELD.load(Ordering::Relaxed) && idle_for >= PAYLOAD_CACHE_IDLE_LIMIT {

@@ -153,6 +153,7 @@ fn one_fence_and_one_read_back_do_for_many_targets() -> Result<()> {
         native.tasks,
         [&sets[..], &reads, &[(1, 1), (1, 0)]].concat()
     );
+    assert_eq!(native.recordings, ["test-recording"; 4]);
     // The third of them is a mesh to load, as far as this plugin knows.
     let fences = fixture.fences();
     assert_eq!(fences.len(), 5);

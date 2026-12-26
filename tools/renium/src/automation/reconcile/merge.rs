@@ -1,5 +1,5 @@
 use super::file_edits::is_lost_text;
-use super::kept_scripts::with_kept_scripts;
+use super::kept_scripts::{with_kept_scripts, with_synced_scripts};
 use super::lost_files::LostFiles;
 use super::moves_across::MovedAcross;
 use super::unlike_rows::unlike_rows;
@@ -46,6 +46,11 @@ pub(crate) fn merge_snapshot_sides(
     decisions: ConflictDecisions,
     known_differences: Option<&HashSet<PathBuf>>,
 ) -> Result<(ProjectSnapshot, Vec<Conflict>, MergeChanges)> {
+    let last = with_synced_scripts(sides)?;
+    let sides = &SnapshotSides {
+        baseline: last.as_ref().or(sides.baseline),
+        ..*sides
+    };
     let merge = merge_sides_with_scripts(sides, decisions.clone(), known_differences)?;
     let (merged, _, changes) = &merge;
     let (files, studio) = (&sides.editor.entries, &sides.studio.entries);
@@ -148,6 +153,7 @@ fn merge_sides_deciding(
     }
     changes.moot_decisions = conflicts.moot();
     changes.preferred = conflicts.preferred_note();
+    changes.settled = conflicts.take_preferred();
     Ok((merged, conflicts.finish()?, changes))
 }
 
@@ -607,12 +613,26 @@ pub(crate) fn source_paths_by_settings_index(
     document: &SettingsBytecode,
     settings_path: &Path,
 ) -> Result<Vec<Option<PathBuf>>> {
-    if !document
-        .instances
-        .iter()
-        .any(|instance| is_lua_source_class(&instance.class_name))
-    {
-        return Ok(vec![None; document.instances.len()]);
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    let mut paths = vec![None; document.instances.len()];
+    let of_scripts = source_paths_of_rows(document, settings_path, &scripts)?;
+    for (row, path) in scripts.into_iter().zip(of_scripts) {
+        paths[row] = path;
+    }
+    Ok(paths)
+}
+
+/// The files of the scripts at `rows`.
+pub(super) fn source_paths_of_rows(
+    document: &SettingsBytecode,
+    settings_path: &Path,
+    rows: &[usize],
+) -> Result<Vec<Option<PathBuf>>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
     let (service_dir, project_root) = if settings_path
         .file_name()
@@ -639,7 +659,12 @@ pub(crate) fn source_paths_by_settings_index(
         .iter()
         .find(|instance| instance.parent_index.is_none())
         .context("A service settings document has no root")?;
-    let paths = build_editor_source_paths_by_index(document, &service.name, &service_dir);
+    let paths = crate::editor::paths::selected_editor_source_paths(
+        document,
+        &service.name,
+        &service_dir,
+        rows,
+    );
     let Some(root) = project_root else {
         return Ok(paths);
     };
@@ -706,7 +731,7 @@ pub(crate) fn changed_script_source_ids(
 /// path the files hold the script at, and the script in the merged store.
 fn source_merged_by_identity(
     paths: (&Path, &Path),
-    script: (&str, &SettingsBytecode),
+    script: (&str, &SettingsBytecode, &InstanceNames<'_>),
     baseline: Option<&SnapshotEntry>,
     (editor, studio): (Option<&SnapshotEntry>, Option<&SnapshotEntry>),
     conflicts: &mut ConflictLog,
@@ -728,18 +753,14 @@ fn source_merged_by_identity(
     } else if let Some(merged) = merged_source(baseline, editor, studio) {
         return Some(merged);
     } else {
-        let (id, store) = script;
-        let at = store
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == id)
-            .map_or_else(String::new, |index| settings_instance_path(store, index));
+        let (id, store, names) = script;
+        let at = names.row(store, id).map(|row| names.path(store, row));
         let mut conflict = Conflict::new(
             ConflictKind::Script,
             editor_path,
             format!("{} changed on both sides", conflict_path(editor_path)),
         )
-        .instance(id, at)
+        .instance(id, at.unwrap_or_default())
         .texts(baseline, Some(editor), Some(studio));
         match conflicts.consult(&mut conflict, None) {
             Some(ConflictSide::Editor) => editor,
@@ -964,6 +985,7 @@ pub(crate) fn settle_script_paths(
             |path| studio.entries.contains_key(path),
         );
         let mut one_sided = Vec::new();
+        let names = InstanceNames::default();
         for (id, desired) in &merged_paths {
             let (editor_path, studio_path) =
                 match (editor_by_merged_id.get(id), studio_by_merged_id.get(id)) {
@@ -998,7 +1020,7 @@ pub(crate) fn settle_script_paths(
             );
             let source = source_merged_by_identity(
                 (desired, editor_path),
-                (id, merged_store),
+                (id, merged_store, &names),
                 base,
                 sources,
                 conflicts,
@@ -1562,13 +1584,9 @@ pub(crate) fn merge_settings_entry(
     }
     let open_before = conflicts.open().len();
     let unlike = pass("store merge: instances that differ read", || {
-        if first_pairing {
-            Ok(None)
-        } else {
-            let paired = sides.paired.and_then(|changes| changes.get(path));
-            let aligned = sides.aligned.and_then(|studio| studio.entries.get(path));
-            unlike_rows([base, editor, studio], paired, aligned)
-        }
+        let paired = sides.paired.and_then(|changes| changes.get(path));
+        let aligned = sides.aligned.and_then(|studio| studio.entries.get(path));
+        unlike_rows([base, editor, studio], paired, aligned)
     })
     .with_context(|| format!("Could not merge {}", path.display()))?;
     let (rows, base_doc, mut editor_doc, mut studio_doc) = match unlike {
@@ -1598,12 +1616,19 @@ pub(crate) fn merge_settings_entry(
         remove_reconciliation_derived_properties(&mut editor_doc);
         remove_reconciliation_derived_properties(&mut studio_doc);
     });
+    let mut names = (rows.as_ref()).map_or_else(Default::default, |rows| rows.names());
     let editor_script_paths;
     let mut taken_from_files = false;
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
         super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
-        let alignment = align_first_pairing(path, &mut editor_doc, &mut studio_doc, conflicts);
+        let alignment = align_first_pairing(
+            path,
+            &mut editor_doc,
+            &mut studio_doc,
+            &mut names,
+            conflicts,
+        );
         editor_script_paths = script_paths_of(&editor_doc, path)?;
         crate::settings::equivalence::inherit_workspace_viewport_reference(
             &mut editor_doc,
@@ -1622,6 +1647,7 @@ pub(crate) fn merge_settings_entry(
             let merged = merge_reconciliation_settings_documents(
                 path,
                 [&empty, &editor_doc, &studio_doc],
+                &names,
                 conflicts,
                 &no_source_changes,
                 &no_source_changes,
@@ -1690,6 +1716,7 @@ pub(crate) fn merge_settings_entry(
                 Some(&base_doc),
                 &mut editor_doc,
                 &mut studio_doc,
+                &names,
                 conflicts,
             );
         });
@@ -1774,6 +1801,7 @@ pub(crate) fn merge_settings_entry(
                 merge_reconciliation_settings_documents(
                     path,
                     [&base_doc, &editor_doc, &studio_doc],
+                    &names,
                     conflicts,
                     &editor_source_changes,
                     &studio_source_changes,
@@ -1903,21 +1931,25 @@ fn collect_referenced_ids(value: &Value, wanted: &HashSet<&str>, output: &mut Ha
 pub(crate) fn merge_reconciliation_settings_documents(
     store: &Path,
     documents: [&SettingsBytecode; 3],
+    names: &[InstanceNames<'_>; 3],
     conflicts: &mut ConflictLog,
     editor_source_changes: &HashSet<String>,
     studio_source_changes: &HashSet<String>,
 ) -> SettingsBytecode {
     let [base, editor, studio] = documents;
     let aligned_additions = aligned_additions(editor, studio);
+    let mut resolver = StoreResolver {
+        store,
+        documents,
+        names,
+        log: conflicts,
+    };
     let (merged, open) = merge_aligned_settings_documents(
         base,
         studio,
         editor,
-        &mut StoreResolver {
-            store,
-            documents,
-            log: conflicts,
-        },
+        &mut resolver,
+        [&names[2], &names[1], &names[0]],
         (studio_source_changes, editor_source_changes),
         &aligned_additions,
     );
@@ -1925,7 +1957,8 @@ pub(crate) fn merge_reconciliation_settings_documents(
     // conflict, which is open on its own.
     for conflict in open {
         if !conflict.part_of_removal {
-            conflicts.record(store_conflict(store, &conflict));
+            let conflict = resolver.conflict(&conflict);
+            resolver.log.record(conflict);
         }
     }
     merged
@@ -1971,10 +2004,23 @@ fn aligned_additions(editor: &SettingsBytecode, studio: &SettingsBytecode) -> Ha
 struct StoreResolver<'a> {
     store: &'a Path,
     documents: [&'a SettingsBytecode; 3],
+    names: &'a [InstanceNames<'a>; 3],
     log: &'a mut ConflictLog,
 }
 
 impl StoreResolver<'_> {
+    fn conflict(&self, conflict: &VcMergeConflict) -> Conflict {
+        let [in_studio, in_files] = [(0, 2), (1, 1)].map(|(side, at)| {
+            conflict.rows[side].map(|row| self.names[at].path(self.documents[at], row))
+        });
+        store_conflict(
+            self.store,
+            conflict,
+            in_files.as_deref(),
+            in_studio.as_deref(),
+        )
+    }
+
     /// Whether the conflict is over what Studio itself keeps in a
     /// HumanoidDescription for its values. It goes with a description that
     /// the files removed and Studio left as it was.
@@ -2009,14 +2055,14 @@ impl VcResolve for StoreResolver<'_> {
         if self.goes_with_its_description(conflict) {
             return Some(false);
         }
-        let mut record = store_conflict(self.store, conflict);
+        let mut record = self.conflict(conflict);
         self.log
             .consult(&mut record, conflict.follows.map(studio_when))
             .map(|side| side == ConflictSide::Studio)
     }
 
     fn restored(&mut self, settings_id: &str, by: &VcMergeConflict) {
-        let mut record = store_conflict(self.store, by);
+        let mut record = self.conflict(by);
         self.log
             .restored(&conflict_path(self.store), settings_id, &mut record);
     }
@@ -2042,8 +2088,14 @@ fn studio_when(ours: bool) -> ConflictSide {
 
 /// A store merge's conflict as a record, its sides named: the merge's ours
 /// is Studio and its theirs the files.
-pub(crate) fn store_conflict(store: &Path, conflict: &VcMergeConflict) -> Conflict {
-    let at = &conflict.instance_path;
+fn store_conflict(
+    store: &Path,
+    conflict: &VcMergeConflict,
+    in_files: Option<&str>,
+    in_studio: Option<&str>,
+) -> Conflict {
+    let place = in_files.or(in_studio).unwrap_or_default();
+    let at = place_on_both(place, in_studio);
     let field = conflict.field.as_deref().unwrap_or_default();
     let values = conflict.values.as_ref();
     let base = values.and_then(|values| values.base.as_ref());
@@ -2148,7 +2200,7 @@ pub(crate) fn store_conflict(store: &Path, conflict: &VcMergeConflict) -> Confli
         ),
     };
     let mut record = Conflict::new(kind, store, detail)
-        .instance(&conflict.settings_id, at.clone())
+        .instance(&conflict.settings_id, place.to_string())
         .discriminated(discriminator);
     if let Some(field) = &conflict.field {
         record = record.field(field);

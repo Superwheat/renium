@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message as WsMessage, WebSocket};
+use tungstenite::client::uri_mode;
+use tungstenite::handshake::HandshakeError;
+use tungstenite::http::Uri;
+use tungstenite::stream::{MaybeTlsStream, Mode};
+use tungstenite::{Message as WsMessage, WebSocket, client_tls};
 use yrs::sync::{Awareness, Message, MessageReader, SyncMessage};
 use yrs::updates::decoder::{Decode, DecoderV1};
 use yrs::updates::encoder::{Encode, Encoder, EncoderV1};
@@ -17,9 +20,11 @@ use yrs::{Origin, ReadTxn, Subscription, Transact, Update};
 use super::document;
 use crate::app::output::log_global;
 use crate::system::LockRecover;
+use crate::system::net::SharedTcpStream;
 
 const READ_SLICE: Duration = Duration::from_millis(40);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_REDIRECTS: usize = 3;
 
 pub(crate) struct Room {
     awareness: Arc<Mutex<Awareness>>,
@@ -326,7 +331,8 @@ pub(crate) fn listen(room: Arc<Room>, token: String) -> Result<Listener> {
 
 #[allow(clippy::result_large_err)]
 fn accept_peer(room: &Arc<Room>, stream: TcpStream, token: &str) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let stream = SharedTcpStream::from(stream);
+    stream.set_read_timeout(Some(Duration::from_secs(10)));
     let expected = token.to_string();
     let socket = tungstenite::accept_hdr(
         stream,
@@ -347,7 +353,7 @@ fn accept_peer(room: &Arc<Room>, stream: TcpStream, token: &str) -> Result<()> {
         },
     )
     .map_err(|error| anyhow::anyhow!("Collaboration handshake failed: {error}"))?;
-    socket.get_ref().set_read_timeout(Some(READ_SLICE))?;
+    socket.get_ref().set_read_timeout(Some(READ_SLICE));
     room.serve_socket(socket, Link::Local)
 }
 
@@ -382,7 +388,7 @@ pub(crate) fn connect_upstream(
         .spawn(move || {
             let mut delay = Duration::from_millis(500);
             while !room.stopping() {
-                match open_upstream(&url) {
+                match open_upstream(&url).with_context(|| format!("Could not reach {url}")) {
                     Ok(socket) => {
                         status.connected.store(true, Ordering::Release);
                         *status.error.lock_recover() = None;
@@ -408,18 +414,33 @@ pub(crate) fn connect_upstream(
     Ok(())
 }
 
-fn open_upstream(url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
-    let (socket, _) =
-        tungstenite::connect(url).with_context(|| format!("Could not reach {url}"))?;
-    let stream = match socket.get_ref() {
-        MaybeTlsStream::Plain(stream) => Some(stream),
-        MaybeTlsStream::Rustls(stream) => Some(stream.get_ref()),
-        _ => None,
-    };
-    if let Some(stream) = stream {
-        stream.set_read_timeout(Some(READ_SLICE))?;
+fn open_upstream(url: &str) -> Result<WebSocket<MaybeTlsStream<SharedTcpStream>>> {
+    let mut target = url.parse::<Uri>()?;
+    for _ in 0..=MAX_REDIRECTS {
+        let default_port = match uri_mode(&target)? {
+            Mode::Plain => 80,
+            Mode::Tls => 443,
+        };
+        let host = target.host().context("The address names no computer")?;
+        let address = format!("{host}:{}", target.port_u16().unwrap_or(default_port));
+        let stream = TcpStream::connect(address)?;
+        stream.set_nodelay(true)?;
+        let stream = SharedTcpStream::from(stream);
+        match client_tls(target.clone(), stream.clone()) {
+            Ok((socket, _)) => {
+                stream.set_read_timeout(Some(READ_SLICE));
+                return Ok(socket);
+            }
+            Err(HandshakeError::Failure(tungstenite::Error::Http(response)))
+                if response.status().is_redirection()
+                    && let Some(location) = response.headers().get("Location").cloned() =>
+            {
+                target = location.to_str()?.parse()?;
+            }
+            Err(error) => bail!("{error}"),
+        }
     }
-    Ok(socket)
+    bail!("It redirects without end")
 }
 
 pub(crate) fn document_is_empty(awareness: &Arc<Mutex<Awareness>>) -> bool {

@@ -209,12 +209,13 @@ impl<E: Copy> Targets<E> {
     }
 
     /// What the helper is asked: the targets of `fields` with all above them,
-    /// the binding of each, and the texts. `words` gives an instance and its
-    /// owner.
+    /// the binding of each, the recording they belong to, and the texts. `words`
+    /// gives an instance and its owner.
     pub(super) fn request(
         &self,
         fields: &[NativeField<'_>],
         field_bindings: &[Binding],
+        recording: Option<&str>,
         words: impl Fn(E) -> [u64; 2],
     ) -> Result<Vec<u8>> {
         let mut nodes = Vec::<[u64; 3]>::new();
@@ -249,12 +250,14 @@ impl<E: Copy> Targets<E> {
             ]);
         }
         let mut request = Vec::new();
-        for count in [nodes.len(), bindings.len(), rows.len(), 0] {
+        let recording = recording.unwrap_or_default();
+        for count in [nodes.len(), bindings.len(), rows.len(), recording.len()] {
             request.extend_from_slice(&(count as u32).to_le_bytes());
         }
         let words = nodes.iter().flatten().chain(bindings.iter().flatten());
         request.extend(words.flat_map(|word| word.to_le_bytes()));
         request.extend(rows.iter().flatten().flat_map(|word| word.to_le_bytes()));
+        request.extend(recording.bytes());
         let texts = fields.iter().filter_map(|field| field.text);
         request.extend(texts.flat_map(str::bytes));
         Ok(request)
@@ -299,7 +302,7 @@ pub(crate) fn run_native_fields(
     let mut values = Vec::with_capacity(fields.len());
     while let Some(rest) = fields.get(values.len()..).filter(|rest| !rest.is_empty()) {
         let next = &rest[..rest.len().min(NATIVE_FIELDS_PER_TASK)];
-        values.extend(batch.run_fields(next, timeout)?);
+        values.extend(batch.run_fields(next, None, timeout)?);
     }
     Ok(values)
 }
@@ -419,9 +422,10 @@ mod tests {
         };
         let fields = [field(1, Some("77")), field(0, None), field(1, Some(""))];
         let bindings = [[1; 7], [2; 7], [1; 7]];
-        let request = targets.request(&fields, &bindings, |entry| [entry, entry + 1])?;
+        let request =
+            targets.request(&fields, &bindings, Some("push"), |entry| [entry, entry + 1])?;
         let (words, rest) = request.split_at(16);
-        assert_eq!(words, [3u32, 2, 3, 0].map(u32::to_le_bytes).concat());
+        assert_eq!(words, [3u32, 2, 3, 4].map(u32::to_le_bytes).concat());
         let (words, rest) = rest.split_at((3 * 3 + 2 * 7) * 8);
         let nodes = [[10u64, 11, 0], [30, 31, 1], [20, 21, 1]].concat();
         let expected = [nodes, vec![1; 7], vec![2; 7]].concat();
@@ -431,10 +435,10 @@ mod tests {
         let expected = [[1u32, 0, 1, 2], [2, 1, 0, 0], [1, 0, 1, 0]].concat();
         let expected = expected.iter().flat_map(|word| word.to_le_bytes());
         assert_eq!(words, expected.collect::<Vec<_>>());
-        assert_eq!(texts, b"77");
+        assert_eq!(texts, b"push77");
         assert!(
             targets
-                .request(&[field(3, None)], &bindings, |entry| [entry; 2])
+                .request(&[field(3, None)], &bindings, None, |entry| [entry; 2])
                 .is_err()
         );
         Ok(())
