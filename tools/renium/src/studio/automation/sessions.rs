@@ -14,6 +14,7 @@ use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
 use crate::studio::bridge::{BridgeServer, BridgeTarget, request_edit_runtime};
 use crate::studio::diagnosis::a_kick_ended_the_test;
+use crate::studio::headless;
 use crate::system::LockRecover;
 
 /// What a session that ended with its Studio is said to have done.
@@ -143,6 +144,10 @@ impl Session {
     /// How a session no command ended did, by the `status` of its Edit window.
     fn how_it_ended_itself(&self, status: &Value) -> String {
         let began = self.began.told();
+        let engine = headless::of(self.studio);
+        if let Some(why) = engine.and_then(|engine| engine.why_test_ended()) {
+            return format!("The Play started {began} is over: {why}");
+        }
         if a_kick_ended_the_test(self.studio, SystemTime::now() - self.began.at.elapsed()) {
             return format!(
                 "Studio itself ended the Play started {began} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play"
