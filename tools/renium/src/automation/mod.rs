@@ -587,6 +587,12 @@ impl State {
         !met.contains(runtime_id) && met.insert(runtime_id.to_string())
     }
 
+    /// Whether nothing told yet what the place of this Studio lost.
+    pub(crate) fn first_told_lost(&self, context: &BoundContext) -> bool {
+        let studio = context.runtime_id.as_deref().unwrap_or_default();
+        self.first_request_to(&format!("{studio} lost"))
+    }
+
     pub fn insert_context(&self, mut context: BoundContext) -> BoundContext {
         let mut contexts = self.contexts.lock_recover();
         if let Some((id, existing)) = contexts
