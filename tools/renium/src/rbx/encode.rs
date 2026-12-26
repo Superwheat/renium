@@ -3785,9 +3785,13 @@ fn json_to_rbx_udim2(value: &Value) -> Option<RbxUDim2> {
 }
 
 /// `#rrggbb` or `#rgb`, or `[r, g, b]` as 0-1 floats, or as 0-255 bytes when any channel
-/// is above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color.
+/// is above 1, so `[255, 170, 0]` and `[1, 0.667, 0]` name the same color, as
+/// does `rgb(255, 170, 0)`.
 pub(crate) fn json_to_rbx_color3(value: &Value) -> Option<RbxColor3> {
     let value = json_wrapped_value(value, "Color3");
+    let css = |text: &str| Some(text.strip_prefix("rgb(")?.strip_suffix(')')?.into());
+    let channels: Option<Value> = value.as_str().and_then(css);
+    let value = channels.as_ref().unwrap_or(value);
     if let Some(digits) = value.as_str().and_then(|text| text.strip_prefix('#')) {
         let color = u32::from_str_radix(digits, 16).ok()?;
         let [r, g, b] = match digits.len() {

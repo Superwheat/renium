@@ -41,7 +41,7 @@ Without a window:
 
 ## An agent in a container or on another computer
 
-Renium drives Studio only from the computer and the account Studio runs in. Let the agent start its MCP server there over SSH, with a key that asks nothing. Commands, `stdin` and pictures come through as usual:
+Renium drives Studio only from the computer and the account Studio runs in. Let the agent start its MCP server there over SSH, with a key that asks nothing. Commands and pictures come through as usual:
 
 ```json
 {"mcpServers": {"renium": {"command": "ssh", "args": ["-T", "USER@HOST", "cd /path/to/game && ~/.local/share/renium/renium mcp"]}}}

@@ -7922,17 +7922,23 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			absentRoots[index] = absent
 			local parent = matchedSettingsInstance(above.service, above.settingsId, ctx)
 				or resolvePathSegments(above.pathSegments, nil, above.pathOrdinals)
-			local behind, standing = above.behind or {}, {}
-			for _, child in ipairs(if parent ~= nil and next(behind) ~= nil then parent:GetChildren() else {}) do
-				standing[child.Name] = (standing[child.Name] or 0) + 1
-			end
+			local behind, standing, looked = above.behind or {}, nil, 0
 			for name, ids in pairs(if parent ~= nil then above.roots else {}) do
 				if type(name) ~= "string" or type(ids) ~= "table" then
 					error("Invalid native root name")
 				end
+				-- A look for one name may pass every child, so many names are
+				-- looked up among all.
+				looked += 1
+				if standing == nil and (looked > 16 or next(behind) ~= nil) then
+					standing = {}
+					for _, child in ipairs(parent:GetChildren()) do
+						standing[child.Name] = (standing[child.Name] or 0) + 1
+					end
+				end
 				roots[#roots + 1] = {
 					name = name, ids = ids, parent = parent, absent = absent,
-					present = if behind[name] ~= nil then standing[name] ~= behind[name] else parent:FindFirstChild(name) ~= nil,
+					present = if standing ~= nil then standing[name] ~= behind[name] else parent:FindFirstChild(name) ~= nil,
 				}
 			end
 		end

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, anyhow};
-use notify::event::{AccessKind, AccessMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::system::LockRecover;
 
 pub(crate) struct FileWatcher {
     watcher: RecommendedWatcher,
@@ -18,8 +20,23 @@ pub(crate) struct FileWatcher {
 struct Lost {
     events: AtomicBool,
     /// Linux watches every folder by itself, and one it did not tell of or
-    /// had no watch left for is not watched.
+    /// had no watch left for is not watched. A watch ends where it failed and
+    /// with the folder it was begun for.
     folders: AtomicBool,
+    inputs: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl Lost {
+    /// Whether another folder stands, or none, where one of the inputs did.
+    fn takes_an_input(&self, event: &Event) -> bool {
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && {
+            let inputs = self.inputs.lock_recover();
+            (event.paths.iter()).any(|path| inputs.iter().any(|input| input.starts_with(path)))
+        }
+    }
 }
 
 /// Linux tells of every file opened for reading too: passed on, each look at a
@@ -34,8 +51,8 @@ fn pass_on(
         {
             return;
         }
-        Ok(event) => event.need_rescan(),
-        Err(error) => matches!(error.kind, ErrorKind::MaxFilesWatch),
+        Ok(event) => event.need_rescan() || lost.takes_an_input(event),
+        Err(_) => true,
     };
     if folders {
         lost.folders.store(true, Ordering::Release);
@@ -119,30 +136,18 @@ impl FileWatcher {
         outcome.map_err(watch_error)
     }
 
-    /// Watches the folders again that the system told nothing of.
-    pub(crate) fn renew(&mut self) -> Result<()> {
-        if !self.lost.folders.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let roots = (self.roots.iter())
-            .filter(|(_, recursive)| **recursive)
-            .map(|(root, _)| root.clone())
-            .collect::<Vec<_>>();
-        let renewed = roots.iter().try_for_each(|root| self.cover(root));
-        if renewed.is_err() {
-            self.lost.folders.store(true, Ordering::Release);
-        }
-        renewed
-    }
-
+    /// Watches these inputs and no other, anew where the system told nothing of
+    /// some folders or no longer tells of them. Windows goes on with a folder
+    /// that was moved away, and only the one above it tells of that.
     pub(crate) fn set_inputs(
         &mut self,
         files: &BTreeSet<PathBuf>,
         directories: &BTreeSet<PathBuf>,
     ) -> Result<()> {
+        self.lost.inputs.lock_recover().clone_from(directories);
+        let above = directories.iter().filter(|_| cfg!(windows));
         let mut roots = BTreeMap::new();
-        for (input, recursive) in files
-            .iter()
+        for (input, recursive) in (files.iter().chain(above))
             .map(|path| (path.parent().unwrap_or(path.as_path()), false))
             .chain(directories.iter().map(|path| (path.as_path(), true)))
         {
@@ -179,8 +184,9 @@ impl FileWatcher {
                 let _ = self.watcher.unwatch(root);
             }
         }
+        let renewed = self.lost.folders.swap(false, Ordering::AcqRel);
         self.roots
-            .retain(|root, recursive| roots.get(root) == Some(recursive));
+            .retain(|root, recursive| !renewed && roots.get(root) == Some(recursive));
         for (root, recursive) in &roots {
             if self.roots.get(root) == Some(recursive) {
                 continue;
@@ -208,7 +214,7 @@ impl FileWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{Flag, ModifyKind};
+    use notify::event::Flag;
     use std::time::Duration;
 
     /// A pull that just ended still removes the copy it staged.
@@ -238,8 +244,30 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_the_system_ended_begins_again() {
+        let root = crate::tests::support::temp_dir("watch-ended");
+        let folder = root.join("src");
+        std::fs::create_dir(&folder).unwrap();
+        let mut watcher = FileWatcher::new(64).unwrap();
+        let inputs = (BTreeSet::new(), BTreeSet::from([folder.clone()]));
+        watcher.set_inputs(&inputs.0, &inputs.1).unwrap();
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let failed = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        watcher.watcher.unwatch(&folder).unwrap();
+        pass_on(Err(notify::Error::io(failed)), &sender, &watcher.lost);
+        watcher.set_inputs(&inputs.0, &inputs.1).unwrap();
+        while watcher.receiver().try_recv().is_ok() {}
+        std::fs::write(folder.join("a.luau"), "return 1").unwrap();
+        let told = watcher.receiver().recv_timeout(Duration::from_secs(10));
+        told.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reading_a_watched_file_wakes_nobody() {
-        let folder = crate::tests::support::temp_dir("watch-reads");
+        let root = crate::tests::support::temp_dir("watch-reads");
+        let folder = root.join("src");
+        std::fs::create_dir(&folder).unwrap();
         let file = folder.join("a.luau");
         std::fs::write(&file, "return 1").unwrap();
         let mut watcher = FileWatcher::new(64).unwrap();
@@ -260,7 +288,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
-        std::fs::remove_dir_all(folder).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

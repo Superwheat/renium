@@ -67,6 +67,7 @@ use crate::system::files::{exact_path_key, is_gone, path_key, read_file_if_prese
 
 mod keyframes;
 mod limbs;
+mod tree;
 
 const CLASS_NAME: &str = "ClassName";
 
@@ -74,7 +75,7 @@ const CLASS_NAME: &str = "ClassName";
 const MAX_SERVICE_NAME_LEN: usize = 100;
 
 /// An add op of a `ba --batch` request; an op without `op` adds.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchAddItem {
     parent: String,
@@ -99,6 +100,9 @@ pub(crate) struct BatchAddItem {
     tags: Option<Value>,
     #[serde(default)]
     upsert: bool,
+    /// Which of those with its name in its parent an upsert means.
+    #[serde(skip)]
+    number: Option<usize>,
     /// The poses of a KeyframeSequence: by time, then by joint.
     #[serde(default)]
     keyframes: BTreeMap<String, Map<String, Value>>,
@@ -108,10 +112,12 @@ pub(crate) struct BatchAddItem {
     rig: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchSetOp {
     path: String,
+    #[serde(skip)]
+    reference: Option<String>,
     #[serde(default)]
     service: Option<String>,
     #[serde(default, alias = "className", alias = "class_name")]
@@ -334,6 +340,7 @@ impl BatchOp {
     fn reference(&self) -> Option<&str> {
         match self {
             Self::Add(item) => item.reference.as_deref(),
+            Self::Set(op) => op.reference.as_deref(),
             Self::Clone(op) => op.reference.as_deref(),
             Self::Refused(_, reference) => reference.as_deref(),
             _ => None,
@@ -342,6 +349,10 @@ impl BatchOp {
 
     /// The op at `position` as a refusal names it.
     fn label(&self, position: usize) -> String {
+        let line = self.reference().and_then(|at| at.strip_prefix(tree::LINE));
+        if let Some(line) = line {
+            return format!("Line {line}");
+        }
         let kind = match self {
             // `rbx mv` names what it moves in its own words.
             Self::Move(op) if op.into.is_some() => return String::new(),
@@ -619,7 +630,11 @@ pub(crate) fn parse_batch_ops(raw: &str) -> Result<Vec<BatchOp>> {
     let items = match raw.trim_start().chars().next() {
         Some('{') => serde_json::from_str::<BatchRequest>(raw).map(|request| request.ops),
         Some('[') => serde_json::from_str::<Vec<Value>>(raw),
-        _ => bail!("Batch input is [OP, ...] or {{\"ops\":[OP, ...]}}"),
+        _ => {
+            let ops = tree::ops(raw);
+            anyhow::ensure!(!ops.is_empty(), "Batch input changes nothing");
+            return Ok(ops);
+        }
     }
     .context("Invalid batch input, which is [OP, ...] or {\"ops\":[OP, ...]}")?;
     if items.is_empty() {
@@ -679,6 +694,7 @@ pub(crate) fn apply_store_batch(
             services: HashMap::new(),
             whole_project: false,
             refs: HashMap::new(),
+            lines: HashSet::new(),
             receipts: Vec::new(),
             labels: Vec::new(),
             refusals: Refusals::default(),
@@ -943,6 +959,8 @@ struct BatchState<'a> {
     /// The instances of the ops by their `ref`; None for an op that is
     /// refused, so the ops that build on it are left out.
     refs: HashMap<String, Option<Place>>,
+    /// Those that the lines of a tree made or found: each line means its own.
+    lines: HashSet<Place>,
     receipts: Vec<Receipt>,
     /// The ops so far as a refusal names them, the running one last.
     labels: Vec<String>,
@@ -1058,7 +1076,12 @@ impl BatchState<'_> {
             bail!("source is only accepted for Script, LocalScript and ModuleScript");
         }
         if item.upsert
-            && let Some(row) = self.stores[store].child(parent, &item.name, &item.class)
+            && let Some(row) = (self.stores[store]).free_child(
+                parent,
+                (&item.name, item.number),
+                &item.class,
+                |row| self.lines.contains(&(store, row)),
+            )
         {
             let op = "upsert";
             if self.stores[store].document.instances[row].class_name != item.class {
@@ -1570,8 +1593,12 @@ impl BatchState<'_> {
 
     fn record(&mut self, reference: Option<String>, mut receipt: Receipt) {
         if let Some(reference) = reference {
-            let named = json!(reference);
-            receipt.fields.insert("ref".to_string(), named);
+            if reference.starts_with(tree::LINE) {
+                self.lines.insert(receipt.at);
+            } else {
+                let named = json!(reference);
+                receipt.fields.insert("ref".to_string(), named);
+            }
             self.refs.insert(reference, Some(receipt.at));
         }
         self.receipts.push(receipt);
@@ -2226,7 +2253,7 @@ impl BatchState<'_> {
             "stores": touched,
             "changedPaths": changed_paths,
         });
-        if receipts.len() < self.receipts.len() {
+        if receipts.len() < self.receipts.len() || receipts.len() > LISTED {
             result["applied"] = json!(self.receipts.len());
         }
         if receipts.len() > LISTED {
@@ -2552,9 +2579,20 @@ impl StoreState {
             .with_context(|| format!("The {} store has no root", self.service))
     }
 
-    /// The child `name` that stands below `parent`: of this class, or the only
-    /// one, where it is of the same kind and so takes the class.
     fn child(&mut self, parent: usize, name: &str, class_name: &str) -> Option<usize> {
+        self.free_child(parent, (name, None), class_name, |_| false)
+    }
+
+    /// The child `name` that stands below `parent` and is not `taken`: that of
+    /// the number, of this class, or the only one, where it is of the same kind
+    /// and so takes the class.
+    fn free_child(
+        &mut self,
+        parent: usize,
+        (name, number): (&str, Option<usize>),
+        class_name: &str,
+        taken: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let mut named = (self.index).named(&self.document, (Some(parent), name), None, false);
         let at = |row: usize| &self.document.instances[row];
         named.retain(|row| {
@@ -2562,6 +2600,10 @@ impl StoreState {
                 && at(*row).parent_index == Some(parent)
                 && !self.index.is_removed(*row)
         });
+        if let Some(number) = number {
+            named = named.into_iter().skip(number - 1).take(1).collect();
+        }
+        named.retain(|row| !taken(*row));
         let same = (named.iter()).find(|row| at(**row).class_name == class_name);
         same.copied().or_else(|| match named[..] {
             [row] if becomes(&at(row).class_name, class_name) => Some(row),
@@ -3545,6 +3587,98 @@ mod tests {
         })
         .unwrap();
         assert_eq!(allowed.0["property"], "CharacterAutoLoads");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_batch_reads_the_tree_that_a_read_prints() {
+        let root = scratch("renium-ba-tree-");
+        let build = "\
+Workspace.Map
+ Ladder Model PrimaryPart=Base #Climb
+  Base Part Size=4, 1, 4 Position=0,5,0 Material=Neon Anchored=true @Price=250
+   Weld Weld Part0=Base Part1=\"Top Step\"
+  Rung Part Position.Y=1
+  Rung Part Position.Y=2
+  \"Top Step\" Part Color=rgb(255, 136, 0)
+
+-- the sign
+StarterGui.Shop ScreenGui ResetOnSpawn=false
+\tWindow Frame Size=UDim2.fromScale(0.5, 0.4) AnchorPoint=.5,.5
+\t\tTitle TextLabel Text=\"5 = \\\"five\\\"\\nnow\" TextSize=20
+\t\tBuy TextButton Text=Buy now @Info='a b=c'
+";
+        run(&root, build).unwrap();
+        let edit = "\
+Workspace.Map.Ladder
+ Rung[2] Position.Y+=3
+ Rung Part Transparency=0.5
+ Base Transparency=1
+Workspace.Map.Ladder.Top Step Transparency=.25
+StarterGui.Shop.Window.Title Text='Not now'
+";
+        for _ in 0..2 {
+            run(
+                &root,
+                build.replace("Position.Y=2", "Position.Y=7").as_str(),
+            )
+            .unwrap();
+        }
+        run(&root, edit).unwrap();
+        let store = |service: &str| {
+            let file = root.join(format!("instances/{service}.renium"));
+            SettingsBytecode::read_file(&file).unwrap()
+        };
+        let shown = |document: &SettingsBytecode| {
+            let instances = document.instances.iter().skip(1);
+            let shown = instances.map(|instance| {
+                let mut properties = instance.properties.clone();
+                for value in properties.values_mut() {
+                    if let Some(row) = value["instanceIndex"].as_u64() {
+                        *value = json!(document.instances[row as usize - 1].name);
+                    }
+                }
+                let fields = crate::bytecode::value_text::field_texts(
+                    Some(&Value::Object(properties)),
+                    Some(&Value::Object(instance.attributes.clone())),
+                    crate::bytecode::value_text::Place::Row,
+                );
+                let parent = &document.instances[instance.parent_index.unwrap()].name;
+                let (name, class) = (&instance.name, &instance.class_name);
+                format!("{parent}.{name} {class} {}", fields.join(" "))
+            });
+            shown.collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(
+            shown(&store("Workspace")),
+            "\
+Workspace.Map Folder 
+Map.Ladder Model PrimaryPart=Base #Climb
+Ladder.Base Part Anchored=true CFrame=0,5,0;0,0,0 Material=Neon Size=4,1,4 Transparency=1 @Price=250
+Base.Weld Weld C0=0,-5,0;0,0,0 Part0=Base Part1=\"Top Step\"
+Ladder.Rung Part CFrame=0,1,0;0,0,0 Transparency=.5
+Ladder.Rung Part CFrame=0,10,0;0,0,0
+Ladder.Top Step Part Color=#ff8800 Transparency=.25"
+        );
+        assert_eq!(
+            shown(&store("StarterGui")),
+            "\
+StarterGui.Shop ScreenGui ResetOnSpawn=false
+Shop.Window Frame AnchorPoint=.5,.5 Size={.5,0},{.4,0}
+Window.Title TextLabel Text=\"Not now\" TextSize=20
+Window.Buy TextButton Text=\"Buy now\" @Info=\"a b=c\""
+        );
+        let refused = run(
+            &root,
+            "Workspace.Map\n Pad Prt\n  Lamp PointLight\n Pole Part Hight=3\n Color=#ff0000",
+        );
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "\
+Line 2: Prt is no class; put a name with spaces in quotes
+Line 4: Property \"Hight\" does not exist on Part; an attribute is written @Hight
+Line 5: a line starts with the name of an instance"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

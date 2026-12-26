@@ -95,7 +95,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 - `se` replaces, checks the syntax and pushes in one call. Each OLD must occur exactly once (`--all`: at least once); an empty NEW deletes it. Nothing is written unless every pair fits and every file parses. `--no-push` only writes the files.
 - FILE may be a folder or a pattern (`src/**/*Service.luau`). With `-E`, `$1` in NEW is the first group.
 - `not pushed: Live Sync delivers it` needs no push. `not pushed: the place is not open in Studio` means only the files changed.
-- `se --new` takes the source from a file or stdin. The file name gives the class: `.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript. In Windows PowerShell name a file, because its pipe breaks letters outside ASCII.
+- `se --new` takes the source from a file or from below the command (`--new <<'EOF'`). The file name gives the class: `.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript. In Windows PowerShell name a file, because its pipe breaks letters outside ASCII.
 - `se --to` takes along what only that code uses, and FILE keeps aliases for what others still call.
 - `se --modernize src` replaces old Roblox names where the new one certainly does the same and lists the rest as `oldApi`: change those with `se` and run it again.
 - `se --strict src` begins every script that has no type error with `--!strict`.
@@ -166,7 +166,28 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 ## Many edits in one batch
 
-`rbx ba --batch - --push` reads the edits from stdin; a file name in place of `-` works too.
+What `tr` and `ui` print is also how to write it:
+
+```bash
+rbx ba - --push <<'EOF'
+Workspace.Props
+ Lamp Model PrimaryPart=Pole #Night
+  Pole Part Size=1,9,1 Position=0,4.5,0 Anchored=true Material=Metal @Watts=60
+   Light PointLight Range=20
+  "Old Sign" Transparency=0.5
+StarterGui.Shop.Window
+ Title TextLabel Text=Buy now Size={1,0},{0,50}
+Workspace.Door Anchored=true Position.Y+=2
+EOF
+```
+
+- A line without indent is a path. Alone it says where the lines below it go, with values it changes the instance, with a class it makes one.
+- Each line below holds a name, a class and values, and stands in the instance above it. With a class it makes the instance, or changes the child of that name and class. Without one it changes a child that exists.
+- A name with spaces stands in quotes, and so does a value that holds ` Name=`. `@Price=250` is an attribute, `#Night` a tag. Values are those of `bs -p`.
+- Siblings of one name are separate instances, in their order; `Rung[2]` is the second of those that exist.
+- An error names the line. Either all is written or nothing.
+
+Copies, renames, moves, removals, sources and animations in the same batch take JSON:
 
 ```json
 {"ops":[
@@ -178,7 +199,7 @@ rbx bs Workspace Map.Props --ground --push           # set down what floats
 
 | `op` | Fields |
 |---|---|
-| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert` updates a child of that name and class; a part or UI element of another class, or a folder that stands for a Model or a screen, becomes the new class |
+| `add` (the default), `upsert` | `parent`, `name`, `class`; optional `ref`, `props`, `attrs`, `tags`, `source` or `sourceFile`. `upsert`, which a line of a tree is, updates a child of that name and class; a part or UI element of another class, or a folder that stands for a Model or a screen, becomes the new class |
 | `set` | `path`, then `props`, `attrs`, `tags`, `source`, `sourceFile` or `class` |
 | `clone` | `path`, `name`; optional `parent`, `ref`, `props`, `attrs`, `tags` |
 | `rename`, `move`, `remove` | `path` and `name`, `path` and `parent`, `path` |
