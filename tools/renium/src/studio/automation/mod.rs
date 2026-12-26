@@ -4176,19 +4176,56 @@ fn close_frozen_test(
     let silent = bridge.silent_for(server["runtimeId"].as_str()?);
     let edit = (silent >= SERVER_IS_FROZEN)
         .then(|| bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id))?;
-    for test in leftover_test_processes(edit.ok()?) {
-        if let Err(error) = terminate_test_process(test) {
-            log_global(
-                5,
-                format_args!("[renium] Studio test process {test} could not be closed: {error:#}"),
-            );
-        }
-    }
+    close_test_processes(leftover_test_processes(edit.ok()?));
     Some(silent)
+}
+
+/// Closes the players of a test whose server is gone, as after a crash: Studio
+/// leaves them open. The server of a test that ends outlives them.
+fn close_deserted_players(bridge: &BridgeServer, edit_runtime_id: &str, state: &PlayState) {
+    let windows = || state.running.iter().chain(&state.closing);
+    if play_status_is_running(&state.status)
+        || windows().any(|window| window["role"] == BRIDGE_ROLE_PLAY_SERVER)
+    {
+        return;
+    }
+    let Ok(edit) = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id) else {
+        return;
+    };
+    let players = windows()
+        .filter_map(|window| u32::try_from(window["pid"].as_u64()?).ok())
+        .filter(|pid| *pid != edit)
+        .collect::<Vec<_>>();
+    if !players.is_empty()
+        && (leftover_test_processes(edit).iter()).all(|process| players.contains(process))
+    {
+        close_test_processes(players);
+    }
 }
 
 fn terminate_test_process(pid: u32) -> Result<()> {
     crate::studio::input::terminate_studio_process(pid)
+}
+
+/// Ends these windows of a test. Returns those it ended.
+fn close_test_processes(mut pids: Vec<u32>) -> Vec<u32> {
+    pids.retain(|pid| match terminate_test_process(*pid) {
+        Ok(()) => true,
+        Err(error) => {
+            log_global(
+                5,
+                format_args!("[renium] Studio test process {pid} could not be closed: {error:#}"),
+            );
+            false
+        }
+    });
+    if !pids.is_empty() {
+        log_global(
+            5,
+            format_args!("[renium] closed leftover Studio test processes: {pids:?}"),
+        );
+    }
+    pids
 }
 
 /// Ends a Studio with the server and the players of a test it runs, which
@@ -4223,23 +4260,7 @@ fn close_leftover_test_processes(
         wait(PLAY_POLL);
         leftover = running_test_processes(edit_pid);
     }
-    let mut closed = Vec::new();
-    for pid in leftover {
-        match terminate_test_process(pid) {
-            Ok(()) => closed.push(pid),
-            Err(error) => log_global(
-                5,
-                format_args!("[renium] Studio test process {pid} could not be closed: {error:#}"),
-            ),
-        }
-    }
-    if !closed.is_empty() {
-        log_global(
-            5,
-            format_args!("[renium] closed leftover Studio test processes: {closed:?}"),
-        );
-    }
-    closed
+    close_test_processes(leftover)
 }
 
 fn edit_client<'a>(clients: &'a [Value], runtime_id: &str) -> Option<&'a Value> {
@@ -8383,6 +8404,7 @@ pub(crate) fn stop_play_session(
             if own_processes && frozen.is_none() {
                 frozen = close_frozen_test(bridge, edit_runtime_id, &state);
             }
+            close_deserted_players(bridge, edit_runtime_id, &state);
             let out_of_time = Instant::now() >= deadline;
             if !ask_edit && !state.is_running() && (state.closing.is_empty() || out_of_time) {
                 retire_play_clients(bridge, &state.closing);
@@ -8512,6 +8534,7 @@ fn wait_for_studio_play_ready(
     let mut restored = false;
     loop {
         let mut state = PlayState::read(bridge, runtime_id, None)?;
+        close_deserted_players(bridge, runtime_id, &state);
         let out_of_time = Instant::now() >= deadline;
         if state.is_running() && (state.goes_on(bridge, runtime_id, asked) || out_of_time) {
             return Ok(Some(state.into_status(bridge)));
@@ -8549,7 +8572,7 @@ pub(crate) struct TestLaunch {
 mod play_state_tests {
     use super::*;
     use crate::studio::bridge::BridgeInfoPayload;
-    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info};
+    use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, play_info, runs_in};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -9088,6 +9111,42 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn players_whose_server_crashed_are_closed_instead_of_waited_for() {
+        let start = |bridge: &BridgeServer| {
+            let running = wait_for_studio_play_ready(bridge, "edit", &thread::sleep).unwrap();
+            assert!(running.is_none(), "{running:?}");
+        };
+        let stop = |bridge: &BridgeServer| {
+            stop_play_session(bridge, "edit", None, &thread::sleep).unwrap();
+        };
+        for through in [&start as &dyn Fn(&BridgeServer), &stop] {
+            let bridge = fixture();
+            let ended = |_: &Value| json!({ "ok": true, "running": false });
+            data_model(&bridge, edit_info("edit", 20), ended);
+            let (program, words) = if cfg!(windows) {
+                ("ping", ["-n", "60", "127.0.0.1"].as_slice())
+            } else {
+                ("sleep", ["60"].as_slice())
+            };
+            let mut process = std::process::Command::new(program)
+                .args(words)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let info = play_info("player", "edit", BRIDGE_ROLE_PLAY_CLIENT, "", 20);
+            let window = data_model(&bridge, info, ended);
+            runs_in(&bridge, 0, "player", process.id());
+            thread::spawn(move || {
+                let _ = process.wait();
+                let _ = window.shutdown(std::net::Shutdown::Both);
+            });
+            let began = Instant::now();
+            through(&bridge);
+            assert!(began.elapsed() < Duration::from_secs(20));
+        }
     }
 
     #[test]
