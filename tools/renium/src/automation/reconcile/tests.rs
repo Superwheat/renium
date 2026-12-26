@@ -5766,8 +5766,11 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
                         .as_deref()
                         .is_some_and(crate::settings::equivalence::holds_unread_instances)
                         && crate::settings::equivalence::holds_unread_instances(&prep.previous);
+                    // An import of the whole service keeps of Studio's copy
+                    // what outlasts it, which always is small.
+                    let kept = prep.previous.instances.len();
                     let small_previous =
-                        prep.previous.instances.len() < super::verify::rows::MIN_ROWS;
+                        kept < super::verify::rows::MIN_ROWS || kept < before.instances.len();
                     if !both_sparse && !small_previous && seed % 2 == 1 {
                         None
                     } else if !both_sparse && small_previous {
