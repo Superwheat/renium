@@ -119,7 +119,6 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -4460,13 +4459,13 @@ function BridgePluginRuntime.start(context)
 		if uploadId == "" or not totalChunks or totalChunks < 1 or totalChunks > 4096 or totalChunks % 1 ~= 0 then
 			error("Invalid editor review upload")
 		end
-		if not changeCount or changeCount < 0 or changeCount > MAX_EDITOR_REVIEW_CHANGES or changeCount % 1 ~= 0 then
+		if not changeCount or changeCount < 0 or changeCount % 1 ~= 0 then
 			error("Invalid editor review change count")
 		end
 		if changesThreshold and (changesThreshold < 0 or changesThreshold % 1 ~= 0) then
 			error("Invalid editor review change threshold")
 		end
-		if not rowCount or rowCount < 1 or rowCount > MAX_EDITOR_REVIEW_CHANGES or rowCount % 1 ~= 0 then
+		if not rowCount or rowCount < 1 or rowCount % 1 ~= 0 then
 			error("Invalid editor review row count")
 		end
 		if not Config.editorReviewUploads[uploadId] and editorReviewUploadCount() >= MAX_EDITOR_REVIEW_UPLOADS then

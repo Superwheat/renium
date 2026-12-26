@@ -701,7 +701,7 @@ inline DWORD Queue(Parameters* parameters)
         || !parameters->targetCount || parameters->targetCount > CaptureMaxRows
         || parameters->batchPauseMs > 16 || parameters->aliasCount > CaptureMaxRows
         || parameters->classCount > 4096
-        || parameters->inputLength < 32 || parameters->inputLength > CaptureMaxBytes
+        || parameters->inputLength < 32
         || parameters->childrenOffset > 0x200 || parameters->childrenOffset % 8
         || parameters->selfOffset > 0x80 || parameters->selfOffset % 8
         || !parameters->parentOffset || parameters->parentOffset > 0x200 || parameters->parentOffset % 8
