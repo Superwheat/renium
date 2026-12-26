@@ -554,6 +554,7 @@ fn step(
     ][rng.below(14)];
     let (by_blocks, changed, rows) = if kind == ROWS || count == 0 {
         let changed = rows_moved(whole, block_rows, texts, rng);
+        filled(file, &changed)?;
         (over(&changed), changed, Vec::new())
     } else {
         let mut rows = (0..1 + rng.below(3))
@@ -838,6 +839,39 @@ fn rows_moved(
     let at = at.min(count);
     document.instances.splice(at..at, added);
     document
+}
+
+/// Law 4 for a structural edit: the rows it adds give the same file from the
+/// document and as they are filled in while their blocks are written.
+fn filled(file: &[u8], changed: &SettingsBytecode) -> Result<(), String> {
+    let (stored, edited) = EditedStore::decode(file).map_err(failed("law 4: the structure"))?;
+    let stored = (stored.instances.iter())
+        .map(|row| (row.settings_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let mut held = changed.clone();
+    let mut new = Vec::with_capacity(held.instances.len());
+    for instance in &mut held.instances {
+        let row = stored.get(instance.settings_id.as_str());
+        if let Some(row) = row {
+            instance.properties.clone_from(&row.properties);
+            instance.attributes.clone_from(&row.attributes);
+        }
+        new.push(row.is_none());
+    }
+    let mut bare = held.clone();
+    for (instance, _) in bare.instances.iter_mut().zip(&new).filter(|(_, new)| **new) {
+        instance.properties.clear();
+    }
+    let fill = |row: usize, instance: &mut SettingsBytecodeInstance| {
+        instance
+            .properties
+            .clone_from(&held.instances[row].properties);
+    };
+    match edited.encode_filling(&bare, (&new, &fill)).ok() == edited.encode_restructured(&held).ok()
+    {
+        true => Ok(()),
+        false => Err("law 4: rows filled in as they are written give another file".into()),
+    }
 }
 
 /// Law 5 for a byte changed in the head and in the whole file at random
