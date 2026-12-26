@@ -12,6 +12,8 @@ mod access;
 mod writer;
 #[cfg(all(test, not(target_os = "macos")))]
 pub(super) use access::{TEST_ACCESS, TestAccess};
+#[cfg(test)]
+pub(super) use writer::check_held;
 pub(crate) use writer::held_fields;
 pub(super) use writer::set_native_fields;
 

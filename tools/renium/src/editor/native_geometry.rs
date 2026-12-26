@@ -215,14 +215,15 @@ struct GeometryWrite {
     value: Value,
 }
 
-impl GeometryWrite {
-    /// Whether this is what the engine has of a part without a mesh, where
-    /// there is nothing to set.
-    fn is_unmeasured(&self) -> bool {
-        let is_nan = |value| json_f64(value).is_some_and(f64::is_nan);
-        is_nan(&self.value) || ["x", "y", "z"].iter().any(|axis| is_nan(&self.value[axis]))
-    }
+/// Whether `value` is what the engine has of a part without a mesh, where there
+/// is nothing to set. It is no number there until the place is saved and opened
+/// again, and tiny ones from then on.
+pub(crate) fn is_unmeasured(value: &Value) -> bool {
+    let is_nan = |value| json_f64(value).is_some_and(f64::is_nan);
+    is_nan(value) || ["x", "y", "z"].iter().any(|axis| is_nan(&value[axis]))
+}
 
+impl GeometryWrite {
     fn text(&self) -> Result<String> {
         ensure!(
             is_mesh_geometry_property(&self.class_name, &self.name),
@@ -275,7 +276,7 @@ pub(crate) fn apply(
     };
     let mut writes: Vec<GeometryWrite> =
         serde_json::from_value(rows).context("Invalid mesh geometry writes from Studio")?;
-    writes.retain(|write| !write.is_unmeasured());
+    writes.retain(|write| !is_unmeasured(&write.value));
     if writes.is_empty() {
         return Ok(());
     }
@@ -366,8 +367,7 @@ mod tests {
 
     #[test]
     fn a_part_without_a_mesh_has_no_measures_to_set() {
-        use crate::automation::property_access::property_text_matches;
-        use crate::studio::automation::property_access::saved_field_text;
+        use crate::editor::native_roots::check_held;
         let float = |value: f64| crate::rbx::decode::json_number_f64(value);
         let vector = |x| json!({"_type": "Vector3", "x": float(x), "y": 2.0, "z": 3.0});
         for (name, value, held, unmeasured) in [
@@ -376,10 +376,11 @@ mod tests {
             ("UnscaledCofm", vector(f64::NAN), "nan, 2, 3", true),
             ("UnscaledCofm", vector(1.0), "1, 2, 3", false),
         ] {
-            let text = saved_field_text(&value, "MeshPart", name).unwrap();
-            assert!(property_text_matches("MeshPart", name, &text, held));
-            assert!(!property_text_matches("MeshPart", name, &text, "7, 7, 7"));
-            assert!(!property_text_matches("MeshPart", name, &text, "7"));
+            // Studio has tiny numbers for it once the place was opened again.
+            for (text, holds) in [(held, true), ("7, 7, 7", unmeasured), ("1e-18", unmeasured)] {
+                let checked = check_held("MeshPart", name, name, &value, text);
+                assert_eq!(checked.is_ok(), holds, "{name} {text}");
+            }
             let write = GeometryWrite {
                 class_name: "MeshPart".into(),
                 path_segments: vec!["Workspace".into(), "Part".into()],
@@ -387,7 +388,7 @@ mod tests {
                 name: name.into(),
                 value,
             };
-            assert_eq!(write.is_unmeasured(), unmeasured);
+            assert_eq!(is_unmeasured(&write.value), unmeasured);
             assert_eq!(write.text().is_err(), unmeasured);
         }
     }

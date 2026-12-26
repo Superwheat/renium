@@ -424,6 +424,25 @@ pub(in crate::editor) fn set_native_fields(
     Ok(())
 }
 
+/// Checks that `text`, which Studio holds under `property`, says what is saved
+/// under `name`.
+pub(crate) fn check_held(
+    class: &str,
+    name: &str,
+    property: &str,
+    wanted: &Value,
+    text: &str,
+) -> Result<()> {
+    let geometry = crate::editor::native_geometry::is_mesh_geometry_property(class, name);
+    if geometry && crate::editor::native_geometry::is_unmeasured(wanted) {
+        return Ok(());
+    }
+    let wanted = saved_field_text(wanted, class, name)?;
+    let matches = property_text_matches(class, property, &wanted, text);
+    ensure!(matches, "it holds {text:.80} and not {wanted:.80}");
+    Ok(())
+}
+
 /// Whether Studio holds what `rows` say of `fields`, each a row and a name of
 /// it that the plugin cannot read. A field that cannot be read is not proven.
 pub(crate) fn held_fields<N: AsRef<str>>(
@@ -471,11 +490,8 @@ pub(crate) fn held_fields<N: AsRef<str>>(
         };
         let class = field.class;
         let matches = value.and_then(|value| {
-            let wanted = saved_field_text(&rows[*row].properties[name], class, name)?;
-            let (property, text) = (field.property, &value.text);
-            let matches = property_text_matches(class, property, &wanted, text);
-            ensure!(matches, "it holds {text:.80} and not {wanted:.80}");
-            Ok(())
+            let wanted = &rows[*row].properties[name];
+            check_held(class, name, field.property, wanted, &value.text)
         });
         if let Err(error) = &matches {
             log_global(
