@@ -374,7 +374,7 @@ fn toml_remove(text: &str) -> Result<Option<String>> {
 }
 
 /// The key path of a `[table]` or `[[array]]` header line.
-fn toml_header(line: &str) -> Option<Vec<String>> {
+pub(crate) fn toml_header(line: &str) -> Option<Vec<String>> {
     let line = line.trim_start();
     if !line.starts_with('[') {
         return None;

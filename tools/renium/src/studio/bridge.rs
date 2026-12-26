@@ -1,4 +1,4 @@
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -773,16 +773,77 @@ pub(crate) struct BridgeChannel {
     snapshots: Mutex<HashMap<String, BridgeSocketSnapshot>>,
 }
 
+thread_local! {
+    static SKIPPED_MS: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// The time that passes in a test while this thread waits for something in it.
+/// Studio leaves out of it what the test itself only waits, and an answer tells
+/// by how much its test went ahead meanwhile.
+#[derive(Clone, Copy)]
+pub(crate) struct TestClock {
+    started: Instant,
+    skipped: f64,
+}
+
+impl TestClock {
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            skipped: SKIPPED_MS.get(),
+        }
+    }
+
+    pub(crate) fn seconds(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() + (SKIPPED_MS.get() - self.skipped) / 1000.0
+    }
+
+    fn note(mut answer: Value) -> Value {
+        let skipped = answer
+            .as_object_mut()
+            .and_then(|answer| answer.remove("skippedMs"));
+        if let Some(ms) = skipped.and_then(|ms| ms.as_f64()) {
+            SKIPPED_MS.set(SKIPPED_MS.get() + ms);
+        }
+        answer
+    }
+}
+
 type NativeContextPrepare = dyn Fn(u32, &str) -> Result<()> + Send + Sync;
 
 struct NativeConnectionPreparation {
     patch_notices: Box<dyn Fn(u32) -> Result<()> + Send + Sync>,
     keep_selection: Box<dyn Fn(u32) -> Result<()> + Send + Sync>,
+    skip_waits: fn(u32, &str) -> Result<()>,
     pending: Mutex<HashSet<String>>,
     prepare: Box<NativeContextPrepare>,
 }
 
 impl NativeConnectionPreparation {
+    /// Once in a process, and without it a test only takes its time.
+    fn skip_waits_of_test(&self, pid: u32, launch: &str) {
+        let skip_waits = self.skip_waits;
+        let test = match launch.is_empty() {
+            true => format!("renium-pace-{pid}"),
+            false => format!("renium-pace-{launch}"),
+        };
+        thread::spawn(move || {
+            let started = Instant::now();
+            let result = skip_waits(pid, &test);
+            crate::app::output::log_global(
+                4,
+                format_args!(
+                    "[renium] Studio's clock in tests: pid={pid} elapsed_ms={:.1} result={}",
+                    elapsed_ms(started),
+                    match result {
+                        Ok(()) => "waits are skipped".to_string(),
+                        Err(error) => format!("{error:#}"),
+                    }
+                ),
+            );
+        });
+    }
+
     fn run(&self, connection: &BridgeConnection, alive: &AtomicBool) {
         let Some(pid) = connection.studio_pid else {
             return;
@@ -797,6 +858,9 @@ impl NativeConnectionPreparation {
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
         }
+        if connection.role != BRIDGE_ROLE_EDIT {
+            self.skip_waits_of_test(pid, &connection.bridge_info.launch_edit_runtime_id);
+        }
         if connection.role != BRIDGE_ROLE_EDIT
             || runtime.is_empty()
             || !alive.load(Ordering::Relaxed)
@@ -805,10 +869,13 @@ impl NativeConnectionPreparation {
             return;
         }
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (self.patch_notices)(pid);
-            let _ = crate::studio::native::serializer::lift_instance_limit(pid);
+        let _ = (self.patch_notices)(pid);
+        #[cfg(not(target_os = "linux"))]
+        if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
+            crate::studio::native::patches::lift_instance_limit(&studio);
         }
+        #[cfg(target_os = "linux")]
+        crate::project::workflows::vinegar::lift_instance_limit();
         // No bridge registry/socket lock is held. This read-only preparation
         // reads the flag worker's stored answer; the worker alone runs engine tasks.
         let started = Instant::now();
@@ -2071,6 +2138,7 @@ impl BridgeServer {
                 keep_selection: Box::new(
                     crate::studio::native::serializer::keep_selection_across_undo,
                 ),
+                skip_waits: crate::studio::native::serializer::skip_waits,
                 pending: Default::default(),
                 prepare: Box::new(|pid, place_name| {
                     #[cfg(not(target_os = "macos"))]
@@ -5029,7 +5097,7 @@ impl BridgeServer {
                             .as_object_mut()
                             .and_then(|object| object.remove("result"))
                             .unwrap_or(Value::Null);
-                        Ok(BridgeResponse::Json(result))
+                        Ok(BridgeResponse::Json(TestClock::note(result)))
                     } else {
                         let err = parsed
                             .get("error")

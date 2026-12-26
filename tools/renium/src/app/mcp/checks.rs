@@ -261,6 +261,11 @@ pub(super) fn read_steps(text: &str) -> Result<Check, String> {
             rest = left;
         }
     }
+    for step in &mut check.steps {
+        if let Some(answer) = &mut step.answer {
+            *answer = in_todays_words(&step.args, answer);
+        }
+    }
     Ok(check)
 }
 
@@ -406,6 +411,9 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
                 }
                 _ => {
                     answer.retain(|key, value| !passing(key, value));
+                    if ACTS.contains(&command) {
+                        retire(&mut answer);
+                    }
                     let items = answer.get_mut("items").and_then(Value::as_array_mut);
                     if command == "ui" {
                         for item in items.into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -435,6 +443,52 @@ pub(super) fn facts(args: &[String], text: &str) -> String {
         ),
         None => told,
     }
+}
+
+/// The commands whose answers 0.7.7 gave with more words.
+const ACTS: [&str; 5] = ["inp", "input", "dev", "device", "studio-device"];
+
+/// Leaves out what 0.7.7 said of an input and of a device beyond what this
+/// version does, so that a check kept with it still compares.
+fn retire(answer: &mut serde_json::Map<String, Value>) {
+    if answer.remove("action") == Some("stop".into()) && !answer.contains_key("clients") {
+        answer.insert("device".into(), "off".into());
+    }
+    for key in [
+        "actions",
+        "alreadyStopped",
+        "playRunning",
+        "scalingMode",
+        "simulating",
+        "verifiedClicks",
+    ] {
+        answer.remove(key);
+    }
+    if let Some(keys) = answer
+        .get_mut("keysObserved")
+        .and_then(Value::as_object_mut)
+    {
+        keys.retain(|_, observed| *observed != Value::Bool(true));
+        if keys.is_empty() {
+            answer.remove("keysObserved");
+        }
+    }
+    if let Some(input) = answer.remove("inputCapabilities") {
+        answer.insert("touch".into(), input["touch"].clone());
+    }
+    if let Some(device) = answer.get_mut("device").filter(|device| device.is_object()) {
+        *device = device["name"].take();
+    }
+}
+
+/// A kept answer in the words of this version.
+fn in_todays_words(args: &[String], answer: &str) -> String {
+    if !step_subcommand(args).is_some_and(|(_, command)| ACTS.contains(&command)) {
+        return answer.to_owned();
+    }
+    let quoted = format!("\"{VARIES}\"");
+    let answer = answer.replace(&format!(":{VARIES}"), &format!(":{quoted}"));
+    facts(args, &answer).replace(&quoted, VARIES)
 }
 
 /// A key Renium adds about the run itself.
@@ -740,7 +794,17 @@ mod tests {
             (
                 "inp -p 1 click Shop --shot",
                 "{\"actions\":1,\"shot\":\"C:/t/a.png\",\"stillMoving\":[\"Shop.Icon\"],\"verifiedClicks\":1}",
-                "{\"actions\":1,\"verifiedClicks\":1}",
+                "",
+            ),
+            (
+                "inp -p 1 key W",
+                "{\"actions\":1,\"changed\":\"nothing\",\"keysObserved\":{\"W\":true},\"verifiedClicks\":0}",
+                "{\"changed\":\"nothing\"}",
+            ),
+            (
+                "dev off",
+                "{\"action\":\"stop\",\"alreadyStopped\":false,\"inputCapabilities\":{\"mouse\":true,\"touch\":false},\"ok\":true,\"playRunning\":true,\"simulating\":false,\"viewport\":{\"height\":7,\"width\":9}}",
+                "{\"device\":\"off\",\"touch\":false,\"viewport\":{\"height\":7,\"width\":9}}",
             ),
             ("sc -p 1", "{\"height\":849,\"path\":\"a.png\"}", ""),
             (
