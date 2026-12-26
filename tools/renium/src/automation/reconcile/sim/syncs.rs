@@ -1204,13 +1204,17 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
         if let Some(baseline) = &sides.baseline
             && sides.files == sides.studio
         {
-            let files = capture_snapshot(root, &Sides::scopes())?;
-            let apart = snapshot_differences(baseline, &files)?;
+            // An undo takes a service's folder along with its last script.
+            let folders = SERVICES.map(|(_, service)| Path::new("src").join(service));
+            let mut held = [baseline.clone(), capture_snapshot(root, &Sides::scopes())?];
+            held.iter_mut()
+                .for_each(|side| side.entries.retain(|path, _| !folders.contains(path)));
+            let apart = snapshot_differences(&held[0], &held[1])?;
             if !apart.is_empty() {
                 bail!("both sides are alike, the baseline differs in {apart:?}");
             }
             count(2);
-            if *baseline == files {
+            if held[0] == held[1] {
                 count(3);
             }
         }
@@ -1225,7 +1229,11 @@ fn sync_steps(root: &Path, seed: u64, log: &mut Vec<String>) -> Result<()> {
 /// value that a push did not name, though it says nothing, is not among them.
 #[test]
 fn seeded_syncs_keep_what_both_sides_last_held() {
-    crate::tests::support::run_seeds_and(DEFAULT_SEEDS, &[90, 147, 4505, 4559], run_sync_seed);
+    crate::tests::support::run_seeds_and(
+        DEFAULT_SEEDS,
+        &[90, 147, 4505, 4559, 995003702],
+        run_sync_seed,
+    );
     let [lost, followed, alike, same] =
         (FOLLOWED.each_ref()).map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
     assert!(

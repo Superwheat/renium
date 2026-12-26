@@ -645,7 +645,7 @@ fn managed_comparisons(rng: &mut SimRng, log: &mut Vec<String>) -> Result<(), St
 
 #[test]
 fn a_comparison_answers_as_documents_holding_every_value_did() {
-    run_seeds_and(48, &[734, 2510], |seed, log| {
+    run_seeds_and(48, &[734, 2510, 996_000_298], |seed, log| {
         managed_comparisons(&mut SimRng(seed), log)
     });
 }
