@@ -120,10 +120,14 @@ fn chosen_identities(
             expected_debug_id: &instance.debug_id,
         })
         .collect::<Vec<_>>();
-    let capture = serializer::capture_live_instances(pid, &title, &roots, Duration::from_secs(5))?;
-    Ok((capture.identities.into_iter())
-        .map(|(unique_id, debug_id)| (debug_id, unique_id))
-        .collect())
+    let mut identities = HashMap::new();
+    for roots in roots.chunks(serializer::ROOTS_PER_CAPTURE) {
+        let timeout = Duration::from_secs(5);
+        let capture = serializer::capture_live_instances(pid, &title, roots, timeout)?;
+        let told = capture.identities.into_iter();
+        identities.extend(told.map(|(unique_id, debug_id)| (debug_id, unique_id)));
+    }
+    Ok(identities)
 }
 
 /// What an export of their services holds of the instances `chosen` names

@@ -695,7 +695,7 @@ fn verify_snapshot_delta(
             differences.push((path.clone(), detail));
         }
         if let Some(bytes) = result.accepted {
-            accepted.entries.insert(path, SnapshotEntry::File(bytes));
+            accepted.entries.insert(path, SnapshotEntry::file(bytes));
         }
     }
     differences.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1882,10 +1882,9 @@ pub(crate) fn snapshot_entry_equivalent(
         // Whether two store files are equivalent depends on their bytes
         // alone, so a pair found equivalent before is not decoded again.
         let pair = match (left, right) {
-            (SnapshotEntry::File(left), SnapshotEntry::File(right)) => Some(rayon::join(
-                || <[u8; 32]>::from(Sha256::digest(left)),
-                || <[u8; 32]>::from(Sha256::digest(right)),
-            )),
+            (SnapshotEntry::File(left), SnapshotEntry::File(right)) => {
+                Some(rayon::join(|| left.digest(), || right.digest()))
+            }
             _ => None,
         };
         if pair.is_some_and(|pair| equivalent_stores().lock_recover().contains(&pair)) {
@@ -2401,9 +2400,9 @@ mod row_verify_tests {
             ],
         };
 
-        let before_entry = SnapshotEntry::File(encode_settings_bytecode(&before).unwrap());
-        let desired_entry = SnapshotEntry::File(encode_settings_bytecode(&desired).unwrap());
-        let observed_entry = SnapshotEntry::File(encode_settings_bytecode(&observed).unwrap());
+        let before_entry = SnapshotEntry::file(encode_settings_bytecode(&before).unwrap());
+        let desired_entry = SnapshotEntry::file(encode_settings_bytecode(&desired).unwrap());
+        let observed_entry = SnapshotEntry::file(encode_settings_bytecode(&observed).unwrap());
 
         let mut desired_with_unchanged = desired.clone();
         desired_with_unchanged.instances[3].properties.clear();
@@ -2526,9 +2525,9 @@ mod row_verify_tests {
             ],
         };
 
-        let before_entry = SnapshotEntry::File(encode_settings_bytecode(&before).unwrap());
-        let desired_entry = SnapshotEntry::File(encode_settings_bytecode(&desired).unwrap());
-        let observed_entry = SnapshotEntry::File(encode_settings_bytecode(&observed).unwrap());
+        let before_entry = SnapshotEntry::file(encode_settings_bytecode(&before).unwrap());
+        let desired_entry = SnapshotEntry::file(encode_settings_bytecode(&desired).unwrap());
+        let observed_entry = SnapshotEntry::file(encode_settings_bytecode(&observed).unwrap());
 
         let pending: Vec<PendingImportFields> = Vec::new();
         let no_values = NewInstanceValues::default();
@@ -2554,7 +2553,7 @@ mod row_verify_tests {
             raw.instances[2].properties.get("Target"),
             Some(&json!({"_type": "Ref", "instanceIndex": 2}))
         );
-        let accepted = settings_document(Some(&SnapshotEntry::File(accepted_bytes))).unwrap();
+        let accepted = settings_document(Some(&SnapshotEntry::file(accepted_bytes))).unwrap();
         assert_eq!(
             accepted.instances[2].properties.get("Target"),
             Some(&json!({"_type": "Ref", "settingsId": "debug:0_9"}))

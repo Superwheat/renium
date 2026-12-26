@@ -4,7 +4,8 @@
 //! leaves the pull to the capture of the services.
 
 use super::instance_pull::{
-    INSTANCE_PULL_ROWS, camera_names, children_of, files_of_other_text, names_refused, refused,
+    CapturedInstance, TAKEN_WITH, accepted_row, camera_names, children_of, conversions_in,
+    copies_in, files_of_texts, holds_more, holds_scripts, most_captured, names_refused, refused,
     stands_within, subtree, too_many,
 };
 use super::*;
@@ -38,9 +39,12 @@ pub(crate) struct StructurePull<'t> {
     came: AHashSet<u64>,
     gone: Vec<usize>,
     pub(crate) roots: Vec<StructureRoot<'t>>,
+    /// The touched instances above very many others that Studio named values
+    /// of, each with its row, which are read by themselves.
+    pub(crate) alone: Vec<(&'t TouchedInstance, usize)>,
 }
 
-/// A touched instance no other touched one stands above.
+/// A touched instance that a capture takes with what stands under it.
 pub(crate) struct StructureRoot<'t> {
     entry: &'t TouchedInstance,
     pub(crate) debug_id: &'t str,
@@ -60,6 +64,8 @@ pub(crate) struct CapturedRows {
     pub(crate) outside: Vec<u64>,
     /// The text of each script among the rows.
     pub(crate) texts: Vec<(usize, String)>,
+    /// What Studio holds of each instance read by itself.
+    pub(crate) alone: Vec<CapturedInstance>,
 }
 
 /// A store that pushes changed the instances of since the last pull, which
@@ -98,10 +104,46 @@ impl<'f> PushedStore<'f> {
             }
         }))
     }
+
+    /// Whether the files hold the script of each instance where `paths` say,
+    /// each of which they hold where `in_files` says.
+    fn names_files(
+        &self,
+        service: &str,
+        paths: &[Option<PathBuf>],
+        in_files: &[Option<usize>],
+    ) -> Result<bool> {
+        let context = crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
+        let mut document = (*self.structure).clone();
+        let scripts = (0..document.instances.len())
+            .filter(|row| document.instances[*row].class_name == "Script")
+            .collect::<Vec<_>>();
+        let contexts = crate::settings::bytecode::blocks::BlockStore::open(self.files)?
+            .property_of(&scripts, context)?;
+        for (row, value) in scripts.into_iter().zip(contexts) {
+            let properties = &mut document.instances[row].properties;
+            properties.extend(value.map(|value| (context.to_string(), value)));
+        }
+        let held = build_editor_source_paths_by_index(&document, service, Path::new(""));
+        Ok(in_files
+            .iter()
+            .zip(paths)
+            .all(|(at, path)| at.is_some_and(|at| held[at] == *path)))
+    }
 }
 
 /// A store as Studio holds it now, and what changed places in it.
 pub(crate) type RestructuredStore = (Vec<u8>, Vec<StructuralPathChange>);
+
+/// What the captured instances make of the plan's store.
+pub(crate) struct TakenIn {
+    /// `None` where a pull counts them as no change.
+    pub(crate) store: Option<RestructuredStore>,
+    /// Where each of them stands among the instances of the plan now.
+    places: Vec<usize>,
+    /// The files that scripts left, from the folder of the service.
+    left: Vec<PathBuf>,
+}
 
 fn debug_numbers(ids: &[String]) -> Taken<Vec<u64>> {
     (ids.iter().map(|id| debug_number(id)).collect::<Option<_>>())
@@ -146,6 +188,7 @@ impl<'t> StructurePull<'t> {
             came: AHashSet::new(),
             gone: Vec::new(),
             roots: Vec::new(),
+            alone: Vec::new(),
         };
         let mut touched = Vec::new();
         for entry in entries {
@@ -164,7 +207,17 @@ impl<'t> StructurePull<'t> {
                 _ => return Err("the service itself changed".into()),
             }
         }
-        let mut most = 0;
+        let mut with_all = Vec::with_capacity(touched.len());
+        for entry in touched {
+            match plan.row_alone(entry, known) {
+                Some(row) => plan.alone.push((entry, row)),
+                None => with_all.push(entry),
+            }
+        }
+        let touched = with_all;
+        (plan.alone).retain(|(entry, _)| !touched.iter().any(|outer| stands_within(entry, outer)));
+        plan.refuse_alone()?;
+        let mut most = plan.alone.len();
         for entry in &touched {
             if touched.iter().any(|outer| stands_within(entry, outer)) {
                 continue;
@@ -197,12 +250,38 @@ impl<'t> StructurePull<'t> {
                 }),
             });
         }
-        if most > INSTANCE_PULL_ROWS {
+        let limit = most_captured(plan.document.instances.len());
+        if most > limit {
             return Err(format!(
-                "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
+                "more than {limit} stored instances stand under the touched ones"
             ));
         }
         Ok(plan)
+    }
+
+    /// The row of `entry` where it is read by itself.
+    fn row_alone(&self, entry: &TouchedInstance, known: KnownIds<'_>) -> Option<usize> {
+        let fields = (entry.fields.as_ref()).filter(|_| entry.place.is_none())?;
+        let number = debug_number(&fields.debug_id)?;
+        if self.came.contains(&number) || names_refused(entry, false).is_some() {
+            return None;
+        }
+        let row = *self.rows_of(&[number], known).ok()?.first()?;
+        holds_more(&self.children, row, TAKEN_WITH).then_some(row)
+    }
+
+    /// Refuses an instance read by itself that a copy does not tell all of.
+    fn refuse_alone(&self) -> Taken<()> {
+        for (_, row) in &self.alone {
+            let class = |row: usize| self.document.instances[row].class_name.as_str();
+            let mut near = self.children[*row].iter().copied().chain([*row]);
+            if self.viewport == Some(*row)
+                || near.any(|row| matches!(class(row), "Terrain" | "PackageLink"))
+            {
+                return Err(format!("a {} is read by itself", class(*row)));
+            }
+        }
+        Ok(())
     }
 
     fn row_of(&self, debug_id: &str, known: KnownIds<'_>) -> Taken<usize> {
@@ -224,11 +303,13 @@ impl<'t> StructurePull<'t> {
             && entry.fields.is_some()
             && names_refused(entry, true).is_none()
             && (self.camera.as_ref() == Some(&entry.path_segments)
-                || (self.roots.iter()).any(|root| {
-                    root.entry.path_segments == entry.path_segments
-                        && root.entry.path_ordinals == entry.path_ordinals
-                        || stands_within(entry, root.entry)
-                }))
+                || (self.roots.iter().map(|root| root.entry))
+                    .chain(self.alone.iter().map(|(alone, _)| *alone))
+                    .any(|known| {
+                        known.path_segments == entry.path_segments
+                            && known.path_ordinals == entry.path_ordinals
+                    })
+                || (self.roots.iter()).any(|root| stands_within(entry, root.entry)))
     }
 
     /// Whether `holds` is true of all Studio reports in `since` for the services
@@ -250,6 +331,11 @@ impl<'t> StructurePull<'t> {
         })
     }
 
+    /// The class of each instance read by itself.
+    fn classes_alone(&self) -> impl Iterator<Item = &str> {
+        (self.alone.iter()).map(|(_, row)| self.document.instances[*row].class_name.as_str())
+    }
+
     /// The held rows that refer to others by position, each with one it names.
     pub(crate) fn references(&self) -> Result<Vec<(usize, usize)>> {
         self.retained.positions_held()
@@ -265,27 +351,40 @@ impl<'t> StructurePull<'t> {
         (held, store): (&ProjectSnapshot, &Path),
         mut captured: CapturedRows,
         known: KnownIds<'_>,
-        as_pulled: (&[(usize, usize)], Option<&UnlikeValues>, bool),
+        as_pulled: (&[(usize, usize)], &Sent, bool),
         pushed: Option<&PushedStore<'_>>,
     ) -> Taken<(Vec<TouchedStore>, Vec<StructuralPathChange>)> {
-        let texts = (std::mem::take(&mut captured.texts).into_iter())
-            .map(|(at, text)| {
-                let id = unique_id_text(&captured.rows[at].2.properties);
-                let row = id.and_then(|id| self.rows.get(id.trim()).copied().flatten());
-                Ok((
-                    row.ok_or("a captured script is none the store holds")?,
-                    text,
-                ))
-            })
-            .collect::<Taken<Vec<_>>>()?;
-        let scripts = files_of_other_text(
-            (&mut self.document, &mut self.retained),
-            (held, store),
-            texts,
-        )?;
-        let (_, _, for_files) = as_pulled;
+        let texts = std::mem::take(&mut captured.texts);
+        let (_, sent, for_files) = as_pulled;
+        let TakenIn {
+            store: taken,
+            places,
+            left,
+        } = self.apply(captured, known, as_pulled, pushed)?;
+        let texts = texts.into_iter().map(|(at, text)| (places[at], text));
+        let scripts = files_of_texts(&self.document, (held, store), texts.collect())?;
+        let folder =
+            super::merge::script_folder_in_project(store).map_err(|error| format!("{error:#}"))?;
+        let mut told = scripts
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<BTreeSet<_>>();
+        for left in left {
+            let above = left
+                .ancestors()
+                .skip(1)
+                .take_while(|above| *above != Path::new(""));
+            if (above.map(|above| folder.join(above))).any(|above| {
+                held.entries.get(&above) == Some(&SnapshotEntry::Directory)
+                    && !holds_scripts(held, &above)
+            }) {
+                return Err("a script left its folder empty".into());
+            }
+            told.insert(folder.join(left));
+        }
+        sent.scripts_told(self.service, &told, held)?;
         let (mut files, mut changed) = (Vec::new(), Vec::new());
-        if let Some((now, changes)) = self.apply(captured, known, as_pulled, pushed)? {
+        if let Some((now, changes)) = taken {
             let document = std::mem::take(&mut self.document);
             let restructured = if for_files {
                 Some(document)
@@ -296,40 +395,49 @@ impl<'t> StructurePull<'t> {
             files.push(TouchedStore {
                 service: self.service.to_string(),
                 path: store.to_path_buf(),
-                now,
+                now: now.into(),
                 restructured,
             });
             changed = changes;
         }
-        files.extend(scripts.into_iter().map(|(path, now)| TouchedStore {
-            service: self.service.to_string(),
-            path,
-            now,
-            restructured: None,
+        files.extend((scripts.into_iter()).filter_map(|(path, now)| {
+            Some(TouchedStore {
+                service: self.service.to_string(),
+                path,
+                now: now?.into(),
+                restructured: None,
+            })
         }));
         Ok((files, changed))
     }
 
     /// The store with `captured`, all the plugin holds of the roots, in place
-    /// of what it held of them, its rows in the order a capture gives them
-    /// where `in_order` says so; `None` where a pull counts that as no change.
+    /// of what it held of them, nearly every row where it stood (`in_place`).
     /// `references` are the held ones; the capture holds every row pushes
-    /// `sent`. Those that `pushed` other instances leave the files as they are
-    /// where a pull counts what Studio holds beside them as no change.
+    /// `sent`. With `for_files` the scripts are read too, whose values name
+    /// their files. Those that `pushed` other instances have the files take the
+    /// values of the captured ones alone, unless a pull counts them as no
+    /// change, and take scripts to other files.
     pub(crate) fn apply(
         &mut self,
         captured: CapturedRows,
         known: KnownIds<'_>,
-        (references, sent, in_order): (&[(usize, usize)], Option<&UnlikeValues>, bool),
+        (references, sent, for_files): (&[(usize, usize)], &Sent, bool),
         pushed: Option<&PushedStore<'_>>,
-    ) -> Taken<Option<RestructuredStore>> {
+    ) -> Taken<TakenIn> {
+        let _span = crate::app::profile::span("captured instances taken in");
         let database = rbx_reflection_database::get().map_err(|_| "no reflection database")?;
         let is_a = |class: &str, bases: &[&str]| {
             (database.classes.get(class)).is_some_and(|class| {
                 (database.superclasses_iter(class)).any(|class| bases.contains(&class.name))
             })
         };
-        let CapturedRows { rows, outside, .. } = captured;
+        let CapturedRows {
+            rows,
+            outside,
+            alone,
+            ..
+        } = captured;
         let outside = self.rows_of(&outside, known)?;
         let count = self.document.instances.len();
         let mut below = vec![Vec::new(); rows.len()];
@@ -344,11 +452,11 @@ impl<'t> StructurePull<'t> {
                 }
                 Some(_) => return Err("the capture holds an instance before its parent".into()),
                 None => {
-                    let root = (self.roots.get(tops.len()))
+                    (self.roots.get(tops.len()))
                         .filter(|root| debug_number(root.debug_id) == Some(*debug))
                         .ok_or("the capture holds other roots than asked")?;
                     root_of.push(tops.len());
-                    tops.push((at, root));
+                    tops.push(at);
                 }
             }
         }
@@ -392,8 +500,12 @@ impl<'t> StructurePull<'t> {
         let (changed, removed) = pushed.map_or_else(Default::default, |pushed| {
             (pushed.changed.as_slice(), pushed.gone.as_slice())
         });
-        let sent = sent.into_iter().flat_map(|sent| sent.keys()).chain(changed);
-        if sent.into_iter().any(|row| !captured_at.contains_key(row))
+        let sent_values = sent.values.get(self.service);
+        let sent = (sent_values.into_iter())
+            .flat_map(|sent| sent.keys())
+            .chain(changed);
+        let is_alone = |row: usize| self.alone.iter().any(|(_, alone)| *alone == row);
+        if (sent.into_iter()).any(|row| !captured_at.contains_key(row) && !is_alone(*row))
             || !removed.iter().all(|row| gone[*row])
         {
             return Err(SENT_ELSEWHERE.into());
@@ -423,8 +535,8 @@ impl<'t> StructurePull<'t> {
                 return Err("an instance is held where the capture holds none".into());
             }
         }
-        if let Some((at, _)) =
-            (tops.iter()).find(|(at, _)| parent_now[*at] < count && left_of(parent_now[*at]))
+        if let Some(at) =
+            (tops.iter()).find(|at| parent_now[**at] < count && left_of(parent_now[**at]))
         {
             return Err(format!(
                 "the parent of {} is not where the store holds it",
@@ -446,13 +558,14 @@ impl<'t> StructurePull<'t> {
         // The file of a script goes by its values.
         let scripts_beside = (self.document.instances.iter().enumerate())
             .filter(|(row, held)| {
-                in_order
+                for_files
                     && crate::editor::sync::is_lua_source_class(&held.class_name)
                     && !left_of(*row)
             })
             .map(|(row, _)| row);
         let mut kept_rows = (number.iter().copied().filter(|row| *row < count))
             .chain(scripts_beside)
+            .chain(self.alone.iter().map(|(_, row)| *row))
             .collect::<Vec<_>>();
         kept_rows.sort_unstable();
         (self.retained.materialize(&mut self.document, &kept_rows))
@@ -467,8 +580,10 @@ impl<'t> StructurePull<'t> {
             }
         }
 
+        let (mut as_held, mut as_named) = self.take_alone(&alone, sent_values, pushed)?;
+        let ordering = crate::app::profile::span("instances put in order");
         let scripts = self.script_paths();
-        let mut arrived = (tops.iter())
+        let mut arrived = (tops.iter().zip(&self.roots))
             .filter_map(|(at, root)| Some((root.place?.1?, *at)))
             .collect::<Vec<_>>();
         arrived.sort_unstable();
@@ -496,28 +611,26 @@ impl<'t> StructurePull<'t> {
             self.children[parent_now[at]].push(number[at]);
         }
 
-        let mut order = subtree_in_order(&self.children, 0);
+        let order = subtree_in_order(&self.children, 0);
         if order.len() != count + new - self.gone.len() {
             return Err("an instance of the store stands nowhere".into());
         }
-        if !in_order {
-            let name = |row: usize| match captured_at.get(&row) {
-                Some(at) => rows[*at].2.name.as_str(),
-                None => self.document.instances[row].name.as_str(),
-            };
-            order = in_place(&self.children, (count, &gone, &arrivals), name, &order);
-        }
+        let name = |row: usize| match captured_at.get(&row) {
+            Some(at) => rows[*at].2.name.as_str(),
+            None => self.document.instances[row].name.as_str(),
+        };
+        let order = in_place(&self.children, (count, &gone, &arrivals), name, &order);
         let mut stands = vec![None; count + new];
         for (at, row) in order.iter().enumerate() {
             stands[*row] = Some(at);
         }
 
+        drop(ordering);
         let numbers = std::iter::once(0)
             .chain(number.iter().copied())
             .chain(outside)
             .map(Some)
             .collect::<Vec<_>>();
-        let (mut as_held, mut as_named) = (true, true);
         let mut taken = AHashMap::with_capacity(rows.len());
         for (at, (_, _, mut row)) in rows.into_iter().enumerate() {
             remap_references(&mut row, &numbers);
@@ -540,12 +653,16 @@ impl<'t> StructurePull<'t> {
             && !moved.contains(&true)
             && new == 0
             && self.gone.is_empty()
-            && (in_order || order.iter().copied().eq(0..count));
+            && order.iter().copied().eq(0..count);
         if (as_held || as_named) && placed_alike && pushed.is_none() {
-            return Ok(None);
+            return Ok(TakenIn {
+                store: None,
+                places: number,
+                left: Vec::new(),
+            });
         }
-        let mut captured = number
-            .iter()
+        let mut captured = (number.iter())
+            .chain(self.alone.iter().map(|(_, row)| row))
             .filter_map(|row| stands[*row])
             .collect::<Vec<_>>();
         captured.sort_unstable();
@@ -572,6 +689,7 @@ impl<'t> StructurePull<'t> {
             }
         }
 
+        let placing = crate::app::profile::span("instances placed");
         let mut parents = vec![None; count + new];
         for &row in &order {
             for child in &self.children[row] {
@@ -596,21 +714,105 @@ impl<'t> StructurePull<'t> {
             })
             .collect::<Option<_>>()
             .ok_or("an instance stands in two places")?;
-        let of_order = order.iter().map(|row| scripts.get(*row).cloned().flatten());
-        if !of_order.eq(self.script_paths()) || self.gone.iter().any(|row| scripts[*row].is_some())
-        {
+        let paths = self.script_paths();
+        let now = |row: usize| stands[row].and_then(|at| paths[at].as_ref());
+        let left = (scripts.iter().enumerate())
+            .filter(|(row, path)| path.is_some() && path.as_ref() != now(*row))
+            .filter_map(|(_, path)| path.clone())
+            .collect::<Vec<_>>();
+        let taken = |(row, path): (&usize, &Option<PathBuf>)| {
+            path.is_some() && scripts.get(*row) != Some(path)
+        };
+        let moves_files = !left.is_empty() || order.iter().zip(&paths).any(taken);
+        drop(placing);
+        let in_files = match pushed {
+            Some(pushed) => {
+                let came = order.iter().enumerate().filter(|(_, row)| **row >= count);
+                self.take_ids(pushed, came.map(|(at, _)| at))?;
+                self.stands_in(pushed).map(|in_files| (pushed, in_files))
+            }
+            None => None,
+        };
+        let of_files = |(pushed, in_files): &(&PushedStore<'_>, Vec<Option<usize>>)| {
+            pushed
+                .names_files(self.service, &paths, in_files)
+                .unwrap_or(false)
+        };
+        if moves_files && !in_files.as_ref().is_some_and(of_files) {
             return Err("a script stands in another file".into());
         }
-        if let Some(pushed) = pushed {
-            let came = order.iter().enumerate().filter(|(_, row)| **row >= count);
-            self.take_ids(pushed, came.map(|(at, _)| at))?;
-            if self.stands_in(pushed, &captured)? {
-                return Ok(Some((pushed.files.to_vec(), changes)));
-            }
+        let bytes = match in_files {
+            Some((pushed, in_files)) => self.taken_into(pushed, &in_files, &captured)?,
+            None => (self.retained.encode_restructured(&self.document))
+                .map_err(|_| "the store does not encode")?,
+        };
+        let places = number.iter().map(|row| stands[*row]).collect::<Option<_>>();
+        Ok(TakenIn {
+            store: Some((bytes, changes)),
+            places: places.ok_or("a captured instance stands nowhere")?,
+            left,
+        })
+    }
+
+    /// Has the rows of the instances read by themselves hold what `copies` of
+    /// them do, and says whether a pull counts all of that as no change, by the
+    /// values as held and as named.
+    fn take_alone(
+        &mut self,
+        copies: &[CapturedInstance],
+        sent: Option<&UnlikeValues>,
+        pushed: Option<&PushedStore<'_>>,
+    ) -> Taken<(bool, bool)> {
+        let database = rbx_reflection_database::get().map_err(|_| "no reflection database")?;
+        if copies.len() != self.alone.len() {
+            return Err("the capture holds other instances than asked".into());
         }
-        let bytes = (self.retained.encode_restructured(&self.document))
-            .map_err(|_| "the store does not encode")?;
-        Ok(Some((bytes, changes)))
+        let (mut as_held, mut as_named) = (true, true);
+        for ((entry, row), copy) in self.alone.iter().zip(copies) {
+            let held = &self.document.instances[*row];
+            if (&held.name, &held.class_name) != (&copy.name, &copy.class_name) {
+                return Err("a copy is of another instance than asked".into());
+            }
+            let mut sent = (sent.and_then(|sent| sent.get(row)).cloned()).unwrap_or_default();
+            if let Some(pushed) = pushed.filter(|pushed| pushed.changed.contains(row)) {
+                sent.extend(self.names_pushed(pushed, *row)?);
+            }
+            let fields = (entry.fields.as_ref(), Some(&sent));
+            let now = accepted_row((database, self.service), held, &copy.values, fields)?;
+            if now == *held {
+                continue;
+            }
+            let same = pulled_instance_values_unchanged(held, &now, Some(self.service));
+            let Ok(Some((same_held, same_named))) = same else {
+                return Err("an enum item of a changed instance gains its type".into());
+            };
+            as_held &= same_held;
+            as_named &= same_named;
+            self.document.instances[*row] = now;
+        }
+        Ok((as_held, as_named))
+    }
+
+    /// The properties of the held instance at `row` that the files have
+    /// another way, with those that hold a reference in either.
+    fn names_pushed(&self, pushed: &PushedStore<'_>, row: usize) -> Taken<BTreeSet<String>> {
+        let held = &self.document.instances[row];
+        let files = &pushed.structure.instances;
+        let at = (files.iter())
+            .position(|file| file.settings_id == held.settings_id)
+            .ok_or(SENT_ELSEWHERE)?;
+        let file = decode_rows_with_structure(pushed.files, files, &[at])
+            .map_err(|_| "the files' instances do not read")?;
+        let (was, now) = (&held.properties, &file[0].properties);
+        let refers =
+            |value: Option<&Value>| value.is_some_and(reconciliation_value_contains_reference);
+        Ok((was.keys().chain(now.keys()))
+            .filter(|name| {
+                let (was, now) = (was.get(*name), now.get(*name));
+                was != now || refers(was) || refers(now)
+            })
+            .cloned()
+            .collect())
     }
 
     /// Gives the instances at `came` the ids that the files have for those of
@@ -645,9 +847,9 @@ impl<'t> StructurePull<'t> {
         Ok(())
     }
 
-    /// Whether a pull counts what the store holds now, of which the rows at
-    /// `captured` came from Studio, as what the files hold.
-    fn stands_in(&self, pushed: &PushedStore<'_>, captured: &[usize]) -> Taken<bool> {
+    /// Where the files hold each instance, if they hold the same ones at the
+    /// same places.
+    fn stands_in(&self, pushed: &PushedStore<'_>) -> Option<Vec<Option<usize>>> {
         let (rows, files) = (&self.document.instances, &pushed.structure.instances);
         let places = (files.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.as_str(), row))
@@ -665,16 +867,32 @@ impl<'t> StructurePull<'t> {
                 .then_some(place)
             })
             .collect::<Vec<_>>();
-        if rows.len() != files.len() || in_files.contains(&None) {
-            return Ok(false);
-        }
-        let held = captured.iter().filter_map(|row| in_files[*row]);
-        let held = decode_rows_with_structure(pushed.files, files, &held.collect::<Vec<_>>())
-            .map_err(|_| "the files' instances do not read")?;
+        (rows.len() == files.len() && !in_files.contains(&None)).then_some(in_files)
+    }
+
+    /// The files' store, which holds each instance where `in_files` says, with
+    /// what Studio holds of the instances at `captured`, or as it is where a
+    /// pull counts that as no change.
+    fn taken_into(
+        &self,
+        pushed: &PushedStore<'_>,
+        in_files: &[Option<usize>],
+        captured: &[usize],
+    ) -> Taken<Vec<u8>> {
+        let unread = |_| "the files' instances do not read".to_string();
+        let mut taken = (captured.iter())
+            .filter_map(|row| Some((in_files[*row]?, *row)))
+            .collect::<Vec<_>>();
+        taken.sort_unstable();
+        let at = taken.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+        let (mut document, mut retained) =
+            decode_for_property_edit(pushed.files).map_err(unread)?;
+        retained.materialize(&mut document, &at).map_err(unread)?;
         let (mut as_held, mut as_named) = (true, true);
-        for (row, held) in captured.iter().zip(&held) {
-            let mut row = rows[*row].clone();
-            remap_references(&mut row, &in_files);
+        for (at, row) in taken {
+            let held = &mut document.instances[at];
+            let mut row = self.document.instances[row].clone();
+            remap_references(&mut row, in_files);
             let same = pulled_instance_values_unchanged(held, &row, Some(self.service));
             let Ok(Some((same_held, same_named))) = same else {
                 return Err("an enum item of a changed instance gains its type".into());
@@ -682,8 +900,13 @@ impl<'t> StructurePull<'t> {
             let same_id = held.properties.get("UniqueId") == row.properties.get("UniqueId");
             as_held &= same_held && same_id;
             as_named &= same_named && same_id;
+            held.properties = row.properties;
+            held.attributes = row.attributes;
         }
-        Ok(as_held || as_named)
+        if as_held || as_named {
+            return Ok(pushed.files.to_vec());
+        }
+        (retained.encode(&document)).map_err(|_| "the store does not encode".to_string())
     }
 
     /// The file of each script of the store.
@@ -969,6 +1192,7 @@ impl CapturedRows {
             rows,
             outside: numbers(&mut outside.iter().map(|id| Some(id.as_str())))?,
             texts,
+            alone: Vec::new(),
         })
     }
 }
@@ -981,6 +1205,7 @@ pub(super) fn restructured_stores(
     touched: &TouchedServices,
 ) -> Result<std::result::Result<TouchedStores, Refused>> {
     let started = Instant::now();
+    let planning = crate::app::profile::span("structure pull planned");
     let known = |service: &str, ids: &[u64]| {
         (bridge
             .captured_identities
@@ -993,10 +1218,13 @@ pub(super) fn restructured_stores(
     let mut plans = Vec::new();
     for (service, entries) in touched {
         let entries = entries.as_deref().unwrap_or_default();
-        let store = stores.iter().find(|(name, ..)| name == service);
-        let Some((_, store, SnapshotEntry::File(bytes))) = store else {
+        let mut of_service = stores.iter().filter(|(name, ..)| name == service);
+        let Some((_, store, SnapshotEntry::File(bytes))) = of_service.next() else {
             return refused(Refused::of(service, "the baseline holds no store of it"));
         };
+        if of_service.next().is_some() {
+            return refused(Refused::of(service, "several stores hold it"));
+        }
         match StructurePull::plan(service, bytes, entries, &|ids| known(service, ids)) {
             Ok(plan) => plans.push((store, bytes, plan)),
             Err(reason) => return refused(Refused::of(service, reason)),
@@ -1023,12 +1251,16 @@ pub(super) fn restructured_stores(
         })
         .collect::<ChosenInstances>();
     let planned_ms = elapsed_ms(started);
+    drop(planning);
+    let capturing = crate::app::profile::span("touched instances captured");
     let (exported, read) = std::thread::scope(|scope| {
         let read = scope.spawn(|| {
             (plans.iter())
                 .map(|(_, held, plan)| {
                     let files = sent.stores.get(plan.service);
+                    let comparing = crate::app::profile::span("pushed instances found");
                     let pushed = files.map(|files| PushedStore::of(held, files));
+                    drop(comparing);
                     Ok((plan.references()?, pushed.transpose()?))
                 })
                 .collect::<Result<Vec<_>>>()
@@ -1046,27 +1278,48 @@ pub(super) fn restructured_stores(
         }
     };
     let captured_ms = elapsed_ms(started);
-    let premise = match proof {
-        None => ScopedPremise::Held,
-        Some(proof) => {
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(10)),
-            )?;
-            ensure_plugin_api_ok(&state)?;
+    drop(capturing);
+    let copies = (plans.iter())
+        .flat_map(|(.., plan)| &plan.alone)
+        .map(|(entry, _)| ChosenInstance {
+            path_segments: entry.path_segments.clone(),
+            path_ordinals: (entry.path_ordinals.iter())
+                .map(|ordinal| *ordinal as usize)
+                .collect(),
+            debug_id: (entry.fields.as_ref()).map_or_else(String::new, |f| f.debug_id.clone()),
+        })
+        .collect::<Vec<_>>();
+    let mut premise = ScopedPremise::Held;
+    let mut copied = Vec::new();
+    if proof.is_some() || !copies.is_empty() {
+        let classes = (plans.iter())
+            .flat_map(|(.., plan)| plan.classes_alone())
+            .collect::<BTreeSet<_>>();
+        let state = bridge.call_for_runtime_with_timeout(
+            "getStudioChangeState",
+            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+                "propertySchemaClasses": (!classes.is_empty()).then_some(&classes),
+                "copies": (!copies.is_empty()).then_some(&copies)}),
+            BridgeTarget::Edit,
+            runtime,
+            Some(Duration::from_secs(10)),
+        )?;
+        ensure_plugin_api_ok(&state)?;
+        if proof.is_some() && state["pushProofMatches"] != true {
             let since = ProofScope::parse(&state["pushProofScope"]);
-            if state["pushProofMatches"] == true {
-                ScopedPremise::Held
-            } else if StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
-                ScopedPremise::Inside
-            } else {
+            if !StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
                 return refused("Studio moved outside the captured instances during the capture");
             }
+            premise = ScopedPremise::Inside;
         }
-    };
+        let read = conversions_in(&state, classes)
+            .and_then(|conversions| copies_in(&state, &copies, &conversions));
+        let Ok(read) = read else {
+            return refused("the copies of the instances did not read");
+        };
+        copied = read;
+    }
+    let mut copied = copied.into_iter();
     let mut stores = Vec::new();
     let mut whole = BTreeSet::new();
     for ((store, _, plan), (references, pushed)) in plans.iter_mut().zip(read) {
@@ -1074,7 +1327,7 @@ pub(super) fn restructured_stores(
         if let Some(None) = pushed {
             return refused(Refused::of(service, "a push changed what no id tells"));
         }
-        let captured = match exported.remove(service) {
+        let mut captured = match exported.remove(service) {
             Some(parts) => match CapturedRows::of(service, parts) {
                 Ok(captured) => captured,
                 Err(error) => return refused(Refused::of(service, format!("{error:#}"))),
@@ -1083,9 +1336,11 @@ pub(super) fn restructured_stores(
                 rows: Vec::new(),
                 outside: Vec::new(),
                 texts: Vec::new(),
+                alone: Vec::new(),
             },
         };
-        let as_pulled = (&*references, sent.values.get(service), for_files);
+        captured.alone.extend((&mut copied).take(plan.alone.len()));
+        let as_pulled = (&*references, sent, for_files);
         let pushed = pushed.flatten();
         match plan.files(
             (held, store),

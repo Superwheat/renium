@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -6,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -895,6 +897,26 @@ fn replace_with_parts<'a>(
 }
 
 pub(crate) fn sanitize_name(input: &str) -> String {
+    sanitized_name(input).into_owned()
+}
+
+/// `sanitize_name`, which leaves nearly every name as it is.
+pub(crate) fn sanitized_name(input: &str) -> Cow<'_, str> {
+    let plain = |byte: u8| {
+        (b' '..0x7f).contains(&byte)
+            && !matches!(
+                byte,
+                b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+    };
+    let bytes = input.as_bytes();
+    if (1..=100).contains(&bytes.len())
+        && bytes.iter().copied().all(plain)
+        && !matches!(bytes.last(), Some(b' ' | b'.'))
+        && !is_windows_reserved_name(input)
+    {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         let invalid = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
@@ -922,7 +944,7 @@ pub(crate) fn sanitize_name(input: &str) -> String {
     if is_windows_reserved_name(&final_name) {
         final_name.insert(0, '_');
     }
-    final_name
+    Cow::Owned(final_name)
 }
 
 pub(crate) fn sanitize_ascii_identifier(value: &str) -> String {
@@ -939,17 +961,24 @@ pub(crate) fn sanitize_ascii_identifier(value: &str) -> String {
 }
 
 pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            })
+    let stem = name.split('.').next().unwrap_or(name);
+    let is =
+        |names: &[&str], name: &str| names.iter().any(|known| known.eq_ignore_ascii_case(name));
+    match stem.len() {
+        3 => is(&["CON", "PRN", "AUX", "NUL"], stem),
+        4 => matches!(stem.as_bytes()[3], b'1'..=b'9') && is(&["COM", "LPT"], &stem[..3]),
+        _ => false,
+    }
 }
 
 pub(crate) fn normalized_child_stem_key(value: &str) -> String {
+    if value.is_ascii() {
+        let mut key = value.to_ascii_lowercase();
+        if key.contains('\\') {
+            key = key.replace('\\', "/");
+        }
+        return key;
+    }
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch == '\\' {
@@ -961,13 +990,16 @@ pub(crate) fn normalized_child_stem_key(value: &str) -> String {
     out
 }
 
+/// The stem of an instance's files beside those of its siblings before it:
+/// `used_stem_keys` are theirs, and `next_suffix_by_base` the next number for
+/// each that more than one of them would have.
 pub(crate) fn unique_child_stem(
     raw_name: &str,
     class_name: &str,
-    used_stem_keys: &mut HashSet<String>,
-    next_suffix_by_base: &mut HashMap<String, usize>,
+    used_stem_keys: &mut AHashSet<String>,
+    next_suffix_by_base: &mut AHashMap<String, usize>,
 ) -> String {
-    let base = sanitize_name(raw_name);
+    let base = sanitized_name(raw_name);
     let base_key = normalized_child_stem_key(&base);
     // `init.*` names the containing directory's own script, and a module's file
     // `Name.server.luau` would be of the Script `Name`.
@@ -976,9 +1008,9 @@ pub(crate) fn unique_child_stem(
         .find_map(|kind| base_key.strip_suffix(kind));
     let of_another =
         kind.unwrap_or(&base_key) == "init" || class_name == "ModuleScript" && kind.is_some();
-    if !of_another && used_stem_keys.insert(base_key.clone()) {
-        next_suffix_by_base.entry(base_key).or_insert(2);
-        return base;
+    if !of_another && !used_stem_keys.contains(&base_key) {
+        used_stem_keys.insert(base_key);
+        return base.into_owned();
     }
 
     let next_suffix = next_suffix_by_base.entry(base_key).or_insert(2);

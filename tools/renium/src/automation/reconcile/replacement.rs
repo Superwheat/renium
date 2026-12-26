@@ -1112,15 +1112,11 @@ fn changed_instances_alone(
     imports_heavy: bool,
     viewport_first: bool,
 ) -> Result<ChangedInstances> {
-    use sha2::{Digest, Sha256};
     type Pairs = Mutex<HashSet<([u8; 32], [u8; 32], bool)>>;
     static SAME: std::sync::OnceLock<Pairs> = std::sync::OnceLock::new();
     let pair = match (desired, observed) {
         (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(studio))) => {
-            let (files, studio) = rayon::join(
-                || <[u8; 32]>::from(Sha256::digest(files)),
-                || <[u8; 32]>::from(Sha256::digest(studio)),
-            );
+            let (files, studio) = rayon::join(|| files.digest(), || studio.digest());
             Some((files, studio, viewport_first))
         }
         _ => None,
@@ -3260,9 +3256,9 @@ mod heavy_delta_tests {
             crate::settings::bytecode::encode_settings_bytecode(&obs_swapped_ref).unwrap();
         let same_key = copies_key(&desired_bytes, &obs_same_bytes);
         let swap_key = copies_key(&desired_bytes, &obs_swap_bytes);
-        let desired_entry = SnapshotEntry::File(desired_bytes);
-        let obs_same_entry = SnapshotEntry::File(obs_same_bytes);
-        let obs_swap_entry = SnapshotEntry::File(obs_swap_bytes);
+        let desired_entry = SnapshotEntry::file(desired_bytes);
+        let obs_same_entry = SnapshotEntry::file(obs_same_bytes);
+        let obs_swap_entry = SnapshotEntry::file(obs_swap_bytes);
 
         let path = Path::new("instances/Workspace.renium");
         let res = changed_instances_alone(

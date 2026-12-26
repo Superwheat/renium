@@ -15,7 +15,7 @@ use crate::project::storage;
 use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
+use crate::system::files::{case_folded_path_key, read_file_if_present};
 use crate::system::project_access;
 
 #[path = "older_history.rs"]
@@ -315,7 +315,7 @@ pub(crate) fn ensure_published_state(
             (None, None) => true,
             (Some(PublishEntryState::Directory), Some(SnapshotEntry::Directory)) => true,
             (Some(PublishEntryState::File { sha256, .. }), Some(SnapshotEntry::File(bytes))) => {
-                *sha256 == sha256_hex(bytes)
+                sha256 == bytes.sha256()
             }
             (Some(PublishEntryState::Symlink(_)), Some(SnapshotEntry::Symlink { .. })) => true,
             _ => false,
@@ -1643,7 +1643,7 @@ impl<'a> Undo<'a> {
         let set = |snapshot: &mut ProjectSnapshot, path: &Path, bytes: Option<Vec<u8>>| {
             match bytes {
                 Some(bytes) => {
-                    let entry = SnapshotEntry::File(bytes);
+                    let entry = SnapshotEntry::file(bytes);
                     snapshot.entries.insert(path.to_path_buf(), entry)
                 }
                 None => snapshot.entries.remove(path),
@@ -1731,7 +1731,7 @@ impl<'a> Undo<'a> {
                     {
                         continue;
                     }
-                    back.insert(path.clone(), Some(bytes.clone()));
+                    back.insert(path.clone(), Some(bytes.to_vec()));
                 }
                 None if bytes_now(path).is_some() => {
                     back.insert(path.clone(), None);
@@ -1907,7 +1907,7 @@ mod tests {
         ProjectSnapshot {
             entries: files
                 .iter()
-                .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::File(bytes.to_vec())))
+                .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::file(bytes.to_vec())))
                 .collect(),
         }
     }
@@ -2425,7 +2425,7 @@ mod tests {
             .map(|(name, value)| (named(name), value));
         let command = |undid: &str, [before, after]: [f64; 2]| -> Result<String> {
             let [before, after] = [before, after].map(|value| {
-                let entries = [(store.clone(), SnapshotEntry::File(bytes(value)?))].into();
+                let entries = [(store.clone(), SnapshotEntry::file(bytes(value)?))].into();
                 Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
             });
             let paths = HashSet::from([store.clone()]);
@@ -2466,7 +2466,9 @@ mod tests {
             values: own.clone().into(),
             ..Default::default()
         };
-        let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
+        let last = last_sync(0.0)?.kept(&store);
+        let kept = StoreBefore::beside(last, bytes(0.25)?, true);
+        let kept = own_values(&kept, (&edited, &found))?;
         let own = OwnOfStore {
             values: own.into(),
             synced: [(named("Transparency"), Some(json!(0.0)))].into(),
@@ -2487,7 +2489,7 @@ mod tests {
             fs::write(root.join(&store), bytes(to)?)?;
             let held = edit.merged_from(&root)?.context("a merging edit")?;
             assert_eq!(part(held[&store].as_ref().unwrap())?, was, "{from}");
-            let entries = [(store.clone(), SnapshotEntry::File(bytes(to)?))].into();
+            let entries = [(store.clone(), SnapshotEntry::file(bytes(to)?))].into();
             let project = ProjectSnapshot { entries };
             let last = last_sync(if both == to { 0.0 } else { from })?;
             let settled = edit.settled_beside_work(&root, &last, &project)?;

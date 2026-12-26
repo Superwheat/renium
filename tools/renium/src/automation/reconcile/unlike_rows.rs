@@ -128,7 +128,7 @@ pub(super) fn unlike_rows(
     };
     let in_all = taken(base, &rows.sides[0], &in_all)?;
     let copies = (rows.sides.into_par_iter())
-        .zip([base.clone(), studio, files])
+        .zip([base.to_vec(), studio, files])
         .zip(stands.into_par_iter().zip(read).zip(&rows.in_base))
         .map(|((side, store), ((stands, read), in_base))| {
             let own = read.iter().copied().filter(|row| !is_shared(row));
@@ -158,7 +158,7 @@ pub(super) fn unlike_rows(
                 instances,
             };
             let copy = CopyRead {
-                store,
+                store: store.to_vec(),
                 structure,
                 stands,
                 read,
@@ -710,7 +710,7 @@ pub(super) fn with_the_files_ids(
     studio: &ProjectSnapshot,
     (kept, synced): (
         impl Fn(&Path) -> Option<Vec<String>> + Sync,
-        impl Fn(&Path) -> Option<Vec<u8>> + Sync,
+        impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> ProjectSnapshot {
     let aligned = |(path, held): (&PathBuf, &SnapshotEntry)| {
@@ -722,7 +722,10 @@ pub(super) fn with_the_files_ids(
         if held == files || !is_block_store(held) || !is_block_store(files) {
             return None;
         }
-        let (store, theirs) = (BlockStore::open(held).ok()?, BlockStore::open(files).ok()?);
+        let (store, theirs) = (
+            BlockStore::open(&**held).ok()?,
+            BlockStore::open(&**files).ok()?,
+        );
         if store.holds_structure_of(&theirs) {
             return None;
         }
@@ -736,13 +739,13 @@ pub(super) fn with_the_files_ids(
             .or_else(in_another_order)
             .or_else(as_kept)
             .or_else(|| {
-                let synced = synced(path).filter(|synced| synced != files)?;
+                let synced = synced(path).filter(|synced| files != synced)?;
                 under_ids_of(&synced, held).ok()?
             })
     };
     let entries = (studio.entries.par_iter())
         .map(|(path, held)| {
-            let entry = aligned((path, held)).map_or_else(|| held.clone(), SnapshotEntry::File);
+            let entry = aligned((path, held)).map_or_else(|| held.clone(), SnapshotEntry::file);
             (path.clone(), entry)
         })
         .collect();

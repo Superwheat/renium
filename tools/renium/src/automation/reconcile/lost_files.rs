@@ -81,7 +81,7 @@ impl LostFiles {
             found
                 .files
                 .entries
-                .insert((*path).clone(), SnapshotEntry::File(store));
+                .insert((*path).clone(), SnapshotEntry::file(store));
             let ids = folders
                 .keys()
                 .map(|row| &structure.instances[*row].settings_id);
@@ -135,7 +135,7 @@ impl LostFiles {
                 read_as(studio, &scripts);
             }
             let store = if changes.editor.contains(&path) {
-                SnapshotEntry::File(store)
+                SnapshotEntry::file(store)
             } else {
                 sides.editor.entries[&path].clone()
             };

@@ -249,7 +249,7 @@ impl Known {
         let last_sync = self.path.with_extension("pull.rmp");
         let synced = std::cell::LazyCell::new(|| {
             let bytes = SyncedFiles::read(last_sync).ok()??.kept(path)?;
-            decoded_settings_document(Some(&SnapshotEntry::File(bytes))).ok()
+            decoded_settings_document(Some(&SnapshotEntry::file(bytes))).ok()
         });
         let (files, studio) = (files()?, studio()?);
         if files == studio {
@@ -258,8 +258,8 @@ impl Known {
             }
             return Ok(None);
         }
-        let files = decoded_settings_document(Some(&SnapshotEntry::File(files)))?;
-        let mut studio = decoded_settings_document(Some(&SnapshotEntry::File(studio)))?;
+        let files = decoded_settings_document(Some(&SnapshotEntry::file(files)))?;
+        let mut studio = decoded_settings_document(Some(&SnapshotEntry::file(studio)))?;
         let given = self.give(&target, (&files, &|| synced.as_ref()), &mut studio);
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
@@ -341,7 +341,7 @@ impl Known {
             let left = self.without(&target, store, |row| {
                 row.studio.clone().filter(|_| row.is_of(services))
             })?;
-            studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::File(store)))));
+            studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::file(store)))));
         }
         Ok(Some(studio))
     }
@@ -361,7 +361,7 @@ impl Known {
     pub(crate) fn forget_replaced(files: &SyncedFiles, stores: &[(PathBuf, String)]) -> Result<()> {
         let mut known = Self::read(files.unkept_path())?;
         for (path, _) in stores {
-            let synced = || files.kept(path).map(SnapshotEntry::File);
+            let synced = || files.kept(path).map(SnapshotEntry::file);
             known.forget(path, synced, |_, _| false)?;
         }
         known.save()
@@ -498,7 +498,7 @@ pub(super) fn leave_unsent(
                     && wanted.is_some_and(|wanted| !row.same(&wanted, held))
             })
         })?;
-        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::File(bytes))));
+        (synced.entries).extend(left.map(|bytes| (path.clone(), SnapshotEntry::file(bytes))));
     }
     Ok(())
 }
@@ -524,8 +524,8 @@ pub(super) fn stand_in(
         if !is_store_path(path) {
             continue;
         }
-        if let Some(bytes) = known.stand_in(path, || Ok(wanted.clone()), || Ok(bytes.clone()))? {
-            *held = SnapshotEntry::File(bytes);
+        if let Some(bytes) = known.stand_in(path, || Ok(wanted.to_vec()), || Ok(bytes.to_vec()))? {
+            *held = SnapshotEntry::file(bytes);
         }
     }
     known.save()
@@ -670,7 +670,7 @@ fn take(
     let bytes = encode_settings_bytecode(&held)?;
     observed
         .entries
-        .insert(path.to_path_buf(), SnapshotEntry::File(bytes));
+        .insert(path.to_path_buf(), SnapshotEntry::file(bytes));
     Ok(Some(unkept))
 }
 

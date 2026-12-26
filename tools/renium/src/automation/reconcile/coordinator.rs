@@ -3009,7 +3009,7 @@ impl Coordinator {
             let Some(SnapshotEntry::File(bytes)) = baseline.entries.get(&relative) else {
                 continue;
             };
-            let content = String::from_utf8(bytes.clone())
+            let content = String::from_utf8(bytes.to_vec())
                 .with_context(|| format!("Baseline file {} is not UTF-8", relative.display()))?;
             files.insert(absolute.to_string_lossy().into_owned(), content);
         }
@@ -3803,7 +3803,7 @@ mod decision_tests {
             })
             .unwrap();
             ProjectSnapshot {
-                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::File(bytes))]),
+                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::file(bytes))]),
             }
         })
     }
@@ -3948,7 +3948,7 @@ mod pushed_alone_tests {
         let mut studio = baseline.clone();
         studio.entries.insert(
             rs_store_rel.clone(),
-            SnapshotEntry::File(studio_rs_store.clone()),
+            SnapshotEntry::file(studio_rs_store.clone()),
         );
 
         let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -3962,16 +3962,13 @@ mod pushed_alone_tests {
             conflicts.is_empty(),
             "disjoint file and Studio edits must not conflict"
         );
-        assert!(
-            merged.entries.get(&ws_script_rel)
-                == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
-        );
+        assert!(merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n")));
         assert!(
             merged.entries.get(&rs_linked_rel)
-                == Some(&SnapshotEntry::File(b"return 'linked-v2'\n".to_vec()))
+                == Some(&SnapshotEntry::file(b"return 'linked-v2'\n"))
         );
         assert!(merged.entries.get(&ws_store_rel) == editor.entries.get(&ws_store_rel));
-        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::File(studio_rs_store)));
+        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::file(studio_rs_store)));
         Ok(())
     }
 
@@ -4147,16 +4144,15 @@ mod pushed_alone_tests {
                 b"return 'v1'\n"
             );
             assert!(
-                editor.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                editor.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(
                 studio.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 studio.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
 
             let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -4168,17 +4164,16 @@ mod pushed_alone_tests {
             )?;
             assert!(conflicts.is_empty(), "{conflicts:?}");
             assert!(
-                merged.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(merged.entries.get(&ws_store_rel) == offline_editor.entries.get(&ws_store_rel));
             assert!(
                 merged.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 merged.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
         }
 
@@ -4239,7 +4234,7 @@ mod pushed_alone_tests {
             Ok(bytes)
         };
         let snap = |bytes: Vec<u8>| ProjectSnapshot {
-            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::File(bytes))]),
+            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::file(bytes))]),
         };
 
         let base_bytes = make_store(0.25, false)?;
@@ -4261,7 +4256,7 @@ mod pushed_alone_tests {
             "one-sided v12 store merge must not hold a full aligned_studio document"
         );
         assert!(
-            merged.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes.clone()))
+            merged.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes.clone()))
         );
 
         let (merged_studio, conflicts_studio, changes_studio) = merge_snapshots_with_changes(
@@ -4275,7 +4270,7 @@ mod pushed_alone_tests {
         assert!(changes_studio.editor.contains(&store_path));
         assert!(changes_studio.studio.is_empty());
         assert!(changes_studio.aligned_studio.is_empty());
-        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes)));
+        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes)));
 
         let pkg_base = make_store(0.25, true)?;
         let pkg_removed = make_store(0.25, false)?;

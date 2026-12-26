@@ -5,6 +5,7 @@ pub(crate) fn fixture() -> BridgeServer {
         verified_full_pushes: Default::default(),
         captured_identities: Default::default(),
         live_attribute_relays: Mutex::new(HashMap::new()),
+        terrain_watches: Mutex::default(),
         channels: (0..2)
             .map(|port| {
                 Arc::new(BridgeChannel {

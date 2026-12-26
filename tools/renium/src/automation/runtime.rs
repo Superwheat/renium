@@ -53,6 +53,7 @@ use crate::studio::bridge::{
 };
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
+use crate::system::listing::ListedOnce;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
 
@@ -860,10 +861,11 @@ fn pull_publication(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
     mut args: PullArgs,
-    live: bool,
+    (live, listed): (bool, ListedOnce),
 ) -> Result<PublishedProjectChanges> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
     let baseline_of = |args: &PullArgs| {
+        let _span = crate::app::profile::span("baseline of the pull");
         pull_baseline(context, bridge, args).unwrap_or_else(|error| {
             log_global(
                 5,
@@ -877,9 +879,12 @@ fn pull_publication(
     let synced = synced.is_some_and(|last| !last.hashes.is_empty());
     let mut baseline = baseline_of(&args)
         .filter(|baseline| synced || matches!(baseline, PullBaseline::Capture(_)));
-    if let Some(PullBaseline::Unchanged) = baseline {
+    drop(listed);
+    if let Some(PullBaseline::Unchanged(unsent)) = baseline {
         crate::snapshot::export::record_bridge_sync_completion(bridge)?;
-        return Ok(PublishedProjectChanges::default());
+        let mut published = PublishedProjectChanges::default();
+        published.kept_beside(unsent);
+        return Ok(published);
     }
     if let Some(PullBaseline::Scoped(scoped)) = baseline {
         if let Some(published) = scoped.run(
@@ -931,12 +936,14 @@ pub(crate) fn pull_into_files(
     use crate::automation::reconcile::{
         Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
     };
+    let listed = ListedOnce::begin();
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
         let root = Path::new(&context.root);
+        let _span = crate::app::profile::span("moved files followed");
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
@@ -950,19 +957,24 @@ pub(crate) fn pull_into_files(
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
     let pending_ack = pending_change_ack(bridge, &parsed_services)?;
     let last = synced.clone();
-    let mut published = pull_publication(context, bridge, &info, args, live)?;
+    let mut published = pull_publication(context, bridge, &info, args, (live, listed))?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
+    let _span = crate::app::profile::span("pull recorded");
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
+    let remembering = crate::app::profile::span("last sync remembered");
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
         &published.settled,
         published.both.clone(),
     )?;
+    drop(remembering);
     remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    let learning = crate::app::profile::span("place state learnt");
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
+    drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -2716,6 +2728,7 @@ fn push_operation(
     }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
+    let _listed = ListedOnce::begin();
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -5917,6 +5930,13 @@ fn execute_gated(
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
+    if matches!(gate, Some(None))
+        && matches!(request.op, op::LUAU | op::WAIT | op::SHOT)
+        && let Some(context) = request.cx
+    {
+        let _files = crate::app::profile::span("wait for the files saved before");
+        state.live_sync().wait_for_saved_files(context);
+    }
     let queued = crate::daemon::memory::queue_request(
         served_name(request, state),
         request
@@ -6003,6 +6023,12 @@ fn execute_gated(
     let _settlement_cleanup = automation::reconcile::import_settle::RequestCleanup;
     drop(queued);
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
+    if result.is_ok()
+        && matches!(request.op, op::PULL | op::PUSH)
+        && let Some(context) = request.cx.and_then(|id| state.context(id))
+    {
+        automation::live::watch_terrain(bridge, &context);
+    }
     if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
         && !bridge.is_connected(runtime_id)
         && let Some(ended) = sessions::how_it_ended(bridge, owner)

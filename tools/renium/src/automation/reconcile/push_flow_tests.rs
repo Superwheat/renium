@@ -22,11 +22,21 @@ struct MutationInput<'a> {
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
 type Export = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Published>>;
+type Touched = Box<dyn Fn(&ProjectSnapshot, &StudioMoved) -> Result<TouchedStores>>;
 thread_local! {
     static CAPTURES: RefCell<VecDeque<Capture>> = RefCell::new(VecDeque::new());
     static MUTATION: RefCell<Option<Mutation>> = RefCell::new(None);
     static REQUESTED: RefCell<Vec<(Vec<String>, PathBuf)>> = const { RefCell::new(Vec::new()) };
     static EXPORT: RefCell<Option<Export>> = const { RefCell::new(None) };
+    static TOUCHED: RefCell<Option<Touched>> = const { RefCell::new(None) };
+}
+
+/// Answers what Studio `moved` since the files were `held`.
+pub(super) fn touched(
+    held: &ProjectSnapshot,
+    moved: &StudioMoved,
+) -> Option<Result<TouchedStores>> {
+    TOUCHED.with(|slot| slot.borrow().as_ref().map(|answer| answer(held, moved)))
 }
 
 /// Answers the capture and publish of a scoped pull's services, which runs
@@ -134,6 +144,9 @@ struct Tracker {
     fail_requests: Option<&'static str>,
     /// When Studio changed last since it opened its place, 0 for never.
     changed_at: Option<u64>,
+    /// What Studio held each time it changed, for one whose proofs tell the
+    /// last of these; empty for the proofs above.
+    studio: Vec<sim::Tree>,
 }
 
 impl Default for Tracker {
@@ -157,6 +170,7 @@ impl Default for Tracker {
             answer: None,
             fail_requests: None,
             changed_at: None,
+            studio: Vec::new(),
         }
     }
 }
@@ -164,7 +178,11 @@ impl Default for Tracker {
 /// Studio's reply to `params`: a proof holds unless it expired or Studio
 /// changed since, and one it keeps holds the same way.
 fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
+    let version = |proof: &Value| proof["version"].as_u64().map(|version| version as usize);
     let differs = |proof: &Value| {
+        if !tracker.studio.is_empty() {
+            return version(proof) != Some(tracker.studio.len());
+        }
         proof["expired"] == true
             || (tracker.committed && proof["held"] == true)
             || (tracker.changed_since_commit && proof["test"] == true)
@@ -176,6 +194,14 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
         if params["scopeFrom"]["retired"] == true {
             return json!({"unknown": "proof retired"});
         }
+        if let Some(now) = tracker.studio.last() {
+            let since = [&params["scopeFrom"], verify].into_iter().find_map(version);
+            let since = since.and_then(|version| tracker.studio.get(version - 1));
+            return match since {
+                Some(since) => json!({"services": since.services_unlike(now), "touched": {}}),
+                None => json!({"unknown": "no such proof"}),
+            };
+        }
         tracker.answer.clone().unwrap_or_else(|| {
             tracker.scope.as_ref().map_or_else(
                 || json!({"unknown": "Terrain unavailable"}),
@@ -185,18 +211,28 @@ fn tracker_reply(tracker: &Tracker, params: &Value, runtime: &str) -> Value {
     });
     let retain = &params["retainPushProof"];
     let retained = (!retain.is_null() && !differs(retain)).then(|| retain.clone());
+    let unmoved = || {
+        let services = sync_services().into_iter();
+        services.map(|service| (service, json!(0))).collect::<Map<_, _>>()
+    };
     let mut reply = json!({
         "pushProofMatches": matches, "pushProofScope": scope,
         "retainedPushProof": retained, "retainedPushProofLocal": true,
         "pushProofContinues": !params["continuesPushProof"].is_null() && retained.is_some(),
-        "verifiedPushProof": {"test": true}, "runtimeId": runtime,
-        "seq": 0, "tracking": true, "serviceGenerations": tracker.edits,
+        "verifiedPushProof": match tracker.studio.len() {
+            0 => json!({"test": true}),
+            version => json!({"version": version}),
+        },
+        "runtimeId": runtime,
+        "seq": 0, "tracking": true,
+        "serviceGenerations": match tracker.studio.is_empty() {
+            true => tracker.edits.clone(),
+            false => unmoved(),
+        },
         "changedAt": tracker.changed_at
     });
     if tracker.checkpoint {
-        let generations = (sync_services().into_iter())
-            .map(|service| (service, json!(0)))
-            .collect::<Map<_, _>>();
+        let generations = unmoved();
         reply["trackedServices"] = json!(generations.len());
         reply["dirtyServices"] = json!(tracker.dirty);
         reply["fullSyncServices"] = json!([]);
@@ -486,7 +522,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         BTreeMap::new(),
     )?;
     let snapshot = |bytes: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([(store.clone(), SnapshotEntry::File(bytes.to_vec()))]),
+        entries: BTreeMap::from([(store.clone(), SnapshotEntry::file(bytes.to_vec()))]),
     };
     remember_pushed(
         context,
@@ -502,7 +538,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     fs::write(root.join(&store), b"edited")?;
     let sent = std::slice::from_ref(&store);
     super::types::remember_beside_edits(context, bridge, sent, &snapshot(b"sent"))?;
-    assert_eq!(synced()?.kept(&store).as_deref(), Some(&b"sent"[..]));
+    assert!(synced()?.kept(&store) == Some("sent".into()));
     let mut live = StoredSnapshot::write(root, &key, &fixture.desired)?;
     live.replace_scopes(root, &key, std::slice::from_ref(&store), &snapshot(b"live"))?;
     remember_sent(
@@ -734,13 +770,13 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         held(&[("Old", 0, "1"), ("Gone", 0, "")])?,
         held(&[("Old", 0, "2"), ("New", 0, "3")])?,
     ];
-    let changed = changed.map(SnapshotEntry::File);
+    let changed = changed.map(SnapshotEntry::file);
     let alone = [
         held(&[("Old", 0, "1")])?,
         held(&[("Old", 0, "2"), ("New", 0, "3")])?,
         held(&[("Old", 0, "3"), ("New", 0, "3")])?,
     ];
-    let alone = alone.map(SnapshotEntry::File);
+    let alone = alone.map(SnapshotEntry::file);
     let mut args = Fixture::new()?.push_args();
     args.upsert_instances_only = true;
     for (from, part) in [(0, "Gone New3 Old2"), (1, "Gone Old2")] {
@@ -820,7 +856,7 @@ fn committed_deferred_failures_survive_full_push_readback_without_masking_other_
         let mut readback = fixture.desired.clone();
         readback.entries.insert(
             store.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&observed)?),
+            SnapshotEntry::file(encode_settings_bytecode(&observed)?),
         );
         CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(readback))));
         MUTATION.with(|slot| *slot.borrow_mut() = Some(Box::new(move |_, request| {
@@ -939,7 +975,7 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
         let mut studio = |(transparency, anchored)| {
             let mut studio = held.clone();
             let bytes = holding(transparency, anchored)?;
-            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes));
+            (studio.entries).insert(store.clone(), SnapshotEntry::file(bytes));
             anyhow::Ok(studio)
         };
         replace_capture(studio(before)?);
@@ -1132,7 +1168,7 @@ fn reconcile_keeps_pending_deferred_fields_and_retries_against_the_actual_baseli
                 snapshot.entries.remove(Path::new("instances"));
                 snapshot.entries.insert(
                     store.clone(),
-                    SnapshotEntry::File(encode_settings_bytecode(doc)?),
+                    SnapshotEntry::file(encode_settings_bytecode(doc)?),
                 );
                 Ok(snapshot)
             };
@@ -2795,17 +2831,16 @@ fn settle_import(
         );
     readback.entries.insert(
         imported.clone(),
-        SnapshotEntry::File(encode_settings_bytecode(&generated)?),
+        SnapshotEntry::file(encode_settings_bytecode(&generated)?),
     );
     readback.entries.insert(
         other.clone(),
-        SnapshotEntry::File(encode_settings_bytecode(&documents.after)?),
+        SnapshotEntry::file(encode_settings_bytecode(&documents.after)?),
     );
     if elsewhere == Elsewhere::PushedScript {
-        readback.entries.insert(
-            SETTLE_SCRIPT.into(),
-            SnapshotEntry::File(b"return 2".to_vec()),
-        );
+        readback
+            .entries
+            .insert(SETTLE_SCRIPT.into(), SnapshotEntry::file(b"return 2"));
     }
     let nodes = [
         (
@@ -2849,10 +2884,9 @@ fn settle_import(
         if elsewhere == Elsewhere::PushedScript {
             fs::write(root.join(SETTLE_SCRIPT), "return 2\n")?;
             let mut pushed = baseline.project.clone();
-            pushed.entries.insert(
-                SETTLE_SCRIPT.into(),
-                SnapshotEntry::File(b"return 2\n".to_vec()),
-            );
+            pushed
+                .entries
+                .insert(SETTLE_SCRIPT.into(), SnapshotEntry::file(b"return 2\n"));
             let verified = Map::from_iter([("sourceInexact".to_string(), json!(1))]);
             baseline.sourcemap = sourcemap_after_push(&baseline, &pushed, &verified);
             baseline.project = pushed;
@@ -3044,8 +3078,8 @@ fn settle_import(
         baseline,
         whole: (whole, whole_sourcemap),
         pushed,
-        file_edit: (file_edit.0, SnapshotEntry::File(file_edit.1)),
-        saved: (saved.0, SnapshotEntry::File(saved.1)),
+        file_edit: (file_edit.0, SnapshotEntry::file(file_edit.1)),
+        saved: (saved.0, SnapshotEntry::file(saved.1)),
         asks,
         compared: verify::SETTLED_COMPARISONS.get(),
         failed,
@@ -3352,9 +3386,7 @@ fn seeded_import_settlement_reads_back_only_what_can_differ() {
         } else {
             b"return 1"
         };
-        if full.files.entries.get(Path::new(SETTLE_SCRIPT))
-            != Some(&SnapshotEntry::File(script.into()))
-        {
+        if full.files.entries.get(Path::new(SETTLE_SCRIPT)) != Some(&SnapshotEntry::file(script)) {
             return Err("the full settlement did not write Studio's script".into());
         }
         let newer = matches!(
@@ -3798,7 +3830,7 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
 
     let path = PathBuf::from("src/Workspace/Workspace.renium");
     let desired_snap = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::File(desired_bytes.clone()))]),
+        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(desired_bytes.clone()))]),
     };
     let prepared_settings = HashMap::from([(
         path.clone(),
@@ -3818,9 +3850,9 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
         "C1: large imported store must not pin whole desired document in prepared_verification"
     );
 
-    let before_entry = SnapshotEntry::File(before_bytes);
-    let desired_entry = SnapshotEntry::File(desired_bytes);
-    let observed_entry = SnapshotEntry::File(observed_bytes);
+    let before_entry = SnapshotEntry::file(before_bytes);
+    let desired_entry = SnapshotEntry::file(desired_bytes);
+    let observed_entry = SnapshotEntry::file(observed_bytes);
 
     let (mismatch_with_retained, _) = verify::settings_delta_outcome(
         &path,
@@ -4242,15 +4274,15 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
         let mut held = capture_snapshot(root, &scopes)?;
         held.entries.insert(
             store.clone(),
-            SnapshotEntry::File(document(case.studio, live, "live-")?),
+            SnapshotEntry::file(document(case.studio, live, "live-")?),
         );
         held.entries.remove(&shared);
         if !live.is_empty() {
-            let text = SnapshotEntry::File(live.as_bytes().to_vec());
+            let text = SnapshotEntry::file(live.as_bytes().to_vec());
             held.entries.insert(shared.clone(), text);
         }
         held.entries
-            .insert(theirs.clone(), SnapshotEntry::File(b"return 1".to_vec()));
+            .insert(theirs.clone(), SnapshotEntry::file(b"return 1"));
         replace_capture(held.clone());
         if case.edits_a_script {
             write(&mine, b"return 'mine'")?;
@@ -4376,7 +4408,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         if !takes {
             let mut studio = capture_snapshot(root, &scopes)?;
             let bytes = bytes("third", own)?;
-            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes));
+            (studio.entries).insert(store.clone(), SnapshotEntry::file(bytes));
             replace_capture(studio);
         }
         if own == "studio" {
@@ -4385,7 +4417,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
             tracker.scope = Some(vec!["ReplicatedStorage"]);
             let mut studio = capture_snapshot(root, std::slice::from_ref(&store))?;
             let before = if sent == "first" { "fourth" } else { "third" };
-            (studio.entries).insert(store.clone(), SnapshotEntry::File(bytes(before, own)?));
+            (studio.entries).insert(store.clone(), SnapshotEntry::file(bytes(before, own)?));
             replace_capture(studio);
         }
         let tracker = Arc::clone(&fixture.tracker);
@@ -4421,7 +4453,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         let held = held.with_context(|| format!("no baseline is held: {answer:?}"))?;
         let kept = held.pulled.as_ref().context("what the pull left is gone")?;
         assert_eq!(kept.proof, json!({"held": true}), "{sent}: {answer:?}");
-        let left = Some(SnapshotEntry::File(first.clone()));
+        let left = Some(SnapshotEntry::file(first.clone()));
         let expected = HeldEntries::from_iter((now != first).then_some((store.clone(), left)));
         assert!(kept.files == expected, "{sent}: {:?}", kept.files.keys());
         assert_eq!(held.left.files.contains_key(&store), own == "studio");
@@ -4487,7 +4519,7 @@ fn takes_an_edit_beside_studios_own_back(
     let taken = TakenFiles::by_edit(context, synced_files(context, bridge)?, edit);
     leased.follow(context, bridge, (None, &Map::new()), Some(taken));
     let mut studio = capture_snapshot(root, &stores)?;
-    let held = SnapshotEntry::File(bytes("fifth", "studio")?);
+    let held = SnapshotEntry::file(bytes("fifth", "studio")?);
     studio.entries.insert(store.to_path_buf(), held);
     replace_capture(studio);
     write(first)?;
@@ -4499,7 +4531,7 @@ fn takes_an_edit_beside_studios_own_back(
     let synced = bytes("fifth", "first")?;
     write(&synced)?;
     let last = synced_files(context, bridge)?;
-    assert!(last.kept(store).as_ref() == Some(&synced));
+    assert!(last.kept(store) == Some(synced.clone().into()));
     replace_capture(capture_snapshot(root, &stores)?);
     write(&bytes("fifth", "unsent")?)?;
     let edit = edited(&bytes("sixth", "unsent")?)?.merging();
@@ -4751,7 +4783,7 @@ fn a_push_finds_same_named_siblings_where_studio_has_them() -> Result<()> {
         remember_pushed(context, bridge, &scopes, &files)?;
         let mut studio = files;
         let ids = if opened { "debug:1_" } else { "debug:0_" };
-        let store_held = SnapshotEntry::File(rows(&held, "two", (ids, !opened))?);
+        let store_held = SnapshotEntry::file(rows(&held, "two", (ids, !opened))?);
         if opened {
             let apart = studio_order::Apart {
                 ids: held.iter().map(|twin| format!("twin-{twin}")).collect(),
@@ -4921,10 +4953,10 @@ fn a_push_by_id_sends_the_chosen_instance_alone() -> Result<()> {
         let edits_script = id == "kit";
         let has_script = edits_script || id == "main";
         let mut there = last;
-        let bytes = SnapshotEntry::File(held("live-", studio, "o", id != "main")?);
+        let bytes = SnapshotEntry::file(held("live-", studio, "o", id != "main")?);
         there.entries.insert(store.clone(), bytes);
         if edits_script {
-            let text = SnapshotEntry::File(theirs.as_bytes().to_vec());
+            let text = SnapshotEntry::file(theirs.as_bytes().to_vec());
             there.entries.insert(script.clone(), text);
             write(&script, mine.as_bytes())?;
         } else if has_script {
@@ -5012,7 +5044,7 @@ fn a_push_of_a_part_of_a_store_leaves_the_rest_and_so_does_its_undo() -> Result<
         write("one")?;
         let mut last = capture_snapshot(root, &scopes)?;
         remember_pushed(context, bridge, &scopes, &last)?;
-        let there = SnapshotEntry::File(held("live-", "one")?);
+        let there = SnapshotEntry::file(held("live-", "one")?);
         last.entries.insert(store.clone(), there);
         replace_capture(last);
         write("two")?;
@@ -5105,7 +5137,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         let files = stores.chain(scripts);
         let mut side = ProjectSnapshot {
             entries: files
-                .map(|(path, bytes)| (path, SnapshotEntry::File(bytes)))
+                .map(|(path, bytes)| (path, SnapshotEntry::file(bytes)))
                 .collect(),
         };
         for path in side.entries.keys().cloned().collect::<Vec<_>>() {
@@ -5189,7 +5221,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         let mut files = side(&[1, 2, 3, 4], links, false);
         let mut store = settings_document(files.entries.get(&paths[0]))?.instances;
         store[row].name = "Other".into();
-        let store = SnapshotEntry::File(encode(store));
+        let store = SnapshotEntry::file(encode(store));
         files.entries.insert(paths[0].clone(), store);
         anyhow::Ok(files)
     };
@@ -5208,7 +5240,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         SnapshotEntry::File(store) => store.clone(),
         _ => unreachable!(),
     };
-    let digest = synced.keep(&paths[0], &store(&was), None)?;
+    let digest = synced.keep(&paths[0], store(&was), None)?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
@@ -5260,7 +5292,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
                         link["pathSegments"][1] = json!(name);
                     }
                 }
-                (side.entries).insert(path.clone(), SnapshotEntry::File(encode(rows)));
+                (side.entries).insert(path.clone(), SnapshotEntry::file(encode(rows)));
             }
         }
         let [was, files, mut studio] = sides;
@@ -5324,7 +5356,7 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
     studio_order::keep_new_order(&state, vec![(twins.into(), Some(apart))])?;
     let mut studio = files;
     studio.entries.remove(twins);
-    (studio.entries).insert(store.into(), SnapshotEntry::File(link_to(3)?));
+    (studio.entries).insert(store.into(), SnapshotEntry::file(link_to(3)?));
     let mut args = fixture.push_args();
     args.replace_studio = false;
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -5420,10 +5452,10 @@ fn tells_scripts_apart(
             row.properties.insert("Source".into(), json!(marker));
             row.attributes.insert("Id".into(), json!(twin));
             store_of.instances.push(row);
-            let text = SnapshotEntry::File(format!("return {twin}").into_bytes());
+            let text = SnapshotEntry::file(format!("return {twin}").into_bytes());
             side.entries.insert(file(place), text);
         }
-        let store_of = SnapshotEntry::File(encode_settings_bytecode(&store_of)?);
+        let store_of = SnapshotEntry::file(encode_settings_bytecode(&store_of)?);
         side.entries.insert(store.into(), store_of);
         Ok(side)
     };
@@ -5566,7 +5598,7 @@ fn leaves_the_same_alone_again(
         ("src/Workspace/Other.luau", true),
         ("src/ReplicatedStorage/Other.luau", false),
     ] {
-        let script = SnapshotEntry::File(b"return 2".to_vec());
+        let script = SnapshotEntry::file(b"return 2");
         files.entries.insert(path.into(), script);
         let sides = (&files, &held.cached.project);
         let taken = held.cached.left.taken_into(context, sides)?;

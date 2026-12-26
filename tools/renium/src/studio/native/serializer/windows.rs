@@ -150,7 +150,7 @@ const PARAM_CAPTURE_MODE: usize = 5880;
 const PARAM_PARENT_OFFSET: usize = 5884;
 const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
-const MAX_ROOTS: usize = 256;
+const MAX_ROOTS: usize = super::ROOTS_PER_CAPTURE;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
+use crate::system::contents::FileBytes;
 use crate::system::files::{atomic_write_parts, hex, sha256_hex};
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +115,7 @@ impl StoredSnapshot {
                             pack: String::new(),
                             offset: 0,
                             length: bytes.len() as u64,
-                            digest: Sha256::digest(bytes).into(),
+                            digest: bytes.digest(),
                         }),
                     };
                     (path.clone(), stored)
@@ -291,7 +292,7 @@ impl StoredSnapshot {
                 .iter()
                 .filter_map(|path| synced.hashes.get_key_value(path))
             {
-                let empty = || (*digest == sha256_hex(b"")).then(Vec::new);
+                let empty = || (*digest == sha256_hex(b"")).then(|| FileBytes::from(""));
                 if let Some(entry) = texts.get(digest) {
                     now.entries.insert(path.clone(), entry.clone());
                 } else if let Some(bytes) = synced.kept(path).or_else(empty) {
@@ -422,8 +423,7 @@ impl StoredEntry {
         match (self, entry) {
             (Self::Directory, SnapshotEntry::Directory) => true,
             (Self::File(stored), SnapshotEntry::File(bytes)) => {
-                let digest: [u8; 32] = Sha256::digest(bytes).into();
-                usize::try_from(stored.length) == Ok(bytes.len()) && stored.digest == digest
+                usize::try_from(stored.length) == Ok(bytes.len()) && stored.digest == bytes.digest()
             }
             (
                 Self::Symlink {
@@ -463,7 +463,7 @@ impl StoredEntry {
                 if file.digest != digest {
                     bail!("Reconciliation file content is corrupted");
                 }
-                Ok(SnapshotEntry::File(bytes.to_vec()))
+                Ok(SnapshotEntry::file(bytes.to_vec()))
             }
         }
     }
@@ -618,14 +618,14 @@ mod tests {
             &root,
             "pair",
             &ProjectSnapshot {
-                entries: BTreeMap::from([(old.clone(), SnapshotEntry::File(b"baseline".to_vec()))]),
+                entries: BTreeMap::from([(old.clone(), SnapshotEntry::file(b"baseline"))]),
             },
         )?;
         assert!(stored.migrate_store_paths(&root)?);
         assert!(!stored.migrate_store_paths(&root)?);
         let loaded = stored.load(&root, "pair")?;
         assert!(!loaded.entries.contains_key(&old));
-        assert!(loaded.entries.get(&new) == Some(&SnapshotEntry::File(b"baseline".to_vec())));
+        assert!(loaded.entries.get(&new) == Some(&SnapshotEntry::file(b"baseline")));
         Ok(())
     }
 
@@ -638,11 +638,11 @@ mod tests {
                 (PathBuf::from("src"), SnapshotEntry::Directory),
                 (
                     PathBuf::from("src/A.luau"),
-                    SnapshotEntry::File(b"return 'a'".to_vec()),
+                    SnapshotEntry::file(b"return 'a'"),
                 ),
                 (
                     PathBuf::from("src/B.luau"),
-                    SnapshotEntry::File(b"return 'b'".to_vec()),
+                    SnapshotEntry::file(b"return 'b'"),
                 ),
             ]
             .into_iter()
@@ -654,12 +654,9 @@ mod tests {
 
         let scope = PathBuf::from("src/A.luau");
         let changed_scope = ProjectSnapshot {
-            entries: [(
-                scope.clone(),
-                SnapshotEntry::File(b"return 'changed'".to_vec()),
-            )]
-            .into_iter()
-            .collect(),
+            entries: [(scope.clone(), SnapshotEntry::file(b"return 'changed'"))]
+                .into_iter()
+                .collect(),
         };
         stored
             .replace_scopes(&root, key, std::slice::from_ref(&scope), &changed_scope)
@@ -685,7 +682,7 @@ mod tests {
     }
 
     fn file(bytes: &[u8]) -> SnapshotEntry {
-        SnapshotEntry::File(bytes.to_vec())
+        SnapshotEntry::file(bytes.to_vec())
     }
 
     #[test]
@@ -748,15 +745,15 @@ mod tests {
                 (PathBuf::from("src"), SnapshotEntry::Directory),
                 (
                     PathBuf::from("src/Small.luau"),
-                    SnapshotEntry::File(small.clone()),
+                    SnapshotEntry::file(small.clone()),
                 ),
                 (
                     PathBuf::from("instances/Workspace.renium"),
-                    SnapshotEntry::File(large_a.clone()),
+                    SnapshotEntry::file(large_a.clone()),
                 ),
                 (
                     PathBuf::from("instances/ServerStorage.renium"),
-                    SnapshotEntry::File(large_b.clone()),
+                    SnapshotEntry::file(large_b.clone()),
                 ),
             ]),
         };
@@ -812,14 +809,14 @@ mod tests {
         let updated_a = vec![b'C'; LARGE_PACK_FILE_BYTES + 123];
         let scope = PathBuf::from("instances/Workspace.renium");
         let delta = ProjectSnapshot {
-            entries: BTreeMap::from([(scope.clone(), SnapshotEntry::File(updated_a.clone()))]),
+            entries: BTreeMap::from([(scope.clone(), SnapshotEntry::file(updated_a.clone()))]),
         };
         stored.replace_scopes(&root, "new", &[scope], &delta)?;
         stored.prune(&root, "new")?;
         let mut after = expected;
         after.entries.insert(
             PathBuf::from("instances/Workspace.renium"),
-            SnapshotEntry::File(updated_a),
+            SnapshotEntry::file(updated_a),
         );
         assert!(stored.load(&root, "new")? == after && fs::read_dir(&new_dir)?.count() == 3);
         Ok(())

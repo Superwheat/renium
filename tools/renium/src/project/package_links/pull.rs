@@ -324,7 +324,7 @@ fn snapshot_entry(path: &Path) -> Result<Option<SnapshotEntry>> {
     } else if metadata.is_dir() {
         SnapshotEntry::Directory
     } else {
-        SnapshotEntry::File(fs::read(path)?)
+        SnapshotEntry::file(fs::read(path)?)
     }))
 }
 
@@ -343,10 +343,9 @@ pub(super) fn capture_restore_baseline(
             continue;
         }
         let entry = snapshot_entry(path)?;
-        if writes
-            .get(path)
-            .is_some_and(|bytes| matches!(&entry, Some(SnapshotEntry::File(old)) if old == bytes))
-        {
+        if writes.get(path).is_some_and(
+            |bytes| matches!(&entry, Some(SnapshotEntry::File(old)) if *old == **bytes),
+        ) {
             continue;
         }
         before.insert(relative.to_path_buf(), entry);

@@ -626,6 +626,37 @@ pub(crate) fn source_paths_by_settings_index(
 }
 
 /// The files of the scripts at `rows`.
+/// The folder of the scripts of the store at `settings_path`, and the root of
+/// its project unless the folder is named from there.
+fn folder_of_scripts(settings_path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    if settings_path
+        .file_name()
+        .is_some_and(|name| name == crate::system::files::SERVICE_SETTINGS_FILE_NAME)
+    {
+        let folder = settings_path
+            .parent()
+            .context("A service settings path has no parent")?;
+        return Ok((folder.to_path_buf(), None));
+    }
+    let project = crate::app::context::project_override()
+        .context("Script reconciliation requires the selected project")?;
+    let root = project.parent().context("Selected project has no root")?;
+    Ok((
+        crate::project::storage::source_directory(&root.join(settings_path)),
+        Some(root.to_path_buf()),
+    ))
+}
+
+/// The same folder from the root of the project.
+pub(super) fn script_folder_in_project(settings_path: &Path) -> Result<PathBuf> {
+    let (folder, root) = folder_of_scripts(settings_path)?;
+    let Some(root) = root else {
+        return Ok(folder);
+    };
+    (folder.strip_prefix(&root).map(Path::to_path_buf))
+        .context("Script source is outside its project")
+}
+
 pub(super) fn source_paths_of_rows(
     document: &SettingsBytecode,
     settings_path: &Path,
@@ -634,26 +665,7 @@ pub(super) fn source_paths_of_rows(
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let (service_dir, project_root) = if settings_path
-        .file_name()
-        .is_some_and(|name| name == crate::system::files::SERVICE_SETTINGS_FILE_NAME)
-    {
-        (
-            settings_path
-                .parent()
-                .context("A service settings path has no parent")?
-                .to_path_buf(),
-            None,
-        )
-    } else {
-        let project = crate::app::context::project_override()
-            .context("Script reconciliation requires the selected project")?;
-        let root = project.parent().context("Selected project has no root")?;
-        (
-            crate::project::storage::source_directory(&root.join(settings_path)),
-            Some(root.to_path_buf()),
-        )
-    };
+    let (service_dir, project_root) = folder_of_scripts(settings_path)?;
     let service = document
         .instances
         .iter()
@@ -1180,7 +1192,7 @@ pub(crate) fn merge_entry(
     conflicts: &mut ConflictLog,
 ) -> MergedEntry {
     // A part of the project file that no sync had yet gave nothing.
-    let nothing = SnapshotEntry::File(b"{}".to_vec());
+    let nothing = SnapshotEntry::file(b"{}");
     let (base, first_pairing) = match base {
         None if config::project_part(path).is_some() => (Some(&nothing), false),
         _ => (base, first_pairing),
@@ -1287,7 +1299,7 @@ fn merged_values(
     studio: Option<&SnapshotEntry>,
 ) -> Option<(SnapshotEntry, bool)> {
     let text = |entry: Option<&SnapshotEntry>| match entry {
-        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.clone()).ok(),
+        Some(SnapshotEntry::File(bytes)) => String::from_utf8(bytes.to_vec()).ok(),
         _ => None,
     };
     let (base, editor, studio) = (text(base)?, text(editor)?, text(studio)?);
@@ -1296,7 +1308,7 @@ fn merged_values(
     let mut clashed = false;
     let merged = config::merged_json(Some(&base?), Some(&mine?), Some(&theirs?), &mut clashed)?;
     let written = config::jsonc_holding(&editor, &merged).ok()?;
-    Some((SnapshotEntry::File(written.into_bytes()), clashed))
+    Some((SnapshotEntry::file(written.into_bytes()), clashed))
 }
 
 /// A script both sides edited since the last sync, merged line by line (see
@@ -1334,7 +1346,7 @@ fn merged_source(
     let (base, editor_text, studio) = (text(base)?, text(editor)?, text(studio)?);
     let merged = text_merge::merge_script_lines(&base, &editor_text, &studio)?;
     let merged = with_line_endings_of(merged, std::str::from_utf8(editor).ok()?);
-    Some(SnapshotEntry::File(merged.into_bytes()))
+    Some(SnapshotEntry::file(merged.into_bytes()))
 }
 
 pub(crate) fn is_source_path(path: &Path) -> bool {
@@ -1840,7 +1852,8 @@ pub(crate) fn merge_settings_entry(
                 encoded
             }
         })
-        .with_context(|| format!("Failed to merge {}", path.display()))?,
+        .with_context(|| format!("Failed to merge {}", path.display()))?
+        .into(),
     );
     let studio_changed = studio.is_none() || !studio_equivalent;
     Ok(MergedEntry {

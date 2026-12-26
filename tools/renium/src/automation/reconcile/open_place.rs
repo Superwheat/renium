@@ -211,7 +211,7 @@ impl PlaceState {
                 read.insert(path.clone(), crate::system::files::sha256_hex(bytes));
                 continue;
             }
-            let Some(known) = held.kept(path).map(SnapshotEntry::File) else {
+            let Some(known) = held.kept(path).map(SnapshotEntry::file) else {
                 continue;
             };
             let known = settings_document(Some(&known))?;
@@ -321,7 +321,7 @@ fn as_opened(
     place: &[u8],
     assumed: Assumed,
 ) -> Result<Option<SettingsBytecode>> {
-    let mut opened = settings_document(Some(&SnapshotEntry::File(place.to_vec())))?;
+    let mut opened = settings_document(Some(&SnapshotEntry::file(place.to_vec())))?;
     let given = opened.instances.iter().map(|row| row.settings_id.clone());
     let given = given.collect::<Vec<_>>();
     if !align_settings_ids_to_reference(known, &mut opened) {
@@ -403,7 +403,7 @@ pub(super) fn studio_store(
     studio: Vec<u8>,
     all: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let studio = SnapshotEntry::File(studio);
+    let studio = SnapshotEntry::file(studio);
     let unlike = super::unlike_rows::unlike_rows([None, files, Some(&studio)], None, None)?;
     let (files, mut held, rows) = match unlike {
         Some(([_, files, held], rows)) => (files, held, Some(rows)),
@@ -539,7 +539,7 @@ fn missing(
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
     let copies = |files: &SyncedFiles| ProjectSnapshot {
         entries: (stores.iter())
-            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.kept(path)?))))
+            .filter_map(|path| Some((path.clone(), SnapshotEntry::file(files.kept(path)?))))
             .collect(),
     };
     missing.extend(snapshot_path_differences(
@@ -705,7 +705,8 @@ pub(super) fn learn_studio(
             Ok(digest) => _ = learned.changed.insert(path, digest),
             Err(held) => {
                 let (known, all) = (files.entries.get(&path).cloned(), compared.is_some());
-                let store = std::thread::spawn(move || studio_store(known.as_ref(), held, all));
+                let store =
+                    std::thread::spawn(move || studio_store(known.as_ref(), held.to_vec(), all));
                 learned.stores.push((path, store));
             }
         }
@@ -825,7 +826,7 @@ pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Resul
 pub(crate) fn built_stores(
     context: &BoundContext,
     bridge: &BridgeServer,
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<Vec<(String, FileBytes)>> {
     let Some(state) = state_as_made(context, bridge)? else {
         return Ok(Vec::new());
     };
@@ -1073,7 +1074,7 @@ mod tests {
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
-            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::File);
+            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::file);
             let document = settings_document(store.as_ref())?;
             let text = document.instances[0].attributes.get("Text");
             Ok(text.and_then(Value::as_str).map(str::to_string))
@@ -1243,7 +1244,7 @@ mod tests {
                     .collect(),
             })
         };
-        let files = SnapshotEntry::File(store(&["Both", "New"])?);
+        let files = SnapshotEntry::file(store(&["Both", "New"])?);
         let both = studio_store(Some(&files), store(&["Own", "Both"])?, false)?;
         assert_eq!(both, Some(store(&["Both"])?));
         Ok(())

@@ -1,13 +1,16 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use globset::Glob;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
 
@@ -15,16 +18,23 @@ use crate::app::output::log_global;
 use crate::app::timing::quiet_timings;
 use crate::automation::tools::has_script_extension;
 use crate::cli::args::GenerateSourcemapArgs;
-use crate::editor::paths::{existing_script_path, infer_source_script};
+use crate::editor::paths::{
+    SOURCE_PATH_CONTEXT_PROPERTY, existing_script_path, infer_source_script,
+    packed_link_enforcement,
+};
 use crate::project::config;
 use crate::roblox::services::{container_class, explorer_service_order};
+use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
 use crate::settings::bytecode::{SettingsBytecode, SettingsBytecodeInstance};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::types::{ServiceState, SnapshotInstance};
+use crate::system::contents;
 use crate::system::files::{
-    absolutize_for_daemon, path_key, read_json_file, service_settings_path, strip_extended_prefix,
-    unique_child_stem, write_json_file, write_staged_json_streaming, write_utf8_file,
+    absolutize_for_daemon, atomic_write_file, path_key, read_file_if_present, read_json_file,
+    service_settings_path, strip_extended_prefix, unique_child_stem, write_json_file,
+    write_staged_json_streaming, write_utf8_file,
 };
+use crate::system::listing::{ListedOnce, Listing};
 use crate::system::watch::FileWatcher;
 use crate::system::{LockRecover, project_access};
 
@@ -89,11 +99,12 @@ pub(crate) fn sourcemap_root_is_current(project_root: &Path, root: &SourcemapNod
 }
 
 fn sort_sourcemap_root_children(root: &mut SourcemapNode) {
-    root.children.sort_by(|a, b| {
-        let a_index = explorer_service_order(a.name.as_str()).unwrap_or(usize::MAX);
-        let b_index = explorer_service_order(b.name.as_str()).unwrap_or(usize::MAX);
-        a_index.cmp(&b_index).then_with(|| a.name.cmp(&b.name))
-    });
+    (root.children).sort_by(|a, b| in_explorer_order(&a.name, &b.name));
+}
+
+fn in_explorer_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let place = |name: &str| explorer_service_order(name).unwrap_or(usize::MAX);
+    place(a).cmp(&place(b)).then_with(|| a.cmp(b))
 }
 
 fn write_sourcemap_root(project_root: &Path, mut root: SourcemapNode) -> Result<()> {
@@ -296,8 +307,8 @@ fn build_full_sourcemap_children<I: SourcemapInstance + Sync>(
     if !child_indices.iter().any(|&index| scripts_below[index]) {
         return build_plain_sourcemap_children(instances, children_by_parent, child_indices);
     }
-    let mut used_stem_keys = std::collections::HashSet::new();
-    let mut next_suffix_by_base = HashMap::new();
+    let mut used_stem_keys = ahash::AHashSet::new();
+    let mut next_suffix_by_base = ahash::AHashMap::new();
     let named_children = child_indices
         .iter()
         .map(|&index| {
@@ -437,25 +448,68 @@ pub(crate) fn stage_restructured_services(
     (project_root, src_dir): (&Path, &Path),
     staged_root: &Path,
 ) -> Result<bool> {
-    let staged = load_existing_sourcemap_root(staged_root)?;
-    let Some(mut root) = staged.map_or_else(
-        || load_existing_sourcemap_root(project_root),
-        |staged| Ok(Some(staged)),
-    )?
-    else {
-        return Ok(false);
+    let staged = staged_root.join("sourcemap.json");
+    let held = match read_file_if_present(&staged)? {
+        Some(held) => held,
+        None => match read_file_if_present(&project_root.join("sourcemap.json"))? {
+            Some(held) => held,
+            None => return Ok(false),
+        },
     };
+    let unread = || format!("Invalid JSON in {}", staged.display());
+    let held = held.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&held);
+    let held: HeldSourcemap<'_> = serde_json::from_slice(held).with_context(unread)?;
+    let mut children = (held.children.into_iter())
+        .map(|node| {
+            Ok((
+                service_named(node).with_context(unread)?,
+                Cow::Borrowed(node),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     for (service, document) in services {
         let service_dir = project_root.join(src_dir).join(service);
         let node =
             build_service_sourcemap_from_settings(document, service, project_root, &service_dir)?;
-        root.children.retain(|held| held.name != *service);
-        root.children.push(node);
+        children.retain(|(held, _)| held != *service);
+        children.push(((*service).to_string(), Cow::Owned(to_raw_value(&node)?)));
     }
-    sort_sourcemap_root_children(&mut root);
-    write_staged_json_streaming(&staged_root.join("sourcemap.json"), &root)
-        .context("Failed to serialize staged sourcemap")?;
+    children.sort_by(|(a, _), (b, _)| in_explorer_order(a, b));
+    let root = HeldSourcemap {
+        children: children.iter().map(|(_, node)| &**node).collect(),
+        ..held
+    };
+    write_staged_json_streaming(&staged, &root).context("Failed to serialize staged sourcemap")?;
     Ok(true)
+}
+
+/// A sourcemap whose services stand as they are written.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeldSourcemap<'a> {
+    name: String,
+    class_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    file_paths: Vec<String>,
+    #[serde(borrow, default, skip_serializing_if = "Vec::is_empty")]
+    children: Vec<&'a RawValue>,
+}
+
+/// The name of a service as a sourcemap writes it, which starts with it.
+fn service_named(node: &RawValue) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
+    }
+    let text = node.get();
+    if let Some(name) = text.strip_prefix(r#"{"name":"#)
+        && let Some(Ok(name)) = serde_json::Deserializer::from_str(name)
+            .into_iter::<String>()
+            .next()
+    {
+        return Ok(name);
+    }
+    Ok(serde_json::from_str::<Named>(text)?.name)
 }
 
 fn build_service_sourcemap_from_settings(
@@ -809,7 +863,7 @@ pub(crate) fn generate_sourcemap_command(
             }
         }
         Ok(Mapped {
-            scripts,
+            scripts: Arc::new(scripts),
             worked: started.elapsed(),
             left: None,
         })
@@ -871,9 +925,65 @@ fn moves_a_script(scripts: &BTreeSet<PathBuf>, path: &Path) -> bool {
     !(mapped && script)
 }
 
+/// What the sourcemap of a project is made of, as it last was.
+#[derive(Default)]
+struct MadeOf {
+    /// The tree of each store and the rows of its Scripts, whose RunContexts
+    /// name their files.
+    stores: HashMap<PathBuf, ([u8; 16], Vec<usize>)>,
+}
+
+impl MadeOf {
+    /// A number for the trees of the stores, the files beside them and the
+    /// project's own: while it stands, so does the sourcemap. `None` where
+    /// more than that tells it.
+    fn now(&mut self, loaded: &config::LoadedProject) -> Result<Option<u64>> {
+        let _listed = ListedOnce::begin();
+        if config::project_requires_temporary_stage(loaded)? {
+            return Ok(None);
+        }
+        let stage = config::stage_project(loaded)?;
+        let source = stage.root();
+        if packed_link_enforcement(source)?.is_some() {
+            return Ok(None);
+        }
+        let mut number = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
+        for path in config::project_config_paths(loaded)? {
+            read_file_if_present(&path)?.hash(&mut number);
+            path.hash(&mut number);
+        }
+        Listing::of(source).all_under(source)?.hash(&mut number);
+        for service in super::storage::service_directories(source)? {
+            service.hash(&mut number);
+            let path = service_settings_path(&service);
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = contents::read(&path)?;
+            if !is_block_store(&bytes) {
+                return Ok(None);
+            }
+            let store = BlockStore::open(&**bytes)?;
+            let known = self.stores.entry(path).or_default();
+            if known.0 != store.tree() {
+                let instances = store.structure()?.instances;
+                let scripts = (instances.iter().enumerate())
+                    .filter(|(_, instance)| instance.class_name == "Script")
+                    .map(|(row, _)| row);
+                *known = (store.tree(), scripts.collect());
+            }
+            known.0.hash(&mut number);
+            for context in store.property_of(&known.1, SOURCE_PATH_CONTEXT_PROPERTY)? {
+                context.map(|context| context.to_string()).hash(&mut number);
+            }
+        }
+        Ok(Some(number.finish()))
+    }
+}
+
 struct Mapped {
     /// The script files the sourcemap names.
-    scripts: BTreeSet<PathBuf>,
+    scripts: Arc<BTreeSet<PathBuf>>,
     worked: Duration,
     /// The sourcemap that is kept as it was last written.
     left: Option<(SystemTime, u64)>,
@@ -963,6 +1073,7 @@ pub(crate) fn keep_project_sourcemap(
     let keep = move || {
         let file = root.join("sourcemap.json");
         let quiet = Duration::from_millis(250);
+        let (mut made_of, mut last) = (MadeOf::default(), None);
         let kept = follow_project_files(&project, Some(&file), quiet, |loaded| {
             loop {
                 // A command that has the project may be about to change it.
@@ -971,14 +1082,33 @@ pub(crate) fn keep_project_sourcemap(
                 let mut left = written_at(&file);
                 if left.is_none() {
                     return Ok(Mapped {
-                        scripts: BTreeSet::new(),
+                        scripts: Arc::default(),
                         worked: Duration::ZERO,
+                        left,
+                    });
+                }
+                let made = made_of.now(loaded).ok().flatten();
+                if let Some((of, as_left, scripts)) = &last
+                    && made.as_ref() == Some(of)
+                    && *as_left == left
+                {
+                    return Ok(Mapped {
+                        scripts: Arc::clone(scripts),
+                        worked: started.elapsed(),
                         left,
                     });
                 }
                 let mut built = build_project_sourcemap_with_loaded(&root, Some(loaded))?;
                 sort_sourcemap_root_children(&mut built);
-                if load_existing_sourcemap_root(&root).ok().flatten().as_ref() != Some(&built) {
+                let mut text = serde_json::to_vec(&built)?;
+                text.push(b'\n');
+                let held = read_file_if_present(&file)?.unwrap_or_default();
+                let is_as_built = held == text
+                    || !held.starts_with(br#"{"name":"#)
+                        && serde_json::from_slice::<SourcemapNode>(&held)
+                            .is_ok_and(|held| held == built);
+                drop(held);
+                if !is_as_built {
                     let Some(_project) = project_access::try_acquire(&root)? else {
                         continue;
                     };
@@ -986,12 +1116,13 @@ pub(crate) fn keep_project_sourcemap(
                     if written_at(&file) != left {
                         continue;
                     }
-                    write_json_file(&file, &built, true)?;
+                    atomic_write_file(&file, &text)?;
                     left = written_at(&file);
                     rewritten(&root)?;
                 }
-                let scripts = mapped_files(&built, &root);
-                drop(built);
+                let scripts = Arc::new(mapped_files(&built, &root));
+                drop((built, text));
+                last = made.map(|made| (made, left, Arc::clone(&scripts)));
                 crate::daemon::memory::collect_thread_heap();
                 return Ok(Mapped {
                     scripts,
@@ -1029,8 +1160,8 @@ mod tests {
         project_root: &Path,
         parent_dir: &Path,
     ) -> Vec<SourcemapNode> {
-        let mut used_stem_keys = std::collections::HashSet::new();
-        let mut next_suffix_by_base = HashMap::new();
+        let mut used_stem_keys = ahash::AHashSet::new();
+        let mut next_suffix_by_base = ahash::AHashMap::new();
         child_indices
             .iter()
             .map(|&index| {
@@ -1175,8 +1306,8 @@ mod tests {
                 parent_dir: &Path,
                 out: &mut Vec<PathBuf>,
             ) {
-                let mut used = std::collections::HashSet::new();
-                let mut next = HashMap::new();
+                let mut used = ahash::AHashSet::new();
+                let mut next = ahash::AHashMap::new();
                 for &index in child_indices {
                     let instance = &instances[index];
                     let stem = unique_child_stem(

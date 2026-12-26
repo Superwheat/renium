@@ -1393,13 +1393,12 @@ mod tests {
         let context = context(&root);
         let expected = begin_test(&context)?;
         let mut published = expected.clone();
-        published.entries.insert(
-            "src/A.luau".into(),
-            SnapshotEntry::File(b"accepted".to_vec()),
-        );
         published
             .entries
-            .insert("src/B.luau".into(), SnapshotEntry::File(b"new".to_vec()));
+            .insert("src/A.luau".into(), SnapshotEntry::file(b"accepted"));
+        published
+            .entries
+            .insert("src/B.luau".into(), SnapshotEntry::file(b"new"));
         accepted(published.entries.iter())?;
         fs::write(root.join("src/A.luau"), "accepted")?;
         ensure_original_or_accepted_files(&root, &["src".into()])?;
@@ -1691,7 +1690,7 @@ mod tests {
         let mut before = expected.clone();
         before.entries.insert(
             "src/Workspace/Replaced.luau".into(),
-            SnapshotEntry::File(b"before the push".to_vec()),
+            SnapshotEntry::file(b"before the push"),
         );
         let verification_paths = expected.entries.keys().cloned().collect::<HashSet<_>>();
         let history = history::SyncHistory::begin(

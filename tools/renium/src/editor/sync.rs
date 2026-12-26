@@ -5587,6 +5587,7 @@ fn push_editor_changes_with_collected(
     changes: EditorChangeSet,
     options: CollectedPushOptions<'_>,
 ) -> Result<Map<String, Value>> {
+    crate::system::listing::stop_holding();
     push_with_root_availability(
         args,
         bridge,
@@ -6604,7 +6605,7 @@ fn apply_deferred_native_rows(
 /// or without any weight. Gives what Studio could not load.
 pub(crate) fn load_unsized_meshes(
     bridge: &BridgeServer,
-    stores: Vec<(String, Vec<u8>)>,
+    stores: Vec<(String, crate::system::contents::FileBytes)>,
 ) -> Result<Vec<String>> {
     let mut rows = Vec::new();
     for (service, store) in stores {

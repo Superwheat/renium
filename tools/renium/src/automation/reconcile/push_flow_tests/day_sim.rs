@@ -23,6 +23,15 @@ use crate::tests::support::{SimRng as Rng, run_seeds_and};
 
 type Marks = BTreeMap<String, usize>;
 
+thread_local! {
+    /// How many captures of whole services the pulls of this thread took.
+    static EXPORTS: Cell<usize> = const { Cell::new(0) };
+}
+/// How often a pull took no capture of a service: beside unsent edits, with
+/// none, and with something of Studio's.
+static WITHOUT_A_CAPTURE: [std::sync::atomic::AtomicUsize; 3] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
 const STEPS: usize = 14;
 const PLAIN: &str = "-- same";
 
@@ -214,6 +223,58 @@ fn captured(
     Ok((captured, staged))
 }
 
+/// Studio changes to `now`.
+fn note_studio(tracker: &Mutex<super::Tracker>, now: &Tree) {
+    let mut tracker = tracker.lock_recover();
+    if tracker.studio.last() != Some(now) {
+        tracker.studio.push(now.clone());
+    }
+}
+
+/// What Studio `moved` as it tells by instance: the stores and scripts of the
+/// services whose script files stay the same ones.
+fn touched(
+    context: &BoundContext,
+    scopes: &BTreeMap<String, [PathBuf; 2]>,
+    (files, studio): (&ProjectSnapshot, &Tree),
+    moved: &StudioMoved,
+) -> Result<TouchedStores> {
+    let studio = laid_out(context, &studio.snapshot(None))?;
+    let mut taken = TouchedStores::none(BTreeSet::new());
+    for service in moved.captured() {
+        let scope = ScopeSet::new(&scopes[&service]);
+        let [was, now] = [files, &studio].map(|side| {
+            let mut side = side.clone();
+            side.entries.retain(|path, _| scope.contains(path));
+            side
+        });
+        let now = super::super::sim::pulled_over(&was, &now)?;
+        if !was.entries.keys().eq(now.entries.keys()) {
+            taken.whole.insert(service);
+            continue;
+        }
+        for (path, now) in now.entries {
+            let (SnapshotEntry::File(was), SnapshotEntry::File(now)) = (&was.entries[&path], now)
+            else {
+                continue;
+            };
+            let structure = crate::snapshot::export::is_store_path(&path)
+                && !crate::settings::bytecode::blocks::same_structure_frame(was, &now);
+            if *was != now {
+                taken.stores.push(TouchedStore {
+                    service: service.clone(),
+                    restructured: structure
+                        .then(|| crate::settings::bytecode::decode_settings_bytecode(&now))
+                        .transpose()?,
+                    path,
+                    now,
+                });
+            }
+        }
+    }
+    Ok(taken)
+}
+
 /// The names from the service of `document` down to the instance at `row`.
 fn names_down_to(document: &SettingsBytecode, row: usize) -> Vec<String> {
     let above = |row: &usize| document.instances[*row].parent_index;
@@ -256,7 +317,7 @@ fn without_dangling_references(mut project: ProjectSnapshot) -> Result<ProjectSn
         }
         if dangling {
             let bytes = encode_settings_bytecode(&document)?;
-            project.entries.insert(path, SnapshotEntry::File(bytes));
+            project.entries.insert(path, SnapshotEntry::file(bytes));
         }
     }
     Ok(project)
@@ -748,6 +809,16 @@ impl<'a> Day<'a> {
     fn arm(&self) {
         let unsaved = *self.studio.borrow() != self.saved;
         self.tracker.lock_recover().changed_at = Some(unsaved.into());
+        note_studio(&self.tracker, &self.studio.borrow());
+        let (held, by_service, context) =
+            (self.studio.clone(), self.scopes.clone(), self.context.clone());
+        let in_parts = self.counter % 3 > 0;
+        super::TOUCHED.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |files, moved| match in_parts {
+                true => touched(&context, &by_service, (files, &held.borrow()), moved),
+                false => Ok(TouchedStores::none(moved.captured())),
+            }));
+        });
         let (scopes, studio) = (self.scopes.clone(), self.studio.clone());
         CAPTURES.with(|slot| {
             let mut captures = slot.borrow_mut();
@@ -768,6 +839,7 @@ impl<'a> Day<'a> {
         crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |services, stage| {
                 let (captured, staged) = captured(&context, &by_service, &held.borrow(), services)?;
+                EXPORTS.with(|exports| exports.set(exports.get() + 1));
                 apply_snapshot_paths(&stage.import_project_root, &staged, &captured)
             }));
         });
@@ -782,11 +854,12 @@ impl<'a> Day<'a> {
             }));
         });
         self.sent.set(false);
-        let sent = self.sent.clone();
+        let (sent, tracker) = (self.sent.clone(), self.tracker.clone());
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 sent.set(true);
                 let generated = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
+                note_studio(&tracker, &studio.borrow());
                 Ok(StagedPushResult {
                     generated,
                     summary: summary(false),
@@ -1417,6 +1490,7 @@ impl<'a> Day<'a> {
                     "pl{of_one}{}",
                     if replaces { " --replace-local" } else { "" }
                 ));
+                let exports = EXPORTS.with(Cell::get);
                 let (answer, _) = crate::automation::runtime::pull_into_files(
                     self.context,
                     &json!({"replaceLocal": replaces, "services": one.into_iter().collect::<Vec<_>>()}),
@@ -1424,6 +1498,14 @@ impl<'a> Day<'a> {
                     false,
                 )
                 .context("pl")?;
+                if exports == EXPORTS.with(Cell::get) {
+                    let unsent = answer["keptFiles"].is_array();
+                    let wrote = answer["changedPaths"].is_array();
+                    for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
+                        count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    log.push(format!("  without a capture, unsent {unsent}, wrote {wrote}"));
+                }
                 Ok(Answer {
                     text: answer.to_string(),
                     held: false,
@@ -2006,6 +2088,9 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
     });
+    let counts = WITHOUT_A_CAPTURE.each_ref();
+    let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
 }
 
 #[test]

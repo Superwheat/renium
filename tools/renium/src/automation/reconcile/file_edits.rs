@@ -32,9 +32,16 @@ pub(super) struct MergedEdits {
     /// of scripts that are no part of the push.
     unnamed: Vec<PathBuf>,
     /// The stores that both sides hold otherwise than the files after it.
-    settled: BTreeMap<PathBuf, Vec<u8>>,
+    settled: BTreeMap<PathBuf, FileBytes>,
     /// Where it goes over changes of Studio's own.
     replaced: Vec<String>,
+}
+
+impl MergedEdits {
+    /// The files whose changes go to Studio.
+    pub(super) fn sent(&self) -> &HashSet<PathBuf> {
+        &self.changes.studio
+    }
 }
 
 /// What Studio holds after a push, and which of it the push left alone.
@@ -42,7 +49,7 @@ type Held = (LeftAlone, ProjectSnapshot);
 
 /// What Studio held at some paths, for the undo (`as_last_synced`), with the ids
 /// of the files' in the stores of which a part goes.
-type AsSynced<'a> = dyn Fn(&mut HashSet<PathBuf>, &BTreeMap<PathBuf, Vec<u8>>) -> Result<Cow<'a, ProjectSnapshot>>
+type AsSynced<'a> = dyn Fn(&mut HashSet<PathBuf>, &BTreeMap<PathBuf, FileBytes>) -> Result<Cow<'a, ProjectSnapshot>>
     + 'a;
 
 pub(super) struct EditsPush<'a> {
@@ -104,14 +111,14 @@ pub(super) fn held_at_last_sync(
             .is_some_and(|digest| digest == "link"),
         Some(SnapshotEntry::File(bytes)) => files
             .digest(path)
-            .is_some_and(|digest| holds_digest(path, bytes, digest)),
+            .is_some_and(|digest| bytes.sha256() == digest || holds_digest(path, bytes, digest)),
     }
 }
 
 /// The text of a script the last sync left, where neither side nor a copy
 /// tells it: none a line can be merged against.
 fn lost_text(digest: &str) -> SnapshotEntry {
-    SnapshotEntry::File([&[0xff], digest.as_bytes()].concat())
+    SnapshotEntry::file([&[0xff], digest.as_bytes()].concat())
 }
 
 pub(super) fn is_lost_text(entry: &SnapshotEntry) -> bool {
@@ -128,7 +135,7 @@ fn edited_from(path: &Path, digest: &str, sides: [&ProjectSnapshot; 2]) -> Optio
     });
     let is_it = |text: &str| holds_digest(path, text.as_bytes(), digest);
     let text = super::text_merge::text_before([&file?, &held?], is_it)?;
-    Some(SnapshotEntry::File(text.into_bytes()))
+    Some(SnapshotEntry::file(text.into_bytes()))
 }
 
 /// The project as the last sync left it, and whether Studio holds it at
@@ -189,11 +196,11 @@ pub(super) fn last_sync_of(
                 }
                 _ => None,
             };
-            named.map(SnapshotEntry::File).or_else(|| held.cloned())
+            named.map(SnapshotEntry::file).or_else(|| held.cloned())
         } else if held_at_last_sync(files, path, file) {
             continue;
         } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
-            Some(SnapshotEntry::File(synced))
+            Some(SnapshotEntry::file(synced))
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
             None
@@ -219,7 +226,7 @@ pub(super) fn last_sync_of(
             && !left.stood(files, path)
     });
     for (path, entry) in stores {
-        let Some(synced) = files.kept(path).map(SnapshotEntry::File) else {
+        let Some(synced) = files.kept(path).map(SnapshotEntry::file) else {
             continue;
         };
         let [now, was] = [entry, &synced].map(|store| settings_document(Some(store)));
@@ -234,7 +241,7 @@ pub(super) fn last_sync_of(
             .flat_map(|path| [project, studio].map(|side| side.entries.get(path)))
             .flatten()
             .filter_map(|entry| match entry {
-                SnapshotEntry::File(bytes) => Some((sha256_hex(bytes), entry)),
+                SnapshotEntry::File(bytes) => Some((bytes.sha256().to_owned(), entry)),
                 _ => None,
             })
             .collect::<HashMap<_, _>>();
@@ -355,7 +362,7 @@ pub(super) fn edits_over_studio(
             ) => {
                 let mut part = ChosenPart::of([last, now, there], args)?;
                 replaced.append(&mut part.places);
-                let last = SnapshotEntry::File(part.last);
+                let last = SnapshotEntry::file(part.last);
                 baseline.entries.insert(path.clone(), last);
                 part.both
             }
@@ -369,7 +376,7 @@ pub(super) fn edits_over_studio(
     settled.retain(|path, _| differences.contains(path));
     let mut both = Cow::Borrowed(project);
     for (path, store) in &settled {
-        let store = SnapshotEntry::File(store.clone());
+        let store = SnapshotEntry::file(store.clone());
         both.to_mut().entries.insert(path.clone(), store);
     }
     for (path, held) in args.merged_from.iter().flat_map(|files| files.iter()) {
@@ -378,7 +385,7 @@ pub(super) fn edits_over_studio(
         let last = last.transpose()?;
         match last.as_ref().unwrap_or(held) {
             Some(bytes) => {
-                let held = SnapshotEntry::File(bytes.clone());
+                let held = SnapshotEntry::file(bytes.clone());
                 baseline.entries.insert(path.clone(), held)
             }
             None => baseline.entries.remove(path),
@@ -404,7 +411,7 @@ pub(super) fn edits_over_studio(
         .as_ref()
         .map_or(!args.only_named, |changed| {
             let as_synced = |(path, held): (&PathBuf, &Option<Vec<u8>>)| {
-                let held = held.clone().map(SnapshotEntry::File);
+                let held = held.clone().map(SnapshotEntry::file);
                 held_at_last_sync(&files, path, held.as_ref())
             };
             differences.iter().all(|path| changed.contains_key(path))
@@ -694,7 +701,7 @@ impl MergedEdits {
                 (project.entries.get(path), before.entries.get(path))
             {
                 let undone = studio_store_after(now, [both, last])?;
-                let undone = SnapshotEntry::File(undone);
+                let undone = SnapshotEntry::file(undone);
                 before.to_mut().entries.insert(path.clone(), undone);
             }
         }

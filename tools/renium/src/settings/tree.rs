@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use ahash::{AHashMap, AHashSet};
 
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::SettingsBytecode;
@@ -94,9 +96,9 @@ pub(crate) fn editor_child_stems(
     child_indices: &[usize],
 ) -> Vec<(usize, String, usize)> {
     count_whole_store_pass();
-    let mut name_counters: HashMap<&str, usize> = HashMap::new();
-    let mut used_stem_keys = HashSet::new();
-    let mut next_suffix_by_base = HashMap::new();
+    let mut name_counters = AHashMap::<&str, usize>::with_capacity(child_indices.len());
+    let mut used_stem_keys = AHashSet::with_capacity(child_indices.len());
+    let mut next_suffix_by_base = AHashMap::new();
     let mut named_children = Vec::with_capacity(child_indices.len());
     for child_index in child_indices {
         let child = &document.instances[*child_index];

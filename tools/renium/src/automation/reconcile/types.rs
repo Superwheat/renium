@@ -7,8 +7,14 @@ use crate::snapshot::export::is_store_path;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SnapshotEntry {
     Directory,
-    File(Vec<u8>),
+    File(FileBytes),
     Symlink { target: PathBuf, directory: bool },
+}
+
+impl SnapshotEntry {
+    pub(crate) fn file(bytes: impl Into<FileBytes>) -> Self {
+        Self::File(bytes.into())
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,7 +27,7 @@ pub(crate) type HeldEntries = BTreeMap<PathBuf, Option<SnapshotEntry>>;
 
 impl ProjectSnapshot {
     /// Holds `entries` at their paths, which hold what stood there after.
-    pub(super) fn exchange(&mut self, entries: &mut HeldEntries) {
+    pub(crate) fn exchange(&mut self, entries: &mut HeldEntries) {
         for (path, entry) in entries {
             *entry = match entry.take() {
                 Some(entry) => self.entries.insert(path.clone(), entry),
@@ -216,7 +222,7 @@ pub(crate) struct LeftAlone {
 #[derive(Clone)]
 struct Due {
     /// What the files held for the copy.
-    since: Vec<u8>,
+    since: FileBytes,
     /// The instances they changed.
     edited: AHashSet<String>,
     /// Whether they are one that moved some among siblings: where Studio puts
@@ -262,7 +268,7 @@ impl LeftAlone {
                 if studio_order::order_of_copies(was, &paired)?.is_some() {
                     return Ok(None);
                 }
-                *now = paired;
+                *now = paired.into();
             }
             let (was, now) = (was.as_ref(), studio.entries.get(path));
             if was == now {
@@ -318,7 +324,7 @@ impl LeftAlone {
                 let Some(after) = edits_beside_own_changes([was, &now, studio])? else {
                     return Ok(None);
                 };
-                held = Some(SnapshotEntry::File(after));
+                held = Some(SnapshotEntry::file(after));
             }
             match held {
                 Some(held) => taken.entries.insert(path.clone(), held),
@@ -367,7 +373,7 @@ impl LeftAlone {
                             || due.moves
                             || !shows_all_edits(&due.since, [before, after], &again)?)
                     {
-                        *held = studio_store_after(held, [&due.since, was])?;
+                        *held = studio_store_after(held, [&due.since, was])?.into();
                         due.since.clone_from(was);
                         due.edited.clear();
                     }
@@ -396,7 +402,7 @@ impl LeftAlone {
             {
                 let now = files
                     .entries
-                    .insert(path.clone(), SnapshotEntry::File(stands));
+                    .insert(path.clone(), SnapshotEntry::file(stands));
                 apart.push((path.clone(), now));
             }
         }
@@ -412,7 +418,7 @@ impl LeftAlone {
             if let (Some(SnapshotEntry::File(held)), Some(Some(SnapshotEntry::File(now)))) =
                 (studio.entries.get_mut(&path), self.files.get(&path))
             {
-                *held = studio_store_after(held, [&due.since, now])?;
+                *held = studio_store_after(held, [&due.since, now])?.into();
             }
         }
         self.keep_apart(studio);
@@ -546,7 +552,9 @@ impl VerifiedFullPush {
         let mut captured = unkept::as_captured(context, bridge, &self.project)?;
         let mut sent = Sent::default();
         if let Some(before) = self.before_pushes() {
-            sent = Sent::since(before, &self.project, &mut captured)?;
+            sent = Sent::since(before, &self.project, &mut captured, |path| {
+                services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()])).pop()
+            })?;
         }
         for service in services_for_snapshot_paths(context, &sent.files) {
             moved.touched.insert(service, None);
@@ -559,12 +567,15 @@ impl VerifiedFullPush {
         Ok((studio, sent))
     }
 
-    /// Whether the files under `root` are what a pull wrote and pushes sent
-    /// since, and its sourcemap is as it left it.
-    fn answers_a_pull(&mut self, root: &Path) -> Result<bool> {
+    /// The files with edits of their own beside what a pull wrote and pushes
+    /// sent since. `None` where a pull has to compare every file with Studio:
+    /// its sourcemap is not as it left it, or a file says what no such edit
+    /// does.
+    fn unsent(&mut self, args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<PathBuf>>> {
+        let root = &args.project_root;
         self.pulled = self.take_pulled();
         let Some(pulled) = &self.pulled else {
-            return Ok(false);
+            return Ok(None);
         };
         if !sourcemap_state_as_left(root, &pulled.sourcemap)? {
             log_global(
@@ -573,12 +584,74 @@ impl VerifiedFullPush {
                     "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
                 ),
             );
-            return Ok(false);
+            return Ok(None);
         }
         self.exchange_left();
-        let as_left = snapshot_matches_disk(root, &self.paths, &self.project);
+        let unlike = unlike_on_disk(root, &self.paths, &self.project, |_| true);
+        let unsent = unlike.and_then(|unlike| {
+            let edited = (unlike.into_iter()).filter(|(path, now)| {
+                let was = self.project.entries.get(path);
+                let folder = [
+                    was.is_none() || was == Some(&SnapshotEntry::Directory),
+                    now.is_none_or(|now| now == Kind::Folder),
+                ];
+                folder != [true, true]
+            });
+            let mut unsent = BTreeSet::new();
+            for (path, now) in edited {
+                if !self.is_unsent_edit(args, &path, now)? {
+                    let path = path.display();
+                    log_global(
+                        5,
+                        format_args!("[renium] baseline: pull whole: {path} is no plain edit"),
+                    );
+                    return Ok(None);
+                }
+                unsent.insert(path);
+            }
+            Ok(Some(unsent))
+        });
         self.exchange_left();
-        as_left
+        unsent
+    }
+
+    /// Whether what stands at `path` of the project is an edit that Studio did
+    /// not take, of what both sides held there at the last sync.
+    fn is_unsent_edit(
+        &self,
+        args: &crate::cli::PullArgs,
+        path: &Path,
+        now: Option<Kind>,
+    ) -> Result<bool> {
+        let Some(last) = &args.last_sync else {
+            return Ok(false);
+        };
+        if self.left.files.contains_key(path) || config::project_part(path).is_some() {
+            return Ok(false);
+        }
+        let is_script = is_source_path(path);
+        let was = match self.project.entries.get(path) {
+            None => None,
+            Some(SnapshotEntry::File(was)) => Some(was),
+            Some(_) => return Ok(false),
+        };
+        if last.digest(path) != was.map(FileBytes::sha256) {
+            return Ok(false);
+        }
+        Ok(match (was, now) {
+            (None, Some(Kind::File)) | (Some(_), None) => is_script,
+            (Some(was), Some(Kind::File)) if is_script => {
+                let now = contents::read(&args.project_root.join(path))?;
+                !(crate::system::text::normalized_source_bytes(was))
+                    .eq(crate::system::text::normalized_source_bytes(&now))
+            }
+            (Some(was), Some(Kind::File)) if is_store_path(path) => {
+                let now = contents::read(&args.project_root.join(path))?;
+                crate::settings::bytecode::blocks::values_unlike(was, &now)
+                    .is_ok_and(|unlike| unlike.is_none_or(|rows| !rows.is_empty()))
+            }
+            _ => false,
+        })
     }
 
     /// Has `project` be what the files held, and `left` what Studio does in
@@ -590,6 +663,9 @@ impl VerifiedFullPush {
 
 pub(crate) type VerifiedFullPushCache = Arc<Mutex<HashMap<String, VerifiedFullPush>>>;
 
+/// The part of an input that a pull goes by and a push does not.
+const LINKED_PACKAGES: &str = "linkedPackages";
+
 pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
@@ -598,7 +674,7 @@ pub(crate) fn full_push_cache_input(
         return plain_push_input(args);
     }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
-    let links = crate::project::package_links::link_cache_fingerprint(
+    let (links, packages) = crate::project::package_links::read_only_link_inputs(
         &args.project.project_root,
         &args.project.src_root,
         args.link_cache_dir.as_deref(),
@@ -610,7 +686,7 @@ pub(crate) fn full_push_cache_input(
         "ids": args.target_settings_ids, "properties": args.target_properties,
         "upsert": args.upsert_instances_only,
         "linkCache": args.link_cache_dir, "overridePackages": args.override_packages,
-        "links": links,
+        "links": links, LINKED_PACKAGES: packages,
         "configuration": loaded.as_ref().map(|loaded| &loaded.project),
     }))
 }
@@ -768,7 +844,7 @@ pub(crate) fn last_synced_root(
 pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> {
     let files = last_synced_files(state)?;
     let (_, store) = files.store_of(service)?;
-    KnownUnkept::taken(&files, service, store).ok()
+    KnownUnkept::taken(&files, service, store.into()).ok()
 }
 
 /// The last sync, whose state is at `state`.
@@ -783,7 +859,7 @@ pub(crate) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
 
 impl SyncedFiles {
     /// The store of `service` as the files had it, and its path.
-    pub(super) fn store_of(&self, service: &str) -> Option<(PathBuf, Vec<u8>)> {
+    pub(super) fn store_of(&self, service: &str) -> Option<(PathBuf, FileBytes)> {
         let holds_service = |path: &&PathBuf| {
             is_store_path(path)
                 && crate::project::storage::store_target(path)
@@ -920,7 +996,7 @@ pub(super) fn remember_beside_edits(
             return None;
         };
         let is_edited =
-            is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
+            is_store_path(path) && !contents::holds(&root.join(path), sent).is_ok_and(|held| held);
         is_edited.then(|| (path.clone(), sent.clone()))
     });
     remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
@@ -933,7 +1009,7 @@ pub(super) fn remember_sent(
     bridge: &BridgeServer,
     (paths, unsent): (&[PathBuf], &[PathBuf]),
     project: &ProjectSnapshot,
-    settled: &BTreeMap<PathBuf, Vec<u8>>,
+    settled: &BTreeMap<PathBuf, FileBytes>,
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
@@ -966,27 +1042,38 @@ pub(super) fn remember_sent(
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
     (project.entries.par_iter())
         .filter_map(|(path, entry)| match entry {
-            SnapshotEntry::File(bytes) => {
-                Some((path.clone(), crate::system::files::sha256_hex(bytes)))
-            }
+            SnapshotEntry::File(bytes) => Some((path.clone(), bytes.sha256().to_owned())),
             SnapshotEntry::Symlink { .. } => Some((path.clone(), "link".into())),
             SnapshotEntry::Directory => None,
         })
         .collect()
 }
 
-/// Takes the runtime's baseline when it still applies to a push of `input`.
+fn same_push(held: &Value, input: &Value) -> bool {
+    let of_a_push = |input: &Value| {
+        let mut input = input.clone();
+        input
+            .as_object_mut()
+            .map(|input| input.remove(LINKED_PACKAGES));
+        input
+    };
+    of_a_push(held) == of_a_push(input)
+}
+
+/// Takes the runtime's baseline when it still applies to a pull of `input`.
 pub(crate) fn take_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     input: &Value,
 ) -> Option<VerifiedFullPush> {
-    take_followed_baseline(context, bridge, input)?
+    take_followed_baseline(context, bridge, input)
+        .filter(|followed| followed.held.input[LINKED_PACKAGES] == input[LINKED_PACKAGES])?
         .with_files()?
         .settled()
 }
 
-/// `take_baseline` for a request that needs none of the files.
+/// Takes the runtime's baseline when it still applies to a push of `input`,
+/// without waiting for its files.
 pub(super) fn take_followed_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1004,7 +1091,7 @@ pub(super) fn take_followed_baseline(
         Some("proof expired")
     } else if cached.connections != bridge.runtime_connection_signature(runtime) {
         Some("Studio connection changed")
-    } else if cached.input != *input {
+    } else if !same_push(&cached.input, input) {
         Some("push configuration changed")
     } else {
         None
@@ -1367,8 +1454,9 @@ pub(crate) fn sourcemap_made_anew(root: &Path) -> Result<()> {
 
 /// A pull's use of the held baseline.
 pub(crate) enum PullBaseline<'a> {
-    /// Studio and the files still hold the baseline: the pull writes nothing.
-    Unchanged,
+    /// Studio still holds the baseline, as the files do beside these edits of
+    /// their own: the pull writes nothing.
+    Unchanged(BTreeSet<PathBuf>),
     /// Studio moved since the baseline only in services the pull can capture
     /// alone; it falls back to a whole pull where that proves false.
     Scoped(Box<ScopedPull>),
@@ -1422,11 +1510,11 @@ pub(crate) fn pull_baseline<'a>(
     };
     let input = plain_push_input(&PushEditorChangesArgs::new(project, args.bridge.clone()))?;
     let mut held = take_baseline(context, bridge, &input);
-    let files_as_left = match held.as_mut() {
-        Some(entry) => entry.answers_a_pull(&args.project_root)?,
-        None => false,
+    let unsent = match held.as_mut() {
+        Some(entry) => entry.unsent(args)?,
+        None => None,
     };
-    if files_as_left {
+    if let Some(unsent) = unsent.filter(|unsent| unsent.is_empty() || !args.replace_local) {
         let as_pulled = (held.as_ref())
             .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
         let unchanged = match as_pulled {
@@ -1443,10 +1531,13 @@ pub(crate) fn pull_baseline<'a>(
                 .verified_full_pushes
                 .lock_recover()
                 .insert(runtime.to_string(), entry);
-            return Ok(Some(PullBaseline::Unchanged));
+            return Ok(Some(PullBaseline::Unchanged(unsent)));
         }
         match plan_scoped_pull(context, bridge, &mut held, None) {
-            Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
+            Ok(Some(mut scoped)) => {
+                scoped.unsent = unsent;
+                return Ok(Some(PullBaseline::Scoped(Box::new(scoped))));
+            }
             Ok(None) => {}
             Err(error) => log_global(
                 5,
@@ -1506,18 +1597,18 @@ impl PullLease<'_> {
             not_kept("Studio gave no proof");
             return Ok(());
         };
-        if !published.holds_all_of_studio() {
+        if !published.tells_all_of_studio() || live && !published.preserved.is_empty() {
             not_kept("the pull kept files back");
             return Ok(());
         }
-        let project = match published.take_whole(live) {
+        let written = match published.take_whole(live) {
             Some(written) => written,
             None => capture_snapshot(&self.root, &published.publish_paths)?,
         };
-        if !publish_settled(&project, &published.settled) {
+        let Some(project) = published.as_studio_has(written) else {
             not_kept("the files changed after the pull wrote them");
             return Ok(());
-        }
+        };
         let bridge = self.release.bridge;
         release_tracking_lease(bridge, &self.guard, &mut self.release, json!({}))?;
         if self.release.retained_proof.as_ref() != Some(&proof) || !self.release.studio_unchanged {
@@ -1559,18 +1650,10 @@ pub(crate) fn publish_settled(
         .collect::<Vec<_>>();
     settled.len() == files.entries.len()
         && settled.par_iter().all(|(path, state)| {
-            files.entries.get(*path).is_some_and(|entry| {
-                *state
-                    == &match entry {
-                        SnapshotEntry::Directory => PublishEntryState::Directory,
-                        SnapshotEntry::File(bytes) => {
-                            crate::snapshot::export::file_publish_state(bytes)
-                        }
-                        SnapshotEntry::Symlink { target, .. } => {
-                            PublishEntryState::Symlink(target.clone())
-                        }
-                    }
-            })
+            files
+                .entries
+                .get(*path)
+                .is_some_and(|entry| **state == entry_publish_state(entry))
         })
 }
 
@@ -2009,16 +2092,16 @@ pub(crate) fn scoped_premise(
 /// differs from this one only in the scoped services.
 pub(crate) fn scoped_baseline(
     mut held: ProjectSnapshot,
-    written: ProjectSnapshot,
-    (paths, settled): (&[PathBuf], &BTreeMap<PathBuf, PublishEntryState>),
+    written: Option<ProjectSnapshot>,
+    paths: &[PathBuf],
     premise: ScopedPremise,
 ) -> std::result::Result<ProjectSnapshot, &'static str> {
     if premise != ScopedPremise::Held {
         return Err("Studio changed during the pull");
     }
-    if !publish_settled(&written, settled) {
+    let Some(written) = written else {
         return Err("the files changed after the pull wrote them");
-    }
+    };
     rescope(&mut held, written, paths);
     Ok(held)
 }
@@ -2049,6 +2132,9 @@ pub(crate) struct ScopedPull {
     /// Whether a live session pulls: what Studio changes meanwhile comes with
     /// its next pull, and it observes Studio itself.
     live: bool,
+    /// The files that hold something else than the held baseline says: edits
+    /// that Studio did not take.
+    unsent: BTreeSet<PathBuf>,
 }
 
 /// What a live session heard of Studio since its last sync.
@@ -2085,6 +2171,7 @@ pub(crate) fn plan_scoped_pull(
         );
     };
     let scope = ProofScope::parse(&state["pushProofScope"]);
+    let laying = crate::app::profile::span("where Studio moved");
     let mut moved = match entry.moved(context, bridge, scope)? {
         Ok(moved) => moved,
         Err(reason) => {
@@ -2103,7 +2190,10 @@ pub(crate) fn plan_scoped_pull(
         }
     }
     log_touched(&moved.touched);
+    drop(laying);
+    let referring = crate::app::profile::span("stores referring to it");
     let moved = moved.referred_in(&entry.project)?;
+    drop(referring);
     let proof = state["verifiedPushProof"].clone();
     if proof.is_null() && live.is_none() {
         not_scoped("Studio gave no new proof");
@@ -2132,6 +2222,7 @@ pub(crate) fn plan_scoped_pull(
         proof,
         moved,
         live,
+        unsent: BTreeSet::new(),
     }))
 }
 
@@ -2177,15 +2268,35 @@ impl ScopedPull {
             &self.moved.captured().into_iter().collect::<Vec<_>>(),
         )?;
         self.held.exchange_left();
+        let releasing = crate::app::profile::span("touched instances taken");
+        let sending = crate::app::profile::span("what pushes sent since the last pull");
         let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
+        drop(sending);
         let studio = studio.as_ref().unwrap_or(&self.held.project);
         let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
+        // A push may have sent all of what Studio touched.
+        let files = &self.held.project.entries;
+        (taken.stores).retain(|store| match files.get(&store.path) {
+            Some(SnapshotEntry::File(held)) => *held != store.now,
+            _ => true,
+        });
+        let edited = services_for_snapshot_paths(context, &self.unsent.iter().cloned().collect());
+        let edited = |stores: &[TouchedStore]| {
+            let moved = stores.iter().map(|store| &store.service);
+            moved
+                .filter(|service| edited.contains(service))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        drop(releasing);
         if taken.whole.is_empty() {
             let sides = (&self.moved.services, &self.held.project);
-            match pull_instance_stores(args, sides, &taken.stores, bridge)? {
-                Some(published) => {
+            let stores = (&taken.stores[..], &edited(&taken.stores));
+            match pull_instance_stores(args, sides, stores, bridge)? {
+                Some(mut published) => {
                     let (premise, root) = (taken.premise, &args.project_root);
                     drop(taken);
+                    let unsent = std::mem::take(&mut self.unsent);
                     if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
                         log_global(
                             5,
@@ -2194,12 +2305,14 @@ impl ScopedPull {
                             ),
                         );
                     }
+                    published.kept_beside(unsent);
                     return Ok(Some(published));
                 }
                 None => taken = TouchedStores::none(self.moved.captured()),
             }
         }
         let TouchedStores { stores, whole, .. } = taken;
+        let edited = edited(&stores);
         let mut premise = ScopedPremise::False;
         let mut check = || -> Result<()> {
             if self.live {
@@ -2230,8 +2343,9 @@ impl ScopedPull {
         };
         let every_service = std::mem::replace(&mut args.services, whole.iter().cloned().collect());
         let files = &self.held.project;
-        let mut beside =
-            |stage: &mut ExportProjectStage| stage_instance_stores(args, files, &stores, stage);
+        let mut beside = |stage: &mut ExportProjectStage| {
+            stage_instance_stores(args, files, (&stores, &edited), stage)
+        };
         let result = export_scoped(args, bridge, info, (&mut beside, &mut check));
         args.services = every_service;
         let published = match result {
@@ -2246,12 +2360,15 @@ impl ScopedPull {
             }
             result => result?,
         };
+        let mut published = published;
+        let unsent = std::mem::take(&mut self.unsent);
         if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise) {
             log_global(
                 5,
                 format_args!("[renium] baseline: not kept after scoped pull: {error:#}"),
             );
         }
+        published.kept_beside(unsent);
         Ok(Some(published))
     }
 
@@ -2266,13 +2383,14 @@ impl ScopedPull {
         published: &crate::snapshot::export::PublishedProjectChanges,
         premise: ScopedPremise,
     ) -> Result<()> {
+        let _span = crate::app::profile::span("baseline kept");
         let not_kept = |reason: &str| {
             log_global(
                 5,
                 format_args!("[renium] baseline: not kept after scoped pull: {reason}"),
             );
         };
-        if !published.holds_all_of_studio() {
+        if !published.tells_all_of_studio() || self.live && !published.preserved.is_empty() {
             not_kept("the pull kept files back");
             return Ok(());
         }
@@ -2312,11 +2430,10 @@ impl ScopedPull {
             not_kept(reason);
             return Ok(());
         }
-        let written = written?;
         let project = match scoped_baseline(
             std::mem::take(&mut self.held.project),
-            written,
-            (&published.publish_paths, &published.settled),
+            published.as_studio_has(written?),
+            &published.publish_paths,
             premise,
         ) {
             Ok(project) => project,

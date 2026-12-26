@@ -29,6 +29,7 @@ use crate::project::sourcemap::{
     SourcemapNode, build_project_sourcemap_with_loaded, load_existing_sourcemap_root,
 };
 use crate::system::files::{canonical_path, service_settings_path};
+use crate::system::listing::{ListedOnce, Listing};
 
 use super::commands::daemon_result;
 use super::script_query::{self, Query, Ranking};
@@ -1140,40 +1141,28 @@ pub(crate) fn has_script_extension(path: &Path) -> bool {
         .is_some_and(|extension| matches!(extension, "lua" | "luau"))
 }
 
-/// The script files below a folder, in no order, and the folders, itself among
-/// them.
+/// The script files below a folder, in the order of their paths, and the
+/// folders, itself among them.
 pub(crate) fn source_tree(source: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(source) else {
+    if !source.is_dir() {
         let script = source.is_file() && has_script_extension(source);
         return (script.then(|| source.into()).into_iter().collect(), vec![]);
-    };
-    let (mut scripts, mut folders) = (Vec::new(), vec![source.to_path_buf()]);
-    let mut inner = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let (path, kind) = (entry.path(), entry.file_type());
-        if kind.as_ref().is_ok_and(fs::FileType::is_dir) {
-            inner.push(path);
-        } else if kind.is_ok_and(|kind| kind.is_file()) && has_script_extension(&path) {
-            scripts.push(path);
-        }
     }
-    let inner = inner.par_iter().map(|folder| source_tree(folder));
-    for (more_scripts, more_folders) in inner.collect::<Vec<_>>() {
-        scripts.extend(more_scripts);
-        folders.extend(more_folders);
-    }
-    (scripts, folders)
+    let listing = Listing::of(source);
+    let scripts = (listing.under(source).iter()).filter(|file| has_script_extension(file));
+    let folders = listing.folders_under(source);
+    (scripts.cloned().collect(), folders.to_vec())
 }
 
 pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
-    let (mut scripts, _) = source_tree(source);
-    scripts.sort();
-    scripts
+    source_tree(source).0
 }
 
 /// `script_files` of each folder in turn.
 pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let files = folders.par_iter().map(|folder| script_files(folder));
+    let _once = ListedOnce::begin();
+    Listing::of_all(folders.iter().filter(|folder| folder.is_dir()));
+    let files = folders.iter().map(|folder| script_files(folder));
     files.collect::<Vec<_>>().concat()
 }
 

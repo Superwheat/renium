@@ -828,6 +828,9 @@ pub(crate) struct BridgeServer {
     pub(crate) verified_full_pushes: crate::automation::reconcile::VerifiedFullPushCache,
     pub(crate) live_attribute_relays:
         Mutex<HashMap<String, crate::automation::reconcile::NativeRelay>>,
+    /// When the plugin of each Edit runtime was last asked whether Studio is to
+    /// tell of its voxels (`automation::live::watch_terrain`).
+    pub(crate) terrain_watches: Mutex<HashMap<String, Instant>>,
     pub(crate) channels: Vec<Arc<BridgeChannel>>,
     /// Where each accept loop listens; the drop connects here after clearing
     /// `alive` to wake the loop from its blocking accept.
@@ -2194,6 +2197,7 @@ impl BridgeServer {
             runtime_pins: Mutex::new(HashMap::new()),
             verified_full_pushes,
             live_attribute_relays: Mutex::new(HashMap::new()),
+            terrain_watches: Mutex::default(),
             routing: Arc::clone(&accept_state.routing),
             desired_device_request,
             performance_manager,
@@ -3195,6 +3199,7 @@ impl BridgeServer {
             let relay = self.live_attribute_relays.lock_recover().remove(runtime_id);
             drop(relay);
         }
+        self.terrain_watches.lock_recover().remove(runtime_id);
         self.team_create.lock_recover().remove(runtime_id);
         self.projects.lock_recover().remove(runtime_id);
         self.published_versions.lock_recover().remove(runtime_id);

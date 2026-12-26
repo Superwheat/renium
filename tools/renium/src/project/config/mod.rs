@@ -47,7 +47,7 @@ use jsonc::{format_jsonc, has_jsonc_comments};
 pub(crate) use jsonc::{jsonc_holding, merged_json, parse_jsonc_value};
 pub(crate) use parts::{
     DescribedFiles, ProjectParts, is_described_json, only_gives_values, project_part,
-    remembered_files, services_given_values, syncs_parts, write_project_parts,
+    note_some_services, remembered_files, services_given_values, syncs_parts, write_project_parts,
 };
 pub(crate) use write_back::{
     Unheld, UnheldKind, absent_folders, composed_services, retain_unmade, unheld_note,
@@ -65,7 +65,7 @@ pub use projection::{
     staged_target_is_declarative, unbuilt_sources_note,
 };
 pub(crate) use projection::{
-    files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
+    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
     projection_source_owner_paths, rewrite_staged_stores,
 };
 use syncback::{
@@ -80,7 +80,7 @@ pub const PROJECT_FILE_NAME: &str = "renium.project.jsonc";
 pub const PROJECT_JSON_FILE_NAME: &str = "renium.project.json";
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 pub const PROJECT_SCHEMA_URL: &str = "https://raw.githubusercontent.com/Superwheat/renium/main/tools/renium/schemas/renium.project.schema.json";
-static SCRIPT_NAMING_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectScriptNaming>>> =
+static SCRIPT_NAMING_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<ProjectScriptNaming>>>> =
     OnceLock::new();
 static GLOB_MATCHER_CACHE: OnceLock<Mutex<HashMap<String, Arc<GlobMatcher>>>> = OnceLock::new();
 type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
@@ -3090,7 +3090,7 @@ fn load_project_schema(
 }
 
 pub fn cache_script_naming(root: &Path, project: &ReniumProject) {
-    let naming = project_script_naming(project);
+    let naming = Arc::new(project_script_naming(project));
     SCRIPT_NAMING_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock_recover()
@@ -3128,7 +3128,7 @@ pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
     ProjectScriptNaming::from_export(project.script_extension, project.export_naming.clone())
 }
 
-pub fn cached_script_naming(root: &Path) -> ProjectScriptNaming {
+pub fn cached_script_naming(root: &Path) -> Arc<ProjectScriptNaming> {
     let root = absolute_path(root);
     SCRIPT_NAMING_CACHE
         .get()
@@ -3137,6 +3137,17 @@ pub fn cached_script_naming(root: &Path) -> ProjectScriptNaming {
             root.ancestors().find_map(|path| cache.get(path).cloned())
         })
         .unwrap_or_default()
+}
+
+/// The naming of everything below `root`, where no folder there has one of
+/// its own.
+pub(crate) fn script_naming_throughout(root: &Path) -> Option<Arc<ProjectScriptNaming>> {
+    let absolute = absolute_path(root);
+    let below = |cache: &Mutex<HashMap<PathBuf, _>>| {
+        let cache = cache.lock_recover();
+        (cache.keys()).any(|path| *path != absolute && path.starts_with(&absolute))
+    };
+    (!SCRIPT_NAMING_CACHE.get().is_some_and(below)).then(|| cached_script_naming(root))
 }
 
 pub fn resolve_project_path(explicit: Option<&Path>, start: Option<&Path>) -> Result<PathBuf> {

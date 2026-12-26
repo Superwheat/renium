@@ -43,6 +43,8 @@ use crate::system::watch::{FileWatcher, watch_error};
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(10);
 const SETTLE_QUIET_PERIOD: Duration = Duration::from_millis(100);
 const STUDIO_PULL_SETTLE_LIMIT: Duration = Duration::from_secs(2);
+/// How long after a file was saved a command still waits for its push.
+const SAVED_FILES_LIMIT: Duration = Duration::from_secs(2);
 const RESCAN_RETRY: Duration = Duration::from_millis(500);
 const MAX_PUSH_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// How long Git may work before Live Sync says that it waits for it.
@@ -52,6 +54,7 @@ const ENABLED_FILE: &str = "live-watch-state.enabled";
 
 #[path = "live_terrain.rs"]
 mod terrain;
+pub(crate) use terrain::watch as watch_terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
 
 #[derive(Deserialize, Serialize)]
@@ -376,6 +379,9 @@ struct Control {
     generation: AtomicU64,
     settle_activity: AtomicU64,
     file_changes: Mutex<FileChanges>,
+    /// Since when saved files wait for their push.
+    saved_at: Mutex<Option<Instant>>,
+    saved_settled: Condvar,
     sync_active: Mutex<bool>,
     sync_idle: Condvar,
     reset_serial: Mutex<()>,
@@ -446,6 +452,8 @@ impl Control {
             generation: AtomicU64::new(0),
             settle_activity: AtomicU64::new(0),
             file_changes: Mutex::new(FileChanges::default()),
+            saved_at: Mutex::default(),
+            saved_settled: Condvar::new(),
             sync_active: Mutex::new(false),
             sync_idle: Condvar::new(),
             reset_serial: Mutex::new(()),
@@ -775,9 +783,27 @@ impl Control {
         }
     }
 
+    /// Waits until the files saved by now are in Studio: what runs there next
+    /// finds them, and holds back no push of them while it runs. A push that
+    /// failed or may not go is not waited for, nor one that waits since long.
+    fn wait_for_saved_files(&self) {
+        let mut saved = self.saved_at.lock_recover();
+        while let Some(at) = *saved {
+            let remaining = SAVED_FILES_LIMIT.saturating_sub(at.elapsed());
+            if remaining.is_zero() || !self.delivers_file_edits() {
+                return;
+            }
+            (saved, _) = self
+                .saved_settled
+                .wait_timeout(saved, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn notify_sync_state(&self) {
         self.settle_activity.fetch_add(1, Ordering::Release);
         self.sync_idle.notify_all();
+        self.saved_settled.notify_all();
     }
 
     fn snapshot(&self) -> Value {
@@ -829,6 +855,10 @@ impl Control {
     }
 
     fn update_pending(&self, pending: &BTreeSet<PathBuf>) {
+        let mut saved = self.saved_at.lock_recover();
+        *saved = (!pending.is_empty()).then(|| saved.unwrap_or_else(Instant::now));
+        drop(saved);
+        self.saved_settled.notify_all();
         self.status.lock_recover().pending_paths = pending
             .iter()
             .map(|path| {
@@ -1549,6 +1579,13 @@ impl Manager {
         self.control(context_id)
             .as_deref()
             .is_some_and(|control| control.wait_settled(timeout))
+    }
+
+    /// Before a command runs something in the Edit window of its project.
+    pub(crate) fn wait_for_saved_files(&self, context_id: u64) {
+        if let Some(control) = self.control(context_id) {
+            control.wait_for_saved_files();
+        }
     }
 
     pub(crate) fn set_enabled(
@@ -4993,6 +5030,39 @@ mod tests {
         assert!(!writing.delivers_file_edits());
         assert!(!session(PairMode::Verify, false).delivers_file_edits());
         assert!(!session(PairMode::Reconcile, true).delivers_file_edits());
+
+        let waits = |session: &Control| {
+            let began = Instant::now();
+            session.wait_for_saved_files();
+            began.elapsed()
+        };
+        let long = SAVED_FILES_LIMIT / 2;
+        let saved = BTreeSet::from([root.join("src/A.luau")]);
+        assert!(waits(&writing) < long);
+        writing.update_pending(&saved);
+        assert!(waits(&writing) < long, "a session that only compares");
+        writing.set_mode(PairMode::Reconcile);
+        let delivered = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let waited = waits(&writing);
+                (waited, delivered.load(Ordering::Acquire))
+            });
+            thread::sleep(Duration::from_millis(60));
+            delivered.store(true, Ordering::Release);
+            writing.update_pending(&BTreeSet::new());
+            let (waited, after_delivery) = waiting.join().unwrap();
+            assert!(after_delivery && waited < long, "{waited:?}");
+        });
+        writing.update_pending(&saved);
+        *writing.saved_at.lock_recover() = Instant::now().checked_sub(SAVED_FILES_LIMIT);
+        assert!(waits(&writing) < long, "it waits since long");
+        writing.update_pending(&BTreeSet::new());
+        writing.update_pending(&saved);
+        writing.fail("Studio rejected the push".to_string());
+        assert!(waits(&writing) < long, "its push failed");
+        writing.clear_error();
+
         let stopped = session(PairMode::Reconcile, false);
         stopped.status.lock_recover().running = false;
         assert!(!stopped.delivers_file_edits());

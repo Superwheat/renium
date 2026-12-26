@@ -1253,10 +1253,14 @@ fn append_source_only_children(
     path_key: &str,
     options: &SourceSettingsOptions<'_>,
 ) -> Result<()> {
-    let resolved_naming = options
-        .naming
-        .cloned()
-        .unwrap_or_else(|| config::cached_script_naming(directory));
+    let cached;
+    let resolved_naming = match options.naming {
+        Some(naming) => naming,
+        None => {
+            cached = config::cached_script_naming(directory);
+            &cached
+        }
+    };
     entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
     for entry in entries {
         let path = entry.path();
@@ -1288,7 +1292,7 @@ fn append_source_only_children(
             let entries = directory_entries(&path)?;
             let parent_class = &rows.0.instances[parent_index].class_name;
             let (class_name, properties, file) =
-                directory_instance(&path, &entries, parent_class, &resolved_naming)?;
+                directory_instance(&path, &entries, parent_class, resolved_naming)?;
             let index = rows.1.len();
             rows.1.push(file);
             rows.0.instances.push(SettingsBytecodeInstance {
@@ -1307,7 +1311,7 @@ fn append_source_only_children(
             continue;
         }
         let Some((class_name, leaf_name, run_context)) =
-            infer_source_script(&file_name, &resolved_naming)
+            infer_source_script(&file_name, resolved_naming)
         else {
             continue;
         };

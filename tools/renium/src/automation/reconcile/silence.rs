@@ -41,7 +41,8 @@ pub(super) fn leave_unsaid(studio: &mut ProjectSnapshot, unsaid: &Unsaid) -> Res
                 document.instances[row].properties.remove(name);
             }
             Ok(())
-        })?;
+        })?
+        .into();
     }
     Ok(())
 }
@@ -68,7 +69,7 @@ pub(super) fn with_defaults_told<'a>(
     let synced = synced_files(context, bridge)?;
     let told = (stores.into_par_iter())
         .filter_map(|(path, stores, held)| {
-            let last = SnapshotEntry::File(synced.kept(path)?);
+            let last = SnapshotEntry::file(synced.kept(path)?);
             let told = told(stores, &last, held).transpose()?;
             Some(told.map(|told| (path.clone(), told)))
         })
@@ -141,7 +142,7 @@ pub(super) fn named_as<'a>(
     if same_structure_frame(files, store) || shares_ids()? {
         return Ok(Cow::Borrowed(copy));
     }
-    let named = under_ids_of(files, store)?.map(SnapshotEntry::File);
+    let named = under_ids_of(files, store)?.map(SnapshotEntry::file);
     Ok(named.map_or(Cow::Borrowed(copy), Cow::Owned))
 }
 
@@ -206,7 +207,7 @@ fn with_values(
         }
         Ok(())
     })?;
-    Ok(Some((SnapshotEntry::File(store), given)))
+    Ok(Some((SnapshotEntry::file(store), given)))
 }
 
 /// Has the last sync say what Studio holds of the values that the files give
@@ -264,7 +265,7 @@ fn a_value_given_or_taken_back_stands_against_the_default() -> Result<()> {
         held.properties = properties.as_object().unwrap().clone();
         let instances = vec![row(root, "Workspace", None), held];
         let version = SETTINGS_BINARY_VERSION;
-        encode_settings_bytecode(&SettingsBytecode { version, instances }).map(SnapshotEntry::File)
+        encode_settings_bytecode(&SettingsBytecode { version, instances }).map(SnapshotEntry::file)
     };
     let voxels = json!({ "_type": "BinaryString", "base64": "AQU=AA==" });
     let fidelity = |name| json!({ "_type": "EnumItem", "name": name });
