@@ -1441,6 +1441,7 @@ pub(crate) fn request_editor_push_review_payload(
                 .saturating_sub(1)
                 .max(1)
                 .min(chunks.len());
+            let request = crate::studio::bridge::RequestBinding::of_this_thread();
             rayon::ThreadPoolBuilder::new()
                 .num_threads(transfer_threads)
                 .build()
@@ -1450,6 +1451,7 @@ pub(crate) fn request_editor_push_review_payload(
                         .par_iter()
                         .enumerate()
                         .try_for_each(|(index, rows)| -> Result<()> {
+                            let _request = request.enter();
                             bridge.call(
                                 "appendEditorPushReview",
                                 json!({

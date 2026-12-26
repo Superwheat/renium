@@ -3966,11 +3966,11 @@ pub(crate) fn capture_exported_services<T: Send>(
             &mut |output| {
                 let outputs = &outputs;
                 let project_service = &project_service;
-                scope.spawn(move || {
+                scope.spawn(crate::studio::bridge::for_request(move || {
                     let service = output.span.service;
                     let result = project_service(&service, output.parts);
                     outputs.lock_recover().push(result);
-                });
+                }));
                 Ok(())
             },
             &mut || Ok(()),

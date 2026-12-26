@@ -88,7 +88,7 @@ pub(crate) fn follow_names(state: &State, bridge: &BridgeServer, project: &Path,
             continue;
         }
         let left = state.live_sync().leave_name(root, runtime, [was, &now]);
-        let _gate = bridge.acquire_edit_gate(Some(runtime), "live-sync");
+        let _gate = bridge.acquire_edit_gate(Some(runtime), &root.to_string_lossy(), "live-sync");
         if let Err(error) = left.and_then(|()| move_last_sync(root, was, &now)) {
             log_global(1, format_args!("[renium] last sync not kept: {error:#}"));
         }

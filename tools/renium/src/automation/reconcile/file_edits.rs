@@ -744,7 +744,7 @@ impl MergedEdits {
             return Ok((summary, None));
         }
         let reopened = reopened_push_context(context, &summary)?;
-        let _selection = reopened.as_ref().map(bound_context::select);
+        let _selection = reopened.as_ref().map(bound_context::select_for_thread);
         let context = reopened.as_ref().unwrap_or(context);
         if reopened.is_some() {
             tracking.guard_id = None;

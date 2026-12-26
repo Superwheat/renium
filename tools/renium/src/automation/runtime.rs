@@ -4,7 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -48,7 +48,7 @@ use crate::studio::automation::{
     type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
-    BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
+    BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
     RuntimeGateGuard, bind_request_edit_runtime, ended_text, request_edit_runtime,
 };
 use crate::studio::renium::Kind;
@@ -1341,7 +1341,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
         .get("runtimeIds")
         .and_then(Value::as_array)
         .map(|values| values.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-    let studios = connected_edit_studios(bridge)
+    let mut studios = connected_edit_studios(bridge)
         .into_iter()
         .filter(|studio| {
             runtime_ids
@@ -1355,6 +1355,20 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             "{local_count} connected local Studio place(s) need a close choice before the plugin can be updated: add --local-places save-and-close, leave-open or terminate"
         );
     }
+    // One order for every update, so that two never wait for each other.
+    studios.sort_by(|one, other| one.runtime_id.cmp(&other.runtime_id));
+    let lease = bridge.active_request_lease();
+    let gates = (studios.iter())
+        .map(|studio| {
+            let operation = operation_name(op::UPDATE_STUDIOS);
+            bridge.acquire_runtime_gate_within(
+                &studio.runtime_id,
+                operation,
+                lease.as_deref(),
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     if local_action == "saveAndClose" {
         for studio in studios.iter().filter(|studio| studio.local) {
             if studio.target.file.is_none() {
@@ -1367,7 +1381,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
     }
     let mut closed: Vec<automation::OpenStudio> = Vec::new();
     let mut left_open = 0usize;
-    for studio in studios {
+    for (studio, _gate) in studios.into_iter().zip(gates) {
         let stays_open = if studio.local {
             local_action == "leaveOpen"
         } else {
@@ -2495,20 +2509,14 @@ pub(crate) fn select_bridge_context(
 }
 
 /// A request that works inside one play runtime holds only that runtime's
-/// gate, so it runs beside Live Sync and other play requests; clearing the
-/// shared pins from it would reroute their calls mid-flight. A request bound
-/// to its Edit runtime runs beside requests of other Studios, so its
-/// selection stays on its own thread as well.
+/// gate, so it runs beside Live Sync and other requests of its Studio;
+/// clearing the pins they share would reroute their calls mid-flight.
 pub(crate) fn select_bridge_context_for_request(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
     keep_pins: bool,
 ) -> bound_context::Selection {
-    let selection = if request_edit_runtime().is_some() {
-        bound_context::select_for_thread(context)
-    } else {
-        bound_context::select(context)
-    };
+    let selection = bound_context::select_for_thread(context);
     if !keep_pins {
         bridge.clear_runtime_pins();
         if let Some(runtime_id) = context.runtime_id.as_deref() {
@@ -2516,51 +2524,6 @@ pub(crate) fn select_bridge_context_for_request(
         }
     }
     selection
-}
-
-/// The selection of a play start or stop request, given up with the
-/// process-wide request gate while it waits for Studio.
-struct PlayWait<'a> {
-    context: &'a automation::BoundContext,
-    bridge: &'a BridgeServer,
-    keep_pins: bool,
-    selection: std::cell::RefCell<Option<bound_context::Selection>>,
-}
-
-impl<'a> PlayWait<'a> {
-    fn new(
-        context: &'a automation::BoundContext,
-        bridge: &'a BridgeServer,
-        keep_pins: bool,
-        selection: bound_context::Selection,
-    ) -> Self {
-        Self {
-            context,
-            bridge,
-            keep_pins,
-            selection: std::cell::RefCell::new(Some(selection)),
-        }
-    }
-
-    /// Sleeps between two polls of a play request. One that holds the
-    /// process-wide request gate restores the selection it replaced, hands
-    /// the gate back for the sleep, takes it again and selects its context
-    /// again: requests of other Studios run meanwhile, and none of them sees
-    /// this request's selection. The gate of the request's own Edit runtime
-    /// stays held, so nothing else reaches that Edit window meanwhile.
-    fn sleep(&self, duration: Duration) {
-        if !self.bridge.holds_request_gate() {
-            std::thread::sleep(duration);
-            return;
-        }
-        drop(self.selection.borrow_mut().take());
-        self.bridge.sleep_outside_request_gate(duration);
-        *self.selection.borrow_mut() = Some(select_bridge_context_for_request(
-            self.context,
-            self.bridge,
-            self.keep_pins,
-        ));
-    }
 }
 
 fn luau_operation(
@@ -2796,8 +2759,8 @@ fn automation_dispatch_operation(
     if automation_requires_runtime(operation, parameters) && context.runtime_id.is_none() {
         bail!("No Studio runtime is bound to this context");
     }
-    // Status is deliberately unqueued. It must not overwrite the global selection
-    // used by a serialized mutation (or another simultaneous status request).
+    // Status is deliberately unqueued. It must not clear the pins of a mutation
+    // that runs in the same Studio (or of another simultaneous status request).
     if operation == op::STUDIO_STATUS {
         return Ok(studio_status_result(
             context,
@@ -2825,6 +2788,7 @@ fn automation_dispatch_operation(
     if operation == op::PERFORMANCE_MONITOR
         && crate::studio::automation::monitor::is_edit_request(parameters)
     {
+        let _selection = bound_context::select_for_thread(context);
         return crate::studio::automation::monitor::result(
             parameters,
             bridge,
@@ -2839,7 +2803,7 @@ fn automation_dispatch_operation(
     }
     let keep_pins =
         play_target_selector(operation, parameters).is_some() || request_edit_runtime().is_some();
-    let selection = select_bridge_context_for_request(context, bridge, keep_pins);
+    let _selection = select_bridge_context_for_request(context, bridge, keep_pins);
     match operation {
         op::STUDIO_AUDIO => {
             let player = match parameters.get("player") {
@@ -2949,8 +2913,7 @@ fn automation_dispatch_operation(
         }
         op::PLAY_START | op::PLAY_STOP => {
             let parsed = studio_args::play(operation, parameters)?;
-            let wait = PlayWait::new(context, bridge, keep_pins, selection);
-            start_stop_play_result(parsed, bridge, &|duration| wait.sleep(duration))
+            start_stop_play_result(parsed, bridge, &std::thread::sleep)
         }
         op::SHOT => {
             let parsed = studio_args::shot(Path::new(&context.root), parameters)?;
@@ -4034,10 +3997,7 @@ fn start_managed_live_operation(
     start_parameters["replaceServices"] = json!(true);
     let phase = Instant::now();
     let initial_plugin = {
-        let _gate = bridge.acquire_edit_gate(
-            context.runtime_id.as_deref(),
-            operation_name(op::LIVE_START),
-        );
+        let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
         automation_dispatch_with_retry(
             op::LIVE_START,
             context,
@@ -4050,8 +4010,7 @@ fn start_managed_live_operation(
     automation::live::log_live_timing("startup Studio tracking", phase);
     let cleanup_failed_start = |mut failure: automation::Failure| {
         let cleanup = {
-            let _gate = bridge
-                .acquire_edit_gate(context.runtime_id.as_deref(), operation_name(op::LIVE_STOP));
+            let _gate = acquire_context_gate(bridge, context, op::LIVE_STOP);
             automation_dispatch_with_retry(
                 op::LIVE_STOP,
                 context,
@@ -4131,6 +4090,7 @@ fn automation_live_operation(
     if operation == op::LIVE_STOP && context.runtime_id.is_none() {
         return stop_live_sync_of_closed_studio(context, parameters, state, bridge);
     }
+    let _selection = bound_context::select_for_thread(context);
     automation::reconcile::import_settle::before_request(context, bridge, operation, parameters)
         .map_err(automation_failure)?;
     let mut result = automation_live_operation_result(
@@ -4183,8 +4143,7 @@ fn automation_live_operation_result(
     if options.manage_files && matches!(operation, op::RETRY_PENDING | op::DISCARD_PENDING) {
         state.live_sync().clear_restore_failure(context);
         let plugin = {
-            let _gate =
-                bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
+            let _gate = acquire_context_gate(bridge, context, operation);
             automation_dispatch_with_retry(
                 operation,
                 context,
@@ -4215,40 +4174,47 @@ fn automation_live_operation_result(
 
     if options.manage_files && operation == op::LIVE_STOP {
         state.live_sync().clear_restore_failure(context);
-        let transition = state.live_sync().transition_lock();
+        let transition = state.live_sync().transition_lock(Path::new(&context.root));
         let _transition = transition.lock_recover();
         // A sync that still runs ends first, while the plugin tracks Studio: what
         // it leaves is the last sync, whose proof must cover the stop.
         let key = state.live_sync().session_key(context.id);
         let persisted = state.live_sync().set_enabled(context, bridge, false);
         let daemon = state.live_sync().stop(context.id);
-        let plugin = {
-            let _gate =
-                bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
+        let mut plugin = {
+            let _gate = acquire_context_gate(bridge, context, operation);
+            let stop = || {
+                automation_dispatch_with_retry(
+                    operation,
+                    context,
+                    parameters,
+                    bridge,
+                    bridge_wait_seconds,
+                    false,
+                )
+            };
+            let mut stopped = None;
             if let Some(key) = &key {
-                state.live_sync().hold_last_sync(context, key, bridge);
+                (state.live_sync()).hold_last_sync(context, key, bridge, &mut || {
+                    let answer = stopped.insert(stop()).as_ref();
+                    answer
+                        .cloned()
+                        .map_err(|failure| anyhow!(failure.0.m.clone()))
+                });
             }
-            automation_dispatch_with_retry(
-                operation,
-                context,
-                parameters,
-                bridge,
-                bridge_wait_seconds,
-                false,
-            )?
+            stopped.unwrap_or_else(stop)?
         };
         persisted.map_err(automation_failure)?;
-        // The worker's final report can contain its historical error. Publish the
-        // explicit stopped state after it has joined, even if no worker survived.
-        if let Some(runtime_id) = context.runtime_id.as_deref() {
-            super::live::report_plugin_stopped(bridge, runtime_id).map_err(automation_failure)?;
+        if let Some(answer) = plugin.as_object_mut() {
+            answer.remove("retainedPushProof");
+            answer.remove("retainedPushProofLocal");
         }
         return Ok(merge_live_status(plugin, daemon, options.compact));
     }
 
     let settle_requested = options.settle_requested(operation);
     if options.manage_files && operation == op::LIVE_START {
-        let transition = state.live_sync().transition_lock();
+        let transition = state.live_sync().transition_lock(Path::new(&context.root));
         let _transition = transition.lock_recover();
         state
             .live_sync()
@@ -4316,8 +4282,7 @@ fn automation_live_operation_result(
             false,
         )?
     } else {
-        let _gate =
-            bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
+        let _gate = acquire_context_gate(bridge, context, operation);
         automation_dispatch_with_retry(
             operation,
             context,
@@ -4352,7 +4317,8 @@ fn automation_live_operation_result(
     } else {
         false
     };
-    let transition = restore_files.then(|| state.live_sync().transition_lock());
+    let transition =
+        restore_files.then(|| state.live_sync().transition_lock(Path::new(&context.root)));
     let _transition = transition
         .as_ref()
         .map(|transition| transition.lock_recover());
@@ -4374,10 +4340,7 @@ fn automation_live_operation_result(
         let mut start_parameters = parameters.clone();
         start_parameters["reset"] = json!(true);
         start_parameters["replaceServices"] = json!(true);
-        let _gate = bridge.acquire_edit_gate(
-            context.runtime_id.as_deref(),
-            operation_name(op::LIVE_START),
-        );
+        let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
         plugin = automation_dispatch_with_retry(
             op::LIVE_START,
             context,
@@ -4664,10 +4627,7 @@ fn live_plugin_status(
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Value, automation::Failure> {
-    let _gate = bridge.acquire_edit_gate(
-        context.runtime_id.as_deref(),
-        operation_name(op::LIVE_STATUS),
-    );
+    let _gate = acquire_context_gate(bridge, context, op::LIVE_STATUS);
     // Studio's changes since the start are still to be pulled.
     let mut parameters = parameters.clone();
     parameters["reset"] = json!(false);
@@ -5045,7 +5005,7 @@ fn request_runtime_gate<'a>(
             ),
         )
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, runtime_id))
 }
 
 /// A play request queues behind the request that holds its server or client:
@@ -5059,18 +5019,14 @@ fn play_runtime_gate<'a>(
     bridge
         .acquire_runtime_gate_within(runtime_id, operation_name(operation), lease, None)
         .map_err(|error| automation::Failure::new("cancelled", error.to_string(), false, "retry"))?
-        .ok_or_else(|| busy_failure(operation, bridge, Some(runtime_id)))
+        .ok_or_else(|| busy_failure(operation, bridge, runtime_id))
 }
 
-fn busy_failure(
-    operation: u16,
-    bridge: &BridgeServer,
-    runtime_id: Option<&str>,
-) -> automation::Failure {
+fn busy_failure(operation: u16, bridge: &BridgeServer, runtime_id: &str) -> automation::Failure {
     let name = crate::cli::command_of(operation_name(operation));
-    let holder = runtime_id.and_then(|id| bridge.runtime_gate_holder(id));
-    let state = runtime_id
-        .and_then(|id| bridge.busy_with(id))
+    let holder = bridge.runtime_gate_holder(runtime_id);
+    let state = bridge
+        .busy_with(runtime_id)
         .unwrap_or_else(|| "another request holds this target".to_string());
     automation::Failure::new(
         "busy",
@@ -5087,27 +5043,66 @@ fn busy_failure(
     }))
 }
 
-/// Whether a request of the kinds that look at Studio briefly (`l`, `co`,
-/// `sc`, `ui` and a `wait` slice) runs behind its Edit runtime's own gate
-/// alone, beside requests of other Studios. Every other Edit request also
-/// holds the process-wide request gate: it selects its context and pins its
-/// runtime for the whole process, and its worker threads read that selection.
-fn edit_runtime_gate_alone(operation: u16) -> bool {
+/// Whether a request looks at Studio briefly (`l`, `co`, `sc`, `ui` and a
+/// `wait` slice). Its Edit calls are bound to the runtime whose gate it holds.
+fn looks_at_studio(operation: u16) -> bool {
     matches!(
         operation,
         op::LUAU | op::CONSOLE | op::SHOT | op::UI | op::WAIT
     )
 }
 
+/// Whether a request works in Studio alone. Any other works on the files of
+/// its project too, and follows the others of that project whichever Studio
+/// they are for.
+fn works_in_studio_alone(operation: u16) -> bool {
+    looks_at_studio(operation)
+        || matches!(
+            operation,
+            op::PLAY_START
+                | op::PLAY_STOP
+                | op::DEVICE
+                | op::PRESS
+                | op::TYPE
+                | op::GOTO
+                | op::INPUT
+                | op::RECORD_START
+                | op::MULTI_EDIT
+                | op::ASSET_INSERT
+                | op::GENERATE_MODEL
+                | op::JOB_STATUS
+                | op::NETWORK_SIMULATION
+                | op::RENDER_QUALITY
+                | op::PERFORMANCE_MONITOR
+                | op::STUDIO_AUDIO
+                | op::STUDIO_FPS
+                | op::GROUND_MOVES
+                | op::PACKAGE_DESYNC
+                | op::PACKAGE_PUBLISH
+                | op::PACKAGE_UPDATE
+        )
+}
+
 /// The Edit runtime whose gate a request queues on, resolved before any gate
-/// is held so the request waits for its own Studio, not behind another's. A
-/// request that resolves no runtime queues on the process-wide gate alone.
+/// is held so the request waits for its own Studio, not behind another's.
 fn edit_gate_runtime(
     request: &automation::Request,
     state: &automation::State,
     bridge: &BridgeServer,
     bridge_wait_seconds: f64,
 ) -> std::result::Result<Option<String>, automation::Failure> {
+    if matches!(
+        request.op,
+        op::PACKAGE_DESYNC | op::PACKAGE_PUBLISH | op::PACKAGE_UPDATE
+    ) && let Some(pid) = request.p["pid"].as_u64()
+    {
+        let pid = u32::try_from(pid).ok();
+        return Ok(pid.and_then(|pid| {
+            bridge
+                .runtime_id_for_studio_pid(BridgeTarget::Edit, pid)
+                .ok()
+        }));
+    }
     let Some(context_id) = request.cx else {
         return Ok(None);
     };
@@ -5465,7 +5460,7 @@ fn automation_execute_request_inner(
                 );
             }
             if operation.id == op::IMAGE_UPLOAD {
-                let _selection = bound_context::select(&context);
+                let _selection = bound_context::select_for_thread(&context);
                 bridge.clear_runtime_pins();
                 // A web image is fetched here and uploaded as a file is, with a
                 // key or under the Studio login, which macOS leaves to Studio.
@@ -5577,7 +5572,7 @@ fn automation_execute_request_inner(
                             "studios",
                         ));
                     }
-                    let _selection = bound_context::select(&context);
+                    let _selection = bound_context::select_for_thread(&context);
                     bridge.clear_runtime_pins();
                     bridge
                         .wait_for_target(bridge_wait_seconds, BridgeTarget::Main)
@@ -5950,26 +5945,25 @@ fn execute_gated(
     };
     let _request_guard = match gate {
         None => None,
-        // A play request holds a runtime gate, not the request gate, so it runs
-        // beside requests of other Studios: its Edit window is bound to its
-        // thread, which keeps its selection and its play targets its own.
-        Some(Some(PlayGate::Selector { gate, owner })) => Some(RequestGuard::Runtime {
-            _held: Some(play_runtime_gate(
+        // A play request holds the gate of its play runtime, so it runs beside
+        // the requests of its Edit window, which is bound to its thread.
+        Some(Some(PlayGate::Selector { gate, owner })) => Some(RequestGuard {
+            _runtime_gate: Some(play_runtime_gate(
                 bridge,
                 &gate,
                 request.op,
                 request_lease.map(Arc::as_ref),
             )?),
-            _bound: None,
             _edit: owner.as_deref().map(bind_request_edit_runtime),
+            ..RequestGuard::default()
         }),
         Some(Some(PlayGate::Runtime {
             target,
             player,
             runtime_id,
             owner,
-        })) => Some(RequestGuard::Runtime {
-            _held: if runs_beside {
+        })) => Some(RequestGuard {
+            _runtime_gate: if runs_beside {
                 None
             } else {
                 Some(play_runtime_gate(
@@ -5979,12 +5973,13 @@ fn execute_gated(
                     request_lease.map(Arc::as_ref),
                 )?)
             },
-            _bound: Some(crate::studio::bridge::bind_request_play_runtime(
+            _play: Some(crate::studio::bridge::bind_request_play_runtime(
                 target,
                 player.as_deref(),
                 &runtime_id,
             )),
             _edit: Some(bind_request_edit_runtime(&owner)),
+            ..RequestGuard::default()
         }),
         Some(None) => Some(edit_request_guard(
             request,
@@ -6122,17 +6117,13 @@ fn sync_review_pending(operation: u16, live_status: &Value, result: &Value) -> b
         && live_status["resolutionRequired"].as_bool() == Some(true)
 }
 
-enum RequestGuard<'a> {
-    Edit {
-        _request: Option<RequestGateGuard<'a>>,
-        _runtime: Option<RuntimeGateGuard<'a>>,
-        _bound: Option<RequestEditRuntime>,
-    },
-    Runtime {
-        _held: Option<RuntimeGateGuard<'a>>,
-        _bound: Option<crate::studio::bridge::RequestPlayRuntime>,
-        _edit: Option<RequestEditRuntime>,
-    },
+/// What a request holds and has bound to its thread while it runs.
+#[derive(Default)]
+struct RequestGuard<'a> {
+    _edit_gates: Vec<EditGateGuard<'a>>,
+    _runtime_gate: Option<RuntimeGateGuard<'a>>,
+    _play: Option<crate::studio::bridge::RequestPlayRuntime>,
+    _edit: Option<RequestEditRuntime>,
 }
 
 fn operation_name(operation: u16) -> &'static str {
@@ -6140,7 +6131,7 @@ fn operation_name(operation: u16) -> &'static str {
 }
 
 /// What a request runs, which for a step of a review is what it reviews.
-fn served_name(request: &automation::Request, state: &automation::State) -> &'static str {
+fn served_operation(request: &automation::Request, state: &automation::State) -> u16 {
     let reviewed = match request.op {
         op::REVIEW_PREPARE => request.p["op"].as_u64().and_then(|op| op.try_into().ok()),
         op::REVIEW_APPLY => {
@@ -6148,17 +6139,18 @@ fn served_name(request: &automation::Request, state: &automation::State) -> &'st
         }
         _ => None,
     };
-    operation_name(reviewed.unwrap_or(request.op))
+    reviewed.unwrap_or(request.op)
+}
+
+fn served_name(request: &automation::Request, state: &automation::State) -> &'static str {
+    operation_name(served_operation(request, state))
 }
 
 /// The Edit gate of one request: the gate of the Edit runtime the request
-/// resolved first, then the process-wide request gate, so a request waiting
-/// for its own Studio holds nothing another Studio needs, and one waiting for
-/// the process-wide gate holds nothing at all between its tries. A request that
-/// looks at Studio briefly holds the runtime's gate alone, with its Edit
-/// calls bound to that runtime, so it never waits behind another Studio's
-/// work and answers busy only when its own window is held past the admission
-/// limit.
+/// resolved first, and that of its project where it works on files, so a
+/// request never waits behind the work of another Studio on another project.
+/// One that looks at Studio answers busy when its own window is held past the
+/// admission limit.
 fn edit_request_guard<'a>(
     request: &automation::Request,
     state: &automation::State,
@@ -6166,68 +6158,75 @@ fn edit_request_guard<'a>(
     bridge_wait_seconds: f64,
     lease: Option<&BridgeRequestLease>,
 ) -> std::result::Result<RequestGuard<'a>, automation::Failure> {
-    let cancelled = |error: anyhow::Error| {
-        automation::Failure::new("cancelled", error.to_string(), false, "retry")
-    };
+    let operation = served_operation(request, state);
+    // It takes the gate of each Studio it ends.
+    if operation == op::UPDATE_STUDIOS {
+        return Ok(RequestGuard::default());
+    }
     let runtime_id = edit_gate_runtime(request, state, bridge, bridge_wait_seconds)?;
-    if let Some(mut context) = request.cx.and_then(|id| state.context(id)) {
+    let context = request.cx.and_then(|id| state.context(id));
+    if let Some(mut context) = context.clone() {
         context.runtime_id.clone_from(&runtime_id);
         automation::reconcile::import_settle::wait_for_request(&context, lease)
             .map_err(automation_failure)?;
     }
-    // creatorJob only reads the plugin's job table. Keep the target pinned
-    // to this thread without holding either gate between polls for up to 120s.
-    if request.op == op::JOB_STATUS
-        && let Some(runtime) = runtime_id.as_deref()
-    {
-        return Ok(RequestGuard::Edit {
-            _request: None,
-            _runtime: None,
-            _bound: Some(bind_request_edit_runtime(runtime)),
+    if let Some(context) = context.filter(|_| !works_in_studio_alone(operation)) {
+        let changes_places = matches!(
+            operation,
+            op::PLACE_ADD | op::PLACE_RENAME | op::PLACE_REORDER
+        );
+        let (roots, runtime_id) = if changes_places {
+            (places::projects(&context), None)
+        } else {
+            (vec![context.root], runtime_id.as_deref())
+        };
+        let operation = operation_name(operation);
+        let gates = (roots.iter())
+            .map(|root| bridge.acquire_edit_gate_for_lease(runtime_id, root, operation, lease))
+            .collect::<Result<Vec<_>>>();
+        let gates = gates.map_err(|error| {
+            automation::Failure::new("cancelled", error.to_string(), false, "retry")
+        })?;
+        return Ok(RequestGuard {
+            _edit_gates: gates,
+            ..RequestGuard::default()
         });
     }
-    let wait_seconds = request.p["bridgeWaitSeconds"]
-        .as_f64()
-        .unwrap_or(DEFAULT_WAIT_SECONDS)
-        .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
-    let limit = admission_limit(request.op, wait_seconds);
-    let alone = runtime_id.is_some() && edit_runtime_gate_alone(request.op);
-    let (runtime_gate, request_gate) = match runtime_id.as_deref() {
-        Some(runtime_id) if alone => (
-            Some(request_runtime_gate(
-                bridge,
-                runtime_id,
-                request.op,
-                wait_seconds,
-                lease,
-            )?),
-            None,
-        ),
-        Some(runtime_id) => {
-            let (runtime, request) = bridge
-                .acquire_edit_gates(runtime_id, served_name(request, state), lease)
-                .map_err(cancelled)?;
-            (Some(runtime), Some(request))
-        }
-        None => {
-            let request = match (lease, limit) {
-                (Some(lease), limit) => bridge
-                    .acquire_request_gate_for_lease_within(lease, limit)
-                    .map_err(cancelled)?
-                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
-                (None, Some(limit)) => bridge
-                    .acquire_request_gate_within(limit)
-                    .ok_or_else(|| busy_failure(request.op, bridge, None))?,
-                (None, None) => bridge.acquire_request_gate(),
-            };
-            (None, Some(request))
-        }
+    let Some(runtime_id) = runtime_id else {
+        return Ok(RequestGuard::default());
     };
-    Ok(RequestGuard::Edit {
-        _request: request_gate,
-        _runtime: runtime_gate,
-        _bound: alone.then(|| bind_request_edit_runtime(runtime_id.as_deref().unwrap_or_default())),
-    })
+    let mut guard = RequestGuard::default();
+    // creatorJob only reads the plugin's job table, so nothing is held
+    // between its polls for up to 120s.
+    if operation != op::JOB_STATUS {
+        let wait_seconds = request.p["bridgeWaitSeconds"]
+            .as_f64()
+            .unwrap_or(DEFAULT_WAIT_SECONDS)
+            .min(automation::client::MAX_BRIDGE_WAIT_SECONDS);
+        guard._runtime_gate = Some(request_runtime_gate(
+            bridge,
+            &runtime_id,
+            operation,
+            wait_seconds,
+            lease,
+        )?);
+    }
+    if looks_at_studio(operation) || operation == op::JOB_STATUS {
+        guard._edit = Some(bind_request_edit_runtime(&runtime_id));
+    }
+    Ok(guard)
+}
+
+fn acquire_context_gate<'a>(
+    bridge: &'a BridgeServer,
+    context: &automation::BoundContext,
+    operation: u16,
+) -> EditGateGuard<'a> {
+    bridge.acquire_edit_gate(
+        context.runtime_id.as_deref(),
+        &context.root,
+        operation_name(operation),
+    )
 }
 
 /// The gate a play request runs behind: the runtime its selector resolved
@@ -7292,12 +7291,12 @@ mod tests {
             ended
         }
 
-        /// Runs `play` behind the gates, the selection and the wait of a play
-        /// request of `gate-a`.
+        /// Runs `play` behind the gates and the selection of a play request of
+        /// `gate-a`.
         fn behind_play_gates(
             &self,
             operation: u16,
-            play: impl FnOnce(crate::studio::automation::PollWait<'_>) -> Result<Value>,
+            play: impl FnOnce() -> Result<Value>,
         ) -> std::result::Result<Value, String> {
             let request: automation::Request = serde_json::from_value(json!({
                 "v": 1, "id": 90, "op": operation, "cx": self.a, "p": {}
@@ -7307,9 +7306,8 @@ mod tests {
                 .map_err(|failure| failure.0.m)?;
             let context = resolve_connected_context(&self.state, &self.bridge, self.a, 0.1)
                 .map_err(|failure| failure.0.m)?;
-            let selection = select_bridge_context_for_request(&context, &self.bridge, false);
-            let wait = PlayWait::new(&context, &self.bridge, false, selection);
-            let result = play(&|duration| wait.sleep(duration));
+            let _selection = select_bridge_context(&context, &self.bridge);
+            let result = play();
             let selected = crate::app::context::automation_runtime();
             let pinned = self
                 .bridge
@@ -7329,19 +7327,28 @@ mod tests {
         }
 
         fn play_start(&self) -> std::result::Result<Value, String> {
-            self.behind_play_gates(op::PLAY_START, |wait| {
+            self.behind_play_gates(op::PLAY_START, || {
                 let launch = crate::studio::automation::TestLaunch {
                     nonce: "gate-launch".into(),
                     edit_runtime_id: "gate-a".into(),
                     net: None,
                 };
-                crate::studio::automation::start_fixture_launch(&self.bridge, &launch, wait)
+                crate::studio::automation::start_fixture_launch(
+                    &self.bridge,
+                    &launch,
+                    &std::thread::sleep,
+                )
             })
         }
 
         fn play_stop(&self) -> std::result::Result<Value, String> {
-            self.behind_play_gates(op::PLAY_STOP, |wait| {
-                crate::studio::automation::stop_play_session(&self.bridge, "gate-a", None, wait)
+            self.behind_play_gates(op::PLAY_STOP, || {
+                crate::studio::automation::stop_play_session(
+                    &self.bridge,
+                    "gate-a",
+                    None,
+                    &std::thread::sleep,
+                )
             })
         }
 
@@ -7636,11 +7643,13 @@ mod tests {
         }
         let live_sync = {
             let studios = Arc::clone(&studios);
+            let root = studios.state.context(studios.a).unwrap().root;
             std::thread::spawn(move || {
                 while !studios.play_start_ended() {
-                    let taken = studios
-                        .bridge
-                        .try_acquire_edit_gate(Some("gate-a"), "live-sync");
+                    let taken =
+                        studios
+                            .bridge
+                            .try_acquire_edit_gate(Some("gate-a"), &root, "live-sync");
                     assert!(
                         taken.is_none() || studios.play_start_ended(),
                         "gate-a's Live Sync got its Edit gate during gate-a's play start"
@@ -7649,7 +7658,7 @@ mod tests {
                     drop(
                         studios
                             .bridge
-                            .try_acquire_edit_gate(Some("gate-b"), "live-sync"),
+                            .try_acquire_edit_gate(Some("gate-b"), &root, "live-sync"),
                     );
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -7739,9 +7748,7 @@ mod tests {
         (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
         assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
         assert!(approved(json!({ "replaceStudio": true })).is_none());
-        let gate = studios
-            .bridge
-            .acquire_edit_gate(Some("gate-a"), "live-sync");
+        let gate = acquire_context_gate(&studios.bridge, &context, op::PUSH);
         let (done, answer) = std::sync::mpsc::channel();
         let worker = Arc::clone(&studios);
         std::thread::spawn(move || {
@@ -7780,7 +7787,7 @@ mod tests {
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
         import_settle::fixture_running_import(&context).unwrap();
-        let gate = studios.bridge.acquire_edit_gate(Some("gate-a"), "push");
+        let gate = acquire_context_gate(&studios.bridge, &context, op::PUSH);
         let (done, answer) = std::sync::mpsc::channel();
         let worker = Arc::clone(&studios);
         let task = std::thread::spawn(move || {
@@ -7863,7 +7870,7 @@ mod tests {
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
         import_settle::fixture_running_import(&context).unwrap();
-        let gate = studios.bridge.acquire_edit_gate(Some("gate-a"), "push");
+        let gate = acquire_context_gate(&studios.bridge, &context, op::PUSH);
         let client = Arc::new(BridgeRequestLease::new("finished-import-client".into()));
         let active = studios.bridge.activate_request_lease(client).unwrap();
         import_settle::continue_request(&context, &studios.bridge).unwrap();
