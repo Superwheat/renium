@@ -100,14 +100,59 @@ void AnotherTestGoesOnFromTheDateOfTheLast() {
     const auto date = test.now + test.memory.wall;
     CHECK(test.memory.wall > kSecond * 3 / 2);
     test.now += kSecond * 3 / 2;
+    TestBegins(test.memory, false, test.now);
     test.frame(0, {5});
     CHECK(test.memory.wall > 0 && test.now + test.memory.wall == date && !test.memory.skipping);
     test.now += 2 * kSecond;
+    TestBegins(test.memory, false, test.now);
     test.frame(0, {6});
     CHECK(test.memory.wall == 0 && test.memory.skipped > 0);
     test.wants[6] = kWaits;
     for (int i = 0; i < 9; ++i) test.frame(20'000, {6});
     CHECK(test.memory.wall > 0 && test.memory.wall < test.memory.skipped);
+}
+
+void LeavesTheDateOfATestAlone() {
+    Test test;
+    test.wants[1] = kWaits;
+    for (int i = 0; i < 999; ++i) test.frame(20'000, {1});
+    const std::int64_t ahead = test.memory.wall;
+    CHECK(ahead > 10 * kSecond);
+    // A long frame and a player who joins after it are no other test.
+    test.now += 2 * kSecond;
+    Rests(test.memory, test.now, kSecond);
+    test.frame(4 * kSecond, {1});
+    test.frame(0, {1, 2});
+    CHECK(test.memory.wall >= ahead && !test.memory.rested);
+    // Outside of a test the date is the real one, and in the next one it is not
+    // before the end of the last.
+    test.now += 6 * kSecond;
+    const std::int64_t before = test.memory.wall;
+    Rests(test.memory, test.now, kSecond);
+    CHECK(test.memory.wall == 0 && test.memory.rested == before);
+    TestBegins(test.memory, false, test.now);
+    CHECK(test.memory.wall == before - 6 * kSecond && !test.memory.rested);
+    // Had the last one only stood still, it goes on as it was.
+    test.now += 6 * kSecond;
+    Rests(test.memory, test.now, kSecond);
+    test.frame(20'000, {1});
+    CHECK(test.memory.wall >= before - 6 * kSecond && !test.memory.rested);
+    // One that began with the real date keeps it.
+    test.now += 6 * kSecond;
+    Rests(test.memory, test.now, kSecond);
+    test.frame(0, {4});
+    CHECK(test.memory.wall == 0 && test.memory.rested > 0);
+    TestBegins(test.memory, true, test.now);
+    CHECK(test.memory.wall == 0 && !test.memory.rested);
+}
+
+void GoesOnWithoutAPlayerWhoLeft() {
+    Test test;
+    test.wants[1] = kWaits;
+    for (int i = 0; i < 3; ++i) test.frame(20'000, {1, 2, 3});
+    CHECK(test.frame(20'000, {1, 2, 3}) == kFrame);
+    for (int i = 0; i < 70; ++i) test.frame(100'000, {1, 2});
+    CHECK(test.frame(20'000, {1, 2}) == kFrame);
 }
 
 void TellsMeasuringFromRequests() {
@@ -197,6 +242,8 @@ void TestThePace(const System& system) {
     SkipsOnlyWhatIsLeftOfAFrame();
     TakesItsRealTimeWhereThatMatters();
     AnotherTestGoesOnFromTheDateOfTheLast();
+    LeavesTheDateOfATestAlone();
+    GoesOnWithoutAPlayerWhoLeft();
     TellsMeasuringFromRequests();
     MovesTheClocksOfAProcess(system);
     HoldsWhileItConnects();

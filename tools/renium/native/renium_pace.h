@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <utility>
 
 namespace renium_pace {
 /// What a session says: whether something waits in it, whether it needs the real
@@ -18,8 +19,9 @@ constexpr std::uint32_t kParts = 32, kRequests = 64;
 /// A little longer than the frames of Studio, so that the next one is due when
 /// the clock gets there, whatever moment its own rhythm has.
 constexpr std::int64_t kFrameMs = 17;
-/// How long a session counts that shows no frame, and a request without answer.
-constexpr std::int64_t kSessionSeconds = 1, kRequestSeconds = 3;
+/// How long a session counts that shows no frame, and a request without answer,
+/// and after how long without any session no test runs.
+constexpr std::int64_t kSessionSeconds = 1, kRequestSeconds = 3, kRestSeconds = 5;
 
 /// One session of the test: its server or one of its clients.
 struct Part {
@@ -40,8 +42,9 @@ struct Shared {
     std::atomic<bool> skipping;
     /// How far the clock is ahead, and how far the date.
     std::atomic<std::int64_t> skipped, wall;
-    /// When the last frame began, and to where the clock was put after it.
-    std::int64_t began, due, seen;
+    /// When the last frame began, to where the clock was put after it, when one
+    /// ended last, and how far the date was ahead in a test that is over.
+    std::int64_t began, due, seen, rested;
     Part parts[kParts];
     Request requests[kRequests];
 };
@@ -62,18 +65,13 @@ private:
 };
 
 inline Part* Find(Shared& shared, std::uint32_t id, std::int64_t now, std::int64_t second) {
-    Part* place = nullptr;
-    bool alone = true;
+    Part *own = nullptr, *place = nullptr;
     for (auto& part : shared.parts) {
-        if (part.id && now - part.seen > kSessionSeconds * second) part = {};
-        if (part.id == id) return &part;
-        if (part.id) alone = false;
-        else if (!place) place = &part;
+        if (part.id == id) own = &part;
+        else if (part.id && now - part.seen > kSessionSeconds * second) part = {};
+        if (!part.id && !place) place = &part;
     }
-    if (!place) return nullptr;
-    // Another test begins at the date it really is, but never before the end of
-    // the last one: it may read what that one saved.
-    if (alone) shared.wall = std::max<std::int64_t>(0, shared.wall - (now - shared.seen));
+    if (own || !place) return own;
     *place = {};
     place->id = id;
     place->seen = now;
@@ -100,6 +98,21 @@ inline bool AwaitsAnswer(const Shared& shared, std::int64_t now, std::int64_t se
     });
 }
 
+/// The server of another test comes up. Its date is the real one again, but not
+/// before the end of the last test, as this one may read what that one saved.
+/// `late` when the game has read the real date already, which it then keeps.
+inline void TestBegins(Shared& shared, bool late, std::int64_t now) {
+    const Turn turn(shared);
+    const auto ahead = shared.wall + std::exchange(shared.rested, 0) - (now - shared.seen);
+    shared.wall = late ? 0 : std::max<std::int64_t>(0, ahead);
+}
+
+/// Between two tests the date is the real one.
+inline void Rests(Shared& shared, std::int64_t now, std::int64_t second) {
+    const Turn turn(shared);
+    if (now - shared.seen > kRestSeconds * second) shared.rested += shared.wall.exchange(0);
+}
+
 /// Whether waits have to listen for skips after this.
 inline bool Wants(Shared& shared, std::uint32_t id, std::uint32_t wants, std::int64_t now, std::int64_t second) {
     const Turn turn(shared);
@@ -124,6 +137,8 @@ inline bool Finished(Shared& shared, std::uint32_t id, std::uint32_t wants, bool
     const Turn turn(shared);
     Part* own = turn ? Find(shared, id, now, second) : nullptr;
     if (!own) return false;
+    // The test only stood still.
+    if (now - own->seen > kRestSeconds * second) shared.wall += std::exchange(shared.rested, 0);
     shared.seen = own->seen = now;
     own->wants = wants;
     own->finished = own->began;
@@ -167,7 +182,7 @@ inline void Answered(Shared& shared, std::uint64_t connection) {
 /// question here, and the date is the answer.
 constexpr std::int64_t kFirst = 5'000'000'000'000'000, kKind = 1'000'000'000'000, kArgument = 1'000'000;
 constexpr int kYear = 6200;
-enum class Ask { State, Wants, FrameBegins, FrameEnds, Learn, LearnEnd, Count };
+enum class Ask { State, Wants, FrameBegins, FrameEnds, Learn, LearnEnd, TestBegins, Rests, Count };
 
 struct Question {
     Ask ask;

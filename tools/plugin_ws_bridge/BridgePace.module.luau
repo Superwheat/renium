@@ -10,7 +10,7 @@ local RunService = game:GetService("RunService")
 -- A time that no calendar has is a question to the helper, and the date is its
 -- answer. Without the helper there is none.
 local FIRST, KIND, ARGUMENT, YEAR = 5e15, 1e12, 1e6, 6200
-local STATE, WANTS, FRAME_BEGINS, FRAME_ENDS, LEARN, LEARN_END = 0, 1, 2, 3, 4, 5
+local STATE, WANTS, FRAME_BEGINS, FRAME_ENDS, LEARN, LEARN_END, TEST_BEGINS, RESTS = 0, 1, 2, 3, 4, 5, 6, 7
 local WAITS, REAL_TIME, FACT, SESSIONS = 1, 2, 4, 16
 local FOLLOWS_ENDS, FOLLOWS_POSITIONS = 1, 2
 local SERVER_TIME = 1
@@ -19,6 +19,7 @@ local SHORT_SOUND_SECONDS = 10
 local READING_SECONDS = 0.004
 local LOOK_SECONDS = 0.25
 local LOADING_SECONDS = 0.5
+local REST_SECONDS = 5
 local SERVER_TIME_READS = 100
 local CHECKED_FRAMES = 60
 local TOLERANCE = 0.1
@@ -38,6 +39,16 @@ end
 
 function BridgePace.unixMillis(): number
 	return DateTime.now().UnixTimestampMillis - BridgePace.aheadMs()
+end
+
+-- Gives the time between two tests its real date again.
+function BridgePace.watchRests()
+	task.spawn(function()
+		while true do
+			task.wait(REST_SECONDS)
+			ask(RESTS, 0, 1)
+		end
+	end)
 end
 
 -- Shows the helper through which functions the game reads the date.
@@ -239,12 +250,16 @@ function BridgePace.create()
 	end
 
 	task.spawn(function()
-		repeat
+		local late = 0
+		state = ask(STATE, 0, id)
+		while state == nil do
+			late = 1
+			task.wait(LOOK_SECONDS)
 			state = ask(STATE, 0, id)
-			if state == nil then
-				task.wait(LOOK_SECONDS)
-			end
-		until state
+		end
+		if RunService:IsServer() then
+			state = ask(TEST_BEGINS, late, id)
+		end
 		learn(id)
 		if not factsKnown then
 			task.spawn(function()

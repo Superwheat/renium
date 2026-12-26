@@ -252,6 +252,8 @@ bool AnswersQuestion(std::tm* date, const std::int64_t* time) {
         break;
     case Ask::Learn: learns = question.argument ? Learns::ServerTime : Learns::Dates; break;
     case Ask::LearnEnd: learns = Learns::Nothing; break;
+    case Ask::TestBegins: TestBegins(*shared, question.argument, Now()); break;
+    case Ask::Rests: Rests(*shared, Now(), second); break;
     case Ask::Count: break;
     }
     Answer(*shared, *date, second);

@@ -70,6 +70,8 @@ local function world(helper: boolean, players: number, scripts)
 		end },
 		RunService = { PreSimulation = signal(frames), IsClient = function()
 			return scripts == nil
+		end, IsServer = function()
+			return scripts ~= nil
 		end },
 	}
 	local fake = {
@@ -283,6 +285,21 @@ do
 	test.sound({ Playing = true, Looped = false, TimeLength = 2 })
 	test.command(pace, 1)
 	assert(test.run(1) > 0.98, "a sound that a chunk waits for")
+end
+
+-- The helper gives a test its date before the game reads one, and the time
+-- between two tests the real one.
+for _, scripts in { {}, false } do
+	local test = world(true, 1, scripts or nil)
+	test.Pace.create()
+	local begins, learns = table.find(test.asked, 6), table.find(test.asked, 4)
+	assert(learns and if scripts then begins and begins < learns else not begins, "the server tells that a test begins, and first")
+end
+do
+	local test = world(true, 1)
+	test.Pace.watchRests()
+	test.run(11)
+	equal(table.concat(test.asked, " "), "7 7", "what is asked between two tests")
 end
 
 for _, case in { { helper = false, players = 1 }, { helper = true, players = 2 } } do

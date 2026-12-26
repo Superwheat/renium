@@ -457,6 +457,7 @@ function BridgePluginRuntime.start(context)
 	end
 	if RunService:IsEdit() then
 		Config.studioChanges.watchChanges()
+		BridgePace.watchRests()
 	end
 	local RuntimeApi = requireChildModule("BridgeRuntimeApi").create(plugin, {
 		changedAt = Config.studioChanges.changedAt,
