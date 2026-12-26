@@ -410,7 +410,7 @@ const LINE_MARKS: [&str; 8] = [
     "note: ",
     "hint: ",
     "error: ",
-    "... (cut: ",
+    "... (",
 ];
 
 /// Whether a returned string, printed as it is, would read as something
