@@ -148,7 +148,8 @@ impl NativeOperation {
 pub(crate) enum Unjudged {
     /// The name of what only a running Studio shows.
     RunningOnly(&'static str),
-    /// Renium has no such operation on this platform, or not in this Studio.
+    /// Renium has no such operation on this platform, or not in this Studio as
+    /// it runs now.
     Unsupported(&'static str),
 }
 
