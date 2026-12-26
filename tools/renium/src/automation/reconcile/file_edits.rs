@@ -702,7 +702,8 @@ impl MergedEdits {
             history::SyncHistory::begin_push(root, &source, &before, &kept, &mut args)?;
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
-        apply_snapshot_paths(&stage.project_root, &staged, &merged)?;
+        let composed = push_flow::requires_temporary_stage(root)?;
+        let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
             mut generated,
             mut summary,
@@ -714,7 +715,7 @@ impl MergedEdits {
                 plan,
                 studio,
                 prepared_documents,
-                virtual_files: None,
+                virtual_files,
                 guard: Some(guard),
                 args,
                 expected_project: Some(project),
@@ -768,7 +769,7 @@ impl MergedEdits {
         );
         if !unverified.is_empty() {
             let services = services_for_snapshot_paths(context, &unverified);
-            let pushed = push_flow::requires_temporary_stage(root)?.then_some(stage);
+            let pushed = composed.then_some(stage);
             let (readback, mut captured, _) =
                 capture_push_readback(context, bridge, &services, &source, pushed, None, false)?;
             if let Some(enforcement) = link_enforcement {

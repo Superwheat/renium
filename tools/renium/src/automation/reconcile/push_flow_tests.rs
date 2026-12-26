@@ -19,6 +19,63 @@ struct MutationInput<'a> {
     kept_stores: &'a HashSet<PathBuf>,
     virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
+impl MutationInput<'_> {
+    /// What the push sends at the paths it changed, from its stage and from memory.
+    fn sent(&self) -> Result<ProjectSnapshot> {
+        let stage = &self.args.project.project_root;
+        let mut sent = capture_snapshot(stage, &self.plan.changed_paths)?;
+        for path in &self.plan.changed_paths {
+            let held = self.virtual_files.as_ref();
+            let held = held.and_then(|files| files.file_bytes(&stage.join(path)));
+            let held = held.map(|bytes| SnapshotEntry::File(bytes.to_vec()));
+            sent.entries.extend(held.map(|entry| (path.clone(), entry)));
+        }
+        Ok(sent)
+    }
+
+    /// The changes the push finds in it.
+    fn collected(&self) -> Result<EditorChangeSet> {
+        let project = &self.args.project;
+        crate::editor::sync::collect_editor_changes_with_link_enforcement_and_documents(
+            self.args,
+            &project.project_root,
+            &project.src_root,
+            &Default::default(),
+            &mut PreparedEditorDocuments {
+                documents: self.prepared.clone(),
+                native_services: self.plan.initial_native_services.clone(),
+                virtual_files: self.virtual_files.clone(),
+                ..Default::default()
+            },
+        )
+    }
+}
+#[test]
+fn a_push_holds_its_scripts_in_memory_unless_its_stage_is_read_as_a_whole() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = Path::new(&fixture.context.root);
+    let [new, lua, store] = [
+        "New.server.luau",
+        "Old.lua",
+        "__roblox_sync_settings.renium",
+    ]
+    .map(|name| Path::new("src/ReplicatedStorage").join(name));
+    let file = |path: &PathBuf| (path.clone(), SnapshotEntry::File(b"return 1".to_vec()));
+    let project = ProjectSnapshot {
+        entries: [&new, &lua, &store].map(file).into(),
+    };
+    for composed in [false, true] {
+        let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
+        let paths = project.entries.keys().cloned().collect();
+        let held = push_flow::stage_sent_paths(&stage, paths, &project, composed)?;
+        let written = |path: &PathBuf| stage.project_root.join(path).is_file();
+        assert_eq!([&new, &lua, &store].map(written), [composed, true, true]);
+        let held = held.map(|files| files.file_bytes(&stage.project_root.join(&new)).is_some());
+        assert_eq!(held, (!composed).then_some(true));
+    }
+    Ok(())
+}
+
 type Mutation = Box<dyn FnOnce(&BoundContext, MutationInput<'_>) -> Result<StagedPushResult>>;
 type Published = crate::snapshot::export::PublishedProjectChanges;
 type Export = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Published>>;
@@ -1570,7 +1627,7 @@ fn start_over_seeded_edits(seed: u64, hold: bool) -> Result<(Started, Sent, Vec<
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             let after_push = capture_snapshot(&project.0, &project.1)?;
             let changed = input.plan.changed_paths.clone();
-            let mut staged = capture_snapshot(&input.args.project.project_root, &changed)?;
+            let mut staged = input.sent()?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
             let deletes = (input.plan.instance_deletes.iter())
                 .map(serde_json::to_string)
@@ -2030,7 +2087,7 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         *slot.borrow_mut() = Some(Box::new(move |_, input| {
             at_push.set(Some((capture_requests(), exported.get())));
             let changed = input.plan.changed_paths.clone();
-            let staged = capture_snapshot(&input.args.project.project_root, &changed)?;
+            let staged = input.sent()?;
             let sorted = |ids: Vec<String>| ids.into_iter().collect::<BTreeSet<_>>();
             let mut deleted_in = BTreeSet::new();
             let mut deletes = BTreeSet::new();
@@ -3938,7 +3995,7 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, input| {
                 assert!(input.plan.instance_deletes.is_empty());
-                let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                let changes = input.collected()?;
                 assert_eq!(input.kept_stores.len(), kept);
                 let sent = (changes.source_changes.iter())
                     .map(|change| (change.settings_id.as_deref(), change.source.as_deref()))
@@ -4113,7 +4170,7 @@ fn bare_push_uses_the_unchanged_store_for_script_edits() -> Result<()> {
             *slot.borrow_mut() = Some(Box::new(|_, input| {
                 let sent = [PathBuf::from("src/ReplicatedStorage/Main.luau")];
                 assert_eq!(input.plan.changed_paths, sent);
-                let changes = crate::editor::sync::collect_editor_changes(input.args)?;
+                let changes = input.collected()?;
                 assert!(changes.settings_writes.is_empty());
                 assert_eq!(changes.source_changes.len(), 1);
                 let source = &changes.source_changes[0];
