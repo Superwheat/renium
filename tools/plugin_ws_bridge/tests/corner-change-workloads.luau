@@ -203,6 +203,7 @@ local trackerConfig = {
 	loadPendingStudioChanges = function() end, savePendingStudioChanges = function() end,
 	shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end,
 	collisionGroups = { haveChanged = function() return false end },
+	terrainProof = { colors = function() return "" end },
 }
 for _, finish in { "finishChangeJournal", "expireChangeJournal" } do
 	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
@@ -2464,6 +2465,7 @@ do
 		wantsObserver = function() return wants end,
 		forget = function() forgotten += 1 end,
 		observe = function(isChanging) changing = isChanging end,
+		colors = function() return "" end,
 	}
 	local watched = { "Workspace", "ReplicatedStorage" }
 	local observer = trackerModule.create(relayConfig, { Workspace = true, ReplicatedStorage = true })
@@ -2677,6 +2679,7 @@ do
 		config.exportProofGeneration = function(service) return context.generations[service] end
 		config.observeProofDocuments = function() return {} end
 		config.captureTerrainProof = function() return context.digest end
+		config.terrainProof = { colors = function() return context.colors end }
 		local observer = (module or scopedModule).create(config, { ReplicatedStorage = true, Workspace = true })
 		observer.observeExports(function(service)
 			context.generations[service] += 1
@@ -2782,6 +2785,11 @@ do
 		.. "ReplicatedStorage.Left:subtree,ReplicatedStorage.LocalScript:values,ReplicatedStorage.Mesh:values,ReplicatedStorage:children",
 		"property, attribute, tag, rename and buffer: " .. touched(answer, "ReplicatedStorage"))
 	assert(touched(answer, "Workspace") == "Workspace.Terrain:values", "voxels belong to Workspace")
+	assert(answer.terrainOnlyWorkspace and answer.changedClassProps.Workspace == nil, "voxels alone changed")
+	context.digest, context.colors = "painted", "ice"
+	answer = scope(context)
+	assert(not answer.terrainOnlyWorkspace and answer.changedClassProps.Workspace.Terrain[1] == "MaterialColors",
+		"the colors of Terrain's materials change with no event")
 	relocate(workspace.Terrain, nil)
 	workspace.Terrain = savedTerrain
 	context.observer.stop()

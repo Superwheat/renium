@@ -18,8 +18,7 @@ type Held = { digest: string, silent: string, connections: { RBXScriptConnection
 
 local coloredMaterials: { Enum.Material } = {}
 
--- What Terrain saves and changes with no event, apart from its voxels.
-local function silentValues(terrain: Terrain): string
+local function colorsOf(terrain: Terrain): string
 	if #coloredMaterials == 0 then
 		for _, material in Enum.Material:GetEnumItems() do
 			if pcall(terrain.GetMaterialColor, terrain, material) then
@@ -31,6 +30,12 @@ local function silentValues(terrain: Terrain): string
 	for _, material in coloredMaterials do
 		table.insert(values, terrain:GetMaterialColor(material):ToHex())
 	end
+	return table.concat(values)
+end
+
+-- What Terrain saves and changes with no event, apart from its voxels.
+local function silentValues(terrain: Terrain): string
+	local values = { colorsOf(terrain) }
 	for _, instance in { terrain :: Instance, table.unpack(terrain:GetDescendants()) } do
 		table.insert(values, table.concat(CollectionService:GetTags(instance), "\0"))
 	end
@@ -88,6 +93,11 @@ function BridgeTerrainProof.create(profileStep: (string, number, { [string]: any
 			table.insert(connections, instance.AttributeChanged:Connect(api.forget))
 		end
 		return connections
+	end
+
+	-- The colors of the materials, which change with no event either.
+	function api.colors(): string
+		return colorsOf(Workspace.Terrain)
 	end
 
 	function api.capture(): string

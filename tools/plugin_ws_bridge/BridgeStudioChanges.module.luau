@@ -865,6 +865,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local proof = { attributes = attributes, services = services, generations = generations, documents = documents,
 			tags = rawTagGeneration, documentGeneration = rawDocumentGeneration, terrainRequired = terrainRequired,
 			terrain = terrain, terrainPending = if terrainPending then true else nil,
+			terrainColors = config.terrainProof.colors(),
 			localObservation = localObservation, camera = Workspace.CurrentCamera, cameraGeneration = relay.cameraGeneration,
 			attributeServices = table.clone(proofLedger.attributes), tagServices = table.clone(proofLedger.tags),
 			unplaced = proofLedger.unplaced }
@@ -1044,6 +1045,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if Workspace.Terrain ~= nil then
 				laid[Workspace.Terrain] = "Workspace"
 			end
+		end
+		if terrainDiffers and config.terrainProof.colors() ~= proof.terrainColors then
+			noteTouched(proof, "Workspace", Workspace.Terrain, "values", "MaterialColors")
 		end
 		return differs, laid, nonProp, terrainDiffers
 	end
