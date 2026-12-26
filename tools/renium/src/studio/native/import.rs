@@ -1524,9 +1524,7 @@ fn capture_editor_package_preflight_live<'a>(
             .context("Studio package snapshot lost a service marker")?;
         marker.class = group.service.as_str().into();
         marker.name.clone_from(&group.service);
-        for child_ref in child_refs {
-            dom.transfer_within(child_ref, marker_ref);
-        }
+        dom.transfer_all_within(&child_refs, marker_ref);
     }
     let mismatch = export.groups.iter().find_map(|group| {
         let marker =
@@ -3534,6 +3532,7 @@ fn build_editor_binary_import_for_services(
             &build.settings_ids_by_ref,
             &omitted_payloads,
         )?;
+        let mut payload_roots = Vec::with_capacity(pending.roots.len());
         for (index, referent) in pending.roots.iter().enumerate() {
             let mut subtree = Vec::new();
             collect_rbx_subtree_preorder(&build.dom, *referent, &mut subtree);
@@ -3545,19 +3544,20 @@ fn build_editor_binary_import_for_services(
                     .get_by_ref(*referent)
                     .context("Retained package payload root is missing")?;
                 let class_name = instance.class;
-                build.dom.insert(
-                    payload_root_ref,
+                payload_roots.push(build.dom.insert(
+                    RbxRef::none(),
                     RbxInstanceBuilder::new(class_name).with_name(payload_name),
-                );
+                ));
             } else {
                 build
                     .dom
                     .get_by_ref_mut(*referent)
                     .context("Native import payload root is missing")?
                     .name = payload_name;
-                build.dom.transfer_within(*referent, payload_root_ref);
+                payload_roots.push(*referent);
             }
         }
+        (build.dom).transfer_all_within(&payload_roots, payload_root_ref);
         top_level_refs.push(payload_root_ref);
         let expected_structure = if !pending.additive
             && pending.target_path.len() == 1

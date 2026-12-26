@@ -393,32 +393,41 @@ impl WeakDom {
     /// Will also panic if `referent` refers to the root instance in this
     /// `WeakDom`.
     pub fn transfer_within(&mut self, referent: Ref, dest_parent_ref: Ref) {
-        if referent == self.root_ref {
-            panic!("cannot transfer the root instance of WeakDom");
+        self.transfer_all_within(&[referent], dest_parent_ref);
+    }
+
+    /// [`WeakDom::transfer_within`] for each of `referents`, in their order,
+    /// with one pass over the children of each parent they leave.
+    pub fn transfer_all_within(&mut self, referents: &[Ref], dest_parent_ref: Ref) {
+        let mut parents = AHashSet::new();
+        for referent in referents {
+            if *referent == self.root_ref {
+                panic!("cannot transfer the root instance of WeakDom");
+            }
+
+            let instance = self
+                .instances
+                .get_mut(referent)
+                .unwrap_or_else(|| panic!("cannot move an instance that does not exist"));
+
+            // Tell the instance who its new parent is.
+            parents.insert(std::mem::replace(&mut instance.parent, dest_parent_ref));
         }
 
-        let instance = self
-            .instances
-            .get_mut(&referent)
-            .unwrap_or_else(|| panic!("cannot move an instance that does not exist"));
-
-        // Tell the instance who its new parent is.
-        let parent_ref = instance.parent;
-        instance.parent = dest_parent_ref;
-
-        // Remove the instance's referent from its parent's list of children.
-        if parent_ref.is_some() {
+        // Remove the referents from their parents' lists of children.
+        let moved = referents.iter().copied().collect::<AHashSet<_>>();
+        for parent_ref in parents.into_iter().filter(Ref::is_some) {
             let parent = self.instances.get_mut(&parent_ref).unwrap();
-            parent.children.retain(|&child| child != referent);
+            parent.children.retain(|child| !moved.contains(child));
         }
 
-        // Add the instance's referent to its new parent's list of children.
+        // Add them to their new parent's list of children.
         if dest_parent_ref.is_some() {
             let dest_parent = self
                 .instances
                 .get_mut(&dest_parent_ref)
                 .unwrap_or_else(|| panic!("cannot move into an instance that does not exist"));
-            dest_parent.children.push(referent);
+            dest_parent.children.extend(referents);
         }
     }
 
