@@ -734,6 +734,7 @@ fn write_daemon_record(
         "bridgePorts": bridge_ports,
         "pid": pid,
         "processStartIdentity": process_start_identity,
+        "starting": pid != std::process::id(),
         "updatedUnixMs": current_millis(),
     });
     let mut text = serde_json::to_vec_pretty(&payload)?;
@@ -838,10 +839,20 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
     out
 }
 
-/// The endpoints of recorded daemons whose processes still exist.
+/// The endpoints of recorded daemons whose processes still exist, once one
+/// that takes the place of another serves.
 fn recorded_daemon_endpoints() -> impl Iterator<Item = std::net::SocketAddr> {
     daemon_discovery_paths().into_iter().filter_map(|path| {
-        daemon_discovery_endpoint(&serde_json::from_slice(&fs::read(path).ok()?).ok()?)
+        let looked = Instant::now();
+        loop {
+            let record: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let endpoint = daemon_discovery_endpoint(&record)?;
+            let starts = record["starting"] == true && record["pid"] != std::process::id();
+            if !starts || looked.elapsed() > renewal::TAKES_TO_END {
+                return Some(endpoint);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     })
 }
 

@@ -43,8 +43,8 @@ impl Renewal {
         }
     }
 
-    /// Whether another daemon was started, for which this one has to end. Its
-    /// `record` tells commands to wait for that one until it answers.
+    /// Whether another daemon was started, for which this one has to end. With
+    /// its `record` commands wait until that one serves.
     pub(super) fn done(
         &mut self,
         bridge: &BridgeServer,
@@ -97,9 +97,11 @@ impl Renewal {
     }
 }
 
-/// Ends without the cleanup of drivers and libraries, during which the system
-/// still takes connections that nobody serves.
+/// Ends once the commands that still found this daemon are told to wait for the
+/// next one, and without the cleanup of drivers and libraries, during which the
+/// system takes connections that nobody serves.
 pub(super) fn end() -> ! {
+    std::thread::sleep(Duration::from_millis(200));
     // SAFETY: nothing of this process is used any more.
     #[cfg(unix)]
     unsafe {

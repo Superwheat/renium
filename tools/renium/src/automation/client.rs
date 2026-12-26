@@ -8,12 +8,12 @@ use serde_json::json;
 use super::op;
 use super::presence::DEFAULT_WAIT_SECONDS;
 use crate::app::timing::current_millis;
+use crate::daemon::daemon_control_endpoints;
 use crate::daemon::renewal::TAKES_TO_END;
 use crate::daemon::transport::{
     BoundedLineRead, DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT,
     DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, read_bounded_line,
 };
-use crate::daemon::{daemon_control_endpoints, is_process_alive};
 use crate::studio::automation::MAX_RUN_SECONDS;
 
 fn transport_failure(id: u64, error: anyhow::Error) -> super::Response {
@@ -51,18 +51,10 @@ fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super:
     let limit = response_limit(request);
     let mut response = send_on_stream_with_timeout(stream, request, limit)?;
     let started = Instant::now();
-    while let Some(ended) = response.handed_over_by()
-        && started.elapsed() < TAKES_TO_END
-    {
+    while response.handed_over() && started.elapsed() < TAKES_TO_END {
         std::thread::sleep(Duration::from_millis(20));
-        // Until that one is gone it cuts connections off, all of them unserved.
-        let ends = is_process_alive(ended);
-        let answer =
-            connect_daemon().map(|stream| send_on_stream_with_timeout(&stream, request, limit));
-        match answer {
-            Some(Ok(answer)) => response = answer,
-            Some(Err(error)) if !ends => return Err(error),
-            _ => {}
+        if let Some(next) = connect_daemon() {
+            response = send_on_stream_with_timeout(&next, request, limit)?;
         }
     }
     Ok(response)
