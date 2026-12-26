@@ -215,9 +215,11 @@ impl NativePropertyBatch {
     }
 
     /// Reads or sets as many of the first `fields` as fit in one engine task.
+    /// Once `recording` is cancelled, Studio sets back what they held.
     pub(crate) fn run_fields(
         &mut self,
         fields: &[NativeField<'_>],
+        recording: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         let entries = self.targets.ends().collect::<Vec<_>>();
@@ -246,7 +248,7 @@ impl NativePropertyBatch {
                 Some(first.class),
             )?;
             let words = |entry: SharedEntry| [entry.instance as u64, entry.owner as u64];
-            let request = self.targets.request(fields, bindings, words)?;
+            let request = self.targets.request(fields, bindings, recording, words)?;
             task.parameters.extend_from_slice(&request);
             task.run_fields(timeout)
         })

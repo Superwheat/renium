@@ -368,7 +368,6 @@ end
 BridgeEditorSync._undoHistory = {
 	pauseToken = "__ReniumPause",
 	resumeToken = "__ReniumResume",
-	nextId = 0,
 	depth = 0,
 }
 
@@ -450,14 +449,6 @@ function BridgeEditorSync._undoHistory.withUnpaused(waitFn)
 		error(results[2], 0)
 	end
 	return table.unpack(results, 2, results.n)
-end
-
-local function beginHistoryRecording(_label: string, nativeHistorySuppress: boolean?): any?
-	if nativeHistorySuppress ~= true then
-		return nil
-	end
-	BridgeEditorSync._undoHistory.nextId += 1
-	return string.format("__RTx:%08x", BridgeEditorSync._undoHistory.nextId)
 end
 
 local function finishHistoryRecording(recording: any?, operation: any?)
@@ -8590,7 +8581,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			postCommitPropertyChanges = postCommitPropertyChanges,
 			studioGenerations = studioGenerations,
 			nativeHistorySuppress = params.nativeHistorySuppress == true,
-			historyRecording = beginHistoryRecording("Sync from filesystem", params.nativeHistorySuppress == true),
+			historyRecording = if params.nativeHistorySuppress == true then `__RTx:{transactionId}` else nil,
 			journalActive = false,
 		}
 		local okJournal, journalError = pcall(ctx.beginStudioChangeJournal, transactionId, serviceNames)
@@ -10434,11 +10425,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if transaction.nativeUndo ~= nil then
 				error("This transaction already has a prepared import")
 			end
-			-- Native insertion owns its old roots explicitly. Studio's Cancel
-			-- cannot undo engine-created services (their Parent is locked).
-			-- Keep only the subsequent protected setters in a Studio recording.
-			finishHistoryRecording(transaction.historyRecording)
-			transaction.historyRecording = nil
 			local prepared, byTarget = {}, {}
 			local paths = BridgeIdentity.newPathSnapshot()
 			local phaseStarted = os.clock()
@@ -10615,11 +10601,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if params.nativeStatus ~= 4 or params.nativeState ~= 14 or native.receivedCreated ~= native.expectedCreated then
 			error(`Native insertion failed: {tostring(params.nativeError or params.nativeStatus)}`)
 		end
-		transaction.historyRecording = beginHistoryRecording(
-			"Sync properties from filesystem",
-			transaction.nativeHistorySuppress == true
-		)
-		finishPhase("rootsAndHistory")
+		finishPhase("roots")
 		for _, group in ipairs(undo.prepared) do
 			local byName, indices, ordered = {}, {}, {}
 			local incomingSet = {}
