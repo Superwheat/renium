@@ -1,5 +1,9 @@
+local CoreGui = game:GetService("CoreGui")
 local PhysicsService = game:GetService("PhysicsService")
 local CollisionGroups = {}
+
+local world, part = Instance.new("WorldModel"), Instance.new("Part")
+part.Parent = world
 
 function CollisionGroups.decode(data: string): { any }
 	assert(type(data) == "string" and #data >= 2, "Invalid collision group data")
@@ -27,13 +31,24 @@ function CollisionGroups.decode(data: string): { any }
 end
 
 function CollisionGroups.read(): string
-	-- The legacy query is needed for serialized IDs; the replacement omits IDs.
-	local groups = PhysicsService:GetCollisionGroups()
+	-- GetCollisionGroups tells the groups' numbers too, but prints a warning. A
+	-- part has the number of its group in a world that shares them.
+	local groups = PhysicsService:GetRegisteredCollisionGroups()
+	if #groups > 1 then
+		world.UseWorkspaceCollisionGroups = true
+		world.Parent = CoreGui
+	end
+	for _, group in ipairs(groups) do
+		part.CollisionGroup = group.name
+		group.id = part.CollisionGroupId
+	end
+	world.Parent = nil
 	table.sort(groups, function(a, b)
 		return a.id < b.id
 	end)
 	local parts = { string.pack("<BB", 1, #groups) }
-	for _, group in ipairs(groups) do
+	for index, group in ipairs(groups) do
+		assert(index == 1 or group.id > groups[index - 1].id, "Studio did not tell the numbers of the collision groups")
 		parts[#parts + 1] = string.pack("<BBi4s1", group.id, 4, group.mask, group.name)
 	end
 	return table.concat(parts)
