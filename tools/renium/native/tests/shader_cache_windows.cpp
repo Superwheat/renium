@@ -55,6 +55,7 @@ struct Mapping
         return right;
     }
 
+    // Windows takes some out by itself when memory is short, a release takes all.
     SIZE_T residentPages() const
     {
         std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(size / kPage);
@@ -79,7 +80,7 @@ int main()
         const Mapping other(cache / "0002a93c.bin", kLargeFile);
         expect(other.readsRight(), "another file reads right");
         check();
-        expect(other.residentPages() == kLargeFile / kPage, "another file stays resident");
+        expect(other.residentPages() != 0, "another file stays resident");
         expect(!report.mapped && !report.releases, "another file is no shader cache");
         expect(report.waitMs == 2 * kFirstCheckMs, "a search that found nothing makes the next one later");
     }
@@ -88,7 +89,7 @@ int main()
         expect(cacheFile.readsRight(), "a small cache reads right");
         check();
         expect(report.mapped == kSmallFile, "a small cache is found");
-        expect(cacheFile.residentPages() == kSmallFile / kPage && !report.releases, "a small cache stays resident");
+        expect(cacheFile.residentPages() != 0 && !report.releases, "a small cache stays resident");
         expect(report.waitMs == 2 * kFirstCheckMs, "the interval stays while there is nothing to release");
     }
     {
@@ -96,7 +97,7 @@ int main()
         for (std::uint64_t releases = 1; releases <= 2; ++releases)
         {
             expect(cacheFile.readsRight(), "a large cache reads right");
-            expect(cacheFile.residentPages() == kLargeFile / kPage, "a large cache is resident once read");
+            expect(cacheFile.residentPages() != 0, "a large cache is resident once read");
             check();
             expect(report.mapped == kLargeFile, "a grown cache is found where it is mapped now");
             expect(cacheFile.residentPages() == 0, "a large cache leaves the working set");
