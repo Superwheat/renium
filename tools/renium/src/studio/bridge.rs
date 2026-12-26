@@ -4,7 +4,7 @@ use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,7 @@ use crate::system::net::SharedTcpStream;
 
 use crate::studio::input as input_inject;
 use crate::system::LockRecover;
+use crate::system::files::OnDrop;
 
 pub(crate) const DEFAULT_EXPORT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_BRIDGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -555,6 +556,14 @@ pub(crate) struct BridgeInfoPayload {
 }
 
 impl BridgeInfoPayload {
+    /// The place itself, whichever Studio has it open.
+    fn place_key(&self) -> String {
+        match self.place_id.filter(|id| *id > 0) {
+            Some(id) => id.to_string(),
+            None => self.place_name.trim_end_matches('*').to_string(),
+        }
+    }
+
     /// Whether what a window tells of its launch fits. A test window that did
     /// not get its arguments tells nothing.
     fn same_launch(&self, told: &Value) -> bool {
@@ -816,7 +825,7 @@ struct BridgeAcceptState {
     request_session_id: String,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     routing: Arc<Mutex<RuntimeRouting>>,
-    desired_device_request: Arc<Mutex<Value>>,
+    desired_devices: Arc<Mutex<HashMap<String, Value>>>,
     device_reconciled_runtimes: Arc<Mutex<HashSet<String>>>,
     all_channels: Arc<Mutex<Vec<Arc<BridgeChannel>>>>,
     expected_channels: usize,
@@ -839,17 +848,20 @@ pub(crate) struct BridgeServer {
     pub(crate) next_id: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) preferred_index: std::sync::atomic::AtomicUsize,
 
-    request_gate: RequestGate,
+    /// The gates held now, of runtimes by their id and of projects by
+    /// `project_gate`.
     runtime_gates: Mutex<HashMap<String, GateHolder>>,
     /// Edit runtimes whose gate only the claiming thread may take: a request
-    /// that needs both gates and lost a free process-wide gate to its own
-    /// Studio's brief requests (`acquire_edit_gates`).
+    /// that needs both gates and lost a free project to its own Studio's brief
+    /// requests (`acquire_edit_gates`).
     runtime_claims: Mutex<HashMap<String, thread::ThreadId>>,
     active_request_leases: Mutex<HashMap<thread::ThreadId, Arc<BridgeRequestLease>>>,
 
-    pub(crate) runtime_pins: Mutex<HashMap<RuntimePinKey, RuntimePin>>,
+    /// The pins of each selection, so that requests of several Studios keep
+    /// theirs apart.
+    pub(crate) runtime_pins: Mutex<HashMap<(Option<String>, RuntimePinKey), RuntimePin>>,
     routing: Arc<Mutex<RuntimeRouting>>,
-    desired_device_request: Arc<Mutex<Value>>,
+    desired_devices: Arc<Mutex<HashMap<String, Value>>>,
     performance_manager: Option<Arc<crate::studio::performance::Manager>>,
     /// Team Create state per Edit runtime as Studio last reported it, which
     /// outranks the value the plugin registered with.
@@ -914,88 +926,17 @@ impl Drop for RuntimeClaim<'_> {
     }
 }
 
-/// The process-wide request gate: one thread holds it at a time. The holder
-/// may hand it back for a wait inside its request and take it again
-/// (`BridgeServer::sleep_outside_request_gate`).
-#[derive(Default)]
-struct RequestGate {
-    holder: Mutex<Option<thread::ThreadId>>,
-    freed: Condvar,
-}
-
-impl RequestGate {
-    fn lock(&self) -> RequestGateGuard<'_> {
-        self.hold();
-        self.guard()
-    }
-
-    fn try_lock(&self) -> Option<RequestGateGuard<'_>> {
-        let mut holder = self.holder.lock_recover();
-        if holder.is_some() {
-            return None;
-        }
-        *holder = Some(thread::current().id());
-        Some(self.guard())
-    }
-
-    fn guard(&self) -> RequestGateGuard<'_> {
-        RequestGateGuard {
-            gate: self,
-            _thread: std::marker::PhantomData,
-        }
-    }
-
-    fn held_by_this_thread(&self) -> bool {
-        *self.holder.lock_recover() == Some(thread::current().id())
-    }
-
-    fn is_free(&self) -> bool {
-        self.holder.lock_recover().is_none()
-    }
-
-    /// Makes the calling thread the holder once the gate is free.
-    fn hold(&self) {
-        let mut holder = self.holder.lock_recover();
-        while holder.is_some() {
-            holder = self
-                .freed
-                .wait(holder)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *holder = Some(thread::current().id());
-    }
-
-    /// Frees the gate when the calling thread holds it; answers whether it did.
-    fn release(&self) -> bool {
-        let mut holder = self.holder.lock_recover();
-        if *holder != Some(thread::current().id()) {
-            return false;
-        }
-        *holder = None;
-        drop(holder);
-        self.freed.notify_one();
-        true
-    }
-}
-
-/// Holds the process-wide request gate until dropped, on the thread that took
-/// it.
-pub(crate) struct RequestGateGuard<'a> {
-    gate: &'a RequestGate,
-    _thread: std::marker::PhantomData<MutexGuard<'a, ()>>,
-}
-
-impl Drop for RequestGateGuard<'_> {
-    fn drop(&mut self) {
-        self.gate.release();
-    }
-}
-
 /// The Edit gate of one request: the gate of the Edit runtime the request is
-/// bound to, when it has one, then the process-wide request gate.
+/// bound to, when it has one, and the gate of its project.
 pub(crate) struct EditGateGuard<'a> {
-    _request: RequestGateGuard<'a>,
+    _project: RuntimeGateGuard<'a>,
     _runtime: Option<RuntimeGateGuard<'a>>,
+}
+
+/// The gate of the project at `root`. Requests that work on its files follow
+/// each other also where two Studios have it open, or none.
+fn project_gate(root: &str) -> String {
+    format!("project {root}")
 }
 
 thread_local! {
@@ -1051,6 +992,44 @@ pub(crate) fn bind_request_play_runtime(
         ));
     });
     RequestPlayRuntime
+}
+
+/// What a request bound to its thread, for the threads that work for it.
+pub(crate) struct RequestBinding {
+    selected: Option<crate::app::context::SelectedContext>,
+    edit: Option<String>,
+    play: Option<(RuntimePinKey, String)>,
+}
+
+impl RequestBinding {
+    pub(crate) fn of_this_thread() -> Self {
+        Self {
+            selected: crate::app::context::thread_selection(),
+            edit: request_edit_runtime(),
+            play: REQUEST_PLAY_RUNTIME.with(|bound| bound.borrow().clone()),
+        }
+    }
+
+    /// Has the calling thread work for the request until the guard drops.
+    pub(crate) fn enter(&self) -> OnDrop<impl FnOnce() + use<>> {
+        let selection = crate::app::context::select_as(self.selected.clone());
+        let edit = REQUEST_EDIT_RUNTIME.with(|bound| bound.replace(self.edit.clone()));
+        let play = REQUEST_PLAY_RUNTIME.with(|bound| bound.replace(self.play.clone()));
+        OnDrop::new(move || {
+            drop(selection);
+            REQUEST_EDIT_RUNTIME.with(|bound| bound.replace(edit));
+            REQUEST_PLAY_RUNTIME.with(|bound| bound.replace(play));
+        })
+    }
+}
+
+/// `work` for another thread, which works for this thread's request there.
+pub(crate) fn for_request<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let request = RequestBinding::of_this_thread();
+    move || {
+        let _request = request.enter();
+        work()
+    }
 }
 
 fn request_play_runtime(key: &RuntimePinKey) -> Option<String> {
@@ -1250,7 +1229,7 @@ impl BridgeTarget {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RuntimePinKey {
     pub(crate) target: BridgeTarget,
     pub(crate) player: Option<String>,
@@ -1294,74 +1273,6 @@ fn normalize_bridge_role(role: &str) -> &'static str {
 }
 
 impl BridgeServer {
-    pub(crate) fn acquire_request_gate(&self) -> RequestGateGuard<'_> {
-        self.request_gate.lock()
-    }
-
-    /// The request gate, or None when another request keeps it past `limit`.
-    pub(crate) fn acquire_request_gate_within(
-        &self,
-        limit: Duration,
-    ) -> Option<RequestGateGuard<'_>> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(guard) = self.try_acquire_request_gate() {
-                return Some(guard);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    // Live Sync's loop thread must never block on the gate: a request holding
-    // it may be waiting for that thread to refresh the watcher state.
-    pub(crate) fn try_acquire_request_gate(&self) -> Option<RequestGateGuard<'_>> {
-        self.request_gate.try_lock()
-    }
-
-    /// The request gate for a leased request, or Ok(None) when another
-    /// request keeps it past `limit` (no limit always yields the guard); a
-    /// cancelled lease is an error.
-    pub(crate) fn acquire_request_gate_for_lease_within(
-        &self,
-        lease: &BridgeRequestLease,
-        limit: Option<Duration>,
-    ) -> Result<Option<RequestGateGuard<'_>>> {
-        let deadline = limit.map(|limit| Instant::now() + limit);
-        loop {
-            lease.ensure_active()?;
-            if let Some(guard) = self.try_acquire_request_gate() {
-                return Ok(Some(guard));
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Whether the calling thread's request holds the process-wide request
-    /// gate.
-    pub(crate) fn holds_request_gate(&self) -> bool {
-        self.request_gate.held_by_this_thread()
-    }
-
-    /// Sleeps for `duration` with the process-wide request gate handed back
-    /// when the calling thread holds it, and holds it again on return. Every
-    /// runtime gate the thread holds stays held. Requests of other Studios
-    /// run meanwhile: they select their own context and clear and re-pin the
-    /// shared runtime pins, so the caller selects its context again before
-    /// its next bridge call that does not name its runtime.
-    pub(crate) fn sleep_outside_request_gate(&self, duration: Duration) {
-        let released = self.request_gate.release();
-        thread::sleep(duration);
-        if released {
-            self.request_gate.hold();
-        }
-    }
-
     /// The play runtime a selector addresses, or None when it resolves to the
     /// Edit window or to nothing yet.
     pub(crate) fn play_runtime_for_selector(
@@ -1704,7 +1615,7 @@ impl BridgeServer {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(None);
             }
-            note.tell(|| self.busy_text(runtime_id));
+            note.tell(|| self.busy_text(runtime_id, None));
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1754,9 +1665,12 @@ impl BridgeServer {
         Some(format!("`{command}` has run for {} s", age.as_secs()))
     }
 
-    fn busy_text(&self, runtime_id: &str) -> String {
-        match self.busy_with(runtime_id) {
-            Some(busy) => format!("Waiting for Studio, where {busy}"),
+    fn busy_text(&self, runtime_id: &str, project: Option<&str>) -> String {
+        if let Some(busy) = self.busy_with(runtime_id) {
+            return format!("Waiting for Studio, where {busy}");
+        }
+        match project.and_then(|project| self.busy_with(project)) {
+            Some(busy) => format!("Waiting for this project, where {busy}"),
             None => "Waiting for another request to Studio to end".to_string(),
         }
     }
@@ -1817,12 +1731,13 @@ impl BridgeServer {
         }
     }
 
-    /// Every held runtime gate, longest held first.
+    /// Every held gate of a runtime, longest held first.
     pub(crate) fn runtime_gate_holders(&self) -> Vec<(String, &'static str, Duration)> {
         let mut holders = self
             .runtime_gates
             .lock_recover()
             .iter()
+            .filter(|(gate, _)| !gate.starts_with(&project_gate("")))
             .map(|(runtime_id, holder)| {
                 (runtime_id.clone(), holder.operation, holder.since.elapsed())
             })
@@ -1831,41 +1746,38 @@ impl BridgeServer {
         holders
     }
 
-    /// Both gates of an Edit request: its Edit runtime's own, then the
-    /// process-wide one, in that order everywhere. While the process-wide
-    /// gate is busy the runtime's gate is handed back between tries, so a
-    /// request queued behind another Studio's work holds nothing: its own
-    /// Studio's brief requests keep running, and no other Studio waits for it.
+    /// Both gates of an Edit request: its Edit runtime's own, then that of the
+    /// project at `root`, in that order everywhere. While the project is busy
+    /// the runtime's gate is handed back between tries, so a request queued
+    /// behind another Studio of the project holds nothing: its own Studio's
+    /// brief requests keep running.
     ///
     /// Those brief requests cannot keep it out for good. Once the request
-    /// finds the process-wide gate free while its own runtime's gate is taken,
-    /// it claims the runtime: the request that holds the gate finishes, no
-    /// later one starts, and the request takes both gates the next time the
-    /// process-wide gate is free.
-    pub(crate) fn acquire_edit_gates(
+    /// finds the project free while its own runtime's gate is taken, it claims
+    /// the runtime: the request that holds the gate finishes, no later one
+    /// starts, and the request takes both gates the next time the project is
+    /// free.
+    fn acquire_edit_gates(
         &self,
         runtime_id: &str,
+        root: &str,
         operation: &'static str,
         lease: Option<&BridgeRequestLease>,
-    ) -> Result<(RuntimeGateGuard<'_>, RequestGateGuard<'_>)> {
+    ) -> Result<EditGateGuard<'_>> {
+        let project = project_gate(root);
         let mut claim = None;
         let mut note = WaitNote::new();
         loop {
             if let Some(lease) = lease {
                 lease.ensure_active()?;
             }
-            match self.try_acquire_runtime_gate(runtime_id, operation) {
-                Some(runtime) => {
-                    if let Some(request) = self.try_acquire_request_gate() {
-                        return Ok((runtime, request));
-                    }
-                }
-                None if claim.is_none() && self.request_gate.is_free() => {
-                    claim = self.claim_runtime(runtime_id);
-                }
-                None => {}
+            if let Some(gates) = self.try_acquire_edit_gate(Some(runtime_id), root, operation) {
+                return Ok(gates);
             }
-            note.tell(|| self.busy_text(runtime_id));
+            if claim.is_none() && self.runtime_gate_holder(&project).is_none() {
+                claim = self.claim_runtime(runtime_id);
+            }
+            note.tell(|| self.busy_text(runtime_id, Some(&project)));
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1884,27 +1796,35 @@ impl BridgeServer {
         })
     }
 
-    /// The Edit gate of a request that holds the process-wide request gate
-    /// (`acquire_edit_gates`), or that gate alone for a request bound to no
-    /// Edit runtime.
+    /// The Edit gate of a request that works on the files of the project at
+    /// `root`, which is the gate of the project alone for one bound to no Edit
+    /// runtime. A cancelled lease is an error.
+    pub(crate) fn acquire_edit_gate_for_lease(
+        &self,
+        runtime_id: Option<&str>,
+        root: &str,
+        operation: &'static str,
+        lease: Option<&BridgeRequestLease>,
+    ) -> Result<EditGateGuard<'_>> {
+        if let Some(runtime_id) = runtime_id {
+            return self.acquire_edit_gates(runtime_id, root, operation, lease);
+        }
+        let project =
+            self.acquire_runtime_gate_within(&project_gate(root), operation, lease, None)?;
+        Ok(EditGateGuard {
+            _project: project.expect("a gate wait without a limit yields the gate"),
+            _runtime: None,
+        })
+    }
+
     pub(crate) fn acquire_edit_gate(
         &self,
         runtime_id: Option<&str>,
+        root: &str,
         operation: &'static str,
     ) -> EditGateGuard<'_> {
-        let Some(runtime_id) = runtime_id else {
-            return EditGateGuard {
-                _request: self.acquire_request_gate(),
-                _runtime: None,
-            };
-        };
-        let (runtime, request) = self
-            .acquire_edit_gates(runtime_id, operation, None)
-            .expect("a gate wait without a lease is never cancelled");
-        EditGateGuard {
-            _request: request,
-            _runtime: Some(runtime),
-        }
+        self.acquire_edit_gate_for_lease(runtime_id, root, operation, None)
+            .expect("a gate wait without a lease is never cancelled")
     }
 
     /// The Edit gate when both of its gates are free now, else None with
@@ -1912,6 +1832,7 @@ impl BridgeServer {
     pub(crate) fn try_acquire_edit_gate(
         &self,
         runtime_id: Option<&str>,
+        root: &str,
         operation: &'static str,
     ) -> Option<EditGateGuard<'_>> {
         let runtime = match runtime_id {
@@ -1919,7 +1840,7 @@ impl BridgeServer {
             None => None,
         };
         Some(EditGateGuard {
-            _request: self.try_acquire_request_gate()?,
+            _project: self.try_acquire_runtime_gate(&project_gate(root), operation)?,
             _runtime: runtime,
         })
     }
@@ -2093,7 +2014,7 @@ impl BridgeServer {
         // device state in this daemon; touching the simulator service on a
         // Studio nobody configured is both unnecessary and, on some builds,
         // fatal for Studio.
-        let desired_device_request = Arc::new(Mutex::new(Value::Null));
+        let desired_devices = Arc::new(Mutex::new(HashMap::new()));
         let device_reconciled_runtimes = Arc::new(Mutex::new(HashSet::new()));
         let performance_manager =
             check_updates_on_connect.then(crate::studio::performance::Manager::load);
@@ -2117,7 +2038,7 @@ impl BridgeServer {
             request_session_id,
             next_id: Arc::clone(&next_id),
             routing: Arc::new(Mutex::new(RuntimeRouting::default())),
-            desired_device_request: Arc::clone(&desired_device_request),
+            desired_devices: Arc::clone(&desired_devices),
             device_reconciled_runtimes: Arc::clone(&device_reconciled_runtimes),
             all_channels: Arc::clone(&all_channels),
             expected_channels: ports.len(),
@@ -2190,7 +2111,6 @@ impl BridgeServer {
             alive,
             next_id,
             preferred_index: std::sync::atomic::AtomicUsize::new(0),
-            request_gate: RequestGate::default(),
             runtime_gates: Mutex::new(HashMap::new()),
             runtime_claims: Mutex::new(HashMap::new()),
             active_request_leases: Mutex::new(HashMap::new()),
@@ -2198,7 +2118,7 @@ impl BridgeServer {
             verified_full_pushes,
             live_attribute_relays: Mutex::new(HashMap::new()),
             routing: Arc::clone(&accept_state.routing),
-            desired_device_request,
+            desired_devices,
             performance_manager,
             team_create: Mutex::new(HashMap::new()),
             projects: Mutex::new(HashMap::new()),
@@ -2301,7 +2221,7 @@ impl BridgeServer {
                                 request_session_id,
                                 next_id,
                                 routing,
-                                desired_device_request,
+                                desired_devices,
                                 device_reconciled_runtimes,
                                 all_channels,
                                 expected_channels,
@@ -2330,7 +2250,10 @@ impl BridgeServer {
                                     }
                                     let device_runtime = (reconcile_device_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
-                                        .then(|| socket.bridge_info.runtime_id.clone());
+                                        .then(|| {
+                                            let info = &socket.bridge_info;
+                                            (info.runtime_id.clone(), info.place_key())
+                                        });
                                     let update_target = (check_updates_on_connect
                                         && socket.role == BRIDGE_ROLE_EDIT)
                                         .then(|| socket.bridge_info.runtime_id.clone());
@@ -2482,7 +2405,7 @@ impl BridgeServer {
                                     {
                                         input_inject::watch_auto_recovery_dialog_for_pid(pid);
                                     }
-                                    if let Some(runtime_id) = device_runtime {
+                                    if let Some((runtime_id, place)) = device_runtime {
                                         let channels = all_channels.lock_recover().clone();
                                         let ready = channels
                                             .iter()
@@ -2496,8 +2419,10 @@ impl BridgeServer {
                                                 )
                                             })
                                             .count();
+                                        let desired =
+                                            desired_devices.lock_recover().get(&place).cloned();
                                         if ready >= expected_channels
-                                            && !desired_device_request.lock_recover().is_null()
+                                            && let Some(request) = desired
                                             && device_reconciled_runtimes
                                                 .lock_recover()
                                                 .insert(runtime_id.clone())
@@ -2506,7 +2431,7 @@ impl BridgeServer {
                                                 runtime_id,
                                                 Arc::clone(&channel),
                                                 Arc::clone(&next_id),
-                                                Arc::clone(&desired_device_request),
+                                                request,
                                                 Arc::clone(&device_reconciled_runtimes),
                                             );
                                         }
@@ -2545,7 +2470,7 @@ impl BridgeServer {
         runtime_id: String,
         channel: Arc<BridgeChannel>,
         next_id: Arc<std::sync::atomic::AtomicU64>,
-        desired_device_request: Arc<Mutex<Value>>,
+        request: Value,
         device_reconciled_runtimes: Arc<Mutex<HashSet<String>>>,
     ) {
         thread::spawn(move || {
@@ -2594,7 +2519,6 @@ impl BridgeServer {
                     thread::sleep(Duration::from_secs_f64(settle_seconds));
                 }
 
-                let request = desired_device_request.lock_recover().clone();
                 let apply = |request: &Value| -> Result<String> {
                     call_device(request).map(|(_, peer)| peer)
                 };
@@ -2629,8 +2553,12 @@ impl BridgeServer {
         });
     }
 
-    pub(crate) fn set_desired_device_request(&self, request: Value) {
-        *self.desired_device_request.lock_recover() = request;
+    /// Has a Studio that opens the place of `edit` again start with `device`.
+    pub(crate) fn keep_device(&self, edit: &str, device: Value) -> Result<()> {
+        let info = self.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit)?;
+        let mut devices = self.desired_devices.lock_recover();
+        devices.insert(info.place_key(), device);
+        Ok(())
     }
 
     pub(crate) fn performance_profile_command(&self, parameters: &Value) -> Result<Value> {
@@ -3155,8 +3083,14 @@ impl BridgeServer {
         }
     }
 
+    /// Forgets the pins of the selection.
     pub(crate) fn clear_runtime_pins(&self) {
-        self.runtime_pins.lock_recover().clear();
+        let selected = crate::app::context::selection_owner();
+        (self.runtime_pins.lock_recover()).retain(|(owner, _), _| *owner != selected);
+    }
+
+    fn own_pin(key: RuntimePinKey) -> (Option<String>, RuntimePinKey) {
+        (crate::app::context::selection_owner(), key)
     }
 
     fn connection_signatures(channels: &[Arc<BridgeChannel>]) -> HashMap<String, Vec<usize>> {
@@ -3233,9 +3167,9 @@ impl BridgeServer {
                 socket.close();
             }
         }
-        self.runtime_pins
-            .lock_recover()
-            .retain(|_, pin| pin.runtime_id != runtime_id);
+        self.runtime_pins.lock_recover().retain(|(owner, _), pin| {
+            owner.as_deref() != Some(runtime_id) && pin.runtime_id != runtime_id
+        });
     }
 
     pub(crate) fn studio_ended(&self, runtime: &str) -> bool {
@@ -3272,7 +3206,7 @@ impl BridgeServer {
 
     pub(crate) fn pin_runtime(&self, target: BridgeTarget, runtime_id: &str) {
         self.runtime_pins.lock_recover().insert(
-            Self::runtime_pin_key(target, None),
+            Self::own_pin(Self::runtime_pin_key(target, None)),
             RuntimePin {
                 runtime_id: runtime_id.to_string(),
                 exact: true,
@@ -3383,6 +3317,7 @@ impl BridgeServer {
                 exact: false,
             });
         }
+        let key = Self::own_pin(key);
         let existing = self.runtime_pins.lock_recover().get(&key).cloned();
         if let Some(pin) = existing {
             if pin.exact {
@@ -4759,7 +4694,7 @@ impl BridgeServer {
                     let _ = crate::studio::native::serializer::note_settings_change(pid);
                 };
                 note();
-                crate::system::files::OnDrop::new(note)
+                OnDrop::new(note)
             });
         let started = Instant::now();
         let timeout = timeout.unwrap_or_else(|| bridge_response_timeout(method));

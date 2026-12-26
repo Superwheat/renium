@@ -623,7 +623,8 @@ impl DirectImportDispatcher {
         let mut workers = Vec::with_capacity(worker_count);
         for worker_index in 0..worker_count {
             let worker = worker.clone();
-            workers.push(thread::spawn(move || worker.run(worker_index)));
+            let work = crate::studio::bridge::for_request(move || worker.run(worker_index));
+            workers.push(thread::spawn(work));
         }
 
         Ok(Self {
@@ -885,11 +886,13 @@ pub(crate) fn fetch_script_sources(
             .num_threads(source_worker_count)
             .build()
             .context("Failed to create script source worker pool")?;
+        let request = crate::studio::bridge::RequestBinding::of_this_thread();
         let fetched = pool.install(|| {
             source_batches
                 .par_iter()
                 .enumerate()
                 .map(|(index, (start_index, batch_len))| -> Result<(SourceBatchMap, ChunkFetchMetrics)> {
+                    let _request = request.enter();
                     let progress_scripts = ((index + 1) * SOURCE_BATCH_SIZE).min(script_count);
                     if verbose_timing_logs()
                         && (index == 0 || progress_scripts == script_count || (index + 1) % 2 == 0)
@@ -1638,7 +1641,7 @@ fn import_service_tree_with_store_gate(
         vs.record_service_root(&service_dir);
     }
     thread::scope(|scope| -> Result<SourcemapNode> {
-        let settings_task = scope.spawn(|| {
+        let settings_task = scope.spawn(crate::studio::bridge::for_request(|| {
             write_service_settings_file_owned(
                 service,
                 None,
@@ -1648,7 +1651,7 @@ fn import_service_tree_with_store_gate(
                 fresh_service_dir,
                 stores,
             )
-        });
+        }));
 
         let has_scripts = state
             .source_in_subtree

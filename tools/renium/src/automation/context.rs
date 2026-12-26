@@ -1091,16 +1091,6 @@ fn own_project_candidates(
     })
 }
 
-pub(crate) fn select(context: &BoundContext) -> Selection {
-    crate::app::context::select_automation(
-        context.runtime_id.clone(),
-        PathBuf::from(&context.project),
-        (!context.selector.is_empty()).then(|| context.selector.clone()),
-    )
-}
-
-/// The selection of a request that runs beside requests of other Studios,
-/// seen by its own thread only.
 pub(crate) fn select_for_thread(context: &BoundContext) -> Selection {
     crate::app::context::select_automation_for_thread(
         context.runtime_id.clone(),

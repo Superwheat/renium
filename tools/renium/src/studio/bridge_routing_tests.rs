@@ -18,13 +18,12 @@ pub(crate) fn fixture() -> BridgeServer {
         alive: Arc::new(AtomicBool::new(true)),
         next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         preferred_index: Default::default(),
-        request_gate: Default::default(),
         runtime_gates: Mutex::new(HashMap::new()),
         runtime_claims: Mutex::new(HashMap::new()),
         active_request_leases: Mutex::new(HashMap::new()),
         runtime_pins: Mutex::new(HashMap::new()),
         routing: Default::default(),
-        desired_device_request: Default::default(),
+        desired_devices: Default::default(),
         performance_manager: None,
         team_create: Mutex::new(HashMap::new()),
         projects: Mutex::new(HashMap::new()),
@@ -57,18 +56,19 @@ fn renium_changes_are_marked_except_overrides_that_new_test_windows_read() {
 fn committed_continuation_survives_client_disconnect_and_keeps_its_gate() {
     let bridge = fixture();
     let client = Arc::new(BridgeRequestLease::new("import-client".into()));
-    let gate = bridge.acquire_request_gate();
+    let project = || bridge.try_acquire_edit_gate(None, "project", "push");
+    let gate = project().unwrap();
     let request = bridge.activate_request_lease(Arc::clone(&client)).unwrap();
     bridge.continue_request_lease().unwrap();
     let continuation = bridge.active_request_lease().unwrap();
     assert!(!Arc::ptr_eq(&client, &continuation));
     assert!(!client.cancel());
     assert!(continuation.ensure_active().is_ok());
-    assert!(bridge.try_acquire_request_gate().is_none());
+    assert!(project().is_none());
     drop(request);
     assert!(bridge.active_request_lease().is_none());
     drop(gate);
-    assert!(bridge.try_acquire_request_gate().is_some());
+    assert!(project().is_some());
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn listening_fixture_with_preparation(
         request_session_id: "routing-test".into(),
         next_id: Arc::clone(&bridge.next_id),
         routing: Arc::clone(&bridge.routing),
-        desired_device_request: Default::default(),
+        desired_devices: Default::default(),
         device_reconciled_runtimes: Default::default(),
         all_channels: Arc::new(Mutex::new(bridge.channels.clone())),
         expected_channels: 2,
@@ -600,15 +600,7 @@ fn a_client_keeps_its_number_when_another_one_leaves() {
 
 #[test]
 fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
-    // Context selection is global; isolate the real routing test from other tests.
-    if std::env::var_os("RENIUM_TEST_EXPORT_ROUTING").is_none() {
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", "studio::bridge::routing_tests::native_export_stays_in_edit_during_rapid_play_server_replacement"])
-            .env("RENIUM_TEST_EXPORT_ROUTING", "1").status().unwrap();
-        assert!(status.success());
-        return;
-    }
-    let _selection = crate::app::context::select_automation(
+    let _selection = crate::app::context::select_automation_for_thread(
         Some("export-edit".into()),
         ".".into(),
         Some("10:20".into()),
@@ -716,7 +708,10 @@ fn native_export_stays_in_edit_during_rapid_play_server_replacement() {
                     .runtime_pins
                     .lock()
                     .unwrap()
-                    .get(&BridgeServer::runtime_pin_key(BridgeTarget::Edit, None))
+                    .get(&(
+                        Some("export-edit".into()),
+                        BridgeServer::runtime_pin_key(BridgeTarget::Edit, None)
+                    ))
                     .unwrap()
                     .runtime_id,
                 "export-edit",
@@ -812,7 +807,11 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
         contexts.push((place, response.r.unwrap()["id"].as_u64().unwrap()));
     }
     bridge.pin_runtime(BridgeTarget::Edit, "foreground-operation");
-    let gate = bridge.acquire_request_gate();
+    let gate = bridge.acquire_edit_gate(
+        Some("foreground-operation"),
+        &state.context(contexts[0].1).unwrap().root,
+        "push",
+    );
     let (completed, completions) = std::sync::mpsc::channel();
     thread::scope(|scope| {
         for (place, context) in contexts {
@@ -927,8 +926,10 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
         assert_eq!(remaining, 0, "diagnostics waited for the active mutation");
     });
     assert_eq!(
-        bridge.runtime_pins.lock().unwrap()
-            [&BridgeServer::runtime_pin_key(BridgeTarget::Edit, None)]
+        bridge.runtime_pins.lock().unwrap()[&(
+            None,
+            BridgeServer::runtime_pin_key(BridgeTarget::Edit, None)
+        )]
             .runtime_id,
         "foreground-operation"
     );
@@ -936,6 +937,62 @@ fn parallel_status_and_edit_profiling_leave_foreground_routing_untouched() {
     for responder in responders {
         responder.join().unwrap();
     }
+}
+
+#[test]
+fn only_requests_of_one_studio_or_one_project_follow_each_other() {
+    let bridge = fixture();
+    let push = |runtime, root| bridge.try_acquire_edit_gate(runtime, root, "push");
+    let held = push(Some("studio-a"), "one").unwrap();
+    assert!(push(Some("studio-b"), "two").is_some());
+    assert!(
+        bridge
+            .try_acquire_runtime_gate("studio-b", "play-start")
+            .is_some()
+    );
+    assert!(push(Some("studio-a"), "two").is_none());
+    assert!(push(Some("studio-b"), "one").is_none());
+    assert!(push(None, "one").is_none());
+    drop(held);
+    assert!(push(Some("studio-b"), "one").is_some());
+}
+
+#[test]
+fn requests_of_two_studios_keep_their_own_selection_and_pins() {
+    let bridge = fixture();
+    let edit = || {
+        let pin = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None);
+        pin.unwrap().runtime_id
+    };
+    let both = std::sync::Barrier::new(2);
+    let request = |studio: &str| {
+        let _selection = crate::app::context::select_automation_for_thread(
+            Some(studio.into()),
+            studio.into(),
+            None,
+        );
+        bridge.clear_runtime_pins();
+        bridge.pin_runtime(BridgeTarget::Edit, studio);
+        both.wait();
+        assert_eq!(edit(), studio);
+        thread::scope(|scope| {
+            let worker = scope.spawn(for_request(|| {
+                assert_eq!(
+                    crate::app::context::project_override().unwrap(),
+                    Path::new(studio)
+                );
+                edit()
+            }));
+            assert_eq!(worker.join().unwrap(), studio);
+        });
+        both.wait();
+        bridge.clear_runtime_pins();
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| request("studio-a"));
+        scope.spawn(|| request("studio-b"));
+    });
+    assert!(bridge.runtime_pins.lock_recover().is_empty());
 }
 
 #[test]
@@ -957,7 +1014,7 @@ fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
         let (bridge, stop) = (Arc::clone(&bridge), Arc::clone(&stop));
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let gate = bridge.acquire_request_gate();
+                let gate = bridge.acquire_edit_gate(None, "project", "push");
                 thread::sleep(Duration::from_millis(40));
                 drop(gate);
                 thread::sleep(Duration::from_millis(40));
@@ -970,7 +1027,9 @@ fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
         let bridge = Arc::clone(&bridge);
         thread::spawn(move || {
             let started = Instant::now();
-            let gates = bridge.acquire_edit_gates("fair-a", "push", None).unwrap();
+            let gates = bridge
+                .acquire_edit_gates("fair-a", "project", "push", None)
+                .unwrap();
             let _ = entered.send(started.elapsed());
             drop(gates);
         })
@@ -990,14 +1049,6 @@ fn a_request_for_both_gates_is_not_kept_out_by_its_studios_brief_requests() {
 
 #[test]
 fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
-    // Runtime selection is process-global; keep this wire test isolated.
-    if std::env::var_os("RENIUM_TEST_VERIFY_DISPATCH").is_none() {
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", "studio::bridge::routing_tests::verify_push_dispatch_reads_sources_without_replacement_or_review"])
-            .env("RENIUM_TEST_VERIFY_DISPATCH", "1").status().unwrap();
-        assert!(status.success());
-        return;
-    }
     use crate::automation::authorization::signed_fixture_request;
     use crate::automation::{State, op, runtime::automation_parse_response_with_lease};
     use crate::tests::support::{settings_document, settings_instance, temp_dir};

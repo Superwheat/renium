@@ -48,7 +48,9 @@ pub(crate) fn attach_step_errors(
             .ok()
     };
     let (server, client) = std::thread::scope(|scope| {
-        let server = scope.spawn(|| console(BridgeTarget::Server, None));
+        let server = scope.spawn(crate::studio::bridge::for_request(|| {
+            console(BridgeTarget::Server, None)
+        }));
         let client = console(BridgeTarget::Client, player);
         (server.join().unwrap_or_default(), client)
     });

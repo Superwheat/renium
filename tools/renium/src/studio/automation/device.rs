@@ -146,10 +146,10 @@ fn each_client(
         let workers = clients
             .iter()
             .map(|client| {
-                scope.spawn(move || {
+                scope.spawn(crate::studio::bridge::for_request(move || {
                     let _lease = bridge.inherit_request_lease(lease.clone())?;
                     ask(client["runtimeId"].as_str().unwrap_or_default())
-                })
+                }))
             })
             .collect::<Vec<_>>();
         workers
@@ -268,7 +268,7 @@ pub(super) fn run(
     let mut result = call(bridge, BridgeTarget::Edit, edit, request)?;
     let configuration = result["configuration"].take();
     if configuration.is_object() {
-        bridge.set_desired_device_request(configuration);
+        bridge.keep_device(edit, configuration)?;
     }
     close_stopped_toolbar(bridge, BridgeTarget::Edit, edit, &mut result)?;
     Ok(compact_json(result))

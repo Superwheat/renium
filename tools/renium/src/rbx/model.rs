@@ -3457,11 +3457,15 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let build = || {
         let place =
             || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref());
-        rayon::join(place, unbuilt)
+        rayon::join(
+            crate::studio::bridge::for_request(place),
+            crate::studio::bridge::for_request(unbuilt),
+        )
     };
     let ((place, unbuilt), built_from) = match found {
         Some(files) => {
-            let (built, files) = files.during(&project_root, build);
+            let (built, files) =
+                files.during(&project_root, crate::studio::bridge::for_request(build));
             (built, Some(files))
         }
         None => (build(), None),

@@ -1640,7 +1640,8 @@ impl Coordinator {
         bridge: &BridgeServer,
         setup: &mut PairSetup,
     ) -> Result<()> {
-        let _gate = bridge.acquire_edit_gate(context.runtime_id.as_deref(), "live-sync");
+        let _gate =
+            bridge.acquire_edit_gate(context.runtime_id.as_deref(), &context.root, "live-sync");
         self.reconcile_with_gate_held(context, bridge, setup)
     }
 
@@ -1826,8 +1827,8 @@ impl Coordinator {
         }
     }
 
-    // Lock order everywhere: the bridge request gate first (this Edit
-    // runtime's gate, then the process-wide one), then the Live Sync activity,
+    // Lock order everywhere: the Edit gate first (this Edit runtime's,
+    // then the project's), then the Live Sync activity,
     // then the pair lock. A request holding the gate may wait for the sync
     // activity to clear, so a sync must never hold the activity while it waits
     // for the gate.
@@ -1857,7 +1858,7 @@ impl Coordinator {
     ) -> Result<()> {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
-        let _selection = bound_context::select(context);
+        let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let state = pull_state_path(root, &setup.key);
         refuse_unmapped(bridge, (root, &state), &sync_services())?;
@@ -2672,7 +2673,7 @@ impl Coordinator {
             bail!("{UNRESOLVED_CHANGES}");
         }
         let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
-        let _selection = bound_context::select(context);
+        let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
         let new = (paths.iter().map(|path| absolutize_under(root, path)))
