@@ -583,6 +583,8 @@ pub(crate) fn blocked_launch() -> Option<String> {
 /// before a permission prompt on screen counts as what holds it. A launch
 /// that proceeds logs the start of the open within a second of asking.
 const PROMPT_HOLD_SECONDS: u64 = 20;
+/// Renium Studio loads a plugin that comes while a place is open.
+const PLUGIN_LOAD_SECONDS: u64 = 5;
 
 /// When the place was requested, if it never began loading or stalled mid-open.
 fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64> {
@@ -1366,15 +1368,15 @@ fn diagnose_windows(
         startup_hangs.retain(|(pid, _)| !prompt_held.contains(pid));
     }
     unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
+    let installed = plugin.as_ref().and_then(|(_, modified)| *modified);
+    let loads_plugin = installed.is_some_and(|at| now.saturating_sub(at) < PLUGIN_LOAD_SECONDS);
     let without_plugin = unconnected
         .iter()
         .filter(|process| {
             let opened = studio_log_startup(process.pid, process.started_unix)
                 .and_then(|text| opened_without_plugin_in_log(&text));
-            pending_for_the_hold_period(
-                process.started_unix.map(|at| now.saturating_sub(at)),
-                opened,
-            )
+            let age = process.started_unix.map(|at| now.saturating_sub(at));
+            !loads_plugin && pending_for_the_hold_period(age, opened)
         })
         .map(|process| (process.pid, process.started_unix))
         .collect::<Vec<_>>();
