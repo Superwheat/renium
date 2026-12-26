@@ -283,6 +283,23 @@ int main() {
     assert(Rejected([&] { renium_history::ReniumHistoryFinish(&history, &pushed, 0, &options); }));
     renium_history::ReniumHistoryFinish(&history, &pushed, 0, &options);
     assert(setBack == "cba" && history == engineCalls && renium_history::registrations.empty());
+
+    // The plugin ends a push's native read by the undo history and hears by
+    // the error what was made. No read of that push begins afterwards.
+    const auto ended = [&](std::size_t from) {
+        std::string asked = "__ReniumEndRead:" + pushed + ":" + std::to_string(from);
+        try { renium_history::ReniumHistoryFinish(&history, &asked, 0, &options); }
+        catch (const std::runtime_error& answer) { return std::string(answer.what()); }
+        return std::string();
+    };
+    const std::string made(900001, 'm');
+    const auto read = [&]() -> const std::string& { return made; };
+    renium_history::KeepRead(modelAddr, pushed, read);
+    assert(ended(0) == "ReniumRead:" + made.substr(1) && ended(900000) == "ReniumRead:m" && ended(900001) == "ReniumRead:");
+    assert(Rejected([&] { renium_history::KeepRead(modelAddr, pushed, read); }));
+    renium_history::ReniumHistoryFinish(&history, &pushed, 0, &options);
+    assert(ended(0) == "ReniumRead:" && Rejected([&] { renium_history::KeepRead(modelAddr, pushed, read); }));
+    assert(history == engineCalls && renium_history::registrations.empty());
     renium_history::modelHistories.clear();
 
     // Lock-baseline + external chunk clear + post-clear write: no Clear/Set

@@ -99,7 +99,7 @@ local function key(segments, ordinals) return table.concat(segments, "/") .. tab
 -- The shipped native completion: root ordering, identity preparation and
 -- registration, and the export list it leaves for the service.
 local function nativeCompletion(ctx, target)
-	return luau.load(slice("\tlocal function finishNativeServiceImport(", "\tfunction api.finishBinaryImport(")
+	return luau.load(slice("\tlocal function takeNativeRead(", "\tfunction api.finishBinaryImport(")
 		.. "\nreturn finishNativeServiceImport", { environment = {
 			BridgeConnection = require("../BridgeConnection.module"), BridgeParallel = parallel,
 			ctx = ctx, pathCacheKey = key,
@@ -406,7 +406,7 @@ do
 				return { ReplicatedStorage = parents }
 			end,
 		}
-		local complete = luau.load(slice("\tlocal function finishNativeServiceImport(", "\tfunction api.finishBinaryImport(")
+		local complete = luau.load(slice("\tlocal function takeNativeRead(", "\tfunction api.finishBinaryImport(")
 			.. "\nreturn finishNativeServiceImport", { environment = {
 				BridgeConnection = require("../BridgeConnection.module"), BridgeParallel = parallel, pathCacheKey = key,
 				prepareImportedIdentities = mocked.prepare, rememberImportedIdentities = mocked.remember,
@@ -535,7 +535,7 @@ do
 		} })()
 	stagedFinish({ {}, {} })
 	oneBudget("staged finish")
-	local completion = luau.load(slice("\tlocal function finishNativeServiceImport(", "\tfunction api.finishBinaryImport(")
+	local completion = luau.load(slice("\tlocal function takeNativeRead(", "\tfunction api.finishBinaryImport(")
 		.. "\nreturn finishNativeServiceImport", { environment = {
 			BridgeConnection = require("../BridgeConnection.module"), BridgeParallel = { newRequestBudget = counting },
 			pathCacheKey = key, ctx = { finishNativeImportObservations = function() return {} end },
