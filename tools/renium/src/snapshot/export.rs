@@ -413,7 +413,8 @@ impl ExportProjectStage {
         services: &[String],
     ) -> Result<Self> {
         let _span = crate::app::profile::span("export project stage for comparison");
-        if let Some(project) = config::try_load_project(None, Some(project_root))?
+        if !services.is_empty()
+            && let Some(project) = config::try_load_project(None, Some(project_root))?
             && config::project_requires_temporary_stage(&project)?
         {
             bail!("Project requires a staged comparison");

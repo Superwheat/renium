@@ -167,7 +167,42 @@ pub fn project_requires_temporary_stage(loaded: &LoadedProject) -> Result<bool> 
     }
     let source_root = loaded.root.join(&loaded.project.source_root);
     Ok(contains_metadata_sidecars(&source_root)?
-        || source_files_require_stage(loaded, &source_root)?)
+        || source_files_require_stage(loaded, &source_root, &source_root)?)
+}
+
+/// Those of `services` the files of which are not just a folder and a store
+/// that no other service takes from.
+pub(crate) fn services_of_more_files(
+    loaded: &LoadedProject,
+    services: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let project = &loaded.project;
+    let mut more = BTreeSet::new();
+    if !project_requires_temporary_stage(loaded)? {
+        return Ok(more);
+    }
+    if !project.filters.is_empty() || project.root.ignore_unknown_instances == Some(true) {
+        return Ok(services.clone());
+    }
+    let source_root = absolute_path(&loaded.root.join(&project.source_root));
+    if source_root.is_dir() {
+        for entry in fs::read_dir(&source_root)? {
+            more.extend(service_of_root_file(loaded, &entry?.path())?);
+        }
+    }
+    let mapped = projection_source_owner_paths(loaded);
+    for service in services {
+        let folder = source_root.join(service);
+        if maps_into_service(loaded, service)
+            || (mapped.iter()).any(|path| path.starts_with(&folder) || folder.starts_with(path))
+            || contains_metadata_sidecars(&folder)?
+            || source_files_require_stage(loaded, &source_root, &folder)?
+        {
+            more.insert(service.clone());
+        }
+    }
+    more.retain(|service| services.contains(service));
+    Ok(more)
 }
 
 pub(super) fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
@@ -179,13 +214,17 @@ pub(super) fn project_tree_requires_stage(loaded: &LoadedProject) -> bool {
     })
 }
 
-fn source_files_require_stage(loaded: &LoadedProject, source_root: &Path) -> Result<bool> {
-    if !source_root.is_dir()
+fn source_files_require_stage(
+    loaded: &LoadedProject,
+    source_root: &Path,
+    folder: &Path,
+) -> Result<bool> {
+    if !folder.is_dir()
         || (loaded.project.sync_rules.is_empty() && loaded.project.glob_ignore_paths.is_empty())
     {
         return Ok(false);
     }
-    for entry in walkdir::WalkDir::new(source_root).min_depth(1) {
+    for entry in walkdir::WalkDir::new(folder).min_depth(1) {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;

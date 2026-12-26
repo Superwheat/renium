@@ -783,36 +783,11 @@ pub(crate) fn instance_premise(
     }
 }
 
-impl ScopedPull {
-    /// What the touched instances alone make of the held stores, which are
-    /// `studio` as a capture read them, and the services that have to be
-    /// captured whole.
-    pub(super) fn touched_stores(
-        &self,
-        (bridge, runtime): (&BridgeServer, &str),
-        args: &crate::cli::PullArgs,
-        (studio, sent): (&ProjectSnapshot, &Sent),
-    ) -> Result<TouchedStores> {
-        if let Some(loaded) = config::try_load_project(None, Some(&args.project_root))?
-            && config::project_requires_temporary_stage(&loaded)?
-        {
-            log_not_taken("the project maps files into its services");
-            return Ok(TouchedStores::none(self.moved.captured()));
-        }
-        touched_stores(
-            (bridge, runtime),
-            (studio, sent),
-            ((!self.live).then_some(&self.proof), true),
-            (&self.moved, true),
-        )
-    }
-}
-
-/// Writes the stores `written` of `services` as a pull of them does; `None`
-/// where that failed before it wrote any.
+/// Writes the stores `written` as a pull of their services does; `None` where
+/// that failed before it wrote any.
 pub(super) fn pull_instance_stores(
     args: &crate::cli::PullArgs,
-    (services, files): (&BTreeSet<String>, &ProjectSnapshot),
+    files: &ProjectSnapshot,
     written: &[TouchedStore],
     bridge: &BridgeServer,
 ) -> Result<Option<crate::snapshot::export::PublishedProjectChanges>> {
@@ -825,7 +800,7 @@ pub(super) fn pull_instance_stores(
         reached = true;
         Ok(())
     };
-    match publish_instance_stores(args, (services, files), written, check, bridge) {
+    match publish_instance_stores(args, files, written, check, bridge) {
         Err(error) if !reached => {
             log_not_taken(&format!("nothing was written: {error:#}"));
             Ok(None)
@@ -1417,14 +1392,13 @@ pub(super) fn stage_instance_stores(
 /// before the files are written, its undo entry and its completion.
 fn publish_instance_stores(
     args: &crate::cli::PullArgs,
-    (services, files): (&BTreeSet<String>, &ProjectSnapshot),
+    files: &ProjectSnapshot,
     written: &[TouchedStore],
     check: impl FnOnce() -> Result<()>,
     bridge: &BridgeServer,
 ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
     let root = &args.project_root;
-    let services = services.iter().cloned().collect::<Vec<_>>();
-    let mut stage = ExportProjectStage::create_for_comparison(root, &args.src_dir, &services)?;
+    let mut stage = ExportProjectStage::create_for_comparison(root, &args.src_dir, &[])?;
     stage.restrict_publish_paths(&HashSet::new());
     stage.pull_guard.clone_from(&args.guard);
     stage_instance_stores(args, files, written, &mut stage)?;
