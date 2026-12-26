@@ -764,6 +764,11 @@ pub(super) mod transaction_recovery_tests {
                     "{rows:?}"
                 );
             }
+            let generations = json!({"ok": true, "result": {
+                "generations": {"ReplicatedStorage": 7},
+                "hasPackageLinks": {"ReplicatedStorage": false},
+                "absentRoots": [[]],
+            }});
             let lacking = json!({"ok": true, "result": {"packages": [], "missing": [1, 2, 3, 4]}});
             for synced in [false, true] {
                 let mut answers = vec![
@@ -771,6 +776,7 @@ pub(super) mod transaction_recovery_tests {
                         "getLiveSourceBatch",
                         json!({"ok": true, "result": {"rows": []}}),
                     ),
+                    ("getEditorServiceChangeGenerations", generations.clone()),
                     ("getEditorMutationPackages", lacking.clone()),
                 ];
                 if synced {

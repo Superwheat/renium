@@ -2125,7 +2125,7 @@ mod review_threshold_tests {
                     "getEditorServiceChangeGenerations" => json!({
                         "generations": { "ServerScriptService": 1 },
                         "hasPackageLinks": { "ServerScriptService": false },
-                        "absentRoots": [],
+                        "absentRoots": [[]],
                     }),
                     "requestEditorPushReview" => {
                         seen.lock().unwrap().push(request["params"].clone());
