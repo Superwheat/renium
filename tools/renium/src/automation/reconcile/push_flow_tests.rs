@@ -4509,9 +4509,13 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         namesakes: true,
     };
     studio_order::keep_new_order(&state, vec![(paths[0].clone(), Some(apart))]).unwrap();
+    let never = SyncedFiles {
+        path: state.with_file_name("other.pull.rmp"),
+        ..Default::default()
+    };
     let synced = SyncedFiles {
         path: state,
-        ..Default::default()
+        hashes: Arc::new(paths.clone().map(|path| (path, String::new())).into()),
     };
     let files = side(&[1, 2, 3], [2, 3], false);
     for (held, links, stands) in [
@@ -4521,11 +4525,16 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         (vec![1, 3, 2, 4], [3, 2], vec!["item-1", "item-3", "item-2"]),
     ] {
         let mut studio = side(&held, links, true);
-        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced).unwrap();
-        let known = ids(&studio)
-            .into_iter()
-            .filter(|id| id.starts_with("item-"));
-        assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        // What they hold tells them too, where there was no sync.
+        for synced in [&never, &synced] {
+            studio = side(&held, links, true);
+            studio_order::stores_in_kept_order(&files, &mut studio, synced)?;
+            let known = ids(&studio)
+                .into_iter()
+                .filter(|id| id.starts_with("item-"));
+            assert_eq!(known.collect::<Vec<_>>(), stands, "{held:?}");
+        }
+        let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced)?;
         let mut standing = files.clone();
         studio_order::stand_as_studio(&mut standing, &files, &there).unwrap();
         if stands.is_empty() {
@@ -4541,31 +4550,72 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
                         == settings_document(as_there.entries.get(path)).unwrap();
             assert!(same, "{held:?} {}", path.display());
         }
+        let [there_at, here] = [2, 3].map(|at| format!("src/Workspace/Item_{at}/Main.server.luau"));
+        let conflict = Conflict::new(ConflictKind::Script, there_at.as_ref(), String::new());
+        let mut conflicts = [conflict];
+        let sides = [&standing, &files];
+        studio_order::name_scripts_as_the_files(&mut conflicts, &there, sides)?;
+        assert_eq!(conflicts[0].path, here);
     }
-    // The files removed the second: what names it in Studio, where it is the
-    // third, names it by the place it had.
-    let without = side(&[1, 3], [1, 1], false);
-    let mut studio = side(&[1, 3, 2], [3, 2], true);
-    let SnapshotEntry::File(was) = &files.entries[&paths[0]] else {
+    // The files removed or renamed the second: what names it in Studio, where
+    // it is the last, names it by the place it had.
+    let was = side(&[1, 2, 3, 4], [1, 1], false);
+    let renamed = |row: usize, links| {
+        let mut files = side(&[1, 2, 3, 4], links, false);
+        let mut store = settings_document(files.entries.get(&paths[0]))?.instances;
+        store[row].name = "Other".into();
+        let store = SnapshotEntry::File(encode(store));
+        files.entries.insert(paths[0].clone(), store);
+        anyhow::Ok(files)
+    };
+    let places = |side: &ProjectSnapshot| {
+        let links = settings_document(side.entries.get(&paths[1]))?.instances;
+        anyhow::Ok([1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone()))
+    };
+    let SnapshotEntry::File(was) = &was.entries[&paths[0]] else {
         unreachable!()
     };
+    let apart = studio_order::Apart {
+        ids: ["item-1", "item-4", "item-3", "item-2"]
+            .map(Into::into)
+            .into(),
+        namesakes: true,
+    };
+    studio_order::keep_new_order(&synced.path, vec![(paths[0].clone(), Some(apart))])?;
     let digest = synced.keep(&paths[0], was, None)?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
     };
-    let known = studio_order::ids_in_kept_order(&without, &studio, &synced, |_| true)?;
-    studio_order::aligned_as_the_files(
-        &without,
-        &mut studio,
-        |path| known.get(path).cloned(),
-        |path| (*path == paths[0]).then(|| was.clone()),
-        (|_| true, &BTreeMap::new()),
-        &BTreeMap::new(),
-    )?;
-    let links = settings_document(studio.entries.get(&paths[1]))?.instances;
-    let places = [1, 2].map(|row| links[row].properties["Value"]["pathOrdinals"].clone());
-    assert_eq!(places, [json!([1, 2]), json!([1, 2])]);
+    for (what, files) in [
+        ("removed", side(&[1, 3, 4], [1, 1], false)),
+        ("renamed", renamed(3, [1, 1])?),
+    ] {
+        let studio = side(&[1, 4, 3, 2], [4, 3], true);
+        // Without a sync, what they hold tells them from those of before.
+        for synced in [&never, &synced] {
+            let held = |path: &Path| (*path == paths[0]).then(|| was.clone());
+            let known = (|_: &Path| true, held);
+            let known = studio_order::ids_in_kept_order(&files, &studio, synced, known)?;
+            let mut studio = studio.clone();
+            studio_order::aligned_as_the_files(
+                &files,
+                &mut studio,
+                |path| known.get(path).cloned(),
+                held,
+                (|_| true, &BTreeMap::new()),
+                &BTreeMap::new(),
+            )?;
+            assert_eq!(places(&studio)?, [json!([1, 2]), json!([1, 2])], "{what}");
+        }
+    }
+    // The files renamed the last, which Studio has before the others.
+    let files = renamed(7, [2, 3])?;
+    let mut studio = side(&[1, 4, 3, 2], [4, 3], true);
+    let there = studio_order::stores_in_kept_order(&files, &mut studio, &synced)?;
+    let mut standing = files.clone();
+    studio_order::stand_as_studio(&mut standing, &files, &there)?;
+    assert_eq!(places(&standing)?, [json!([1, 3]), json!([1, 2])]);
     Ok(())
 }
 
@@ -4650,6 +4700,18 @@ fn a_push_of_one_service_refers_to_same_named_siblings_of_another() -> Result<()
     write(store, link_to(3)?)?;
     let answer = push()?;
     assert_eq!(*sent.lock().unwrap(), [json!([1, 2])], "{answer:?}");
+    // A push of the siblings alone renames the second: the link, which it
+    // leaves, names the third by its new place then, as it does in Studio.
+    remember_pushed(context, bridge, &scopes, &capture_snapshot(root, &scopes)?)?;
+    let mut rows = settings_document(capture_snapshot(root, &scopes)?.entries.get(twins))?;
+    rows.instances[2].name = "Second".into();
+    write(twins, encode(rows.instances)?)?;
+    write(store, link_to(2)?)?;
+    let files = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &[twins.into()], &files)?;
+    let held = synced_files(context, bridge)?.kept(store).unwrap();
+    let link = &decode_settings_bytecode(&held)?.instances[1].properties["Value"];
+    assert_eq!(link["pathOrdinals"], json!([1, 2]));
     Ok(())
 }
 
@@ -4807,24 +4869,35 @@ fn leaves_the_same_alone_again(
     mut args: PushEditorChangesArgs,
     studio: ProjectSnapshot,
 ) -> Result<()> {
-    let (context, services) = (&fixture.context, std::slice::from_ref(&fixture.service));
+    let (context, services) = (&fixture.context, &*sync_services());
     let bridge = fixture.bridge.as_ref().unwrap();
     args.yes = true;
     fixture.tracker.lock().unwrap().edits = (sync_services()
         .into_iter()
         .map(|service| (service, json!(0))))
     .collect();
-    replace_capture(studio);
-    let again = push_project_replacement(context, bridge, services, args.clone())?;
-    let note = again["note"].as_str().unwrap_or("");
-    assert!(
-        note.starts_with("Studio has changes of its own"),
-        "{again:?}"
-    );
-    assert_eq!(again["nothingSent"], true, "{again:?}");
+    let root = Path::new(&context.root);
+    let files = capture_snapshot(root, &["src".into(), "instances".into()])?;
+    // Studio takes them back, and has them once more.
+    for (edit, studio) in [studio.clone(), files, studio].into_iter().enumerate() {
+        let has_own = edit != 1;
+        replace_capture(studio);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            tracker.changed_since_commit = !has_own;
+            tracker.scope = Some(vec!["ReplicatedStorage"]);
+        }
+        let again = push_project_replacement(context, bridge, services, args.clone())?;
+        let note = again.get("note").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(
+            note.starts_with("Studio has changes of its own"),
+            has_own,
+            "{edit}: {again:?}"
+        );
+        assert_eq!(again.contains_key("nothingSent"), has_own, "{again:?}");
+    }
     let mut held = take_verified_full_push(context, bridge, services, &args)?.unwrap();
     assert!(held.files_unchanged, "the same files again");
-    let root = Path::new(&context.root);
     let paths = held.cached.paths.clone();
     let over_studio = |project: &ProjectSnapshot| snapshot_matches_disk(root, &paths, project);
     assert!(!held.cached.says_nothing_new(true, over_studio)?);

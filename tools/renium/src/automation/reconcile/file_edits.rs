@@ -41,6 +41,9 @@ pub(super) struct EditsPush<'a> {
     pub(super) studio: &'a ProjectSnapshot,
     /// `studio` with the ids of the files' (`with_the_files_ids`).
     pub(super) aligned: &'a ProjectSnapshot,
+    /// `studio` where it names its instances as a capture does, so that the
+    /// next push can start from it.
+    pub(super) held: Option<&'a ProjectSnapshot>,
     /// What the push does not send (`stores_beside`).
     pub(super) beside: studio_order::StudiosOrder,
     /// What Studio held at some paths, for the undo (`as_last_synced`).
@@ -466,8 +469,11 @@ pub(super) fn edits_over_studio(
     .cloned()
     .collect();
     let own = own_changes([files_alone, &both], &merged, (&own, left))?;
+    // Of what no sync knows none tells whose change it is.
+    let never = |path: &&PathBuf| !files.hashes.contains_key(*path);
     let unsent = (removed_here.chain(&kept))
         .chain(left_unsent)
+        .chain(changes.editor.iter().filter(never))
         .cloned()
         .collect();
     Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
@@ -500,7 +506,7 @@ impl FileEdits {
                     .map(|conflict| conflict.path.clone().into());
                 let services = services_for_snapshot_paths(context, &paths.collect());
                 let answer = unsent_answer((&conflicts, synced), &services);
-                Ok((answer, Some((push.left, push.studio.clone()))))
+                Ok((answer, push.held.map(|studio| (push.left, studio.clone()))))
             }
         }
     }
@@ -515,7 +521,8 @@ impl MergedEdits {
         tracking: &mut StudioTrackingGuardRelease<'_>,
     ) -> Result<(Map<String, Value>, Option<Held>)> {
         let mut own = std::mem::take(&mut self.own);
-        for (path, told) in std::mem::take(&mut push.left.told) {
+        let told = std::mem::take(&mut push.left.told).into_iter();
+        for (path, told) in told.filter(|(path, _)| !push.left.new.contains(path)) {
             own.entry(path).or_insert(told);
         }
         let paths = push.stage.publish_paths().to_vec();
@@ -574,6 +581,7 @@ impl MergedEdits {
             project,
             studio,
             aligned,
+            held,
             beside,
             as_synced,
             left,
@@ -640,7 +648,7 @@ impl MergedEdits {
             },
         )?;
         if push_applied_nothing(&summary) {
-            return Ok((summary, Some((left, studio.clone()))));
+            return Ok((summary, held.map(|studio| (left, studio.clone()))));
         }
         merged.entries.extend(generated.entries.clone());
         let written = generated.entries.keys().cloned().collect();

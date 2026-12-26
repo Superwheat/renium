@@ -696,6 +696,8 @@ pub(crate) struct LastSync {
     pub(crate) state: PathBuf,
     /// The file the Studio has open.
     pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Read once somebody asks for it.
+    pub(crate) files: Arc<std::sync::OnceLock<Option<SyncedFiles>>>,
 }
 
 impl LastSync {
@@ -705,7 +707,14 @@ impl LastSync {
         Self {
             state,
             place: Arc::new(place),
+            files: Arc::default(),
         }
+    }
+
+    /// Whether it had the file at `path`.
+    pub(super) fn knows(&self, path: &Path) -> bool {
+        let files = self.files.get_or_init(|| last_synced_files(&self.state));
+        (files.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
     }
 
     /// What the place file holds of `service` itself, where it was saved
@@ -899,10 +908,30 @@ pub(super) fn remember_sent(
 ) -> Result<()> {
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
-    let settled = (settled.iter())
+    let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
         .collect::<Result<_>>()?;
-    files.advance(paths, unsent, digests, settled).map(drop)
+    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+    let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
+    if (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
+        let root = Path::new(&context.root);
+        let mut moved = BTreeMap::new();
+        for (path, entry) in &project.entries {
+            if let SnapshotEntry::File(now) = entry
+                && is_store_path(path)
+                && !left(path)
+                && let Some(was) = files.kept(path)
+                && let now = settled.get(path).unwrap_or(now)
+                && !same_structure_frame(&was, now)
+            {
+                let versions = [&was[..], now].map(SettingsBytecode::decode_structure);
+                let [was, now] = versions;
+                moved.insert(root.join(path), [was?, now?]);
+            }
+        }
+        super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
+    }
+    files.advance(paths, unsent, digests, both).map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
