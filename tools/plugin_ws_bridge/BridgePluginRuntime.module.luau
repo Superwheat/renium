@@ -282,7 +282,7 @@ function BridgePluginRuntime.start(context)
 	local sessionLock
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
-	local RbxDomDatabase = requireModule(rootScript:FindFirstChild("RbxDom"), "database")
+	local RbxDomDatabase = RbxDomModule.database
 	local reportLiveSyncMoved
 	sessionLock = SessionLockModule.create(
 		Config.bridgeRuntimeId,
@@ -5119,6 +5119,7 @@ function BridgePluginRuntime.start(context)
 		-- Profiling is synchronous and independent of place mutations. Keep its
 		-- ownership/replay fences, but allow captures during a yielding commit.
 		performance = true,
+		cameraCapture = true,
 		cancelEditorBinaryImport = true,
 		cancelEditorReconcile = true,
 		awaitEditorBinaryExport = true,
@@ -5221,6 +5222,7 @@ function BridgePluginRuntime.start(context)
 			end
 			return not not Config.bridgeExclusiveMethods[method]
 				and not (method == "startStopPlay" and (next(params) == nil or Config.bridgeRole ~= "edit"))
+				and not (method == "cameraCapture" and params.action == "restore")
 		end,
 		isSessionOwnedMethod = function(method)
 			return not not Config.bridgeSessionOwnedMethods[method]

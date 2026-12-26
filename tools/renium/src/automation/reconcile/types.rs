@@ -2500,6 +2500,8 @@ pub(crate) struct SnapshotSides<'a> {
     pub(crate) paired: Option<&'a HashMap<PathBuf, PreparedEditorSettingsChange>>,
     /// Studio's stores with the ids of the files' (`with_the_files_ids`).
     pub(crate) aligned: Option<&'a ProjectSnapshot>,
+    /// The stores the files lost, which `editor` has as `with_lost_stores`.
+    pub(crate) lost: &'a [PathBuf],
 }
 
 impl PairRecord {

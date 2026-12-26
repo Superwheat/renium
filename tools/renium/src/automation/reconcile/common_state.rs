@@ -6,25 +6,36 @@ use super::history::{
     Held, KeptPieces, OwnOfStore, Sides, SyncHistory, committed_entries, entry_id, held,
 };
 use super::lost_files::LostFiles;
+use super::lost_stores::stands_for_script;
+use super::open_place::OPENED_ID;
 use super::replacement::rows_as_whole;
-use super::unlike_rows::{instances_apart, instances_at, store_changed};
+use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
-use crate::bytecode::references::{PlacedStores, follow_edited_references, materialize_referrers};
+use crate::bytecode::references::{
+    PlacedStores, follow_edited_references, materialize_referrers, set_reference_target,
+};
+use crate::bytecode::store_index::StoreIndex;
 use crate::editor::diff::editor_target_indices;
+use crate::editor::document::restore_script;
 use crate::editor::paths::selected_editor_source_paths;
 use crate::editor::types::{
     EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
 };
 use crate::project::storage;
+use crate::project::structural::{
+    MovedReference, moved_references_between_documents, rewrite_moved_references,
+};
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{
     decode_rows_with_structure, is_block_store, same_structure_frame,
 };
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
-use crate::settings::bytecode::{for_each_reference, holds_any_string_set, reference_leads_out_of};
+use crate::settings::bytecode::{
+    for_each_reference, holds_any_string_set, reference_leads_out_of, visit_reference_objects_mut,
+};
 use crate::settings::equivalence::{
     capture_may_omit, is_engine_managed_attribute, reconciliation_property_is_unknown_when_absent,
     reconciliation_property_values_equal, reconciliation_values_equal,
@@ -34,6 +45,7 @@ use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
 use crate::system::files::{path_key, read_file_if_present, sha256_hex};
 use ahash::AHashSet;
+use std::collections::VecDeque;
 use std::collections::btree_map::Entry;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
@@ -1185,6 +1197,86 @@ pub(super) fn refer_to_moved(
         }
     }
     Ok(())
+}
+
+/// The places in Studio, once it took a merge, of the instances that the files
+/// moved.
+#[derive(Default)]
+pub(super) struct PlacesTaken {
+    moved: HashMap<String, MovedReference>,
+    services: HashSet<String>,
+}
+
+impl PlacesTaken {
+    pub(super) fn of(
+        root: &Path,
+        [studio, merged]: [&ProjectSnapshot; 2],
+        changes: &MergeChanges,
+    ) -> Result<Self> {
+        if !changes.editor.iter().any(|path| is_store_path(path)) {
+            return Ok(Self::default());
+        }
+        let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+        let (mut placed, mut services) = (None, HashSet::new());
+        for path in changes.studio.iter().filter(|path| is_store_path(path)) {
+            let sides = [studio, merged].map(|side| side.entries.get(path));
+            let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = sides
+            else {
+                continue;
+            };
+            if same_structure_frame(was, is) {
+                continue;
+            }
+            let file = root.join(path);
+            let key = storage::store_key(&file).context("A store has no service name")?;
+            let was = match changes.aligned_studio.get(path) {
+                Some(aligned) => aligned.bare(),
+                None => SettingsBytecode::decode_structure(was)?,
+            };
+            before.insert(key.clone(), was);
+            after.insert(key, SettingsBytecode::decode_structure(is)?);
+            services.extend(storage::store_service_name(&file));
+            placed.get_or_insert_with(|| PlacedStores::beside(&file));
+        }
+        let moved =
+            moved_references_between_documents(&before, &after, &placed.unwrap_or_default());
+        Ok(Self { moved, services })
+    }
+
+    /// Has the stores of `project` at `paths` name those instances so.
+    pub(super) fn name_in(
+        &self,
+        project: &mut ProjectSnapshot,
+        paths: &HashSet<PathBuf>,
+    ) -> Result<()> {
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        let any = self.services.iter().map(|service| vec![service.clone()]);
+        let any = any.collect::<Vec<_>>();
+        for path in paths.iter().filter(|path| is_store_path(path)) {
+            let Some(SnapshotEntry::File(store)) = project.entries.get_mut(path) else {
+                continue;
+            };
+            if !holds_any_string_set(store, &any) {
+                continue;
+            }
+            let (mut document, mut stored) = decode_for_property_edit(store)?;
+            materialize_referrers(&mut document, &mut stored, &self.services)?;
+            let mut renamed = false;
+            for instance in &mut document.instances {
+                renamed |= rewrite_moved_references(&mut instance.properties, &self.moved);
+                renamed |= rewrite_moved_references(&mut instance.attributes, &self.moved);
+            }
+            if renamed {
+                *store = stored.encode(&document)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A store that a push sent parts of, as the files have it without those.
@@ -2617,12 +2709,210 @@ pub(crate) struct PulledEdits {
     pub(crate) own: Vec<PathBuf>,
     /// The files both sides changed in one place, which kept their own there.
     pub(crate) conflicts: Vec<PathBuf>,
+    /// The instances that `with_what_may_have_moved` put back.
+    pub(crate) back: Vec<String>,
+}
+
+/// A `store` read from a place file with the ids that `other` has for the
+/// instances `as_opened` had to name, where it has any.
+pub(super) fn with_ids_since(store: &[u8], other: &[u8]) -> Result<Option<Vec<u8>>> {
+    let named = |row: &&SettingsBytecodeInstance| row.settings_id.starts_with(OPENED_ID);
+    let store = Store::of(store.to_vec());
+    let rows = store.rows()?;
+    if !rows.document.instances.iter().any(|row| named(&row)) {
+        return Ok(None);
+    }
+    let other = Store::of(other.to_vec());
+    let others = other.rows()?;
+    let mut left = HashMap::<_, VecDeque<_>>::new();
+    for row in &others.document.instances {
+        if !rows.at.contains_key(&row.settings_id) {
+            let place = (others.names(&row.settings_id), &row.class_name);
+            left.entry(place).or_default().push_back(&row.settings_id);
+        }
+    }
+    let ids = rows.document.instances.iter().map(|row| {
+        let id = Some(row).filter(named).and_then(|row| {
+            let place = (rows.names(&row.settings_id), &row.class_name);
+            left.get_mut(&place)?.pop_front()
+        });
+        id.unwrap_or(&row.settings_id).clone()
+    });
+    let ids = ids.collect::<Vec<_>>();
+    let same = (rows.document.instances.iter().map(|row| &row.settings_id)).eq(&ids);
+    (!same).then(|| with_ids(&store.bytes, &ids)).transpose()
+}
+
+/// What `with_what_may_have_moved` put back.
+#[derive(Default)]
+pub(super) struct BackInFiles {
+    /// The stores and the ids of what is on top.
+    tops: Vec<(PathBuf, String)>,
+    /// The files it changed.
+    pub(super) paths: HashSet<PathBuf>,
+}
+
+/// Puts back into the stores of `files` what those `of` the `last` sync had and
+/// none has now: nothing tells whether it was deleted or moved into one that
+/// is `lost`. The scripts of a lost one have their text back too, and are
+/// scripts again where another store has a folder in the place of one.
+pub(super) fn with_what_may_have_moved(
+    files: &mut ProjectSnapshot,
+    last: &ProjectSnapshot,
+    lost: &[PathBuf],
+    of: &dyn Fn(&PathBuf) -> bool,
+) -> Result<BackInFiles> {
+    let mut back = BackInFiles::default();
+    if lost.is_empty() {
+        return Ok(back);
+    }
+    let [mut now, was] = [&*files, last].map(|side| {
+        let stores = side.entries.iter().filter(|(path, _)| is_store_path(path));
+        let stores = stores.filter_map(|(path, entry)| match entry {
+            SnapshotEntry::File(bytes) => Some((path.clone(), Store::of(bytes.clone()))),
+            _ => None,
+        });
+        stores.collect::<BTreeMap<_, _>>()
+    });
+    let mut stands = HashMap::new();
+    for (path, store) in &now {
+        let ids = store.rows()?.at.keys();
+        stands.extend(ids.map(|id| (id.clone(), path.clone())));
+    }
+    let mut all = BTreeMap::<_, AHashSet<_>>::new();
+    for (_, store) in was.iter().filter(|(path, _)| of(path)) {
+        let rows = store.rows()?;
+        let gone = rows.at.keys().filter(|id| !stands.contains_key(*id));
+        let gone = gone.cloned().collect::<AHashSet<_>>();
+        let mut under = BTreeMap::<_, Vec<_>>::new();
+        for instance in store.values_of(&gone)?.into_values() {
+            let above = |id: &&String| rows.parent(id);
+            let mut above = std::iter::successors(rows.parent(&instance.settings_id), above);
+            let depth = above.clone().count();
+            let place = above.find_map(|id| stands.get(id));
+            if let Some(path) = place {
+                let order = (depth, rows.at[&instance.settings_id]);
+                under
+                    .entry(path.clone())
+                    .or_default()
+                    .push((order, instance));
+            }
+        }
+        for (path, mut instances) in under {
+            instances.sort_unstable_by_key(|(order, _)| *order);
+            let store = now[&path].changed(&[], |held| {
+                for (_, instance) in instances {
+                    let id = instance.settings_id.clone();
+                    let parent = rows.parent(&id).context("A service is in each store")?;
+                    if !gone.contains(parent) {
+                        back.tops.push((path.clone(), id.clone()));
+                    }
+                    all.entry(path.clone()).or_default().insert(id);
+                    held.add(instance, parent);
+                }
+                Ok(())
+            })?;
+            let entry = SnapshotEntry::File(store.bytes.clone());
+            files.entries.insert(path.clone(), entry);
+            now.insert(path, store);
+        }
+    }
+    for store in lost.iter().filter_map(|path| was.get(path)) {
+        let mut folders = BTreeMap::<_, AHashSet<_>>::new();
+        for script in &store.rows()?.document.instances {
+            let id = &script.settings_id;
+            let Some(path) = stands.get(id) else {
+                continue;
+            };
+            let folder = now[path].rows()?.get(id);
+            if folder.is_some_and(|folder| stands_for_script(folder, script)) {
+                (folders.entry(path.clone()).or_default()).insert(id.clone());
+            }
+        }
+        for (path, ids) in folders {
+            let scripts = store.values_of(&ids)?;
+            let rows = now[&path].rows()?.at_ids(&ids);
+            let store = now[&path].changed(&rows, |held| {
+                for (id, script) in &scripts {
+                    let row = held.at[id];
+                    restore_script(&mut held.document_mut().instances[row], script);
+                }
+                Ok(())
+            })?;
+            let entry = SnapshotEntry::File(store.bytes.clone());
+            files.entries.insert(path.clone(), entry);
+            now.insert(path.clone(), store);
+            (back.tops).extend(ids.iter().map(|id| (path.clone(), id.clone())));
+            all.entry(path).or_default().extend(ids);
+        }
+    }
+    let mut places = HashMap::new();
+    for (path, ids) in &all {
+        let rows = now[path].rows()?;
+        let mut above = storage::store_target(path).unwrap_or_default();
+        above.pop();
+        let mut index = StoreIndex::new(&rows.document);
+        for id in ids {
+            let row = rows.at[id];
+            let mut place = index.path(&rows.document, row);
+            place.put_below(&above);
+            places.insert(id.as_str(), (path, row, place));
+        }
+    }
+    // The files name them where they had moved to.
+    let edited = |path: &PathBuf, store: &Store| {
+        !lost.contains(path) && was.get(path).is_none_or(|was| was.bytes != store.bytes)
+    };
+    let edited = now.iter().filter(|(path, store)| edited(path, store));
+    for (path, _) in edited.filter(|_| !places.is_empty()) {
+        let mut document = settings_document(files.entries.get(path))?;
+        let mut named = false;
+        for instance in &mut document.instances {
+            for record in [&mut instance.properties, &mut instance.attributes] {
+                visit_reference_objects_mut(record, |reference| {
+                    let id = reference.get("settingsId").and_then(Value::as_str);
+                    let place = id.and_then(|id| places.get_key_value(id));
+                    let Some((id, (at, row, place))) = place else {
+                        return;
+                    };
+                    named = true;
+                    set_reference_target(reference, id, place);
+                    if *at == path {
+                        reference.retain(|key, _| key == "_type");
+                        reference.insert("instanceIndex".into(), json!(row + 1));
+                    }
+                });
+            }
+        }
+        if named {
+            let store = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+            files.entries.insert(path.clone(), store);
+            back.paths.insert(path.clone());
+        }
+    }
+    back.paths.extend(all.keys().cloned());
+    let mut texts = HashMap::new();
+    for store in lost.iter().filter(|_| !all.is_empty()) {
+        texts.extend(script_paths_by_settings_id(&last.entries, store)?);
+    }
+    for (path, ids) in &all {
+        for (id, script) in script_paths_by_settings_id(&files.entries, path)? {
+            let forms = [Some(script.clone()), other_file_form(&script)];
+            let stands = (forms.iter().flatten()).any(|form| files.entries.contains_key(form));
+            let text = texts.get(&id).filter(|_| ids.contains(&id) && !stands);
+            if let Some(text) = text.and_then(|was| last.entries.get(was)) {
+                files.entries.insert(script.clone(), text.clone());
+                back.paths.insert(script);
+            }
+        }
+    }
+    Ok(back)
 }
 
 /// Merges what the `project` files and Studio changed since the last sync
 /// under `scope`. `apart` has the stores of either whose same-named siblings
-/// Studio may have in another order. `None` where neither side can be kept
-/// without the other.
+/// Studio may have in another order. What is `lost` says nothing. `None` where
+/// neither side can be kept without the other.
 pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
@@ -2642,10 +2932,34 @@ pub(crate) fn pulled_edits(
     let none = &LeftAlone::default();
     let (mut baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
-    (baseline.entries).retain(|path, held| !lost(path) || !is_lost_text(held));
+    let mut unknown = (baseline.entries)
+        .extract_if(.., |path, held| lost(path) && is_lost_text(held))
+        .collect::<BTreeMap<_, _>>();
+    let any_lost = baseline.entries.keys().any(|path| lost(path));
+    for (path, held) in baseline.entries.iter_mut().filter(|_| any_lost) {
+        if is_store_path(path)
+            && project.entries.get(path) != Some(held)
+            && let (SnapshotEntry::File(store), Some(SnapshotEntry::File(studio))) =
+                (&*held, studio.entries.get(path))
+            && let Some(store) = with_ids_since(store, studio)?
+        {
+            *held = SnapshotEntry::File(store);
+        }
+    }
+    let mut stores = Vec::new();
     for (path, held) in baseline.entries.iter().filter(|(path, _)| lost(path)) {
         differences.insert(path.clone());
         project.entries.insert(path.clone(), held.clone());
+        stores.extend(is_store_path(path).then(|| path.clone()));
+    }
+    let went = super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
+    (baseline.entries).extend(went.iter().filter_map(|path| unknown.remove_entry(path)));
+    let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
+    differences.extend(put_back.paths);
+    for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {
+        let text = project.entries.remove(&from);
+        (project.entries).extend(text.map(|text| (to.clone(), text)));
+        differences.extend([from, to]);
     }
     let [files, there] = apart;
     if !there.entries.is_empty() {
@@ -2660,6 +2974,7 @@ pub(crate) fn pulled_edits(
         studio,
         paired: None,
         aligned: None,
+        lost: &[],
     };
     let (mut files, open, changes) = merge_snapshot_sides(
         &sides,
@@ -2702,11 +3017,20 @@ pub(crate) fn pulled_edits(
     let own = (changes.studio.into_iter())
         .filter(|path| !matches!(files.entries.get(path), Some(SnapshotEntry::Directory)))
         .collect();
+    let mut back = Vec::new();
+    for (path, id) in put_back.tops {
+        if let Some(SnapshotEntry::File(store)) = files.entries.get(&path) {
+            let store = Store::of(store.clone());
+            let rows = store.rows()?;
+            back.extend((rows.at.contains_key(&id)).then(|| rows.names(&id).join("/")));
+        }
+    }
     Ok(Some(PulledEdits {
         files,
         settled,
         own,
         conflicts: conflicts.into_iter().collect(),
+        back,
     }))
 }
 

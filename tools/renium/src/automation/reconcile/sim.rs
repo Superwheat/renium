@@ -13,6 +13,7 @@
 use super::structure_pull::{CapturedRows, PushedStore, StructurePull, StructureRoot};
 use super::*;
 use crate::settings::bytecode::blocks::UnlikeValues;
+use crate::settings::bytecode::visit_reference_objects_mut;
 use crate::tests::support::{SimRng as Rng, run_seeds, settings_instance};
 
 mod syncs;
@@ -3866,14 +3867,40 @@ pub(super) fn unique_id(id: &str) -> Value {
 }
 
 /// `snapshot` without the UniqueIds in its stores: Studio gives one to what
-/// the files made, and the next pull adds it there.
-fn without_unique_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
+/// the files made, and the next pull adds it there. A reference into another
+/// service whose store does not have its id gets that of the instance at its
+/// path, which is the one it names.
+fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
     let mut snapshot = snapshot.clone();
+    let is_store = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
+        crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_))
+    };
+    let (mut held, mut ids) = (HashMap::new(), HashSet::new());
+    for (_, entry) in snapshot.entries.iter().filter(is_store) {
+        let document = settings_document(Some(entry))?;
+        for (row, instance) in document.instances.iter().enumerate() {
+            let place = super::moves_across::names_to(&document, row);
+            held.entry(place)
+                .or_insert_with(|| instance.settings_id.clone());
+            ids.insert(instance.settings_id.clone());
+        }
+    }
     for (path, entry) in &mut snapshot.entries {
-        if crate::snapshot::export::is_store_path(path) && matches!(entry, SnapshotEntry::File(_)) {
+        if is_store(&(path, &*entry)) {
             let mut document = settings_document(Some(entry))?;
             for instance in &mut document.instances {
                 instance.properties.remove("UniqueId");
+                visit_reference_objects_mut(&mut instance.properties, |reference| {
+                    let id = reference.get("settingsId").and_then(Value::as_str);
+                    let names = reference.get("pathSegments").and_then(Value::as_array);
+                    let names = names.into_iter().flatten().filter_map(Value::as_str);
+                    let place = names.map(str::to_string).collect::<Vec<_>>();
+                    if id.is_some_and(|id| !ids.contains(id))
+                        && let Some(there) = held.get(&place)
+                    {
+                        reference.insert("settingsId".into(), json!(there));
+                    }
+                });
             }
             *entry = SnapshotEntry::File(encode_settings_bytecode(&document)?);
         }
@@ -3888,9 +3915,9 @@ pub(super) fn unsettled(
     studio: &ProjectSnapshot,
 ) -> Result<Option<String>> {
     let file = |entry: Option<&SnapshotEntry>| matches!(entry, Some(SnapshotEntry::File(_)));
-    let files = &without_unique_ids(files)?;
+    let files = &without_idle_ids(files)?;
     // A script that holds nothing may stand in the files as `Name/init.luau`.
-    let mut studio = without_unique_ids(studio)?;
+    let mut studio = without_idle_ids(studio)?;
     for path in files.entries.keys() {
         if let Some(other) = other_file_form(path).filter(|_| !studio.entries.contains_key(path))
             && !files.entries.contains_key(&other)

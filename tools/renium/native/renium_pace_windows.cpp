@@ -103,11 +103,34 @@ Range Section(const char* wanted) {
 Range StudioCode() { return Section(".text"); }
 Range StudioTexts() { return Section(".rdata"); }
 
+#ifdef _M_ARM64
+// Windows on ARM only finds functions that keep a frame pointer by itself.
+void* GoBack(CONTEXT& at) {
+    DWORD64 image = 0, frame = 0;
+    void* handler = nullptr;
+    if (const auto function = RtlLookupFunctionEntry(at.Pc, &image, nullptr))
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, at.Pc, function, &at, &handler, &frame, nullptr);
+    else
+        at.Pc = at.Lr;
+    return reinterpret_cast<void*>(at.Pc);
+}
+
+__declspec(noinline) std::int64_t WallAhead(DWORD callers) {
+    if (!AsksForCaller()) return 0;
+    CONTEXT at;
+    RtlCaptureContext(&at);
+    GoBack(at);
+    Caller caller{};
+    for (DWORD frame = 0; frame < callers; ++frame) caller.frames[frame] = GoBack(at);
+    return WallAhead(caller);
+}
+#else
 __declspec(noinline) std::int64_t WallAhead(DWORD callers) {
     if (!AsksForCaller()) return 0;
     Caller caller{};
     return CaptureStackBackTrace(2, callers, caller.frames, nullptr) == callers ? WallAhead(caller) : 0;
 }
+#endif
 
 std::int64_t FileTicks(std::int64_t ahead) { return ahead * 10'000 / (second / 1000); }
 

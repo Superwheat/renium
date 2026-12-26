@@ -1,3 +1,4 @@
+use super::common_state::PlacesTaken;
 use super::*;
 use crate::automation::live::joined;
 use crate::editor::types::EditedValues;
@@ -1990,6 +1991,7 @@ impl Coordinator {
             root,
             (composed, link_enforcement.is_some()),
         )?;
+        let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -2106,6 +2108,7 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
+            places.name_in(&mut merged, &changes.editor)?;
             apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
