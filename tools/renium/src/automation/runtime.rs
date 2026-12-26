@@ -1499,8 +1499,8 @@ fn close_studio_by_pid(
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
-            state.clear_studio_launch(affected_context);
         }
+        state.clear_studio_launch(studio.pid);
         let end = crate::app::profile::span("close Studio: end its process");
         crate::studio::automation::end_studio(studio.pid)?;
         drop(end);
@@ -1578,7 +1578,7 @@ fn close_studio(
         pid: None,
     };
     state.remember_studio(context, open);
-    state.clear_studio_launch(context);
+    state.clear_studio_launch(pid);
     let end = crate::app::profile::span("close Studio: end its process");
     crate::studio::automation::end_studio(pid)?;
     drop(end);
@@ -2739,12 +2739,17 @@ fn push_operation(
             push_project_delta(context, bridge, services, args, None)
         } else {
             let mut merged = args.clone();
+            let has_entry = args.sent_edit.is_some();
+            let is_compared = |error: &anyhow::Error| {
+                error.is::<StudioChangedScripts>()
+                    || error.is::<NamesakesNotPlaced>()
+                    || !has_entry && error.is::<EditedAreMissing>()
+            };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
-                Err(error)
-                    if error.is::<StudioChangedScripts>() || error.is::<NamesakesNotPlaced>() =>
-                {
+                Err(error) if is_compared(&error) => {
                     let services = automation::reconcile::services_named(context, &merged)?;
                     (merged.only_named, read_back) = (true, true);
+                    merged.edited_values.clear();
                     push_project_delta(context, bridge, &services, merged, None)
                 }
                 sent => sent,
@@ -3251,7 +3256,10 @@ fn push_lost_work(
     let left = find()?;
     Ok(match left.paths.is_empty() {
         true => json!({ "ok": true, "note": sent["note"] }),
-        false => json!({ "ok": false, "note": left.told() }),
+        false => {
+            state.first_told_lost(context);
+            json!({ "ok": false, "note": left.told() })
+        }
     })
 }
 
@@ -4609,7 +4617,7 @@ fn restore_studio_for_request(
     {
         let lost =
             automation::reconcile::lost_work(&context, bridge).map_err(automation_failure)?;
-        if !lost.paths.is_empty() {
+        if !lost.paths.is_empty() && state.first_told_lost(&context) {
             crate::daemon::emit_request_notice(&lost.told());
         }
     }
@@ -6999,6 +7007,15 @@ mod tests {
             let state = automation::State::default();
             let (context, answer) = ro((&state, &fixture()), &root, (pin, true), given);
             assert_eq!(answer["studio"], opened, "{given:?} {:?}", open.target);
+            if opened == "headless" {
+                let noted = automation::last_studio(&root, &open.target);
+                assert_eq!(noted, Kind::Headless);
+            }
+            let launched = serde_json::from_value(answer["target"].clone()).unwrap();
+            let opens = || state.recent_studio_launch(&context, &launched);
+            assert!(opens().is_some());
+            state.clear_studio_launch(std::process::id());
+            assert!(opens().is_none(), "it was closed");
             let unsaved = automation::OpenStudio {
                 target: serde_json::from_value(json!({})).unwrap(),
                 studio: Kind::Usual,

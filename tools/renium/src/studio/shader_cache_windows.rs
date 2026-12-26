@@ -141,5 +141,8 @@ mod tests {
         drop(driver);
         remove_large(&files[0]);
         assert!(!used.exists());
+        drop(file);
+        // The sizes are real on Windows: half a gigabyte with each run.
+        std::fs::remove_dir_all(folder.ancestors().nth(2).unwrap()).unwrap();
     }
 }

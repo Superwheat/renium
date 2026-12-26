@@ -374,14 +374,17 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
                 (service, Arc::new(change.current))
             })
             .collect();
-        let sent =
-            crate::editor::sync::collect_prepared_editor_changes(&args, documents, HashSet::new())
-                .map_err(|error| format!("collect: {error:#}"))
-                .and_then(|mut changes| {
-                    amend_reconciled_changes(&mut changes, plan)
-                        .map_err(|error| format!("amend: {error:#}"))?;
-                    request_text(&changes)
-                });
+        let prepared = PreparedEditorDocuments {
+            documents,
+            ..Default::default()
+        };
+        let sent = crate::editor::sync::collect_prepared_editor_changes(&args, prepared)
+            .map_err(|error| format!("collect: {error:#}"))
+            .and_then(|mut changes| {
+                amend_reconciled_changes(&mut changes, plan)
+                    .map_err(|error| format!("amend: {error:#}"))?;
+                request_text(&changes)
+            });
         said.push(sent.unwrap_or_else(|error| format!("not sent: {error}")));
         said
     };

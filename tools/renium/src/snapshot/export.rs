@@ -1707,6 +1707,17 @@ impl ExportProjectStage {
             {
                 files.keep(path, bytes, None)?;
             }
+            // A store without work of its own says what Studio does, and the
+            // next pull takes how Studio says it.
+            if let Some(SnapshotEntry::File(bytes)) = merged.get(path)
+                && is_store_path(path)
+                && studio.entries.contains_key(path)
+                && !pulled.own.contains(path)
+                && !pulled.conflicts.contains(path)
+            {
+                let digest = files.keep(path, bytes, None)?;
+                pulled.settled.insert(path.clone(), Some(digest));
+            }
         }
         let both = (pulled.settled.iter())
             .filter_map(|(path, digest)| Some((path.clone(), digest.clone()?)));
@@ -3061,6 +3072,7 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
     )?;
     let synced = |state: &Path| LastSync {
         files: Arc::default(),
+        sent: false,
         state: state.into(),
         place: Arc::new({
             let place = place.clone();
@@ -6414,6 +6426,61 @@ mod publication_tests {
                 files = SyncedFiles::read(state.clone())?.unwrap();
             }
         }
+        Ok(())
+    }
+
+    /// Studio gives the instances of a place that was not saved another
+    /// `UniqueId` each time it opens it.
+    #[test]
+    fn a_store_that_only_studio_told_apart_holds_no_local_work() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance};
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let document = |id: u8| {
+            let service = "ReplicatedStorage";
+            let mut part = settings_instance("a", "Part", "Folder", Some(0));
+            let id = format!("695fa8e6058214380b3dbc9a000000{id:02x}");
+            let id = json!({ "_type": "UniqueId", "value": id });
+            part.properties.insert("UniqueId".into(), id);
+            settings_document(vec![settings_instance("r", service, service, None), part])
+        };
+        let mut fixture = Fixture::new();
+        drop(fixture.stage.take());
+        let path = fixture.root.join(&store);
+        fs::create_dir_all(fixture.root.join("instances"))?;
+        document(1).write_file(&path)?;
+        let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+        let scopes = [store.clone(), PathBuf::from(SOURCE)];
+        let mut files = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        }
+        .remember(
+            &scopes,
+            &[],
+            &collect_publish_hashes(&fixture.root, &scopes)?,
+            SettledFiles::new(),
+        )?;
+        document(2).write_file(&path)?;
+        for pull in 1..=2 {
+            let mut stage = ExportProjectStage::create(
+                &fixture.root,
+                Path::new("src"),
+                &["ReplicatedStorage".into()],
+            )?;
+            document(3).write_file(&stage.project_root.join(&store))?;
+            stage.pull_guard = Some(files.guard());
+            let published = stage.publish(&fixture.root, false)?;
+            assert!(published.preserved.is_empty(), "{pull}");
+            files = files.remember(
+                &published.publish_paths,
+                &[],
+                &published.settled,
+                published.both.clone(),
+            )?;
+        }
+        let studio = fixture.root.join("studio.renium");
+        document(3).write_file(&studio)?;
+        assert_eq!(fs::read(&path)?, fs::read(studio)?);
         Ok(())
     }
 

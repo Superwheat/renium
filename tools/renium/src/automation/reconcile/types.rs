@@ -707,6 +707,8 @@ pub(crate) struct LastSync {
     pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     /// Read once somebody asks for it.
     pub(crate) files: Arc<std::sync::OnceLock<Option<SyncedFiles>>>,
+    /// Whether Studio was sent the files since.
+    pub(crate) sent: bool,
 }
 
 impl LastSync {
@@ -717,13 +719,23 @@ impl LastSync {
             state,
             place: Arc::new(place),
             files: Arc::default(),
+            sent: false,
         }
+    }
+
+    fn files(&self) -> Option<&SyncedFiles> {
+        let files = self.files.get_or_init(|| last_synced_files(&self.state));
+        files.as_ref()
     }
 
     /// Whether it had the file at `path`.
     pub(super) fn knows(&self, path: &Path) -> bool {
-        let files = self.files.get_or_init(|| last_synced_files(&self.state));
-        (files.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
+        (self.files()).is_some_and(|files| files.hashes.contains_key(path))
+    }
+
+    /// The store at `path` as Studio still has it but for its own changes.
+    pub(super) fn store_at(&self, path: &Path) -> Option<Vec<u8>> {
+        self.files().filter(|_| !self.sent)?.kept(path)
     }
 
     /// What the place file holds of `service` itself, where it was saved
@@ -2363,6 +2375,8 @@ pub(crate) struct ReconcilePushPlan {
     /// How the same-named siblings stand in Studio after it.
     pub(crate) order: StudiosOrder,
     pub(crate) initial_native_services: HashSet<String>,
+    /// Those of them whose instances Studio has too.
+    pub(crate) replaced_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
     pub(crate) target_settings_ids: Vec<String>,

@@ -3,7 +3,9 @@
 
 use super::replacement::{instances_read, rows_as_whole, rows_read, sparse_document};
 use super::*;
-use crate::project::version_control::{RowsBeside, StoreSide, rows_apart, rows_beside};
+use crate::project::version_control::{
+    RowsBeside, StoreSide, rows_apart, rows_beside, rows_placed_apart,
+};
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
@@ -750,7 +752,7 @@ pub(super) fn with_the_files_ids(
 }
 
 /// The instances of `store`, which holds `instances`, at `rows`.
-pub(super) fn instances_at(
+pub(crate) fn instances_at(
     store: &[u8],
     instances: &[SettingsBytecodeInstance],
     rows: &[usize],
@@ -807,6 +809,39 @@ pub(super) fn rows_changed(
 ) -> Result<Vec<u8>> {
     let structure = SettingsBytecode::held_structure(store)?;
     store_changed(store, &structure, rows, change)
+}
+
+/// `store` with what `synced` holds of each instance that both have, or `None`
+/// where that is what it holds.
+pub(super) fn with_values_of(synced: &[u8], store: &[u8]) -> Result<Option<Vec<u8>>> {
+    if synced == store || ![synced, store].iter().all(|store| is_block_store(store)) {
+        return Ok(None);
+    }
+    if same_structure_frame(synced, store) {
+        return Ok(Some(synced.to_vec()));
+    }
+    let Some(([(_, apart), (held, _)], [in_synced, _])) = rows_placed_apart(store, synced)? else {
+        return Ok(None);
+    };
+    let (rows, theirs): (Vec<_>, Vec<_>) = (apart.into_iter())
+        .filter_map(|row| Some((row, in_synced[row]?)))
+        .unzip();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let held = &held.instances;
+    let theirs = decode_rows_with_structure(synced, held, &theirs)?;
+    let theirs = rows_as_whole(held, theirs, false)?;
+    let store = rows_changed(store, &rows, |document| {
+        for (row, theirs) in rows.iter().zip(theirs) {
+            let row = &mut document.instances[*row];
+            if row.class_name == theirs.class_name {
+                (row.properties, row.attributes) = (theirs.properties, theirs.attributes);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Some(store))
 }
 
 /// The instances of the stores that the two hold another way: while they are

@@ -2685,13 +2685,13 @@ pub(crate) fn closest_property_names<'a>(
     let wanted_lower = wanted.to_ascii_lowercase();
     let distance_limit = (wanted_lower.len() / 2).max(2);
     let prefix_limit = (wanted_lower.len() / 2).max(3);
-    let mut seen = HashSet::new();
-    let mut ranked = Vec::new();
+    let mut spelled = HashMap::<String, &str>::new();
     for name in names {
-        let lower = name.to_ascii_lowercase();
-        if !seen.insert(lower.clone()) {
-            continue;
-        }
+        let kept = spelled.entry(name.to_ascii_lowercase()).or_insert(name);
+        *kept = name.min(kept);
+    }
+    let mut ranked = Vec::new();
+    for (lower, name) in spelled {
         let substring = lower.contains(&wanted_lower)
             || lower.len() >= prefix_limit && wanted_lower.contains(&lower);
         let distance = edit_distance(&wanted_lower, &lower);
@@ -6439,6 +6439,16 @@ mod case_move_tests {
             fs::remove_file(&to).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod closest_name_tests {
+    #[test]
+    fn one_of_two_spellings_is_offered_whatever_their_order() {
+        for names in [["ShopId", "ShopID"], ["ShopID", "ShopId"]] {
+            assert_eq!(super::closest_property_names("ShopIt", names), ["ShopID"]);
+        }
     }
 }
 
