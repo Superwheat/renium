@@ -348,60 +348,23 @@ pub(crate) fn build_editor_source_path_map(
     map
 }
 
-/// Only cache parents visited by source paths. The caller clears a service's
-/// cache when its document structure changes, together with its child index.
-pub(crate) type EditorChildStemCache = HashMap<usize, HashMap<String, (usize, usize)>>;
-
-pub(crate) fn editor_source_index_with_cache(
+pub(crate) fn editor_source_index(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
     source_path: &Path,
-    children_by_parent: &[Vec<usize>],
-    stems: &mut EditorChildStemCache,
+    children: &EditorDocumentIndex,
 ) -> Option<(usize, EditorSourceTarget)> {
     let spec = infer_editor_source_path_spec_in_service(service_dir, service, source_path)?;
-    let root_index = editor_service_root_index(document, service)?;
-    let mut parent_index = root_index;
-    let mut path_segments = vec![document.instances[root_index].name.clone()];
+    let mut index = editor_service_root_index(document, service)?;
+    let mut path_segments = vec![document.instances[index].name.clone()];
     let mut path_ordinals = vec![1];
-
-    for component in &spec.parent_components {
-        let (index, ordinal) = stems
-            .entry(parent_index)
-            .or_insert_with(|| {
-                editor_child_stems(
-                    document,
-                    children_by_parent
-                        .get(parent_index)
-                        .map_or(&[], Vec::as_slice),
-                )
-                .into_iter()
-                .map(|(index, stem, ordinal)| (normalized_child_stem_key(&stem), (index, ordinal)))
-                .collect()
-            })
-            .get(&normalized_child_stem_key(component))
-            .copied()?;
-        parent_index = index;
-        path_segments.push(document.instances[index].name.clone());
-        path_ordinals.push(ordinal);
+    for stem in spec.parent_components.iter().chain([&spec.instance_stem]) {
+        let child = children.child_by_stem(document, index, stem)?;
+        path_segments.push(document.instances[child].name.clone());
+        path_ordinals.push(children.name_ordinal(document, index, child));
+        index = child;
     }
-
-    let (index, ordinal) = stems
-        .entry(parent_index)
-        .or_insert_with(|| {
-            editor_child_stems(
-                document,
-                children_by_parent
-                    .get(parent_index)
-                    .map_or(&[], Vec::as_slice),
-            )
-            .into_iter()
-            .map(|(index, stem, ordinal)| (normalized_child_stem_key(&stem), (index, ordinal)))
-            .collect()
-        })
-        .get(&normalized_child_stem_key(&spec.instance_stem))
-        .copied()?;
     let instance = &document.instances[index];
     if instance.class_name != spec.class_name || !is_lua_source_class(&instance.class_name) {
         return None;
@@ -415,8 +378,6 @@ pub(crate) fn editor_source_index_with_cache(
             return None;
         }
     }
-    path_segments.push(instance.name.clone());
-    path_ordinals.push(ordinal);
     Some((
         index,
         EditorSourceTarget {
