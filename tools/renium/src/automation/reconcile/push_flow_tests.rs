@@ -67,7 +67,7 @@ fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> R
     for composed in [false, true] {
         let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
         let paths = project.entries.keys().cloned().collect();
-        let held = push_flow::stage_sent_paths(&stage, paths, &project, composed)?;
+        let held = push_flow::stage_sent_paths(&stage, (paths, &[]), &project, composed)?;
         let written = |path: &PathBuf| stage.project_root.join(path).is_file();
         assert_eq!([&new, &lua, &store].map(written), [composed, true, true]);
         let held = held.map(|files| files.file_bytes(&stage.project_root.join(&new)).is_some());
@@ -4205,6 +4205,60 @@ fn a_file_that_is_back_where_a_script_moved_from_is_sent() -> Result<()> {
     Ok(())
 }
 
+/// A copy that stands where a script moved from has the text of the last sync,
+/// so nothing tells Live Sync of it. Studio gets it as the text of a new script.
+#[test]
+fn live_sync_sends_a_file_that_a_moved_script_left() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let context = &fixture.context;
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let [store, old, new] = [
+        "instances/ReplicatedStorage.renium",
+        "src/ReplicatedStorage/Old.luau",
+        "src/ReplicatedStorage/New.luau",
+    ]
+    .map(PathBuf::from);
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    (document.instances).push(settings_instance("Main", "Old", "ModuleScript", Some(0)));
+    document.write_file(&root.join(&store))?;
+    crate::system::files::atomic_write_file(&root.join(&old), b"return 1")?;
+    let scopes = ["src".into(), "instances".into()];
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    let coordinator = Coordinator::default();
+    let setup = coordinator.prepare(context, bridge, writing_pair())?;
+    let mut record = load_record(context, &setup.key)?.unwrap();
+    record.baseline = Some(StoredSnapshot::write(root, &setup.key, &synced)?);
+    write_record(context, &setup.key, &record)?;
+
+    document.instances.last_mut().unwrap().name = "New".into();
+    document.write_file(&root.join(&store))?;
+    fs::copy(root.join(&old), root.join(&new))?;
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_, input| {
+            let changes = input.collected()?;
+            let sent = (changes.source_changes.iter())
+                .map(|script| (&*script.path_segments[1], script.source.as_deref()));
+            let text = Some("return 1");
+            assert_eq!(
+                sent.collect::<BTreeMap<_, _>>(),
+                [("New", text), ("Old", text)].into()
+            );
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(false),
+            })
+        }));
+    });
+    coordinator.push_editor_changes(context, &setup.key, bridge, &[store, new], None)?;
+    assert!(MUTATION.with(|slot| slot.borrow_mut().take()).is_none());
+    Ok(())
+}
+
 /// Files that are gone for a moment take their scripts out of the store. One
 /// that is there gives its script back, or Studio would keep that for good, and
 /// one that is not is sent when it comes.
@@ -5422,6 +5476,58 @@ fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
     assert_eq!(deleted.collect::<Vec<_>>(), ["ReplicatedStorage.Kit"]);
     let made = (&plan.target_settings_ids, &plan.changed_paths);
     assert_eq!(made, (&Vec::new(), &vec![kit]));
+    Ok(())
+}
+
+/// A push of a new file that holds a script of a folder that is gone moves that
+/// script. The others of the folder stay in Studio, since nobody named them.
+#[test]
+fn a_push_of_a_moved_script_leaves_the_others_of_its_folder() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let [one, two, new] = ["Kit/One", "Kit/Two", "New"]
+        .map(|name| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")));
+    let mut document = SettingsBytecode::read_file(&root.join(&store))?;
+    document.instances.truncate(1);
+    for (name, class, parent) in [
+        ("Kit", "Folder", 0),
+        ("One", "ModuleScript", 1),
+        ("Two", "ModuleScript", 1),
+    ] {
+        let row = settings_instance(name, name, class, Some(parent));
+        document.instances.push(row);
+    }
+    let held = encode_settings_bytecode(&document)?;
+    crate::system::files::atomic_write_file(&root.join(&store), &held)?;
+    fs::remove_dir_all(root.join("src/ReplicatedStorage"))?;
+    crate::system::files::atomic_write_file(&root.join(&one), b"return 1")?;
+    crate::system::files::atomic_write_file(&root.join(&two), b"return 2")?;
+    let studio = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &studio)?;
+    replace_capture(studio);
+    fs::rename(root.join(&one), root.join(&new))?;
+    fs::remove_dir_all(root.join("src/ReplicatedStorage/Kit"))?;
+
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    args.changed_paths = vec![root.join(&new)];
+    super::moved_files::follow_before_push(context, bridge, &mut args)?;
+    let services = selected_push_delta_services(context, &args)?;
+    let services = services.context("the script did not move")?;
+    let sent = committed_push_to(&fixture, &["ReplicatedStorage"]);
+    push_project_delta(context, bridge, &services, args, None)?;
+    let plan = sent().context("nothing was sent")?;
+    let gone = (plan.instance_deletes.iter()).flat_map(|change| &change.instances);
+    let gone = gone.map(|instance| instance.path_segments.join("."));
+    assert_eq!(gone.collect::<Vec<_>>(), Vec::<String>::new());
+    let last = synced_files(context, bridge)?;
+    let known = [&one, &two, &new].map(|path| last.hashes.contains_key(path));
+    assert_eq!(known, [false, true, true]);
     Ok(())
 }
 

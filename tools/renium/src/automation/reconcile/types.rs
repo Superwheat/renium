@@ -2423,6 +2423,8 @@ pub(crate) struct ReconcilePushPlan {
     /// Those of them whose instances Studio has too.
     pub(crate) replaced_services: HashSet<String>,
     pub(crate) changed_paths: Vec<PathBuf>,
+    /// Files of scripts that it makes or moves, which neither side was read for.
+    pub(crate) unread: Vec<PathBuf>,
     /// As `Service/ID`: the stores number their instances alike.
     pub(crate) target_settings_ids: Vec<String>,
     pub(crate) recreated_settings_ids: HashSet<String>,
