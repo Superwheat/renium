@@ -490,46 +490,83 @@ pub(crate) fn installed_patch_for_executable(path: &Path) -> Option<StudioPatchE
     read_installed_patch_in(&root, &version)
 }
 
-#[cfg(windows)]
+/// Studio warns of low resources, and with one more window refuses to open,
+/// once the open ones reach a count it derives from the machine's memory. A
+/// test with several clients beside other open places gets there. Both notes
+/// depend on these two flags alone.
 pub(crate) const INSTANCE_LIMIT_FLAGS: [(&str, &str); 2] = [
     ("FIntStudioMaxInstanceCount", "100000"),
     ("FIntStudioPerInstanceMemoryMB", "1"),
 ];
 
-/// Studio 0.750 refuses a new window once the open ones pass a count it
-/// derives from the machine's memory, which a test with several clients
-/// beside other open places reaches. Studio reads local flag values from
-/// this file beside its executable; a value the user set there stays.
-#[cfg(windows)]
+/// Where Studio reads local flags: in the user's Roblox folder, and only
+/// without that file beside its program.
+pub(crate) const FLAG_FILE: &str = "ClientSettings/ClientAppSettings.json";
+
+type Flags = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn leaves_instance_limit() -> bool {
+    cfg!(test) || env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1")
+}
+
+/// Lifts that limit for every Studio that starts from now on.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn lift_instance_limit(executable: &Path) {
-    if env::var_os("RENIUM_NO_STUDIO_PATCHES").is_some_and(|v| v == "1") {
-        return;
+    if !leaves_instance_limit()
+        && let Some(settings) = crate::app::setup::studio_settings_file()
+    {
+        raise_limit_flags(
+            &settings.with_file_name(FLAG_FILE),
+            &executable.with_file_name(FLAG_FILE),
+            cfg!(target_os = "macos"),
+        );
     }
-    let Some(directory) = executable.parent() else {
+}
+
+/// A shared file hides the one beside a program, where users and Renium Studio
+/// keep flags of their own. So Renium makes one only where a file beside the
+/// program would break its signature (`sealed`), and gives way to such flags.
+#[cfg(any(not(target_os = "linux"), test))]
+fn raise_limit_flags(shared: &Path, beside: &Path, sealed: bool) {
+    let is_ours = |(name, value): (&String, &serde_json::Value)| {
+        INSTANCE_LIMIT_FLAGS.contains(&(name.as_str(), value.as_str().unwrap_or_default()))
+    };
+    let (Ok(own), Ok(older)) = (flags_in(shared), flags_in(beside)) else {
         return;
     };
-    let file = directory.join("ClientSettings/ClientAppSettings.json");
-    let mut flags = match fs::read(&file) {
-        Ok(bytes) => {
-            match serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
-                Ok(flags) => flags,
-                Err(_) => return,
-            }
+    match (own, older) {
+        (Some(own), older) if older.is_none() || !own.iter().all(is_ours) => {
+            add_limit_flags(shared, own);
         }
-        Err(_) => Default::default(),
-    };
+        (own, Some(older)) => {
+            if own.is_some() {
+                let _ = fs::remove_file(shared);
+            }
+            add_limit_flags(beside, older);
+        }
+        _ => add_limit_flags(if sealed { shared } else { beside }, Flags::new()),
+    }
+}
+
+/// The flags in `file`, which may be missing.
+pub(crate) fn flags_in(file: &Path) -> Result<Option<Flags>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Values the user set stay.
+pub(crate) fn add_limit_flags(file: &Path, mut flags: Flags) {
     let known = flags.len();
-    for (name, value) in [
-        ("FIntStudioMaxInstanceCount", "100000"),
-        ("FIntStudioPerInstanceMemoryMB", "1"),
-    ] {
+    for (name, value) in INSTANCE_LIMIT_FLAGS {
         flags.entry(name).or_insert_with(|| json!(value));
     }
     if flags.len() != known
         && let Ok(bytes) = serde_json::to_vec_pretty(&flags)
-        && fs::create_dir_all(file.parent().unwrap_or(directory)).is_ok()
     {
-        let _ = atomic_write_file(&file, &bytes);
+        let _ = atomic_write_file(file, &bytes);
     }
 }
 
@@ -812,31 +849,54 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    #[cfg(windows)]
     #[test]
-    fn instance_limit_flags_keep_what_the_user_set() {
+    fn the_raised_limit_is_where_studio_reads_it_and_hides_no_other_flag() {
         let root = crate::tests::support::temp_dir("instance-limit");
-        let file = root.join("ClientSettings/ClientAppSettings.json");
-        let flags =
-            || -> serde_json::Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
-        assert_eq!(
-            flags(),
-            json!({"FIntStudioMaxInstanceCount": "100000", "FIntStudioPerInstanceMemoryMB": "1"})
-        );
-        fs::write(
-            &file,
-            r#"{"FIntStudioMaxInstanceCount":"4","FFlagOther":"True"}"#,
-        )
-        .unwrap();
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
-        assert_eq!(
-            flags(),
-            json!({"FIntStudioMaxInstanceCount": "4", "FFlagOther": "True", "FIntStudioPerInstanceMemoryMB": "1"})
-        );
-        fs::write(&file, "{ not json").unwrap();
-        lift_instance_limit(&root.join("RobloxStudioBeta.exe"));
-        assert_eq!(fs::read(&file).unwrap(), b"{ not json");
+        let [shared, beside] = ["user", "program"].map(|folder| root.join(folder).join(FLAG_FILE));
+        let raised =
+            r#"{"FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1"}"#;
+        let other = r#"{"FFlagOther":"True"}"#;
+        let with_other = r#"{"FFlagOther":"True","FIntStudioMaxInstanceCount":"100000","FIntStudioPerInstanceMemoryMB":"1"}"#;
+        let own = r#"{"FIntStudioMaxInstanceCount":"4"}"#;
+        let with_own = r#"{"FIntStudioMaxInstanceCount":"4","FIntStudioPerInstanceMemoryMB":"1"}"#;
+        let broken = "{ not json";
+        for (sealed, before, after) in [
+            (false, [None, None], [None, Some(raised)]),
+            (true, [None, None], [Some(raised), None]),
+            (false, [None, Some(other)], [None, Some(with_other)]),
+            (true, [Some(raised), None], [Some(raised), None]),
+            (true, [Some(raised), Some(other)], [None, Some(with_other)]),
+            (
+                false,
+                [Some(other), Some(other)],
+                [Some(with_other), Some(other)],
+            ),
+            (
+                true,
+                [Some(own), Some(other)],
+                [Some(with_own), Some(other)],
+            ),
+            (true, [Some(broken), None], [Some(broken), None]),
+            (false, [None, Some(broken)], [None, Some(broken)]),
+        ] {
+            let files = [&shared, &beside];
+            for (file, text) in files.into_iter().zip(before) {
+                let _ = fs::remove_file(file);
+                if let Some(text) = text {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, text).unwrap();
+                }
+            }
+            raise_limit_flags(&shared, &beside, sealed);
+            let value = |text: String| {
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(json!(text))
+            };
+            assert_eq!(
+                files.map(|file| fs::read_to_string(file).ok().map(value)),
+                after.map(|text| text.map(|text| value(text.to_owned()))),
+                "{sealed} {before:?}"
+            );
+        }
         let _ = fs::remove_dir_all(root);
     }
 

@@ -85,6 +85,7 @@ pub(super) fn probe_operation(
             launch_guard(pid, LaunchGuard::SignIn)?;
             Ok(json!({"contract":"process-local cookie store methods and Studio's lock files"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(&process_executable_path(pid)?),
         _ => Err(unsupported(operation).into()),
     }
 }
@@ -104,6 +105,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             sign_in_names(path)?;
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
+        NativeOperation::InstanceLimit => instance_limit(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -128,6 +130,11 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         }
         _ => Err(unsupported(operation).into()),
     }
+}
+
+fn instance_limit(path: &Path) -> Result<serde_json::Value> {
+    let build = lookup::Build::of(path)?;
+    super::probes::instance_limit(|name| !build.image.strings(name).is_empty())
 }
 
 fn sign_in_names(path: &Path) -> Result<()> {

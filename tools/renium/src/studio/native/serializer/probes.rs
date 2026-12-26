@@ -143,6 +143,18 @@ impl NativeOperation {
     }
 }
 
+/// Studio's own flags that Renium raises before it starts another window.
+pub(super) fn instance_limit(names: impl Fn(&str) -> bool) -> Result<Value> {
+    let flags = crate::studio::native::patches::INSTANCE_LIMIT_FLAGS.map(|(name, _)| name);
+    for flag in flags {
+        anyhow::ensure!(
+            names(flag.trim_start_matches("FInt")),
+            "This Studio build no longer has the flag {flag}"
+        );
+    }
+    Ok(json!({"flags": flags, "contract": "Studio's local flag file; no engine offsets"}))
+}
+
 /// Why an operation has no verdict about this Studio build.
 #[derive(Debug)]
 pub(crate) enum Unjudged {
