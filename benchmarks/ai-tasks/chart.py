@@ -41,7 +41,7 @@ def page(title, head, key, show, top, unit, kpis):
     boxes = "".join(f'<div class="kpi"><div class="kpi-num">{a}</div><div class="kpi-lbl">{b}</div><div class="kpi-sub">{c}</div></div>' for a, b, c in kpis)
     return f"""<!doctype html><html><head><meta charset="utf-8">{style}</head><body>
 <div class="card" id="chart">
-<div class="hdr"><div><div class="title">{title}</div><div class="sub">8 prompts, {each[0] if len(each) == 1 else f"{each[0]} to {each[-1]}"} runs each per tool &middot; Claude Opus 5.6 &middot; finished games checked in Play</div></div>
+<div class="hdr"><div><div class="title">{title}</div><div class="sub">8 prompts, {each[0] if len(each) == 1 else f"{each[0]} to {each[-1]}"} runs each per tool &middot; Claude Opus 5.6, high effort &middot; finished games checked in Play</div></div>
 <div class="legend"><span class="lg-item"><span class="swatch sw-mcp"></span>Studio MCP</span><span class="lg-item"><span class="swatch sw-ren"></span>Renium 0.7.7</span></div></div>
 <div class="kpi-row">{boxes}</div>
 <div class="cols-head"><div>Prompt</div><div>{head} (0 to {unit})</div><div style="text-align:right">Ratio</div></div>
