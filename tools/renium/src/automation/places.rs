@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::BoundContext;
 use crate::project::config;
+use crate::project::experience::load_experience;
 use crate::project::package_links::{links_leaving_project, project_link_inputs};
 use crate::project::storage::service_directories;
 use crate::project::workflows;
@@ -96,6 +97,19 @@ fn read(context: &BoundContext) -> Result<(PathBuf, Value)> {
         &fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?,
     )?;
     Ok((path, manifest))
+}
+
+/// The folder of the experience and those of its places, all of which a change
+/// of its places concerns, in the order in which every such request takes them.
+pub(super) fn projects(context: &BoundContext) -> Vec<String> {
+    let layout = load_experience(Path::new(&context.experience));
+    let places = (layout.ok().flatten().into_iter()).flat_map(|layout| layout.places);
+    let mut roots = (places.map(|place| place.root.display().to_string()))
+        .chain([context.root.clone(), context.experience.clone()])
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// The published id of a place in the manifest.
@@ -725,6 +739,13 @@ mod tests {
         let places = manifest["places"].as_object().unwrap();
         assert_eq!(places.keys().collect::<Vec<_>>(), ["arena", "lobby"]);
         assert!(!root.join("src").exists());
+        let experience = crate::system::files::canonical_path(&root).unwrap();
+        let context = context_of(&experience);
+        let folders = ["", "places/arena", "places/lobby"].map(|folder| experience.join(folder));
+        assert_eq!(
+            projects(&context).iter().map(Path::new).collect::<Vec<_>>(),
+            folders
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

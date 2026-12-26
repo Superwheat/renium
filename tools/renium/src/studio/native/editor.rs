@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ use crate::snapshot::types::{
 };
 use crate::studio::bridge::{
     BridgeChunk, BridgeServer, ChunkFetchMetrics, DEFAULT_EXPORT_CHUNK_SIZE,
-    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap,
+    MAX_BRIDGE_CHUNK_BYTES, SourceBatchMap, for_request,
 };
 use crate::system::files::sanitize_name;
 use crate::system::files::{OnDrop, fnv1a_hex};
@@ -95,7 +95,7 @@ enum BinaryExportMode<'a> {
 }
 
 /// Instances to export with all below them, by their service.
-pub(crate) type ChosenInstances = std::collections::BTreeMap<String, Vec<ChosenInstance>>;
+pub(crate) type ChosenInstances = BTreeMap<String, Vec<ChosenInstance>>;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -700,10 +700,12 @@ fn receive_editor_binary_export_bytes_with_cache(
             "Studio native export first chunk has {first_decoded} bytes; expected {first_length}"
         );
     }
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
     bytes[first_length..]
         .par_chunks_mut(raw_chunk_bytes)
         .enumerate()
         .map(|(chunk_index, target)| -> Result<()> {
+            let _request = request.enter();
             let offset = first_length + chunk_index * raw_chunk_bytes;
             let length = target.len();
             let parameters = json!({
@@ -789,10 +791,12 @@ fn receive_editor_binary_export_batch_payload(
             "Studio native export batch first chunk has {decoded} bytes; expected {first_length}"
         );
     }
+    let request = crate::studio::bridge::RequestBinding::of_this_thread();
     bytes[first_length..]
         .par_chunks_mut(raw_chunk_bytes)
         .enumerate()
         .map(|(chunk_index, target)| -> Result<()> {
+            let _request = request.enter();
             let offset = first_length + chunk_index * raw_chunk_bytes;
             let length = target.len();
             let response = bridge.call_chunk(
@@ -3716,7 +3720,7 @@ fn editor_binary_export_parts_once<'a>(
         // binary/overlay workers. A verified-unavailable locator or a validated
         // capture with ambiguous UniqueIds, or a verified identity-read deadline,
         // permits a fresh plugin export with its fallback reason recorded.
-        let identity_worker = overlay_scope.spawn(move || match mode {
+        let identity_worker = overlay_scope.spawn(for_request(move || match mode {
             BinaryExportMode::Chosen(chosen) => chosen_identities(bridge, chosen).map(Some),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             BinaryExportMode::NativeCapture => {
@@ -3731,7 +3735,7 @@ fn editor_binary_export_parts_once<'a>(
                 .map_err(|error| capture_join_error(pid, 1, error))
             }
             _ => Ok(None),
-        });
+        }));
         let fetch_overlay = &fetch_overlay;
         let overlay_receivers = &overlay_receivers;
         let conditional_ref_schema = &conditional_ref_schema;
@@ -3779,12 +3783,12 @@ fn editor_binary_export_parts_once<'a>(
                             // Root reads use the same active export guard, but must
                             // not hold up unrelated binary decoding and file writes.
                             let root_capture = (!native_capture && !chosen).then(|| {
-                                reference_scope.spawn(move || {
+                                reference_scope.spawn(for_request(move || {
                                     captured_roots.get_or_init(|| {
                                         capture_service_roots(bridge, service_groups)
                                             .map_err(Arc::new)
                                     })
-                                })
+                                }))
                             });
                             let selective_refs = group.instance_count
                                 >= NATIVE_SERIALIZATION_SERVICE_LIMIT
@@ -3792,7 +3796,7 @@ fn editor_binary_export_parts_once<'a>(
                                     conditional_ref_schema.contains_key(class_name)
                                 });
                             let (reference_sender, reference_receiver) = mpsc::sync_channel(1);
-                            let overlay_task = reference_scope.spawn(move || {
+                            let overlay_task = reference_scope.spawn(for_request(move || {
                                 if let Some(receiver) =
                                     overlay_receivers.get(group.service.as_str())
                                 {
@@ -3803,7 +3807,7 @@ fn editor_binary_export_parts_once<'a>(
                                 } else {
                                     fetch_overlay(group)
                                 }
-                            });
+                            }));
                             let native = (|| -> Result<NativeServiceFetch> {
                                 let (native, one_chunk) = if native_capture {
                                     #[cfg(not(target_os = "macos"))]
@@ -3950,7 +3954,7 @@ fn editor_binary_export_parts_once<'a>(
                                     let request = reference_request.clone().context(
                                         "Native conditional-reference request is missing",
                                     )?;
-                                    reference_scope.spawn(move || {
+                                    reference_scope.spawn(for_request(move || {
                                         let result = fetch_native_conditional_overlay(
                                             bridge,
                                             export_id,
@@ -3959,7 +3963,7 @@ fn editor_binary_export_parts_once<'a>(
                                             request,
                                         );
                                         let _ = reference_sender.send(result);
-                                    });
+                                    }));
                                 }
                                 Ok((
                                     native,
@@ -4208,7 +4212,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
     let guard = capture_serialized.guard();
     if should_spawn_overlay_workers(native_capture, requested_groups_empty) {
         for _ in 0..worker_count {
-            scope.spawn(move || {
+            scope.spawn(for_request(move || {
                 capture_serialized.wait();
                 loop {
                     let next = overlay_queue.lock_recover().pop_front();
@@ -4217,7 +4221,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
                     };
                     fetch(item);
                 }
-            });
+            }));
         }
     }
     guard
@@ -4234,7 +4238,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
 ) {
     if should_spawn_overlay_workers(native_capture, requested_groups_empty) {
         for _ in 0..worker_count {
-            scope.spawn(move || {
+            scope.spawn(for_request(move || {
                 loop {
                     let next = overlay_queue.lock_recover().pop_front();
                     let Some(item) = next else {
@@ -4242,7 +4246,7 @@ fn begin_capture_overlay_workers<'scope, 'env, T: Send + 'env>(
                     };
                     fetch(item);
                 }
-            });
+            }));
         }
     }
 }
@@ -4298,7 +4302,7 @@ pub(crate) fn run_workers_and_drain<T: Send, R>(
         for worker_index in 0..worker_count {
             let sender = sender.clone();
             let work = &work;
-            scope.spawn(move || work(worker_index, sender));
+            scope.spawn(for_request(move || work(worker_index, sender)));
         }
         drop(sender);
         drain(&receiver)
@@ -4376,16 +4380,16 @@ fn rbx_dom_path_export_refs(dom: &RbxWeakDom) -> BytecodeModelExportRefs<'static
 pub(crate) fn saved_service_roots(
     place: &Path,
 ) -> Result<Arc<HashMap<String, Map<String, Value>>>> {
-    type Read = (
-        PathBuf,
+    type Read = Option<(
         std::time::SystemTime,
         Arc<HashMap<String, Map<String, Value>>>,
-    );
-    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    )>;
+    static READ: Mutex<BTreeMap<PathBuf, Arc<Mutex<Read>>>> = Mutex::new(BTreeMap::new());
     let saved = fs::metadata(place)?.modified()?;
-    let mut read = READ.lock_recover();
-    if let Some((path, at, roots)) = &*read
-        && (path.as_path(), *at) == (place, saved)
+    let read = Arc::clone(READ.lock_recover().entry(place.into()).or_default());
+    let mut read = read.lock_recover();
+    if let Some((at, roots)) = &*read
+        && *at == saved
     {
         return Ok(Arc::clone(roots));
     }
@@ -4396,7 +4400,7 @@ pub(crate) fn saved_service_roots(
     let roots = Arc::new(rbx_dom_service_root_property_values(
         &dom, &services, database,
     ));
-    *read = Some((place.into(), saved, Arc::clone(&roots)));
+    *read = Some((saved, Arc::clone(&roots)));
     Ok(roots)
 }
 
@@ -4525,7 +4529,7 @@ fn finish_native_service_export(
         )
     };
     let (output, native_index_by_overlay_index) = if has_reference_work {
-        let (output, reference_overlay) = rayon::join(convert, || {
+        let fetch = for_request(|| {
             if let Some(receiver) = reference_prefetch {
                 return receiver
                     .recv()
@@ -4539,6 +4543,7 @@ fn finish_native_service_export(
                 reference_request.context("Native conditional-reference request is missing")?,
             )
         });
+        let (output, reference_overlay) = rayon::join(convert, fetch);
         let (mut output, native_index_by_overlay_index) = output?;
         if let Some(reference_fetch) = reference_overlay? {
             let reference_overlay = reference_fetch.overlay;
@@ -5255,6 +5260,7 @@ fn send_editor_binary_import(
     let import_result = (|| -> Result<Value> {
         let started = Instant::now();
         let request_lease = bridge.active_request_lease();
+        let request = crate::studio::bridge::RequestBinding::of_this_thread();
         let mut chunks =
             (binary_import.bytes.chunks(RAW_CHUNK_BYTES).enumerate()).collect::<Vec<_>>();
         let mut ending = (chunks.pop().as_ref().map(append).into_iter())
@@ -5272,6 +5278,7 @@ fn send_editor_binary_import(
             .context("Failed to initialize native import transfer workers")?
             .install(|| {
                 chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                    let _request = request.enter();
                     let _lease = bridge.inherit_request_lease(request_lease.clone())?;
                     let (method, params) = append(chunk);
                     bridge.call(method, params).map(|_| ())

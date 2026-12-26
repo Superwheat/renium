@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static CLI_PROJECT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PERSISTENT_PLACE: Mutex<Option<String>> = Mutex::new(None);
 static STEP_STDIN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-#[derive(Default)]
-struct SelectedContext {
+#[derive(Clone, Default)]
+pub(crate) struct SelectedContext {
     named_root: Option<PathBuf>,
     project: Option<PathBuf>,
     runtime: Option<String>,
@@ -122,8 +122,8 @@ pub(crate) fn note_taken_in(ids: impl IntoIterator<Item = String>) {
     });
 }
 
-/// The selection the calling thread works under: the one a request bound to
-/// this thread, else the process-wide one.
+/// The selection the calling thread works under: the one of the request it
+/// works for, else the one of the command this process runs.
 fn selected<T>(read: impl Fn(&SelectedContext) -> T) -> T {
     THREAD_SELECTED
         .with(|selected| selected.borrow().as_ref().map(&read))
@@ -150,79 +150,62 @@ pub(crate) fn named_root() -> Option<PathBuf> {
 
 #[cfg(test)]
 pub(crate) fn name_root_for_thread(root: PathBuf) -> Selection {
-    Selection(Restore::Thread(THREAD_SELECTED.with(|selected| {
-        selected.borrow_mut().replace(SelectedContext {
-            named_root: Some(root),
-            ..SelectedContext::default()
-        })
-    })))
+    select_as(Some(SelectedContext {
+        named_root: Some(root),
+        ..SelectedContext::default()
+    }))
 }
 
-enum Restore {
-    Process(SelectedContext),
-    Thread(Option<SelectedContext>),
-}
-
+/// The selection only the calling thread has, until this drops.
 #[must_use]
-pub(crate) struct Selection(Restore);
+pub(crate) struct Selection(Option<SelectedContext>);
 
 impl Drop for Selection {
     fn drop(&mut self) {
-        match &mut self.0 {
-            Restore::Process(previous) => *SELECTED.lock_recover() = std::mem::take(previous),
-            Restore::Thread(previous) => {
-                THREAD_SELECTED.with(|selected| *selected.borrow_mut() = previous.take());
-            }
-        }
+        THREAD_SELECTED.with(|selected| *selected.borrow_mut() = self.0.take());
     }
 }
 
-// Callers hold the bridge request gate. Staging can nest a different project
-// inside the same operation; leaving it must restore the caller, not clear it.
-pub(crate) fn select_automation(
-    runtime: Option<String>,
-    project: PathBuf,
-    place: Option<String>,
-) -> Selection {
-    // A test with a thread-local mock Studio also stages nested requests on
-    // that thread. Its temporary project must never select a peer for another test.
-    #[cfg(test)]
-    if THREAD_SELECTED.with(|selected| selected.borrow().is_some()) {
-        return select_automation_for_thread(runtime, project, place);
-    }
-    let named_root = named_root();
-    Selection(Restore::Process(std::mem::replace(
-        &mut *SELECTED.lock_recover(),
-        SelectedContext {
-            named_root,
-            runtime,
-            project: Some(project),
-            place,
-        },
-    )))
+pub(crate) fn thread_selection() -> Option<SelectedContext> {
+    THREAD_SELECTED.with(|selected| selected.borrow().clone())
 }
 
-/// A selection that only the calling thread sees, for a request that runs
-/// beside requests of other Studios: it leaves the process-wide selection,
-/// and the threads that read it, untouched.
+pub(crate) fn select_as(selected: Option<SelectedContext>) -> Selection {
+    Selection(THREAD_SELECTED.with(|current| current.replace(selected)))
+}
+
+/// Selects for the calling thread: requests of several Studios run beside each
+/// other. The threads that work for the request get it by
+/// `studio::bridge::for_request`. Staging can nest a different project inside
+/// the same operation; leaving it restores the caller's.
 pub(crate) fn select_automation_for_thread(
     runtime: Option<String>,
     project: PathBuf,
     place: Option<String>,
 ) -> Selection {
-    let named_root = named_root();
-    Selection(Restore::Thread(THREAD_SELECTED.with(|selected| {
-        selected.borrow_mut().replace(SelectedContext {
-            named_root,
-            runtime,
-            project: Some(project),
-            place,
-        })
-    })))
+    select_as(Some(SelectedContext {
+        named_root: named_root(),
+        runtime,
+        project: Some(project),
+        place,
+    }))
 }
 
 pub(crate) fn automation_runtime() -> Option<String> {
     selected(|selected| selected.runtime.clone())
+}
+
+/// The Studio the selection is for, or its project while none has that open.
+pub(crate) fn selection_owner() -> Option<String> {
+    selected(|selected| {
+        let project = || {
+            selected
+                .project
+                .as_ref()
+                .map(|path| path.display().to_string())
+        };
+        selected.runtime.clone().or_else(project)
+    })
 }
 
 pub(crate) fn set_place_selector(value: Option<String>) {

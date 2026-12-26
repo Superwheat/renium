@@ -1640,7 +1640,8 @@ impl Coordinator {
         bridge: &BridgeServer,
         setup: &mut PairSetup,
     ) -> Result<()> {
-        let _gate = bridge.acquire_edit_gate(context.runtime_id.as_deref(), "live-sync");
+        let _gate =
+            bridge.acquire_edit_gate(context.runtime_id.as_deref(), &context.root, "live-sync");
         self.reconcile_with_gate_held(context, bridge, setup)
     }
 
@@ -1826,8 +1827,8 @@ impl Coordinator {
         }
     }
 
-    // Lock order everywhere: the bridge request gate first (this Edit
-    // runtime's gate, then the process-wide one), then the Live Sync activity,
+    // Lock order everywhere: the Edit gate first (this Edit runtime's,
+    // then the project's), then the Live Sync activity,
     // then the pair lock. A request holding the gate may wait for the sync
     // activity to clear, so a sync must never hold the activity while it waits
     // for the gate.
@@ -1857,7 +1858,7 @@ impl Coordinator {
     ) -> Result<()> {
         let mut record = load_record(context, &setup.key)?
             .context("Reconciliation state disappeared while starting Live Sync")?;
-        let _selection = bound_context::select(context);
+        let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let state = pull_state_path(root, &setup.key);
         refuse_unmapped(bridge, (root, &state), &sync_services())?;
@@ -2460,13 +2461,14 @@ impl Coordinator {
     /// A session with no review open and Studio at its last sync: that sync
     /// becomes the baseline under Studio's proof of now, so what follows reads
     /// Studio again only where it moves after: the session's next pull or,
-    /// once it `stopped`, the commands after it.
+    /// once `stop` ends its tracking and gives Studio's answer, the commands
+    /// after it.
     pub(crate) fn hold_last_sync(
         &self,
         context: &BoundContext,
         key: &str,
         bridge: &BridgeServer,
-        stopped: bool,
+        stop: Option<&mut dyn FnMut() -> Result<Value>>,
     ) -> Result<()> {
         let Some(runtime) = context.runtime_id.as_deref() else {
             return Ok(());
@@ -2493,24 +2495,20 @@ impl Coordinator {
             None => nothing_held(context, bridge, input)?,
         };
         let synced = (|| {
-            let ask = |request: Value| {
-                let state = bridge.call_for_runtime_with_timeout(
-                    "getStudioChangeState",
-                    request,
-                    BridgeTarget::Edit,
-                    runtime,
-                    Some(Duration::from_secs(10)),
-                )?;
-                ensure_plugin_api_ok(&state)?;
-                Ok::<_, anyhow::Error>(state)
-            };
-            let state = ask(json!({
-                "start": false,
-                "includeGenerations": true,
-                "capturePushProof": true,
-                "captureLocalPushProof": stopped,
-                "pulledPushProof": held.pulled_proof(),
-            }))?;
+            let state = bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                json!({
+                    "start": false,
+                    "includeGenerations": true,
+                    "capturePushProof": true,
+                    "captureLocalPushProof": stop.is_some(),
+                    "pulledPushProof": held.pulled_proof(),
+                }),
+                BridgeTarget::Edit,
+                runtime,
+                Some(Duration::from_secs(10)),
+            )?;
+            ensure_plugin_api_ok(&state)?;
             let not_kept = |reason: &str| {
                 log_global(
                     5,
@@ -2525,16 +2523,12 @@ impl Coordinator {
             if !checkpoint.matches_state(context, &state) {
                 return not_kept("Studio moved since the last sync");
             }
-            if stopped {
-                let kept = ask(json!({
-                    "start": false,
-                    "retainPushProof": proof,
-                    "retainSeconds": BASELINE_IDLE.as_secs(),
-                }))?;
+            if let Some(stop) = stop {
+                let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
+                let kept = stop()?;
                 if kept["retainedPushProof"] != *proof {
                     return not_kept("Studio changed meanwhile");
                 }
-                let live_relay = bridge.live_attribute_relays.lock_recover().remove(runtime);
                 held.relay = live_relay.or(held.relay.take());
                 if held.relay.is_none() && kept["retainedPushProofLocal"] != true {
                     return not_kept("no native attribute guard");
@@ -2672,7 +2666,7 @@ impl Coordinator {
             bail!("{UNRESOLVED_CHANGES}");
         }
         let baseline = record.baseline.as_ref().context(NO_SHARED_STATE)?;
-        let _selection = bound_context::select(context);
+        let _selection = bound_context::select_for_thread(context);
         let root = Path::new(&context.root);
         let mut paths = std::borrow::Cow::Borrowed(paths);
         let new = (paths.iter().map(|path| absolutize_under(root, path)))

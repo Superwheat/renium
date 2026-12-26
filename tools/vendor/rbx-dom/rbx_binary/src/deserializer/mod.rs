@@ -91,8 +91,8 @@ pub struct Deserializer<'db> {
     keep_below: Option<(HashSet<String>, HashSet<String>)>,
 }
 
-fn everything(_: &str) -> HashSet<String> {
-    HashSet::new()
+fn everything(_: &str) -> Option<HashSet<String>> {
+    None
 }
 
 impl<'db> Deserializer<'db> {
@@ -175,15 +175,15 @@ impl<'db> Deserializer<'db> {
     /// Elide only bit-exact reflection defaults and record their original field
     /// presence. Restore these fields, or seed their class columns, before writing.
     pub fn deserialize_sparse<R: Read>(&self, reader: R) -> Result<SparseDom, Error> {
-        self.deserialize_sparse_without(reader, &everything)
+        self.deserialize_sparse_of(reader, &everything)
     }
 
-    /// `deserialize_sparse` without the canonical properties `left_out` gives
-    /// for each class.
-    pub fn deserialize_sparse_without<R: Read>(
+    /// `deserialize_sparse` of only those canonical properties that `wanted`
+    /// gives for a class, in lower case; of all where it gives none.
+    pub fn deserialize_sparse_of<R: Read>(
         &self,
         reader: R,
-        left_out: &dyn Fn(&str) -> HashSet<String>,
+        wanted: &dyn Fn(&str) -> Option<HashSet<String>>,
     ) -> Result<SparseDom, Error> {
         let mut options = self.clone();
         options.elide_defaults = true;
@@ -211,13 +211,13 @@ impl<'db> Deserializer<'db> {
                 }
             }
         }
-        Ok(options.read_state(reader, left_out)?.finish_sparse())
+        Ok(options.read_state(reader, wanted)?.finish_sparse())
     }
 
     fn read_state<R: Read>(
         &self,
         reader: R,
-        left_out: &dyn Fn(&str) -> HashSet<String>,
+        wanted: &dyn Fn(&str) -> Option<HashSet<String>>,
     ) -> Result<DeserializerState<'_, R>, Error> {
         profiling::scope!("rbx_binary::deserialize");
         let mut deserializer = DeserializerState::new(self, reader, false)?;
@@ -232,7 +232,7 @@ impl<'db> Deserializer<'db> {
             match &chunk.name {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
-                b"INST" => deserializer.decode_inst_chunk(&chunk.data, left_out)?,
+                b"INST" => deserializer.decode_inst_chunk(&chunk.data, wanted)?,
                 b"PROP" if !placed => {
                     deserializer.check_prop_chunk_type(&chunk.data)?;
                     waiting.push(chunk);

@@ -2342,7 +2342,7 @@ impl ScopedPull {
         };
         let (written, retained) = rayon::join(
             || capture_snapshot(root, &published.publish_paths),
-            retained,
+            crate::studio::bridge::for_request(retained),
         );
         if let Some(reason) = retained? {
             not_kept(reason);
