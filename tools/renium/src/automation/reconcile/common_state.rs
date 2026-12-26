@@ -1842,6 +1842,16 @@ pub(super) struct Store {
     like: Vec<Arc<Store>>,
 }
 
+/// The files that the scripts of a store go by, by their ids, where it is the
+/// one at `path` of the project at `root`.
+pub(crate) fn script_paths_in(
+    store: Vec<u8>,
+    root: &Path,
+    path: &Path,
+) -> Result<HashMap<String, PathBuf>> {
+    Store::of(store).scripts(root, path)
+}
+
 impl Store {
     fn of(bytes: Vec<u8>) -> Arc<Self> {
         Self::beside(bytes, &[])
