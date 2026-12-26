@@ -3262,7 +3262,6 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
         "twoWaySyncEnabled",
         "tracking",
         "trackedServices",
-        "connectedInstances",
         "onlyCodeMode",
         "seq",
         "snapshotSeq",
