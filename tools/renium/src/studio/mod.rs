@@ -17,6 +17,8 @@ pub(crate) mod input;
 pub(crate) mod native;
 pub(crate) mod performance;
 pub(crate) mod renium;
+#[cfg(windows)]
+pub(crate) mod shader_cache_windows;
 pub(crate) mod sound;
 pub(crate) mod target;
 

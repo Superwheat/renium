@@ -3887,6 +3887,24 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
 
+    // Where Studio only renamed it, the preference had nothing to settle.
+    let studio = scripts_snapshot(
+        &[("a", "B", "ModuleScript")],
+        &[("B.luau", "return 'base'")],
+    );
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &editor,
+        &studio,
+        ConflictPreference::Editor,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(changes.preferred, None);
+    let text = script_text(&merged, "B.luau");
+    assert_eq!(text.as_deref(), Some("return 'edit'"));
+
     // Studio can hold a copy of the script at its new name already: the text
     // goes to the script, whatever stands at the path.
     let files = scripts_snapshot(
@@ -5163,53 +5181,6 @@ from the whole documents:
             counts[3]
         );
     }
-}
-
-/// A push that only adds and updates sends of a store the instances Studio
-/// holds another way or not at all: none where the two hold the same, and none
-/// told where every one goes. What Studio alone has does not count.
-#[test]
-fn an_upsert_names_the_instances_studio_does_not_hold_as_the_files_do() -> Result<()> {
-    use crate::settings::bytecode::blocks::sim::in_blocks;
-    use crate::tests::support::settings_instance;
-    type Parts<'a> = &'a [(&'a str, u8, f64)];
-    let store = |ids: &str, parts: Parts| {
-        let root = settings_instance(format!("{ids}root"), "Workspace", "Workspace", None);
-        let parts = parts.iter().map(|(name, unique, transparency)| {
-            let id = format!("{ids}{unique}");
-            let mut part = settings_instance(id, *name, "Part", Some(0));
-            let unique = format!("{unique:032x}");
-            (part.properties).insert(
-                "UniqueId".into(),
-                json!({"_type": "UniqueId", "value": unique}),
-            );
-            (part.properties).insert("Transparency".into(), json!(transparency));
-            part
-        });
-        let document = SettingsBytecode {
-            version: SETTINGS_BINARY_VERSION,
-            instances: std::iter::once(root).chain(parts).collect(),
-        };
-        in_blocks(&document, 2)
-    };
-    let files = [("Twin", 1, 0.0), ("Twin", 2, 0.5), ("Other", 3, 0.25)];
-    let named = |ids: &[&str]| Some(ids.iter().map(ToString::to_string).collect::<Vec<_>>());
-    let cases: [(Parts, _); 5] = [
-        (&files, named(&[])),
-        (
-            &[files[0], ("Mine", 4, 0.0), files[1], files[2]],
-            named(&[]),
-        ),
-        (&[files[1], files[2]], named(&["f1"])),
-        (&[files[1], files[0], ("Other", 3, 0.75)], named(&["f3"])),
-        (&[files[0], files[1]], named(&["f3"])),
-    ];
-    let files = store("f", &files)?;
-    for (studio, expected) in cases {
-        let apart = super::unlike_rows::ids_apart(&files, &store("s", studio)?)?;
-        assert_eq!(apart, expected, "{studio:?}");
-    }
-    Ok(())
 }
 
 /// An instance the files hold in another store than Studio does is removed

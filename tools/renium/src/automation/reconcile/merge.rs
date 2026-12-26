@@ -153,6 +153,7 @@ fn merge_sides_deciding(
     }
     changes.moot_decisions = conflicts.moot();
     changes.preferred = conflicts.preferred_note();
+    changes.settled = conflicts.take_preferred();
     Ok((merged, conflicts.finish()?, changes))
 }
 
@@ -612,12 +613,26 @@ pub(crate) fn source_paths_by_settings_index(
     document: &SettingsBytecode,
     settings_path: &Path,
 ) -> Result<Vec<Option<PathBuf>>> {
-    if !document
-        .instances
-        .iter()
-        .any(|instance| is_lua_source_class(&instance.class_name))
-    {
-        return Ok(vec![None; document.instances.len()]);
+    let scripts = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| is_lua_source_class(&instance.class_name))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    let mut paths = vec![None; document.instances.len()];
+    let of_scripts = source_paths_of_rows(document, settings_path, &scripts)?;
+    for (row, path) in scripts.into_iter().zip(of_scripts) {
+        paths[row] = path;
+    }
+    Ok(paths)
+}
+
+/// The files of the scripts at `rows`.
+pub(super) fn source_paths_of_rows(
+    document: &SettingsBytecode,
+    settings_path: &Path,
+    rows: &[usize],
+) -> Result<Vec<Option<PathBuf>>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
     let (service_dir, project_root) = if settings_path
         .file_name()
@@ -644,7 +659,12 @@ pub(crate) fn source_paths_by_settings_index(
         .iter()
         .find(|instance| instance.parent_index.is_none())
         .context("A service settings document has no root")?;
-    let paths = build_editor_source_paths_by_index(document, &service.name, &service_dir);
+    let paths = crate::editor::paths::selected_editor_source_paths(
+        document,
+        &service.name,
+        &service_dir,
+        rows,
+    );
     let Some(root) = project_root else {
         return Ok(paths);
     };

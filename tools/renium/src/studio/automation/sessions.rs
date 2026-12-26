@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::thread;
 use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
@@ -14,6 +15,7 @@ use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
 use crate::studio::bridge::{BridgeServer, BridgeTarget, request_edit_runtime};
 use crate::studio::diagnosis::a_kick_ended_the_test;
+use crate::studio::headless;
 use crate::system::LockRecover;
 
 /// What a session that ended with its Studio is said to have done.
@@ -143,6 +145,10 @@ impl Session {
     /// How a session no command ended did, by the `status` of its Edit window.
     fn how_it_ended_itself(&self, status: &Value) -> String {
         let began = self.began.told();
+        let engine = headless::of(self.studio);
+        if let Some(why) = engine.and_then(|engine| engine.why_test_ended()) {
+            return format!("The Play started {began} is over: {why}");
+        }
         if a_kick_ended_the_test(self.studio, SystemTime::now() - self.began.at.elapsed()) {
             return format!(
                 "Studio itself ended the Play started {began} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play"
@@ -184,10 +190,18 @@ pub(super) fn has_server(bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
         .is_empty()
 }
 
-/// How the session of a window ended whose server is gone.
+/// How the session of a window ended whose server is gone, or goes: a headless
+/// engine knows at once that its test is over.
 pub(super) fn over(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<String> {
-    if has_server(bridge, edit_runtime_id) {
-        return None;
+    let asked = Instant::now();
+    while has_server(bridge, edit_runtime_id) {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+        let engine = edit.ok().and_then(headless::of);
+        let ends = engine.is_some_and(|engine| engine.in_test() == Some(false));
+        if !ends || asked.elapsed() >= super::TEST_END {
+            return None;
+        }
+        thread::sleep(super::PLAY_POLL);
     }
     let status = super::ended_play_status(bridge, edit_runtime_id)?;
     let sessions = SESSIONS.lock_recover();

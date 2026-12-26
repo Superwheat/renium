@@ -18,7 +18,7 @@ use crate::bytecode::acquire_settings_file_lock;
 use crate::project::config;
 use crate::snapshot::export::is_store_path;
 use crate::system::LockRecover;
-use crate::system::files::{atomic_write_file, fnv1a};
+use crate::system::files::{atomic_write_file, fnv1a, is_gone, still_gone};
 use crate::system::watch::FileWatcher;
 
 const SETTLE: Duration = Duration::from_millis(60);
@@ -596,12 +596,12 @@ impl Mirror {
             let doc = guard.doc();
             let mut txn = document::transact_local(doc);
             let existing = document::snapshot(&txn, &self.files);
-            for key in existing.keys() {
-                if !disk.contains_key(key) && self.ledger.contains_key(key) {
-                    document::remove_entry(&mut txn, &self.files, key);
-                    self.ledger.remove(key);
-                    changed += 1;
-                }
+            let gone = (existing.keys())
+                .filter(|key| !disk.contains_key(*key) && self.ledger.contains_key(*key));
+            for key in still_gone(&self.root, gone.collect()) {
+                document::remove_entry(&mut txn, &self.files, key);
+                self.ledger.remove(key);
+                changed += 1;
             }
         }
         self.stats.files.store(disk.len() as u64, Ordering::Release);
@@ -652,6 +652,7 @@ impl Mirror {
         }
         let mut changed = 0u64;
         let mut directories = Vec::new();
+        let mut gone = Vec::new();
         for path in paths {
             if is_ignored(&path) {
                 continue;
@@ -686,12 +687,16 @@ impl Mirror {
                     changed += 1;
                 }
                 self.keep_merged(&key, &merged, &bytes, shared)?;
-            } else if !path.is_file() && self.ledger.remove(&key).is_some() {
-                let guard = self.awareness.lock_recover();
-                let mut txn = document::transact_local(guard.doc());
-                if document::remove_entry(&mut txn, &self.files, &key) {
-                    changed += 1;
-                }
+            } else if !path.is_file() && self.ledger.contains_key(&key) {
+                gone.push(key);
+            }
+        }
+        for key in still_gone(&self.root, gone) {
+            self.ledger.remove(&key);
+            let guard = self.awareness.lock_recover();
+            let mut txn = document::transact_local(guard.doc());
+            if document::remove_entry(&mut txn, &self.files, &key) {
+                changed += 1;
             }
         }
         if !directories.is_empty() {
@@ -842,7 +847,11 @@ fn read_settled(path: &Path) -> Result<Vec<u8>> {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20 * attempt));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if is_gone(path) {
+                    return Ok(Vec::new());
+                }
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("Could not read {}", path.display()));
             }
@@ -1088,6 +1097,15 @@ mod tests {
             "a repeated stale save keeps the merge"
         );
         assert_eq!(host.read(), merged);
+        for rescan in [false, true] {
+            crate::system::files::away_for_a_moment(&host.root.join(FILE));
+            match rescan {
+                true => host.mirror().rescan().unwrap(),
+                false => host.flush_save(),
+            }
+            exchange(&mut host, &mut guest);
+            assert_eq!(guest.read(), merged, "a file being replaced is no deletion");
+        }
     }
 
     #[test]

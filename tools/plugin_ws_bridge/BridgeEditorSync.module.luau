@@ -1238,7 +1238,7 @@ local function resolveInstance(
 	end
 	if type(pathSegments) == "table" and ctx.resolveStagedPath ~= nil then
 		local staged = matchingChangeInstance(
-			ctx.resolveStagedPath(pathSegments, change.pathOrdinals),
+			ctx.resolveStagedPath(pathSegments, change.pathOrdinals, ctx.resolveChildIndex),
 			change,
 			allowClassMismatch
 		)
@@ -1565,7 +1565,7 @@ end
 
 local function assertChangeInstanceInService(instance, service, change, ctx)
 	local staged = if ctx.resolveStagedPath ~= nil
-		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals)
+		then ctx.resolveStagedPath(change.pathSegments, change.pathOrdinals, ctx.resolveChildIndex)
 		else nil
 	if staged ~= instance then
 		assertInstanceInService(instance, service)
@@ -1591,7 +1591,7 @@ local function decodeRefValue(raw: { [string]: any }, ctx: { [string]: any }?, s
 		then tostring(raw.pathSegments[1])
 		else serviceName
 	if ctx ~= nil and ctx.resolveStagedPath ~= nil and hasPath then
-		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals)
+		local staged = ctx.resolveStagedPath(raw.pathSegments, raw.pathOrdinals, ctx.resolveChildIndex)
 		if staged ~= nil then
 			return staged
 		end
@@ -3219,30 +3219,48 @@ local TransactionState = {}
 
 -- Calls `visit` for each item, with a pause between items when a frame's
 -- share of work is spent. The paths `visit` resolves list the children of a
--- parent once between two pauses, and whatever runs during such a pause sees
--- the caller's index, not this one. An item that `changes` the hierarchy
--- resolves without it, and what was listed before is forgotten.
+-- parent once, until something is added, removed, renamed or moved, and
+-- whatever runs during a pause sees the caller's index, not this one. An item
+-- that `changes` the hierarchy resolves without it, and what was listed before
+-- is forgotten.
 function TransactionState.eachResolving(
 	items: { any },
 	ctx: { [string]: any },
 	visit: (any, number) -> (),
 	changes: ((any) -> boolean)?
 )
-	local budget = ctx.yieldForBudget or BridgeParallel.newWorkBudget()
+	local outerBudget, outerChildIndex = ctx.yieldForBudget, ctx.resolveChildIndex
+	local budget = outerBudget or BridgeParallel.newWorkBudget()
 	local childIndex = BridgeIdentity.newChildIndex()
-	local outerChildIndex = ctx.resolveChildIndex
+	local generation = nil
+	local function forget()
+		table.clear(childIndex)
+		if ctx.resolveCache ~= nil then
+			table.clear(ctx.resolveCache)
+		end
+	end
+	local function pause(): boolean
+		ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
+		local paused = budget()
+		local now = if ctx.hierarchyGeneration then ctx.hierarchyGeneration() else nil
+		if now ~= generation or paused and now == nil then
+			generation = now
+			forget()
+		end
+		ctx.resolveChildIndex, ctx.yieldForBudget = childIndex, pause
+		return paused
+	end
 	local ok, visitError = pcall(function()
 		for index, item in ipairs(items) do
-			local changed = changes ~= nil and changes(item)
-			if budget() or changed then
-				table.clear(childIndex)
+			pause()
+			if changes ~= nil and changes(item) then
+				forget()
+				ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 			end
-			ctx.resolveChildIndex = if changed then outerChildIndex else childIndex
 			visit(item, index)
-			ctx.resolveChildIndex = outerChildIndex
 		end
 	end)
-	ctx.resolveChildIndex = outerChildIndex
+	ctx.resolveChildIndex, ctx.yieldForBudget = outerChildIndex, outerBudget
 	if not ok then
 		error(visitError, 0)
 	end
@@ -3287,15 +3305,23 @@ local function applyInstanceUpserts(
 			)
 		end
 	end)
-	TransactionState.eachResolving(entries, ctx, function(entry)
-		local instance = syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)
-		if instance ~= nil and instance.ClassName == entry.className
+	local function isPlaced(entry: any, instance: Instance?): boolean
+		return instance ~= nil and instance.ClassName == entry.className
 			and instance.Name == entry.pathSegments[#entry.pathSegments]
-			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx) then
+			and instance.Parent == resolveEntryParent(entry, resolvedEntries, ctx)
+	end
+	TransactionState.eachResolving(entries, ctx, function(entry)
+		if isPlaced(entry, syncDesiredEntry(entry, serviceName, ctx, stats, resolvedEntries, claimedInstances, createMissing)) then
 			verified += 1
 		end
 	end, function(entry)
-		return not entry.anchorOnly
+		if entry.anchorOnly then
+			return false
+		end
+		local instance = liveInstance(resolvedEntries[entry.key])
+			or resolveEntryInstance(entry, serviceName, ctx, resolvedEntries, claimedInstances)
+		resolvedEntries[entry.key] = instance
+		return not isPlaced(entry, instance)
 	end)
 	stats.instancesVerified = stats.instancesVerified or {}
 	stats.instancesVerified[serviceName] = (stats.instancesVerified[serviceName] or 0) + verified
@@ -3514,6 +3540,7 @@ local function isNativeRootProperty(instance: Instance, propertyName: string): b
 	) or (propertyName == "LightingStyle" or propertyName == "PrioritizeLightingQuality")
 		and instance == game:GetService("Lighting")
 		or propertyName == "TexturePack" and instance.ClassName == "SurfaceAppearance"
+		or propertyName == "State" and instance.ClassName == "WeldConstraint"
 		or propertyName == "ChatVersion" and instance == game:GetService("TextChatService")
 		or propertyName == "Use2022Materials" and instance == game:GetService("MaterialService")
 		or (propertyName == "ModelStreamingBehavior" or propertyName == "StreamOutBehavior"
@@ -3552,8 +3579,11 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local held = if okRead
 		then propertyValuesEqual(instance, propertyName, current, value)
 		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
-	-- The mesh an import named is still to load.
-	if held and propertyName ~= "MeshId" and propertyName ~= "MeshContent" then
+	-- The mesh an import named is still to load, and the State of a weld went as
+	-- its parts were set. Without the native setter that one stays as it is.
+	local kept = if propertyName == "State" then session.nativePropertiesAvailable == false
+		else held and propertyName ~= "MeshId" and propertyName ~= "MeshContent"
+	if kept then
 		stats.noops += 1
 		return
 	end
@@ -3948,9 +3978,6 @@ local function applyPropertyChange(
 	stats: { [string]: any },
 	touchedServices: { [string]: boolean }
 )
-	if ctx.yieldForBudget and ctx.yieldForBudget() then
-		table.clear(ctx.resolveCache)
-	end
 	local serviceName, service = validatedChangeService(change, ctx)
 	if not stats.verifyOnly then
 		touchedServices[serviceName] = true
@@ -4730,13 +4757,21 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
--- What `instance` holds under `names`, an attribute's with `@` before it, and
--- those it holds nothing under. One that cannot be read is in neither.
+-- What `instance` holds under `names`, an attribute's with `@` before it and all
+-- of them for `@` alone, and those it holds nothing under. One that cannot be
+-- read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
 	for _, name in ipairs(names) do
 		local okRead, value = true, nil
-		if string.sub(name, 1, 1) == "@" then
+		if name == "@" then
+			for attribute, held in pairs(instance:GetAttributes()) do
+				if string.sub(attribute, 1, 4) ~= "RBX_" then
+					values["@" .. attribute] = ctx.serializeValue(held)
+				end
+			end
+			continue
+		elseif string.sub(name, 1, 1) == "@" then
 			value = instance:GetAttribute(string.sub(name, 2))
 		else
 			okRead, value = readProperty(instance, name)
@@ -8180,7 +8215,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Invalid editor mutation package request")
 		end
 		local packages, missing, unsure, held = {}, {}, {}, {}
-		local packageKeys, services = {}, {}
+		local packageKeys, services, passed = {}, {}, {}
 		TransactionState.eachResolving(rawTargets, ctx, function(descriptor, index)
 			if type(descriptor) ~= "table" then
 				error(`Editor mutation package target {index} must be an object`)
@@ -8244,7 +8279,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			if exact and descriptor.includeSelf ~= true and instance ~= nil then
 				instance = instance.Parent
 			end
-			while instance ~= nil and instance ~= service do
+			while instance ~= nil and instance ~= service and not passed[instance] do
+				passed[instance] = true
 				if hasDirectPackageLink(instance) then
 					local packageSegments, packageOrdinals = BridgeIdentity.getRefPathParts(instance)
 					if packageSegments == nil then
@@ -10495,13 +10531,13 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				group.outgoingRootSet[instance] = true
 				group.outgoingRootPaths[instance] = { pathSegments = segments, pathOrdinals = ordinals }
 			end
-			local function resolveStagedPath(segments, ordinals)
+			local function resolveStagedPath(segments, ordinals, childIndex)
 				local bound = native.boundPaths[pathCacheKey(segments, ordinals)]
 				if bound ~= nil then return bound end
 				for _, group in ipairs(prepared) do
 					if pathKey(segments) == pathKey(group.targetPath) then return group.target end
 				end
-				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {})
+				return ReferenceOverlay.resolvePreparedPath(prepared, segments, ordinals, {}, childIndex)
 			end
 			local replacements = ReferenceOverlay.lazyReplacements(prepared, resolveStagedPath)
 			for instance in pairs(native.containers) do
@@ -11344,13 +11380,11 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 
 		local propertyChanges = params.propertyChanges
 		if not aborted and type(propertyChanges) == "table" then
-			TransactionState.eachResolving(propertyChanges, ctx, function(change, index)
-				if not aborted then
-					stats.verificationRow = if verifyOnly then index else nil
-					runStep(applyPropertyChange, change, ctx, stats, touchedServices)
-				end
+			runStep(TransactionState.eachResolving, propertyChanges, ctx, function(change, index)
+				stats.verificationRow = if verifyOnly then index else nil
+				runWithSessionOwnership(operationGeneration, assertReconcileActive, applyPropertyChange, change, ctx, stats, touchedServices)
 			end, function(change)
-				return type(change) == "table" and type(change.properties) == "table" and change.properties.Name ~= nil
+				return not verifyOnly and change.properties ~= nil and change.properties.Name ~= nil
 			end)
 		end
 		stats.verificationRow = nil

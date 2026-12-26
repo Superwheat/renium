@@ -1884,6 +1884,40 @@ fn snapshot_matches_disk_entries(
         .try_reduce(|| true, |a, b| Ok(a && b))
 }
 
+/// `now`, the `roots` of a project that had the files `before`, in order. They
+/// are read once more where one it lacks is there after all.
+pub(crate) fn seen_whole<'a>(
+    root: &Path,
+    roots: &[PathBuf],
+    before: impl Iterator<Item = &'a PathBuf>,
+    now: ProjectSnapshot,
+) -> Result<ProjectSnapshot> {
+    if misses_a_file(root, before, &now) {
+        return capture_snapshot(root, roots);
+    }
+    Ok(now)
+}
+
+/// Whether one of the files `before`, in order, that `now` lacks is in the
+/// project at `root` after all.
+pub(crate) fn misses_a_file<'a>(
+    root: &Path,
+    before: impl Iterator<Item = &'a PathBuf>,
+    now: &ProjectSnapshot,
+) -> bool {
+    if !FILES_GO_FOR_A_MOMENT {
+        return false;
+    }
+    let mut held = now.entries.keys().peekable();
+    let gone = before.filter(|path| {
+        while held.next_if(|held| held < path).is_some() {}
+        held.peek() != Some(path)
+    });
+    let gone = gone.collect::<Vec<_>>();
+    let missing = gone.len();
+    still_gone(root, gone).len() < missing
+}
+
 pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<ProjectSnapshot> {
     let mut entries = BTreeMap::new();
     let mut files = Vec::new();

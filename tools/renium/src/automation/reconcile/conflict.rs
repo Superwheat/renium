@@ -369,14 +369,17 @@ impl Conflict {
             .collect();
         self.held = digest_of([base, files, studio].map(|value| {
             let value = crate::settings::held::resolve(value?);
-            let mut text = value.to_string();
             // Where a reference's target stands is not what the place holds.
-            if value["_type"] == "Ref"
-                && let Some(mut reference) = value.as_object().cloned()
-                && reference.remove("path").is_some()
-            {
-                text = Value::Object(reference).to_string();
-            }
+            let reference = value.as_object().filter(|value| {
+                value.contains_key("path") && value.get("_type").is_some_and(|kind| kind == "Ref")
+            });
+            let text = match reference.cloned() {
+                Some(mut reference) => {
+                    reference.remove("path");
+                    Value::Object(reference).to_string()
+                }
+                None => value.to_string(),
+            };
             Some(text.into_bytes())
         }));
         self
@@ -580,7 +583,8 @@ fn entry_description(entry: &SnapshotEntry) -> String {
     }
 }
 
-/// A value as a sentence quotes it: short, `no value` for none.
+/// A value as a sentence quotes it: `no value` for none, and short unless it
+/// is the place of an instance.
 pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     let Some(value) = value else {
         return "no value".to_string();
@@ -588,16 +592,18 @@ pub(crate) fn quoted_value(value: Option<&Value>) -> String {
     let text = match value {
         Value::String(text) => format!("{text:?}"),
         Value::Object(reference)
-            if reference.contains_key("settingsId")
-                && !reference.contains_key("pathSegments")
-                && !reference.contains_key("path") =>
+            if reference.contains_key("settingsId") && !reference.contains_key("pathSegments") =>
         {
             let id = reference["settingsId"].as_str().unwrap_or_default();
-            format!("an instance that is gone (id {id})")
+            let path = reference.get("path").and_then(Value::as_str);
+            return path.map_or_else(
+                || format!("an instance that is gone (id {id})"),
+                str::to_string,
+            );
         }
         other => value_text(&crate::settings::held::resolve(other), Place::Line),
     };
-    if text.chars().count() > 60 {
+    if value["_type"] != "Ref" && text.chars().count() > 60 {
         format!("{}…", text.chars().take(59).collect::<String>())
     } else {
         text
@@ -649,8 +655,8 @@ pub(crate) struct ConflictLog {
     removed: HashMap<(String, String), String>,
     /// Decisions that had no effect, with the decisions that made them moot.
     moot: BTreeMap<String, BTreeSet<String>>,
-    /// What each conflict was that the preference settled, by its id.
-    preferred: BTreeMap<String, String>,
+    /// The conflicts the preference settled, by their ids.
+    preferred: BTreeMap<String, Conflict>,
 }
 
 /// A decision that had no effect: another decision made its conflict moot
@@ -816,8 +822,7 @@ impl ConflictLog {
         // follows it only where a preference settles everything anyway.
         let preference = self.decisions.preference.side()?;
         let side = Some(follows.unwrap_or(preference)).filter(|side| allowed(*side))?;
-        self.preferred
-            .insert(conflict.id.clone(), conflict.detail.clone());
+        self.preferred.insert(conflict.id.clone(), conflict.clone());
         Some(side)
     }
 
@@ -865,7 +870,8 @@ impl ConflictLog {
         };
         let count = self.preferred.len();
         let mut named = (self.preferred.values().take(NAMED))
-            .map(|detail| {
+            .map(|conflict| {
+                let detail = &conflict.detail;
                 detail
                     .split("; deciding ")
                     .next()
@@ -883,6 +889,11 @@ impl ConflictLog {
                 named.join("; ")
             )
         })
+    }
+
+    /// The conflicts the preference settled.
+    pub(crate) fn take_preferred(&mut self) -> Vec<Conflict> {
+        std::mem::take(&mut self.preferred).into_values().collect()
     }
 
     /// Notes a decision other decisions made moot.
@@ -904,8 +915,9 @@ impl ConflictLog {
             .collect()
     }
 
-    pub(crate) fn retain(&mut self, keep: impl FnMut(&Conflict) -> bool) {
-        self.open.retain(keep);
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Conflict) -> bool) {
+        self.open.retain(&mut keep);
+        self.preferred.retain(|_, conflict| keep(conflict));
     }
 
     /// The decisions that named no conflict this run met: ones another

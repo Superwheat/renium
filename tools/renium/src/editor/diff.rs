@@ -704,6 +704,12 @@ fn append_editor_property_changes_with_paths(
                 logical_name,
             ) || is_engine_managed_editor_property(&instance.class_name, logical_name, database)
                 && !is_legacy_part_field(logical_name, database)
+                && !super::native_roots::is_weld_state(
+                    service,
+                    &instance.class_name,
+                    logical_name,
+                    value,
+                )
             {
                 continue;
             }

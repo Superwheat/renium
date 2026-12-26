@@ -2614,14 +2614,14 @@ impl SyncedFiles {
     }
 
     /// Adds to `settled` the stores a push wrote itself where the last sync
-    /// is what they were before, and tells whether it was for each.
+    /// is what they were before, and gives the others, which held more.
     pub(crate) fn wrote(
         &self,
         root: &Path,
         stores: &[StoreWrite],
         settled: &mut SettledFiles,
-    ) -> bool {
-        let mut all = true;
+    ) -> BTreeSet<PathBuf> {
+        let mut others = BTreeSet::new();
         for store in stores {
             let Ok(path) = store.path.strip_prefix(root) else {
                 continue;
@@ -2631,10 +2631,10 @@ impl SyncedFiles {
             if held.unwrap_or_else(|| self.hashes.get(path)) == before.as_ref() {
                 settled.insert(path.to_path_buf(), after);
             } else {
-                all = false;
+                others.insert(path.to_path_buf());
             }
         }
-        all
+        others
     }
 
     fn copies(&self, path: &Path) -> PathBuf {
@@ -2661,8 +2661,12 @@ impl SyncedFiles {
 
     /// A store or a file that describes instances as the last sync left it.
     pub(crate) fn kept(&self, path: &Path) -> Option<Vec<u8>> {
-        let digest = self.digest(path)?;
-        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == *digest;
+        self.kept_as(path, self.digest(path)?)
+    }
+
+    /// The same as it was with this digest.
+    pub(crate) fn kept_as(&self, path: &Path, digest: &str) -> Option<Vec<u8>> {
+        let intact = |bytes: &Vec<u8>| sha256_hex(bytes) == digest;
         fs::read(self.copies(path).join(digest))
             .ok()
             .filter(intact)
@@ -6411,54 +6415,67 @@ mod publication_tests {
             instances[3].attributes.insert("Value".into(), json!(value));
             settings_document(instances)
         };
-        let mut fixture = Fixture::new();
-        drop(fixture.stage.take());
-        let project = fixture.root.join("renium.project.jsonc");
-        let _selection = crate::app::context::select_automation_for_thread(None, project, None);
-        fs::remove_file(fixture.root.join(SOURCE))?;
-        let folder = Path::new("src/ReplicatedStorage");
-        let source = fixture.root.join(folder);
-        let [synced, moved, second] =
-            ["Old/Main/init.luau", "New/Main.luau", "New/Main"].map(|path| source.join(path));
-        fs::create_dir_all(fixture.root.join("instances"))?;
-        document("Old", 0).write_file(&fixture.root.join(&store))?;
-        crate::system::files::atomic_write_file(&synced, b"return 1")?;
-        let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
-        let scopes = [store.clone(), folder.into()];
-        SyncedFiles {
-            path: state.clone(),
-            ..Default::default()
+        for removed in [false, true] {
+            let mut fixture = Fixture::new();
+            drop(fixture.stage.take());
+            let project = fixture.root.join("renium.project.jsonc");
+            let _selection = crate::app::context::select_automation_for_thread(None, project, None);
+            fs::remove_file(fixture.root.join(SOURCE))?;
+            let folder = Path::new("src/ReplicatedStorage");
+            let source = fixture.root.join(folder);
+            let [synced, moved, second] =
+                ["Old/Main/init.luau", "New/Main.luau", "New/Main"].map(|path| source.join(path));
+            fs::create_dir_all(fixture.root.join("instances"))?;
+            document("Old", 0).write_file(&fixture.root.join(&store))?;
+            crate::system::files::atomic_write_file(&synced, b"return 1")?;
+            let state = fixture.root.join(".renium/reconcile/pair.pull.rmp");
+            let scopes = [store.clone(), folder.into()];
+            SyncedFiles {
+                path: state.clone(),
+                ..Default::default()
+            }
+            .remember(
+                &scopes,
+                &[],
+                &collect_publish_hashes(&fixture.root, &scopes)?,
+                SettledFiles::new(),
+            )?;
+            document("New", 0).write_file(&fixture.root.join(&store))?;
+            fs::remove_dir_all(source.join("Old"))?;
+            crate::system::files::atomic_write_file(&moved, b"return 2")?;
+            let mut stage = ExportProjectStage::create(
+                &fixture.root,
+                Path::new("src"),
+                &["ReplicatedStorage".into()],
+            )?;
+            let mut studio = document("Old", 1);
+            if removed {
+                studio.instances.truncate(1);
+            } else {
+                let script = stage.project_root.join(folder).join("Old/Main/init.luau");
+                crate::system::files::atomic_write_file(&script, b"return 1")?;
+            }
+            studio.write_file(&stage.project_root.join(&store))?;
+            stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
+            let published = stage.publish(&fixture.root, false)?;
+            assert_eq!(fs::read(&moved)?, b"return 2");
+            assert!(!second.exists() && !source.join("Old").exists());
+            assert!(
+                !published
+                    .preserved
+                    .iter()
+                    .any(|path| path.ends_with("New/Main/init.luau"))
+            );
+            let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
+            assert_eq!(files.instances[1].name, "New");
+            if removed {
+                let script = folder.join("New/Main.luau");
+                assert_eq!(published.conflicts, [store.clone(), script]);
+            } else {
+                assert!(published.conflicts.is_empty(), "{:?}", published.conflicts);
+                assert_eq!(files.instances[3].attributes["Value"], json!(1));
+            }
         }
-        .remember(
-            &scopes,
-            &[],
-            &collect_publish_hashes(&fixture.root, &scopes)?,
-            SettledFiles::new(),
-        )?;
-        document("New", 0).write_file(&fixture.root.join(&store))?;
-        fs::remove_dir_all(source.join("Old"))?;
-        crate::system::files::atomic_write_file(&moved, b"return 2")?;
-        let mut stage = ExportProjectStage::create(
-            &fixture.root,
-            Path::new("src"),
-            &["ReplicatedStorage".into()],
-        )?;
-        document("Old", 1).write_file(&stage.project_root.join(&store))?;
-        let studio = stage.project_root.join(folder).join("Old/Main/init.luau");
-        crate::system::files::atomic_write_file(&studio, b"return 1")?;
-        stage.pull_guard = Some(SyncedFiles::read(state)?.unwrap().guard());
-        let published = stage.publish(&fixture.root, false)?;
-        assert_eq!(fs::read(&moved)?, b"return 2");
-        assert!(!second.exists() && !source.join("Old").exists());
-        assert!(
-            !published
-                .preserved
-                .iter()
-                .any(|path| path.ends_with("New/Main/init.luau"))
-        );
-        let files = SettingsBytecode::read_file(&fixture.root.join(&store))?;
-        assert_eq!(files.instances[1].name, "New");
-        assert_eq!(files.instances[3].attributes["Value"], json!(1));
         Ok(())
     }
 
@@ -6761,6 +6778,32 @@ mod publication_tests {
                 None,
             ),
             (
+                "renamed in Studio",
+                |studio, folder| {
+                    for (name, new, ending) in [
+                        ("Main", "Flat", ".luau"),
+                        ("init.story", "Tale", ".luau"),
+                        ("Sub", "Below", ""),
+                    ] {
+                        let named = studio.instances.iter_mut().find(|row| row.name == name);
+                        named.unwrap().name = new.into();
+                        let file = |name| folder.join(format!("Kit/{name}{ending}"));
+                        fs::rename(file(name), file(new)).unwrap();
+                    }
+                },
+                &[],
+                &[
+                    ("src/kit/Main.meta.json", None),
+                    ("src/kit/Flat.meta.json", Some(META)),
+                    ("src/kit/init.story.meta.json", None),
+                    ("src/kit/Tale.meta.json", Some(META)),
+                    ("src/kit/Sub/init.meta.json", None),
+                    ("src/kit/Below/init.meta.json", Some(META)),
+                    ("src/kit/init.meta.json", Some(META)),
+                ],
+                None,
+            ),
+            (
                 "the mapped folder removed in Studio",
                 |studio, folder| {
                     fs::remove_dir_all(folder.join("Kit")).unwrap();
@@ -6900,6 +6943,10 @@ mod publication_tests {
                 ("src/kit/init.meta.json", META),
                 ("src/kit/Plain.luau", "return 2\n"),
                 ("src/kit/Extra.spec.luau", "return 5\n"),
+                ("src/kit/init.story.luau", "return 6\n"),
+                ("src/kit/init.story.meta.json", META),
+                ("src/kit/Sub/Own.luau", "return 7\n"),
+                ("src/kit/Sub/init.meta.json", META),
                 ("src/kit/Plain.meta.json", "{}"),
                 ("src/kit/Note.txt", "old"),
                 ("src/kit/Data.json", "[1]"),

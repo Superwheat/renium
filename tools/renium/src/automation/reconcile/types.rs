@@ -594,6 +594,9 @@ pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
 ) -> Result<Value> {
+    if args.sends_parts_of_stores() {
+        return plain_push_input(args);
+    }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     let links = crate::project::package_links::link_cache_fingerprint(
         &args.project.project_root,
@@ -635,18 +638,24 @@ pub(super) struct FollowedBaseline {
 }
 
 impl FollowedBaseline {
-    pub(super) fn with_files(self) -> Option<VerifiedFullPush> {
-        let Some(files) = self.files else {
-            return Some(self.held);
+    /// Waits for its files. Gives whether they are known.
+    pub(super) fn wait_for_files(&mut self) -> bool {
+        let Some(files) = self.files.take() else {
+            return true;
         };
-        let files = files.join().ok()??;
-        Some(VerifiedFullPush {
-            project: files.project,
-            sourcemap: files.sourcemap,
-            pulled: files.pulled,
-            left: files.left,
-            ..self.held
-        })
+        let Some(files) = files.join().ok().flatten() else {
+            self.files = Some(std::thread::spawn(|| None));
+            return false;
+        };
+        self.held.project = files.project;
+        self.held.sourcemap = files.sourcemap;
+        self.held.pulled = files.pulled;
+        self.held.left = files.left;
+        true
+    }
+
+    pub(super) fn with_files(mut self) -> Option<VerifiedFullPush> {
+        self.wait_for_files().then_some(self.held)
     }
 
     /// Holds it for the requests after, as `keep_baseline` does.
@@ -895,6 +904,26 @@ pub(super) fn remember_pushed(
     project: &ProjectSnapshot,
 ) -> Result<()> {
     remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
+}
+
+/// `remember_pushed` where the files may have been edited since: what the
+/// stores held then is kept of `project`.
+pub(super) fn remember_beside_edits(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    paths: &[PathBuf],
+    project: &ProjectSnapshot,
+) -> Result<()> {
+    let root = Path::new(&context.root);
+    let edited = project.entries.iter().filter_map(|(path, entry)| {
+        let SnapshotEntry::File(sent) = entry else {
+            return None;
+        };
+        let is_edited =
+            is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
+        is_edited.then(|| (path.clone(), sent.clone()))
+    });
+    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
 }
 
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
@@ -2382,7 +2411,9 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
-    /// What the preference overwrote, as an answer says it.
+    /// The conflicts the preference settled, and what it overwrote as an
+    /// answer says it.
+    pub(crate) settled: Vec<Conflict>,
     pub(crate) preferred: Option<String>,
 }
 
