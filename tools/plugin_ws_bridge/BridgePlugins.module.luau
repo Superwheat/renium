@@ -228,8 +228,12 @@ function BridgePlugins.create(context)
 		local at: Vector2? = nil
 		local clicked: any = nil
 
+		local function there(wanted: string): any
+			return if panel then locate(panel, wanted) else (context.world(wanted))
+		end
+
 		local function holds(condition: string): boolean
-			if locate(panel, condition) then
+			if there(condition) then
 				return true
 			end
 			for alternative in string.gmatch(condition, "[^|]+") do
@@ -237,7 +241,7 @@ function BridgePlugins.create(context)
 				for _, part in string.split(alternative, " and ") do
 					part = string.match(part, "^%s*(.-)%s*$")
 					local gone = string.match(part, "^not (.+)$")
-					met = met and (locate(panel, gone or part) == nil) == (gone ~= nil)
+					met = met and (there(gone or part) == nil) == (gone ~= nil)
 				end
 				if met then
 					return true
@@ -312,7 +316,7 @@ function BridgePlugins.create(context)
 		end
 
 		local function click(action)
-			if action.optional and not locate(panel, action.path) then
+			if action.optional and not there(action.path) then
 				return
 			end
 			local object = point(action.path, action.x, action.y)
@@ -384,7 +388,8 @@ function BridgePlugins.create(context)
 					return holds(action.path)
 				end)
 				if not met then
-					error(`Waited {action.ms / 1000} s for {action.path}. "{name}" shows: {table.concat(linesOf(panel), ", ", 1)}`, 0)
+					local shows = if panel then `. "{name}" shows: {table.concat(linesOf(panel), ", ", 1)}` else ""
+					error(`Waited {action.ms / 1000} s for {action.path}{shows}`, 0)
 				end
 			end,
 			key = function(action)
