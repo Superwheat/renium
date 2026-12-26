@@ -2293,6 +2293,9 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
+	if ctx ~= nil and propertyName == "CollisionGroupData" then
+		ctx.noteCollisionGroups()
+	end
 	if token ~= nil then
 		token.writing = nil
 	end

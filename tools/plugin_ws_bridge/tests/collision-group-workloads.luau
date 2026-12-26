@@ -59,7 +59,7 @@ local function newInstance(className)
 end
 local module = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeCollisionGroups.module.luau"), {
 	environment = {
-		game = { GetService = function(_, name) return assert(({ PhysicsService = physics, CoreGui = coreGui })[name]) end },
+		game = { GetService = function(_, name) return assert(({ PhysicsService = physics, CoreGui = coreGui, EncodingService = {} })[name]) end },
 		Instance = { new = newInstance },
 	},
 })()
@@ -103,10 +103,21 @@ module.write(default)
 for _, name in { "A", "B" } do physics:RegisterCollisionGroup(name) end
 module.write(swapped)
 assert(module.read() == swapped, "groups did not change numbers")
+module.haveChanged()
+assert(not module.haveChanged())
+for _, change in {
+	function() physics:CollisionGroupSetCollidable("A", "B", false) end,
+	function() physics:UnregisterCollisionGroup("A") end,
+	function() physics:RegisterCollisionGroup("C") end,
+	function() module.write(default) end,
+} do
+	change()
+	assert(module.haveChanged() and not module.haveChanged(), "a change of the groups is told once")
+end
 physics:RegisterCollisionGroup("Cars")
 local stats = {}
 for _, name in { "Default", "Cars", "Car", "Car", "Boats" } do module.noteWrite(stats, name) end
 assert(stats.unregisteredCollisionGroups.Car == 2 and stats.unregisteredCollisionGroups.Boats == 1)
 assert(stats.unregisteredCollisionGroups.Cars == nil)
 assert(table.concat(stats.registeredCollisionGroups, " ") == "Default Cars")
-print("Collision groups: original RBXL bytes, exact rollback, no-op writes, malformed data, 32-group limit, free numbers and unregistered names passed")
+print("Collision groups: original RBXL bytes, exact rollback, no-op writes, malformed data, 32-group limit, free numbers, changes and unregistered names passed")

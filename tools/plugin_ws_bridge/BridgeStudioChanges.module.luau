@@ -132,6 +132,7 @@ local ALWAYS_RELEVANT_PROPERTIES: { [string]: boolean } = {
 	name = true,
 	parent = true,
 	source = true,
+	collisiongroupdata = true,
 	attributes = true,
 	attributereplicate = true,
 	attributesreplicate = true,
@@ -2092,7 +2093,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end)
 			end
 		end)
-		task.delay(duration, function()
+		task.spawn(function()
+			while not done and os.clock() < deadline do
+				task.wait(math.min(1, deadline - os.clock()))
+				api.noteCollisionGroups()
+			end
 			if not done then
 				timedOut = true
 				wakeEvent:Fire("timeout")
@@ -3663,6 +3668,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return propertyValueFingerprint(instance, "Source", source), directOk, directValue, true, source
 		end
 
+		if propertyName == "CollisionGroupData" then
+			local groups = config.collisionGroups.read()
+			return propertyValueFingerprint(instance, propertyName, groups), true, config.collisionGroups.encode(groups), true, groups
+		end
 		local okValue, value, fingerprintName = readPropertyValue(instance, propertyName)
 		if not okValue then
 			return nil, false, nil, false, nil
@@ -4961,7 +4970,25 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 	end
 
+	-- Studio signals no change of the collision groups, so whoever asks for
+	-- what changed has them compared first.
+	function api.noteCollisionGroups()
+		if not config.collisionGroups.haveChanged() then
+			return
+		end
+		if changedAt then
+			noteChange()
+		end
+		if exportPropertyObserver then
+			exportPropertyObserver(Workspace, "CollisionGroupData")
+		end
+		if state.watchedServices.Workspace then
+			observePropertyChange(Workspace, "Workspace", "CollisionGroupData")
+		end
+	end
+
 	function api.watchChanges()
+		api.noteCollisionGroups()
 		lastStep = undoStep()
 		changedAt = 0
 		if lastStep then

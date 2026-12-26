@@ -1,4 +1,5 @@
 local CoreGui = game:GetService("CoreGui")
+local EncodingService = game:GetService("EncodingService")
 local PhysicsService = game:GetService("PhysicsService")
 local CollisionGroups = {}
 
@@ -60,6 +61,27 @@ function CollisionGroups.read(): string
 		parts[#parts + 1] = string.pack("<BBi4s1", group.id, 4, group.mask, group.name)
 	end
 	return table.concat(parts)
+end
+
+-- The value a project file holds of that.
+function CollisionGroups.encode(data: string): any
+	return {
+		_type = "BinaryString",
+		base64 = buffer.tostring(EncodingService:Base64Encode(buffer.fromstring(data))),
+	}
+end
+
+-- Whether the groups are others than when this was last asked. Studio tells
+-- nobody that they changed.
+local last: string? = nil
+function CollisionGroups.haveChanged(): boolean
+	local parts = {}
+	for index, group in ipairs(PhysicsService:GetRegisteredCollisionGroups()) do
+		parts[index] = `{group.mask} {group.name}`
+	end
+	local before = last
+	last = table.concat(parts, "\0")
+	return before ~= nil and before ~= last
 end
 
 function CollisionGroups.write(data: string)
