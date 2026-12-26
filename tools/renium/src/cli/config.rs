@@ -270,7 +270,8 @@ fn apply_command(
             apply_bridge(matches, object, &mut args.bridge);
         }
         Commands::BridgeDaemon(args) => apply_bridge(matches, object, &mut args.bridge),
-        Commands::StudioChangeState(args) | Commands::LiveStart(args) => {
+        Commands::StudioChangeState(super::StudioChangeStateArgs { start: args, .. })
+        | Commands::LiveStart(args) => {
             apply_live_sync_defaults(
                 matches,
                 object,
