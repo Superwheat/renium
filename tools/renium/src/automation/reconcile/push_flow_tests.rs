@@ -452,6 +452,7 @@ fn summary(verified: bool) -> Map<String, Value> {
 #[test]
 fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     use crate::snapshot::export::file_publish_state;
+    use crate::tests::support::{settings_document, settings_instance};
     let fixture = Fixture::new()?;
     let context = &fixture.context;
     let bridge = fixture.bridge.as_ref().unwrap();
@@ -520,6 +521,38 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         synced()?.hashes[&file],
         crate::system::files::sha256_hex(b"new")
     );
+    // What both sides held of a script that Studio has otherwise moves with it.
+    let services = ["ReplicatedStorage", "ServerStorage"];
+    let file_of = |[service, name]: [&str; 2]| format!("src/{service}/{name}.luau").into();
+    let project = |script: [&str; 2], text: &str| -> Result<ProjectSnapshot> {
+        let mut entries = BTreeMap::from([(file_of(script), text.as_bytes().to_vec())]);
+        for service in services {
+            let mut rows = vec![settings_instance("root", service, service, None)];
+            let row = settings_instance("one", script[1], "ModuleScript", Some(0));
+            rows.extend((script[0] == service).then_some(row));
+            let store = encode_settings_bytecode(&settings_document(rows))?;
+            let path = PathBuf::from(format!("instances/{service}.renium"));
+            crate::system::files::atomic_write_file(&root.join(&path), &store)?;
+            entries.insert(path, store);
+        }
+        let entries = entries.into_iter();
+        let entries = entries.map(|(path, held)| (path, SnapshotEntry::File(held)));
+        Ok(ProjectSnapshot {
+            entries: entries.collect(),
+        })
+    };
+    let all: [PathBuf; 2] = ["src".into(), "instances".into()];
+    let was = [services[0], "Shared"];
+    for is in [[services[0], "Renamed"], [services[1], "Shared"]] {
+        remember_pushed(context, bridge, &all, &project(was, "held")?)?;
+        let unsent = [file_of(is)];
+        let moved = project(is, "files")?;
+        remember_sent(context, bridge, (&all, &unsent), &moved, &BTreeMap::new())?;
+        let hashes = synced()?.hashes;
+        let held = crate::system::files::sha256_hex(b"held");
+        assert_eq!(hashes.get(&unsent[0]), Some(&held), "{is:?}");
+        assert!(!hashes.contains_key(&file_of(was)), "{is:?}");
+    }
     Ok(())
 }
 
