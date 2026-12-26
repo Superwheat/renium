@@ -2033,7 +2033,7 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            let sent = changes.studio.clone();
+            let sent = (changes.studio.clone(), &*push_plan.changed_paths);
             let virtual_files =
                 super::push_flow::stage_sent_paths(&stage, sent, &merged, composed)?;
             log_reconcile_timing("staged project write", phase);
@@ -2821,6 +2821,16 @@ impl Coordinator {
             &mut prepared_settings,
             (!promoted_services.is_empty(), &kept),
         )?;
+        plan.unread.retain(|path| root.join(path).is_file());
+        if !plan.unread.is_empty() {
+            let unread = baseline_scopes(context, &plan.unread)?;
+            let seen = ScopeSet::new(&scopes);
+            if unread.iter().any(|path| !seen.contains(path)) {
+                let paths = [scopes, unread].concat();
+                return self
+                    .push_editor_changes_locked(context, key, bridge, &paths, guard, record);
+            }
+        }
         let order = std::mem::take(&mut plan.order);
         let order = plan.placed(context, order);
         plan.order.clone_from(&order);
@@ -2910,8 +2920,9 @@ impl Coordinator {
         log_reconcile_timing("incremental stage", phase);
         let phase = Instant::now();
         apply_snapshot_paths(&stage.project_root, &supporting_paths, &supporting)?;
+        let sent = (changed.clone(), &*plan.changed_paths);
         let virtual_files =
-            super::push_flow::stage_sent_paths(&stage, changed.clone(), &current, requires_stage)?;
+            super::push_flow::stage_sent_paths(&stage, sent, &current, requires_stage)?;
         log_reconcile_timing("incremental staged write", phase);
         let phase = Instant::now();
         let mut history =
