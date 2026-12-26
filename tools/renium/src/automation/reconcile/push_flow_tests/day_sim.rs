@@ -1898,6 +1898,7 @@ fn no_record(identity: &PairIdentity) -> PairRecord {
         local_file_digest: None,
         studio_checkpoint: None,
         differences: Vec::new(),
+        studio_differs: false,
     }
 }
 
@@ -1999,8 +2000,8 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 14] = [
-        95, 154, 186, 247, 318, 524, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
+    const FAILED: [u64; 15] = [
+        95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))

@@ -49,11 +49,12 @@ impl Batch {
     pub(super) fn run(
         &mut self,
         fields: &[NativeField<'_>],
+        recording: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
         let fields = &fields[..fields.len().min(NATIVE_FIELDS_PER_TASK)];
         match self {
-            Self::Engine(batch) => batch.run_fields(fields, timeout),
+            Self::Engine(batch) => batch.run_fields(fields, recording, timeout),
             #[cfg(test)]
             Self::Test(state, paths) => {
                 let _ = timeout;
@@ -61,7 +62,9 @@ impl Batch {
                     let name = format!("{}:{}", paths[field.target], field.property);
                     (name, field.text.map(str::to_owned))
                 });
-                state.borrow_mut().run(&fields.collect::<Vec<_>>())
+                let mut state = state.borrow_mut();
+                state.recordings.extend(recording.map(str::to_owned));
+                state.run(&fields.collect::<Vec<_>>())
             }
         }
     }
@@ -170,23 +173,25 @@ pub(super) fn prepare_terrain(
         .map(Terrain::Engine)
 }
 
-pub(super) fn register_history(pid: u32, title: &str, token: &str, terrain: bool) -> Result<()> {
+pub(super) fn register_history(pid: u32, title: &str, token: &str) -> Result<()> {
     #[cfg(test)]
     if TEST_ACCESS.with_borrow(Option::is_some) {
         return Ok(());
     }
-    serializer::register_history_if_available(pid, title, token, terrain).map(|_| ())
+    serializer::register_history_if_available(pid, title, token, true).map(|_| ())
 }
 
 #[cfg(test)]
-pub(super) type TestState = std::rc::Rc<std::cell::RefCell<TestAccess>>;
+pub(in crate::editor) type TestState = std::rc::Rc<std::cell::RefCell<TestAccess>>;
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct TestAccess {
+pub(in crate::editor) struct TestAccess {
     /// What the properties hold, by path and name.
     pub fields: std::collections::BTreeMap<String, String>,
     /// How many fields each task had, and of these how many it set.
     pub tasks: Vec<(usize, usize)>,
+    /// The recording of each task that set some for one.
+    pub recordings: Vec<String>,
     /// How many fields a task has time for, when not all.
     pub time: Option<usize>,
     /// Values that a setter leaves for a later task, each after some reads.
@@ -228,4 +233,4 @@ impl TestAccess {
     }
 }
 #[cfg(test)]
-thread_local! { pub(super) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }
+thread_local! { pub(in crate::editor) static TEST_ACCESS: std::cell::RefCell<Option<TestState>> = const { std::cell::RefCell::new(None) }; }

@@ -19,7 +19,12 @@ use rbx_dom_weak::types::{
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 
-use crate::{chunk::Chunk, core::RbxReadExt, deserializer::FileHeader, types::Type};
+use crate::{
+    chunk::Chunk,
+    core::RbxReadExt,
+    deserializer::FileHeader,
+    types::{Type, SESSION_CONTENT},
+};
 
 #[derive(Debug, Serialize)]
 pub struct DecodedModel {
@@ -717,7 +722,7 @@ impl DecodedValues {
                 for (v, ty) in values.iter_mut().zip(source_types) {
                     *v = match ty {
                         0 => SerializedContentType::None,
-                        1 => SerializedContentType::Uri(uris.pop_back().unwrap()),
+                        1 | SESSION_CONTENT => SerializedContentType::Uri(uris.pop_back().unwrap()),
                         2 => SerializedContentType::Object(objects.pop_back().unwrap()),
                         n => SerializedContentType::Unknown(n),
                     }

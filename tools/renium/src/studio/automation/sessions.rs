@@ -4,15 +4,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
+use std::thread;
 use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 
 use super::network::Preset;
+use super::result_text::compact_value;
 use super::{PlayLaunchPlan, Saves, SavesMode};
 use crate::daemon::{Caller, is_process_alive, request_caller};
-use crate::studio::bridge::{BridgeServer, request_edit_runtime};
+use crate::studio::bridge::{BridgeServer, BridgeTarget, request_edit_runtime};
 use crate::studio::diagnosis::a_kick_ended_the_test;
+use crate::studio::headless;
 use crate::system::LockRecover;
 
 /// What a session that ended with its Studio is said to have done.
@@ -133,31 +136,86 @@ pub(crate) fn closed(edit_runtime_id: &str) {
 
 impl Session {
     fn how_it_ended(&self) -> Option<String> {
-        let Some(end) = &self.ended else {
-            let began = SystemTime::now() - self.began.at.elapsed();
-            return a_kick_ended_the_test(self.studio, began).then(|| {
-                format!(
-                    "Studio itself ended the Play started {} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play",
-                    self.began.told()
-                )
-            });
-        };
-        Some(match end {
+        Some(match self.ended.as_ref()? {
             End::Command(how, event) => format!("Play was {how} {}", event.told()),
             End::StudioClosed => format!("The Play started {} {STUDIO_CLOSED}", self.began.told()),
         })
     }
+
+    /// How a session no command ended did, by the `status` of its Edit window.
+    fn how_it_ended_itself(&self, status: &Value) -> String {
+        let began = self.began.told();
+        let engine = headless::of(self.studio);
+        if let Some(why) = engine.and_then(|engine| engine.why_test_ended()) {
+            return format!("The Play started {began} is over: {why}");
+        }
+        if a_kick_ended_the_test(self.studio, SystemTime::now() - self.began.at.elapsed()) {
+            return format!(
+                "Studio itself ended the Play started {began} when its player was kicked: its dialog about an earlier kick is still open, and until Studio is closed and opened again every kick ends the Play"
+            );
+        }
+        if let Some(error) = status["lastError"].as_str() {
+            return format!("The Play started {began} ended with an error: {error}");
+        }
+        match end_test_value(status) {
+            Some(value) => format!(
+                "The Play started {began} ended by itself: `EndTest` was called with {value}"
+            ),
+            None => format!("The Play started {began} was ended in Studio, not by `EndTest`"),
+        }
+    }
 }
 
-/// When and by which command the last session of a window ended, or that Studio
-/// ended it. Asked only about a window whose Play is gone.
-pub(crate) fn how_it_ended(edit_runtime_id: &str) -> Option<String> {
-    SESSIONS.lock_recover().get(edit_runtime_id)?.how_it_ended()
+/// What the last test of an Edit window gave `EndTest`, by the window's `status`.
+pub(super) fn end_test_value(status: &Value) -> Option<Value> {
+    Some(compact_value(&status["lastResult"])).filter(|value| !value.is_null())
+}
+
+/// How the last session of a window ended: by which command and when, or by
+/// Studio or the game. None while it runs.
+pub(crate) fn how_it_ended(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<String> {
+    let session = || SESSIONS.lock_recover();
+    let told = session().get(edit_runtime_id)?.how_it_ended();
+    told.or_else(|| {
+        let status = super::ended_play_status(bridge, edit_runtime_id)?;
+        let sessions = session();
+        Some(sessions.get(edit_runtime_id)?.how_it_ended_itself(&status))
+    })
+}
+
+pub(super) fn has_server(bridge: &BridgeServer, edit_runtime_id: &str) -> bool {
+    let server = BridgeTarget::Server;
+    !bridge
+        .play_runtimes(server, Some(edit_runtime_id))
+        .is_empty()
+}
+
+/// How the session of a window ended whose server is gone, or goes: a headless
+/// engine knows at once that its test is over.
+pub(super) fn over(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<String> {
+    let asked = Instant::now();
+    while has_server(bridge, edit_runtime_id) {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+        let engine = edit.ok().and_then(headless::of);
+        let ends = engine.is_some_and(|engine| engine.in_test() == Some(false));
+        if !ends || asked.elapsed() >= super::TEST_END {
+            return None;
+        }
+        thread::sleep(super::PLAY_POLL);
+    }
+    let status = super::ended_play_status(bridge, edit_runtime_id)?;
+    let sessions = SESSIONS.lock_recover();
+    let Some(session) = sessions.get(edit_runtime_id) else {
+        return Some("The Play that was started in Studio has ended".to_string());
+    };
+    let told = session.how_it_ended();
+    Some(told.unwrap_or_else(|| session.how_it_ended_itself(&status)))
 }
 
 /// The answer to a request for a client of a window that has no Play.
-pub(crate) fn no_play() -> String {
-    let ended = request_edit_runtime().as_deref().and_then(how_it_ended);
+pub(crate) fn no_play(bridge: &BridgeServer) -> String {
+    let window = request_edit_runtime();
+    let ended = window.and_then(|window| how_it_ended(bridge, &window));
     let why = ended.unwrap_or_else(|| "No Play session is running".to_string());
     format!("{why}. `rbx play -s` starts one")
 }
@@ -308,6 +366,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::studio::bridge::routing_tests::fixture;
 
     fn by<T>(agent: &str, process: u32, command: &str, act: impl FnOnce() -> T) -> T {
         let done = crate::daemon::fixture_request_notices(Caller {
@@ -351,7 +410,10 @@ mod tests {
 
         by("ann", 8, "play -x", || ended(window, false));
         let ended_by_ann = "Play was stopped 0 s ago by `rbx play -x`";
-        assert_eq!(how_it_ended(window).as_deref(), Some(ended_by_ann));
+        assert_eq!(
+            how_it_ended(&fixture(), window).as_deref(),
+            Some(ended_by_ann)
+        );
         by("bob", 9, "play -r", begin);
         assert_eq!(hears("ann", 10), nothing);
 
@@ -403,7 +465,7 @@ mod tests {
         assert_eq!(hears("eve", "closed-2", "game", false), None);
         assert_eq!(hears("ann", "closed-2", "game", false).as_deref(), gone);
         assert_eq!(hears("ann", "closed-2", "game", false), None);
-        assert_eq!(how_it_ended("closed-2").as_deref(), gone);
+        assert_eq!(how_it_ended(&fixture(), "closed-2").as_deref(), gone);
         let (plan, saves) = launched_as("closed-2").unwrap();
         assert_eq!(
             (plan, saves.mode),

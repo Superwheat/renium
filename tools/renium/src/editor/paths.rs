@@ -1,5 +1,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use ahash::{AHashMap, AHashSet};
@@ -123,6 +125,7 @@ pub(crate) fn project_script_file_names(
     has_children: bool,
     class_name: &str,
     properties: &Map<String, Value>,
+    is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<(String, String)> {
     let naming = config::cached_script_naming(parent_dir);
     let policy = naming.extension;
@@ -135,7 +138,7 @@ pub(crate) fn project_script_file_names(
             } else {
                 parent_dir.join(format!("{fs_stem}{}", names.leaf_suffix))
             };
-            if path.is_file() {
+            if is_file(&path) {
                 return Some((names.source_file_name, names.leaf_suffix));
             }
         }
@@ -239,20 +242,66 @@ pub(crate) fn existing_script_path(
     alone.chain(in_folder).find(|path| is_file(path))
 }
 
+/// The file of the script that what is in `folder` stands below.
+pub(crate) fn script_of_folder(folder: &Path) -> Option<PathBuf> {
+    let (above, name) = (folder.parent()?, folder.file_name()?.to_str()?);
+    let contexts = [None, Some("Client"), Some("Plugin")];
+    let kinds = ["ModuleScript", "LocalScript"].map(|class| (class, None));
+    let kinds = (kinds.into_iter()).chain(contexts.map(|context| ("Script", context)));
+    kinds.into_iter().find_map(|(class_name, context)| {
+        let context = context.map(|name| (SOURCE_PATH_CONTEXT_PROPERTY.to_string(), json!(name)));
+        let properties = context.into_iter().collect();
+        existing_script_path(above, name, false, class_name, &properties, Path::is_file)
+    })
+}
+
 pub(crate) fn project_script_path(
     parent_dir: &Path,
     fs_stem: &str,
     has_children: bool,
     class_name: &str,
     properties: &Map<String, Value>,
+    is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let (source_file_name, leaf_suffix) =
-        project_script_file_names(parent_dir, fs_stem, has_children, class_name, properties)?;
+    let (source_file_name, leaf_suffix) = project_script_file_names(
+        parent_dir,
+        fs_stem,
+        has_children,
+        class_name,
+        properties,
+        is_file,
+    )?;
     Some(if has_children {
         parent_dir.join(fs_stem).join(source_file_name)
     } else {
         parent_dir.join(format!("{fs_stem}{leaf_suffix}"))
     })
+}
+
+/// The files of the folders asked about, each listed once a second file of it
+/// is: Windows takes as long to list a folder as to say whether one file is
+/// there.
+#[derive(Default)]
+pub(crate) struct ListedFiles(RefCell<HashMap<PathBuf, Option<HashSet<OsString>>>>);
+
+impl ListedFiles {
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let mut folders = self.0.borrow_mut();
+        let Some(files) = folders.get_mut(folder) else {
+            folders.insert(folder.to_path_buf(), None);
+            return path.is_file();
+        };
+        let files = files.get_or_insert_with(|| {
+            let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+            let files = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
+            files.map(|entry| entry.file_name()).collect()
+        });
+        // A link and another spelling of the name lead to a file as well.
+        files.contains(name) || path.is_file()
+    }
 }
 
 pub(crate) fn script_file_names_for_run_context(
@@ -302,8 +351,10 @@ pub(crate) fn build_editor_source_path_map(
         return HashMap::new();
     };
     let mut map = HashMap::new();
+    let listed = ListedFiles::default();
     let mut walk = EditorSourceMapWalk {
         document,
+        is_file: &|path| listed.has(path),
         children_by_parent: &children_by_parent,
         service,
         map: &mut map,
@@ -314,60 +365,23 @@ pub(crate) fn build_editor_source_path_map(
     map
 }
 
-/// Only cache parents visited by source paths. The caller clears a service's
-/// cache when its document structure changes, together with its child index.
-pub(crate) type EditorChildStemCache = HashMap<usize, HashMap<String, (usize, usize)>>;
-
-pub(crate) fn editor_source_index_with_cache(
+pub(crate) fn editor_source_index(
     document: &SettingsBytecode,
     service: &str,
     service_dir: &Path,
     source_path: &Path,
-    children_by_parent: &[Vec<usize>],
-    stems: &mut EditorChildStemCache,
+    children: &EditorDocumentIndex,
 ) -> Option<(usize, EditorSourceTarget)> {
     let spec = infer_editor_source_path_spec_in_service(service_dir, service, source_path)?;
-    let root_index = editor_service_root_index(document, service)?;
-    let mut parent_index = root_index;
-    let mut path_segments = vec![document.instances[root_index].name.clone()];
+    let mut index = editor_service_root_index(document, service)?;
+    let mut path_segments = vec![document.instances[index].name.clone()];
     let mut path_ordinals = vec![1];
-
-    for component in &spec.parent_components {
-        let (index, ordinal) = stems
-            .entry(parent_index)
-            .or_insert_with(|| {
-                editor_child_stems(
-                    document,
-                    children_by_parent
-                        .get(parent_index)
-                        .map_or(&[], Vec::as_slice),
-                )
-                .into_iter()
-                .map(|(index, stem, ordinal)| (normalized_child_stem_key(&stem), (index, ordinal)))
-                .collect()
-            })
-            .get(&normalized_child_stem_key(component))
-            .copied()?;
-        parent_index = index;
-        path_segments.push(document.instances[index].name.clone());
-        path_ordinals.push(ordinal);
+    for stem in spec.parent_components.iter().chain([&spec.instance_stem]) {
+        let child = children.child_by_stem(document, index, stem)?;
+        path_segments.push(document.instances[child].name.clone());
+        path_ordinals.push(children.name_ordinal(document, index, child));
+        index = child;
     }
-
-    let (index, ordinal) = stems
-        .entry(parent_index)
-        .or_insert_with(|| {
-            editor_child_stems(
-                document,
-                children_by_parent
-                    .get(parent_index)
-                    .map_or(&[], Vec::as_slice),
-            )
-            .into_iter()
-            .map(|(index, stem, ordinal)| (normalized_child_stem_key(&stem), (index, ordinal)))
-            .collect()
-        })
-        .get(&normalized_child_stem_key(&spec.instance_stem))
-        .copied()?;
     let instance = &document.instances[index];
     if instance.class_name != spec.class_name || !is_lua_source_class(&instance.class_name) {
         return None;
@@ -381,8 +395,6 @@ pub(crate) fn editor_source_index_with_cache(
             return None;
         }
     }
-    path_segments.push(instance.name.clone());
-    path_ordinals.push(ordinal);
     Some((
         index,
         EditorSourceTarget {
@@ -616,12 +628,17 @@ fn scripts_match_source_files(
     let mut missing = (files.iter())
         .map(|(path, _)| path_key(path))
         .collect::<HashSet<_>>();
+    let found = (files.iter())
+        .map(|(path, _)| path.as_path())
+        .collect::<HashSet<_>>();
+    let is_file = |path: &Path| found.contains(path) || path.is_file();
     let fileless = (scripts.iter().copied())
-        .zip(selected_editor_source_paths(
+        .zip(source_paths_among(
             document,
             service,
             service_dir,
             &scripts,
+            &is_file,
         ))
         .filter(|(_, path)| {
             !path
@@ -841,6 +858,23 @@ pub(crate) fn selected_editor_source_paths(
     service_dir: &Path,
     selected: &[usize],
 ) -> Vec<Option<PathBuf>> {
+    const ASKED_ALONE: usize = 8;
+    let listed = ListedFiles::default();
+    let is_file: &dyn Fn(&Path) -> bool = match selected.len() > ASKED_ALONE {
+        true => &|path| listed.has(path),
+        false => &|path| path.is_file(),
+    };
+    source_paths_among(document, service, service_dir, selected, is_file)
+}
+
+/// `selected_editor_source_paths` where `is_file` says which files exist.
+fn source_paths_among(
+    document: &SettingsBytecode,
+    service: &str,
+    service_dir: &Path,
+    selected: &[usize],
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Vec<Option<PathBuf>> {
     if !selected
         .iter()
         .any(|&index| is_lua_source_class(&document.instances[index].class_name))
@@ -862,6 +896,7 @@ pub(crate) fn selected_editor_source_paths(
         document,
         children: &|index| children.get(&index).map_or(&[][..], Vec::as_slice),
         contains_source: &contains_source,
+        is_file,
         out: &mut |index, path| {
             paths.insert(index, path);
         },
@@ -880,12 +915,14 @@ fn source_paths_for_rows(
     let _span = crate::app::profile::span("script paths");
     let mut out = vec![None; document.instances.len()];
     let contains_source = rows_with_sources(document, selected);
+    let listed = ListedFiles::default();
     let mut walk = EditorSourcePathWalk {
         document,
         children: &|index| {
             (children_by_parent.get(index)).map_or(&[][..], |children| children.as_slice())
         },
         contains_source: &contains_source,
+        is_file: &|path| listed.has(path),
         out: &mut |index, path| out[index] = Some(path),
     };
     walk.append_service(service, service_dir);
@@ -917,6 +954,7 @@ struct EditorSourcePathWalk<'a> {
     document: &'a SettingsBytecode,
     children: &'a dyn Fn(usize) -> &'a [usize],
     contains_source: &'a [bool],
+    is_file: &'a dyn Fn(&Path) -> bool,
     out: &'a mut dyn FnMut(usize, PathBuf),
 }
 
@@ -950,6 +988,7 @@ impl EditorSourcePathWalk<'_> {
             has_children,
             &instance.class_name,
             &instance.properties,
+            self.is_file,
         );
         if let Some(source_path) = source_path {
             (self.out)(index, source_path);
@@ -964,6 +1003,7 @@ impl EditorSourcePathWalk<'_> {
 
 struct EditorSourceMapWalk<'a> {
     document: &'a SettingsBytecode,
+    is_file: &'a dyn Fn(&Path) -> bool,
     children_by_parent: &'a [Vec<usize>],
     service: &'a str,
     map: &'a mut HashMap<String, EditorSourceTarget>,
@@ -1001,6 +1041,7 @@ impl EditorSourceMapWalk<'_> {
             has_children,
             &instance.class_name,
             &instance.properties,
+            self.is_file,
         );
         let is_source = source_path.is_some();
         if let Some(source_path) = source_path {

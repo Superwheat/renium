@@ -66,6 +66,7 @@ local function studio(role)
 			RunState = roblox.Enum.RunState.Stopped,
 			IsEdit = function() return role == "edit" end,
 			IsRunning = function() return role ~= "edit" and self.running end,
+			IsRunMode = function() return self.runMode end,
 			IsClient = function() return false end,
 			IsServer = function() return true end,
 			IsStudio = function() return true end,
@@ -78,6 +79,7 @@ local function studio(role)
 			PlayerRemoving = { Connect = function(_, handler) self.leave = handler end },
 		},
 	}
+	self.runService = services.RunService
 	local anyMember = setmetatable({ Connect = function() return { Disconnect = function() end } end }, {
 		__call = function() return {} end,
 	})
@@ -141,11 +143,21 @@ do
 	assert(listed.running and listed.players[1] == "Player1" and #listed.left == 0)
 	server.leave({ Name = "Player2" })
 	assert(server.play({ listPlayers = true }).left[1] == "Player2", "a start hears of a player who was kicked")
+	assert(server.play({}).mode == nil)
+	server.runMode = true
+	assert(server.play({}).mode == "run", "a Run that a person started has no player to wait for")
 	server.close()
 	assert(not server.play({}).running, "a server whose close callbacks run is ending")
 	server = studio("play-server")
 	server.running = false
-	assert(not server.play({ listPlayers = true }).running, "players of a server that does not run yet are not ready")
+	local early = server.play({ listPlayers = true })
+	assert(not early.running and early.paused == nil, "players of a server that does not run yet are not ready")
+	server.runService.RunState = roblox.Enum.RunState.Paused
+	assert(server.play({ listPlayers = true }).paused ~= nil, "a start hears of a test that a person paused")
+	local client = studio("play-client")
+	client.running = false
+	client.runService.RunState = roblox.Enum.RunState.Paused
+	assert(string.find(client.api.sendVirtualInput({}).error, "paused", 1, true), "input hears of it too")
 
 	server = studio("play-server")
 	server.endTestWorks = false

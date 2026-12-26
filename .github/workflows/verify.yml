@@ -27,7 +27,9 @@ concurrency:
 jobs:
   rust-quality:
     name: Rust format and lints
-    runs-on: ubuntu-latest
+    # Pushes compile on the machine the repository variable BUILD_MACHINE names,
+    # which pull requests never reach.
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.BUILD_MACHINE || '"ubuntu-latest"') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -37,6 +39,7 @@ jobs:
           components: clippy,rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: tools/renium
 
@@ -64,7 +67,7 @@ jobs:
     # own Mac, which pull requests never reach: hosted macOS machines were often
     # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
     # requests, manual runs and the nightly schedule.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
     timeout-minutes: 45
     steps:
       # The Mac keeps its target directory between runs; the checkout must not
@@ -76,7 +79,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
 
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: |
             tools/renium
@@ -128,69 +131,148 @@ jobs:
       - name: Test the report store Worker
         run: node --test tools/renium-reports/test/*.test.mjs
 
-  rust-windows-arm:
-    name: Rust tests (windows-11-arm)
-    # Windows ARM64 has no maintainer runner, so it runs on pull requests,
-    # manual dispatches and the nightly schedule rather than blocking pushes.
-    if: github.event_name != 'push'
-    runs-on: windows-11-arm
-    timeout-minutes: 30
+  windows-build:
+    name: Build for Windows (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ github.event_name == 'push' && fromJSON('["x86_64-pc-windows-msvc"]') || fromJSON('["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]') }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
-          workspaces: |
-            tools/renium
-            tools/renium-plugin-sdk
-            tools/vendor/rbx-dom
+          workspaces: tools/renium
+          key: ${{ matrix.target }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.25.0
+
+      # Microsoft's headers and libraries, which take a quarter of an hour to download.
+      - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0
+
+      # Verification builds use opt-level 1 without LTO; the integration tests
+      # also build renium.exe, which they and the smoke tests start.
+      - name: Build the CLI and its tests
+        env:
+          RENIUM_NO_AUDIO_HELPERS: "1"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
+          out=tools/renium/target/${{ matrix.target }}/fast
+          sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.executable != null and .profile.test) | .executable' > tests.txt
+          sed -i "s#^$PWD/##" tests.txt
+          pwd > built-at.txt
+          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $out/build/renium-*/out -name '*.exe' -o -path '*/build/renium-*/out/*' -name '*.dll') | zstd -q -T0 -3 -o windows-tests.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests-${{ matrix.target }}
+          path: windows-tests.tar.zst
+          compression-level: 0
+
+  windows-tests:
+    name: Rust tests (${{ matrix.os }})
+    needs: windows-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ github.event_name == 'push' && fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}]') || fromJSON('[{"os": "windows-latest", "target": "x86_64-pc-windows-msvc"}, {"os": "windows-11-arm", "target": "aarch64-pc-windows-msvc"}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # The tests hold the sources with the line ends of the machine they were
+      # built on.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: tools/renium-vscode-extension/.node-version
 
-      # Self-hosted workspaces keep target directories between runs; prune old
-      # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
-      - name: Bound the build cache
-        shell: pwsh
-        run: ./tools/prune-rust-cache.ps1
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tests-${{ matrix.target }}
 
-      - name: Run CLI tests
+      # The tests look for their files where they were built.
+      - name: Put the sources and the tests where they were built
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          zstd -q -d windows-tests.tar.zst -o windows-tests.tar
+          tar -xf windows-tests.tar built-at.txt
+          $root = (Split-Path -Qualifier $PWD) + (Get-Content built-at.txt)
+          git clone -q --no-hardlinks . $root
+          tar -xf windows-tests.tar -C $root
+          Remove-Item windows-tests.tar
+          "BUILT_AT=$root" >> $env:GITHUB_ENV
+
+      # Of a test program that crashes, Windows tells nothing but a number.
+      - name: Keep a dump of every crash
+        run: |
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value (Join-Path $env:RUNNER_TEMP "dumps") -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+
+      # The tests take about a minute. A test that hangs ends the job here
+      # instead of holding the runner until the job's own limit.
+      - name: Test the CLI
+        timeout-minutes: 20
         env:
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
-        run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
+          RENIUM_SIM_THREADS: "4"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:BUILT_AT "tools/renium")
+          foreach ($test in Get-Content (Join-Path $env:BUILT_AT "tests.txt")) { & (Join-Path $env:BUILT_AT $test) }
 
-      - name: Run plugin SDK tests
-        run: cargo test --locked --manifest-path tools/renium-plugin-sdk/Cargo.toml
+      - name: Say where a test program crashed
+        if: failure()
+        run: |
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP "dumps") -Filter *.dmp -ErrorAction Ignore | ForEach-Object {
+            & $cdb -z $_.FullName -y (Join-Path $env:BUILT_AT "tools\renium\target\${{ matrix.target }}\fast\deps") -c ".ecxr; kc 60; ~*kc 25; q"
+          }
 
-      - name: Run vendored rbx-dom tests
-        run: cargo test --locked --manifest-path tools/vendor/rbx-dom/Cargo.toml -p rbx_binary -p rbx_xml -p rbx_dom_weak -p rbx_types -p rbx_reflection -p rbx_reflection_database
-
-      - name: Test launchers
-        run: node tools/renium/tests/launcher-smoke.mjs
-
-      - name: Test the report store Worker
-        run: node --test tools/renium-reports/test/*.test.mjs
+      - name: Test the commands, the launchers and the report store Worker
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cli = Join-Path $env:BUILT_AT "tools/renium/target/${{ matrix.target }}/fast/renium.exe"
+          node tools/renium/tests/automation-replay.mjs $cli
+          node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
+          node tools/renium/tests/agent-docs-smoke.mjs $cli
+          node tools/renium/tests/launcher-smoke.mjs
+          node --test tools/renium-reports/test/*.test.mjs
 
   build-and-test:
-    name: Windows release build and extension
+    name: Studio plugin and extension
+    needs: windows-build
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-
-      - uses: dtolnay/rust-toolchain@1.95.0
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tools/renium
-          shared-key: windows-fast
 
       - name: Install rojo and lune
         env:
@@ -212,40 +294,18 @@ jobs:
           cache: npm
           cache-dependency-path: tools/renium-vscode-extension/package-lock.json
 
-      - name: Build the CLI and its tests
-        env:
-          RENIUM_NO_AUDIO_HELPERS: "1"
-          RUST_TEST_THREADS: "8"
-          RAYON_NUM_THREADS: "2"
-          CARGO_INCREMENTAL: "0"
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          # Paths of the build machine never reach the binary or the logs.
-          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$PWD=/renium --remap-path-prefix=$HOME=/home -C target-feature=+crt-static"
-          "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
-          # Verification builds use opt-level 1 without LTO; cargo test also
-          # builds target/fast/renium.exe via integration tests' CARGO_BIN_EXE_renium.
-          cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tests-x86_64-pc-windows-msvc
 
-      # The tests take about a minute. A test that hangs ends the job here
-      # instead of holding the runner until the job's own limit.
-      - name: Test the CLI
-        timeout-minutes: 20
-        env:
-          RENIUM_NO_AUDIO_HELPERS: "1"
-          RUST_TEST_THREADS: "8"
-          RAYON_NUM_THREADS: "2"
-          CARGO_INCREMENTAL: "0"
+      - name: Unpack the CLI
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
-          node tools/renium/tests/automation-replay.mjs tools/renium/target/fast/renium.exe
+          zstd -q -d windows-tests.tar.zst -o windows-tests.tar
+          tar -xf windows-tests.tar tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe
+          Remove-Item windows-tests.tar, windows-tests.tar.zst
+          "RENIUM_CLI_BUILD=$(Join-Path $PWD 'tools/renium/target/x86_64-pc-windows-msvc/fast/renium.exe')" >> $env:GITHUB_ENV
           node tools/renium-vscode-extension/scripts/sync-assets.mjs --docs-only
-          node tools/renium/tests/agent-docs-smoke.mjs tools/renium/target/fast/renium.exe
-          node tools/renium/tests/launcher-smoke.mjs
-          node --test tools/renium-reports/test/*.test.mjs
-          "RENIUM_CLI_BUILD=$(Join-Path $PWD 'tools/renium/target/fast/renium.exe')" >> $env:GITHUB_ENV
 
       - name: Build both Studio plugin formats
         run: |
@@ -329,7 +389,7 @@ jobs:
               $cliSha256.Dispose()
               $cliStream.Dispose()
             }
-            $expectedCliHash = (Get-FileHash -LiteralPath "tools/renium/target/fast/renium.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedCliHash = (Get-FileHash -LiteralPath $env:RENIUM_CLI_BUILD -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($packagedCliHash -ne $expectedCliHash) { throw "VSIX CLI does not match the built Renium CLI" }
           }
           finally {

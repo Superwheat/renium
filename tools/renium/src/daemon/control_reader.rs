@@ -1,5 +1,5 @@
 use std::io::{self, BufReader, Read};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::Shutdown;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -10,77 +10,22 @@ use crate::studio::bridge::BridgeRequestLease;
 use crate::system::LockRecover;
 use crate::system::net::SharedTcpStream;
 
-struct WakeableReader {
+struct PatientReader {
     stream: SharedTcpStream,
-    wake: TcpStream,
     state: Arc<Mutex<ConnectionState>>,
 }
 
-impl Read for WakeableReader {
+impl Read for PatientReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
         loop {
-            match wait_for_input(&self.stream, &self.wake) {
-                Ok(false) => return Ok(0),
-                Ok(true) => return self.stream.read(buffer),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            match self.stream.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error)
                     if error.kind() == io::ErrorKind::TimedOut
-                        && self.state.lock_recover().active.is_some() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
+                        && self.state.lock_recover().active.is_some() => {}
+                read => return read,
             }
         }
-    }
-}
-
-fn wait_for_input(stream: &TcpStream, wake: &TcpStream) -> io::Result<bool> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{
-            POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
-        };
-        let mut sockets = [stream, wake].map(|socket| WSAPOLLFD {
-            fd: socket.as_raw_socket() as usize,
-            events: POLLRDNORM,
-            revents: 0,
-        });
-        let result = unsafe { WSAPoll(sockets.as_mut_ptr(), 2, 30_000) };
-        if result < 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Control connection idle",
-            ));
-        }
-        Ok(sockets[1].revents == 0)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let mut sockets = [stream, wake].map(|socket| libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let result = unsafe { libc::poll(sockets.as_mut_ptr(), 2, 30_000) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Control connection idle",
-            ));
-        }
-        Ok(sockets[1].revents == 0)
     }
 }
 
@@ -96,13 +41,12 @@ pub(super) enum Request {
 }
 
 // One blocking reader per connection also observes EOF while a request executes.
-// No per-request monitor, socket peeking, or millisecond wakeup loop.
+// No per-request monitor, socket peeking, or millisecond wakeup loop, and no
+// second socket: a computer has only so many ports for all its commands.
 pub(super) struct ControlReader {
     stream: SharedTcpStream,
-    wake: TcpStream,
     requests: mpsc::Receiver<Request>,
     state: Arc<Mutex<ConnectionState>>,
-    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ControlReader {
@@ -111,13 +55,10 @@ impl ControlReader {
         on_cancel: impl Fn(&BridgeRequestLease) + Send + 'static,
     ) -> Result<Self> {
         let input = stream.clone();
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let wake = TcpStream::connect(listener.local_addr()?)?;
-        let wake_input = listener.accept()?.0;
         let (sender, requests) = mpsc::sync_channel(1);
         let state = Arc::new(Mutex::new(ConnectionState::default()));
         let reader_state = Arc::clone(&state);
-        let thread = thread::Builder::new()
+        thread::Builder::new()
             .name("renium-control-reader".into())
             .spawn(move || {
                 let _disconnect = crate::system::files::OnDrop::new(|| {
@@ -132,9 +73,8 @@ impl ControlReader {
                         on_cancel(&lease);
                     }
                 });
-                let mut reader = BufReader::new(WakeableReader {
+                let mut reader = BufReader::new(PatientReader {
                     stream: input,
-                    wake: wake_input,
                     state: Arc::clone(&reader_state),
                 });
                 loop {
@@ -156,10 +96,8 @@ impl ControlReader {
             })?;
         Ok(Self {
             stream,
-            wake,
             requests,
             state,
-            thread: Some(thread),
         })
     }
 
@@ -185,30 +123,19 @@ impl ControlReader {
 
 impl Drop for ControlReader {
     fn drop(&mut self) {
-        let _ = self.wake.shutdown(Shutdown::Both);
         let _ = self.stream.shutdown(Shutdown::Both);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::support::tcp_pair;
     use std::io::Write;
-    use std::net::TcpListener;
-
-    fn pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_nodelay(true).unwrap();
-        (client, listener.accept().unwrap().0)
-    }
 
     #[test]
     fn disconnect_cancels_active_request_without_polling() {
-        let (mut client, server) = pair();
+        let (mut client, server) = tcp_pair();
         let reader = ControlReader::start(server.into(), |_| {
             panic!("pending lease has no Studio operation to cancel")
         })
@@ -221,5 +148,9 @@ mod tests {
         assert!(reader.next().is_none());
         assert!(lease.is_cancelled());
         assert!(!reader.activate(Arc::new(BridgeRequestLease::new("late".into()))));
+
+        let (mut client, server) = tcp_pair();
+        drop(ControlReader::start(server.into(), |_| {}).unwrap());
+        assert_eq!(client.read(&mut [0]).unwrap(), 0, "the peer sees the end");
     }
 }

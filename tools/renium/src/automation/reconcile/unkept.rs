@@ -8,6 +8,7 @@
 use super::*;
 use crate::editor::types::PendingImportFields;
 use crate::rbx::encode::other_content_uri_name;
+use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::held::resolve;
 use crate::snapshot::export::is_store_path;
 
@@ -28,14 +29,23 @@ pub(crate) struct Unkept {
     /// The files' value; `Null` where they have none.
     #[serde(rename = "value", default)]
     files: Value,
-    /// Studio's value, once a capture has shown it.
-    #[serde(default)]
+    /// Studio's value, once a capture has shown it; `Null` where it has none.
+    #[serde(
+        rename = "holds",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shown"
+    )]
     studio: Option<Value>,
     #[serde(rename = "notKept", default)]
     reason: String,
     /// Whether Studio held its own value when it was last compared.
     #[serde(default)]
     differs: bool,
+}
+
+fn shown<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 /// How a capture of Studio reads the values that files describing instances
@@ -99,6 +109,9 @@ impl Unkept {
         let mut unkept = Self::deserialize(row).ok()?;
         unkept.attribute = row["kind"] == "attribute";
         unkept.differs = true;
+        if row["missing"] == true {
+            unkept.studio = Some(Value::Null);
+        }
         if unkept.reason.is_empty() {
             unkept.reason = "scripts cannot set it".into();
         }
@@ -289,18 +302,48 @@ impl Known {
         store: &[u8],
         held: impl Fn(&Unkept) -> Option<Value>,
     ) -> Result<Option<Vec<u8>>> {
-        let mut store = decode_settings_bytecode(store)?;
+        let (mut store, mut stored) = decode_for_property_edit(store)?;
+        let rows = (self.rows.iter())
+            .filter(|row| row.path_segments.starts_with(target))
+            .filter_map(|row| Some((row, row.row_in(&store, target)?)))
+            .collect::<Vec<_>>();
+        let places = rows.iter().map(|(_, place)| *place).collect::<Vec<_>>();
+        stored.materialize(&mut store, &places)?;
         let mut any = false;
-        for row in (self.rows.iter()).filter(|row| row.path_segments.starts_with(target)) {
-            if let Some(place) = row.row_in(&store, target)
-                && row.same(&row.held(&store.instances[place]), &row.files)
+        for (row, place) in rows {
+            if row.same(&row.held(&store.instances[place]), &row.files)
                 && let Some(held) = held(row)
             {
                 row.set(&mut store.instances[place], held);
                 any = true;
             }
         }
-        any.then(|| encode_settings_bytecode(&store)).transpose()
+        any.then(|| stored.encode(&store)).transpose()
+    }
+
+    /// The stores of `held`, a copy of Studio that a push or a pull left with
+    /// the files' values of these, as Studio holds them; `None` where a value
+    /// of it is not known.
+    fn as_studio_holds(
+        &self,
+        held: &ProjectSnapshot,
+        services: &[String],
+    ) -> Result<Option<HeldEntries>> {
+        let mut studio = HeldEntries::new();
+        if (self.rows.iter()).any(|row| row.is_of(services) && row.studio.is_none()) {
+            return Ok(None);
+        }
+        for (path, entry) in &held.entries {
+            let (Some(target), SnapshotEntry::File(store)) = (self.known_target(path), entry)
+            else {
+                continue;
+            };
+            let left = self.without(&target, store, |row| {
+                row.studio.clone().filter(|_| row.is_of(services))
+            })?;
+            studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::File(store)))));
+        }
+        Ok(Some(studio))
     }
 
     /// The store of `service` that a sync left, as Studio took it.
@@ -363,24 +406,49 @@ impl Known {
 }
 
 /// The pair's file of these where a push of `services` has any to send again:
-/// it reads Studio itself then, and what differs of them is found anew.
+/// it compares with what Studio holds in their place then, and what differs of
+/// them is found anew.
 pub(super) fn before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
-    services: &[String],
+    (key, services): (&str, &[String]),
 ) -> Result<Option<PathBuf>> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
-    let mut any = false;
+    let mut known = Known::read(unkept_path(Path::new(&context.root), key))?;
+    if !known.rows.iter().any(|row| row.is_of(services)) {
+        return Ok(None);
+    }
+    if let Some(runtime) = context.runtime_id.as_deref() {
+        join_pending_targeted_baseline(bridge, runtime);
+        let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
+        if let Some(mut held) = held
+            && let Some(studio) = known.as_studio_holds(&held.project, services)?
+            && !studio.keys().any(|path| held.left.changed.contains(path))
+        {
+            held.give_studios(studio);
+            (bridge.verified_full_pushes.lock_recover()).insert(runtime.to_string(), held);
+        }
+    }
     for row in known.rows.iter_mut().filter(|row| row.is_of(services)) {
-        any = true;
         known.changed |= std::mem::take(&mut row.differs);
     }
-    if any {
-        drop(take_baseline(context, bridge, &Value::Null));
-    }
     known.save()?;
-    Ok(any.then_some(known.path))
+    Ok(Some(known.path))
+}
+
+/// The stores of `held`, a copy of Studio that a pull left with the files'
+/// values where Studio did not take them, as a capture would read them.
+pub(super) fn as_captured(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    held: &ProjectSnapshot,
+) -> Result<HeldEntries> {
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let known = Known::read(unkept_path(Path::new(&context.root), &key))?;
+    if known.rows.is_empty() {
+        return Ok(HeldEntries::new());
+    }
+    let studio = known.as_studio_holds(held, &sync_services())?;
+    Ok(studio.unwrap_or_default())
 }
 
 /// Names what differs still after a push of `services`, and forgets the rest
@@ -461,6 +529,15 @@ pub(super) fn stand_in(
         }
     }
     known.save()
+}
+
+/// The services in which the pair knows of values that Studio did not keep.
+pub(super) fn known_services(root: &Path, key: &str) -> Result<HashSet<String>> {
+    let known = Known::read(unkept_path(root, key))?;
+    let services = known.rows.into_iter().map(|row| row.path_segments);
+    Ok(services
+        .filter_map(|path| path.into_iter().next())
+        .collect())
 }
 
 /// Verifies what a push left in Studio at the paths it changed.
@@ -611,6 +688,20 @@ pub(crate) fn note_not_taken(summary: &mut Map<String, Value>, writes: Vec<Value
     }
 }
 
+/// Whether a push left nothing unwritten but references whose target Studio
+/// lacks: those are empty there.
+pub(super) fn lacks_targets_alone(summary: &Map<String, Value>) -> bool {
+    let count = |key: &str| {
+        summary
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let noted = summary.get(NOT_TAKEN).and_then(Value::as_array);
+    let missing = (noted.into_iter().flatten()).filter(|row| row["missing"] == true);
+    count("unsupportedProperties") == missing.count()
+}
+
 /// Remembers what a push could not make Studio hold, and names what its
 /// summary does not name yet.
 pub(crate) fn settle(
@@ -625,6 +716,11 @@ pub(crate) fn settle(
         .flatten()
         .filter_map(Unkept::of_write)
         .collect::<Vec<_>>();
+    for field in &mut fields {
+        if let Some(read) = unkept.iter().find(|read| read.is_field_of(field)) {
+            field.studio.clone_from(&read.studio);
+        }
+    }
     let found = (unkept.into_iter())
         .filter(|field| !fields.iter().any(|known| known.is_field_of(field)))
         .collect::<Vec<_>>();

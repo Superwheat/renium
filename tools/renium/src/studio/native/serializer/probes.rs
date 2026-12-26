@@ -114,7 +114,9 @@ impl NativeOperation {
                 "`rbx perf assets` is unavailable; `rbx perf --seconds N` still gives texture memory as a whole"
             }
             Self::PackageActions => "plugin package actions where supported",
-            Self::StudioActions => "bridge commands where supported; `rbx save` is unavailable",
+            Self::StudioActions => {
+                "bridge commands where supported; `rbx save` works only in a Studio without a window"
+            }
             Self::PublishAs => "use Publish to Roblox As in Studio",
             Self::AudioGate => "audible output",
             Self::FpsUnlock => "Studio default frame rate pacing",
@@ -146,7 +148,8 @@ impl NativeOperation {
 pub(crate) enum Unjudged {
     /// The name of what only a running Studio shows.
     RunningOnly(&'static str),
-    /// Renium has no such operation on this platform, or not in this Studio.
+    /// Renium has no such operation on this platform, or not in this Studio as
+    /// it runs now.
     Unsupported(&'static str),
 }
 

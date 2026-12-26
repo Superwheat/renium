@@ -86,9 +86,6 @@ pub(crate) enum InnerError {
         actual_type_id: u8,
     },
 
-    #[error("'Content' type {0} is not implemented")]
-    BadContentType(i32),
-
     #[error("'PhysicalProperties' discriminator {0:b} is not supported")]
     BadPhysicalPropertiesType(u8),
 

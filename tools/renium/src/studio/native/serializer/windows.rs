@@ -150,8 +150,6 @@ const PARAM_CAPTURE_MODE: usize = 5880;
 const PARAM_PARENT_OFFSET: usize = 5884;
 const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
-const CAPTURE_MAX_BYTES: usize = 512 * 1024 * 1024;
-const CAPTURE_MAX_ROWS: usize = 2_000_000;
 const MAX_ROOTS: usize = 256;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
@@ -377,6 +375,14 @@ impl ProcessMemory {
                 self.pages.take();
             }
         })
+    }
+
+    /// Has a search read again what it read before, which Studio may have been
+    /// changing just then.
+    fn look_again(&self) {
+        if let Some(pages) = self.pages.borrow_mut().as_mut() {
+            pages.clear();
+        }
     }
 
     fn read(&self, address: usize, output: &mut [u8]) -> Result<()> {
@@ -1019,7 +1025,8 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
 }
 
 /// Whether these are the services of a place. Studio's own DataModel, in which
-/// its dialogs run, has no Lighting.
+/// its dialogs run, has most of them, but no ServerScriptService, and none of
+/// Lighting in a Studio without a window.
 fn has_required_data_model_roots(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
@@ -1032,9 +1039,10 @@ fn has_required_data_model_roots(
             Some("Players") => 2,
             Some("MaterialService") => 4,
             Some("Lighting") => 8,
+            Some("ServerScriptService") => 16,
             _ => 0,
         };
-        if found == 15 {
+        if found == 31 {
             return true;
         }
     }
@@ -1300,6 +1308,20 @@ pub(crate) fn prepare_context(pid: u32, title: &str) -> Result<()> {
     Ok(())
 }
 
+/// Searches the program file for what the first commands need of it, while its
+/// Studio still starts.
+pub(crate) fn search_ahead(pid: u32) -> Result<()> {
+    let modules = modules(pid)?;
+    let path = &studio_module(&modules)?.path;
+    package_layout(path)?;
+    undo_selection::layout(path)?;
+    observation::prepared(path)?;
+    serializer_trace(path)?;
+    LOADERS.get(path, loader::loader)?;
+    history_trace(path)?;
+    Ok(())
+}
+
 // Select the ordinary transport before staging mutations when this executable
 // has no supported reader contract. Invocation still revalidates live code,
 // target identities and DataModel ownership under the transaction's guard.
@@ -1347,6 +1369,7 @@ fn active_data_model_for_path(
     // Whoever asks meanwhile gets what this search finds.
     static SEARCH: Mutex<()> = Mutex::new(());
     let _searching = SEARCH.lock_recover();
+    memory.look_again();
     if let Some(data_model) = known() {
         return Ok(data_model);
     }
@@ -2636,10 +2659,9 @@ fn capture_lengths(header: &[u8], root_count: usize, file_size: u64) -> Result<(
     let bytes = usize::try_from(read_u64(header, 16)?)?;
     let identities = usize::try_from(read_u64(header, 24)?)?;
     anyhow::ensure!(
-        ((32..=CAPTURE_MAX_BYTES).contains(&bytes)
-            || (root_count == 0 && bytes == 0 && identities == 0))
+        (bytes >= 32 || (root_count == 0 && bytes == 0 && identities == 0))
             && identities.is_multiple_of(CAPTURE_ROW_SIZE)
-            && (root_count..=CAPTURE_MAX_ROWS).contains(&(identities / CAPTURE_ROW_SIZE))
+            && identities / CAPTURE_ROW_SIZE >= root_count
             && bytes
                 .checked_add(identities)
                 .and_then(|size| size.checked_add(CAPTURE_HEADER_SIZE))
@@ -3119,9 +3141,6 @@ mod capture_contract_tests {
         put_u32(&mut params, 8, 4);
         put_u64(&mut params, 24, 215);
         assert!(capture_lengths(&params, 2, total - 1).is_err());
-        put_u64(&mut params, 24, 216);
-        put_u64(&mut params, 16, CAPTURE_MAX_BYTES + 1);
-        assert!(capture_lengths(&params, 2, total).is_err());
         assert!(capture_remaining_ms(Instant::now(), Duration::ZERO).is_err());
     }
 }

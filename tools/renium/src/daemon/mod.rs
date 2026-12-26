@@ -454,9 +454,7 @@ pub(crate) fn can_respond_before_settle() -> bool {
 
 #[cfg(test)]
 pub(crate) fn fixture_early_response() -> impl Drop {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
+    let (client, stream) = crate::tests::support::tcp_pair();
     EARLY_RESPONSE.with(|slot| {
         *slot.borrow_mut() = Some(EarlyResponse {
             stream: stream.into(),
@@ -475,11 +473,9 @@ pub(crate) fn fixture_early_response() -> impl Drop {
 /// stops and gives their text.
 #[cfg(test)]
 pub(crate) fn fixture_request_notices(caller: Caller) -> impl FnOnce() -> Vec<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let stream = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+    let (client, stream) = crate::tests::support::tcp_pair();
     let sink = NoticeSink {
-        stream,
+        stream: stream.into(),
         id: 1,
         caller,
     };
@@ -601,6 +597,7 @@ fn send_operation_requests(
     requires_review: bool,
     mut send: impl FnMut(automation::Request) -> Result<automation::Response>,
 ) -> Result<automation::Response> {
+    let _span = crate::app::profile::span("the daemon's answer");
     let request = |op, p| automation::Request {
         v: automation::PROTOCOL_VERSION,
         id: current_millis().min(u128::from(u64::MAX)) as u64,
@@ -639,9 +636,9 @@ fn handle_daemon_control_connection(
     state: &automation::State,
     bridge_wait_seconds: f64,
 ) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let stream = crate::system::net::SharedTcpStream::from(stream);
+    stream.set_read_timeout(Some(DAEMON_CONTROL_IDLE_TIMEOUT));
     let monitor_bridge = Arc::clone(bridge);
     let reader = control_reader::ControlReader::start(stream.clone(), move |lease| {
         let _ = monitor_bridge.cancel_request_lease(lease);
@@ -1038,14 +1035,17 @@ fn push_daemon_endpoint(
 /// place it opens rather than the project's; beside a given file the pin
 /// stays, as the place the caller works on. The published place it opens is
 /// the place its resource lease is checked against, and a check writes
-/// nothing.
+/// nothing. The number of a Studio needs no place of a project with several.
 pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
-    let experience_only = matches!(
-        operation,
-        automation::op::PLACE_ADD | automation::op::PLACE_RENAME | automation::op::PLACE_REORDER
-    );
-    let opening = operation == automation::op::STUDIO_OPEN;
     let by_pid = automation::runtime::names_studio_pid(operation, parameters);
+    let experience_only = by_pid
+        || matches!(
+            operation,
+            automation::op::PLACE_ADD
+                | automation::op::PLACE_RENAME
+                | automation::op::PLACE_REORDER
+        );
+    let opening = operation == automation::op::STUDIO_OPEN;
     let text = |key: &str| {
         parameters
             .get(key)
@@ -1060,7 +1060,7 @@ pub(crate) fn bind_scope(operation: u16, parameters: &Value) -> Value {
     };
     json!({
         "place": place_filter().filter(|_| !by_pid && (!names("pin") || names("file"))),
-        "projectOnly": experience_only || by_pid || names("file") || names("place") || names("pin"),
+        "projectOnly": experience_only || names("file") || names("place") || names("pin"),
         "experienceOnly": experience_only,
         "opens": opens,
         "check": opening && parameters.get("check").and_then(Value::as_bool) == Some(true),
@@ -1114,7 +1114,7 @@ fn send_bind(bind: Value) -> Result<Option<automation::Response>> {
         id: current_millis().min(u128::from(u64::MAX)) as u64,
         op: automation::op::BIND,
         cx: None,
-        p: bind,
+        p: request_with_notices(bind),
     })
 }
 
@@ -1135,6 +1135,15 @@ fn try_bind_daemon_context(project_root: Option<&Path>, scope: &Value) -> Result
     let response = bind.r.context("Daemon bind response omitted its context")?;
     crate::plugins::verify_lease_ack(leased, &response)?;
     Ok(Some(response))
+}
+
+/// Whether more than one Studio fits what was asked for, which no wait for
+/// another one changes.
+fn fits_several(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<automation::DaemonFailure>()
+        .and_then(|failure| failure.detail.as_ref())
+        .is_some_and(|detail| detail["candidates"].is_array())
 }
 
 pub(crate) fn daemon_project_root(project: Option<&Path>) -> Option<&Path> {
@@ -1526,7 +1535,7 @@ fn ask_daemon(
         return Ok(Some(answer(operation, &parameters)).filter(|answer| !answer.is_null()));
     }
     let opcode = automation::opcode_by_id(operation)?;
-    let scope = bind_scope(operation, &parameters);
+    let mut scope = bind_scope(operation, &parameters);
     let bridge_wait_seconds = parameters
         .get("bridgeWaitSeconds")
         .and_then(Value::as_f64)
@@ -1639,8 +1648,12 @@ fn ask_daemon(
         let mut opened = false;
         let mut note = presence::WaitNote::new();
         while !ready(&context) && (diagnosis.is_null() || Instant::now() < deadline) {
+            let asked = Instant::now();
+            let until_look = next_look.saturating_duration_since(asked);
+            scope["waitSeconds"] = json!(until_look.as_secs_f64());
             match try_bind_daemon_context(project_root, &scope) {
                 Ok(bound) => context = bound,
+                Err(error) if fits_several(&error) => return Err(error),
                 Err(error) => bind_error = Some(error),
             }
             if ready(&context) {
@@ -1687,7 +1700,7 @@ fn ask_daemon(
                     note.tell(|| crate::studio::diagnosis::awaited(&diagnosis, limit));
                 }
             }
-            thread::sleep(delay);
+            thread::sleep(delay.saturating_sub(asked.elapsed()));
             delay = (delay * 2).min(Duration::from_millis(100));
         }
         if !ready(&context) {
@@ -1732,18 +1745,16 @@ fn ask_daemon(
 #[cfg(test)]
 mod notice_tests {
     use std::io::{BufRead, BufReader};
-    use std::net::{TcpListener, TcpStream};
 
     use super::*;
 
     #[test]
     fn a_connection_can_queue_its_next_request_during_settlement() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut client, server) = crate::tests::support::tcp_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let server = crate::system::net::SharedTcpStream::from(listener.accept().unwrap().0);
+        let server = crate::system::net::SharedTcpStream::from(server);
         let reader = control_reader::ControlReader::start(server.clone(), |_| {
             panic!("a completed client lease must not cancel settlement")
         })
@@ -1800,12 +1811,10 @@ mod notice_tests {
 
     #[test]
     fn early_reply_is_flushed_once_and_does_not_depend_on_the_caller_staying() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (client, server) = crate::tests::support::tcp_pair();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let server = listener.accept().unwrap().0;
         EARLY_RESPONSE.with(|slot| {
             *slot.borrow_mut() = Some(EarlyResponse {
                 stream: server.into(),
@@ -1892,9 +1901,7 @@ mod notice_tests {
             }
         });
         let state = automation::State::default();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (served, _) = listener.accept().unwrap();
+        let (client, served) = crate::tests::support::tcp_pair();
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let mut writer = client;
         thread::scope(|scope| {
@@ -1984,12 +1991,10 @@ mod connection_limit_tests {
 
     #[test]
     fn a_connection_over_the_limit_is_told_the_daemon_is_busy() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(address).unwrap();
+        let (mut client, served) = crate::tests::support::tcp_pair();
         writeln!(client, "{}", json!({"v": 1, "id": 7, "op": 0, "p": {}})).unwrap();
         let active = AtomicUsize::new(MAX_DAEMON_CONTROL_CONNECTIONS);
-        assert!(admit_control_connection(listener.accept().unwrap().0, &active).is_none());
+        assert!(admit_control_connection(served, &active).is_none());
         assert_eq!(
             active.load(Ordering::Relaxed),
             MAX_DAEMON_CONTROL_CONNECTIONS
@@ -2003,9 +2008,9 @@ mod connection_limit_tests {
         assert_eq!((error.c.as_str(), error.rt), ("busy", 1));
         assert!(error.m.contains("16 open connections"), "{}", error.m);
 
-        let _admitted = TcpStream::connect(address).unwrap();
+        let (_admitted, served) = crate::tests::support::tcp_pair();
         let active = AtomicUsize::new(MAX_DAEMON_CONTROL_CONNECTIONS - 1);
-        assert!(admit_control_connection(listener.accept().unwrap().0, &active).is_some());
+        assert!(admit_control_connection(served, &active).is_some());
         assert_eq!(
             active.load(Ordering::Relaxed),
             MAX_DAEMON_CONTROL_CONNECTIONS

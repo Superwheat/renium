@@ -8,7 +8,7 @@ use std::time::Instant;
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use rbx_dom_weak::types::{Ref as RbxRef, Variant as RbxVariant};
+use rbx_dom_weak::types::{Content as RbxContent, Ref as RbxRef, Variant as RbxVariant};
 use rbx_dom_weak::{InstanceBuilder as RbxInstanceBuilder, WeakDom as RbxWeakDom};
 use rbx_reflection::PropertyDescriptor as RbxPropertyDescriptor;
 use serde_json::{Map, Value, json};
@@ -59,6 +59,7 @@ use crate::settings::bytecode::{
 };
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::PublishFiles;
+use crate::studio::native::editor::rbx_variant_referent;
 use crate::system::files::{
     absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
     file_sha256_hex, hex, is_service_settings_file_name, resolve_existing_project_root,
@@ -185,6 +186,7 @@ pub(crate) struct RbxDomPaths<'a> {
     /// The number of an instance among its siblings of one name, and whether
     /// it has any.
     ordinals: AHashMap<RbxRef, (usize, bool)>,
+    keys: AHashMap<RbxRef, u128>,
 }
 
 impl<'a> RbxDomPaths<'a> {
@@ -192,6 +194,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: AHashMap::new(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -205,6 +208,7 @@ impl<'a> RbxDomPaths<'a> {
         Self {
             dom,
             ordinals: ordinals.collect(),
+            keys: AHashMap::new(),
         }
     }
 
@@ -239,6 +243,36 @@ impl<'a> RbxDomPaths<'a> {
         })
     }
 
+    /// A number for the path of an instance, the same in every tree that has
+    /// the path.
+    pub(crate) fn key(&mut self, referent: RbxRef) -> u128 {
+        let mut unknown = Vec::new();
+        let mut key = 0;
+        let mut current = referent;
+        while let Some(instance) = self.dom.get_by_ref(current) {
+            if let Some(known) = self.keys.get(&current) {
+                key = *known;
+                break;
+            }
+            unknown.push(current);
+            current = instance.parent();
+        }
+        for current in unknown.into_iter().rev() {
+            let part = rbx_dom_path_part(self.dom, current, 1, |current, parent, _| {
+                self.number(current, parent).0
+            });
+            if let Some(part) = part {
+                let half = |seed| {
+                    let hash = ahash::RandomState::with_seeds(seed, 2, 3, 4);
+                    u128::from(hash.hash_one((key, part)))
+                };
+                key = half(0) << 64 | half(1);
+            }
+            self.keys.insert(current, key);
+        }
+        key
+    }
+
     /// The names of a path, each with its number where siblings share it, so
     /// that the path leads to this instance alone.
     pub(crate) fn names(&mut self, referent: RbxRef) -> Vec<(String, Option<usize>)> {
@@ -250,6 +284,30 @@ impl<'a> RbxDomPaths<'a> {
         let numbers = numbers.map(|(ordinal, shared)| shared.then_some(ordinal));
         names.into_iter().zip(numbers).collect()
     }
+}
+
+/// The name an instance adds to a path and its number, which is `of_service`
+/// for a service. None for the root of a place.
+fn rbx_dom_path_part<T>(
+    dom: &RbxWeakDom,
+    current: RbxRef,
+    of_service: T,
+    number: impl FnOnce(RbxRef, RbxRef, &str) -> T,
+) -> Option<(&str, T)> {
+    let instance = dom.get_by_ref(current)?;
+    let parent = instance.parent();
+    let in_place = dom.root().class == "DataModel";
+    if current == dom.root_ref() && in_place {
+        return None;
+    }
+    let service_root = (current == dom.root_ref() || parent == dom.root_ref() && in_place)
+        && is_service_class(instance.class.as_str());
+    Some(if service_root {
+        (instance.class.as_str(), of_service)
+    } else {
+        let name = instance.name.as_str();
+        (name, number(current, parent, name))
+    })
 }
 
 /// The names of a path, each with what `number` gives of the instance, or
@@ -267,27 +325,11 @@ where
     let mut ordinals = Vec::new();
     let mut current = referent;
     while let Some(instance) = dom.get_by_ref(current) {
-        let parent = instance.parent();
-        if current != dom.root_ref() || instance.class.as_str() != "DataModel" {
-            let service_root = (current == dom.root_ref()
-                || (parent == dom.root_ref() && dom.root().class.as_str() == "DataModel"))
-                && is_service_class(instance.class.as_str());
-            segments.push(if service_root {
-                instance.class.to_string()
-            } else {
-                instance.name.clone()
-            });
-            let ordinal = if service_root {
-                of_service
-            } else {
-                number(current, parent, &instance.name)
-            };
+        if let Some((name, ordinal)) = rbx_dom_path_part(dom, current, of_service, &mut number) {
+            segments.push(name.to_string());
             ordinals.push(ordinal);
         }
-        if parent.is_none() {
-            break;
-        }
-        current = parent;
+        current = instance.parent();
     }
     segments.reverse();
     ordinals.reverse();
@@ -1795,6 +1837,7 @@ fn read_place_chunk_values(
                 )
             });
             let initial_size = crate::rbx::encode::synthesized_mesh_initial_size_from_values(
+                &row.class_name,
                 &values.properties,
                 mesh,
                 || ancestor_scales[index],
@@ -1915,6 +1958,9 @@ pub(crate) struct PlaceImportProperties {
     /// Each instance holds the members its store does, where a saved place
     /// gives every instance of a class the same ones.
     pub(crate) members_as_stored: bool,
+    /// Instances by their services and ids. Each gets its number here as its
+    /// UniqueId.
+    pub(crate) numbered: Vec<(String, String)>,
     /// For additive services built with the complete reference index, only these
     /// rows are imported; sibling scripts outside them do not read external files.
     pub(crate) additive_imported_rows: HashMap<String, HashSet<usize>>,
@@ -1930,6 +1976,7 @@ impl From<bool> for PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            numbered: Vec::new(),
             additive_imported_rows: HashMap::new(),
         }
     }
@@ -1945,6 +1992,7 @@ impl PlaceImportProperties {
             native_reader: false,
             virtual_files: None,
             members_as_stored: false,
+            numbered: Vec::new(),
             additive_imported_rows: HashMap::new(),
         }
     }
@@ -2272,6 +2320,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     Ok(move |import_properties: PlaceImportProperties| {
         let capture_logical_properties = import_properties.capture_logical;
         let members_as_stored = import_properties.members_as_stored;
+        let numbered = import_properties.numbered;
         struct ServiceBuild {
             instances: Vec<(usize, Option<RbxRef>, rbx_dom_weak::Instance)>,
             rows: Vec<(RbxRef, usize, SettingsBytecodeInstance)>,
@@ -2603,6 +2652,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                                             });
                                         let initial_size =
                                             crate::rbx::encode::synthesized_mesh_initial_size_from_raw(
+                                                &instance.class_name,
                                                 &row_props[local],
                                                 mesh,
                                                 || ancestor_scales[index],
@@ -2867,6 +2917,14 @@ pub(crate) fn prepare_rbx_place<'a>(
         crate::rbx::encode::normalize_export_dom(&mut dom, database, !members_as_stored);
         drop(normalize_span);
         log_timing("native editor place DOM assembly", phase_started);
+        for (number, (service, id)) in (1..).zip(&numbered) {
+            let ids = settings_ids_by_service.get(service);
+            let node = ids.and_then(|ids| dom.get_by_ref_mut(*ids.get(id)?));
+            if let Some(node) = node {
+                let number = rbx_dom_weak::types::UniqueId::new(number, 0, 0);
+                node.properties.insert("UniqueId".into(), number.into());
+            }
+        }
         // Reimports need the source identities as well as logical properties.
         // Reuse the already prepared index; ordinary file builds need no copy.
         let settings_ids_by_ref = if capture_logical_properties {
@@ -2902,6 +2960,15 @@ pub(crate) fn prepare_rbx_place<'a>(
 
 const IMPORT_BASE_FILE: &str = "import-base.json";
 
+/// The services of the imported place that Renium does not sync, as a place
+/// beside the stores of the others. The project keeps it, so that a build
+/// needs no other file.
+pub(crate) const OTHER_SERVICES_FILE: &str = "instances/other-services.rbxl";
+
+fn other_services(root: &Path) -> Option<PathBuf> {
+    Some(root.join(OTHER_SERVICES_FILE)).filter(|file| file.is_file())
+}
+
 fn record_import_base(root: &Path, place: &Path) -> Result<()> {
     let place = crate::system::files::canonical_path(place)
         .map(crate::system::files::strip_extended_prefix)
@@ -2909,6 +2976,7 @@ fn record_import_base(root: &Path, place: &Path) -> Result<()> {
     let record = json!({
         "path": place,
         "sha256": file_sha256_hex(&place)?,
+        "otherServices": other_services(root).map(|file| file_sha256_hex(&file)).transpose()?,
         "importedAt": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
@@ -2921,7 +2989,8 @@ fn record_import_base(root: &Path, place: &Path) -> Result<()> {
 /// The place the project was imported from, remembered under `.renium/` so
 /// that a later build can take the services it does not track (HttpService,
 /// AvatarSettings, PhysicsService, ...) and the root fields it cannot read
-/// from that file. With it stands the hash the file had.
+/// from that file. With it stands the hash the file had. None where the
+/// project has the other services of another import since, as from Git.
 pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, String)>> {
     let path = root.join(".renium").join(IMPORT_BASE_FILE);
     let bytes = match fs::read(&path) {
@@ -2933,17 +3002,33 @@ pub(crate) fn recorded_import_base(root: &Path) -> Result<Option<(PathBuf, Strin
     };
     let record: Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    if let Some(others) = other_services(root)
+        && record["otherServices"].as_str() != Some(&file_sha256_hex(&others)?)
+    {
+        return Ok(None);
+    }
     let field = |name: &str| record[name].as_str().unwrap_or_default().to_string();
     let place = PathBuf::from(field("path"));
     Ok((!place.as_os_str().is_empty()).then(|| (place, field("sha256"))))
 }
 
-/// Makes an imported place the base of the project's builds. One that gave
+/// Makes an imported place the base of the project's builds, and `others`,
+/// its services that Renium does not sync, part of the project. One that gave
 /// only some services does not take the place of a base that is still there.
-pub(crate) fn record_import(root: &Path, place: &Path, whole: bool) -> Result<bool> {
+pub(crate) fn record_import(
+    root: &Path,
+    place: &Path,
+    whole: bool,
+    others: Option<Vec<u8>>,
+) -> Result<bool> {
     let kept = recorded_import_base(root)?
         .filter(|(base, _)| !whole && base.is_file() && !same_file(base, place));
     if kept.is_none() {
+        match (others, other_services(root)) {
+            (Some(others), _) => write_bytes_if_changed(&root.join(OTHER_SERVICES_FILE), &others)?,
+            (None, Some(before)) => fs::remove_file(before)?,
+            (None, None) => {}
+        }
         record_import_base(root, place)?;
     }
     Ok(kept.is_none())
@@ -3026,6 +3111,58 @@ pub(crate) fn merge_build_into_read_base(
     Ok(merge_build_into_base_dom(build, dom, base_dom, geometry))
 }
 
+pub(crate) fn refer_to(value: &mut RbxVariant, target: RbxRef) {
+    *value = match value {
+        RbxVariant::Content(_) => RbxContent::from_referent(target).into(),
+        _ => target.into(),
+    };
+}
+
+/// A reference of a base's own instance into a service the build brings.
+struct ReferenceToBuilt {
+    owner: RbxRef,
+    property: rbx_dom_weak::Ustr,
+    to: RbxRef,
+    path: (Vec<String>, Vec<usize>),
+}
+
+fn references_to_built(build: &RbxPlaceBuild, base: &RbxWeakDom) -> Vec<ReferenceToBuilt> {
+    let built = |class: &str| {
+        let mut roots = build.service_roots.iter();
+        roots.find(|(service, _)| service == class)
+    };
+    let mut paths = RbxDomPaths::new(base);
+    let mut references = Vec::new();
+    for service in base.root().children() {
+        let root = base
+            .get_by_ref(*service)
+            .and_then(|root| built(&root.class));
+        let below = if root.is_some() { 1 } else { usize::MAX };
+        for instance in base.descendants_of(*service).take(below) {
+            let owner = root.map_or(instance.referent(), |(_, root)| *root);
+            for (name, value) in &instance.properties {
+                let Some(to) = rbx_variant_referent(value) else {
+                    continue;
+                };
+                let path = paths.parts(to);
+                if path
+                    .0
+                    .first()
+                    .is_some_and(|service| built(service).is_some())
+                {
+                    references.push(ReferenceToBuilt {
+                        owner,
+                        property: *name,
+                        to,
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    references
+}
+
 /// Moves the base's other services into the build and gives each built
 /// service root the fields of the base's that the build does not carry. Engine
 /// geometry the build lacks (collision hulls, union meshes) comes from the
@@ -3045,6 +3182,7 @@ pub(crate) fn merge_build_into_base_dom(
     // the small side: its other services move into the build, not the build
     // into the base.
     coerce_numeric_property_widths(&mut base_dom);
+    let references = references_to_built(build, &base_dom);
     let mut kept = base_dom.root().children().to_vec();
     for (service, referent) in &build.service_roots {
         let existing = kept.iter().position(|child| {
@@ -3084,6 +3222,16 @@ pub(crate) fn merge_build_into_base_dom(
     }
     kept.extend(build.service_roots.iter().map(|(_, referent)| *referent));
     drop(base_dom);
+    for reference in references {
+        let (names, ordinals) = &reference.path;
+        let there = rbx_dom_instance_by_path_unique(&dom, names, ordinals).ok();
+        let value = (dom.get_by_ref_mut(reference.owner))
+            .and_then(|owner| owner.properties.get_mut(&reference.property))
+            .filter(|value| rbx_variant_referent(value) == Some(reference.to));
+        if let Some(value) = value {
+            refer_to(value, there.unwrap_or_else(RbxRef::none));
+        }
+    }
     drop(services);
     let finish = crate::app::profile::span("save normalize merged values");
     crate::rbx::encode::finish_place_dom(&mut dom);
@@ -3124,7 +3272,8 @@ pub(crate) struct ProjectPlace {
 
 impl ProjectPlace {
     /// Builds `services` of the stores under `src_root` into the place at
-    /// `given`, or else into the one the project was imported from.
+    /// `given`, or else into the one the project was imported from, or into
+    /// what the project keeps of that.
     pub(crate) fn build(
         project_root: &Path,
         src_root: &Path,
@@ -3135,6 +3284,11 @@ impl ProjectPlace {
             Some(_) => None,
             None => recorded_import_base(project_root)?,
         };
+        let others = other_services(project_root);
+        let brought = (services.iter())
+            .filter(|service| service_settings_path(&src_root.join(service)).exists())
+            .cloned()
+            .collect::<HashSet<_>>();
         let mut notes = Vec::new();
         let from = |path: &Path| {
             format!(
@@ -3147,16 +3301,16 @@ impl ProjectPlace {
             if path.is_file() {
                 return Some(path.clone());
             }
-            notes.push(format!(
-                "Services and fields the project does not hold are missing, as {} is gone; import a place again, or name one with `rbx bep --base FILE`",
-                from(path)
-            ));
+            if others.is_none() || brought.len() < services.len() {
+                notes.push(format!(
+                    "Services and fields the project does not hold are missing, as {} is gone; import a place again, or name one with `rbx bep --base FILE`",
+                    from(path)
+                ));
+            }
             None
         });
-        let brought = (services.iter())
-            .filter(|service| service_settings_path(&src_root.join(service)).exists())
-            .cloned()
-            .collect();
+        let recorded = recorded.filter(|_| base.is_some());
+        let base = base.or(others);
         let read_base = || -> Result<Option<(PlaceBase, bool)>> {
             let Some(path) = &base else {
                 return Ok(None);
@@ -3317,7 +3471,8 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         None => (build(), None),
     };
     let mut place = place?;
-    if let Some(base) = place.base.as_ref().filter(|_| named && args.base.is_none()) {
+    let own = place.base == other_services(&project_root);
+    if let Some(base) = (place.base.as_ref()).filter(|_| named && args.base.is_none() && !own) {
         place.notes.insert(
             0,
             format!(
@@ -3345,6 +3500,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     }
     let base_source = match args.base {
         Some(_) => "argument",
+        None if own => "project",
         None => "import",
     };
     print_json_output(

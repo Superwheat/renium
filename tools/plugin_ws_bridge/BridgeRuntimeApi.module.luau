@@ -3553,12 +3553,18 @@ updateMouse()
 		end
 	end
 
+	local function whyPaused(): string?
+		return if RunService.RunState == Enum.RunState.Paused
+			then "This test is paused in Studio and goes on once Resume is pressed there; `rbx play -r` starts a new one"
+			else nil
+	end
+
 	local gamepadProfile, pausedProfile
 	function api.sendVirtualInput(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
 		if not RunService:IsRunning() or not RunService:IsClient() then
-			return { ok = false, error = "Virtual input requires a Play client" }
+			return { ok = false, error = whyPaused() or "Virtual input requires a Play client" }
 		end
 		lastPress.touched = lastPress.touched or UserInputService.TouchEnabled
 		if params.gamepadProfile then
@@ -3905,12 +3911,11 @@ updateMouse()
 			heldKeys[keyCode] = if not down then nil elseif sent then "native" else true
 			-- The game takes a key on its next input step, which a busy client
 			-- reaches some frames later.
-			local deadline = os.clock() + KEY_OBSERVE_SECONDS
 			local pressed
-			repeat
-				RunService.Heartbeat:Wait()
+			observed(KEY_OBSERVE_SECONDS, function()
 				pressed = gameHoldsKey(keyCode)
-			until pressed == down or os.clock() >= deadline
+				return pressed == down
+			end)
 			if pressed ~= nil then
 				keysObserved[keyCode.Name] = pressed == down
 			end
@@ -5893,7 +5898,7 @@ updateMouse()
 		assertOperationOwnership(operationGeneration)
 		if (runtimeContext.bridgeRole == "play-server" or runtimeContext.bridgeRole == "play-client")
 			and not RunService:IsRunning() then
-			return { ok = false, error = "This Play runtime is stopping or restarting",
+			return { ok = false, error = whyPaused() or "This Play runtime is stopping or restarting",
 				context = if runtimeContext.bridgeRole == "play-server" then "server" else "client" }
 		end
 		local code = tostring(params.code or "")
@@ -6294,7 +6299,7 @@ updateMouse()
 			engineStarted = playSession.engineStarted,
 			executing = playSession.executionPending,
 			sessionDevice = deviceSession and deviceSession.current,
-			mode = playSession.mode,
+			mode = playSession.mode or (if RunService:IsRunMode() then "run" else nil),
 			players = playSession.players,
 			launchNonce = playSession.launchNonce,
 			endedLaunchNonce = playSession.endedLaunchNonce,
@@ -6442,6 +6447,7 @@ updateMouse()
 				ok = true,
 				action = "players",
 				running = RunService:IsRunning(),
+				paused = whyPaused(),
 				players = testPlayerNames(),
 				left = leftNames,
 				spawns = game:GetService("Players").CharacterAutoLoads,

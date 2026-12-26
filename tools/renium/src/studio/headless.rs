@@ -2,7 +2,7 @@
 //! runs Studio's engine answers here over a local port. In all else the engine
 //! is a Studio as any other, with Renium's plugin in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,6 +49,8 @@ const PID: &str = if cfg!(target_os = "linux") {
 
 /// The engine ends this long after the last request.
 const IDLE_SECONDS: &str = "1800";
+/// The renderer stays this long after a picture: a new one takes 1 to 3 s.
+const RENDERER_SECONDS: f64 = 60.0;
 // Its first start on Linux fetches Roblox Studio.
 const START_LIMIT: Duration = Duration::from_secs(1200);
 const OPEN_LIMIT: Duration = Duration::from_secs(120);
@@ -55,6 +58,7 @@ const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
 // A game that runs gets up to 30 s for its last moment.
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
+const FAILURE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The file in which a running program says how to reach it.
 #[derive(Clone, PartialEq)]
@@ -122,6 +126,7 @@ impl View {
         Film {
             drawing: self.begin("capture", film, seconds),
             left: Frames { file, frame: 0 },
+            read: VecDeque::new(),
             begun: None,
         }
     }
@@ -131,6 +136,13 @@ impl View {
         let drawn = |seconds: f64| json!({ "on": self.on, "seconds": seconds });
         self.session.call("draw", drawn(0.0), CAPTURE_LIMIT)?;
         Ok(self.begin("draw", drawn(seconds), seconds))
+    }
+
+    /// Loads what is on view, so that a picture is quick that is asked for
+    /// within `seconds`.
+    pub(crate) fn load(&self, seconds: f64) -> Result<()> {
+        let stays = json!({ "on": self.on, "seconds": 0.0, "linger": seconds + RENDERER_SECONDS });
+        self.session.call("draw", stays, CAPTURE_LIMIT).map(drop)
     }
 
     fn begin(&self, method: &'static str, parameters: Value, seconds: f64) -> Drawing {
@@ -192,6 +204,8 @@ pub(crate) struct Film {
     // Ends before what it left is removed.
     drawing: Drawing,
     left: Frames,
+    /// Frames that were read ahead, in order.
+    read: VecDeque<(Picture, SystemTime)>,
     begun: Option<(SystemTime, Instant)>,
 }
 
@@ -203,8 +217,28 @@ struct Frames {
 
 impl Frames {
     fn next(&self) -> PathBuf {
+        self.at(self.frame)
+    }
+
+    fn at(&self, frame: u32) -> PathBuf {
         let name = self.file.file_stem().unwrap_or_default().to_string_lossy();
-        (self.file).with_file_name(format!("{name}-{:05}.png", self.frame))
+        (self.file).with_file_name(format!("{name}-{frame:05}.png"))
+    }
+
+    /// The frames that lie there by now, several at once where the reading
+    /// is behind the drawing.
+    fn take(&mut self) -> Result<Vec<(Picture, SystemTime)>> {
+        let ahead = (self.frame..).take(rayon::current_num_threads());
+        let files = ahead.map(|frame| self.at(frame));
+        let drawn = files.take_while(|file| file.exists()).collect::<Vec<_>>();
+        self.frame += drawn.len() as u32;
+        let read = |file: PathBuf| {
+            let drawn = fs::metadata(&file)?.modified()?;
+            let picture = read_picture(&file);
+            fs::remove_file(&file)?;
+            Ok((picture?, drawn))
+        };
+        drawn.into_par_iter().map(read).collect()
     }
 
     fn sound(&self) -> PathBuf {
@@ -225,23 +259,20 @@ impl Film {
     /// The next frame and when it was drawn; `None` without `wait` where it is
     /// not drawn yet.
     pub(crate) fn next(&mut self, wait: bool) -> Result<Option<(Picture, Instant)>> {
-        let file = self.left.next();
-        let drawn = loop {
+        let (picture, drawn) = loop {
+            if let Some(read) = self.read.pop_front() {
+                break read;
+            }
             let over = self.drawing.is_over()?;
-            match fs::metadata(&file) {
-                Ok(drawn) => break drawn.modified()?,
-                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-                Err(_) => {}
+            self.read.extend(self.left.take()?);
+            if self.read.is_empty() {
+                ensure!(!over, "Headless Studio ended the recording");
+                if !wait {
+                    return Ok(None);
+                }
+                thread::sleep(Duration::from_millis(2));
             }
-            ensure!(!over, "Headless Studio ended the recording");
-            if !wait {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_millis(2));
         };
-        let picture = read_picture(&file)?;
-        fs::remove_file(&file)?;
-        self.left.frame += 1;
         let (first, begun) = *self.begun.get_or_insert((drawn, Instant::now()));
         let since = drawn.duration_since(first).unwrap_or_default();
         Ok(Some((picture, begun + since)))
@@ -265,6 +296,9 @@ impl Film {
 enum Ready {
     Failed {
         error: String,
+        /// Told by a window, in which its user can open another place.
+        #[serde(default)]
+        place: Value,
     },
     Listens {
         port: u16,
@@ -306,7 +340,7 @@ pub(crate) fn program() -> Result<PathBuf> {
 pub(crate) fn open(
     program: &Path,
     target: &StudioReopenTarget,
-    started: impl FnOnce(u32),
+    started: impl FnMut(u32),
 ) -> Result<u32> {
     let plugin = crate::app::setup::bundled_plugin()
         .context("The Studio plugin Renium.rbxm is not beside Renium. Install Renium again")?;
@@ -318,7 +352,7 @@ fn open_with(
     plugin: &Path,
     sessions: &Path,
     target: &StudioReopenTarget,
-    started: impl FnOnce(u32),
+    mut started: impl FnMut(u32),
 ) -> Result<u32> {
     let target = StudioReopenTarget {
         file: target.file.as_deref().map(place_file_path),
@@ -350,7 +384,12 @@ fn open_with(
     let opened = opening
         .join()
         .unwrap_or_else(|_| bail!("Opening the place in headless Studio failed"))
-        .and_then(|_| engine.context("Headless Studio names no engine"));
+        .and_then(|status| {
+            // On a busy computer it answered nothing before this.
+            let late = engine.is_none().then(|| engine_in(&status)).flatten();
+            late.into_iter().for_each(started);
+            (engine.or(late)).context("Headless Studio names no engine")
+        });
     if opened.is_err() {
         let _ = session.close();
     }
@@ -371,14 +410,63 @@ pub(crate) fn note_use(pid: u32) {
     thread::spawn(move || of(pid).map(|session| session.call("ping", json!({}), STATUS_LIMIT)));
 }
 
-/// What an engine that nobody used saved apart as it ended, where the place
-/// `target` had changes that were not saved. It is told once.
-pub(crate) fn unsaved_copy(target: &StudioReopenTarget) -> Option<String> {
-    unsaved_copy_in(&folder().ok()?, target)
+/// What the engine that had the place `target` before left to tell: why it
+/// ended by itself, and where it saved changes as nobody used it any more. It
+/// is told once.
+pub(crate) fn left_behind(target: &StudioReopenTarget) -> Option<String> {
+    let sessions = folder().ok()?;
+    let windows = sessions_in(&sessions).chain(super::renium::windows());
+    told_of(
+        crash_of(windows, target),
+        unsaved_copies_in(&sessions, target),
+    )
 }
 
-fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<String> {
-    let copies = fs::read_dir(sessions).ok()?.flatten();
+/// The engine that ended by itself names the copy it left in its own way.
+fn told_of(crash: Option<String>, copies: Vec<String>) -> Option<String> {
+    let named = |copy: &String| crash.as_ref().is_some_and(|crash| crash.contains(copy));
+    let (named, idle): (Vec<_>, Vec<_>) = copies.into_iter().partition(named);
+    let own =
+        |copy: &String| own_path(copy).map_or(copy.clone(), |path| path.display().to_string());
+    let crash = crash
+        .map(|crash| (named.iter()).fold(crash, |crash, copy| crash.replace(copy, &own(copy))));
+    let idle = (!idle.is_empty()).then(|| {
+        let copies = idle.iter().map(own).collect::<Vec<_>>().join(", ");
+        format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}.")
+    });
+    let told = [crash, idle].into_iter().flatten().collect::<Vec<_>>();
+    (!told.is_empty()).then(|| told.join(" "))
+}
+
+fn sessions_in(folder: &Path) -> impl Iterator<Item = Session> + use<> {
+    let files = fs::read_dir(folder).into_iter().flatten().flatten();
+    files
+        .map(|entry| entry.path())
+        .filter(|file| file.extension() == Some(OsStr::new("json")))
+        .map(Session)
+}
+
+fn crash_of(
+    sessions: impl Iterator<Item = Session>,
+    target: &StudioReopenTarget,
+) -> Option<String> {
+    sessions
+        .filter_map(|session| {
+            let why = session.failure()?;
+            if !same_place(&session.place()?, target) {
+                return None;
+            }
+            session.forget();
+            Some(format!(
+                "The Studio that had this place open ended by itself: {}.",
+                why.trim_end_matches('.')
+            ))
+        })
+        .last()
+}
+
+fn unsaved_copies_in(sessions: &Path, target: &StudioReopenTarget) -> Vec<String> {
+    let copies = fs::read_dir(sessions).into_iter().flatten().flatten();
     copies
         .map(|entry| entry.path())
         .filter(|note| note.extension() == Some(OsStr::new("recovered")))
@@ -388,12 +476,9 @@ fn unsaved_copy_in(sessions: &Path, target: &StudioReopenTarget) -> Option<Strin
                 return None;
             }
             fs::remove_file(note).ok()?;
-            Some(own_path(said["copy"].as_str()?)?.display().to_string())
+            Some(said["copy"].as_str()?.to_owned())
         })
-        .reduce(|copies, copy| format!("{copies}, {copy}"))
-        .map(|copies| {
-            format!("Nobody used this place for a while and it closed with unsaved changes. They are in {copies}")
-        })
+        .collect()
 }
 
 /// The session a process belongs to: its engine, or a server or client of its
@@ -446,13 +531,7 @@ pub(crate) fn of(pid: u32) -> Option<Session> {
 
 #[cfg(windows)]
 fn find(pid: u32) -> Option<Session> {
-    let sessions = fs::read_dir(folder().ok()?)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|file| file.extension() == Some(OsStr::new("json")))
-        .map(Session)
+    let sessions = sessions_in(&folder().ok()?)
         .chain(super::renium::windows())
         .filter_map(|session| Some((session.process()?, session)))
         .collect::<std::collections::HashMap<_, _>>();
@@ -537,12 +616,13 @@ pub(crate) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -
 
 /// The place that the program names by its file or its numbers.
 fn named_place(place: &Value) -> Option<StudioReopenTarget> {
+    let id = |name| place[name].as_i64().filter(|id| *id > 0);
     let target = StudioReopenTarget {
         file: place.as_str().and_then(own_path),
-        game_id: place["universeId"].as_i64(),
-        place_id: place["placeId"].as_i64(),
+        game_id: id("universeId"),
+        place_id: id("placeId"),
     };
-    (target.file.is_some() || target.place_id.is_some()).then_some(target)
+    target.names_a_place().then_some(target)
 }
 
 /// Starts a program, which outlives this process, and tells how to ask whether
@@ -591,6 +671,22 @@ fn start(
     Ok(move || !crate::daemon::is_process_alive(pid))
 }
 
+/// The processes a `status` names: `edit`, and the server and clients of a test.
+fn processes_in(status: &Value) -> Vec<(String, u32)> {
+    let processes = status["processes"].as_array().into_iter().flatten();
+    let named = |process: &Value| {
+        let pid = process[PID].as_u64()?.try_into().ok()?;
+        Some((process["name"].as_str()?.to_owned(), pid))
+    };
+    processes.filter_map(named).collect()
+}
+
+/// The pid of the engine that holds the place.
+fn engine_in(status: &Value) -> Option<u32> {
+    let mut processes = processes_in(status).into_iter();
+    processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
+}
+
 impl Session {
     fn start(
         program: &Path,
@@ -611,11 +707,14 @@ impl Session {
         let session = Self(sessions.join(format!("{now}-{}.json", std::process::id())));
         fs::write(session.place_file(), serde_json::to_vec(place)?)?;
         let [listen, plugin] = [&session.0, plugin].map(engine_path);
+        let stays = RENDERER_SECONDS.to_string();
         let arguments = [
             "--listen",
             &listen,
             "--idle",
             IDLE_SECONDS,
+            "--linger",
+            &stays,
             "--plugin",
             &plugin,
         ];
@@ -629,7 +728,7 @@ impl Session {
             let over = ended();
             match session.ready()? {
                 Some(Ready::Listens { .. }) => return Ok(session),
-                Some(Ready::Failed { error }) => {
+                Some(Ready::Failed { error, .. }) => {
                     let _ = fs::remove_file(&session.0);
                     bail!("Headless Studio did not start: {error}");
                 }
@@ -653,26 +752,34 @@ impl Session {
 
     /// Removes the files of a program that has ended or failed.
     fn forget_dead(&self) {
+        let older = |file: &Path, limit| {
+            let at = fs::metadata(file).and_then(|file| file.modified());
+            at.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > limit))
+        };
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
             Ok(Some(Ready::Listens { port, .. })) => connect(port, STATUS_LIMIT * 2)
                 .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused),
-            // Another Renium may still start it, or read why that failed.
-            Ok(_) => fs::metadata(self.place_file())
-                .and_then(|file| file.modified())
-                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > START_LIMIT)),
+            // Its place may still open again, which tells why it ended.
+            Ok(Some(Ready::Failed { .. })) => older(&self.0, FAILURE_KEPT),
+            // Another Renium may still start it.
+            Ok(None) => older(&self.place_file(), START_LIMIT),
             Err(_) => false,
         };
         if ended {
-            let _ = fs::remove_file(&self.0);
-            let _ = fs::remove_file(self.place_file());
+            self.forget();
         }
+    }
+
+    fn forget(&self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.place_file());
     }
 
     /// Why the program, or the engine of a window, could not start.
     pub(crate) fn failure(&self) -> Option<String> {
         match self.ready() {
-            Ok(Some(Ready::Failed { error })) => Some(error),
+            Ok(Some(Ready::Failed { error, .. })) => Some(error),
             _ => None,
         }
     }
@@ -759,21 +866,13 @@ impl Session {
         Some(self.status().ok()?["preparing"].as_str()?.to_owned())
     }
 
-    /// Its processes by name: `edit`, and the server and clients of a test.
     fn processes(&self) -> Result<Vec<(String, u32)>> {
-        let status = self.status()?;
-        let processes = status["processes"].as_array().into_iter().flatten();
-        let named = |process: &Value| {
-            let pid = process[PID].as_u64()?.try_into().ok()?;
-            Some((process["name"].as_str()?.to_owned(), pid))
-        };
-        Ok(processes.filter_map(named).collect())
+        Ok(processes_in(&self.status()?))
     }
 
     /// The pid of the engine that holds the place.
     pub(super) fn engine(&self) -> Option<u32> {
-        let mut processes = self.processes().ok()?.into_iter();
-        processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
+        engine_in(&self.status().ok()?)
     }
 
     /// The server and the clients of the test it runs.
@@ -786,18 +885,49 @@ impl Session {
 
     /// Whether it runs or ends a test. The processes of one outlive its
     /// DataModels, and the place takes no save until then.
-    pub(crate) fn in_test(&self) -> bool {
-        let play = self.status().map(|mut status| status["play"].take());
-        play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
+    pub(crate) fn in_test(&self) -> Option<bool> {
+        Some(self.status().ok()?["play"].as_str()? != "Stopped")
+    }
+
+    /// Why it ended its last test, where it did so for the memory that took.
+    pub(crate) fn why_test_ended(&self) -> Option<String> {
+        Some(self.status().ok()?["ended"].as_str()?.to_owned())
+    }
+
+    /// Whether its window waits for a person to sign in. The place opens then.
+    pub(crate) fn is_signed_out(&self) -> bool {
+        (self.status()).is_ok_and(|status| status["signed_in"] == false)
     }
 
     /// The place that is open or opens. The one in a window is asked for, since
     /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
-        match fs::read(self.place_file()) {
-            Ok(place) => serde_json::from_slice(&place).ok(),
-            Err(_) => named_place(&self.status().ok()?["place"]),
+        if let Ok(place) = fs::read(self.place_file()) {
+            return serde_json::from_slice(&place).ok();
         }
+        match self.ready() {
+            Ok(Some(Ready::Failed { place, .. })) => named_place(&place),
+            _ => named_place(&self.status().ok()?["place"]),
+        }
+    }
+
+    /// The title that Studio's own window would have.
+    pub(crate) fn title(&self) -> Option<String> {
+        let name = match self.place() {
+            Some(place) => match (place.file, place.place_id) {
+                (Some(file), _) => file.display().to_string(),
+                (None, id) => format!("Place {}", id?),
+            },
+            None => self.status().ok()?["place"]["name"].as_str()?.to_owned(),
+        };
+        Some(format!("{name} - Roblox Studio"))
+    }
+
+    /// Says that a test in the engine itself comes soon, so that it reads by
+    /// then what every test needs.
+    pub(crate) fn expect_test(self, runs: bool) {
+        let mode = json!({ "mode": if runs { "run" } else { "solo" } });
+        thread::spawn(move || self.call("prepare", mode, STATUS_LIMIT));
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
@@ -855,17 +985,23 @@ mod tests {
             let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
             let engine = engine.trim().parse::<u32>().ok();
             let answer = match request["method"].as_str().unwrap() {
-                "open" if request["params"]["path"] == path => {
-                    thread::sleep(Duration::from_millis(200));
-                    json!({ "result": {} })
+                "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
+                method @ ("open" | "status") => {
+                    if method == "open" {
+                        assert_eq!(request["params"]["path"], path);
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    json!({ "result": {
+                        "signed_in": !place.with_file_name("signed-out").exists(),
+                        "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
+                        "play": "Running(Solo)",
+                        "ended": "it took 9 GB",
+                        "processes": [
+                            { "name": "edit", "pid": 32, "unix_pid": engine },
+                            { "name": "server", "pid": 36, "unix_pid": 7 },
+                        ],
+                    } })
                 }
-                "status" => json!({ "result": {
-                    "play": "Running(Solo)",
-                    "processes": [
-                        { "name": "edit", "pid": 32, "unix_pid": engine },
-                        { "name": "server", "pid": 36, "unix_pid": 7 },
-                    ],
-                } }),
                 "capture" => {
                     let path = request["params"]["path"].as_str().unwrap();
                     let pixels = if request["params"]["on"] == "client" {
@@ -907,14 +1043,35 @@ mod tests {
         }
     }
 
+    fn one_too_busy_to_answer_is_named_by_its_opening(
+        home: &StandIn,
+        start: impl Fn(&mut dyn FnMut(u32)) -> u32,
+    ) {
+        fs::write(home.0.join("busy"), "").unwrap();
+        let mut told = None;
+        let pid = start(&mut |pid| told = Some(pid));
+        assert_eq!(told, Some(pid));
+        crate::studio::input::terminate_studio_process(pid).unwrap();
+    }
+
+    fn a_copy_is_told_once(copies: Vec<String>) {
+        let idle = told_of(None, copies.clone()).unwrap();
+        assert!(idle.starts_with("Nobody") && idle.contains("/copy.rbxl"));
+        let ended = told_of(Some(format!("It ended; a copy is {}.", copies[0])), copies).unwrap();
+        assert!(ended.ends_with("/copy.rbxl.") && !ended.contains("Nobody"));
+        assert_eq!(told_of(None, Vec::new()), None);
+    }
+
     fn draws_until_dropped(view: &View) {
         assert!(view.has_graphics_card().unwrap());
+        view.load(5.0).unwrap();
         drop(view.draw(5.0).unwrap());
         let mut drawn = std::mem::take(&mut *DRAWN.lock_recover());
         drawn.sort_unstable();
         assert_eq!(
             drawn,
             [
+                r#"draw {"linger":65.0,"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":0.0}"#,
                 r#"draw {"on":"client","seconds":5.0}"#,
                 r#"finish {"on":"client"}"#,
@@ -967,6 +1124,12 @@ mod tests {
         }));
         let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
         assert_eq!(windows(), (vec![pid], vec![]));
+        assert!(!session.is_signed_out());
+        assert_eq!(session.why_test_ended().as_deref(), Some("it took 9 GB"));
+        let signed_out = session.0.with_file_name("../signed-out");
+        fs::write(&signed_out, "").unwrap();
+        assert!(session.is_signed_out());
+        fs::remove_file(&signed_out).unwrap();
         session.close().unwrap();
         for file in [&session.0, &session.place_file()] {
             fs::remove_file(file).unwrap();
@@ -1013,7 +1176,7 @@ mod tests {
             "of another home folder"
         );
         assert_eq!(session.tests(), [7]);
-        assert!(session.in_test());
+        assert_eq!(session.in_test(), Some(true));
         let hangs = home.0.join("hangs");
         fs::write(&hangs, "").unwrap();
         for limit in [STATUS_LIMIT * 2, STATUS_LIMIT / 2] {
@@ -1030,6 +1193,16 @@ mod tests {
         }
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
+        assert!(
+            session
+                .title()
+                .unwrap()
+                .ends_with("/My Game.rbxl - Roblox Studio")
+        );
+        let place = fs::read(session.place_file()).unwrap();
+        fs::remove_file(session.place_file()).unwrap();
+        assert_eq!(session.title().unwrap(), "Place1 - Roblox Studio");
+        fs::write(session.place_file(), place).unwrap();
         let left = fs::read_dir(home.0.join("sessions")).unwrap().flatten();
         let left = left.map(|file| file.file_name().into_string().unwrap());
         assert!(
@@ -1040,6 +1213,10 @@ mod tests {
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
+
+        one_too_busy_to_answer_is_named_by_its_opening(&home, |told| {
+            start(&home, "My Game.rbxl", told).unwrap()
+        });
 
         for (script, says) in [
             (
@@ -1058,9 +1235,28 @@ mod tests {
         let named = |name: &str| engine_path(&home.0.join(name));
         let said = json!({ "place": named("My Game.rbxl"), "copy": named("copy.rbxl") });
         fs::write(&note, said.to_string()).unwrap();
-        let told = |file: &str| unsaved_copy_in(&sessions, &target(&home, file));
-        assert_eq!(told("copy.rbxl"), None);
-        assert!(told("My Game.rbxl").unwrap().contains("/copy.rbxl"));
+        let told = |file: &str| unsaved_copies_in(&sessions, &target(&home, file));
+        assert!(told("copy.rbxl").is_empty());
+        a_copy_is_told_once(told("My Game.rbxl"));
         assert!(!note.exists());
+
+        let crashed = Session(sessions.join("1-1.json"));
+        let place = serde_json::to_vec(&target(&home, "My Game.rbxl")).unwrap();
+        fs::write(crashed.place_file(), place).unwrap();
+        fs::write(&crashed.0, r#"{"error":"the engine ended (0xc0000005)"}"#).unwrap();
+        crashed.forget_dead();
+        let window = Session(sessions.join("77.json"));
+        let said = json!({ "error": "stopped working.", "place": named("copy.rbxl") });
+        fs::write(&window.0, said.to_string()).unwrap();
+        fs::write(home.0.join("copy.rbxl"), "").unwrap();
+        let told = |file: &str| crash_of(sessions_in(&sessions), &target(&home, file));
+        assert_eq!(told("other.rbxl"), None);
+        assert!(told("My Game.rbxl").unwrap().contains("(0xc0000005)"));
+        assert!(told("copy.rbxl").unwrap().ends_with(" stopped working."));
+        assert!(
+            [&crashed.0, &crashed.place_file(), &window.0]
+                .iter()
+                .all(|file| !file.exists())
+        );
     }
 }

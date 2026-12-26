@@ -3,7 +3,6 @@ use crate::settings::equivalence::{CanonicalizeCache, DigestSink, SettingsAlignm
 use crate::snapshot::types::NativeSettingsProperty;
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, Hasher};
-use std::io;
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy)]
@@ -11,113 +10,34 @@ struct ConversionScope<'a, 'b> {
     lookup: &'a SettingsBinaryInstanceLookup<'b>,
     instance_count: usize,
     budget: &'a DecodeBudget,
-    string_ids: &'a SettingsStringIdMap<'a>,
-    /// Where the size of the encoded store is counted, for a conversion that
-    /// has a limit to keep.
-    wire_bytes: Option<&'a AtomicUsize>,
 }
 
 pub(super) fn convert(state: &ServiceState) -> Result<SettingsBytecode> {
+    const CONVERT_CHUNK_ROWS: usize = 1024;
     let _span = crate::app::profile::span("captured store document");
     let records = collect_service_settings_binary_instances(state);
     let lookup = build_settings_binary_instance_lookup(state, &records);
-    let summary = collect_settings_binary_summary(state, &lookup, &records)?;
-    let budget = if let Ok(extra_budget) = proven_budget(&records, &lookup, &summary) {
-        extra_budget
-    } else {
-        DecodeBudget::for_file(0)
+    let scope = ConversionScope {
+        lookup: &lookup,
+        instance_count: records.len(),
+        budget: &DecodeBudget::unlimited(),
     };
-    match convert_prepared(state, &records, &lookup, &summary, &budget) {
-        Ok(document) => Ok(document),
-        Err(_) => {
-            let _span = crate::app::profile::span("captured store exact limit check");
-            drop(summary);
-            if records.len() >= 32_768 {
-                crate::daemon::memory::release_between_phases();
-            }
-            let encoded = blocks::encode_state(state, (&records, &lookup), None, None, None)?;
-            if records.len() >= 32_768 {
-                crate::daemon::memory::release_between_phases();
-            }
-            decode_settings_bytecode_holding(&encoded)
-        }
-    }
-}
-
-/// Returns a `DecodeBudget` strictly bounded by what `decode_settings_bytecode`
-/// would allow on the encoded v12 file of `records` and `summary`, reserving
-/// headroom for block frames, pooled-string table copies, and shared payloads.
-/// Only computes the structure+pool compressed lower bound when `records` is
-/// large enough to potentially exceed `DecodeBudget::for_file(0)`.
-fn proven_budget(
-    records: &[SettingsBinaryInstance<'_>],
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    summary: &SettingsBinarySummary<'_>,
-) -> Result<DecodeBudget> {
-    let base = DecodeBudget::for_file(0).remaining.load(Ordering::Relaxed);
-    let estimated = records
-        .len()
-        .saturating_mul(INSTANCE_BYTES)
-        .saturating_add(summary.copied_string_bytes)
-        .saturating_add(
-            summary
-                .property_group_counts
-                .iter()
-                .filter(|((name, _), _)| !SETTINGS_RECORD_FIELDS.contains(name))
-                .map(|((name, kind), &count)| {
-                    count.saturating_mul(VALUE_SLOT_BYTES + name.len() + value_kind_bytes(*kind))
-                })
-                .fold(0usize, usize::saturating_add),
-        );
-    if estimated < (base / 10).saturating_mul(9) {
-        return Ok(DecodeBudget::new(base));
-    }
-    let long_strings = summary
-        .string_counts
-        .keys()
-        .map(Cow::as_ref)
-        .filter(|text| text.len() >= blocks::POOL_MIN_BYTES)
-        .collect::<Vec<_>>();
-    let pooled_bytes = long_strings
-        .iter()
-        .map(|text| text.len())
-        .fold(0usize, usize::saturating_add);
-    let block_count = records.len().div_ceil(blocks::BLOCK_ROWS);
-    let min_file_bytes = blocks::min_encoded_file_bytes(records, lookup, &long_strings)?;
-    let total_budget = DecodeBudget::for_file(min_file_bytes)
-        .remaining
-        .load(Ordering::Relaxed);
-    let short_bytes = summary
-        .string_counts
-        .keys()
-        .map(|text| text.len())
-        .filter(|&len| len < blocks::POOL_MIN_BYTES)
-        .fold(0usize, usize::saturating_add);
-    let reserve = MAX_SETTINGS_BYTECODE_BYTES
-        .saturating_add(block_count.saturating_mul(pooled_bytes))
-        .saturating_add(block_count.saturating_mul(short_bytes.min(MAX_SETTINGS_BYTECODE_BYTES)));
-    let proved = total_budget.saturating_sub(reserve);
-    Ok(DecodeBudget::new(proved.max(base)))
-}
-
-#[cfg(test)]
-pub(super) fn convert_with_budget(
-    state: &ServiceState,
-    budget: &DecodeBudget,
-) -> Result<SettingsBytecode> {
-    let records = collect_service_settings_binary_instances(state);
-    let lookup = build_settings_binary_instance_lookup(state, &records);
-    let summary = collect_settings_binary_summary(state, &lookup, &records)?;
-    convert_prepared(state, &records, &lookup, &summary, budget)
+    let chunks = (records.par_chunks(CONVERT_CHUNK_ROWS))
+        .map(|records| convert_chunk(state, records, scope))
+        .collect::<Result<Vec<_>>>()?;
+    let instances = chunks.into_iter().flatten().collect::<Vec<_>>();
+    validate_settings_hierarchy(&instances)?;
+    Ok(SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances,
+    })
 }
 
 /// A digest of everything this state holds, except what its viewport camera
 /// holds: a pull puts the stored camera back whatever the captured one says.
 /// A store's document comes from its state alone, so two states with one
 /// digest give one document apart from that camera, and no document is built
-/// to find that out. No decoder memory limit applies: the digest only says
-/// whether this is a state a pull took before, and that pull decided whether
-/// its store may be written.
+/// to find that out.
 pub(super) fn pulled_digest<'a>(
     state: &'a ServiceState,
     prebuilt: Option<(
@@ -172,8 +92,6 @@ fn validate_records_and_camera(
         if record.parent_index.is_none() {
             root_count += 1;
         }
-        check_settings_string_len(record.name.len())?;
-        check_settings_string_len(record.class_name.len())?;
         match &record.settings_id {
             SettingsBinaryId::NumericDebug(id) => {
                 if prev_debug.is_some_and(|p| *id <= p) {
@@ -185,7 +103,6 @@ fn validate_records_and_camera(
                 if text.is_empty() {
                     bail!("Settings bytecode instance {index} has an empty settings id");
                 }
-                check_settings_string_len(text.len())?;
                 all_debug = false;
                 strictly_inc = false;
             }
@@ -260,13 +177,11 @@ fn validate_records_and_camera(
             states[index] = 2;
         }
     }
-    let budget = DecodeBudget::new(MAX_SETTINGS_BYTECODE_BYTES);
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: n,
         budget: &budget,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
     let mut root_idx = None;
     let mut cameras: Vec<(usize, SettingsBytecodeInstance)> = Vec::new();
@@ -551,17 +466,27 @@ fn told_alone(
     told_alone_with_reference(&reference, state, records, lookup)
 }
 
+/// How the instances of a pulled state stand beside those of the stored file.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Beside {
+    /// Each but the viewport camera is the same as the one at its place.
+    Same,
+    /// What differs is neither one of same-named siblings nor below one.
+    InPlace,
+    Unsure,
+}
+
 /// What a pull of `state` leaves of the stored file `stored` where no pull
 /// remembers that file: the digests of the two documents' instances say
-/// which of them differ, and those alone are compared. Whether every
-/// instance but the viewport camera is the same in both comes with the
-/// answer. `None` where the pull has to align the whole documents.
+/// which of them differ, and those alone are compared. How the two stand
+/// beside each other comes with the answer. `None` where the pull has to
+/// align the whole documents.
 pub(super) fn changed_document_rows(
     state: &ServiceState,
     now: &PulledRows,
     stored: &[u8],
     store_gate: Option<&Mutex<()>>,
-) -> Result<Option<(SettingsAlignment, bool)>> {
+) -> Result<Option<(SettingsAlignment, Beside)>> {
     let _span = crate::app::profile::span("captured store compared by instance");
     if !comparable_by_instance(state, now) {
         return whole("the state is written another way than its document");
@@ -648,7 +573,7 @@ pub(super) fn changed_document_rows(
                     .row_digests_of_instances_with_structure(instances, false, camera, moved)
                     .map(Some)
             },
-            || document_row_digests(state, &records, &lookup, stored.len()),
+            || document_row_digests(state, &records, &lookup),
         );
         (stored_rows?, captured_res?)
     } else {
@@ -671,7 +596,7 @@ pub(super) fn changed_document_rows(
                     Some((camera, moved))
                 })
             },
-            || document_row_digests(state, &records, &lookup, stored.len()),
+            || document_row_digests(state, &records, &lookup),
         );
         (stored_rows?, captured_res?)
     };
@@ -711,6 +636,7 @@ pub(super) fn changed_document_rows(
     };
     let mut changed = Vec::new();
     let mut renamed = false;
+    let mut of_other_ids = Vec::new();
     let mut exact_row_match = if opened_store.is_some()
         && moved.is_none()
         && !paired
@@ -735,8 +661,12 @@ pub(super) fn changed_document_rows(
                 exact[index] = false;
             }
         } else {
-            let uid_diff = stored_rows.unique_ids[stored_index] != *unique_id;
+            let ids = [stored_rows.unique_ids[stored_index], *unique_id];
+            let uid_diff = ids[0] != ids[1];
             renamed |= uid_diff;
+            if uid_diff && !ids.contains(&[0; 16]) {
+                of_other_ids.push(index);
+            }
             if let Some(exact) = exact_row_match.as_mut()
                 && (uid_diff || stored_rows.engine_digests[stored_index] != *engine)
             {
@@ -764,8 +694,21 @@ pub(super) fn changed_document_rows(
             long_hashes: Some(long_hashes),
         }),
     };
-    // A store kept with its instances at other places is not the state's
-    // rows in their order.
+    let namesakes = || namesakes(&records);
+    let beside = if paired {
+        Beside::Unsure
+    } else if changed.is_empty() && !renamed {
+        // A store kept with its instances at other places is not the state's
+        // rows in their order.
+        Beside::Same
+    } else if changed.is_empty() && of_other_ids.is_empty()
+        || namesakes()
+            .is_some_and(|of| !(changed.iter().chain(&of_other_ids)).any(|index| of[*index]))
+    {
+        Beside::InPlace
+    } else {
+        Beside::Unsure
+    };
     let rows = (records, &places, &told_in_place as &dyn Fn() -> bool);
     Ok(changed_rows(
         state,
@@ -776,7 +719,7 @@ pub(super) fn changed_document_rows(
         Some(&lookup),
         store_gate,
     )?
-    .map(|alignment| (alignment, changed.is_empty() && !renamed && !paired)))
+    .map(|alignment| (alignment, beside)))
 }
 
 /// Replaces stabilized `settingsId` references inside a saved viewport camera
@@ -867,7 +810,7 @@ fn compact_captured_state(
     const COMPACT_SUBCHUNK_ROWS: usize = 256;
 
     let _span = crate::app::profile::span("captured store compact document");
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let ids: Vec<String> = records
         .iter()
         .map(|record| Ok(bare_instance(record, &unlimited)?.settings_id))
@@ -876,8 +819,6 @@ fn compact_captured_state(
         lookup,
         instance_count: records.len(),
         budget: &unlimited,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
     let count = records.len();
     let mut instances = Vec::with_capacity(count);
@@ -943,13 +884,11 @@ fn hydrate_captured_rows(
     let mut sorted = rows.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &unlimited,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
     sorted
         .par_chunks(64)
@@ -1714,19 +1653,16 @@ fn document_row_digests(
     state: &ServiceState,
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
-    stored_len: usize,
 ) -> Result<(
     Vec<([u8; 16], [u8; 16], [u8; 16])>,
     Arc<blocks::ShardedMap<(usize, usize), [u8; 16]>>,
 )> {
     let _span = crate::app::profile::span("captured store instance digests");
-    let budget = DecodeBudget::for_file(stored_len);
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &budget,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
     let database = rbx_reflection_database::get().ok();
     let long_hashes = Arc::new(blocks::ShardedMap::<(usize, usize), [u8; 16]>::new());
@@ -1746,16 +1682,12 @@ fn document_row_digests(
 fn try_digest_simple_attributes(
     attributes: &Map<String, Value>,
     long_hashes: &blocks::ShardedMap<(usize, usize), [u8; 16]>,
-    charged: &mut usize,
 ) -> Result<Option<[u8; 16]>> {
     use crate::settings::equivalence::digest_text;
 
     let mut h = RowHasher::new();
     h.update(&(attributes.len() as u64).to_le_bytes());
-    let mut cost = attributes.len().saturating_mul(VALUE_SLOT_BYTES);
     for (name, value) in attributes {
-        check_settings_string_len(name.len())?;
-        cost = cost.saturating_add(name.len());
         digest_text(&mut h, name);
         match value {
             Value::Bool(b) => h.update(&[1, u8::from(*b)]),
@@ -1773,21 +1705,17 @@ fn try_digest_simple_attributes(
                 }
             }
             Value::String(s) => {
-                check_settings_string_len(s.len())?;
                 h.update(&[5]);
                 if s.len() >= blocks::POOL_MIN_BYTES {
                     let hash = cached_long_hash(s, long_hashes);
                     h.update_long_hash(&hash);
-                    cost = cost.saturating_add(16);
                 } else {
                     digest_text(&mut h, s);
-                    cost = cost.saturating_add(s.len());
                 }
             }
             _ => return Ok(None),
         }
     }
-    *charged = charged.saturating_add(cost);
     Ok(Some(h.finish()))
 }
 
@@ -1804,21 +1732,9 @@ fn digest_captured_chunk<'a>(
     let mut scratch = Vec::new();
     let mut shared_digests = AHashMap::<usize, [u8; 16]>::new();
     let mut out = Vec::with_capacity(records.len());
-    let mut charged = 0_usize;
     let empty_attr = *EMPTY_ATTRIBUTES_DIGEST;
 
     for record in records {
-        let id_len = match &record.settings_id {
-            SettingsBinaryId::Text(text) => {
-                check_settings_string_len(text.len())?;
-                text.len()
-            }
-            SettingsBinaryId::NumericDebug(id) => 8 + decimal_digits(*id),
-        };
-        check_settings_string_len(record.name.len())?;
-        check_settings_string_len(record.class_name.len())?;
-        charged = charged.saturating_add(id_len + record.name.len() + record.class_name.len());
-
         sources.clear();
         visit_settings_binary_properties(state, record, scope.lookup, |name, kind, source| {
             if !SETTINGS_RECORD_FIELDS.contains(&name) {
@@ -1844,8 +1760,7 @@ fn digest_captured_chunk<'a>(
             let (name, kind, ref source) = sources[idx];
             if name == "Attributes" && kind == 8 {
                 if let SettingsBinaryValueSource::Attributes(attrs) = source
-                    && let Some(fast) =
-                        try_digest_simple_attributes(attrs, long_hashes, &mut charged)?
+                    && let Some(fast) = try_digest_simple_attributes(attrs, long_hashes)?
                 {
                     attr_digest = fast;
                     continue;
@@ -1866,7 +1781,6 @@ fn digest_captured_chunk<'a>(
                 kind,
                 scope,
                 &mut scratch,
-                &mut charged,
                 &mut shared_digests,
                 long_hashes,
             )?;
@@ -1894,18 +1808,7 @@ fn digest_captured_chunk<'a>(
             engine_hash.map_or([0; 16], RowHasher::finish),
         ));
     }
-    scope.budget.take(charged)?;
     Ok(out)
-}
-
-#[inline]
-fn decimal_digits(mut n: u64) -> usize {
-    let mut d = 1;
-    while n >= 10 {
-        n /= 10;
-        d += 1;
-    }
-    d
 }
 
 fn digest_captured_source(
@@ -1913,7 +1816,6 @@ fn digest_captured_source(
     kind: u8,
     scope: ConversionScope<'_, '_>,
     scratch: &mut Vec<u8>,
-    charged: &mut usize,
     shared_digests: &mut AHashMap<usize, [u8; 16]>,
     long_hashes: &blocks::ShardedMap<(usize, usize), [u8; 16]>,
 ) -> Result<[u8; 16]> {
@@ -1925,32 +1827,15 @@ fn digest_captured_source(
             NativeSettingsValue::Float32(v) => Ok(digest_f64_value(f64::from(*v))),
             NativeSettingsValue::Float64(v) => Ok(digest_f64_value(*v)),
             NativeSettingsValue::String(s) => {
-                check_settings_string_len(s.len())?;
                 if s.len() >= blocks::POOL_MIN_BYTES {
-                    *charged = charged.saturating_add(16);
                     let hash = cached_long_hash(s, long_hashes);
                     Ok(digest_long_string_hash(&hash))
                 } else {
-                    *charged = charged.saturating_add(s.len());
                     Ok(digest_string_value(s))
                 }
             }
-            NativeSettingsValue::Enum(s) => {
-                check_settings_string_len(s.len())?;
-                *charged = charged.saturating_add(s.len());
-                Ok(digest_enum_value(s))
-            }
-            NativeSettingsValue::UniqueId(s) => {
-                check_settings_string_len(s.len())?;
-                *charged = charged.saturating_add(
-                    2 * VALUE_SLOT_BYTES
-                        + "_type".len()
-                        + "UniqueId".len()
-                        + "value".len()
-                        + s.len(),
-                );
-                Ok(digest_unique_id_value(s))
-            }
+            NativeSettingsValue::Enum(s) => Ok(digest_enum_value(s)),
+            NativeSettingsValue::UniqueId(s) => Ok(digest_unique_id_value(s)),
             NativeSettingsValue::Ref(index) => {
                 check_resolved_ref_index(*index, scope.instance_count)?;
                 Ok(digest_ref_value(*index))
@@ -2000,21 +1885,16 @@ fn digest_captured_source(
                 6 => {
                     let text = raw_string_payload(value)
                         .context("Expected string binary settings value")?;
-                    check_settings_string_len(text.len())?;
                     if text.len() >= blocks::POOL_MIN_BYTES {
-                        *charged = charged.saturating_add(16);
                         let hash = cached_long_hash(text, long_hashes);
                         Ok(digest_long_string_hash(&hash))
                     } else {
-                        *charged = charged.saturating_add(text.len());
                         Ok(digest_string_value(text))
                     }
                 }
                 19 => {
                     let text =
                         raw_string_payload(value).context("Expected enum binary settings value")?;
-                    check_settings_string_len(text.len())?;
-                    *charged = charged.saturating_add(text.len());
                     Ok(digest_enum_value(text))
                 }
                 17 => {
@@ -2052,21 +1932,16 @@ fn digest_captured_source(
                         let mut h = RowHasher::new();
                         h.update(&[6]);
                         h.update(&(items.len() as u64).to_le_bytes());
-                        let mut cost = items.len().saturating_mul(VALUE_SLOT_BYTES);
                         for item in items {
                             let s = item.as_str().unwrap();
-                            check_settings_string_len(s.len())?;
                             h.update(&[5]);
                             if s.len() >= blocks::POOL_MIN_BYTES {
                                 let hash = cached_long_hash(s, long_hashes);
                                 h.update_long_hash(&hash);
-                                cost = cost.saturating_add(16);
                             } else {
                                 crate::settings::equivalence::digest_text(&mut h, s);
-                                cost = cost.saturating_add(s.len());
                             }
                         }
-                        *charged = charged.saturating_add(cost);
                         return Ok(h.finish());
                     }
                     let val = normalize_complex(source, kind, false, scope, scratch)?;
@@ -2080,20 +1955,9 @@ fn digest_captured_source(
                         && let Some(b64) = obj.get("base64").and_then(Value::as_str)
                     {
                         let ptr = value as *const Value as usize;
-                        let slot_cost = 2 * VALUE_SLOT_BYTES
-                            + "_type".len()
-                            + ty.len()
-                            + "base64".len()
-                            + if b64.len() >= blocks::POOL_MIN_BYTES {
-                                16
-                            } else {
-                                b64.len()
-                            };
                         if let Some(&digest) = shared_digests.get(&ptr) {
-                            *charged = charged.saturating_add(slot_cost);
                             return Ok(digest);
                         }
-                        check_settings_string_len(b64.len())?;
                         let v1 = if b64.len() >= blocks::POOL_MIN_BYTES {
                             StrOrHash::Hash(cached_long_hash(b64, long_hashes))
                         } else {
@@ -2106,7 +1970,6 @@ fn digest_captured_source(
                             v1,
                         );
                         shared_digests.insert(ptr, digest);
-                        *charged = charged.saturating_add(slot_cost);
                         return Ok(digest);
                     }
                     let val = normalize_complex(source, kind, false, scope, scratch)?;
@@ -2422,7 +2285,7 @@ fn changed_rows<'a>(
     );
 
     let file = stored.file;
-    let budget = DecodeBudget::for_file(file.len());
+    let budget = DecodeBudget::for_store(file.len());
     let (camera, mut read) = match stored.read {
         Some(mut read) => (read.viewport_camera.take(), Some(read)),
         None => (None, None),
@@ -2511,8 +2374,6 @@ fn changed_rows<'a>(
         lookup,
         instance_count: records.len(),
         budget: &budget,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
     // No pull remembers the stored root's viewport camera. Where it is not the
     // state's, only the whole documents show which one the store keeps.
@@ -3123,15 +2984,13 @@ fn skeleton_parallel(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Result<SettingsBytecode> {
-    let budget = DecodeBudget::new(MAX_SETTINGS_BYTECODE_BYTES);
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &budget,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let instances = records
         .par_iter()
         .map(|record| {
@@ -3157,17 +3016,13 @@ fn skeleton(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Result<SettingsBytecode> {
-    // The values converted here are held to what a whole store may hold: a
-    // state past that has no digest, and its pull says why.
-    let budget = DecodeBudget::new(MAX_SETTINGS_BYTECODE_BYTES);
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &budget,
-        string_ids: &SettingsStringIdMap::default(),
-        wire_bytes: None,
     };
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let mut instances = Vec::with_capacity(records.len());
     for record in records {
         if record.parent_index.is_none() || record.class_name == "Camera" {
@@ -3425,7 +3280,7 @@ fn instance_state_digest(
     digest.update(&(properties.len() as u64).to_le_bytes());
     for (name, value) in properties {
         digest_text(&mut digest, name);
-        if is_record_property(name) {
+        if is_record_property(class_name, name) {
             digest.update(&[0xfe]);
         } else {
             crate::settings::equivalence::digest_value(&mut digest, value);
@@ -3500,176 +3355,6 @@ fn digest_native_value(
     }
 }
 
-fn convert_prepared(
-    state: &ServiceState,
-    records: &[SettingsBinaryInstance<'_>],
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    summary: &SettingsBinarySummary<'_>,
-    budget: &DecodeBudget,
-) -> Result<SettingsBytecode> {
-    let document = SettingsBytecode {
-        version: SETTINGS_BINARY_VERSION,
-        instances: convert_prepared_each(state, records, lookup, summary, budget, |instance| {
-            instance
-        })?,
-    };
-    validate_settings_hierarchy(&document.instances)?;
-    Ok(document)
-}
-
-/// Converts the state chunk by chunk and keeps of each instance what `keep`
-/// returns for it, in order. The hierarchy is the caller's to check.
-fn convert_prepared_each<T: Send>(
-    state: &ServiceState,
-    records: &[SettingsBinaryInstance<'_>],
-    lookup: &SettingsBinaryInstanceLookup<'_>,
-    summary: &SettingsBinarySummary<'_>,
-    budget: &DecodeBudget,
-    keep: impl Fn(SettingsBytecodeInstance) -> T + Sync,
-) -> Result<Vec<T>> {
-    let _span = crate::app::profile::span("captured store validated conversion");
-    let strings = summary
-        .string_counts
-        .keys()
-        .map(|text| Cow::Borrowed(text.as_ref()))
-        .collect::<Vec<_>>();
-    let string_ids = strings
-        .iter()
-        .map(|text| (text.as_ref(), u64::MAX))
-        .collect();
-    let wire_bytes = AtomicUsize::new(validate_header(
-        records,
-        summary,
-        &strings,
-        &string_ids,
-        budget,
-    )?);
-    let scope = ConversionScope {
-        lookup,
-        instance_count: records.len(),
-        budget,
-        string_ids: &string_ids,
-        wire_bytes: Some(&wire_bytes),
-    };
-    let kept_chunk = |records: &[SettingsBinaryInstance<'_>]| -> Result<Vec<T>> {
-        let rows = convert_chunk_budgeted(state, records, scope)?;
-        Ok(rows.into_iter().map(&keep).collect())
-    };
-    const CONVERT_CHUNK_ROWS: usize = 1024;
-    let instances = if records.len() <= CONVERT_CHUNK_ROWS {
-        kept_chunk(records)?
-    } else {
-        records
-            .par_chunks(CONVERT_CHUNK_ROWS)
-            .map(kept_chunk)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    // A v12 store holds the structure, which the header bound covers, the
-    // blocks the chunks counted, and each long string once in its pool.
-    let long = strings
-        .iter()
-        .filter(|text| text.len() >= blocks::POOL_MIN_BYTES);
-    let (long, pooled) = long.fold((0_usize, 0_usize), |(count, bytes), text| {
-        (count + 1, bytes.saturating_add(text.len() + 10))
-    });
-    let bound = wire_bytes.load(Ordering::Relaxed).saturating_add(pooled);
-    check_settings_payload_len(bound, "Decoded")?;
-    // Its file: each frame within zstd's bound of its content, which over all
-    // frames is the bound of all content and 64 bytes a frame, with its
-    // checksum, and a head of 46 bytes a frame, 26 a pool entry, and four
-    // varints of ten bytes: the writer's two and the two counts.
-    let frames = 1 + long + records.len().div_ceil(blocks::BLOCK_ROWS);
-    let file = zstd::zstd_safe::compress_bound(bound)
-        .saturating_add(frames.saturating_mul(64 + 4 + 46))
-        .saturating_add(long.saturating_mul(26))
-        .saturating_add(SETTINGS_BINARY_MAGIC.len() + 1 + 4 * 10 + 16);
-    check_settings_file_len(file)?;
-    Ok(instances)
-}
-
-#[derive(Default)]
-pub(crate) struct SizeWriter(pub(crate) usize);
-
-impl Write for SizeWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn validate_header(
-    records: &[SettingsBinaryInstance<'_>],
-    summary: &SettingsBinarySummary<'_>,
-    strings: &[SettingsString<'_>],
-    string_ids: &SettingsStringIdMap<'_>,
-    budget: &DecodeBudget,
-) -> Result<usize> {
-    let _span = crate::app::profile::span("captured store limit bounds");
-    checked_settings_collection_len(strings.len(), "string count")?;
-    for text in strings {
-        check_settings_string_len(text.len())?;
-    }
-    let classes = summary
-        .class_counts
-        .keys()
-        .map(|text| Cow::Borrowed(text.as_ref()))
-        .collect::<Vec<_>>();
-    let properties = summary
-        .property_counts
-        .keys()
-        .map(|text| Cow::Borrowed(text.as_ref()))
-        .collect::<Vec<_>>();
-    checked_settings_collection_len(classes.len(), "class count")?;
-    checked_settings_collection_len(properties.len(), "property count")?;
-    for text in classes.iter().chain(&properties) {
-        budget.take(text.len())?;
-    }
-    checked_settings_collection_len(records.len(), "instance count")?;
-    budget.instances(records.len())?;
-    checked_settings_collection_len(summary.property_group_counts.len(), "property group count")?;
-    let mut size = SizeWriter::default();
-    write_settings_binary_header(
-        &mut size,
-        strings,
-        string_ids,
-        &classes,
-        &properties,
-        records.len(),
-    )?;
-    for (index, record) in records.iter().enumerate() {
-        write_settings_binary_id(&mut size, string_ids, &record.settings_id)?;
-        write_binary_string_id(&mut size, string_ids, record.name)?;
-        write_binary_string_id(&mut size, string_ids, record.class_name)?;
-        write_var_u64(&mut size, encode_parent_index(record.parent_index, index)?)?;
-    }
-    write_var_u64(&mut size, summary.property_group_counts.len() as u64)?;
-    for ((name, kind), &count) in &summary.property_group_counts {
-        checked_settings_collection_len(count, "property value count")?;
-        if *kind == 16 {
-            // A rotation table cannot contain more rotations than its values.
-            // If that bound fails, the wire path checks the chosen table.
-            checked_cframe_rotation_count(count)?;
-        }
-        if !SETTINGS_RECORD_FIELDS.contains(name) {
-            budget.property_group(count, name, *kind)?;
-        }
-        // Group header: property id, kind, count, byte length. All varints
-        // fit ten bytes. A CFrame table is chosen only when smaller than inline.
-        size.0 = size.0.saturating_add(31 + usize::from(*kind == 16));
-    }
-    if summary.copied_string_bytes > budget.remaining.load(Ordering::Relaxed) {
-        bail!("Settings bytecode decodes to more memory than a file of its size may take");
-    }
-    Ok(size.0)
-}
-
 /// Converts the rows at `row_indices` in parallel chunks, reusing scratch buffers
 /// across rows instead of allocating fresh buffers per single row.
 fn convert_rows_parallel<'a>(
@@ -3682,10 +3367,6 @@ fn convert_rows_parallel<'a>(
         return Ok(Vec::new());
     }
     const CHUNK: usize = 128;
-    let scope = ConversionScope {
-        wire_bytes: None,
-        ..scope
-    };
     let converted =
         |rows: &[usize]| convert_chunk(state, rows.iter().map(|&row| &records[row]), scope);
     if row_indices.len() <= CHUNK {
@@ -3695,95 +3376,24 @@ fn convert_rows_parallel<'a>(
     Ok(chunks.into_iter().flatten().collect())
 }
 
-fn convert_chunk_budgeted<'a>(
-    state: &'a ServiceState,
-    records: &[SettingsBinaryInstance<'a>],
-    scope: ConversionScope<'_, '_>,
-) -> Result<Vec<SettingsBytecodeInstance>> {
-    let available = scope.budget.remaining.load(Ordering::Relaxed);
-    let slab = (available / 32).min(16 * 1024 * 1024);
-    let local_budget =
-        (slab >= 256 * 1024 && scope.budget.take(slab).is_ok()).then(|| DecodeBudget::new(slab));
-    let active_scope = match &local_budget {
-        Some(local) => ConversionScope {
-            budget: local,
-            ..scope
-        },
-        None => scope,
-    };
-    let converted = convert_chunk(state, records, active_scope);
-    match (converted, local_budget) {
-        (Ok(rows), Some(local)) => {
-            let unused = local.remaining.load(Ordering::Relaxed);
-            if unused > 0 {
-                scope.budget.remaining.fetch_add(unused, Ordering::Relaxed);
-            }
-            Ok(rows)
-        }
-        (Err(_), Some(local)) => {
-            let unused = local.remaining.load(Ordering::Relaxed);
-            if unused > 0 {
-                scope.budget.remaining.fetch_add(unused, Ordering::Relaxed);
-            }
-            convert_chunk(state, records, scope)
-        }
-        (result, None) => result,
-    }
-}
-
 fn convert_chunk<'a: 'r, 'r>(
     state: &'a ServiceState,
     records: impl IntoIterator<Item = &'r SettingsBinaryInstance<'a>>,
     scope: ConversionScope<'_, '_>,
 ) -> Result<Vec<SettingsBytecodeInstance>> {
+    let budget = scope.budget.drawing();
+    let scope = ConversionScope {
+        budget: &budget,
+        ..scope
+    };
     let records = records.into_iter();
     let mut sources = Vec::new();
     let mut scratch = Vec::new();
-    let mut wire = SizeWriter::default();
-    let (mut table, mut groups) = (SettingsStringCounts::default(), AHashSet::new());
-    let mut seen_wire_shared = AHashSet::<usize>::new();
     let mut held_shared_cache = AHashMap::<usize, Option<u64>>::new();
     let mut instances = Vec::with_capacity(records.size_hint().0);
     for record in records {
         let mut instance = bare_instance(record, scope.budget)?;
         visit_settings_binary_properties(state, record, scope.lookup, |name, kind, source| {
-            // Count through the real value writer with maximal-width string
-            // ids. Instance/ref deltas also fit ten bytes, independent of order.
-            if scope.wire_bytes.is_some() {
-                wire.0 = wire.0.saturating_add(10);
-                let shared = match &source {
-                    SettingsBinaryValueSource::Property(value) if kind == 8 => {
-                        shared_string_payload_text(value)
-                            .map(|text| (*value as *const Value as usize, text))
-                    }
-                    _ => None,
-                };
-                if let Some((ptr, text)) = shared {
-                    wire.0 = wire.0.saturating_add(43);
-                    add_count(&mut table, name);
-                    if seen_wire_shared.insert(ptr) {
-                        add_count(&mut table, "_type");
-                        add_count(&mut table, "SharedString");
-                        add_count(&mut table, "base64");
-                        add_count(&mut table, text);
-                    }
-                } else {
-                    if kind == 17 {
-                        wire.0 = wire.0.saturating_add(10);
-                    } else {
-                        write_binary_source_payload(
-                            &source,
-                            kind,
-                            scope.string_ids,
-                            scope.lookup,
-                            &mut wire,
-                        )?;
-                    }
-                    add_count(&mut table, name);
-                    collect_binary_source_strings(&source, scope.lookup, &mut table)?;
-                }
-                groups.insert((name, kind));
-            }
             // A decoder discards these columns, including native capture fields.
             if !SETTINGS_RECORD_FIELDS.contains(&name) {
                 sources.push((name, kind, source));
@@ -3800,6 +3410,7 @@ fn convert_chunk<'a: 'r, 'r>(
             next_group_instance(0, 0, 1)?;
         }
         for (name, kind, source) in sources.drain(..) {
+            scope.budget.property_group(1, name, kind)?;
             if name == "Attributes" && kind == 8 {
                 let Value::Object(attributes) =
                     normalize_complex(&source, kind, true, scope, &mut scratch)?
@@ -3811,14 +3422,6 @@ fn convert_chunk<'a: 'r, 'r>(
                 && let SettingsBinaryValueSource::Property(value) = &source
                 && let Some(text) = shared_string_payload_text(value)
             {
-                check_settings_string_len(text.len())?;
-                scope.budget.take(
-                    2 * VALUE_SLOT_BYTES
-                        + "_type".len()
-                        + "SharedString".len()
-                        + "base64".len()
-                        + text.len(),
-                )?;
                 let ptr = *value as *const Value as usize;
                 let held_id = *held_shared_cache
                     .entry(ptr)
@@ -3837,23 +3440,6 @@ fn convert_chunk<'a: 'r, 'r>(
         }
         instances.push(instance);
     }
-    if let Some(wire_bytes) = scope.wire_bytes {
-        // The chunk is a value block of the store: its counts, its table with
-        // each short string and the hash of each long one, a property
-        // id and a group head for each group, all varints of ten bytes.
-        let table = (table.keys())
-            .map(|text| match text.len() < blocks::POOL_MIN_BYTES {
-                true => text.len() + 2,
-                false => 17,
-            })
-            .fold(30, usize::saturating_add);
-        wire.0 = (wire.0.saturating_add(table)).saturating_add(groups.len().saturating_mul(42));
-        wire_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                Some(total.saturating_add(wire.0))
-            })
-            .unwrap();
-    }
     Ok(instances)
 }
 
@@ -3863,7 +3449,7 @@ fn bare_instance(
     budget: &DecodeBudget,
 ) -> Result<SettingsBytecodeInstance> {
     let id = match &record.settings_id {
-        SettingsBinaryId::Text(text) => checked_string(text, budget)?,
+        SettingsBinaryId::Text(text) => budget.copied(text)?,
         SettingsBinaryId::NumericDebug(id) => {
             let formatted = format_debug_id(*id);
             budget.take(formatted.len())?;
@@ -3872,15 +3458,10 @@ fn bare_instance(
     };
     Ok(SettingsBytecodeInstance::new(
         id,
-        checked_string(record.name, budget)?,
-        checked_string(record.class_name, budget)?,
+        budget.copied(record.name)?,
+        budget.copied(record.class_name)?,
         record.parent_index,
     ))
-}
-
-fn checked_string(text: &str, budget: &DecodeBudget) -> Result<String> {
-    check_settings_string_len(text.len())?;
-    budget.copied(text)
 }
 
 fn normalize_source(
@@ -3896,7 +3477,7 @@ fn normalize_source(
                 .take(2 * VALUE_SLOT_BYTES + "_type".len() + "UniqueId".len() + "value".len())?;
             Ok(typed_object(
                 "UniqueId",
-                [("value", Value::String(checked_string(value, scope.budget)?))],
+                [("value", Value::String(scope.budget.copied(value)?))],
             ))
         }
         SettingsBinaryValueSource::Native(value) => native_value(value, scope),
@@ -3921,17 +3502,15 @@ fn property_value(
 ) -> Result<Value> {
     match kind {
         0..=5 | 20 => Ok(value.clone()),
-        6 => Ok(Value::String(checked_string(
+        6 => Ok(Value::String(scope.budget.copied(
             raw_string_payload(value).context("Expected string binary settings value")?,
-            scope.budget,
         )?)),
         19 => Ok(typed_object(
             "EnumItem",
             [(
                 "name",
-                Value::String(checked_string(
+                Value::String(scope.budget.copied(
                     raw_string_payload(value).context("Expected enum binary settings value")?,
-                    scope.budget,
                 )?),
             )],
         )),
@@ -3941,11 +3520,8 @@ fn property_value(
             Ok(typed_object(
                 "EnumItem",
                 [
-                    (
-                        "enumType",
-                        Value::String(checked_string(enum_type, scope.budget)?),
-                    ),
-                    ("name", Value::String(checked_string(name, scope.budget)?)),
+                    ("enumType", Value::String(scope.budget.copied(enum_type)?)),
+                    ("name", Value::String(scope.budget.copied(name)?)),
                 ],
             ))
         }
@@ -3953,7 +3529,7 @@ fn property_value(
             let values = value
                 .as_array()
                 .context("Expected numeric array binary settings value")?;
-            scope.budget.numeric_array(values.len(), kind)?;
+            scope.budget.values(values.len())?;
             Ok(Value::Array(
                 values
                     .iter()
@@ -4003,15 +3579,13 @@ fn native_value(value: &NativeSettingsValue, scope: ConversionScope<'_, '_>) -> 
         NativeSettingsValue::Int(value) => Ok(json!(value)),
         NativeSettingsValue::Float32(value) => Ok(json_number_f64(f64::from(*value))),
         NativeSettingsValue::Float64(value) => Ok(json_number_f64(*value)),
-        NativeSettingsValue::String(value) => {
-            Ok(Value::String(checked_string(value, scope.budget)?))
-        }
+        NativeSettingsValue::String(value) => Ok(Value::String(scope.budget.copied(value)?)),
         NativeSettingsValue::UniqueId(_) => {
             bail!("A native identity is normalized through the object codec")
         }
         NativeSettingsValue::Enum(value) => Ok(typed_object(
             "EnumItem",
-            [("name", Value::String(checked_string(value, scope.budget)?))],
+            [("name", Value::String(scope.budget.copied(value)?))],
         )),
         NativeSettingsValue::Ref(index) => decoded_reference(*index, scope.instance_count),
         NativeSettingsValue::Shared(value) => Ok(crate::settings::held::held_copy(value)),
@@ -4083,13 +3657,7 @@ fn normalize_complex(
     // or compressed, and each worker reuses its buffer.
     let mut counts = SettingsStringCounts::default();
     collect_binary_source_strings(source, scope.lookup, &mut counts)?;
-    let strings = counts
-        .into_keys()
-        .map(|value| {
-            check_settings_string_len(value.len())?;
-            Ok(value.into_owned())
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let strings = counts.into_keys().map(Cow::into_owned).collect::<Vec<_>>();
     let ids = strings
         .iter()
         .enumerate()

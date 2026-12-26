@@ -3557,7 +3557,7 @@ mod tests {
             })
         );
 
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file = crate::tests::support::source_dir().join("Cargo.toml");
         let request = build_request(
             "asset",
             identity,
@@ -3696,7 +3696,7 @@ mod tests {
             game_id: Some(123),
             place_id: Some(456),
         };
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file = crate::tests::support::source_dir().join("Cargo.toml");
         let path = file.display().to_string();
         let request = build_request("place", identity, args("publish", &[&path])).unwrap();
         assert_eq!(request["query"], json!({"versionType": "Published"}));

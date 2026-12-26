@@ -97,6 +97,7 @@ fn twin_align(editor: &mut SettingsBytecode, studio: &mut SettingsBytecode) -> V
         Path::new("instances/Workspace.renium"),
         editor,
         studio,
+        &mut Default::default(),
         &mut conflicts,
     );
     conflicts
@@ -187,7 +188,7 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         fingerprint: String::new(),
     };
     let snapshot = capture_snapshot(&root, &[PathBuf::from("src")])?;
-    let record = PairRecord {
+    let mut record = PairRecord {
         version: RECORD_VERSION,
         identity: PairIdentity {
             experience: root.to_string_lossy().into_owned(),
@@ -214,11 +215,16 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
-    write_record(&context, "pair", &record)?;
-    let intact = load_record(&context, "pair")?.unwrap();
-    assert!(intact.baseline.is_some());
-    assert!(intact.studio_checkpoint.is_some());
+    // Studio that holds what no file can say does not hold the last sync.
+    for studio_differs in [true, false] {
+        record.studio_differs = studio_differs;
+        write_record(&context, "pair", &record)?;
+        let intact = load_record(&context, "pair")?.unwrap();
+        assert!(intact.baseline.is_some());
+        assert_eq!(intact.synced_checkpoint().is_none(), studio_differs);
+    }
     // A listed record may be gone when it is read: a sync settles beside this.
     #[cfg(unix)]
     for name in ["pair.pull.rmp", "gone.rmp"] {
@@ -301,6 +307,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         local_file_digest: None,
         studio_checkpoint: None,
         differences: Vec::new(),
+        studio_differs: false,
     };
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
@@ -511,9 +518,9 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
         version: SETTINGS_BINARY_VERSION,
         instances: vec![document.instances[0].clone()],
     };
-    previous.instances[0]
-        .attributes
-        .insert("Removed".into(), json!(true));
+    for name in ["Removed", "RBX_OnlyInStudio"] {
+        (previous.instances[0].attributes).insert(name.into(), json!(true));
+    }
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let prepared = HashMap::from([(
         path.clone(),
@@ -840,20 +847,24 @@ fn studio_holds_the_last_sync_written_its_own_way() {
         path: state,
         ..Default::default()
     };
-    let side = |workspace: &str, (capacity, child): (u32, &str)| {
-        let players = "Players".to_string();
-        let mut root = SettingsBytecodeInstance::new("1".into(), players.clone(), players, None);
-        root.properties
-            .insert("PreferredPlayers".into(), json!(capacity));
+    let store = |service: &str, (name, value): (&str, Value), child: &str| {
+        let service = service.to_string();
+        let mut root = SettingsBytecodeInstance::new("1".into(), service.clone(), service, None);
+        root.properties.insert(name.into(), value);
         let child =
             SettingsBytecodeInstance::new("2".into(), child.into(), "Folder".into(), Some(0));
-        let players = encode_settings_bytecode(&SettingsBytecode {
+        let store = encode_settings_bytecode(&SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![root, child],
         });
+        store.unwrap()
+    };
+    let side = |workspace: &str, (capacity, child): (u32, &str)| {
+        let players = store("Players", ("PreferredPlayers", json!(capacity)), child);
+        let workspace = store("Workspace", ("Written", json!(workspace)), "Part");
         file_snapshot(&[
-            ("instances/Workspace.renium", workspace.as_bytes()),
-            ("instances/Players.renium", &players.unwrap()),
+            ("instances/Workspace.renium", &workspace),
+            ("instances/Players.renium", &players),
         ])
     };
     let synced = side("one", (12, "Kept"));
@@ -1006,6 +1017,13 @@ fn retention_checks_distinguish_editor_state_and_authored_attributes() {
         changed_map_mismatch(&marker, &Map::new(), &marker, false, &part),
         None
     );
+    let files = twin_document();
+    let mut studio = files.clone();
+    studio.instances[0].attributes = marker;
+    (studio.instances[0].attributes).insert("Own".into(), json!(1));
+    let listed = instance_differences((&files, 0), (&studio, 0), &Default::default());
+    let listed = listed.iter().map(|difference| difference.field.as_str());
+    assert_eq!(listed.collect::<Vec<_>>(), ["Own"]);
 }
 
 #[test]
@@ -1261,6 +1279,7 @@ fn a_configuration_change_keeps_the_baseline_and_forces_a_full_capture() {
             service_generations: BTreeMap::new(),
         }),
         differences: Vec::new(),
+        studio_differs: false,
     };
     note_configuration_change(&mut record);
     assert!(record.baseline.as_ref().unwrap().matches(&snapshot));
@@ -1355,7 +1374,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (names, value, conflicts, changes) = merge(ConflictPreference::Editor);
@@ -1375,7 +1394,7 @@ fn a_merge_settles_a_reference_to_an_instance_the_other_side_removed_from_anothe
     assert_eq!(
         changes.preferred.as_deref(),
         Some(
-            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
+            "Studio's side was taken for 1 conflict: instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed. `rbx rev --sync latest`, run next, takes that back."
         )
     );
     assert_eq!(names, ["Workspace"]);
@@ -1540,7 +1559,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
             .map(|conflict| conflict.detail.as_str())
             .collect::<Vec<_>>(),
         [
-            "instances/ReplicatedStorage.renium: Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
+            "instances/ReplicatedStorage.renium: ReplicatedStorage/Pointer: Value refers to Workspace.Kit.Target (id=target), which Studio removed; deciding studio clears Value if Workspace.Kit.Target stays removed; deciding editor keeps Value, bringing Workspace.Kit.Target back if removed"
         ]
     );
     let (targets, value, conflicts) = merge(ConflictPreference::Editor);
@@ -2554,6 +2573,7 @@ fn new_duplicates_keep_persistent_identity_after_edits_and_reordering() {
         Path::new("instances/Workspace.renium"),
         &mut editor.clone(),
         &mut first_pair,
+        &mut Default::default(),
         &mut first_pair_conflicts,
     );
     let first_pair_conflicts = first_pair_conflicts.open();
@@ -2576,6 +2596,7 @@ fn new_duplicates_keep_persistent_identity_after_edits_and_reordering() {
     let merged = merge_reconciliation_settings_documents(
         Path::new("instances/Workspace.renium"),
         [&base, &editor, &studio],
+        &Default::default(),
         &mut conflicts,
         &HashSet::new(),
         &HashSet::new(),
@@ -3406,6 +3427,8 @@ mod conflict_records;
 
 mod live_store_edits;
 
+mod first_pairing_rows;
+
 #[test]
 fn a_file_identity_reused_for_another_class_is_a_new_instance_not_a_replacement() {
     let instance =
@@ -3864,6 +3887,24 @@ fn both_sides_editing_a_script_one_side_renamed_is_a_conflict_at_the_files_path(
         assert_eq!(script_text(&merged, "A.luau"), None);
     }
 
+    // Where Studio only renamed it, the preference had nothing to settle.
+    let studio = scripts_snapshot(
+        &[("a", "B", "ModuleScript")],
+        &[("B.luau", "return 'base'")],
+    );
+    let (merged, conflicts, changes) = merge_snapshots_with_changes(
+        Some(&baseline),
+        &editor,
+        &studio,
+        ConflictPreference::Editor,
+        None,
+    )
+    .unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(changes.preferred, None);
+    let text = script_text(&merged, "B.luau");
+    assert_eq!(text.as_deref(), Some("return 'edit'"));
+
     // Studio can hold a copy of the script at its new name already: the text
     // goes to the script, whatever stands at the path.
     let files = scripts_snapshot(
@@ -4094,7 +4135,12 @@ fn plan_text(plan: &ReconcilePushPlan) -> String {
         ),
         plan.target_settings_ids.join(" | "),
         sorted(plan.recreated_settings_ids.iter().cloned()),
-        sorted(plan.recreated_instances.iter().map(pair)),
+        sorted(
+            (plan.recreated_instances.iter()).flat_map(|(service, ids)| {
+                ids.iter()
+                    .map(move |id| pair(&(service.clone(), id.clone())))
+            }),
+        ),
         sorted(
             plan.previous_class_names
                 .iter()
@@ -6466,6 +6512,7 @@ fn matched_new_property_conflicts_do_not_become_copies() {
     let merged = merge_reconciliation_settings_documents(
         Path::new("instances/StarterGui.renium"),
         [&base, &editor, &studio],
+        &Default::default(),
         &mut conflicts,
         &HashSet::new(),
         &HashSet::new(),
@@ -6506,6 +6553,7 @@ fn a_first_pairing_keeps_the_ids_of_references_into_other_services() {
         Path::new("instances/Workspace.renium"),
         &mut editor,
         &mut studio,
+        &mut Default::default(),
         &mut conflicts,
     );
     assert!(conflicts.open().is_empty(), "{:?}", conflicts.open());

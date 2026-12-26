@@ -28,7 +28,7 @@ use crate::{
         find_property_descriptors, PropertyDescriptors, RbxWriteExt, FILE_MAGIC_HEADER,
         FILE_SIGNATURE, FILE_VERSION,
     },
-    types::Type,
+    types::{Type, SESSION_CONTENT, SESSION_CONTENT_SCHEME},
     Serializer,
 };
 
@@ -278,7 +278,9 @@ impl<'dom, 'db: 'dom> TypeInfos<'dom, 'db> {
                 type_id,
                 is_service,
                 instances: Vec::new(),
-                properties: PropInfos::new(class_descriptor),
+                properties: PropInfos::new(
+                    class_descriptor.or(self.database.classes.get("Instance")),
+                ),
             });
         }
 
@@ -1908,7 +1910,10 @@ where
                         ContentType::None => 0,
                         ContentType::Uri(uri) => {
                             uris.push(uri.as_str());
-                            1
+                            match uri.starts_with(SESSION_CONTENT_SCHEME) {
+                                true => SESSION_CONTENT,
+                                false => 1,
+                            }
                         }
                         ContentType::Object(referent) => {
                             if let Some(id) = id_to_referent.get(referent) {

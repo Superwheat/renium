@@ -19,6 +19,7 @@ use crate::automation::reconcile::{
 };
 use crate::automation::studio_args;
 use crate::automation::{self, op};
+use crate::bytecode::edit::{Standing, StudioChunk};
 use crate::bytecode::explorer::bytecode_explorer_batch_result;
 use crate::cli::{
     ApplyEditorDeleteArgs, ApplyEditorPropertyArgs, BridgeConnectionArgs,
@@ -29,7 +30,7 @@ use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
-    StudioChangedScripts, apply_editor_delete_with_warm_bridge,
+    EditedAreMissing, StudioChangedScripts, apply_editor_delete_with_warm_bridge,
     apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
@@ -40,10 +41,10 @@ use crate::snapshot::export::{
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
-    get_console_output_result, goto_result, input_result, kill_orphans_result, orphan_summaries,
-    press_result, record_end_result, record_start_result, screen_condition, screen_result,
-    sessions, shot_result, start_stop_play_result, studio_change_state_result, type_result,
-    ui_result, wait_until_result,
+    get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
+    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
+    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
+    type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, RequestEditRuntime, RequestGateGuard,
@@ -287,8 +288,8 @@ pub(super) fn automation_pull_args(
     })
 }
 
-/// Says of an edit that Studio changed itself what it removes: only a merge
-/// tells whether that may go.
+/// Says of an edit that Studio changed itself what it removes, or that no sync
+/// tells what it names there: only a merge tells whether that may go.
 pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
 
 /// The command whose edit a request has Studio take.
@@ -678,6 +679,9 @@ pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
         || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
 }
 
+/// How many of the values that a push could not write its answer names.
+const NAMED_UNWRITTEN: usize = 20;
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -742,6 +746,12 @@ fn compact_push_summary(
             result.insert(key.to_string(), value.clone());
         }
     }
+    if let Some(Value::Array(names)) = result.get_mut("unsupportedProperties")
+        && names.len() > NAMED_UNWRITTEN
+    {
+        let more = names.split_off(NAMED_UNWRITTEN).len();
+        names.push(json!(format!("and {more} more")));
+    }
     if result.get("packageModified").and_then(Value::as_bool) == Some(true)
         && let Some(value) = summary.get("packageDialogAccepted")
     {
@@ -805,6 +815,23 @@ fn automation_value_is_non_empty(value: &Value) -> bool {
         Value::Array(value) => !value.is_empty(),
         Value::Object(value) => !value.is_empty(),
     }
+}
+
+/// Whether the push parameter `name` says which part of the project goes.
+fn names_a_part(name: &str) -> bool {
+    matches!(
+        name,
+        "changedPaths"
+            | "changedPathsFiles"
+            | "movedPaths"
+            | "services"
+            | "targetSettingsIds"
+            | "exactTargetIds"
+            | "previousClassNames"
+            | "targetProperties"
+            | "editedValues"
+            | "upsertInstancesOnly"
+    )
 }
 
 pub(super) fn push_is_filtered(parameters: &Value) -> bool {
@@ -900,12 +927,16 @@ pub(crate) fn pull_into_files(
     bridge: &BridgeServer,
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
-    use crate::automation::reconcile::{Reach, follow_moved_files, gone_with_their_stores};
+    use crate::automation::reconcile::{
+        Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+    };
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
+        let root = Path::new(&context.root);
+        refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
@@ -928,6 +959,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
+    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
@@ -1034,11 +1066,8 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
     if !published.preserved.is_empty() {
         result["next"] = json!(kept_files_next(services, published));
     }
-    let mut notes = published
-        .unheld
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
+    let unheld = crate::project::config::unheld_note(&published.unheld);
+    let mut notes = Vec::from_iter(unheld.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(
@@ -1364,6 +1393,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             closed.push(automation::OpenStudio {
                 target: studio.target,
                 studio: kind,
+                pid: None,
             });
         }
     }
@@ -1464,6 +1494,7 @@ fn close_studio_by_pid(
         let open = automation::OpenStudio {
             target: studio.target.clone(),
             studio: Kind::of(studio.pid),
+            pid: None,
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
@@ -1543,6 +1574,7 @@ fn close_studio(
     let open = automation::OpenStudio {
         target: studio.target.clone(),
         studio: Kind::of(pid),
+        pid: None,
     };
     state.remember_studio(context, open);
     state.clear_studio_launch(context);
@@ -1846,10 +1878,7 @@ fn open_studio_with(
     });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
-        let open = automation::OpenStudio {
-            target: target.clone(),
-            studio: Kind::that_opened(&result),
-        };
+        let open = automation::OpenStudio::that_opened(target.clone(), &result);
         state.remember_studio(context, open);
     }
     if let (false, "given", Some(game), Some(place)) =
@@ -1934,45 +1963,45 @@ fn reuse_or_launch(
     kind: Kind,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
+    let opened = automation::opened_studio(Path::new(&context.root))
+        .filter(|(place, _)| crate::studio::headless::same_place(place, &target))
+        .map(|(_, pid)| pid);
     // One that was just killed counts as connected until its memory is gone.
-    if let Some(studio) = (connected.iter())
-        .find(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+    let mut open = (connected.iter())
+        .filter(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+        .map(|studio| (studio.pid, target.clone()))
+        .collect::<Vec<_>>();
+    if let Some(target_file) = target.file.as_deref()
+        && !open.iter().any(|(pid, _)| Some(*pid) == opened)
     {
-        return Ok(json!({
-            "ok": true,
-            "alreadyOpen": true,
-            "pid": studio.pid,
-            "runtimeId": studio.runtime_id,
-            "target": target,
-        }));
-    }
-    if let Some(target_file) = target.file.as_deref() {
         let target_file =
             fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
         // Only Edit windows have a place open: the server and clients of an
         // orphaned test show the same file and must not pass for it.
-        if let Some((pid, file)) = crate::studio::automation::test_processes::edit_window_pids(
+        let windows = crate::studio::automation::test_processes::edit_window_pids(
             &crate::studio::automation::test_processes::studio_process_table(),
-        )
-        .into_iter()
-        .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
-        .find(|(_, file)| fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file)
-        {
-            let mut result = json!({
-                "ok": true,
-                "alreadyOpen": true,
-                "pid": pid,
-                "target": automation::StudioReopenTarget {
-                    file: Some(file),
-                    game_id: None,
-                    place_id: None,
-                },
-            });
-            if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
-                result["runtimeId"] = json!(studio.runtime_id);
-            }
-            return Ok(result);
+        );
+        open.extend(
+            (windows.into_iter())
+                .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
+                .filter(|(_, file)| {
+                    fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file
+                })
+                .map(|(pid, file)| (pid, workflows::file_target(&file))),
+        );
+    }
+    let is_other = |(pid, _): &(u32, _)| (Some(*pid) != opened, Kind::of(*pid) != kind);
+    if let Some((pid, target)) = open.into_iter().min_by_key(is_other) {
+        let mut result = json!({
+            "ok": true,
+            "alreadyOpen": true,
+            "pid": pid,
+            "target": target,
+        });
+        if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
+            result["runtimeId"] = json!(studio.runtime_id);
         }
+        return Ok(result);
     }
     if let Some(result) = state.recent_studio_launch(context, &target) {
         return Ok(result);
@@ -2183,6 +2212,15 @@ fn reconnect_wait(bridge: &BridgeServer) -> Duration {
         && bridge.list_bridge_clients().is_empty()
         && !crate::studio::diagnosis::studio_process_ids().is_empty();
     Duration::from_secs(if started { 2 } else { 0 })
+}
+
+/// Looks whether a Studio has connected until it has or `wait` is over, so
+/// that the command which needs it does not ask again and again.
+fn poll_connection(wait: Duration, mut connected: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !connected() && started.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Says of each client which command has kept it busy for a second or more.
@@ -2554,6 +2592,12 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
+    if let Some(edit) = &edit
+        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
+    {
+        return Ok(by_merge());
+    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2564,30 +2608,51 @@ fn luau_operation(
     if let Some(edit) = &edit
         && let Some(held) = leased.take_if(|held| held.guard().is_none())
     {
-        let merges = held.studio_changed_what_goes(context, bridge, edit)?;
+        let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(by_merge());
         }
         leased = Some(held);
     }
-    let code = match crate::bytecode::edit::StudioChunk::of(parameters) {
-        Some(mut chunk) => {
-            if edit.is_some() {
-                reconcile::place_targets(&mut chunk.given, &synced_files(context, bridge)?)?;
-            }
-            Some(chunk.text())
-        }
-        None => parsed.code,
-    };
-    let parsed = crate::cli::ExecuteLuauArgs {
-        expected: (leased.as_ref()).is_some_and(|leased| leased.guard().is_some()),
-        code,
-        ..parsed
-    };
+    let mut chunk = StudioChunk::of(parameters);
+    if let Some(chunk) = chunk.as_mut().filter(|_| edit.is_some()) {
+        let synced = synced_files(context, bridge)?;
+        reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
+        chunk.placed = Standing::All;
+    }
+    let expected = (leased.as_ref()).is_some_and(|leased| leased.guard().is_some());
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
-    let mut answer = execute_luau_result(parsed, bridge)?;
+    let run = |chunk: Option<&StudioChunk>| {
+        let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
+        let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
+        let parsed = crate::cli::ExecuteLuauArgs {
+            expected,
+            code,
+            ..parsed
+        };
+        execute_luau_result(parsed, bridge)
+    };
+    let mut answer = run(chunk.as_ref())?;
+    if let Some(chunk) = &mut chunk
+        && let Some(lost) = answer["results"][0]["lost"].as_array()
+    {
+        // The files have them elsewhere than Studio since an edit that nobody
+        // sent, or Studio placed them itself.
+        let services = lost.iter().filter_map(|lost| lost[0].as_str());
+        let services = services.map(str::to_owned).collect();
+        let synced = synced_files(context, bridge)?;
+        let known = reconcile::place_targets(&mut chunk.given, &synced, &services)?;
+        chunk.placed = Standing::Of(known);
+        answer = run(Some(chunk))?;
+        if answer["results"][0]["lost"].is_array() {
+            if let Some(leased) = leased.take() {
+                leased.follow(context, bridge, (None, &Map::new()), None);
+            }
+            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+        }
+    }
     let outcome = &answer["results"][0];
     let found = outcome["missing"].as_array().is_none_or(Vec::is_empty);
     let refused = !outcome["refused"].is_null();
@@ -2634,10 +2699,21 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    let root = Path::new(&context.root);
+    let untold = match &args.sent_edit {
+        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
+        None => false,
+    };
+    if untold {
+        args = PushEditorChangesArgs {
+            sent_edit: args.sent_edit.map(SentEdit::merging),
+            read_back: args.read_back,
+            yes: args.yes,
+            override_packages: args.override_packages,
+            ..automation_push_args(context, &json!({}), reviewed)?
+        };
+    }
+    let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
@@ -2646,7 +2722,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = untold || !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {
@@ -2654,7 +2730,7 @@ fn push_operation(
         selected_push_delta_services(context, &args)?
     };
     let mut read_back = whole || delta_services.is_some();
-    let mut summary = crate::automation::reconcile::retry_where_studio_changed(|| {
+    let sent = crate::automation::reconcile::retry_where_studio_changed(|| {
         let args = args.clone();
         if whole {
             push_project_replacement(context, bridge, &sync_services(), args)
@@ -2671,7 +2747,18 @@ fn push_operation(
                 sent => sent,
             }
         }
-    })?;
+    });
+    let mut summary = match sent {
+        Err(error) if error.is::<EditedAreMissing>() => {
+            let mut merged = parameters.clone();
+            merged["sentEdit"]["merged"] = json!(true);
+            if let Some(merged) = merged.as_object_mut() {
+                merged.retain(|name, _| !names_a_part(name));
+            }
+            return push_operation(context, &merged, bridge, bridge_wait_seconds, reviewed);
+        }
+        sent => sent?,
+    };
     let reopened = match crate::automation::reconcile::awaits_recovery(&summary) {
         true => None,
         false => crate::automation::reconcile::reopened_push_context(context, &summary)?,
@@ -2716,6 +2803,8 @@ fn automation_dispatch_operation(
         operation,
         op::LIVE_START | op::LIVE_STOP | op::LIVE_STATUS | op::RETRY_PENDING | op::DISCARD_PENDING
     ) {
+        let _selection = (operation == op::LIVE_START)
+            .then(|| select_bridge_context_for_request(context, bridge, false));
         return studio_change_state_result(
             studio_args::live(operation, parameters)?,
             bridge,
@@ -2940,6 +3029,9 @@ fn automation_dispatch_operation(
                     BridgeTarget::main_or_client(parsed.client)
                 };
                 wait_for_play_target(bridge, bridge_wait_seconds, target)?;
+            }
+            if parsed.shot.is_some() {
+                load_view(bridge, parsed.player.as_deref(), parsed.timeout);
             }
             let mut answer = wait_until_result(&parsed, bridge)?;
             if let Some(ran_on) = parameters.get("ranOn") {
@@ -3294,6 +3386,10 @@ fn automation_dispatch_managed(
     {
         return Ok(result);
     }
+    let approved = (operation == op::PUSH)
+        .then(|| approved_by_live_sync(context, parameters, state))
+        .flatten();
+    let parameters = approved.as_ref().unwrap_or(parameters);
     let writes_project = matches!(
         operation,
         op::PULL
@@ -3315,7 +3411,7 @@ fn automation_dispatch_managed(
     // A direct edit arrives on a context of its own; only a context attached
     // to the running session can pause it and pull the edit into the files.
     if writes_studio_directly {
-        let _ = state.live_sync().attach(context, bridge);
+        let _ = state.live_sync().attach(context);
     }
     if pauses_file_watcher {
         state.live_sync().pause(context.id);
@@ -4058,7 +4154,7 @@ fn automation_live_operation_result(
     let attached_session = if options.manage_files {
         state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     } else {
         false
@@ -4107,11 +4203,17 @@ fn automation_live_operation_result(
         state.live_sync().clear_restore_failure(context);
         let transition = state.live_sync().transition_lock();
         let _transition = transition.lock_recover();
+        // A sync that still runs ends first, while the plugin tracks Studio: what
+        // it leaves is the last sync, whose proof must cover the stop.
+        let key = state.live_sync().session_key(context.id);
+        let persisted = state.live_sync().set_enabled(context, bridge, false);
+        let daemon = state.live_sync().stop(context.id);
         let plugin = {
             let _gate =
                 bridge.acquire_edit_gate(context.runtime_id.as_deref(), operation_name(operation));
-            // Before the plugin stops tracking: its proof must cover the stop.
-            state.live_sync().hold_last_sync(context, bridge);
+            if let Some(key) = &key {
+                state.live_sync().hold_last_sync(context, key, bridge);
+            }
             automation_dispatch_with_retry(
                 operation,
                 context,
@@ -4121,8 +4223,6 @@ fn automation_live_operation_result(
                 false,
             )?
         };
-        let persisted = state.live_sync().set_enabled(context, bridge, false);
-        let daemon = state.live_sync().stop(context.id);
         persisted.map_err(automation_failure)?;
         // The worker's final report can contain its historical error. Publish the
         // explicit stopped state after it has joined, even if no worker survived.
@@ -4310,17 +4410,13 @@ fn automation_live_operation_result(
         state
             .live_sync()
             .update_runtime_settings(context.clone(), Arc::clone(bridge), configuration)
-            .map_err(automation_failure)?
+            .map_err(automation_failure)
+            .map_err(restore_failed)?
     } else {
         None
     };
     let refresh_plugin = restored_daemon.is_some() || settings_update.is_some();
     let mut daemon = restored_daemon.or(settings_update).unwrap_or(daemon);
-    if operation == op::LIVE_STATUS
-        && let Some(message) = state.live_sync().restore_failure(context)
-    {
-        daemon["restoreError"] = json!(message);
-    }
     if refresh_plugin {
         plugin = live_plugin_status(context, parameters, bridge, bridge_wait_seconds)?;
     }
@@ -4365,6 +4461,13 @@ fn automation_live_operation_result(
             }
         }
     }
+    if operation == op::LIVE_STATUS
+        && let Some(message) = state.live_sync().restore_failure(context)
+    {
+        daemon["error"] = json!(format!(
+            "Live Sync is off, `rbx lon` starts it again: {message}"
+        ));
+    }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }
 
@@ -4386,7 +4489,7 @@ fn restore_persisted_live_sync(
             .map_err(automation_failure)?
         || state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     {
         return Ok(());
@@ -5097,6 +5200,8 @@ fn automation_execute_request_inner(
         op::CAP => automation::capabilities()
             .map(|mut capabilities| {
                 capabilities["active"] = crate::daemon::memory::request_status(operation.name);
+                capabilities["uptimeSeconds"] =
+                    json!(crate::daemon::memory::uptime().as_secs_f64());
                 capabilities["gates"] = bridge
                     .runtime_gate_holders()
                     .into_iter()
@@ -5136,7 +5241,18 @@ fn automation_execute_request_inner(
             })()
             .map_err(automation_failure)
         }
-        op::BIND => bound_context::bind(state, bridge, &request.p).inspect(keep_sourcemap),
+        op::BIND => {
+            let wait = request.p["waitSeconds"].as_f64().unwrap_or_default();
+            let mut bound = None;
+            poll_connection(
+                Duration::try_from_secs_f64(wait).unwrap_or_default(),
+                || {
+                    let bound = bound.insert(bound_context::bind(state, bridge, &request.p));
+                    !matches!(bound, Ok(context) if context["runtimeId"].is_null())
+                },
+            );
+            bound.expect("the first look binds").inspect(keep_sourcemap)
+        }
         op::COLLAB_START
         | op::COLLAB_JOIN
         | op::COLLAB_STOP
@@ -5161,7 +5277,15 @@ fn automation_execute_request_inner(
                 None => Ok(reconnect_wait(bridge)),
             };
             let wait = wait.unwrap_or_default();
-            bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            let launched = request.p["connects"].as_u64();
+            if let Some(pid) = launched.and_then(|pid| u32::try_from(pid).ok()) {
+                poll_connection(wait, || {
+                    let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid);
+                    edit.is_ok()
+                });
+            } else {
+                bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
+            }
             let mut clients = studio_clients(bridge);
             if let Some(pid) = request.p["answers"].as_u64()
                 && let Some(client) = clients
@@ -5230,7 +5354,8 @@ fn automation_execute_request_inner(
                 Path::new(&context.project)
                     .file_name()
                     .is_some_and(|name| name == "renium.experience.json")
-            }) {
+            }) && !studio_pid_request(request, state)
+            {
                 return Err(automation::Failure::new(
                     "no_project",
                     "Select a place for this operation with --place <alias|placeId>",
@@ -5290,6 +5415,7 @@ fn automation_execute_request_inner(
             }
             if !context.initialized
                 && !matches!(operation.id, op::PROJECT_INIT | op::PROJECT_VALIDATE)
+                && !studio_pid_request(request, state)
             {
                 return Err(automation::Failure::new(
                     "no_project",
@@ -5547,6 +5673,22 @@ fn left_to_live_sync(
             parameters,
         );
         result
+    })
+}
+
+/// A push of file edits beside a Live Sync that is writing asks for no approval:
+/// it sends the same edits by itself, whatever the answer is.
+fn approved_by_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+) -> Option<Value> {
+    let sends =
+        parameters["replaceStudio"] != true && state.live_sync().delivers_file_edits(context.id);
+    sends.then(|| {
+        let mut approved = parameters.clone();
+        approved["yes"] = json!(true);
+        approved
     })
 }
 
@@ -5860,7 +6002,7 @@ fn execute_gated(
     let mut result = automation_execute_request(request, state, bridge, bridge_wait_seconds);
     if let (Err(failure), Some((runtime_id, owner))) = (&mut result, &play)
         && !bridge.is_connected(runtime_id)
-        && let Some(ended) = sessions::how_it_ended(owner)
+        && let Some(ended) = sessions::how_it_ended(bridge, owner)
     {
         failure.0.m = format!("{ended}, and what this command ran there ended with it");
     }
@@ -6123,7 +6265,7 @@ pub(crate) fn wait_for_play_target(
         }
     }
     let owner = request_edit_runtime();
-    let ended = owner.as_deref().and_then(sessions::how_it_ended);
+    let ended = owner.and_then(|owner| sessions::how_it_ended(bridge, &owner));
     let why = ended.unwrap_or_else(|| "Play is stopped or still starting".to_string());
     bail!("No play {side} is connected: {why}. Start it with rbx play -s{instead}")
 }
@@ -6335,6 +6477,12 @@ mod tests {
             let said = said.into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(said, [(says.0, &json!(says.1))]);
         }
+        let names = (1..=25).map(|at| format!("Workspace.Part.Value{at}"));
+        let names = json!(names.collect::<Vec<_>>());
+        let summary = Map::from_iter([("unsupportedProperties".to_string(), names)]);
+        let answer = compact_push_summary(&summary, &json!({}), true);
+        let named = answer["unsupportedProperties"].as_array().unwrap();
+        assert_eq!((named.len(), &named[20]), (21, &json!("and 5 more")));
     }
 
     #[test]
@@ -6662,6 +6810,95 @@ mod tests {
     }
 
     #[test]
+    fn commands_stay_in_the_studio_the_project_opened_when_a_person_opens_the_place_too() {
+        use crate::project::workflows::{StudioWindow, TEST_STUDIO_WINDOWS};
+        use crate::studio::bridge::routing_tests::{connect, connect_from, edit_info, fixture};
+        fn window_on(place: i64) -> Vec<StudioWindow> {
+            let line = format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            vec![(std::process::id(), line, Some(now))]
+        }
+        let root = reopen_project("person-opens-too", Some("published:10:5"));
+        let bridge = fixture();
+        let state = automation::State::default();
+        let bound = || {
+            let bound = try_bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+            bound.map(|context| context.runtime_id)
+        };
+        let runtime = |name: &str| Ok(Some(name.to_string()));
+        let mut persons = crate::tests::support::sleeper();
+        let _person = connect_from(persons.id(), &bridge, 0, edit_info("person", 5));
+        assert_eq!(bound(), runtime("person"));
+        let opened = |pid| {
+            let open = automation::OpenStudio {
+                target: published(10, 5),
+                studio: Kind::Headless,
+                pid,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+        };
+        opened(Some(std::process::id()));
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(5)));
+        assert_eq!(bound(), Ok(None), "its own is not connected yet");
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(6)));
+        assert_eq!(bound(), runtime("person"), "its own shows another place");
+        TEST_STUDIO_WINDOWS.set(None);
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        assert_eq!(bound(), runtime("own"));
+        let (_, answer) = ro((&state, &bridge), &root, (None, false), None);
+        assert_eq!(answer["runtimeId"], "own");
+        opened(None);
+        let several = bound().unwrap_err();
+        assert!(
+            several.ends_with(
+                "`rbx so <file|placeId>` takes one of them for the commands that follow"
+            )
+        );
+        ro((&state, &bridge), &root, (None, false), Some("10:5"));
+        assert!(matches!(bound(), Ok(Some(_))));
+        persons.kill().unwrap();
+        persons.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_goes_on_with_its_open_place_under_another_name() {
+        use crate::automation::reconcile::synced_files;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
+        let root = reopen_project("renamed-place", Some("published:10:5"));
+        let (bridge, state) = (fixture(), automation::State::default());
+        let bound = || bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        let open = automation::OpenStudio {
+            target: published(10, 5),
+            studio: Kind::Headless,
+            pid: None,
+        };
+        automation::write_studio_target_for_root(&root, &open).unwrap();
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        let last = synced_files(&bound(), &bridge).unwrap();
+        let file = PathBuf::from("src/Main.luau");
+        let synced = [(file.clone(), "what both sides held".to_owned())];
+        let folder = [PathBuf::from("src")];
+        (last.advance(&folder, &[], synced.into_iter(), Default::default())).unwrap();
+        name_places(&bridge, 7);
+        let told = crate::daemon::fixture_request_notices(Default::default());
+        let now = bound();
+        assert!(told()[0].contains("open as place 7 of universe 10 now"));
+        assert_eq!(
+            (now.runtime_id.as_deref(), now.place_id),
+            (Some("own"), Some(7))
+        );
+        let last = synced_files(&now, &bridge).unwrap();
+        assert_eq!(last.digest(&file), Some("what both sides held"));
+        assert!(state.live_sync().enabled(&now, &bridge).unwrap());
+        assert_eq!(
+            automation::studio_target_for_root(&root),
+            Some(published(10, 7))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("given-pinned-place", Some("published:10:5"));
@@ -6750,6 +6987,7 @@ mod tests {
             let open = automation::OpenStudio {
                 target: last,
                 studio: Kind::Headless,
+                pid: None,
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
             let state = automation::State::default();
@@ -6758,6 +6996,7 @@ mod tests {
             let unsaved = automation::OpenStudio {
                 target: serde_json::from_value(json!({})).unwrap(),
                 studio: Kind::Usual,
+                pid: None,
             };
             let before = state.studio_target(&context);
             state.remember_studio(&context, unsaved);
@@ -7472,7 +7711,11 @@ mod tests {
         }
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
+        let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
+        assert!(approved(json!({})).is_none());
         (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
+        assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = studios
             .bridge
             .acquire_edit_gate(Some("gate-a"), "live-sync");
@@ -8100,9 +8343,10 @@ mod tests {
     fn unconnected_close_by_pid_requires_terminate_and_studio_pid() {
         let pid = json!({"pid": 35716});
         for operation in [op::STUDIO_CLOSE, op::STUDIO_SAVE] {
+            let scope = crate::daemon::bind_scope(operation, &pid);
             assert_eq!(
-                crate::daemon::bind_scope(operation, &pid)["projectOnly"],
-                true
+                (&scope["projectOnly"], &scope["experienceOnly"]),
+                (&json!(true), &json!(true))
             );
             assert!(!automation_requires_runtime(operation, &pid));
             assert!(automation_requires_runtime(operation, &json!({})));

@@ -96,8 +96,8 @@ use crate::settings::instance::{self as instance_api, PropertyScope};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::{ExportProjectStage, is_store_path};
 use crate::system::files::{
-    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, local_state_of,
-    path_key, read_file_if_present, service_settings_path, set_path_readonly,
+    Recent, absolutize_under, canonical_path, case_folded_path_key, exact_path_key, is_gone,
+    local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
 
@@ -3312,6 +3312,7 @@ impl PushedMatches<'_> {
             edited,
             slow_import,
         };
+        let places = edit.places();
         let edited = self.ids.iter().collect::<HashSet<_>>();
         let indices = (0..stored.instances.len())
             .filter(|index| edited.contains(&stored.instances[*index].settings_id))
@@ -3326,7 +3327,7 @@ impl PushedMatches<'_> {
         let verdicts = (rows.iter().zip(&paths).zip(&indices))
             .map(|((row, path), index)| {
                 let stored = &stored.instances[*index];
-                crate::bytecode::edit::read_back_verifies(row, &path.path_segments, stored, &read)
+                edit::read_back_verifies(row, (&path.path_segments, places), stored, &read)
             })
             .collect::<Vec<_>>();
         let differs = (rows.iter().zip(&verdicts))
@@ -3345,6 +3346,7 @@ impl PushedMatches<'_> {
         if !differs.is_empty() {
             result["studio"] = json!(differs);
         }
+        edit::note_elsewhere(result, rows, &paths);
         if let Some(row) = indices.first() {
             let class = &stored.instances[*row].class_name;
             edit::note_unread(result, class, &read.properties);
@@ -5988,7 +5990,7 @@ fn write_file_mutations(
         for (index, (from, to, _)) in case_moves.iter().enumerate() {
             let renamed = from.file_name() != to.file_name();
             if renamed {
-                fs::rename(from, to).with_context(|| {
+                crate::system::files::retry_denied(|| fs::rename(from, to)).with_context(|| {
                     format!("Failed to move {} to {}", from.display(), to.display())
                 })?;
             }
@@ -6132,7 +6134,7 @@ pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
 /// work in the files waits for no Studio, else from the place the project was
 /// imported from. Where neither has it the store stays missing.
 fn pull_missing_service_store(settings_file: &Path) -> Result<()> {
-    if settings_file.exists() {
+    if !is_gone(settings_file) {
         return Ok(());
     }
     let Some(service) = crate::project::storage::service_of_store(settings_file)
@@ -6251,7 +6253,7 @@ pub(super) fn lock_or_create_service_store(
         check_service(service)?;
     }
     let lock = acquire_settings_file_lock(settings_file)?;
-    if !settings_file.exists() {
+    if is_gone(settings_file) {
         make_store(settings_file, service)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
     }
@@ -6267,7 +6269,7 @@ pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<Settin
 /// one where the project has only its scripts.
 pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     pull_missing_service_store(settings_file)?;
-    if settings_file.exists() {
+    if !is_gone(settings_file) {
         return Ok(());
     }
     let service = crate::project::storage::service_of_store(settings_file);

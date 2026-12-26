@@ -209,6 +209,7 @@ fn sockets_of(pid: u32) -> std::collections::HashSet<String> {
 /// can start at the same port.
 #[cfg(target_os = "linux")]
 pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
+    use crate::project::workflows::vinegar::{start_ticks, studios};
     use std::collections::HashSet;
 
     let mut inodes = HashSet::new();
@@ -228,8 +229,7 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
     let holds_it = |pid: u32| !sockets_of(pid).is_disjoint(&inodes);
     // It is a Studio nearly always, and the open files of all other processes
     // take most of a second to go through where there are many.
-    let studios = crate::project::workflows::vinegar::studios();
-    if let Some((pid, _)) = studios.into_iter().find(|(pid, _)| holds_it(*pid)) {
+    if let Some((pid, _)) = studios().into_iter().find(|(pid, _)| holds_it(*pid)) {
         return Ok(pid);
     }
 
@@ -249,8 +249,6 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
             pids.push(pid);
         }
     }
-    pids.sort_unstable();
-    pids.dedup();
     // Under Wine the wineserver holds a copy of every socket its Windows
     // processes open, so it shows up beside Studio as a second owner.
     if pids.len() > 1 {
@@ -260,8 +258,9 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
         });
     }
     // A process it starts holds copies too, until that runs its own program.
-    pids.first()
-        .copied()
+    // The older one owns it: Linux gives low numbers again after the highest.
+    pids.into_iter()
+        .min_by_key(|pid| (start_ticks(*pid).unwrap_or(u64::MAX), *pid))
         .with_context(|| format!("No process owns the TCP connection on local port {port}"))
 }
 

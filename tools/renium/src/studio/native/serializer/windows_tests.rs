@@ -31,9 +31,13 @@ fn a_search_reads_a_page_once_and_forgets_it_at_its_end() {
         assert!(memory.read_u32(missing as usize).is_err());
         page(missing, MEM_COMMIT);
         assert!(memory.read_u32(missing as usize).is_err());
+        memory.look_again();
+        assert_eq!(memory.read_u32(address).unwrap(), 2);
+        value.set(3);
+        assert_eq!(memory.read_u32(address).unwrap(), 2);
     }
     assert_eq!(memory.read_u32(missing as usize).unwrap(), 0);
-    assert_eq!(memory.read_u32(address).unwrap(), 2);
+    assert_eq!(memory.read_u32(address).unwrap(), 3);
 }
 
 #[test]
@@ -131,6 +135,12 @@ fn read_only_probes_refuse_non_studio_processes_without_loading_a_helper() -> Re
         .count();
     assert_eq!(helpers, 0);
     Ok(())
+}
+
+#[test]
+fn a_studio_that_has_not_opened_its_sound_yet_has_no_defect() {
+    let silent = probes::audio_probe(&unopened(true), &[]).unwrap_err();
+    assert!(silent.is::<Unjudged>(), "{silent:#}");
 }
 
 #[test]

@@ -478,10 +478,85 @@ impl VerifiedFullPush {
         }
     }
 
+    /// Has the files hold what Studio does at some paths where they stand for
+    /// it, so that a push sends theirs.
+    pub(super) fn give_studios(&mut self, mut studio: HeldEntries) {
+        self.pulled = self.take_pulled();
+        self.sourcemap = None;
+        self.project.exchange(&mut studio);
+        if let Some(pulled) = &mut self.pulled {
+            studio.retain(|path, _| !self.left.files.contains_key(path));
+            studio.append(&mut pulled.files);
+            pulled.files = studio;
+        }
+    }
+
     /// The proof of that pull.
     pub(super) fn pulled_proof(&self) -> Option<&Value> {
         let pulled = self.pulled.as_ref().map(|pulled| &pulled.proof);
         (self.sourcemap.as_ref().map(|_| &self.proof)).or(pulled)
+    }
+
+    /// The proof what Studio moved counts from: that of the pull, else its own.
+    pub(super) fn since(&self) -> &Value {
+        self.pulled_proof().unwrap_or(&self.proof)
+    }
+
+    /// What the files held then wherever pushes changed them since.
+    pub(super) fn before_pushes(&self) -> Option<&HeldEntries> {
+        let pulled = self.pulled.as_ref().filter(|_| self.sourcemap.is_none())?;
+        Some(&pulled.files).filter(|files| !files.is_empty())
+    }
+
+    /// Where Studio moved since then as `scope` says, with the services whose
+    /// files pushes changed, or why it cannot say.
+    pub(super) fn moved(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        scope: ProofScope,
+    ) -> Result<std::result::Result<StudioMoved, String>> {
+        let mut moved = match StudioMoved::of(scope) {
+            Ok(moved) => moved,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Some(before) = self.before_pushes() {
+            let sent = before.keys().cloned().collect();
+            (moved.services).extend(services_for_snapshot_paths(context, &sent));
+        }
+        // These take Studio's order of same-named siblings, which a capture of
+        // the service gives.
+        let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
+        ordered.retain(|_, apart| apart.namesakes);
+        for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
+            moved.as_a_whole(&service, true);
+        }
+        Ok(Ok(moved))
+    }
+
+    /// The files as Studio held them then, where that is not what they hold,
+    /// and what pushes sent since. `moved` takes the services of the files no
+    /// store tells as moved whole.
+    pub(super) fn as_pulled(
+        &self,
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        moved: &mut StudioMoved,
+    ) -> Result<(Option<ProjectSnapshot>, Sent)> {
+        let mut captured = unkept::as_captured(context, bridge, &self.project)?;
+        let mut sent = Sent::default();
+        if let Some(before) = self.before_pushes() {
+            sent = Sent::since(before, &self.project, &mut captured)?;
+        }
+        for service in services_for_snapshot_paths(context, &sent.files) {
+            moved.touched.insert(service, None);
+        }
+        let studio = (!captured.is_empty()).then(|| {
+            let mut studio = self.project.clone();
+            studio.exchange(&mut captured);
+            studio
+        });
+        Ok((studio, sent))
     }
 
     /// Whether the files under `root` are what a pull wrote and pushes sent
@@ -519,6 +594,9 @@ pub(crate) fn full_push_cache_input(
     args: &PushEditorChangesArgs,
     services: &[String],
 ) -> Result<Value> {
+    if args.sends_parts_of_stores() {
+        return plain_push_input(args);
+    }
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     let links = crate::project::package_links::link_cache_fingerprint(
         &args.project.project_root,
@@ -560,18 +638,24 @@ pub(super) struct FollowedBaseline {
 }
 
 impl FollowedBaseline {
-    pub(super) fn with_files(self) -> Option<VerifiedFullPush> {
-        let Some(files) = self.files else {
-            return Some(self.held);
+    /// Waits for its files. Gives whether they are known.
+    pub(super) fn wait_for_files(&mut self) -> bool {
+        let Some(files) = self.files.take() else {
+            return true;
         };
-        let files = files.join().ok()??;
-        Some(VerifiedFullPush {
-            project: files.project,
-            sourcemap: files.sourcemap,
-            pulled: files.pulled,
-            left: files.left,
-            ..self.held
-        })
+        let Some(files) = files.join().ok().flatten() else {
+            self.files = Some(std::thread::spawn(|| None));
+            return false;
+        };
+        self.held.project = files.project;
+        self.held.sourcemap = files.sourcemap;
+        self.held.pulled = files.pulled;
+        self.held.left = files.left;
+        true
+    }
+
+    pub(super) fn with_files(mut self) -> Option<VerifiedFullPush> {
+        self.wait_for_files().then_some(self.held)
     }
 
     /// Holds it for the requests after, as `keep_baseline` does.
@@ -621,6 +705,8 @@ pub(crate) struct LastSync {
     pub(crate) state: PathBuf,
     /// The file the Studio has open.
     pub(crate) place: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Read once somebody asks for it.
+    pub(crate) files: Arc<std::sync::OnceLock<Option<SyncedFiles>>>,
 }
 
 impl LastSync {
@@ -630,7 +716,14 @@ impl LastSync {
         Self {
             state,
             place: Arc::new(place),
+            files: Arc::default(),
         }
+    }
+
+    /// Whether it had the file at `path`.
+    pub(super) fn knows(&self, path: &Path) -> bool {
+        let files = self.files.get_or_init(|| last_synced_files(&self.state));
+        (files.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
     }
 
     /// What the place file holds of `service` itself, where it was saved
@@ -666,7 +759,8 @@ pub(crate) fn last_synced_root(
         return None;
     }
     let store = last_synced_store(state, service)?;
-    crate::settings::bytecode::property_edit::root_properties(&store).ok()
+    let (properties, _) = crate::settings::bytecode::property_edit::root_values(&store).ok()?;
+    Some(properties)
 }
 
 /// The store of `service` as Studio held it at the last sync, whose state is
@@ -678,7 +772,7 @@ pub(crate) fn last_synced_store(state: &Path, service: &str) -> Option<Vec<u8>> 
 }
 
 /// The last sync, whose state is at `state`.
-pub(super) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
+pub(crate) fn last_synced_files(state: &Path) -> Option<SyncedFiles> {
     let key = state.file_name()?.to_str()?.strip_suffix(".pull.rmp")?;
     let root = state.ancestors().nth(3)?;
     saved_synced_files(root, key).ok()?.or_else(|| {
@@ -809,20 +903,64 @@ pub(super) fn remember_pushed(
     paths: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
-    remember_sent(context, bridge, paths, &[], project)
+    remember_sent(context, bridge, (paths, &[]), project, &BTreeMap::new())
 }
 
-pub(super) fn remember_sent(
+/// `remember_pushed` where the files may have been edited since: what the
+/// stores held then is kept of `project`.
+pub(super) fn remember_beside_edits(
     context: &BoundContext,
     bridge: &BridgeServer,
     paths: &[PathBuf],
-    unsent: &[PathBuf],
     project: &ProjectSnapshot,
 ) -> Result<()> {
+    let root = Path::new(&context.root);
+    let edited = project.entries.iter().filter_map(|(path, entry)| {
+        let SnapshotEntry::File(sent) = entry else {
+            return None;
+        };
+        let is_edited =
+            is_store_path(path) && fs::read(root.join(path)).map_or(true, |held| held != *sent);
+        is_edited.then(|| (path.clone(), sent.clone()))
+    });
+    remember_sent(context, bridge, (paths, &[]), project, &edited.collect())
+}
+
+/// Both sides hold `project` at `paths` now, but for what is `unsent` and for
+/// the stores that they hold as they were `settled`.
+pub(super) fn remember_sent(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    (paths, unsent): (&[PathBuf], &[PathBuf]),
+    project: &ProjectSnapshot,
+    settled: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<()> {
     let digests = file_digests(project).into_iter();
-    synced_files(context, bridge)?
-        .advance(paths, unsent, digests, BTreeMap::new())
-        .map(drop)
+    let files = synced_files(context, bridge)?;
+    let mut both = (settled.iter())
+        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
+        .collect::<Result<_>>()?;
+    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+    let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
+    if (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
+        let root = Path::new(&context.root);
+        let mut moved = BTreeMap::new();
+        for (path, entry) in &project.entries {
+            if let SnapshotEntry::File(now) = entry
+                && is_store_path(path)
+                && !left(path)
+                && let Some(was) = files.kept(path)
+                && let now = settled.get(path).unwrap_or(now)
+                && !same_structure_frame(&was, now)
+            {
+                let versions = [&was[..], now].map(SettingsBytecode::held_structure);
+                let [was, now] = versions;
+                moved.insert(root.join(path), [was?, now?]);
+            }
+        }
+        super::common_state::refer_to_moved((&files, root), moved, left, &mut both)?;
+    }
+    files.advance(paths, unsent, digests, both).map(drop)
 }
 
 pub(super) fn file_digests(project: &ProjectSnapshot) -> Vec<(PathBuf, String)> {
@@ -1307,7 +1445,7 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged));
         }
-        match plan_scoped_pull(context, bridge, &mut held) {
+        match plan_scoped_pull(context, bridge, &mut held, None) {
             Ok(Some(scoped)) => return Ok(Some(PullBaseline::Scoped(Box::new(scoped)))),
             Ok(None) => {}
             Err(error) => log_global(
@@ -1368,10 +1506,7 @@ impl PullLease<'_> {
             not_kept("Studio gave no proof");
             return Ok(());
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }
@@ -1555,6 +1690,15 @@ impl ProofBulkScope {
 }
 
 impl ProofScope {
+    /// Studio holds the proof.
+    pub(crate) fn nowhere() -> Self {
+        Self::Services {
+            services: BTreeSet::new(),
+            touched: BTreeMap::new(),
+            values_only: BTreeSet::new(),
+        }
+    }
+
     pub(crate) fn parse(answer: &Value) -> Self {
         if let Some(reason) = answer["unknown"].as_str() {
             return Self::Unknown(reason.to_string());
@@ -1902,22 +2046,33 @@ pub(crate) struct ScopedPull {
     proof: Value,
     /// Where Studio moved between the two proofs.
     moved: StudioMoved,
+    /// Whether a live session pulls: what Studio changes meanwhile comes with
+    /// its next pull, and it observes Studio itself.
+    live: bool,
+}
+
+/// What a live session heard of Studio since its last sync.
+pub(crate) struct LiveChanges<'a> {
+    pub(crate) services: &'a [String],
+    /// Whether something another store may refer to took another place.
+    pub(crate) paths_moved: bool,
 }
 
 /// Has Studio take a new proof under the held proof's observation and, where
-/// it can say which services moved between the two, plans a pull of those.
+/// it can say which services moved between the two, plans a pull of those: in
+/// a `live` session of those it changed, whatever Studio can say.
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
+    live: Option<&LiveChanges<'_>>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let since = (entry.pulled.as_ref()).map_or(&entry.proof, |pulled| &pulled.proof);
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({"start": false, "capturePushProof": true, "scopeFrom": since}),
+        json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()}),
         BridgeTarget::Edit,
         runtime,
         Some(Duration::from_secs(10)),
@@ -1929,38 +2084,33 @@ pub(crate) fn plan_scoped_pull(
             format_args!("[renium] baseline: pull not scoped: {reason}"),
         );
     };
-    let mut moved = match StudioMoved::of(ProofScope::parse(&state["pushProofScope"])) {
+    let scope = ProofScope::parse(&state["pushProofScope"]);
+    let mut moved = match entry.moved(context, bridge, scope)? {
         Ok(moved) => moved,
         Err(reason) => {
             not_scoped(&reason);
-            return Ok(None);
+            if live.is_none() {
+                return Ok(None);
+            }
+            (entry.moved(context, bridge, ProofScope::nowhere())?).map_err(anyhow::Error::msg)?
         }
     };
+    if let Some(live) = live {
+        for service in live.services {
+            if !moved.services.contains(service) {
+                moved.as_a_whole(service, live.paths_moved);
+            }
+        }
+    }
     log_touched(&moved.touched);
-    if let Some(pulled) = &entry.pulled {
-        let sent = pulled.files.keys().cloned().collect();
-        (moved.services).extend(services_for_snapshot_paths(context, &sent));
-    }
-    // These take Studio's order of same-named siblings, which a capture of the
-    // service gives.
-    let mut ordered = kept_order(&pair_state(context, bridge)?.state)?;
-    ordered.retain(|_, apart| apart.namesakes);
-    for service in services_for_snapshot_paths(context, &ordered.into_keys().collect()) {
-        moved.services.insert(service.clone());
-        moved.paths_moved.insert(service.clone());
-        moved.touched.insert(service, None);
-    }
     let moved = moved.referred_in(&entry.project)?;
-    let Some(proof) = state
-        .get("verifiedPushProof")
-        .filter(|value| !value.is_null())
-        .cloned()
-    else {
+    let proof = state["verifiedPushProof"].clone();
+    if proof.is_null() && live.is_none() {
         not_scoped("Studio gave no new proof");
         return Ok(None);
-    };
+    }
     let services = moved.captured();
-    if services.len() >= sync_services().len() {
+    if services.len() >= sync_services().len() && live.is_none() {
         not_scoped("it covers every service");
         return Ok(None);
     }
@@ -1976,7 +2126,13 @@ pub(crate) fn plan_scoped_pull(
             list(&moved.referring)
         ),
     );
-    Ok(held.take().map(|held| ScopedPull { held, proof, moved }))
+    let live = live.is_some();
+    Ok(held.take().map(|held| ScopedPull {
+        held,
+        proof,
+        moved,
+        live,
+    }))
 }
 
 impl ScopedPull {
@@ -2021,9 +2177,12 @@ impl ScopedPull {
             &self.moved.captured().into_iter().collect::<Vec<_>>(),
         )?;
         self.held.exchange_left();
-        let mut taken = self.touched_stores(context, (bridge, runtime), args)?;
+        let (studio, sent) = (self.held).as_pulled(context, bridge, &mut self.moved)?;
+        let studio = studio.as_ref().unwrap_or(&self.held.project);
+        let mut taken = self.touched_stores((bridge, runtime), args, (studio, &sent))?;
         if taken.whole.is_empty() {
-            match pull_instance_stores(args, &self.moved.services, &taken.stores, bridge)? {
+            let sides = (&self.moved.services, &self.held.project);
+            match pull_instance_stores(args, sides, &taken.stores, bridge)? {
                 Some(published) => {
                     let (premise, root) = (taken.premise, &args.project_root);
                     drop(taken);
@@ -2043,6 +2202,10 @@ impl ScopedPull {
         let TouchedStores { stores, whole, .. } = taken;
         let mut premise = ScopedPremise::False;
         let mut check = || -> Result<()> {
+            if self.live {
+                premise = ScopedPremise::Held;
+                return files_held(&pulled);
+            }
             let state = bridge.call_for_runtime_with_timeout(
                 "getStudioChangeState",
                 json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
@@ -2066,12 +2229,13 @@ impl ScopedPull {
             files_held(&pulled)
         };
         let every_service = std::mem::replace(&mut args.services, whole.iter().cloned().collect());
+        let files = &self.held.project;
         let mut beside =
-            |stage: &mut ExportProjectStage| stage_instance_stores(args, &stores, stage);
+            |stage: &mut ExportProjectStage| stage_instance_stores(args, files, &stores, stage);
         let result = export_scoped(args, bridge, info, (&mut beside, &mut check));
         args.services = every_service;
         let published = match result {
-            Err(error) if premise == ScopedPremise::False => {
+            Err(error) if premise == ScopedPremise::False && !self.live => {
                 log_global(
                     5,
                     format_args!(
@@ -2108,10 +2272,7 @@ impl ScopedPull {
                 format_args!("[renium] baseline: not kept after scoped pull: {reason}"),
             );
         };
-        if !published.preserved.is_empty()
-            || !published.read_only_links_restored.is_empty()
-            || !published.studio_overrides.is_empty()
-        {
+        if !published.holds_all_of_studio() {
             not_kept("the pull kept files back");
             return Ok(());
         }
@@ -2124,26 +2285,31 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let (written, state) = rayon::join(
+        let (live, proof, relayed) = (self.live, &self.proof, self.held.relay.is_some());
+        let retained = || -> Result<Option<&str>> {
+            if live {
+                return Ok(None);
+            }
+            let state = bridge.call_for_runtime_with_timeout(
+                "getStudioChangeState",
+                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
+                BridgeTarget::Edit,
+                runtime,
+                Some(Duration::from_secs(10)),
+            )?;
+            ensure_plugin_api_ok(&state)?;
+            if state.get("retainedPushProof") != Some(proof) {
+                return Ok(Some("Studio changed during the pull"));
+            }
+            let observed = relayed || state["retainedPushProofLocal"] == true;
+            Ok((!observed).then_some("no native attribute guard"))
+        };
+        let (written, retained) = rayon::join(
             || capture_snapshot(root, &published.publish_paths),
-            || {
-                bridge.call_for_runtime_with_timeout(
-                    "getStudioChangeState",
-                    json!({"start": false, "retainPushProof": self.proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-                    BridgeTarget::Edit,
-                    runtime,
-                    Some(Duration::from_secs(10)),
-                )
-            },
+            retained,
         );
-        let state = state?;
-        ensure_plugin_api_ok(&state)?;
-        if state.get("retainedPushProof") != Some(&self.proof) {
-            not_kept("Studio changed during the pull");
-            return Ok(());
-        }
-        if self.held.relay.is_none() && state["retainedPushProofLocal"] != true {
-            not_kept("no native attribute guard");
+        if let Some(reason) = retained? {
+            not_kept(reason);
             return Ok(());
         }
         let written = written?;
@@ -2195,7 +2361,7 @@ pub(crate) struct ReconcilePushPlan {
     /// The recreated identities by service: identities repeat across stores,
     /// so an unchanged instance of another service that shares the string is
     /// not created anew.
-    pub(crate) recreated_instances: HashSet<(String, String)>,
+    pub(crate) recreated_instances: Arc<HashMap<String, HashSet<String>>>,
     pub(crate) previous_class_names: HashMap<(String, String), String>,
     pub(crate) previous_paths: HashMap<(String, String), EditorInstancePath>,
     /// The identity Studio's capture gave each instance a previous path names,
@@ -2243,7 +2409,9 @@ pub(crate) struct MergeChanges {
     pub(crate) editor_script_paths: HashMap<PathBuf, HashMap<String, PathBuf>>,
     /// The decisions the merge took without effect.
     pub(crate) moot_decisions: Vec<MootDecision>,
-    /// What the preference overwrote, as an answer says it.
+    /// The conflicts the preference settled, and what it overwrote as an
+    /// answer says it.
+    pub(crate) settled: Vec<Conflict>,
     pub(crate) preferred: Option<String>,
 }
 
@@ -2305,7 +2473,7 @@ impl ReconcilePushPlan {
             }
         }
         for (id, path) in other.previous_paths {
-            if !self.recreated_instances.contains(&id) {
+            if !self.recreates(&id.0, &id.1) {
                 self.previous_paths.entry(id).or_insert(path);
             }
         }
@@ -2321,6 +2489,10 @@ impl ReconcilePushPlan {
         self.property_removals.extend(other.property_removals);
         self.extra_property_changes
             .extend(other.extra_property_changes);
+    }
+
+    pub(crate) fn recreates(&self, service: &str, settings_id: &str) -> bool {
+        (self.recreated_instances.get(service)).is_some_and(|ids| ids.contains(settings_id))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

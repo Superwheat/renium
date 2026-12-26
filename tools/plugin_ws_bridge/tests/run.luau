@@ -10,7 +10,6 @@ task = {
 local CandidateMatch = require("../BridgeCandidateMatch.module")
 local Chunking = require("../BridgeChunking.module")
 local Connection = require("../BridgeConnection.module")
-local Content = require("../BridgeContent.module")
 require("../BridgeCreatorApi.module")
 local Identity = require("../BridgeIdentity.module")
 local InstanceSwap = require("../BridgeInstanceSwap.module")
@@ -120,16 +119,15 @@ do
 	local last = assert(editorSyncSource:find("local function addSnapshotMetadataTarget(", first, true))
 	local checks = 0
 	local validate = luau.load(editorSyncSource:sub(first, last - 1) .. "\nreturn validateMutationRequest", { environment = {
-		BridgeTransactionUpload = TransactionUpload,
 		denseArrayLength = function(values) return true, #values end,
 		validateMutationPath = function() end,
 		validatePropertyChange = function() checks += 1 end,
 	} })()
 	local ctx = { maxChangesPerRequest = 5000, allowedServices = { Workspace = true } }
-	local changes = table.create(5001, { service = "Workspace" })
+	local changes = table.create(1000001, { service = "Workspace" })
 	equal(pcall(validate, { propertyChanges = changes }, ctx), false, "direct mutation still enforces batch limit")
 	equal(validate({ propertyChanges = changes }, ctx, false)[1], "Workspace", "transaction accepts aggregate metadata")
-	equal(checks, 5001, "aggregate metadata validates every row")
+	equal(checks, 1000001, "aggregate metadata validates every row")
 	changes[5001] = { service = "OutsideScope" }
 	equal(pcall(validate, { propertyChanges = changes }, ctx, false), false, "aggregate metadata preserves service boundary")
 end
@@ -550,6 +548,8 @@ local uploads = TransactionUpload.create(function(transaction)
 	uploadedTransactions[#uploadedTransactions + 1] = transaction
 	return { ok = true }
 end, function() end, ValueEquality.exactValuesEqual)
+uploads.begin({ transactionId = "large-upload", totalChunks = 1, rowCount = 1000001 }, "lease-a")
+uploads.cancel({ transactionId = "large-upload" }, "lease-a")
 uploads.begin({ transactionId = "lease-upload", totalChunks = 1, rowCount = 1 }, "lease-a")
 local wrongLeaseOk = pcall(uploads.append, {
 	transactionId = "lease-upload",
@@ -1319,13 +1319,25 @@ equal(livePackageState:GetAttribute("Added"), nil, "package added attribute roll
 equal(tagService:HasTag(livePackageState, "Before"), true, "package original tag rolled back")
 equal(tagService:HasTag(livePackageState, "After"), false, "package added tag rolled back")
 
-equal(Content.serializeSource("None", nil), "", "empty content")
-equal(Content.serializeSource("Uri", "rbxassetid://123"), "rbxassetid://123", "URI content")
-local objectOk, objectError = pcall(Content.serializeSource, "Object", nil)
-equal(objectOk, false, "object content rejection")
-equal(string.find(objectError, "without losing data", 1, true) ~= nil, true, "object content error")
-local opaqueOk = pcall(Content.serializeSource, "Opaque", nil)
-equal(opaqueOk, false, "opaque content rejection")
+do
+	-- Studio's model of a Decal, of which only a part with the address matters.
+	local block = "\248\5rbxruntime://RBX0123\4\0\80\0\0\0\0!"
+	local model = string.rep(" ", 32) .. "META" .. string.pack("<I4I4I4", 0, 3, 0) .. "abc"
+		.. "PROP" .. string.pack("<I4I4I4", #block, 37, 0) .. block
+	local Content = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeContent.module.luau"), { environment = {
+		Instance = { new = function() return {} end },
+		game = { GetService = function() return { SerializeInstancesAsync = function() return buffer.fromstring(model) end } end },
+	} })()
+	local function serialize(kind, uri)
+		return Content.serialize({ SourceType = { Name = kind }, Uri = uri })
+	end
+	equal(serialize("None"), "", "empty content")
+	equal(serialize("Uri", "rbxassetid://123"), "rbxassetid://123", "URI content")
+	equal(serialize("Opaque"), "rbxruntime://RBX0123012301230123", "content of the session")
+	local objectOk, objectError = pcall(serialize, "Object")
+	equal(objectOk, false, "object content rejection")
+	equal(string.find(objectError, "without losing data", 1, true) ~= nil, true, "object content error")
+end
 
 do
 	local schema = require("../BridgePropertySchema.module")

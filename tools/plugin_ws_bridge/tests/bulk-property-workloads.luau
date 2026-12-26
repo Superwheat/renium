@@ -1478,7 +1478,8 @@ for _, case in {
 	for i = count, 1, -1 do
 		twins[i] = fake({ Name = "Twin", ClassName = "Part", Parent = ws, CFrame = roblox.CFrame.new(if case.alike and i < 3 then 1 else i, 0, 0), Transparency = 0 }, {
 			IsDescendantOf = always,
-			GetAttributes = empty,
+			GetAttributes = function() return { Level = i, RBX_Own = 1 } end,
+			GetAttribute = function(_, name) return if name == "Level" then i else nil end,
 			GetChildren = function() return { faces[i] } end,
 			FindFirstChild = function() return faces[i] end,
 			FindFirstChildWhichIsA = noop,
@@ -1489,7 +1490,7 @@ for _, case in {
 	local w = world({ roots = { Workspace = ws }, isInstance = function(value)
 		return type(value) == "table" and value.ClassName ~= nil
 	end })
-	local api = editorSync(w, {})
+	local api = editorSync(w, { serializeValue = function(value) return value end })
 	local function row(id: number, depth: number, extra: { [string]: any })
 		local target: { [string]: any } = {
 			service = "Workspace", lookUp = true, anchorOnly = true, settingsId = `{depth}-{id}`,
@@ -1510,11 +1511,17 @@ for _, case in {
 			ambiguousSiblings = true,
 			edited = if bare then { "CFrame" } else nil,
 			matchProperties = if case.unasked then nil elseif bare then {} else place,
+			includeSelf = false, held = { "Transparency", "@Level", "@Other" },
 		})
 	end
 	local answer = api.getMutationPackages({ targets = asked })
 	assert(table.concat(answer.missing, " ") == case.missing, table.concat(answer.missing, " "))
 	assert(table.concat(answer.unsure, " ") == case.unsure, table.concat(answer.unsure, " "))
+	assert(#answer.held == count + 1 - #answer.missing - #answer.unsure)
+	for _, held in answer.held do
+		assert(held.values.Transparency == 0 and table.concat(held.none, " ") == "@Other")
+		assert(case.alike or held.values["@Level"] == held.number)
+	end
 	if case.unsure ~= "" or case.alike then
 		for i in twins do
 			local stored = api.storedInstance("Workspace", `2-{i}`)
@@ -1528,6 +1535,12 @@ for _, case in {
 		assert(api.storedInstance("Workspace", `2-{i}`) == twin, `Twin {i} is another one`)
 	end
 	assert(api.storedInstance("Workspace", "3-1") == faces[1])
+	local all = api.getMutationPackages({ targets = { row(2, 2, { includeSelf = false, held = { "@" } }) } }).held[1]
+	assert(all.values["@Level"] == 2 and all.values["@RBX_Own"] == nil and #all.none == 0)
+	local renamed = row(1, 2, { includeSelf = false, held = { "Transparency" } })
+	renamed.lookUp, renamed.pathSegments = nil, { "Workspace", "Own" }
+	assert(#api.getMutationPackages({ targets = { renamed } }).missing == 1, "Studio has it by another name")
+	assert(api.storedInstance("Workspace", "own", twins[2]) == twins[2])
 	local call = transaction(api, "tx-look-up", nil, true)
 	local edit = change("Twin", "Part", { Transparency = 0.5 })
 	edit.settingsId = "2-1"

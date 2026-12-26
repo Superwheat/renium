@@ -17,7 +17,7 @@ use crate::bytecode::assign::{
 };
 use crate::bytecode::described::{DescribedMoves, Named};
 use crate::bytecode::edit::{
-    LUAU_AT, NewInstanceValues, StudioChunk, bytecode_service_name, change_in_studio,
+    LUAU_AT, NewInstanceValues, Standing, StudioChunk, bytecode_service_name, change_in_studio,
     clone_store_subtree, given_target, is_unseated_joint, new_script_source,
     prepare_new_instance_values, reject_package_link_subtree_mutation, studio_paths,
     taken_in_script,
@@ -63,7 +63,7 @@ use crate::settings::bytecode::{
 use crate::settings::instance::{self as instance_api, AddInstanceSpec, PropertyScope};
 use crate::settings::tree::editor_service_root_index;
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{exact_path_key, path_key, read_file_if_present};
+use crate::system::files::{exact_path_key, is_gone, path_key, read_file_if_present};
 
 mod keyframes;
 mod limbs;
@@ -1752,7 +1752,7 @@ impl BatchState<'_> {
         let whole = |document| (document, RetainedPropertyColumns::default());
         let (document, stored) = match read {
             Some(read) => read,
-            None if !settings_file.exists() => {
+            None if is_gone(&settings_file) => {
                 whole(new_store_document(&settings_file, service_hint)?)
             }
             None if crate::settings::bytecode::blocks::damaged(&settings_file) => {
@@ -3195,6 +3195,7 @@ impl StudioPrep {
         StudioChunk {
             code: "for _, slot in (...) do local was = _G.reniumRemoved[slot] if was then ownEdit.move(was[1], was[2]) end end".into(),
             given: json!([slots]),
+            placed: Standing::AsFound,
         }
     }
 
@@ -3227,11 +3228,14 @@ impl StudioPrep {
              local found, absent, missing, creates, may = {{}}, {{}}, {{}}, {{}}, {{}} \
              for _, one in new do creates[one[1]] = one[2] end \
              for _, slot in replaced do may[slot] = true end \
+             local leaves = {{}} for _, edit in moves do leaves[edit[1]] = true end \
+             for _, slot in destroys do leaves[slot] = true end \
              for i, target in paths do \
              if creates[i] then local ok, inst = pcall(Instance.new, creates[i]) \
              if not ok then return {{ refused = 'Studio cannot create a ' .. creates[i] }} end \
              inst.Name = target[1][#target[1]] found[i] = inst \
-             else found[i] = at(target) if not found[i] then absent[i] = label(target) if not may[i] then table.insert(missing, absent[i]) end end end end \
+             else found[i] = at(target, may[i], not leaves[i]) if not found[i] then absent[i] = label(target) if not may[i] then table.insert(missing, absent[i]) end end end end \
+             if #lost > 0 then return {{ lost = lost }} end \
              local moving = false \
              for _, edit in moves do if found[edit[1]] then \
              if absent[edit[2]] then return {{ refused = 'Studio does not have ' .. absent[edit[2]] .. ', so push it first' }} end \
@@ -3249,7 +3253,11 @@ impl StudioPrep {
              task.delay({LONGEST_PUSH_SECONDS}, function() if _G.reniumRemoved == removed then _G.reniumRemoved = nil end end) \
              return {{ created = if created > 0 then created else nil, renamed = renamed, moved = moved, destroyed = destroyed, missing = missing }}"
         );
-        StudioChunk { code, given }
+        StudioChunk {
+            code,
+            given,
+            placed: Standing::AsFound,
+        }
     }
 
     /// Writes the files of the edit and keeps what they held where Studio may
@@ -3562,8 +3570,14 @@ mod tests {
             }
         });
         let store = root.join("instances/ReplicatedStorage.renium");
+        crate::system::files::away_for_a_moment(&store);
+        run(
+            &root,
+            r#"[{"parent":"ReplicatedStorage","name":"Last","class":"Folder"}]"#,
+        )
+        .unwrap();
         let kept = names(&SettingsBytecode::read_file(&store).unwrap());
-        assert_eq!(kept.len(), 1 + EDITORS * EDITS);
+        assert_eq!(kept.len(), 2 + EDITORS * EDITS);
         assert!(
             !root
                 .join("instances/ReplicatedStorage.renium.lock")

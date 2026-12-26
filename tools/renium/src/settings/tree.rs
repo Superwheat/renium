@@ -49,8 +49,9 @@ thread_local! {
     pub(crate) static WHOLE_STORE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Notes a pass over every instance of a store, so a test can tell an edit
-/// of many items that reads the store once from one that reads it per item.
+/// Notes a pass over every instance of a store, or every child of a parent, so
+/// a test can tell an edit of many items that reads them once from one that
+/// reads them per item.
 pub(crate) fn count_whole_store_pass() {
     #[cfg(test)]
     WHOLE_STORE_PASSES.with(|passes| passes.set(passes.get() + 1));
@@ -92,6 +93,7 @@ pub(crate) fn editor_child_stems(
     document: &SettingsBytecode,
     child_indices: &[usize],
 ) -> Vec<(usize, String, usize)> {
+    count_whole_store_pass();
     let mut name_counters: HashMap<&str, usize> = HashMap::new();
     let mut used_stem_keys = HashSet::new();
     let mut next_suffix_by_base = HashMap::new();

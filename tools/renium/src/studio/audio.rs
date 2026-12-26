@@ -77,15 +77,16 @@ pub(crate) struct Status {
 }
 
 impl Status {
-    /// Whether Studio plays no sound yet. That is no error to one who asks for
-    /// the state: the mode holds from the first sound on.
+    /// Whether Studio plays no sound yet. That is no error: the mode holds from
+    /// the first sound on.
     fn waits_for_sound(&mut self, action: Action) -> bool {
         let silent = self.output_buffers == 0;
         let missing = self.error.as_ref().is_some_and(|error| {
             error.contains("Windows audio client is not initialized")
-                || error.contains("No supported Studio output stream was found")
+                || action == Action::Status
+                    && error.contains("No supported Studio output stream was found")
         });
-        if action == Action::Status && silent && missing {
+        if silent && missing {
             self.error = None;
             return true;
         }

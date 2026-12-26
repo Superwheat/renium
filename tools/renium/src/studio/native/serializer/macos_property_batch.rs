@@ -40,11 +40,14 @@ impl NativePropertyBatch {
     }
 
     /// Reads or sets as many of the first `fields` as fit in one engine task.
+    /// Once `recording` is cancelled, Studio sets back what they held.
     pub(crate) fn run_fields(
         &mut self,
         fields: &[NativeField<'_>],
+        recording: Option<&str>,
         timeout: Duration,
     ) -> Result<Vec<Result<NativeFieldValue>>> {
+        self.memory.deadline = Instant::now() + timeout;
         let instances = self.targets.ends().collect::<Vec<_>>();
         let bound = BoundFields::bind(fields, |field| {
             let (Some((instance, _)), Some(class)) =
@@ -73,7 +76,12 @@ impl NativePropertyBatch {
             let [class, accessor @ ..] = bindings[0];
             let lineage = self.targets.lineage(first.target)?;
             let mut parameters = task_parameters(&self.memory, &lineage, class, &accessor)?;
-            parameters.extend((self.targets).request(fields, bindings, |(at, owner)| [at, owner])?);
+            parameters.extend((self.targets).request(
+                fields,
+                bindings,
+                recording,
+                |(at, owner)| [at, owner],
+            )?);
             NativeProperty {
                 class_name: first.class.into(),
                 instance_id: String::new(),
@@ -83,7 +91,7 @@ impl NativePropertyBatch {
                 parameters,
                 writable: accessor[3] != 0,
             }
-            .run_fields(timeout)
+            .run_fields()
         })
     }
 }

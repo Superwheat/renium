@@ -171,6 +171,7 @@ pub(crate) fn push_staged_project(
         PreparedEditorDocuments {
             documents: prepared_documents,
             native_services: plan.initial_native_services.clone(),
+            created: Arc::clone(&plan.recreated_instances),
             virtual_files,
             ..PreparedEditorDocuments::default()
         },
@@ -324,18 +325,18 @@ pub(super) fn described_changes(
     let aside = create_unique_directory(&root.join(".renium"), "aside-")?;
     let new = new_folders(stage, held, (described, &services));
     for (index, folder) in new.iter().enumerate() {
-        fs::rename(folder, aside.join(index.to_string()))?;
+        retry_denied(|| fs::rename(folder, aside.join(index.to_string())))?;
     }
-    let held = config::composed_services(root, &services);
+    let held = config::composed_services(root, &services, &stage.not_sent_yet());
     for (index, folder) in new.iter().enumerate() {
-        fs::rename(aside.join(index.to_string()), folder)?;
+        retry_denied(|| fs::rename(aside.join(index.to_string()), folder))?;
     }
     remove_path(&aside)?;
     apply_snapshot_paths(root, described, &sent)?;
     for folder in absent {
         remove_path(&folder)?;
     }
-    let (mut held, mut given) = (held?, config::composed_services(root, &services)?);
+    let (mut held, mut given) = (held?, config::composed_services(root, &services, &[])?);
     let source = root.join(source);
     for service in services {
         let root_alone = |document: Option<&SettingsBytecode>| {
@@ -504,7 +505,7 @@ pub(crate) fn amend_reconciled_changes(
         bail!("Reconciliation cannot replace an entire Studio service");
     }
     plan.instance_deletes.append(&mut changes.instance_changes);
-    changes.instance_changes = plan.instance_deletes;
+    changes.instance_changes = std::mem::take(&mut plan.instance_deletes);
     for change in &mut changes.instance_changes {
         for instance in &mut change.instances {
             if plan
@@ -518,9 +519,7 @@ pub(crate) fn amend_reconciled_changes(
             // Only an upsert creates; a removal of the same identity (a
             // replaced solid operation) must still find the old instance.
             if change.mode == "upsertInstances"
-                && plan
-                    .recreated_instances
-                    .contains(&(change.service.clone(), instance.settings_id.clone()))
+                && plan.recreates(&change.service, &instance.settings_id)
             {
                 instance.recreate = true;
             }
@@ -760,9 +759,8 @@ fn moved_script_texts(
     let moved = (plan.target_settings_ids[from..].iter())
         .filter_map(|target| Some(target.split_once('/')?.1))
         .filter(|id| {
-            let target = (service.clone(), id.to_string());
-            !plan.in_place_instances.contains(&target)
-                && !plan.recreated_instances.contains(&target)
+            !plan.recreates(&service, id)
+                && !(plan.in_place_instances).contains(&(service.clone(), id.to_string()))
         })
         .collect::<HashSet<_>>();
     let instances = &change.current.instances;
@@ -1073,24 +1071,13 @@ pub(crate) fn append_aligned_settings_push_plan(
         (plan.target_settings_ids).push(format!("{service}/{}", root.settings_id));
     }
     let database = rbx_reflection_database::get()?;
-    let (desired_by_id, observed_by_id) = rayon::join(
-        || {
-            desired
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| (instance.settings_id.as_str(), index))
-                .collect::<HashMap<_, _>>()
-        },
-        || {
-            observed
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| (instance.settings_id.as_str(), index))
-                .collect::<HashMap<_, _>>()
-        },
-    );
+    fn by_id(document: &SettingsBytecode) -> AHashMap<&str, usize> {
+        let instances = document.instances.iter().enumerate();
+        instances
+            .map(|(index, instance)| (instance.settings_id.as_str(), index))
+            .collect()
+    }
+    let (desired_by_id, observed_by_id) = rayon::join(|| by_id(desired), || by_id(observed));
     let mut pending_property_removals = Vec::new();
 
     struct InstanceDelta {
@@ -1201,7 +1188,12 @@ pub(crate) fn append_aligned_settings_push_plan(
                         observed_instance
                             .attributes
                             .keys()
-                            .filter(|name| !instance.attributes.contains_key(*name))
+                            .filter(|name| {
+                                !instance.attributes.contains_key(*name)
+                                    && !crate::settings::equivalence::is_engine_managed_attribute(
+                                        name,
+                                    )
+                            })
                             .cloned()
                             .collect(),
                     )
@@ -1233,15 +1225,25 @@ pub(crate) fn append_aligned_settings_push_plan(
     let previous_indices = if instance_deltas.is_empty() {
         Vec::new()
     } else {
+        let mut is_new = vec![false; desired.instances.len()];
+        for delta in &instance_deltas {
+            is_new[delta.desired_index] = delta.observed_index.is_none();
+        }
+        // All around a new instance below another is new or has its own delta.
+        let below_new = |delta: &&InstanceDelta| {
+            let above = desired.instances[delta.desired_index].parent_index;
+            is_new[delta.desired_index] && above.is_some_and(|above| is_new[above])
+        };
         let filter = crate::editor::types::EditorPropertyFilter {
             settings_ids: instance_deltas
                 .iter()
+                .filter(|delta| !below_new(delta))
                 .map(|delta| desired.instances[delta.desired_index].settings_id.clone())
                 .collect(),
             ..Default::default()
         };
         let (_, mut selected) =
-            crate::editor::diff::editor_target_indices(desired, &service, &filter);
+            crate::editor::diff::editor_target_indices(desired, &service, &filter, &[]);
         crate::editor::diff::expand_ambiguous_editor_siblings(desired, &mut selected);
         selected
             .iter()
@@ -1254,6 +1256,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             })
             .collect()
     };
+    let mut recreated = HashSet::new();
     for delta in instance_deltas {
         let instance = &desired.instances[delta.desired_index];
         (plan.target_settings_ids).push(format!("{service}/{}", instance.settings_id));
@@ -1266,8 +1269,7 @@ pub(crate) fn append_aligned_settings_push_plan(
             }
             plan.recreated_settings_ids
                 .insert(instance.settings_id.clone());
-            plan.recreated_instances
-                .insert((service.clone(), instance.settings_id.clone()));
+            recreated.insert(instance.settings_id.clone());
             continue;
         };
         let observed_instance = &observed.instances[observed_index];
@@ -1318,6 +1320,10 @@ pub(crate) fn append_aligned_settings_push_plan(
         }
     }
 
+    if !recreated.is_empty() {
+        let created = Arc::make_mut(&mut plan.recreated_instances);
+        (created.entry(service.clone()).or_default()).extend(recreated);
+    }
     if bootstrap {
         for (i, inst) in desired.instances.iter().enumerate() {
             let retained = inst.parent_index.is_none_or(|p| {
@@ -1389,10 +1395,7 @@ pub(crate) fn append_aligned_settings_push_plan(
     }
 
     let replaced_observed = replaced_geometry.values().copied().collect::<HashSet<_>>();
-    let removed = observed
-        .instances
-        .iter()
-        .enumerate()
+    let removed = (observed.instances.par_iter().enumerate())
         .filter(|(index, instance)| {
             // A service stays, and so does the folder the project maps.
             (instance.parent_index).is_some_and(|parent| {
@@ -1880,6 +1883,40 @@ fn snapshot_matches_disk_entries(
         .try_reduce(|| true, |a, b| Ok(a && b))
 }
 
+/// `now`, the `roots` of a project that had the files `before`, in order. They
+/// are read once more where one it lacks is there after all.
+pub(crate) fn seen_whole<'a>(
+    root: &Path,
+    roots: &[PathBuf],
+    before: impl Iterator<Item = &'a PathBuf>,
+    now: ProjectSnapshot,
+) -> Result<ProjectSnapshot> {
+    if misses_a_file(root, before, &now) {
+        return capture_snapshot(root, roots);
+    }
+    Ok(now)
+}
+
+/// Whether one of the files `before`, in order, that `now` lacks is in the
+/// project at `root` after all.
+pub(crate) fn misses_a_file<'a>(
+    root: &Path,
+    before: impl Iterator<Item = &'a PathBuf>,
+    now: &ProjectSnapshot,
+) -> bool {
+    if !FILES_GO_FOR_A_MOMENT {
+        return false;
+    }
+    let mut held = now.entries.keys().peekable();
+    let gone = before.filter(|path| {
+        while held.next_if(|held| held < path).is_some() {}
+        held.peek() != Some(path)
+    });
+    let gone = gone.collect::<Vec<_>>();
+    let missing = gone.len();
+    still_gone(root, gone).len() < missing
+}
+
 pub(crate) fn capture_snapshot(root: &Path, roots: &[PathBuf]) -> Result<ProjectSnapshot> {
     let mut entries = BTreeMap::new();
     let mut files = Vec::new();
@@ -2150,7 +2187,7 @@ mod review_threshold_tests {
         drop(stage);
         drop(bridge);
         plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// What a push takes out of Studio, each row with a file as the last sync
@@ -2241,8 +2278,12 @@ mod review_threshold_tests {
             });
             let said = deleted.chain(changed).collect::<Vec<_>>().join("; ");
             assert_eq!(said, expected, "{path}");
+            let mut recreated = HashMap::<_, HashSet<_>>::new();
+            for (service, id) in plan.previous_paths.keys().cloned() {
+                recreated.entry(service).or_default().insert(id);
+            }
             let mut created = ReconcilePushPlan {
-                recreated_instances: plan.previous_paths.keys().cloned().collect(),
+                recreated_instances: recreated.into(),
                 ..ReconcilePushPlan::default()
             };
             created.add(plan);
@@ -2273,7 +2314,7 @@ mod review_threshold_tests {
         fs::write(own, "return 1")?;
         let studio = capture_snapshot(&stage.project_root, &[PathBuf::from("src/shared")])?;
         remove_emptied_folders(&root, &stage, &studio)?;
-        let made = config::composed_services(&stage.project_root, &services)?;
+        let made = config::composed_services(&stage.project_root, &services, &[])?;
         let names = made["ReplicatedStorage"].instances.iter().skip(1);
         let mut names = names.map(|row| row.name.as_str()).collect::<Vec<_>>();
         names.sort_unstable();

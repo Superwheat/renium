@@ -12,6 +12,7 @@ use crate::automation::StudioReopenTarget;
 #[cfg(target_os = "linux")]
 use crate::project::workflows::vinegar;
 use crate::studio::headless;
+use crate::studio::renium::Kind;
 
 pub(crate) struct StudioProcess {
     pub(crate) pid: u32,
@@ -582,6 +583,8 @@ pub(crate) fn blocked_launch() -> Option<String> {
 /// before a permission prompt on screen counts as what holds it. A launch
 /// that proceeds logs the start of the open within a second of asking.
 const PROMPT_HOLD_SECONDS: u64 = 20;
+/// Renium Studio loads a plugin that comes while a place is open.
+const PLUGIN_LOAD_SECONDS: u64 = 5;
 
 /// When the place was requested, if it never began loading or stalled mid-open.
 fn studio_place_open_pending(pid: u32, started_unix: Option<u64>) -> Option<u64> {
@@ -1018,9 +1021,14 @@ fn failure_verdict(observation: &Observation<'_>) -> Option<String> {
         ));
     }
     if let Some(pid) = observation.signed_out.first() {
-        return Some(format!(
-            "Studio (pid {pid}) is signed out and shows the Roblox sign-in dialog instead of its place; sign in to Studio, then run the command again."
-        ));
+        return Some(match Kind::of(*pid) {
+            Kind::Renium => format!(
+                "Nobody is signed in to Renium Studio (pid {pid}). Somebody has to sign in once in its window, which may be behind the others; it opens the place then. After that run the command again."
+            ),
+            _ => format!(
+                "Studio (pid {pid}) is signed out and shows the Roblox sign-in dialog instead of its place; sign in to Studio, then run the command again."
+            ),
+        });
     }
     let (pid, hang) = observation.startup_hangs.first()?;
     let stage = if hang.signed_in {
@@ -1259,7 +1267,7 @@ fn diagnose_windows(
         .collect::<Vec<_>>();
     // An engine without a window got its plugin as it was started.
     let plugin = plugin_file().filter(|_| {
-        let windowed = |process: &StudioProcess| headless::of(process.pid).is_none();
+        let windowed = |process: &StudioProcess| Kind::of(process.pid) != Kind::Headless;
         processes.is_empty() || processes.iter().any(windowed)
     });
     let open_places = clients
@@ -1315,7 +1323,10 @@ fn diagnose_windows(
         .collect::<Vec<_>>();
     let signed_out = silent
         .iter()
-        .filter(|process| studio_signed_out(process.pid, process.started_unix))
+        .filter(|process| {
+            studio_signed_out(process.pid, process.started_unix)
+                || headless::of(process.pid).is_some_and(|window| window.is_signed_out())
+        })
         .map(|process| process.pid)
         .collect::<Vec<_>>();
     let suspended = silent
@@ -1357,15 +1368,16 @@ fn diagnose_windows(
         startup_hangs.retain(|(pid, _)| !prompt_held.contains(pid));
     }
     unconnected.retain(|process| !startup_hangs.iter().any(|(pid, _)| *pid == process.pid));
+    let installed = plugin.as_ref().and_then(|(_, modified)| *modified);
+    let is_new = installed.is_some_and(|at| now.saturating_sub(at) < PLUGIN_LOAD_SECONDS);
     let without_plugin = unconnected
         .iter()
         .filter(|process| {
             let opened = studio_log_startup(process.pid, process.started_unix)
                 .and_then(|text| opened_without_plugin_in_log(&text));
-            pending_for_the_hold_period(
-                process.started_unix.map(|at| now.saturating_sub(at)),
-                opened,
-            )
+            let age = process.started_unix.map(|at| now.saturating_sub(at));
+            let loads_it = is_new && Kind::of(process.pid) == Kind::Renium;
+            !loads_it && pending_for_the_hold_period(age, opened)
         })
         .map(|process| (process.pid, process.started_unix))
         .collect::<Vec<_>>();

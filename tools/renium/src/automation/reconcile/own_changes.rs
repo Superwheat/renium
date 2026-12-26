@@ -129,7 +129,7 @@ fn told_by(
     has_file: impl Fn(&PathBuf) -> bool,
 ) -> Result<Option<String>> {
     let Some(entry) = merged else {
-        return Ok(Some(String::new()));
+        return Ok(files.map(|_| String::new()));
     };
     if !is_store_path(path) {
         let SnapshotEntry::File(text) = entry else {

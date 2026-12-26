@@ -7,7 +7,8 @@ use crate::editor::types::EditorNativeReplacement;
 use serde::Deserialize;
 use serde_json::Value;
 
-const HEADER: usize = 1456;
+const HEADER: usize = 1584;
+const RECORDING: usize = 128;
 const CLASS: usize = 264;
 const TARGET: usize = 80;
 const RESPONSE: usize = 312;
@@ -40,10 +41,6 @@ pub(crate) fn read_service_payload(
         "native import discovery, payload transfer and dispatch preparation",
     );
     let started = Instant::now();
-    anyhow::ensure!(
-        (32..=512 * 1024 * 1024).contains(&bytes.len()),
-        "Invalid native import payload size"
-    );
     let plan = &replacement.plan;
     anyhow::ensure!(
         (1..=4096).contains(&replacement.batches.len()),
@@ -108,10 +105,6 @@ pub(crate) fn read_service_payload(
         .checked_sub(plan.bindings.len())
         .and_then(|count| count.checked_sub(plan.aliases.len()))
         .context("Native import bindings exceed class count")?;
-    anyhow::ensure!(
-        expected_created <= CAPTURE_MAX_ROWS,
-        "Native import class count is oversized"
-    );
     let mut parameters = vec![0; HEADER + plan.classes.len() * CLASS];
     for (index, class) in plan.classes.iter().enumerate() {
         anyhow::ensure!(
@@ -217,8 +210,8 @@ pub(crate) fn read_service_payload(
         }
     }
     anyhow::ensure!(
-        bound.len() == plan.bindings.len() && !targets.is_empty() && targets.len() <= 2_000_000,
-        "Native import target plan is incomplete or oversized"
+        bound.len() == plan.bindings.len() && !targets.is_empty(),
+        "Native import target plan is incomplete"
     );
     for row in &targets {
         parameters.extend_from_slice(row);
@@ -258,6 +251,13 @@ pub(crate) fn read_service_payload(
     put_u32(&mut parameters, 1444, NATIVE_BATCH_PAUSE_MS);
     let parent_offset = properties::parent_offset(&memory, &model)?;
     put_u32(&mut parameters, 1448, u32::try_from(parent_offset)?);
+    let recording = held["recording"].as_str().unwrap_or_default().as_bytes();
+    anyhow::ensure!(
+        recording.len() < RECORDING,
+        "The name of the push's recording is too long"
+    );
+    let start = HEADER - RECORDING;
+    parameters[start..start + recording.len()].copy_from_slice(recording);
     for batch in &replacement.batches {
         parameters.extend_from_slice(&(batch.bytes.len() as u64).to_le_bytes());
     }
@@ -323,11 +323,8 @@ pub(crate) fn read_service_payload(
     for (index, unit) in path.iter().enumerate() {
         parameters[392 + index * 2..394 + index * 2].copy_from_slice(&unit.to_le_bytes());
     }
-    put_u32(
-        &mut parameters,
-        112,
-        capture_remaining_ms(started, timeout)?.min(20_000),
-    );
+    let batch_ms = u32::try_from(timeout.as_millis())?;
+    put_u32(&mut parameters, 112, batch_ms);
     put_u32(
         &mut parameters,
         1436,
@@ -341,7 +338,9 @@ pub(crate) fn read_service_payload(
     let helper_profile = crate::app::profile::span("native import helper round trip");
     let clock = super::super::super::timing::CounterAnchor::now();
     *invoked = true;
-    let exit = remote.run_owned(entry, capture_remaining_ms(started, timeout)?)?;
+    // The helper ends by itself once Studio takes no batch for that long.
+    let batches = u32::try_from(replacement.batches.len())?;
+    let exit = remote.run_owned(entry, batch_ms.saturating_mul(batches + 1))?;
     let helper_finished = Instant::now();
     drop(helper_profile);
     let _receipt_profile = crate::app::profile::span("native import receive and validate receipt");
@@ -369,7 +368,6 @@ pub(crate) fn read_service_payload(
         count <= expected_created
             && (status != 4 || count == expected_created)
             && engine_removed_count <= count
-            && engine_created_count <= CAPTURE_MAX_ROWS
             && transport.metadata()?.len()
                 >= (RESPONSE
                     + count * CREATED_ROW

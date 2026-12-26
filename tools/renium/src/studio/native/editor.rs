@@ -635,7 +635,6 @@ fn receive_editor_binary_export_bytes_with_cache(
     cache_slot: &str,
     read: impl Fn(Value) -> Result<BridgeChunk> + Sync,
 ) -> Result<Vec<u8>> {
-    const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
     let service_label = service.map_or(String::new(), |value| format!("{value} "));
     // Retain the advertised allocation until Studio replies. Parallel service
     // exports may evict it from the bounded shared cache during this request.
@@ -658,7 +657,7 @@ fn receive_editor_binary_export_bytes_with_cache(
     let first = read(first_parameters)?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_EXPORT_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export size");
     }
     if first.payload_cache_hit {
@@ -757,7 +756,6 @@ fn receive_editor_binary_export_batch_payload(
     services: &[String],
     serialization_complete: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
-    const MAX_BATCH_BYTES: usize = 512 * 1024 * 1024 + 1024;
     let raw_chunk_bytes = NATIVE_BINARY_CHUNK_BYTES;
     let first = bridge.call_chunk(
         "readEditorBinaryExportBatch",
@@ -772,7 +770,7 @@ fn receive_editor_binary_export_batch_payload(
     )?;
     observe_native_serialization_complete(&first, serialization_complete);
     let total_bytes = first.total;
-    if total_bytes == 0 || total_bytes > MAX_BATCH_BYTES {
+    if total_bytes == 0 {
         bail!("Studio returned an invalid native export batch size");
     }
     let first_length = raw_chunk_bytes.min(total_bytes);
@@ -2475,6 +2473,7 @@ fn decode_native_service_dom(
                 group.service
             )
         })?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", group.service),
         decode_started,
@@ -2492,8 +2491,7 @@ fn decode_native_service_dom(
     if marker_index != 0 {
         bail!("Studio native {} marker is out of order", group.service);
     }
-    flat.instances[marker_index].class = group.service.as_str().into();
-    flat.instances[marker_index].name.clone_from(&group.service);
+    stand_for_service(&mut flat.instances[marker_index], &group.service);
     for root_index in flat.root_indices.iter().skip(1) {
         let instance = &mut flat.instances[*root_index];
         if instance.class.as_str() != group.identity_carrier_class
@@ -2522,6 +2520,14 @@ fn decode_native_service_dom(
         path_segments_by_ref: Arc::new(HashMap::new()),
         path_ordinals_by_ref: Arc::new(HashMap::new()),
     })
+}
+
+/// Makes the Folder that stands for a service in what the plugin serializes
+/// that service. It holds nothing of it but attributes and tags.
+fn stand_for_service(marker: &mut rbx_binary::FlatInstance, service: &str) {
+    marker.class = service.into();
+    marker.name = service.into();
+    (marker.properties).retain(|(name, _)| matches!(name.as_str(), "Attributes" | "Tags"));
 }
 
 fn expected_batch_counts(
@@ -2699,6 +2705,7 @@ fn decode_native_serialization_batch(
             error
         ),
     };
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     log_timing(
         &format!("{}: native binary decode", batch.id),
         decode_started,
@@ -2868,8 +2875,9 @@ fn decode_native_serialization_batch(
                 );
             }
         }
-        instances[0].class = group.service.as_str().into();
-        instances[0].name.clone_from(&group.service);
+        if captured_debug_ids.is_none() {
+            stand_for_service(&mut instances[0], &group.service);
+        }
         for root_index in &root_indices[root_start + 1..root_end] {
             let instance = &mut instances[*root_index - start];
             if instance.class.as_str() != group.identity_carrier_class
@@ -3213,6 +3221,11 @@ fn convert_native_service_output(
         path_segments_by_index: Vec::new(),
     };
     drop(prepare);
+    let open_root_fields = crate::rbx::decode::open_service_fields(
+        &group.service,
+        &native_instances[0].properties,
+        dependencies.whole,
+    );
     let conversion_started = Instant::now();
     let shared_values = crate::snapshot::native_values::NativeValuePool::default();
     type NativeOverlayZipItem = (
@@ -3250,6 +3263,15 @@ fn convert_native_service_output(
                     rbx_instance
                         .properties
                         .iter()
+                        .filter(|(name, value)| {
+                            index > 0
+                                || crate::rbx::decode::capture_gives_service_value(
+                                    dependencies.database,
+                                    rbx_instance.class.as_str(),
+                                    name.as_str(),
+                                    value,
+                                )
+                        })
                         .map(|(property_name, variant)| (property_name, variant)),
                     dependencies.database,
                     &refs,
@@ -3276,16 +3298,16 @@ fn convert_native_service_output(
                 }
             }
             if index == 0 {
-                native_properties.clear();
-                attributes.retain(|name, _| !name.starts_with("RBX"));
                 let tags = properties.remove("Tags");
-                properties.clone_from(&root_properties);
+                let hidden = std::mem::replace(&mut properties, root_properties.clone());
                 if let Some(tags) = tags {
                     properties.insert("Tags".to_string(), tags);
                 }
-                for (name, value) in unscriptable_root_fields {
+                for (name, value) in unscriptable_root_fields.into_iter().chain(hidden) {
                     properties.entry(name).or_insert(value);
                 }
+                native_properties
+                    .retain(|property| !properties.contains_key(property.name.as_str()));
             }
             if let Some(source) = source {
                 properties.insert("Source".to_string(), Value::String(source));
@@ -3392,6 +3414,7 @@ fn convert_native_service_output(
                 instances,
                 native_properties_by_instance: Some(native_properties_by_instance),
                 unread_root_fields: group.unread_root_fields.clone(),
+                open_root_fields,
             },
             span: ServiceExecutionSpan {
                 service: group.service.clone(),
@@ -3642,6 +3665,7 @@ fn editor_binary_export_parts_once<'a>(
         database,
         native_filters: &native_filters,
         run_started,
+        whole: export.groups.len() == crate::roblox::services::DEFAULT_SYNC_SERVICES.len(),
     };
     let mut metrics = ChunkFetchMetrics::default();
     let mut compact_expand_ms = 0.0;
@@ -5366,9 +5390,7 @@ fn send_editor_service_replacement(
                     (1, 8, error.to_string()),
                 ),
                 Err(error) => {
-                    return Err(error.context(format!(
-                    "Native insertion outcome is unknown (transaction {transaction_id}, import {import_id}); rollback remains blocked because a native write may still be running. Restart Studio to clear this operation"
-                )));
+                    return Err(error.context("Studio did not say how its native read ended, so this push is taken back; run it again"));
                 }
             };
         log_timing("native import load", import_step_started);
@@ -5387,21 +5409,8 @@ fn send_editor_service_replacement(
         // The helper's fixed-width ABI is not the bridge's wire format. Keep
         // exact identities/ordinals, without transporting 48-byte padded strings.
         let mut chunks = vec![Vec::new()];
-        let track_additive = !plan.additive_roots.is_empty()
-            && engine_removed.is_empty()
-            && engine_created.is_empty()
-            && import.groups.iter().all(|group| group.additive);
-        let mut additive_debug_ids: HashMap<(u32, u32), String> = if track_additive {
-            plan.additive_roots
-                .iter()
-                .map(|root| ((root.class_index, root.ordinal), String::new()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
         for row in created.chunks_exact(serializer::CREATED_ROW) {
             let class_u32 = u32::from_le_bytes(row[..4].try_into()?);
-            let ordinal_u32 = u32::from_le_bytes(row[4..8].try_into()?);
             let class =
                 u16::try_from(class_u32).context("Native receipt class exceeds its wire limit")?;
             let length = row[8..]
@@ -5412,12 +5421,6 @@ fn send_editor_service_replacement(
                 length > 0 && length < 48,
                 "Native receipt identity is empty or oversized"
             );
-            if track_additive
-                && let Some(slot) = additive_debug_ids.get_mut(&(class_u32, ordinal_u32))
-                && let Ok(text) = std::str::from_utf8(&row[8..8 + length])
-            {
-                *slot = text.to_string();
-            }
             if chunks.last().unwrap().len() + 7 + length > 2 * 1024 * 1024 {
                 chunks.push(Vec::new());
             }
@@ -5485,7 +5488,7 @@ fn send_editor_service_replacement(
         }
         let response = bridge.call("finishEditorBinaryImport", finish_params);
         log_timing("native import complete", import_step_started);
-        let mut response = response?;
+        let response = response?;
         if let Some(timings) = response.get("nativeCompleteTimings") {
             crate::app::output::log_global(
                 5,
@@ -5499,29 +5502,6 @@ fn send_editor_service_replacement(
                     == Some((created.len() / serializer::CREATED_ROW) as u64),
             "Studio did not confirm the native replacement: {response}"
         );
-        if track_additive
-            && plan.additive_roots.iter().all(|root| {
-                additive_debug_ids
-                    .get(&(root.class_index, root.ordinal))
-                    .is_some_and(|id| !id.is_empty())
-            })
-            && let Some(object) = response.as_object_mut()
-        {
-            let roots = plan
-                .additive_roots
-                .iter()
-                .map(|root| {
-                    json!({
-                        "service": root.service,
-                        "pathSegments": root.path_segments,
-                        "pathOrdinals": root.path_ordinals,
-                        "settingsId": root.settings_id,
-                        "debugId": additive_debug_ids[&(root.class_index, root.ordinal)],
-                    })
-                })
-                .collect::<Vec<_>>();
-            object.insert("_additiveNativeRoots".to_string(), Value::Array(roots));
-        }
         Ok(response)
     })();
     if result.is_err() && !invoked {
@@ -5858,17 +5838,10 @@ fn run_editor_binary_import(
     let transaction_id =
         transaction_id.context("Native editor import requires an active transaction")?;
     let container_settings = container_setting_rows(changes, binary_import);
-    let mut response =
+    let response =
         send_editor_binary_import(bridge, binary_import, transaction_id, &container_settings)?;
-    let additive_native_roots = response
-        .as_object_mut()
-        .and_then(|object| object.remove("_additiveNativeRoots"))
-        .filter(|value| !value.is_null());
     let payload_verified_services = verified_payload_services(binary_import, &response);
     merge_editor_summary_checked(summary, &response)?;
-    if let Some(roots) = additive_native_roots {
-        summary.insert("_additiveNativeRoots".to_string(), roots);
-    }
     summary.insert(
         "binaryBytes".to_string(),
         json!(binary_import.bytes.len() as u64),
@@ -6846,7 +6819,10 @@ fn verify_in_place_editor_fields(
                 })
                 && !changes.instance_changes.iter().any(|change| {
                     change.service == *service
-                        && !matches!(change.mode.as_str(), "upsertInstances" | "deleteInstances")
+                        && !matches!(
+                            change.mode.as_str(),
+                            "upsertInstances" | "replaceInstances" | "deleteInstances"
+                        )
                 })
                 && !changes
                     .source_changes
@@ -7047,6 +7023,7 @@ fn verify_native_property_rows(
     let not_kept = (refused.into_iter().flatten())
         .filter(|write| write.get("notKept").is_some())
         .collect::<Vec<_>>();
+    let mut empty = 0;
     // Credit the native setter's exact readback once. Ask the plugin to read
     // the remaining fields, including native setters that were already equal
     // and therefore needed no native invocation.
@@ -7061,7 +7038,9 @@ fn verify_native_property_rows(
                     && ordinals == json!(row.path_ordinals)
                     && let Some(name) = write["name"].as_str()
                 {
-                    row.properties.remove(name);
+                    let sent = row.properties.remove(name).is_some();
+                    // The plugin wrote that a reference has no target there.
+                    empty += u64::from(sent && write["missing"] == true);
                     row.attributes.remove(name);
                     row.deleted_attributes.retain(|deleted| deleted != name);
                 }
@@ -7074,6 +7053,7 @@ fn verify_native_property_rows(
                 || !row.deleted_attributes.is_empty()
         })
         .collect::<Vec<_>>();
+    verified += empty;
     let mut unread = Vec::new();
     let mut sent = 0;
     for batch in property_batches(&rows)? {
@@ -7113,7 +7093,8 @@ fn verify_native_property_rows(
         "Studio did not retain native supplemental properties: {}",
         mismatches.join(", ")
     );
-    verified += verify_unreadable_properties(bridge, &rows, &unread)?;
+    let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
+    verified += held.into_iter().filter(|held| *held).count() as u64;
     summary.insert("nativePropertiesVerified".to_string(), json!(verified));
     Ok(verified)
 }
@@ -7168,91 +7149,6 @@ fn partition_bulk_patches_by_service(
         .iter()
         .cloned()
         .partition(|patch| structural_services.contains(patch.service.as_str()))
-}
-
-/// Reads the fields the plugin could not, each a row and a name of `rows`, and
-/// gives how many hold what the row says. A field that cannot be read supplies
-/// no proof; the full capture remains the correctness path.
-fn verify_unreadable_properties(
-    bridge: &BridgeServer,
-    rows: &[EditorPropertyChange],
-    fields: &[(usize, String)],
-) -> Result<u64> {
-    use crate::editor::native_roots::native_name;
-    use crate::studio::bridge::BridgeTarget;
-    use crate::studio::native::field_batch::{
-        NATIVE_LIMIT, NativeField, NativePropertyPath, run_native_fields,
-    };
-    use serializer::NativePropertyBatch;
-    if fields.is_empty() {
-        return Ok(0);
-    }
-    let started = Instant::now();
-    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
-    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)?;
-    let title = serializer::target_name(pid, &info.place_name)?;
-    let paths = fields.iter().map(|(row, _)| NativePropertyPath {
-        segments: &rows[*row].path_segments,
-        ordinals: &rows[*row].path_ordinals,
-    });
-    let reads = (fields.iter().enumerate()).map(|(target, (row, name))| NativeField {
-        target,
-        class: &rows[*row].class_name,
-        property: native_name(&rows[*row].class_name, name),
-        text: None,
-    });
-    let values = NativePropertyBatch::new(pid, &title, &paths.collect::<Vec<_>>(), NATIVE_LIMIT)
-        .and_then(|mut batch| {
-            run_native_fields(&mut batch, &reads.collect::<Vec<_>>(), NATIVE_LIMIT)
-        });
-    let values = match values {
-        Ok(values) => values,
-        Err(error) => {
-            crate::app::output::log_global(
-                3,
-                format_args!(
-                    "[renium] native supplemental reads unavailable; full readback required: {error:#}"
-                ),
-            );
-            return Ok(0);
-        }
-    };
-    let mut verified = 0;
-    for ((row, name), value) in fields.iter().zip(values) {
-        let row = &rows[*row];
-        let matches = value.and_then(|value| {
-            native_property_matches(&row.class_name, name, &row.properties[name], &value.text)
-        });
-        if matches!(matches, Ok(true)) {
-            verified += 1;
-            continue;
-        }
-        crate::app::output::log_global(
-            5,
-            format_args!(
-                "[renium] native supplemental read of {}.{name} gives no proof; full readback required: {matches:?}",
-                row.class_name
-            ),
-        );
-    }
-    log_timing("native editor unreadable field verification", started);
-    Ok(verified)
-}
-
-fn native_property_matches(
-    class: &str,
-    name: &str,
-    expected: &Value,
-    actual: &str,
-) -> Result<bool> {
-    let expected =
-        crate::studio::automation::property_access::saved_field_text(expected, class, name)?;
-    Ok(crate::automation::property_access::property_text_matches(
-        class,
-        crate::editor::native_roots::native_name(class, name),
-        &expected,
-        actual,
-    ))
 }
 
 fn source_change_apply_order(

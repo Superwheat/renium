@@ -20,6 +20,7 @@ use crate::editor::types::{
 use crate::settings::equivalence::{
     reconciliation_property_is_derived, reconciliation_property_values_equal,
 };
+use crate::system::LockRecover;
 
 #[derive(Clone)]
 enum ExtractedValue {
@@ -80,6 +81,12 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
     );
 }
 
+/// The trees held at once, and their instances, also once nothing used them
+/// for a while.
+const MAX_HELD_TREES: usize = 64;
+const MAX_HELD_ROWS: usize = 1_000_000;
+const IDLE_HELD_ROWS: usize = 300_000;
+
 /// How many instances a store holds, and the length and digest of its structure.
 type TreeKey = (usize, usize, [u8; 16]);
 
@@ -89,6 +96,7 @@ struct HeldTree {
     key: TreeKey,
     structure: Arc<SettingsBytecode>,
     topology: OnceLock<Option<SingleStoreTopology>>,
+    rows: OnceLock<Arc<AHashMap<String, usize>>>,
 }
 
 /// The place of each row among its namesakes, the package it is of, and
@@ -97,34 +105,34 @@ type SingleStoreTopology = (Vec<u32>, Vec<Option<usize>>, Vec<bool>);
 
 fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<SingleStoreTopology> {
     let row_count = rows.len();
+    if rows.iter().skip(1).any(|row| row.parent_index.is_none()) {
+        return None;
+    }
     let mut sibling_ordinals = vec![1_u32; row_count];
-    let mut name_counts: AHashMap<(Option<usize>, &str), u32> = AHashMap::with_capacity(row_count);
-    let mut twin_first: AHashMap<(Option<usize>, &str, &str), usize> =
-        AHashMap::with_capacity(row_count);
-    let mut is_twin = vec![false; row_count];
     let mut is_package_root = vec![false; row_count];
-    for (index, row) in rows.iter().enumerate() {
-        if index > 0 && row.parent_index.is_none() {
-            return None;
-        }
-        if let Some(parent) = row.parent_index {
-            let entry = name_counts
-                .entry((Some(parent), row.name.as_str()))
-                .or_insert(0);
-            *entry += 1;
-            sibling_ordinals[index] = *entry;
-            if row.class_name == "PackageLink" {
-                is_package_root[parent] = true;
+    let count_names = || {
+        let mut counts = AHashMap::with_capacity(row_count);
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(parent) = row.parent_index {
+                let count = counts.entry((parent, row.name.as_str())).or_insert(0);
+                *count += 1;
+                sibling_ordinals[index] = *count;
+                is_package_root[parent] |= row.class_name == "PackageLink";
             }
         }
-        if let Some(first) = twin_first.insert(
-            (row.parent_index, row.name.as_str(), row.class_name.as_str()),
-            index,
-        ) {
-            is_twin[first] = true;
-            is_twin[index] = true;
+    };
+    let mut is_twin = vec![false; row_count];
+    let find_twins = || {
+        let mut twins = AHashMap::with_capacity(row_count);
+        for (index, row) in rows.iter().enumerate() {
+            let key = (row.parent_index, row.name.as_str(), row.class_name.as_str());
+            if let Some(twin) = twins.insert(key, index) {
+                is_twin[twin] = true;
+                is_twin[index] = true;
+            }
         }
-    }
+    };
+    rayon::join(count_names, find_twins);
     let mut package_root_of = vec![None; row_count];
     let mut visited = vec![false; row_count];
     let mut chain = Vec::with_capacity(64);
@@ -163,37 +171,81 @@ fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<Si
     Some((sibling_ordinals, package_root_of, is_twin))
 }
 
+/// The trees read last, the newest behind the others: a command compares and
+/// merges a few copies of a store, each more than once.
+static HELD_TREES: Mutex<Vec<Arc<HeldTree>>> = Mutex::new(Vec::new());
+
+/// Lets go of the trees read before the last ones that have `rows` together.
+fn hold_trees_of(rows: usize) {
+    let mut held = HELD_TREES.lock_recover();
+    let mut left = rows;
+    let kept = (held.iter().rev().take(MAX_HELD_TREES))
+        .take_while(|tree| {
+            let fits = tree.key.0 <= left;
+            left = left.saturating_sub(tree.key.0);
+            fits
+        })
+        .count();
+    let older = held.len() - kept;
+    let older = held.drain(..older).collect::<Vec<_>>();
+    drop(held);
+    drop(older);
+}
+
+/// Keeps of the trees only what a command needs first.
+pub(crate) fn rest_held_trees() {
+    hold_trees_of(IDLE_HELD_ROWS);
+    for tree in &mut *HELD_TREES.lock_recover() {
+        *tree = Arc::new(HeldTree::new(tree.key, Arc::clone(&tree.structure)));
+    }
+}
+
 impl HeldTree {
+    fn new(key: TreeKey, structure: Arc<SettingsBytecode>) -> Self {
+        Self {
+            key,
+            structure,
+            topology: OnceLock::new(),
+            rows: OnceLock::new(),
+        }
+    }
+
+    fn key(store: &BlockStore<'_>) -> TreeKey {
+        (store.rows, store.structure.decoded, store.structure.digest)
+    }
+
+    /// The tree of `store`, where it is held.
+    fn held(store: &BlockStore<'_>) -> Option<Arc<Self>> {
+        let key = Self::key(store);
+        let mut held = HELD_TREES.lock_recover();
+        let at = held.iter().position(|tree| tree.key == key)?;
+        let tree = held.remove(at);
+        held.push(Arc::clone(&tree));
+        Some(tree)
+    }
+
     fn of(store: &BlockStore<'_>) -> Result<Arc<Self>> {
-        const MAX_HELD_ROWS: usize = 300_000;
-        static LAST: Mutex<Option<Arc<HeldTree>>> = Mutex::new(None);
         // Those that somebody still works with.
         static IN_USE: Mutex<Vec<(TreeKey, Weak<SettingsBytecode>)>> = Mutex::new(Vec::new());
         let in_use = || IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (store.rows, store.structure.decoded, store.structure.digest);
-        if let Some(held) = last().as_ref().filter(|held| held.key == key) {
-            return Ok(Arc::clone(held));
+        if let Some(tree) = Self::held(store) {
+            return Ok(tree);
         }
+        let key = Self::key(store);
         let known = in_use().iter().find(|(of, _)| *of == key).cloned();
         let structure = match known.and_then(|(_, structure)| structure.upgrade()) {
             Some(structure) => structure,
             None => {
-                let structure = Arc::new(store.structure()?);
+                let structure = Arc::new(store.structure_of(store.structure_frame()?)?);
                 let mut in_use = in_use();
                 in_use.retain(|(_, structure)| structure.strong_count() > 0);
                 in_use.push((key, Arc::downgrade(&structure)));
                 structure
             }
         };
-        let read = Arc::new(Self {
-            key,
-            structure,
-            topology: OnceLock::new(),
-        });
-        if store.rows <= MAX_HELD_ROWS {
-            *last() = Some(Arc::clone(&read));
-        }
+        let read = Arc::new(Self::new(key, structure));
+        HELD_TREES.lock_recover().push(Arc::clone(&read));
+        hold_trees_of(MAX_HELD_ROWS);
         Ok(read)
     }
 
@@ -205,9 +257,23 @@ impl HeldTree {
 }
 
 impl BlockStore<'_> {
+    /// Every instance with its id, name, class and parent, and no values.
+    pub(crate) fn structure(&self) -> Result<SettingsBytecode> {
+        match HeldTree::held(self) {
+            Some(tree) => Ok(tree.structure.bare()),
+            None => self.structure_of(self.structure_frame()?),
+        }
+    }
+
     /// `structure`, held for the next store that holds the same instances.
     pub(crate) fn held_structure(&self) -> Result<Arc<SettingsBytecode>> {
         Ok(Arc::clone(&HeldTree::of(self)?.structure))
+    }
+
+    pub(crate) fn held_rows(&self) -> Result<HeldRows> {
+        let tree = HeldTree::of(self)?;
+        let rows = (tree.rows).get_or_init(|| Arc::new(tree.structure.rows_of_ids()));
+        Ok((Arc::clone(&tree.structure), Arc::clone(rows)))
     }
 }
 
@@ -488,7 +554,7 @@ fn pair_rows(
         }
     }
     // An id that is no number of Studio's own is one the files gave: it tells
-    // same-named siblings apart that stand in another order.
+    // the instance wherever it stands.
     let given: AHashMap<&str, usize> = (desired.iter().enumerate())
         .filter(|(row, instance)| !paired[*row] && !instance.settings_id.starts_with("debug:"))
         .map(|(row, instance)| (instance.settings_id.as_str(), row))
@@ -496,9 +562,6 @@ fn pair_rows(
     for (row, instance) in observed.iter().enumerate().skip(1) {
         if obs_to_des[row].is_none()
             && let Some(&partner) = given.get(instance.settings_id.as_str())
-            && let Some(parent) = obs_to_des[instance.parent_index?]
-            && desired[partner].parent_index == Some(parent)
-            && desired[partner].name == instance.name
             && desired[partner].class_name == instance.class_name
             && !paired[partner]
         {
@@ -934,7 +997,7 @@ fn held_columns(
     let mut marked: Option<Vec<Cow<'_, str>>> = None;
     let mut out: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
     let mut groups = BytecodeReader::new(&open.content[open.rest..]);
-    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names)? {
+    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names, &budget)? {
         if (skip_unique_id && name == UNIQUE_ID) || changed.is_some_and(|set| !set.contains(name)) {
             continue;
         }
@@ -1079,10 +1142,16 @@ pub(super) fn changed_columns(
     mut also: impl FnMut(&str, u8) -> bool,
 ) -> Result<AHashSet<String>> {
     type Groups<'a> = AHashMap<&'a str, Vec<(u8, usize, &'a [u8])>>;
-    fn groups<'a>(open: &'a OpenBlock, names: &'a [String]) -> Result<Groups<'a>> {
+    fn groups<'a>(
+        store: &BlockStore<'_>,
+        open: &'a OpenBlock,
+        names: &'a [String],
+    ) -> Result<Groups<'a>> {
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
         let mut by_name = Groups::new();
-        for (name, kind, count, body) in read_settings_property_groups(&mut reader, names)? {
+        for (name, kind, count, body) in
+            read_settings_property_groups(&mut reader, names, &store.budget)?
+        {
             by_name
                 .entry(name.as_str())
                 .or_default()
@@ -1154,7 +1223,10 @@ pub(super) fn changed_columns(
     };
     let d_names = block_property_names(desired, open_d)?;
     let o_names = block_property_names(observed, open_o)?;
-    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
+    let (d, o) = (
+        groups(desired, open_d, &d_names)?,
+        groups(observed, open_o, &o_names)?,
+    );
     let mut changed = AHashSet::new();
     for name in d.keys().chain(o.keys()) {
         let mut same = d.get(name).map(Vec::len) == o.get(name).map(Vec::len);
@@ -4197,6 +4269,37 @@ mod tests {
             matched[3],
             "permuted WeldConstraint with remapped refs matches"
         );
+    }
+
+    #[test]
+    fn a_given_id_tells_an_instance_that_moved_or_has_another_name() {
+        let row = |id: &str, name: &str, class: &str, parent| {
+            SettingsBytecodeInstance::new(id.into(), name.into(), class.into(), parent)
+        };
+        let store = |instances: Vec<_>| {
+            let version = SETTINGS_BINARY_VERSION;
+            encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+        };
+        let set = |of: usize| {
+            vec![
+                row("root", "Workspace", "Workspace", None),
+                row("set", "Set", "Folder", Some(0)),
+                row("other", "Other", "Folder", Some(0)),
+                row("1", "Item", "Model", Some(1)),
+                row("2", "Item", "Model", Some(of)),
+            ]
+        };
+        let mut renamed = set(1);
+        renamed[4].name = "Second".into();
+        for files in [set(2), renamed] {
+            let [files, studio] = [store(files), store(set(1))];
+            let given = diff_v12_bulk_paired(&files, &studio, "Workspace", None, &[]).unwrap();
+            let BulkDiffOutcome::Hybrid(delta) = given else {
+                panic!("both hold the same instances");
+            };
+            let all = [0, 1, 2, 3, 4].map(Some);
+            assert_eq!(delta.obs_to_des, all);
+        }
     }
 
     #[test]

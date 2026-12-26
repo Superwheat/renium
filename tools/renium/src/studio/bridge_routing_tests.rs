@@ -133,14 +133,18 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
 #[test]
 fn a_push_that_studio_keeps_is_carried_to_its_end() {
     let commit = ("commitEditorTransaction", json!({"transactionId": "t"}));
-    let bulk = ("applyEditorBulkProperties", json!({"commit": true}));
+    // A request is as large as what it says.
+    let large = "x".repeat(40 << 20);
+    let bulk = json!({"commit": true, "data": large});
+    let bulk = ("applyEditorBulkProperties", bulk);
     let prepare = ("commitEditorTransaction", json!({"prepareOnly": true}));
     for ((method, params), kept) in [(commit, true), (bulk, true), (prepare, false)] {
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("kept-push", 20));
         let client = tungstenite::protocol::Role::Client;
+        let sizes = tungstenite::protocol::WebSocketConfig::default().max_frame_size(None);
         let _answers = respond(
-            WebSocket::from_raw_socket(stream, client, None),
+            WebSocket::from_raw_socket(stream, client, Some(sizes)),
             json!({"ok": true}),
         );
         let client = Arc::new(BridgeRequestLease::new("left-client".into()));
@@ -323,9 +327,17 @@ pub(crate) fn connect(
     channel_index: usize,
     info: BridgeInfoPayload,
 ) -> TcpStream {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, address) = listener.accept().unwrap();
+    connect_from(std::process::id(), bridge, channel_index, info)
+}
+
+pub(crate) fn connect_from(
+    studio: u32,
+    bridge: &BridgeServer,
+    channel_index: usize,
+    info: BridgeInfoPayload,
+) -> TcpStream {
+    let (peer, stream) = crate::tests::support::tcp_pair();
+    let address = peer.local_addr().unwrap();
     let channel = &bridge.channels[channel_index];
     let mut sockets = channel.sockets.lock().unwrap();
     let key = BridgeServer::bridge_socket_key(&sockets, &info.bridge_role, &address.to_string());
@@ -334,7 +346,7 @@ pub(crate) fn connect(
         BridgeConnection::new(BridgeSocket {
             port: channel.port,
             peer: address.to_string(),
-            studio_pid: Some(std::process::id()),
+            studio_pid: Some(studio),
             role: info.bridge_role.clone(),
             last_focused_at: Instant::now(),
             bridge_info: info,
@@ -511,6 +523,14 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
         codec_version: "compact-v5-schema-9".into(),
         many_at_once: true,
         ..Default::default()
+    }
+}
+
+/// What the connected Studios have open is `place` from now on.
+pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
+    for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {
+        connection.bridge_info.place_id = Some(place);
+        connection.io.lock().unwrap().bridge_info.place_id = Some(place);
     }
 }
 
@@ -1082,7 +1102,7 @@ fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
     for responder in responders {
         responder.join().unwrap();
     }
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -1185,7 +1205,8 @@ fn unfiltered_verify_uses_only_plugin_sources_when_native_capture_is_unavailable
     );
     drop(bridge);
     assert_eq!(worker.join().unwrap(), ["getLiveSourceBatch"]);
-    std::fs::remove_dir_all(root).unwrap();
+    // The push goes on writing its records for a moment.
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

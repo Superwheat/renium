@@ -1,7 +1,11 @@
 //! The queued native-root writes of one push request: one lookup of their
 //! targets, and one plugin fence and engine task for many of them.
 use super::*;
+use crate::app::output::log_global;
+use crate::app::timing::log_timing;
 use crate::automation::property_access::property_text_matches;
+use crate::editor::types::EditorPropertyChange;
+use crate::studio::automation::property_access::saved_field_text;
 use crate::studio::bridge::BridgeTarget;
 use crate::studio::native::field_batch::{
     NATIVE_LIMIT, NativeField, NativeFieldValue, NativePropertyPath,
@@ -212,18 +216,14 @@ impl Writer<'_> {
             });
             let fields = fields.collect::<Vec<_>>();
             let (fenced, uncooked) = self.fenced(&indices, false, |_, token, deadline| {
-                // A native import can start a new recording after its insertion phase.
-                if !token.starts_with("__RTx:") {
-                    access::register_history(self.pid, &self.title, token, false)?;
-                }
-                let (done, changed) = set_fields(batch, &fields, deadline)?;
+                let (done, changed) = set_fields(batch, &fields, Some(token), deadline)?;
                 Ok(Fenced {
                     done,
                     changed: changed.into_iter().map(|at| indices[at]).collect(),
                     terrain: None,
                 })
             })?;
-            crate::app::output::log_global(
+            log_global(
                 5,
                 format_args!(
                     "[renium] native root writes: {} of {} done, {} changed, {:.1} ms",
@@ -302,7 +302,7 @@ impl Writer<'_> {
                 .transpose()?;
             let (grids, held_smooth) = held.unzip();
             before = grids;
-            access::register_history(self.pid, &self.title, token, true)?;
+            access::register_history(self.pid, &self.title, token)?;
             terrain.expect(
                 begun["terrainBaseline"]
                     .as_str()
@@ -334,10 +334,12 @@ impl Writer<'_> {
 
 /// Sets as many of the first `fields` as the first half of the fence has time
 /// for, and reads back until each holds its text. Gives how many these are,
-/// and the places of those that held something else.
+/// and the places of those that held something else. Once `recording` is
+/// cancelled, Studio sets them back.
 fn set_fields(
     batch: &mut access::Batch,
     fields: &[NativeField<'_>],
+    recording: Option<&str>,
     deadline: Instant,
 ) -> Result<(usize, Vec<usize>)> {
     let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -357,7 +359,7 @@ fn set_fields(
     );
     let (mut done, mut open, mut changed) = (0, Vec::new(), Vec::new());
     while done < fields.len() && (done == 0 || remaining() > NATIVE_WRITE_FENCE / 2) {
-        for value in batch.run(&fields[done..], remaining())? {
+        for value in batch.run(&fields[done..], recording, remaining())? {
             let value = value.with_context(|| format!("Could not write {}", named(done)))?;
             if value.set {
                 open.push(done);
@@ -383,7 +385,7 @@ fn set_fields(
             text: None,
             ..fields[*at]
         });
-        let values = batch.run(&reads.collect::<Vec<_>>(), remaining())?;
+        let values = batch.run(&reads.collect::<Vec<_>>(), None, remaining())?;
         let read = values.len();
         let mut left = Vec::new();
         for (at, value) in open.iter().zip(values) {
@@ -406,16 +408,83 @@ fn set_fields(
 }
 
 /// Sets `fields` of the instances at `paths` in Studio, without the plugin.
+/// Once `recording` is cancelled, Studio sets back what they held.
 pub(in crate::editor) fn set_native_fields(
     bridge: &BridgeServer,
     paths: &[NativePropertyPath<'_>],
     mut fields: &[NativeField<'_>],
+    recording: Option<&str>,
 ) -> Result<()> {
     let (_, pid, title) = access::studio(bridge)?;
     let mut batch = access::Batch::new(pid, &title, paths)?;
     while !fields.is_empty() {
         let deadline = Instant::now() + NATIVE_WRITE_FENCE;
-        fields = &fields[set_fields(&mut batch, fields, deadline)?.0..];
+        fields = &fields[set_fields(&mut batch, fields, recording, deadline)?.0..];
     }
     Ok(())
+}
+
+/// Whether Studio holds what `rows` say of `fields`, each a row and a name of
+/// it that the plugin cannot read. A field that cannot be read is not proven.
+pub(crate) fn held_fields<N: AsRef<str>>(
+    bridge: &BridgeServer,
+    rows: &[EditorPropertyChange],
+    fields: &[(usize, N)],
+) -> Vec<bool> {
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let started = Instant::now();
+    let reads = fields.iter().enumerate().map(|(target, (row, name))| {
+        let class = &rows[*row].class_name;
+        let property = native_name(class, name.as_ref());
+        NativeField {
+            target,
+            class,
+            property,
+            text: None,
+        }
+    });
+    let reads = reads.collect::<Vec<_>>();
+    let read = || {
+        let (_, pid, title) = access::studio(bridge)?;
+        let paths = fields.iter().map(|(row, _)| NativePropertyPath {
+            segments: &rows[*row].path_segments,
+            ordinals: &rows[*row].path_ordinals,
+        });
+        let mut batch = access::Batch::new(pid, &title, &paths.collect::<Vec<_>>())?;
+        let mut values = Vec::with_capacity(reads.len());
+        while values.len() < reads.len() {
+            values.extend(batch.run(&reads[values.len()..], None, NATIVE_LIMIT)?);
+        }
+        anyhow::Ok(values)
+    };
+    let values = read().unwrap_or_else(|error| {
+        let error = format_args!("[renium] native reads unavailable: {error:#}");
+        log_global(3, error);
+        Vec::new()
+    });
+    let mut values = values.into_iter();
+    let held = fields.iter().zip(&reads).map(|((row, name), field)| {
+        let (Some(value), name) = (values.next(), name.as_ref()) else {
+            return false;
+        };
+        let class = field.class;
+        let matches = value.and_then(|value| {
+            let wanted = saved_field_text(&rows[*row].properties[name], class, name)?;
+            let (property, text) = (field.property, &value.text);
+            Ok(property_text_matches(class, property, &wanted, text))
+        });
+        let held = matches!(matches, Ok(true));
+        if !held {
+            log_global(
+                5,
+                format_args!("[renium] {class}.{name} is not as saved in Studio: {matches:?}"),
+            );
+        }
+        held
+    });
+    let held = held.collect();
+    log_timing("native reads of saved fields", started);
+    held
 }

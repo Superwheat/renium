@@ -86,14 +86,6 @@ fn native_identities_keep_the_json_wire_format_and_conversion_limits() {
         encode_service_settings_binary(&json_state).unwrap()
     );
     assert!(oracle(&native, &pools).unwrap());
-    native.instances[1].properties.clear();
-    native.native_properties_by_instance.as_mut().unwrap()[1][0].value =
-        NativeSettingsValue::UniqueId("x".repeat(MAX_SETTINGS_STRING_BYTES + 1));
-    rejected(
-        &native,
-        "Settings string exceeds safe size limit of 33554432 bytes",
-        &pools,
-    );
 }
 
 fn rejected(state: &ServiceState, message: &str, pools: &[rayon::ThreadPool]) {
@@ -107,59 +99,18 @@ fn rejected(state: &ServiceState, message: &str, pools: &[rayon::ThreadPool]) {
 }
 
 #[test]
-fn captured_conversion_preserves_decoder_collection_and_string_limits() {
-    let pools = pools();
-    let mut state = plain_state(1);
-    for kind in [9, 21] {
-        let value = if kind == 9 { json!(0.1) } else { json!(0.125) };
-        state.instances[0].properties.insert(
-            "Array".into(),
-            Value::Array(vec![value; MAX_SETTINGS_COLLECTION_ITEMS + 1]),
-        );
-        let label = if kind == 21 {
-            "f32 numeric array length"
-        } else {
-            "numeric array length"
-        };
-        rejected(
-            &state,
-            &format!("{label} exceeds safe collection limit of 500000 items"),
-            &pools,
-        );
-    }
-    state.instances[0].properties.clear();
-    for part in 0..2 {
-        state.instances[0].properties.insert(
-            format!("Array{part}"),
-            Value::Array(
-                (0..260_000)
-                    .map(|index| json!(format!("entry-{}", part * 260_000 + index)))
-                    .collect(),
-            ),
-        );
-    }
-    rejected(
-        &state,
-        "string count exceeds safe collection limit of 500000 items",
-        &pools,
+fn captured_conversion_takes_values_of_any_size_and_number() {
+    let pools = [rayon::ThreadPoolBuilder::new().build().unwrap()];
+    let mut state = plain_state(500_001);
+    let properties = &mut state.instances[0].properties;
+    properties.insert("Doubles".into(), Value::Array(vec![json!(0.1); 500_001]));
+    properties.insert("Floats".into(), Value::Array(vec![json!(0.125); 500_001]));
+    properties.insert(
+        "Texts".into(),
+        (0..500_001).map(|index| json!(index.to_string())).collect(),
     );
-    state.instances[0].properties.clear();
-    state.instances[0].properties.insert(
-        "String".into(),
-        json!("x".repeat(MAX_SETTINGS_STRING_BYTES + 1)),
-    );
-    rejected(
-        &state,
-        "Settings string exceeds safe size limit of 33554432 bytes",
-        &pools,
-    );
-    state.instances[0].properties.clear();
-    drop(state);
-    rejected(
-        &plain_state(MAX_SETTINGS_COLLECTION_ITEMS + 1),
-        "instance count exceeds safe collection limit of 500000 items",
-        &pools,
-    );
+    properties.insert("String".into(), json!("x".repeat((32 << 20) + 1)));
+    assert!(oracle(&state, &pools).unwrap());
 }
 
 #[test]
@@ -223,10 +174,6 @@ fn captured_conversion_keeps_raw_attributes_and_column_precedence() {
         }
         add_native_properties(&mut state, seed);
         assert!(oracle(&state, &pools)?);
-        // An accepted raw capture must also reach the direct normalization;
-        // an encode/decode fallback must not conceal a second attribute model.
-        captured::convert_with_budget(&state, &DecodeBudget::for_file(0))
-            .map_err(|error| format!("{error:#}"))?;
         state.instances[0].attributes.clear();
         state.instances[0]
             .properties

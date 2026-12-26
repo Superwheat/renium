@@ -31,7 +31,8 @@ local function node(name)
 	return {
 		Name = name,
 		children = children,
-		GetChildren = function() return children end,
+		GetChildren = function() return table.clone(children) end,
+		IsA = function() return false end,
 		FindFirstChild = function(_, childName)
 			for _, child in children do
 				if child.Name == childName then
@@ -123,3 +124,29 @@ for _, entry in entries do
 	assert(live == created[entry.key], `Live ordinals of {entry.key} name another sibling`)
 end
 print("Sibling order: same-named siblings are created in ordinal order so later batches resolve parents live")
+
+-- A later batch names what it moves by its place before the first one, which
+-- took same-named siblings away and renamed their parent.
+local InstanceSwap = require("../BridgeInstanceSwap.module")
+local box, shelf, pillars = node("Box"), node("Shelf"), {}
+for _, parent in { box, shelf } do
+	parent.Parent = service
+	table.insert(service.children, parent)
+end
+for index = 1, 6 do
+	pillars[index] = node("Pillar")
+	pillars[index].Parent = box
+	table.insert(box.children, pillars[index])
+end
+local placements = InstanceSwap.placements()
+for _, index in { 1, 3, 6, 2, 5, 4 } do
+	local pillar = Identity.resolvePathSegments({ "ServerStorage", "Box", "Pillar" }, nil, { 1, 1, index }, placements.named)
+	assert(pillar == pillars[index], `The place before the push of pillar {index} names another one`)
+	InstanceSwap.remember(placements, pillar)
+	table.remove(box.children, table.find(box.children, pillar))
+	table.insert(shelf.children, pillar)
+	pillar.Parent, pillar.Name = shelf, "Post"
+	InstanceSwap.remember(placements, box)
+	box.Name = "Crate"
+end
+print("Sibling order: later batches find what they move by its place before the push")

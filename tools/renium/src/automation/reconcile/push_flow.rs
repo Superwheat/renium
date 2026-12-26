@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use super::*;
@@ -43,6 +44,26 @@ pub(super) fn arm_native_attribute_relay(
     Ok(())
 }
 
+/// Begins the native attribute observer that the plugin waits for before Live
+/// Sync tracks Studio. Without it the plugin connects to every instance.
+pub(crate) fn begin_live_relay(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    services: &[String],
+    state: &Value,
+) {
+    let mut relay = None;
+    if let Err(error) = arm_native_attribute_relay(state, bridge, services, &mut None, &mut relay) {
+        log_global(
+            5,
+            format_args!("[renium] native attribute relay unavailable: {error:#}"),
+        );
+    }
+    if let Some(relay) = relay {
+        (bridge.live_attribute_relays.lock_recover()).insert(runtime_id.to_string(), relay);
+    }
+}
+
 enum VerifiedFullPushReuse {
     Unchanged(Map<String, Value>),
     Continue(Option<Box<VerifiedFullPushCandidate>>),
@@ -67,9 +88,7 @@ pub(super) fn is_whole_project_push(
             .all(|service| all_services.contains(service))
         || !push_args.changed_paths.is_empty()
         || !push_args.changed_paths_files.is_empty()
-        || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_properties.is_empty()
-        || push_args.upsert_instances_only
+        || push_args.sends_parts_of_stores()
     {
         return Ok(false);
     }
@@ -94,15 +113,19 @@ fn push_scope<'a>(
     (services, all_services): (&'a [String], &'a [String]),
     push_args: &mut PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    (replace, lost): (bool, &[PathBuf]),
+    (replace, lost, sent_again): (bool, &[PathBuf], bool),
 ) -> Result<ControlFlow<Map<String, Value>, PushScope<'a>>> {
     let whole = is_whole_project_push(services, push_args, guard, replace)?;
     if whole || guard.is_some() {
         return Ok(ControlFlow::Continue((services, replace, whole)));
     }
-    Ok(match named_push(context, bridge, services, push_args)? {
+    let named = named_push(context, bridge, services, (push_args, sent_again))?;
+    Ok(match named {
         NamedPush::Unchanged(answer) => ControlFlow::Break(answer),
         NamedPush::Part => ControlFlow::Continue((services, replace, whole)),
+        NamedPush::AllThatChanged if push_args.sends_parts_of_stores() => {
+            ControlFlow::Continue((all_services, false, true))
+        }
         NamedPush::AllThatChanged => {
             push_args.paths.clear();
             push_args.changed_paths.clear();
@@ -119,13 +142,9 @@ fn named_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     services: &[String],
-    push_args: &PushEditorChangesArgs,
+    (push_args, sent_again): (&PushEditorChangesArgs, bool),
 ) -> Result<NamedPush> {
-    if services.is_empty()
-        || !push_args.target_settings_ids.is_empty()
-        || !push_args.target_properties.is_empty()
-        || push_args.upsert_instances_only
-    {
+    if services.is_empty() {
         return Ok(NamedPush::Part);
     }
     let all_services = sync_services();
@@ -161,7 +180,7 @@ fn named_push(
                 snapshot_matches_disk_subset(root, paths, project)
             })
         };
-        let unchanged = same(&named)?;
+        let unchanged = !sent_again && same(&named)?;
         let all_that_changed = !push_args.replace_studio && !push_args.only_named;
         let known = unchanged || all_that_changed && same(&others)?;
         if !known || !held_proof_matches(context, bridge, &cached)? {
@@ -198,7 +217,7 @@ fn reuse_verified_full_push(
     bridge: &BridgeServer,
     services: &[String],
     push_args: &PushEditorChangesArgs,
-    eligible: bool,
+    (eligible, sent_again): (bool, bool),
 ) -> Result<VerifiedFullPushReuse> {
     let candidate = if eligible {
         take_verified_full_push(context, bridge, services, push_args)?
@@ -207,7 +226,7 @@ fn reuse_verified_full_push(
     };
     if candidate
         .as_ref()
-        .is_some_and(|candidate| candidate.files_unchanged)
+        .is_some_and(|candidate| candidate.files_unchanged && !sent_again)
         && held_proof_matches(
             context,
             bridge,
@@ -240,6 +259,7 @@ fn reuse_verified_full_push(
 /// one, what it holds is the push's one read of the project: what others
 /// write in the meantime goes out with the next push.
 fn stage_for_push(
+    (context, bridge): (&BoundContext, &BridgeServer),
     root: &Path,
     src_dir: &Path,
     services: &[String],
@@ -248,8 +268,20 @@ fn stage_for_push(
         let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
         return Ok((stage, None));
     }
-    let stage = ExportProjectStage::create(root, src_dir, services)?;
-    let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+    let read = || -> Result<_> {
+        let stage = ExportProjectStage::create(root, src_dir, services)?;
+        let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+        Ok((stage, project))
+    };
+    let (mut stage, mut project) = read()?;
+    if FILES_GO_FOR_A_MOMENT {
+        let scopes = ScopeSet::new(stage.publish_paths());
+        let synced = synced_files(context, bridge)?;
+        let before = synced.hashes.keys().filter(|path| scopes.contains(path));
+        if misses_a_file(root, before, &project) {
+            (stage, project) = read()?;
+        }
+    }
     Ok((stage, Some(project)))
 }
 
@@ -509,10 +541,8 @@ fn scoped_push_capture_services(
     let mut moved = StudioMoved::default();
     // A proof that matches says Studio moved nowhere.
     if initial_state["pushProofMatches"] != true {
-        match super::coordinator::moved_services(
-            ProofScope::parse(&initial_state["pushProofScope"]),
-            held_project,
-        ) {
+        let scope = ProofScope::parse(&initial_state["pushProofScope"]);
+        match super::coordinator::moved_services(StudioMoved::of(scope), held_project) {
             Ok(Ok(in_studio)) => moved = in_studio,
             Ok(Err(reason)) => {
                 log_global(
@@ -542,24 +572,25 @@ fn scoped_push_capture_services(
 }
 
 /// `baseline` as Studio holds it now, which `moved` since in `services`, with
-/// what the baseline held there and those captured whole.
+/// what the baseline held there and those captured whole. Given what pushes
+/// `sent` since, it is what a pull makes of the files.
 pub(super) fn capture_scoped_push_baseline(
     context: &BoundContext,
     bridge: &BridgeServer,
     root: &Path,
     (services, moved): (&[String], &StudioMoved),
     (stage, requires_stage): (&ExportProjectStage, bool),
-    mut baseline: ProjectSnapshot,
+    (mut baseline, sent): (ProjectSnapshot, Option<&Sent>),
 ) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
     // The references of a store in another order name the files' places, those
     // of a captured instance Studio's.
-    let in_order = kept_order(&pair_state(context, bridge)?.state)?.is_empty();
+    let in_order = sent.is_some() || kept_order(&pair_state(context, bridge)?.state)?.is_empty();
     let runtime = (context.runtime_id.as_deref()).filter(|_| in_order && !requires_stage);
     let taken = match runtime {
         Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
-            (&baseline, &Default::default()),
-            (None, false),
+            (&baseline, sent.unwrap_or(&Sent::default())),
+            (None, sent.is_some()),
             (moved, false),
         )?,
         None => TouchedStores::none(moved.captured()),
@@ -579,7 +610,10 @@ pub(super) fn capture_scoped_push_baseline(
             ),
         );
         let captured = if requires_stage {
-            capture_studio_services(context, bridge, &whole, false)?.1
+            let (captured_stage, captured) =
+                capture_studio_services(context, bridge, &whole, false)?;
+            stage.take_unheld(&captured_stage);
+            captured
         } else {
             capture_studio_services_in_memory_options(
                 context, bridge, &whole, stage, false, true, None,
@@ -1723,7 +1757,7 @@ fn prepare_replace_push_differences(
         studio,
         &paths.difference(&told).cloned().collect(),
         prepared_settings,
-        stores_read,
+        (stores_read, true),
         imports_heavy.then_some(&imported),
     )?;
     unchanged_settings.extend(
@@ -2223,6 +2257,7 @@ struct BulkPushFallback<'a> {
     src_dir: &'a Path,
     project: &'a ProjectSnapshot,
     studio: &'a ProjectSnapshot,
+    before: &'a ProjectSnapshot,
     differences: &'a HashSet<PathBuf>,
     mutation_paths: &'a HashSet<PathBuf>,
     stores_read: StoresRead,
@@ -2269,7 +2304,7 @@ fn retry_full_push_without_bulk(
     let history = history::SyncHistory::begin_push(
         input.root,
         input.src_dir,
-        input.studio,
+        input.before,
         input.mutation_paths,
         &mut retry_args,
     )?;
@@ -2378,17 +2413,27 @@ pub(crate) fn push_project(
     guard: Option<&StudioChangeGuard>,
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
-    let mut unheld = None;
-    let unkept = unkept::before_push(context, bridge, services)?;
+    let (mut unheld, mut learned) = (None, super::open_place::Learned::default());
+    let root = Path::new(&context.root);
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let state = pull_state_path(root, &key);
+    if guard.is_none() && !push_args.replace_studio {
+        refuse_unmapped(bridge, (root, &state), services)?;
+    }
+    let unkept = unkept::before_push(context, bridge, (&key, services))?;
     let pushed = push_compared_project(
         (context, bridge),
         services,
         push_args,
         guard,
-        (replace, lost),
-        &mut unheld,
+        (replace, lost, unkept.is_some()),
+        (&mut unheld, &mut learned),
     );
     let mut summary = pushed?;
+    learned.keep_synced(context, bridge)?;
+    if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
+        remember_mapped(root, &state, services)?;
+    }
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
     }
@@ -2417,49 +2462,32 @@ fn still_left<'a>(
     })
 }
 
-/// The stores that the files edited since the `last` sync and that Studio
-/// holds the same: they name by its new place what another store moved. The
-/// undo of the push takes that back too.
-fn edited_alike(
-    last: &SyncedFiles,
-    (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
-    differences: &HashSet<PathBuf>,
-) -> Vec<PathBuf> {
-    let edited = |(path, entry): &(&PathBuf, &SnapshotEntry)| {
-        crate::snapshot::export::is_store_path(path)
-            && !differences.contains(*path)
-            && (studio.entries.get(*path)).is_some_and(|held| held != *entry)
-            && !super::file_edits::held_at_last_sync(last, path, Some(entry))
-    };
-    let stores = project.entries.par_iter().filter(edited);
-    stores.map(|(path, _)| path.clone()).collect()
-}
-
-/// Pushes what differs. `unheld` says what Studio changed and keeps, as no
-/// file of the project can say it.
+/// Pushes what differs, also where the files are as held if values of them
+/// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
+/// of the project can say it, and `learned` what Studio held before.
 fn push_compared_project(
     (context, bridge): (&BoundContext, &BridgeServer),
     services: &[String],
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
-    (replace, lost): (bool, &[PathBuf]),
-    unheld: &mut Option<String>,
+    (replace, lost, sent_again): (bool, &[PathBuf], bool),
+    (unheld, learned): (&mut Option<String>, &mut super::open_place::Learned),
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     let all_services = sync_services();
     let services = (services, all_services.as_slice());
-    let replaces = (replace, lost);
-    let scope = push_scope((context, bridge), services, &mut push_args, guard, replaces)?;
+    let sent = (replace, lost, sent_again);
+    let scope = push_scope((context, bridge), services, &mut push_args, guard, sent)?;
     let (services, replace, whole_project_push) = match scope {
         ControlFlow::Break(answer) => return Ok(answer),
         ControlFlow::Continue(scope) => scope,
     };
-    let verified_candidate = {
-        match reuse_verified_full_push(context, bridge, services, &push_args, whole_project_push)? {
+    let held = (whole_project_push, sent_again);
+    let verified_candidate =
+        match reuse_verified_full_push(context, bridge, services, &push_args, held)? {
             VerifiedFullPushReuse::Unchanged(result) => return Ok(result),
             VerifiedFullPushReuse::Continue(candidate) => candidate,
-        }
-    };
+        };
     let cache_input = whole_project_push
         .then(|| full_push_cache_input(&push_args, services))
         .transpose()?;
@@ -2551,7 +2579,7 @@ fn push_compared_project(
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
-    let (mut stage, project) = stage_for_push(&root, &src_dir, services)?;
+    let (mut stage, project) = stage_for_push((context, bridge), &root, &src_dir, services)?;
     if !keeps_studio_changes {
         stage.unkept = Mutex::new(UnkeptValues::Changed);
     }
@@ -2642,7 +2670,7 @@ fn push_compared_project(
                     &root,
                     (services, &moved),
                     (&stage, requires_stage),
-                    baseline,
+                    (baseline, None),
                 )
                 .map(|(studio, moved, whole)| (stage, (studio, Some((moved, whole)))))
             } else if can_capture_in_memory {
@@ -2660,13 +2688,20 @@ fn push_compared_project(
     };
     let (stage, (mut studio, moved)) = captured?;
     let (mut moved, captured_whole) = moved.unzip();
-    let project = project?;
+    let before = (!requires_stage).then(|| studio.entries.keys());
+    let before = before.into_iter().flatten();
+    let project = seen_whole(&root, &source_paths, before, project?)?;
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
+    let mut cache_input = cache_input;
     if keeps_studio_changes {
         *unheld = stage.unheld_note();
+        // A later push would take an edit of these files for one to send.
+        cache_input = cache_input.filter(|_| stage.unheld().is_empty());
+    } else {
+        sent_aside(&pair_state(context, bridge)?.state, |_| true)?;
     }
     let prior_differing_services = collect_prior_differing_services(
         context,
@@ -2683,49 +2718,68 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
-        .keep(context, bridge)?;
+    *learned = super::open_place::learn_studio(context, bridge, (&studio, &project), None)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
-    let left = (left.filter(|_| left_counts).zip(moved))
-        .map(|(left, moved)| left.since(&moved, &mut studio))
-        .transpose()?
-        .flatten();
-    let (left, compared) = still_left(context, (&project, &studio), left)?;
-    let (compared, told) =
-        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
-    log_reconcile_timing("full push capture", phase);
-    let phase = Instant::now();
-    let mut prepared_settings = HashMap::new();
-    let mut bulk_patches = HashMap::new();
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
         (captured_whole.as_ref()).is_none_or(|services| {
             service.is_some_and(|service| services.iter().any(|captured| captured == service))
         })
     };
+    let read_anew = moved.iter().flatten().filter(|(path, _)| captured(path));
+    let held_names = read_anew
+        .chain(left.iter().flat_map(|left| &left.files))
+        .filter(|(path, _)| crate::snapshot::export::is_store_path(path))
+        .filter_map(|(path, was)| match was {
+            Some(SnapshotEntry::File(was)) => Some((path.clone(), was.clone())),
+            _ => None,
+        })
+        .collect::<studio_order::HeldNames>();
+    let left = (left.filter(|_| left_counts).zip(moved))
+        .map(|(left, moved)| left.since(&moved, &mut studio))
+        .transpose()?
+        .flatten();
+    let (mut left, compared) = still_left(context, (&project, &studio), left)?;
+    let (compared, told, unsaid) =
+        super::silence::with_defaults_told((context, bridge), (&project, compared), &mut studio)?;
+    log_reconcile_timing("full push capture", phase);
+    let phase = Instant::now();
     let last = synced_files(context, bridge)?;
-    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let before = |path: &Path| push_args.merged_from.as_ref()?.get(path)?.clone();
+    let held = |path: &Path| last.kept(path).or_else(|| before(path));
+    let synced = |path: &Path| held(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
-    let aligned =
-        studio_order::aligned_as_the_files(&compared, &mut studio, synced, captured, &beside)?;
+    let apart = kept_order(&last.path)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, (captured, held))?;
+    let (aligned, moved) = studio_order::aligned_as_the_files(
+        &compared,
+        &mut studio,
+        |path| kept_ids.get(path).cloned(),
+        synced,
+        (captured, &held_names),
+        &beside,
+    )?;
+    let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
+    left.files.retain(|path, _| !is_moved(path));
+    // The files get the ids they know back with what Studio held.
+    let held = (!kept_ids.is_empty()).then(|| {
+        let mut held = studio.clone();
+        let stores = kept_ids
+            .keys()
+            .filter_map(|path| aligned.entries.get_key_value(path));
+        held.entries
+            .extend(stores.map(|(path, store)| (path.clone(), store.clone())));
+        held
+    });
+    let held = held.as_ref().unwrap_or(&studio);
+    let sides = (&*compared, &aligned);
+    let bulk = (bulk_eligible, link_enforcement.is_none());
+    let (mut prepared_settings, mut bulk_patches) = (HashMap::new(), HashMap::new());
+    let (prepared, patches) = (&mut prepared_settings, &mut bulk_patches);
     let (differences, promoted_services, stores_read) = if replace {
-        prepare_replace_push_differences(
-            context,
-            &root,
-            (&compared, &aligned),
-            (bulk_eligible, link_enforcement.is_none()),
-            &mut prepared_settings,
-            &mut bulk_patches,
-        )?
+        prepare_replace_push_differences(context, &root, sides, bulk, prepared, patches)?
     } else {
-        prepare_push_differences(
-            context,
-            (&compared, &aligned),
-            (bulk_eligible, link_enforcement.is_none()),
-            &push_args,
-            &mut prepared_settings,
-            &mut bulk_patches,
-        )?
+        prepare_push_differences(context, sides, bulk, &push_args, prepared, patches)?
     };
     let externally_managed_only = prepared_settings
         .iter()
@@ -2753,9 +2807,19 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    let alike = edited_alike(&last, (&project, &studio), &differences);
-    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
-        && let Some(edits) = super::file_edits::edits_over_studio(
+    let as_synced = |paths: &mut HashSet<PathBuf>| {
+        let before = studio_order::as_last_synced(
+            (&last, &apart, &unsaid),
+            [&compared, &aligned, held],
+            captured,
+            paths,
+        )?;
+        Ok(before.map_or(Cow::Borrowed(held), Cow::Owned))
+    };
+    let differs =
+        !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty());
+    let edits = differs.then(|| {
+        super::file_edits::edits_over_studio(
             context,
             bridge,
             [&project, &compared, &studio, &aligned],
@@ -2763,15 +2827,18 @@ fn push_compared_project(
             &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),
             &push_args,
-        )?
-    {
+        )
+    });
+    let edits = edits.transpose()?.flatten();
+    if let Some(edits) = edits {
         let push = super::file_edits::EditsPush {
             stage: &stage,
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            held: moved.is_none().then_some(&studio),
             beside,
-            alike,
+            as_synced: &as_synced,
             left,
             guard: &guard,
             link_enforcement: link_enforcement.as_ref(),
@@ -2842,9 +2909,10 @@ fn push_compared_project(
             .collect();
     let mutation_paths = differences.clone();
     let phase = Instant::now();
-    let kept = mutation_paths.iter().cloned().chain(alike).collect();
+    let mut kept = mutation_paths.clone();
+    let before = as_synced(&mut kept)?;
     let mut history =
-        history::SyncHistory::begin_push(&root, &src_dir, &studio, &kept, &mut push_args)?;
+        history::SyncHistory::begin_push(&root, &src_dir, &before, &kept, &mut push_args)?;
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
@@ -2925,6 +2993,7 @@ fn push_compared_project(
                 src_dir: &src_dir,
                 project: &project,
                 studio: &studio,
+                before: &before,
                 differences: &differences,
                 mutation_paths: &kept,
                 stores_read,
@@ -2936,11 +3005,6 @@ fn push_compared_project(
             reason,
         )?;
     }
-    let additive_native_roots: Vec<import_settle::AdditiveSettleRoot> = pushed
-        .summary
-        .remove("_additiveNativeRoots")
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
     if push_applied_nothing(&pushed.summary) {
         // Studio holds or skipped the whole push, so there is nothing to
         // record or read back; the summary carries the hold and its next step.
@@ -2996,10 +3060,9 @@ fn push_compared_project(
             .clone_from(&guard.tracking_guard_id);
     }
 
-    let narrowable = held_pull
-        .as_ref()
-        .filter(|(_, written)| services.iter().any(|service| !written.contains(service)));
-    let has_added_roots = !settle_native_import
+    let settle_linked_added_roots = !settle_native_import
+        && link_enforcement.is_some()
+        && !pushed_services_for_scope.is_empty()
         && pushed
             .summary
             .get("binaryInstances")
@@ -3010,16 +3073,16 @@ fn push_compared_project(
             .get("nativeVerifiedServices")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty);
-    let narrow_from_pull = narrowable.filter(|((sourcemap, _), _)| {
-        import_settle::holds_sourcemap(Path::new(&context.root), sourcemap)
+    let narrowable = held_pull.as_ref().filter(|((sourcemap, _), written)| {
+        services.iter().any(|service| !written.contains(service))
+            && (settle_native_import
+                || settle_linked_added_roots
+                    && import_settle::holds_sourcemap(Path::new(&context.root), sourcemap))
     });
-    let settle_linked_added_roots =
-        has_added_roots && link_enforcement.is_some() && !pushed_services_for_scope.is_empty();
-    let added_roots = (has_added_roots && narrow_from_pull.is_some()) || settle_linked_added_roots;
     // Files the push wrote itself are read back to be verified.
     let generated_files = !pushed.generated.entries.is_empty();
     if let Some((proof, settled)) = (can_settle_in_background
-        && (settle_native_import || added_roots))
+        && (settle_native_import || settle_linked_added_roots))
         .then_some(())
         .filter(|_| replacement.is_none())
         .and_then(|()| {
@@ -3034,9 +3097,7 @@ fn push_compared_project(
         .map(|proof| {
             // Only a settlement the commit proof fences until publication
             // skips services: the held proof covers what changed before it.
-            let settled = if let Some(((_, held), written)) =
-                narrowable.filter(|_| settle_native_import || narrow_from_pull.is_some())
-            {
+            let settled = if let Some(((_, held), written)) = narrowable {
                 settled_services(
                     context,
                     bridge,
@@ -3050,11 +3111,6 @@ fn push_compared_project(
                 services.to_vec()
             };
             (proof, settled)
-        })
-        // Added roots are settled only where that reads back less than a
-        // pull would; their receipt already verified the push.
-        .filter(|(_, settled)| {
-            settle_native_import || settle_linked_added_roots || settled.len() < services.len()
         })
         // A Studio that changed since the commit gets the full readback below
         // before the push answers.
@@ -3076,43 +3132,14 @@ fn push_compared_project(
                 generated: &pushed.generated,
                 input: cache_input.as_ref(),
                 history_id: history.id()?,
-                optional: added_roots,
+                optional: settle_linked_added_roots,
             },
             &pushed.summary,
         )?
     {
-        let field_verified_services: HashSet<String> = pushed
-            .summary
-            .get("fieldVerifiedServices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(ToString::to_string)
-            .collect();
-        let additive_scope = (added_roots
-            && !settle_native_import
-            && !generated_files
-            && link_enforcement.is_none()
-            && narrow_from_pull.is_some()
-            && pending_fields.is_empty()
-            && !summary_has_pending_or_unsupported(&pushed.summary)
-            && pushed
-                .summary
-                .get("sourceVerifyFailed")
-                .and_then(Value::as_u64)
-                == Some(0)
-            && !additive_native_roots.is_empty())
-        .then_some(import_settle::AdditiveSettleScope {
-            roots: &additive_native_roots,
-            field_verified: &field_verified_services,
-        });
         let narrowed = (settled.len() < services.len()).then(|| import_settle::Narrowed {
             services: &settled,
-            sourcemap: narrowable
-                .filter(|_| settle_native_import || narrow_from_pull.is_some())
-                .map(|((sourcemap, _), _)| &**sourcemap),
-            additive: additive_scope,
+            sourcemap: narrowable.map(|((sourcemap, _), _)| &**sourcemap),
         });
         let mut expected = project;
         expected.entries.extend(pushed.generated.entries);
@@ -3143,10 +3170,15 @@ fn push_compared_project(
             }
             // Files a settlement of added roots left as the push wrote them
             // stand for the Studio that holds its commit, as after a push
-            import_settle::Settlement::Unwritten if added_roots && !generated_files => {
+            import_settle::Settlement::Unwritten
+                if settle_linked_added_roots && !generated_files =>
+            {
                 ((work.expected, None), pulled)
             }
-            _ => return Ok(work.summary),
+            _ => {
+                remember_beside_edits(context, bridge, &source_paths, &work.expected)?;
+                return Ok(work.summary);
+            }
         };
         remember_pushed(context, bridge, &source_paths, &kept.0)?;
         retain_full_push(
@@ -3433,10 +3465,39 @@ pub(super) fn zero_capture_can_keep_pull_scope(
         && summary.get("exactRetained") != Some(&Value::Bool(false))
 }
 
-/// A push of chosen paths or instances. With a held baseline it runs under a
-/// lease that continues the baseline's observation, and keeps a baseline of
-/// the files where it can say Studio holds them after the push.
+/// A push of chosen paths or instances, and of what holds them where Studio
+/// never had that.
 pub(crate) fn push_targeted(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    mut args: PushEditorChangesArgs,
+) -> Result<Map<String, Value>> {
+    let mut holders = BTreeSet::new();
+    loop {
+        let lacks = match push_named(context, bridge, args.clone()) {
+            Err(error) => error.downcast::<crate::editor::sync::StudioLacks>()?,
+            Ok(mut summary) => {
+                if !holders.is_empty() {
+                    let note = format!(
+                        "This push also sends what holds the named files, as Studio did not have it: {}.",
+                        super::conflict::named_paths(&Vec::from_iter(holders))
+                    );
+                    super::add_note(&mut summary, note);
+                }
+                return Ok(summary);
+            }
+        };
+        args.changed_paths.extend(lacks.files);
+        args.target_settings_ids.extend(lacks.ids);
+        (args.exact_target_ids, args.targets_extend_paths) = (true, true);
+        holders.extend(lacks.holders);
+    }
+}
+
+/// One push of chosen paths or instances. With a held baseline it runs under
+/// a lease that continues the baseline's observation, and keeps a baseline of
+/// the files where it can say Studio holds them after the push.
+fn push_named(
     context: &BoundContext,
     bridge: &BridgeServer,
     mut args: PushEditorChangesArgs,
@@ -3454,9 +3515,7 @@ pub(crate) fn push_targeted(
         .collect::<Vec<_>>();
     let stamped = stamps(root, &paths)?;
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
-    let sends_part_of_a_store = !args.target_settings_ids.is_empty()
-        || !args.target_properties.is_empty()
-        || args.upsert_instances_only
+    let sends_part_of_a_store = args.sends_parts_of_stores()
         || crate::editor::sync::files_to_studio_filter_rules(root)?.is_some();
     let partly_sent = paths
         .iter()
@@ -3478,25 +3537,64 @@ pub(crate) fn push_targeted(
     args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
     let edit = args.sent_edit.clone();
+    let edited = args.edited_values.clone();
+    let found = Arc::default();
+    args.found = Some(Arc::clone(&found));
     let replaces = args.replace_studio;
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    if is_unchanged && instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH {
-        leased = leased.and_then(LeasedBaseline::with_files);
+    let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
+    if let Some(leased) = &mut leased
+        && (sends_parts || is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH)
+    {
+        leased.wait_for_files();
+        if sends_parts {
+            found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
+        }
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
     let send = || push_chosen(context, bridge, args, unchanged);
-    let (mut summary, settled) =
+    let (mut summary, mut settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
-    if !push_applied_nothing(&summary) {
-        let source = Path::new(&context.source);
-        let edit = edit.as_ref().map(|edit| edit.entry.as_str());
-        if let Some(id) = history::keep_pushed(root, source, edit, &replaced.lock_recover())? {
-            summary.insert("historyId".into(), json!(id));
+    if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
+        let at = root.join(store);
+        let before = edit.as_ref().map(|edit| edit.before(root, &at));
+        let before = before.transpose()?.flatten();
+        let held = before
+            .as_ref()
+            .map_or_else(|| fs::read(&at), |held| Ok(held.clone()))?;
+        let own = (&*edited, &*found.lock_recover());
+        let own = common_state::own_values(&synced, store, &held, own)?;
+        match edit.as_ref().filter(|_| before.is_some()) {
+            Some(edit) if own != Default::default() => {
+                history::SyncHistory::note_own(root, &edit.entry, store, own)?;
+            }
+            // The command changed Studio alone.
+            None if !own.values.is_empty() => {
+                let mut replaced = replaced.lock_recover();
+                let held = replaced.remove(&at).flatten().unwrap_or(held);
+                let held = common_state::with_values(&held, &own.values)?;
+                replaced.insert(at, Some(held));
+            }
+            _ => {}
         }
+    }
+    if !push_applied_nothing(&summary) {
+        let created = summary.get("instanceCreated").and_then(Value::as_f64);
+        let sent = settled.as_mut().filter(|_| edited.is_empty());
+        let before = sent.map(|settled| {
+            let is_new = created == Some(settled.parts.instances.len() as f64);
+            let mut before = std::mem::take(&mut settled.before);
+            before.retain(|_, parts| is_new || parts.is_synced());
+            before
+        });
+        let edit = edit.as_ref().map(|edit| edit.entry.as_str());
+        let mut replaced = replaced.lock_recover();
+        let sent = (before.unwrap_or_default(), &*found.lock_recover());
+        keep_named_push(context, (edit, sent), (&mut replaced, &mut summary))?;
     }
     let took = took_the_push(&summary);
     let verified = services_verified_by(&summary).map(str::to_lowercase);
@@ -3515,16 +3613,28 @@ pub(crate) fn push_targeted(
     {
         let synced = synced_files(context, bridge)?;
         let written = written.lock_recover();
-        let told = synced.wrote(root, &written, &mut settled.files)
+        let own = common_state::settle_written(
+            (&synced, root),
+            &sent,
+            (&written, &replaced.lock_recover()),
+            &mut settled.files,
+        )?;
+        let told = own.is_some()
             && !settled.untold
             && !replaces
             && hold_what_was_sent((root, &paths), (&stamped, &sent), &written)?;
+        let own = own.unwrap_or_default();
         let state = synced.path.clone();
         taken = Some(TakenFiles {
             before: synced.clone(),
             after: settle_beside(synced, move |synced| {
                 studio_order::keep_new_order(&state, settled.order)?;
-                let after = synced.remember(&paths, &partly_sent, &sent, settled.files)?;
+                sent_aside(&state, |aside| {
+                    paths.iter().any(|path| path.starts_with(aside))
+                })?;
+                let mut files = settled.files;
+                common_state::settle_beside_work(&synced, own, &settled.parts, &mut files)?;
+                let after = synced.remember(&paths, &partly_sent, &sent, files)?;
                 Ok(told.then_some(after))
             }),
             verified,
@@ -3543,6 +3653,54 @@ pub(crate) fn push_targeted(
         }
     }
     Ok(summary)
+}
+
+/// The stores a push sent parts of as they were before those, and what Studio
+/// held of them.
+type SentOfStores<'a> = (
+    BTreeMap<PathBuf, common_state::BeforeParts>,
+    &'a crate::editor::types::FoundValues,
+);
+
+/// The history entry of a push of named files: `replaced` has what it wrote
+/// over. Of the stores that it sent parts of it takes those back, from what they
+/// were `before`, to the values `found` in Studio.
+pub(super) fn keep_named_push(
+    context: &BoundContext,
+    (edit, (before, found)): (Option<&str>, SentOfStores<'_>),
+    (replaced, summary): (
+        &mut crate::editor::types::ReplacedFiles,
+        &mut Map<String, Value>,
+    ),
+) -> Result<()> {
+    let _span = crate::app::profile::span("undo of the push kept");
+    let root = Path::new(&context.root);
+    let (mut own, mut places) = (Vec::new(), Vec::new());
+    for (store, parts) in before {
+        let (held, of_store, otherwise) = parts.with_own(found)?;
+        places.extend(otherwise);
+        replaced.insert(root.join(&store), Some(held));
+        own.push((store, of_store));
+    }
+    let id = history::keep_pushed(root, Path::new(&context.source), edit, replaced)?;
+    let Some(id) = id else {
+        return Ok(());
+    };
+    for (store, own) in own
+        .into_iter()
+        .filter(|(_, own)| *own != Default::default())
+    {
+        history::SyncHistory::note_own(root, &id, &store, own)?;
+    }
+    summary.insert("historyId".into(), json!(id));
+    if !places.is_empty() {
+        let note = format!(
+            "Studio had changed {} itself; this push replaced that, and its undo brings it back.",
+            super::conflict::named_paths(&places)
+        );
+        super::add_note(summary, note);
+    }
+    Ok(())
 }
 
 /// Whether the files at `paths` hold what a push `sent`, which had these
@@ -3634,6 +3792,19 @@ fn instances_in(edited: &[crate::editor::types::EditedValues]) -> usize {
     edited.iter().map(|edit| edit.ids.len()).sum()
 }
 
+/// Studio's stores of these services.
+fn captured_stores(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+) -> Result<ProjectSnapshot> {
+    let stage = super::guards::project_comparison_stage(context, services)?;
+    let (captured, ..) = capture_studio_services_in_memory_options(
+        context, bridge, services, &stage, false, true, None,
+    )?;
+    Ok(captured)
+}
+
 /// The service of a store and the patch that gives Studio the `edited` values
 /// as its `bytes` hold them, empty where it has them, made against `held`,
 /// Studio's copy of the store, or a capture. None for few values, for a project
@@ -3667,12 +3838,7 @@ pub(super) fn edited_values_patch(
     let held = if let Some(held) = held {
         held
     } else {
-        let services = std::slice::from_ref(&service);
-        let stage = super::guards::project_comparison_stage(context, services)?;
-        captured = capture_studio_services_in_memory_options(
-            context, bridge, services, &stage, false, true, None,
-        )?
-        .0;
+        captured = captured_stores(context, bridge, std::slice::from_ref(&service))?;
         let Some(SnapshotEntry::File(held)) = captured.entries.get(store.strip_prefix(root)?)
         else {
             return Ok(None);
@@ -3684,6 +3850,9 @@ pub(super) fn edited_values_patch(
         BulkDiffOutcome::Patch(patch) => vec![patch],
         BulkDiffOutcome::Hybrid(_) | BulkDiffOutcome::Fallback => return Ok(None),
     };
+    if let Some(found) = &args.found {
+        found.lock_recover().store = Some(held.to_vec());
+    }
     Ok(Some((service, patches)))
 }
 
@@ -3749,7 +3918,6 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
         return Ok(false);
     }
     let unwritten = [
-        "unsupportedProperties",
         "protectedPending",
         "supplementalImportPendingWrites",
         "protectedOfflineApply",
@@ -3757,6 +3925,7 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
     if failed
         || summary.get("verified") == Some(&Value::Bool(false))
         || unwritten.iter().any(|key| summary.contains_key(*key))
+        || !unkept::lacks_targets_alone(summary)
     {
         return Err("the push left changes unwritten or unverified");
     }
@@ -3795,11 +3964,14 @@ impl TakenFiles {
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
-    /// The tracking lease, by which Studio tells what Renium changes meanwhile
-    /// from every other change. None where Studio changed something itself
-    /// since the baseline.
-    lease: Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>,
+    pub(super) lease: Lease<'a>,
 }
+
+/// The tracking lease, by which Studio tells what Renium changes meanwhile
+/// from every other change, or where Studio changed something itself since the
+/// baseline.
+type Lease<'a> =
+    std::result::Result<(StudioChangeGuard, StudioTrackingGuardRelease<'a>), ProofScope>;
 
 impl<'a> LeasedBaseline<'a> {
     /// The one that a whole push of the project `args` reads would use. The
@@ -3823,7 +3995,7 @@ impl<'a> LeasedBaseline<'a> {
     }
 
     pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
-        self.lease.as_ref().map(|(guard, _)| guard)
+        self.lease.as_ref().ok().map(|(guard, _)| guard)
     }
 
     /// Whether Studio changed something itself, or may have, in what `edit`
@@ -3831,23 +4003,16 @@ impl<'a> LeasedBaseline<'a> {
     pub(crate) fn studio_changed_what_goes(
         &self,
         context: &BoundContext,
-        bridge: &BridgeServer,
         edit: &SentEdit,
     ) -> Result<bool> {
-        let Some(runtime) = context
-            .runtime_id
-            .as_deref()
-            .filter(|_| self.lease.is_none())
-        else {
+        let Err(moved) = &self.lease else {
             return Ok(false);
         };
         let removed = edit.removed(Path::new(&context.root))?;
         if removed.is_empty() {
             return Ok(false);
         }
-        let state = super::coordinator::moved_since(bridge, runtime, &self.followed.held)?;
-        let ProofScope::Services { touched, .. } = ProofScope::parse(&state["pushProofScope"])
-        else {
+        let ProofScope::Services { touched, .. } = moved else {
             return Ok(true);
         };
         Ok(removed.iter().any(|gone| match touched.get(&gone[0]) {
@@ -3856,16 +4021,71 @@ impl<'a> LeasedBaseline<'a> {
         }))
     }
 
-    /// This one with its files, or none where they are not known.
-    fn with_files(self) -> Option<Self> {
-        let held = self.followed.with_files()?.settled()?;
-        let followed = FollowedBaseline { held, files: None };
-        Some(Self { followed, ..self })
+    /// Where alone Studio may hold other values than the last sync `synced` in
+    /// the `stores`, by paths that the files have too. `None` where that is not
+    /// known.
+    fn own_places(
+        &self,
+        root: &Path,
+        synced: &SyncedFiles,
+        stores: &[PathBuf],
+    ) -> Option<HashSet<Vec<String>>> {
+        use crate::settings::bytecode::blocks::same_structure_frame;
+        let is_synced = |path: &PathBuf| {
+            self.store(path)
+                .is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
+        };
+        if !stores.iter().all(is_synced) {
+            return None;
+        }
+        let (services, touched) = match &self.lease {
+            Ok(_) => return Some(HashSet::new()),
+            Err(ProofScope::Unknown(_)) => return None,
+            Err(ProofScope::Services {
+                services, touched, ..
+            }) => (services, touched),
+        };
+        let is_placed_alike = |path: &PathBuf| {
+            let file = fs::read(root.join(path)).ok()?;
+            Some(same_structure_frame(self.store(path)?, &file))
+        };
+        if !stores
+            .iter()
+            .all(|path| is_placed_alike(path) == Some(true))
+        {
+            return None;
+        }
+        let mut places = HashSet::new();
+        for service in services {
+            let touched = touched.get(service)?.as_ref()?;
+            if touched.iter().any(|at| at.kind != "values") {
+                return None;
+            }
+            places.extend(touched.iter().map(|at| at.path_segments.clone()));
+        }
+        Some(places)
     }
 
-    /// Studio's copy of the store at `path`.
+    /// Waits for its files, as Studio holds them, where they are known. The
+    /// lease stays either way: the plugin would track the whole place anew.
+    fn wait_for_files(&mut self) {
+        let held = &mut self.followed;
+        if held.wait_for_files()
+            && let Err(error) = held.held.left.settle(&mut held.held.project)
+        {
+            baseline_not_kept(&error);
+            held.files = Some(std::thread::spawn(|| None));
+        }
+    }
+
+    /// Studio's copy of the store at `path`, where it is known.
     fn store(&self, path: &Path) -> Option<&[u8]> {
-        match self.followed.held.project.entries.get(path)? {
+        let known = self
+            .followed
+            .files
+            .is_none()
+            .then_some(&self.followed.held)?;
+        match known.project.entries.get(path)? {
             SnapshotEntry::File(store) => Some(store),
             _ => None,
         }
@@ -3892,7 +4112,7 @@ impl<'a> LeasedBaseline<'a> {
         };
         let held = &mut followed.held;
         let before = held.proof.clone();
-        if let Some((guard, mut release)) = lease {
+        if let Ok((guard, mut release)) = lease {
             release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
             if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
                 return baseline_not_kept(&error);
@@ -3991,7 +4211,7 @@ fn baseline_lease<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
     held: &VerifiedFullPush,
-) -> Result<Option<(StudioChangeGuard, StudioTrackingGuardRelease<'a>)>> {
+) -> Result<Lease<'a>> {
     let runtime_id = context
         .runtime_id
         .as_deref()
@@ -4015,6 +4235,7 @@ fn baseline_lease<'a>(
             "verifyPushProof": held.proof,
             "pulledPushProof": held.pulled_proof(),
             "requirePushProof": true,
+            "scopePushProof": true,
         }),
         BridgeTarget::Edit,
         runtime_id,
@@ -4031,13 +4252,13 @@ fn baseline_lease<'a>(
                     .unwrap_or("Studio proof unavailable")
             ),
         );
-        return Ok(None);
+        return Ok(Err(ProofScope::parse(&state["pushProofScope"])));
     }
     let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
     let mut guard = studio_change_guard_from_state(context, &state)?;
     guard.tracking_guard_id = Some(guard_id);
     release.continues = Some(held.proof.clone());
-    Ok(Some((guard, release)))
+    Ok(Ok((guard, release)))
 }
 
 fn committed_import_proof(
@@ -4343,43 +4564,6 @@ fn publish_native_import_readback(
         );
     }
     Ok((current, published))
-}
-
-#[test]
-fn the_undo_of_a_push_has_the_stores_that_only_name_a_moved_instance_elsewhere() -> Result<()> {
-    let link = PathBuf::from("instances/ReplicatedStorage.renium");
-    let store = |parent: &str| {
-        let mut row = SettingsBytecodeInstance::new(
-            "link".into(),
-            "Link".into(),
-            "ObjectValue".into(),
-            Some(0),
-        );
-        let place = json!(["Workspace", parent, "Item"]);
-        let target = json!({"_type": "Ref", "settingsId": "item", "pathSegments": place});
-        row.properties.insert("Value".into(), target);
-        let name = "ReplicatedStorage";
-        let service = SettingsBytecodeInstance::new(name.into(), name.into(), name.into(), None);
-        encode_settings_bytecode(&SettingsBytecode {
-            version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
-            instances: vec![service, row],
-        })
-    };
-    let (was, now) = (store("Set")?, store("House")?);
-    let side = |store: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([(link.clone(), SnapshotEntry::File(store.to_vec()))]),
-    };
-    let (files, studio) = (side(&now), side(&was));
-    for (synced, alike) in [(&was, vec![link.clone()]), (&now, vec![])] {
-        let digest = crate::system::files::sha256_hex(synced);
-        let last = SyncedFiles {
-            hashes: Arc::new(BTreeMap::from([(link.clone(), digest)])),
-            ..Default::default()
-        };
-        let found = edited_alike(&last, (&files, &studio), &HashSet::new());
-        assert_eq!(found, alike);
-    }
-    Ok(())
 }
 
 #[test]
@@ -5387,6 +5571,57 @@ mod stores_read_tests {
         .unwrap();
         assert!(differences.contains(&store_rel) && imported.is_empty());
         assert!(replaced_in_bulk.contains_key(&store_rel) && replaced.contains_key(&store_rel));
+
+        // An import replaces a service whole. A push beside changes of
+        // Studio's own names each instance that goes.
+        let mut other = desired.clone();
+        other.instances.truncate(3);
+        for (index, instance) in other.instances.iter_mut().enumerate().skip(1) {
+            let unique = json!({"_type": "UniqueId", "value": format!("{:032x}", index + 900)});
+            instance.settings_id = format!("other-{index}");
+            instance.name = format!("Other{index}");
+            instance.properties.insert("UniqueId".into(), unique);
+        }
+        let other = snapshot(&other);
+        for told in [true, false] {
+            let mut prepared = HashMap::new();
+            let differences = HashSet::from([store_rel.clone()]);
+            if told {
+                let copies = (&project, &other);
+                let bulk = &mut HashMap::new();
+                let push = (false, true);
+                prepare_replace_push_differences(
+                    &context,
+                    &root,
+                    copies,
+                    push,
+                    &mut prepared,
+                    bulk,
+                )
+                .unwrap();
+            }
+            let mut changes = MergeChanges {
+                studio: differences,
+                ..Default::default()
+            };
+            let source = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: PathBuf::from("src"),
+            };
+            let bridge = crate::cli::BridgeConnectionArgs::default_connection();
+            let (plan, _) = crate::automation::reconcile::coordinator::build_reconcile_push_plan(
+                &context,
+                (&project, [&other; 2], &project),
+                &mut changes,
+                (None, false),
+                &mut prepared,
+                &mut PushEditorChangesArgs::new(source, bridge),
+                None,
+            )
+            .unwrap();
+            let gone = plan.instance_deletes.iter().flat_map(|of| &of.instances);
+            assert_eq!(gone.count(), 2, "{told}");
+        }
         let _ = fs::remove_dir_all(&root);
 
         let mut prepared_settings = HashMap::new();

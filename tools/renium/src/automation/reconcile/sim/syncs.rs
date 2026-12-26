@@ -315,7 +315,7 @@ impl Sides {
             files: settled,
             untold,
             ..
-        } = settled_by_edit(&synced, &self.root, edit, Some(push))?;
+        } = settled_by_edit(&synced, &self.root, (edit, Some(push)), BTreeMap::new())?;
         let before = synced.clone();
         synced.remember(paths, &stores, &sent, settled)?;
         self.follow(&before, untold)?;
@@ -756,7 +756,8 @@ impl Sides {
                 &pushed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
             );
             let before = self.synced()?;
-            let settled = settled_by_edit(&before, &self.root, edit.as_ref(), None)?;
+            let settled =
+                settled_by_edit(&before, &self.root, (edit.as_ref(), None), BTreeMap::new())?;
             (self.synced()?).advance(&[], &[], std::iter::empty(), settled.files)?;
             self.follow(&before, settled.untold)?;
             self.studio.clone_from(&sides[0]);
@@ -1081,7 +1082,7 @@ fn run_sync_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
 }
 
 fn in_project(run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target = crate::tests::support::source_dir().join("target");
     let folder = create_unique_directory(&target, "sync-sim-").unwrap();
     let _folder = OnDrop::new({
         let folder = folder.clone();
@@ -1225,6 +1226,101 @@ fn seeded_syncs_keep_what_both_sides_last_held() {
         lost > 0 && followed > lost * 4 && alike == same,
         "{lost} {followed} {alike} {same}"
     );
+}
+
+/// Studio's references follow an instance that a command moves, and so does what
+/// both sides held of a store that its push leaves.
+#[test]
+fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
+    in_project(|root| {
+        let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+        let _command = context::run_as("mv");
+        let tree = &sides.files;
+        let alone = |id: &&String| {
+            tree.service_of(id) == Some(SERVICE)
+                && tree.nodes[*id].source.is_none()
+                && tree.subtree(id) == [(*id).clone()]
+        };
+        let moved = tree.nodes.keys().rfind(alone).unwrap().clone();
+        let (beside, holder) = (store_of(SERVICES[1].1), SERVICES[1].0);
+        let mut files = tree.clone();
+        let link = new_node("ObjectValue", holder.into(), 99, Some(moved.clone()));
+        files.nodes.insert("link".into(), link);
+        sides.write(files.clone())?;
+        let hashes = sides.hashes()?;
+        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+        sides.baseline = None;
+        sides.note_sources();
+        let link = |store: Option<&SnapshotEntry>| {
+            let mut rows = settings_document(store)?.instances.into_iter();
+            let link = rows.find(|row| row.settings_id == "link");
+            link.context("no link")
+        };
+        let beside_later = [root.join(&beside)];
+        for (op, sends_link) in [
+            (Op::Rename(moved.clone(), "Renamed".into()), false),
+            (Op::Move(moved.clone(), ROOT.into()), false),
+            (Op::Rename(moved, "Again".into()), true),
+        ] {
+            let before = link(sides.last_sync()?.entries.get(&beside))?;
+            op.apply(&mut files);
+            sides.write(files.clone())?;
+            let mut args = sides.push_args();
+            args.changed_paths = vec![store_of(SERVICE)];
+            let later = beside_later.iter().filter(|_| sends_link);
+            let later = later.map(PathBuf::as_path).collect::<Vec<_>>();
+            args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &later);
+            sides.sent(&args)?;
+            let held = link(sides.last_sync()?.entries.get(&beside))?;
+            let store = SnapshotEntry::File(fs::read(root.join(&beside))?);
+            let file = link(Some(&store))?;
+            assert_ne!(before, file, "{op:?}");
+            assert_eq!(held, if sends_link { before } else { file }, "{op:?}");
+        }
+        Ok(())
+    })
+}
+
+/// A command clears with its next push what names an instance that it removed:
+/// both sides hold it until then, also beside work in the files.
+#[test]
+fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Result<()> {
+    in_project(|root| {
+        let (mut sides, _selection) = synced_project(root, &mut Rng(0), &mut 0)?;
+        let store = store_of(SERVICE);
+        let node = |class, value: &str| new_node(class, ROOT.into(), 99, Some(value.into()));
+        let mut files = sides.files.clone();
+        (files.nodes).insert("work".into(), node("StringValue", "synced"));
+        for (target, link, unsent) in [("one", "near", false), ("other", "far", true)] {
+            files.nodes.insert(target.into(), node("StringValue", ""));
+            files.nodes.insert(link.into(), node("ObjectValue", target));
+            sides.write(files.clone())?;
+            let hashes = sides.hashes()?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            if unsent {
+                Op::Value("work".into(), "unsent".into()).apply(&mut files);
+                sides.write(files.clone())?;
+            }
+            let held = |sides: &Sides| {
+                let kept = sides.synced()?.kept(&store).context("no store")?;
+                let rows = settings_document(Some(&SnapshotEntry::File(kept)))?.instances;
+                let mut held = rows.into_iter().filter(|row| row.settings_id == link);
+                held.next().context("no link")
+            };
+            let before = held(&sides)?;
+            let _command = context::run_as("br");
+            Op::Delete(target.into()).apply(&mut files);
+            files.nodes.get_mut(link).unwrap().value = None;
+            sides.write(files.clone())?;
+            let at = root.join(&store);
+            let edit = SentEdit::of(&at, &[&at]);
+            let synced = sides.synced()?;
+            let settled = settled_by_edit(&synced, root, (edit.as_ref(), None), BTreeMap::new())?;
+            synced.advance(&[], &[], std::iter::empty(), settled.files)?;
+            assert_eq!(held(&sides)?.properties, before.properties, "{unsent}");
+        }
+        Ok(())
+    })
 }
 
 /// Studio lost an instance that a command renames, so the request for that did

@@ -3,6 +3,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::app::output::log_global;
+use crate::settings::bytecode::blocks::bulk_diff;
 use crate::system::LockRecover;
 
 /// Commands come in runs: a store edit, a push, a pull. What the last one
@@ -182,6 +183,7 @@ pub(crate) fn release_when_idle() {
         .map_or(IDLE_BEFORE_RELEASE, Duration::from_millis);
     if RELEASE_PENDING.load(Ordering::Relaxed) && idle_for >= idle_before_release {
         RELEASE_PENDING.store(false, Ordering::Relaxed);
+        bulk_diff::rest_held_trees();
         release_now();
     }
     if PAYLOAD_CACHES_HELD.load(Ordering::Relaxed) && idle_for >= PAYLOAD_CACHE_IDLE_LIMIT {

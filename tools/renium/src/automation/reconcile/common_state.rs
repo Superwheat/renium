@@ -2,20 +2,30 @@
 //! edit that Studio took, or a pull into files with work of their own.
 
 use super::file_edits::{is_lost_text, last_sync_of};
-use super::history::{Held, KeptPieces, Sides, SyncHistory, committed_entries, entry_id, held};
+use super::history::{
+    Held, KeptPieces, OwnOfStore, Sides, SyncHistory, committed_entries, entry_id, held,
+};
 use super::lost_files::LostFiles;
 use super::replacement::rows_as_whole;
-use super::unlike_rows::{instances_at, store_changed};
+use super::unlike_rows::{instances_apart, instances_at, store_changed};
 use super::*;
 use crate::app::context;
 use crate::bytecode::edit::{bytecode_service_name, collect_settings_subtree_preorder};
+use crate::bytecode::references::{PlacedStores, follow_edited_references, materialize_referrers};
 use crate::editor::paths::selected_editor_source_paths;
-use crate::editor::types::{ReplacedFiles, SentParts};
+use crate::editor::types::{
+    EditedValues, EditorPropertyFilter, FoundValues, ReplacedFiles, SentParts, StoreWrite,
+};
 use crate::project::storage;
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
 use crate::settings::bytecode::blocks::{is_block_store, same_structure_frame};
-use crate::settings::equivalence::is_engine_managed_attribute;
+use crate::settings::bytecode::property_edit::decode_for_property_edit;
+use crate::settings::bytecode::{for_each_reference, holds_any_string_set, reference_leads_out_of};
+use crate::settings::equivalence::{
+    capture_may_omit, is_engine_managed_attribute, reconciliation_property_is_unknown_when_absent,
+    reconciliation_property_values_equal, reconciliation_values_equal,
+};
 use crate::settings::instance::{put_behind_parents, remove_instances_at_indices};
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{SettledFiles, is_store_path, publish_digest};
@@ -84,6 +94,61 @@ impl SentEdit {
         )?))
     }
 
+    /// Whether the edit names one of same-named siblings by its place in a
+    /// store that no sync of `files` knows: Studio may have them in another
+    /// order, and only what they hold tells.
+    pub(crate) fn names_untold(&self, root: &Path, files: &SyncedFiles) -> Result<bool> {
+        if self.merged {
+            return Ok(false);
+        }
+        let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let kept = KeptPieces::of(&entry);
+        let untold = |path: &Path| is_store_path(path) && !files.hashes.contains_key(path);
+        for (path, sides) in entry[0].changed().filter(|(path, _)| untold(path)) {
+            let now = read_file_if_present(&root.join(path))?;
+            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
+            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+                continue;
+            };
+            let [before, after] = [before, after].map(Store::of);
+            let edited = edited_between([&before, &after])?;
+            let [then, stands] = [before.rows()?, after.rows()?];
+            let gone = |id: &String| !stands.at.contains_key(id);
+            let mut named = Vec::new();
+            for id in edited
+                .iter()
+                .filter(|id| then.place(id) != stands.place(id))
+            {
+                if !gone(id) || !then.parent(id).is_some_and(gone) {
+                    named.extend([Some(id), stands.parent(id)].into_iter().flatten().cloned());
+                }
+            }
+            let service = bytecode_service_name(&stands.document, path, "");
+            let was = before.values_of(&edited)?;
+            let mut leads_out = false;
+            for (id, now) in &after.values_of(&edited)? {
+                let given = |(name, value): &(&String, &Value)| {
+                    let was = was.get(id).and_then(|was| was.properties.get(*name));
+                    was != Some(*value)
+                };
+                for (_, value) in now.properties.iter().filter(given) {
+                    for_each_reference(value, &mut |reference| {
+                        let target = reference.get("settingsId").and_then(Value::as_str);
+                        named.extend(target.map(str::to_owned));
+                        leads_out |= reference_leads_out_of(reference, &service)
+                            && reference["pathSegments"][0]
+                                .as_str()
+                                .is_some_and(|service| files.store_of(service).is_none());
+                    });
+                }
+            }
+            if leads_out || among_namesakes(&then.document, &then.at_ids(&named)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The edit as one that Studio takes by a merge.
     pub(crate) fn merging(self) -> Self {
         Self {
@@ -99,6 +164,7 @@ impl SentEdit {
             return Ok(None);
         }
         let entry = [SyncHistory::of_id(root, &self.entry)?];
+        let [own, _] = SyncHistory::own_values(root, &self.entry);
         let files = entry[0].changed().map(|(file, [before, _])| {
             let path = root.join(file);
             let Some(before) = before else {
@@ -109,9 +175,104 @@ impl SentEdit {
             let before = before.with_context(|| {
                 format!("The history does not hold {} from before", path.display())
             })?;
-            Ok((file.clone(), Some(before)))
+            let own = own.get(file).map(|own| with_values(&before, &own.values));
+            Ok((file.clone(), Some(own.transpose()?.unwrap_or(before))))
         });
         files.collect::<Result<_>>().map(Some)
+    }
+
+    /// The `files` with what Studio is to hold beside them after the edit, and
+    /// the stores of that. None where it is to hold the files.
+    pub(super) fn with_own_values(
+        &self,
+        root: &Path,
+        files: &ProjectSnapshot,
+    ) -> Result<Option<(ProjectSnapshot, Vec<PathBuf>)>> {
+        let [_, own] = SyncHistory::own_values(root, &self.entry);
+        let (mut beside, mut stores) = (files.clone(), Vec::new());
+        for (path, own) in own {
+            if let Some(SnapshotEntry::File(store)) = beside.entries.get_mut(&path)
+                && !own.values.is_empty()
+            {
+                *store = with_values(store, &own.values)?;
+                stores.push(path);
+            }
+        }
+        Ok((!stores.is_empty()).then_some((beside, stores)))
+    }
+
+    /// The store at `path` as Studio held it before the edit where the files
+    /// have work in it that nobody sent.
+    pub(super) fn held_before(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let [own, _] = SyncHistory::own_values(root, &self.entry);
+        let last = files.kept(path);
+        let own = last.as_ref().zip(own.get(path));
+        let own = own.map(|(last, own)| with_values(last, &own.values));
+        Ok(own.transpose()?.or(last))
+    }
+
+    /// The names of values that Studio may have held otherwise than the files
+    /// before what the edit takes back.
+    pub(crate) fn lost_own_values(&self, root: &Path) -> BTreeSet<String> {
+        let [_, own] = SyncHistory::own_values(root, &self.entry);
+        own.into_values().flat_map(|own| own.unknown).collect()
+    }
+
+    /// The stores of `project` as both sides hold them once Studio took the
+    /// edit, where the files have work in them that nobody sent.
+    pub(super) fn settled_beside_work(
+        &self,
+        root: &Path,
+        files: &SyncedFiles,
+        project: &ProjectSnapshot,
+    ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+        let [lacked, own] = SyncHistory::own_values(root, &self.entry);
+        let mut settled = BTreeMap::new();
+        let entry = SyncHistory::of_id(root, &self.entry)?;
+        for (path, _) in entry.changed().filter(|(path, _)| is_store_path(path)) {
+            let (Some(SnapshotEntry::File(now)), Some(last), Some(before)) = (
+                project.entries.get(path),
+                files.kept(path),
+                self.before(root, &root.join(path))?,
+            ) else {
+                continue;
+            };
+            let synced = own.get(path).map(|own| &own.synced);
+            let synced = synced.filter(|synced| !synced.is_empty());
+            if last == before && synced.is_none() {
+                continue;
+            }
+            let mut unsent = AHashSet::new();
+            let last = Store::of(last);
+            let mut as_in_studio = |own: &BTreeMap<PathBuf, OwnOfStore>, held: &[u8]| {
+                let held = Store::beside(held.to_vec(), std::slice::from_ref(&last));
+                let lacked = own.get(path).map(|own| &own.lacked);
+                let Some(lacked) = lacked.filter(|lacked| !lacked.is_empty()) else {
+                    return Ok(held);
+                };
+                let left = Arc::clone(&held).without(&lacked.iter().cloned().collect())?;
+                let mut below = gone_between(held.rows()?, left.rows()?);
+                below.retain(|id| !lacked.contains(id));
+                let synced = &last.rows()?.at;
+                if below.iter().any(|id| synced.contains_key(id)) {
+                    return Ok(held);
+                }
+                unsent.extend(below);
+                anyhow::Ok(left)
+            };
+            let sides = [as_in_studio(&lacked, &before)?, as_in_studio(&own, now)?];
+            let mut both = store_after(&last, sides.each_ref(), &unsent)?;
+            if let Some(synced) = synced {
+                both = with_values(&both, synced)?;
+            }
+            settled.insert(path.clone(), both);
+        }
+        Ok(settled)
     }
 
     /// The names, from the service down, on the way to each instance that the
@@ -162,9 +323,222 @@ impl SentEdit {
     }
 }
 
+/// Whether one of the instances at `rows`, or one that holds it, has same-named
+/// siblings.
+fn among_namesakes(store: &SettingsBytecode, rows: &[usize]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let named = |row: usize| {
+        let row = &store.instances[row];
+        (row.parent_index, row.name.as_str())
+    };
+    let mut counts = AHashMap::<_, usize>::new();
+    for row in 0..store.instances.len() {
+        *counts.entry(named(row)).or_default() += 1;
+    }
+    let way =
+        |row: &usize| std::iter::successors(Some(*row), |row| store.instances[*row].parent_index);
+    (rows.iter().flat_map(way)).any(|row| counts[&named(row)] > 1)
+}
+
+/// The value that `row` holds under `name`, an attribute's with `@` before it.
+fn value_of<'a>(row: &'a SettingsBytecodeInstance, name: &str) -> Option<&'a Value> {
+    match name.strip_prefix('@') {
+        Some(name) => row.attributes.get(name),
+        None => row.properties.get(name),
+    }
+}
+
+/// What Studio, by what a push `found`, and the last sync `files` held where the
+/// store at `path` was given the `edited` values, if not what it held `before`.
+pub(super) fn own_values(
+    files: &SyncedFiles,
+    path: &Path,
+    before: &[u8],
+    (edited, found): (&[EditedValues], &FoundValues),
+) -> Result<OwnOfStore> {
+    let last = files.kept(path).filter(|last| last != before);
+    let before = Store::of(before.to_vec());
+    let last = last.map(|last| Store::beside(last, std::slice::from_ref(&before)));
+    let was = match last.is_some() || found.store.is_none() {
+        true => before.values_of(edited.iter().flat_map(|edited| &edited.ids))?,
+        false => HashMap::new(),
+    };
+    own_values_beside(last.as_ref(), (&before, was), (edited, found))
+}
+
+/// `own_values` where `last` is the store of the last sync, if another than
+/// `before`, which had the edited instances as they `was`.
+fn own_values_beside(
+    last: Option<&Arc<Store>>,
+    (before, mut was): (&Arc<Store>, HashMap<String, SettingsBytecodeInstance>),
+    (edited, found): (&[EditedValues], &FoundValues),
+) -> Result<OwnOfStore> {
+    let ids = edited.iter().flat_map(|edited| &edited.ids);
+    let last = last.map(|last| last.values_of(ids)).transpose()?;
+    let edited = EditedValues::names_by_id(edited);
+    let names = |id: &str| {
+        let names = edited.get(id).into_iter().copied().flatten();
+        names.filter(|name| !matches!(name.as_str(), "Name" | "Parent" | "Source"))
+    };
+    let database = rbx_reflection_database::get()?;
+    let mut own = OwnOfStore::default();
+    for (id, last) in last.unwrap_or_default() {
+        let class = &last.class_name;
+        for name in names(&id) {
+            let sides = [was.get(&id), Some(&last)];
+            let [was, last] = sides.map(|row| row.and_then(|row| value_of(row, name)));
+            if !values_equal(class, name, was, last) {
+                own.synced.insert((id.clone(), name.clone()), last.cloned());
+            }
+        }
+    }
+    let mut held = None;
+    if let Some(store) = &found.store {
+        let [before, store] =
+            [&before.bytes, store].map(|bytes| SnapshotEntry::File(bytes.clone()));
+        let store = super::silence::named_as(&before, &store)?;
+        let sides = instances_apart(Some(&before), &store)?.map(|rows| {
+            let rows = rows
+                .into_iter()
+                .map(|(row, _)| (row.settings_id.clone(), row));
+            rows.collect::<HashMap<_, _>>()
+        });
+        let [apart, studio] = sides;
+        (was, held) = (apart, Some(studio));
+    }
+    for (id, was) in &was {
+        for name in names(id) {
+            let class = &was.class_name;
+            let at = |name: &str| (id.clone(), name.to_string());
+            let found = match &held {
+                Some(held) => held.get(id).map(|row| value_of(row, name).cloned()),
+                None => {
+                    let sent = rbx_logical_property_name(database, class, name);
+                    found.values.get(&at(sent.unwrap_or(name))).cloned()
+                }
+            };
+            // The files may have namesakes in another order than Studio.
+            let is_unsure = |value: &Value| {
+                let ordinals = value["pathOrdinals"].as_array().filter(|_| held.is_none());
+                ordinals.is_some_and(|ordinals| ordinals.iter().any(|ordinal| ordinal != 1))
+            };
+            match found {
+                Some(found) if values_equal(class, name, value_of(was, name), found.as_ref()) => {}
+                Some(found) if !found.as_ref().is_some_and(is_unsure) => {
+                    own.values.insert(at(name), found);
+                }
+                _ => drop(own.unknown.insert(name.clone())),
+            }
+        }
+    }
+    Ok(own)
+}
+
+/// `own_values_beside` of all that a push of a part of the store `found`.
+fn own_values_found(
+    last: Option<&Arc<Store>>,
+    before: &Arc<Store>,
+    found: &FoundValues,
+) -> Result<OwnOfStore> {
+    let mut sent = BTreeMap::<_, EditedValues>::new();
+    for (id, name) in found.values.keys() {
+        let edited = sent.entry(id.clone()).or_default();
+        edited.names.insert(name.clone());
+    }
+    let database = rbx_reflection_database::get()?;
+    let ids = sent.keys().cloned().collect::<Vec<_>>();
+    let was = before.values_of(&ids)?;
+    for (id, row) in &was {
+        let edited = sent.entry(id.clone()).or_default();
+        for name in row.properties.keys() {
+            let logical = rbx_logical_property_name(database, &row.class_name, name);
+            if logical.is_some_and(|logical| logical != name && edited.names.remove(logical)) {
+                edited.names.insert(name.clone());
+            }
+        }
+        (edited.names).retain(|name| !capture_may_omit(&row.class_name, name));
+    }
+    for (id, edited) in &mut sent {
+        edited.ids.push(id.clone());
+    }
+    let sent = Vec::from_iter(sent.into_values());
+    own_values_beside(last, (before, was), (&sent, found))
+}
+
+/// The places in `store` of the values that `own` has otherwise than that says.
+fn places_of(store: &Store, own: &OwnOfStore) -> Result<Vec<String>> {
+    let rows = store.rows()?;
+    let values = store.values_of(own.values.keys().map(|(id, _)| id))?;
+    let database = rbx_reflection_database::get().ok();
+    let is_said = |(id, name): &&(String, String)| {
+        values.get(id).is_some_and(|row| {
+            let class = &row.class_name;
+            value_of(row, name).is_some()
+                || name.starts_with('@')
+                || !reconciliation_property_is_unknown_when_absent(database, class, name)
+        })
+    };
+    let place = |(id, name): &(String, String)| {
+        let above = std::iter::successors(Some(id), |id| rows.parent(id));
+        let names = above.filter_map(|id| rows.get(id).map(|row| row.name.as_str()));
+        let mut names = names.collect::<Vec<_>>();
+        names.reverse();
+        names.push(name);
+        names.join(".")
+    };
+    Ok(own.values.keys().filter(is_said).map(place).collect())
+}
+
+fn values_equal(class: &str, name: &str, one: Option<&Value>, other: Option<&Value>) -> bool {
+    if !name.starts_with('@') {
+        return reconciliation_property_values_equal(class, name, one, other);
+    }
+    match (one, other) {
+        (Some(one), Some(other)) => reconciliation_values_equal(one, other, false),
+        (one, other) => one == other,
+    }
+}
+
+/// `store` with `values`, by the ids and names of what has them.
+pub(super) fn with_values(
+    store: &[u8],
+    values: &BTreeMap<(String, String), Option<Value>>,
+) -> Result<Vec<u8>> {
+    let store = Store::of(store.to_vec());
+    let ids = values.keys().map(|(id, _)| id).collect::<BTreeSet<_>>();
+    let changed = store.changed(&store.rows()?.at_ids(ids), |rows| {
+        for ((id, name), value) in values {
+            let Some(row) = rows.at.get(id).copied() else {
+                continue;
+            };
+            let instance = &mut rows.document_mut().instances[row];
+            let (values, name) = match name.strip_prefix('@') {
+                Some(name) => (&mut instance.attributes, name),
+                None => (&mut instance.properties, name.as_str()),
+            };
+            match value {
+                Some(value) => values.insert(name.to_string(), value.clone()),
+                None => values.remove(name),
+            };
+        }
+        Ok(())
+    })?;
+    Ok(changed.bytes.clone())
+}
+
 /// What a push sends of the instances of a store, by their ids, as
 /// `SentParts` has it.
 type SentRows<'a> = HashMap<&'a String, Option<&'a HashSet<String>>>;
+
+/// What the push of `parts` sends of the store `after` at `path`.
+fn sent_rows<'a>(parts: &'a SentParts, path: &Path, after: &Store) -> Result<SentRows<'a>> {
+    let service = bytecode_service_name(&after.rows()?.document, path, "");
+    let rows = parts.instances.iter();
+    let rows = rows.filter(|((held, _), _)| *held == service);
+    Ok(rows.map(|((_, id), named)| (id, named.as_ref())).collect())
+}
 
 /// Gives `instance` what a push sent of `now`: the values it `named`, or all.
 fn give(
@@ -198,12 +572,17 @@ pub(crate) struct Settled {
     pub(super) order: studio_order::NewOrder,
     /// Whether Studio took something of a store that cannot be told.
     pub(crate) untold: bool,
+    /// What a push sent.
+    pub(super) parts: SentParts,
+    /// The stores that it sent parts of and no edit changed.
+    pub(super) before: BTreeMap<PathBuf, BeforeParts>,
 }
 
-/// What a request did to a store.
+/// What a request did to a store: nothing to one that both held as it is, or
+/// something that cannot be told, as of one that no sync has.
 enum Taken {
-    Nothing,
-    Untold,
+    Nothing(Arc<Store>),
+    Untold(Option<Arc<Store>>),
     Changed(Versions),
 }
 
@@ -257,14 +636,6 @@ impl<'a> SentPush<'a> {
         self.parts.get().context("The push told what it sends")
     }
 
-    /// What it sends of the store `after` at `path`.
-    fn rows(&self, path: &Path, after: &Store) -> Result<SentRows<'_>> {
-        let service = bytecode_service_name(&after.rows()?.document, path, "");
-        let rows = self.parts()?.instances.iter();
-        let rows = rows.filter(|((held, _), _)| *held == service);
-        Ok(rows.map(|((_, id), named)| (id, named.as_ref())).collect())
-    }
-
     /// The files it names, but for the scripts it leaves out, and those: also
     /// scripts that are gone and that it did not remove.
     fn scripts_left(&self, files: &SyncedFiles) -> Result<Vec<PathBuf>> {
@@ -298,7 +669,12 @@ pub(crate) fn settled_while<T>(
             // Until the push told what it sends it needs every core itself.
             _ = push.as_ref().map(SentPush::parts);
             let _span = crate::app::profile::span("what both sides hold");
-            settled_by_edit(files, Path::new(&context.root), edit, push)
+            settled_by_edit(
+                files,
+                Path::new(&context.root),
+                (edit, push),
+                BTreeMap::new(),
+            )
         });
         let sent = send()?;
         let settled = settled.join().unwrap_or_else(|_| bail!("it panicked"));
@@ -320,17 +696,30 @@ pub(crate) fn settle_edit_beside(
     edit: SentEdit,
 ) -> Receiver<SyncedFiles> {
     let context = context.clone();
+    // Read before the answer goes out: somebody may write them after it.
+    let left = stores_left_by(Path::new(&context.root), &edit);
     settle_beside(files, move |files| {
         let _selection = bound_context::select_for_thread(&context);
         let Settled {
             files: settled,
             order,
             untold,
-        } = settled_by_edit(&files, Path::new(&context.root), Some(&edit), None)?;
+            ..
+        } = settled_by_edit(&files, Path::new(&context.root), (Some(&edit), None), left)?;
         studio_order::keep_new_order(&files.path, order)?;
         let after = files.advance(&[], &[], std::iter::empty(), settled)?;
         Ok((!untold).then_some(after))
     })
+}
+
+/// The stores the command of `edit` changed, as they are.
+fn stores_left_by(root: &Path, edit: &SentEdit) -> BTreeMap<PathBuf, Vec<u8>> {
+    let entry = SyncHistory::of_id(root, &edit.entry);
+    let changed = entry.iter().flat_map(SyncHistory::changed);
+    changed
+        .filter(|(path, _)| is_store_path(path))
+        .filter_map(|(path, _)| Some((path.clone(), fs::read(root.join(path)).ok()?)))
+        .collect()
 }
 
 /// Has `settle` keep what `files`, the last sync, does not know yet. The
@@ -370,14 +759,15 @@ pub(super) fn stamps<P: AsRef<Path>>(
 }
 
 /// What both sides hold once Studio took `edit`, or of it what a `push` sent.
-/// Work in the same files that no command sent stays the files' own.
+/// Work in the same files that no command sent stays the files' own. The
+/// stores are as `left` has them, or as they are.
 pub(crate) fn settled_by_edit(
     files: &SyncedFiles,
     root: &Path,
-    edit: Option<&SentEdit>,
-    push: Option<SentPush<'_>>,
+    (edit, sent_push): (Option<&SentEdit>, Option<SentPush<'_>>),
+    mut left: BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<Settled> {
-    let push = push.as_ref();
+    let push = sent_push.as_ref();
     let entry = edit
         .filter(|edit| push.is_none() || !edit.lacking)
         .map(|edit| SyncHistory::of_id(root, &edit.entry))
@@ -394,11 +784,27 @@ pub(crate) fn settled_by_edit(
         }
     }
     let (mut versions, mut untold) = (Vec::new(), false);
+    let mut before = BTreeMap::new();
+    let mut before_parts = |path: &PathBuf, held: &Arc<Store>, synced: Option<[&Arc<Store>; 2]>| {
+        if let Some(push) = push.filter(|_| edit.is_none()) {
+            let parts = BeforeParts::of(path, (held, synced), push.parts()?)?;
+            before.insert(path.clone(), parts);
+        }
+        anyhow::Ok(())
+    };
     let reading = crate::app::profile::span("store versions read");
     for (path, sides) in stores {
-        match versions_of(files, root, path, sides)? {
+        let now = match left.remove(path) {
+            None => read_file_if_present(&root.join(path))?,
+            now => now,
+        };
+        match versions_of(files, root, path, (sides, now))? {
             Taken::Changed(store) => versions.push((path, store)),
-            taken => untold |= matches!(taken, Taken::Untold),
+            Taken::Nothing(held) => before_parts(path, &held, Some([&held, &held]))?,
+            Taken::Untold(held) => {
+                untold = true;
+                held.map_or(Ok(()), |held| before_parts(path, &held, None))?;
+            }
         }
     }
     drop(reading);
@@ -441,18 +847,24 @@ pub(crate) fn settled_by_edit(
         .map(|path| (path.clone(), files.hashes.get(path).cloned()))
         .collect::<SettledFiles>();
     let (mut moving, mut order) = (MovedScripts::new(), Vec::new());
+    let mut moved = BTreeMap::new();
     for (path, mut store) in versions {
         let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
         let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone();
         let both = settled_store(path, store, (push, &taken_in))?;
+        if let (Some(held), Some(base), Some(both)) = (&left_by_command[path], &base, &both) {
+            before_parts(path, held, Some([both, base]))?;
+        }
         if let (Some(base), Some(both)) = (&base, &both)
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let apart = studio_order::new_order((&files.path, path), sides.map(|rows| &**rows))?;
+            let rows = sides.map(|rows| &**rows);
+            let apart = studio_order::new_order((&files.path, path), rows, edit.is_some())?;
             order.push((path.clone(), apart));
+            moved.insert(root.join(path), sides.map(Arc::clone));
         }
         let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
@@ -484,11 +896,217 @@ pub(crate) fn settled_by_edit(
         }
     }
     settle_scripts(files, root, (moving, &sent), &mut settled)?;
+    let parts = sent_push.and_then(|push| push.parts.into_inner());
+    // The command's next push finds what those held before the command.
+    let later = edit.map_or(&[][..], |edit| &edit.later);
+    let left = |path: &Path| !later.iter().any(|later| later == path);
+    refer_to_moved((files, root), moved, left, &mut settled)?;
     Ok(Settled {
         files: settled,
         order,
         untold,
+        parts: parts.unwrap_or_default(),
+        before,
     })
+}
+
+/// Adds to `settled` what a push did to the stores it was given no part of:
+/// those it `written` itself, and those of the scripts it `sent` that `files`,
+/// the last sync, lacks. Gives those of them that held work of the files
+/// besides, as they were before and are now, for `settle_beside_work`; or
+/// `None` where that is lost.
+pub(super) fn settle_written(
+    (files, root): (&SyncedFiles, &Path),
+    sent: &BTreeMap<PathBuf, PublishEntryState>,
+    (written, replaced): (&[StoreWrite], &ReplacedFiles),
+    settled: &mut SettledFiles,
+) -> Result<Option<StoreSides>> {
+    let mut stores = files.wrote(root, written, settled);
+    let is_new = |path: &&PathBuf| is_source_path(path) && !files.hashes.contains_key(*path);
+    let mut new = sent.keys().filter(is_new).peekable();
+    if new.peek().is_some() {
+        let folders = script_folders(root, files.hashes.keys());
+        let store = |script: &PathBuf| folders.iter().find(|(_, at)| script.starts_with(at));
+        let stores_of_new = new.filter_map(store).map(|(store, _)| (*store).clone());
+        stores.extend(stores_of_new.filter(|store| {
+            let at = root.join(store);
+            !written.iter().any(|write| write.path == at)
+        }));
+    }
+    let mut sides = StoreSides::new();
+    for path in stores {
+        let at = root.join(&path);
+        let Some(now) = read_file_if_present(&at)? else {
+            return Ok(None);
+        };
+        let digest = Some(sha256_hex(&now));
+        let mut writes = written.iter().filter(|write| write.path == at);
+        let was = match writes.next() {
+            None if files.hashes.get(&path) == digest.as_ref() => continue,
+            None => now.clone(),
+            Some(first) => {
+                let [before, after] = [first, writes.next_back().unwrap_or(first)];
+                let was = replaced.get(&at).cloned().flatten().unwrap_or_default();
+                if before.digests()[0] != Some(sha256_hex(&was)) || after.digests()[1] != digest {
+                    return Ok(None);
+                }
+                was
+            }
+        };
+        sides.insert(path, store_sides([&was[..], &now]));
+    }
+    Ok(Some(sides))
+}
+
+/// Adds to `settled` the stores of `sides` without the work of the files that
+/// the push of `parts` did not send.
+pub(super) fn settle_beside_work(
+    files: &SyncedFiles,
+    sides: StoreSides,
+    parts: &SentParts,
+    settled: &mut SettledFiles,
+) -> Result<()> {
+    for (path, [was, now]) in sides {
+        let held = settled.get(&path).cloned().flatten();
+        let base = match held {
+            Some(digest) => files.kept_as(&path, &digest),
+            None => files.kept(&path),
+        };
+        let Some(base) = base.map(Store::of) else {
+            continue;
+        };
+        let base = with_change(&base, [&was, &now], (None, &AHashSet::new()))?;
+        let sent = sent_rows(parts, &path, &now)?;
+        let both = with_change(&base, [&now, &now], (Some(&sent), &AHashSet::new()))?;
+        settled.insert(path.clone(), Some(files.keep(&path, &both.bytes, None)?));
+    }
+    Ok(())
+}
+
+/// Has the stores of the last sync that a push `left`, and that are not
+/// `settled`, name each instance of the stores that `moved` some by its place
+/// in the second version, as Studio does by itself. Where the files are as that
+/// sync has them they do not name it so either.
+pub(super) fn refer_to_moved(
+    (files, root): (&SyncedFiles, &Path),
+    moved: BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>,
+    left: impl Fn(&Path) -> bool,
+    settled: &mut SettledFiles,
+) -> Result<()> {
+    let Some((beside, _)) = moved.first_key_value() else {
+        return Ok(());
+    };
+    let placed = PlacedStores::beside(beside);
+    let services = (moved.keys())
+        .filter_map(|file| storage::store_service_name(file))
+        .collect::<HashSet<_>>();
+    let any = (services.iter()).map(|service| vec![service.clone()]);
+    let any = any.collect::<Vec<_>>();
+    let key = |file: &Path| storage::store_key(file).context("A store has no service name");
+    let (mut documents, mut stores) = (BTreeMap::new(), BTreeMap::new());
+    for (path, digest) in files.hashes.iter() {
+        if !is_store_path(path) || settled.contains_key(path) || !left(path) {
+            continue;
+        }
+        let file = root.join(path);
+        if read_file_if_present(&file)?.is_some_and(|now| sha256_hex(&now) == *digest) {
+            continue;
+        }
+        let held = files.kept(path);
+        let Some(store) = held.filter(|store| holds_any_string_set(store, &any)) else {
+            continue;
+        };
+        let (mut document, mut stored) = decode_for_property_edit(&store)?;
+        materialize_referrers(&mut document, &mut stored, &services)?;
+        documents.insert(key(&file)?, document);
+        stores.insert(key(&file)?, (path, stored));
+    }
+    if stores.is_empty() {
+        return Ok(());
+    }
+    let mut edited = BTreeMap::new();
+    for (file, [was, now]) in moved {
+        edited.insert(key(&file)?, was);
+        documents.insert(key(&file)?, Arc::unwrap_or_clone(now));
+    }
+    let edited = edited.iter().map(|(key, store)| (key.clone(), &**store));
+    for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
+        if let Some((path, stored)) = stores.get(&key) {
+            let store = stored.encode(&documents[&key])?;
+            settled.insert((*path).clone(), Some(files.keep(path, &store, None)?));
+        }
+    }
+    Ok(())
+}
+
+/// A store that a push sent parts of, as the files have it without those.
+pub(super) struct BeforeParts {
+    held: Arc<Store>,
+    store: Arc<Store>,
+    /// As the last sync has it.
+    last: Option<Arc<Store>>,
+    /// The new instances that stay as they hold one that nobody sent.
+    lacked: BTreeSet<String>,
+}
+
+impl BeforeParts {
+    /// Of the store `held` at `path`, which both sides hold as the first of
+    /// `synced` with the `parts` and held as the second before. Studio had none
+    /// of those where no sync has the store.
+    fn of(
+        path: &Path,
+        (held, synced): (&Arc<Store>, Option<[&Arc<Store>; 2]>),
+        parts: &SentParts,
+    ) -> Result<Self> {
+        let [is, was] = match synced {
+            Some(synced) => synced.map(Arc::clone),
+            None => {
+                let sent = sent_rows(parts, path, held)?;
+                let sent = sent.keys().map(|id| (*id).clone()).collect();
+                [Arc::clone(held), Arc::clone(held).without(&sent)?]
+            }
+        };
+        let [rows, was_rows, is_rows] = [held.rows()?, was.rows()?, is.rows()?];
+        let new = gone_between(is_rows, was_rows);
+        let (mut unsent, mut lacked) = (AHashSet::new(), BTreeSet::new());
+        let own = rows.at.keys().filter(|id| !is_rows.at.contains_key(*id));
+        for id in own.filter(|_| !new.is_empty()) {
+            unsent.insert(id.clone());
+            for above in std::iter::successors(rows.parent(id), |above| rows.parent(above)) {
+                if new.contains(above) && unsent.insert(above.clone()) {
+                    lacked.insert(above.clone());
+                }
+            }
+        }
+        Ok(Self {
+            held: Arc::clone(held),
+            store: with_change(held, [&is, &was], (None, &unsent))?,
+            last: synced.map(|_| was),
+            lacked,
+        })
+    }
+
+    pub(super) fn is_synced(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// The store, what of it Studio had otherwise by what the push `found`, and
+    /// where. The store itself says that where the push changed Studio alone.
+    pub(super) fn with_own(
+        self,
+        found: &FoundValues,
+    ) -> Result<(Vec<u8>, OwnOfStore, Vec<String>)> {
+        let last = self.last.as_ref();
+        let last = last.filter(|last| last.bytes != self.store.bytes);
+        let mut own = own_values_found(last, &self.store, found)?;
+        let places = places_of(&self.store, &own)?;
+        if self.held.bytes == self.store.bytes && !own.values.is_empty() {
+            let store = with_values(&self.store.bytes, &own.values)?;
+            return Ok((store, OwnOfStore::default(), places));
+        }
+        own.lacked = self.lacked;
+        Ok((self.store.bytes.clone(), own, places))
+    }
 }
 
 /// The stores among `paths` with the folder of the scripts of each, the
@@ -571,16 +1189,17 @@ fn settle_scripts(
     Ok(())
 }
 
-/// The versions of the store at `path`, which the command changed from the
-/// first of `sides` to the second, or sent as it stands.
+/// The versions of the store at `path`, which holds `now` and which the
+/// command changed from the first of `sides` to the second, or sent as it
+/// stands.
 fn versions_of(
     files: &SyncedFiles,
     root: &Path,
     path: &Path,
-    sides: Option<&Sides>,
+    (sides, now): (Option<&Sides>, Option<Vec<u8>>),
 ) -> Result<Taken> {
     let base = files.kept(path);
-    let Some(now) = read_file_if_present(&root.join(path))? else {
+    let Some(now) = now else {
         return Ok(Taken::Changed(Versions {
             base: base.map(Store::of),
             before: None,
@@ -596,7 +1215,7 @@ fn versions_of(
     };
     let Some(base) = base else {
         if before.is_some() || files.hashes.contains_key(path) {
-            return Ok(Taken::Untold);
+            return Ok(Taken::Untold(Some(Store::of(now))));
         }
         return Ok(Taken::Changed(Versions {
             base: None,
@@ -608,7 +1227,7 @@ fn versions_of(
     };
     let base_held = held(&base).0;
     if base_held == *after {
-        return Ok(Taken::Nothing);
+        return Ok(Taken::Nothing(Store::of(base)));
     }
     let worked_on = before != Some(&base_held);
     let on_disk = *after == now_held && !worked_on;
@@ -627,7 +1246,7 @@ fn versions_of(
     let beside = |store| Store::beside(store, std::slice::from_ref(&base));
     Ok(after
         .filter(|_| before != Some(None) && (before.is_some() || !worked_on))
-        .map_or(Taken::Untold, |after| {
+        .map_or(Taken::Untold(None), |after| {
             Taken::Changed(Versions {
                 before: before.flatten().map(beside),
                 after: Some(beside(after)),
@@ -758,9 +1377,59 @@ pub(super) fn store_sides([was, now]: [&[u8]; 2]) -> [Arc<Store>; 2] {
 /// `now` of that, in the order Studio has then.
 pub(super) fn studio_store_after(held: &[u8], sides: [&[u8]; 2]) -> Result<Vec<u8>> {
     let [was, now] = &store_sides(sides);
-    let before = Store::beside(held.to_vec(), std::slice::from_ref(was));
-    let after = with_change(&before, [was, now], (None, &AHashSet::new()))?;
-    let ordered = studio_order::stood_behind([held, &after.bytes])?;
+    let held = Store::beside(held.to_vec(), std::slice::from_ref(was));
+    store_after(&held, [was, now], &AHashSet::new())
+}
+
+/// What both sides hold of a store once Studio took of its change from `last` to
+/// `now` what `args` ask for: the values they name, or all but the instances
+/// that went. `None` where that is all of it.
+pub(super) fn part_of_change(
+    [last, now]: [&SnapshotEntry; 2],
+    args: &PushEditorChangesArgs,
+) -> Result<Option<Vec<u8>>> {
+    let (SnapshotEntry::File(held), SnapshotEntry::File(edited)) = (last, now) else {
+        bail!("a store is a file");
+    };
+    let named = EditorPropertyFilter::from_args(args)?.property_names;
+    if named.is_empty() {
+        let sides = store_sides([held, edited]);
+        let gone = gone_between(sides[0].rows()?, sides[1].rows()?);
+        return (!gone.is_empty())
+            .then(|| store_after(&sides[0], sides.each_ref(), &gone))
+            .transpose();
+    }
+    let database = rbx_reflection_database::get()?;
+    let [was, is] = instances_apart(Some(last), now)?;
+    let was = was.iter().map(|(row, _)| (row.settings_id.as_str(), row));
+    let was = was.collect::<HashMap<_, _>>();
+    let mut values = BTreeMap::new();
+    for (row, _) in &is {
+        let Some(was) = was.get(row.settings_id.as_str()) else {
+            continue;
+        };
+        for name in row.properties.keys().chain(was.properties.keys()) {
+            let logical = rbx_logical_property_name(database, &row.class_name, name);
+            let is_named = |name: &str| named.contains(&name.to_ascii_lowercase());
+            if is_named(name) || logical.is_some_and(is_named) {
+                let value = row.properties.get(name).cloned();
+                values.insert((row.settings_id.clone(), name.clone()), value);
+            }
+        }
+    }
+    let part = with_values(held, &values)?;
+    let rest = instances_apart(Some(&SnapshotEntry::File(part.clone())), now)?;
+    Ok(rest.iter().any(|rows| !rows.is_empty()).then_some(part))
+}
+
+/// `studio_store_after` without the instances `unsent`.
+fn store_after(
+    held: &Arc<Store>,
+    sides: [&Arc<Store>; 2],
+    unsent: &AHashSet<String>,
+) -> Result<Vec<u8>> {
+    let after = with_change(held, sides, (None, unsent))?;
+    let ordered = studio_order::stood_behind([&held.bytes, &after.bytes])?;
     Ok(ordered.unwrap_or_else(|| after.bytes.clone()))
 }
 
@@ -904,7 +1573,8 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(SettingsBytecode::held_structure(&self.bytes)?)
+                    let (document, at) = SettingsBytecode::held_rows(&self.bytes)?;
+                    Rows { document, at }
                 }
             };
             _ = self.rows.set(rows);
@@ -1014,12 +1684,8 @@ struct Rows {
 
 impl Rows {
     fn of(document: Arc<SettingsBytecode>) -> Self {
-        let rows = document.instances.iter().enumerate();
-        let at = rows.map(|(row, instance)| (instance.settings_id.clone(), row));
-        Self {
-            at: Arc::new(at.collect()),
-            document,
-        }
+        let at = Arc::new(document.rows_of_ids());
+        Self { document, at }
     }
 
     fn document_mut(&mut self) -> &mut SettingsBytecode {
@@ -1118,7 +1784,7 @@ pub(super) fn moves_among_siblings(
     let moved = |id| then.at.contains_key(id) && then.parent(id) != stands.parent(id);
     Ok(!same_structure_frame(&was.bytes, &now.bytes)
         && ((ids.iter()).any(|id| stands.at.contains_key(id) && moved(id))
-            || studio_order::moved_apart(&stands.document, &then.document).is_some()))
+            || studio_order::disorder(&stands.document, &then.document).is_some()))
 }
 
 /// The values that two versions of an instance do not share, an attribute with `@`
@@ -1469,7 +2135,9 @@ fn settled_store(
     let read = |store: &Store| store.rows().map(drop);
     let (known, files) = rayon::join(|| read(&base).and_then(|()| read(&before)), || read(&after));
     known.and(files)?;
-    let sent = push.map(|push| push.rows(path, &after)).transpose()?;
+    let sent = push
+        .map(|push| sent_rows(push.parts()?, path, &after))
+        .transpose()?;
     let mut unsent = gone_between(before.rows()?, base.rows()?);
     unsent.extend(taken_in.iter().cloned());
     unsent.retain(|id| !sent.as_ref().is_some_and(|sent| sent.contains_key(id)));
@@ -1489,6 +2157,10 @@ fn with_change(
     [before, after]: [&Arc<Store>; 2],
     (sent, unsent): (Option<&SentRows<'_>>, &AHashSet<String>),
 ) -> Result<Arc<Store>> {
+    let is_all = sent.is_none() && unsent.is_empty() && base.bytes == before.bytes;
+    if is_all && same_structure_frame(&base.bytes, &after.bytes) {
+        return Ok(Arc::clone(after));
+    }
     let [then, now] = [before.rows()?, after.rows()?];
     let (mut lost, mut whole) = fallen(base.rows()?, [then, now]);
     whole &= lost.is_disjoint(unsent);
@@ -1498,8 +2170,8 @@ fn with_change(
         true => Arc::clone(base).without(&lost),
         false => Ok(Arc::clone(base)),
     };
-    let (base, ids) = rayon::join(cut, || edited_between([before, after]));
-    let (base, mut ids) = (base?, ids?);
+    let (cut, ids) = rayon::join(cut, || edited_between([before, after]));
+    let mut ids = ids?;
     let sent_row = |id: &String| sent.and_then(|sent| sent.get(id));
     ids.extend(
         sent.iter()
@@ -1508,6 +2180,17 @@ fn with_change(
     );
     let (was, mut is) = (before.values_of(&ids)?, after.values_of(&ids)?);
     let held = &base.rows()?.at;
+    // The command's next push takes that back, so `base` says it until then.
+    let names_lost = |instance: &SettingsBytecodeInstance| {
+        let mut found = false;
+        for value in instance.properties.values() {
+            for_each_reference(value, &mut |reference| {
+                let target = reference.get("settingsId").and_then(Value::as_str);
+                found |= target.is_some_and(|id| lost.contains(id));
+            });
+        }
+        found
+    };
     is.retain(|id, instance| {
         // What `base` lacks is no change for a value that one side alone gives.
         let stands = then.place(id) == now.place(id)
@@ -1515,8 +2198,15 @@ fn with_change(
                 true => gives_the_same(was, instance),
                 false => instance_values_equal(None, was, instance),
             });
-        (!stands || sent_row(id).is_some()) && !lost.contains(id) && !unsent.contains(id)
+        (!stands || sent_row(id).is_some() || names_lost(instance))
+            && !lost.contains(id)
+            && !unsent.contains(id)
     });
+    whole &= !is.values().any(names_lost);
+    let base = match whole {
+        true => cut?,
+        false => Arc::clone(base),
+    };
     if whole {
         lost.clear();
     }
@@ -1618,17 +2308,23 @@ pub(crate) struct PulledEdits {
 }
 
 /// Merges what the `project` files and Studio changed since the last sync
-/// under `scope`. `None` where neither side can be kept without the other.
+/// under `scope`. `apart` has the stores of either whose same-named siblings
+/// Studio may have in another order. `None` where neither side can be kept
+/// without the other.
 pub(crate) fn pulled_edits(
     last_sync: &SyncedFiles,
     scope: &ScopeSet,
     (mut project, studio): (ProjectSnapshot, &ProjectSnapshot),
+    apart: [&ProjectSnapshot; 2],
     lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
-    let mut differences = (project.entries.keys().chain(studio.entries.keys()))
-        .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let unlike = |project: &ProjectSnapshot| {
+        (project.entries.keys().chain(studio.entries.keys()))
+            .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
+            .cloned()
+            .collect::<HashSet<_>>()
+    };
+    let mut differences = unlike(&project);
     let within = |path: &Path| scope.contains(path);
     let sides = (&project, studio);
     let none = &LeftAlone::default();
@@ -1639,6 +2335,13 @@ pub(crate) fn pulled_edits(
         differences.insert(path.clone());
         project.entries.insert(path.clone(), held.clone());
     }
+    let [files, there] = apart;
+    if !there.entries.is_empty() {
+        for side in [&mut project, &mut baseline] {
+            super::studio_order::stand_as_studio(side, files, there)?;
+        }
+        differences.extend(unlike(&project));
+    }
     let sides = SnapshotSides {
         baseline: Some(&baseline),
         editor: &project,
@@ -1646,17 +2349,15 @@ pub(crate) fn pulled_edits(
         paired: None,
         aligned: None,
     };
-    let merge = |preference: ConflictPreference| {
-        merge_snapshot_sides(&sides, preference.into(), Some(&differences))
-    };
-    let (mut files, conflicts, mut changes) = merge(ConflictPreference::None)?;
-    if !conflicts.is_empty() {
-        let open;
-        (files, open, changes) = merge(ConflictPreference::Editor)?;
-        if !open.is_empty() {
-            return Ok(None);
-        }
+    let (mut files, open, changes) = merge_snapshot_sides(
+        &sides,
+        ConflictPreference::Editor.into(),
+        Some(&differences),
+    )?;
+    if !open.is_empty() {
+        return Ok(None);
     }
+    let conflicts = changes.settled;
     let kept = (project.entries.iter()).filter(|(path, _)| !changes.editor.contains(*path));
     let kept = kept.map(|(path, entry)| (path.clone(), entry.clone()));
     files.entries.extend(kept);
@@ -1664,8 +2365,19 @@ pub(crate) fn pulled_edits(
         .filter(|conflict| conflict.kind == ConflictKind::Removal)
         .filter_map(|conflict| Some(conflict.instance.as_ref()?.id.clone()))
         .collect::<HashSet<_>>();
-    let conflicts = (conflicts.into_iter())
-        .map(|conflict| PathBuf::from(conflict.path))
+    // A script Studio removed stays for its conflict alone, wherever it is now.
+    let kept_script = |conflict: &Conflict| {
+        let paths = changes.editor_script_paths.get(Path::new(&conflict.path))?;
+        let script = paths.get(&conflict.instance.as_ref()?.id)?;
+        [Some(script.clone()), other_file_form(script)]
+            .into_iter()
+            .flatten()
+            .find(|path| project.entries.contains_key(path))
+            .filter(|_| conflict.kind == ConflictKind::Removal)
+    };
+    let conflicts = (conflicts.iter())
+        .flat_map(|conflict| [Some(PathBuf::from(&conflict.path)), kept_script(conflict)])
+        .flatten()
         .collect::<BTreeSet<_>>();
     let settled = if conflicts.is_empty() {
         SettledFiles::new()

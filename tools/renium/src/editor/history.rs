@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::app::context;
-use crate::app::output::{log_global, print_json_output, print_json_result};
+use crate::app::output::{print_json_output, print_json_result};
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{SentEdit, history as sync_history, is_source_path};
 use crate::automation::tools::script_there_or_removed;
@@ -22,8 +22,10 @@ use crate::bytecode::{
 use crate::cli::{EditorRevertArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::editor::document::document_instance_index_by_settings_id;
 use crate::editor::paths::build_editor_source_paths_by_index;
-use crate::editor::sync::push_editor_changes_result;
-use crate::editor::types::{EditorChangeSet, EditorHistoryEntry, EditorRevertManifest};
+use crate::editor::sync::{live_source_texts, push_editor_changes_result};
+use crate::editor::types::{
+    EditorChangeSet, EditorHistoryEntry, EditorInstancePath, EditorRevertManifest,
+};
 use crate::project::config;
 use crate::project::experience::project_path;
 use crate::project::layout::apply_configured_project_layout;
@@ -45,8 +47,8 @@ use crate::studio::bridge::BridgeServer;
 use crate::system::files::{
     absolutize_under, case_folded_path_key, create_unique_directory,
     ensure_existing_ancestor_inside, path_key, pretty_json_text, read_json_file,
-    resolve_project_root_if_present, sanitize_ascii_identifier, service_settings_path,
-    validate_filesystem_instance_name,
+    resolve_project_root_if_present, retry_denied, sanitize_ascii_identifier,
+    service_settings_path, validate_filesystem_instance_name,
 };
 
 /// The newest items of small pushes the history keeps.
@@ -81,7 +83,7 @@ impl EditorHistoryTransaction {
         for entry in entries {
             let source = entry.path();
             let destination = self.history_root.join(entry.file_name());
-            if let Err(error) = fs::rename(&source, &destination) {
+            if let Err(error) = retry_denied(|| fs::rename(&source, &destination)) {
                 let rollback = self.rollback_published();
                 if let Err(rollback_error) = rollback {
                     self.active = false;
@@ -105,7 +107,7 @@ impl EditorHistoryTransaction {
     fn rollback_published(&mut self) -> Result<()> {
         for (source, destination) in self.published.iter().rev() {
             if destination.exists() {
-                fs::rename(destination, source).with_context(|| {
+                retry_denied(|| fs::rename(destination, source)).with_context(|| {
                     format!(
                         "Failed to restore pending editor history from {}",
                         destination.display()
@@ -141,83 +143,27 @@ impl Drop for EditorHistoryTransaction {
     }
 }
 
-#[derive(Deserialize)]
-struct EditorHistorySourceBatch {
-    rows: Vec<EditorHistorySourceRow>,
-}
-
-#[derive(Deserialize)]
-struct EditorHistorySourceRow {
-    index: usize,
-    source: Option<String>,
-    error: Option<String>,
-}
-
+/// The text Studio holds of the script of each entry, by the entry's index.
 fn fetch_editor_history_sources(
     bridge: &BridgeServer,
     entries: &[EditorHistoryEntry],
-) -> (HashMap<usize, String>, HashMap<usize, String>) {
-    let mut indexes_by_service = BTreeMap::<&str, Vec<usize>>::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if entry.source_key.is_some() {
-            indexes_by_service
-                .entry(&entry.service)
-                .or_default()
-                .push(index);
-        }
-    }
-
-    let mut sources = HashMap::new();
-    let mut errors = HashMap::new();
-    for (service, indexes) in indexes_by_service {
-        for batch in indexes.chunks(64) {
-            let selectors = batch
-                .iter()
-                .map(|index| {
-                    let entry = &entries[*index];
-                    json!({
-                        "index": index,
-                        "pathSegments": &entry.path_segments,
-                        "pathOrdinals": &entry.path_ordinals,
-                    })
-                })
-                .collect::<Vec<_>>();
-            for index in batch {
-                errors.insert(
-                    *index,
-                    "Studio did not return the script Source".to_string(),
-                );
-            }
-            let response = bridge
-                .call(
-                    "getLiveSourceBatch",
-                    json!({ "service": service, "selectors": selectors }),
-                )
-                .and_then(|value| {
-                    serde_json::from_value::<EditorHistorySourceBatch>(value)
-                        .context("Studio returned an invalid live source batch")
-                });
-            match response {
-                Ok(response) => {
-                    for row in response.rows {
-                        if let Some(source) = row.source {
-                            sources.insert(row.index, source);
-                            errors.remove(&row.index);
-                        } else if let Some(error) = row.error {
-                            errors.insert(row.index, error);
-                        }
-                    }
-                }
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    for index in batch {
-                        errors.insert(*index, message.clone());
-                    }
-                }
-            }
-        }
-    }
-    (sources, errors)
+) -> Result<HashMap<usize, String>> {
+    let scripts = (entries.iter().enumerate()).filter(|(_, entry)| entry.source_key.is_some());
+    let (indexes, scripts) = scripts
+        .map(|(index, entry)| {
+            let path = EditorInstancePath {
+                path_segments: entry.path_segments.clone(),
+                path_ordinals: entry.path_ordinals.clone(),
+                settings_id: None,
+            };
+            (index, (entry.service.clone(), path))
+        })
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let texts = live_source_texts(bridge, scripts)?;
+    let texts = indexes.into_iter().zip(texts);
+    Ok(texts
+        .filter_map(|(index, text)| Some((index, text?)))
+        .collect())
 }
 
 pub(crate) fn save_editor_history_entries(
@@ -229,14 +175,8 @@ pub(crate) fn save_editor_history_entries(
         return Ok(None);
     }
     let project_root = resolve_project_root_if_present(project_root_arg)?;
-    let (source_before_by_index, source_errors_by_index) =
-        fetch_editor_history_sources(bridge, &changes.history_entries);
-    write_editor_history_entries(
-        &project_root,
-        &changes.history_entries,
-        &source_before_by_index,
-        &source_errors_by_index,
-    )
+    let sources = fetch_editor_history_sources(bridge, &changes.history_entries)?;
+    write_editor_history_entries(&project_root, &changes.history_entries, &sources)
 }
 
 type HistoryFiles<'a> = Vec<(PathBuf, Cow<'a, [u8]>)>;
@@ -258,7 +198,6 @@ pub(crate) fn write_editor_history_entries(
     project_root: &Path,
     entries: &[EditorHistoryEntry],
     source_before_by_index: &HashMap<usize, String>,
-    source_errors_by_index: &HashMap<usize, String>,
 ) -> Result<Option<EditorHistoryTransaction>> {
     let _span = crate::app::profile::span("editor history entries written");
     // The entries of a push share its stamp and order by their sequence.
@@ -294,19 +233,6 @@ pub(crate) fn write_editor_history_entries(
                 != Some(before)
         });
         if entry.settings_before.is_none() && !source_changed {
-            if let Some(error) = source_errors_by_index
-                .get(&sequence)
-                .filter(|error| error.as_str() != "Script was not found")
-            {
-                log_global(
-                    5,
-                    format_args!(
-                        "[renium] editor history skipped Source for {}: {}",
-                        entry.path_segments.join("."),
-                        error
-                    ),
-                );
-            }
             continue;
         }
 
@@ -1329,10 +1255,19 @@ fn apply_reverted_paths(
     };
     let mut push = PushEditorChangesArgs::new(project, args.bridge);
     let edit = SentEdit::of(first, &[]).context(RETRY)?;
+    let lost = edit.lost_own_values(&push.project.project_root);
     push.sent_edit = Some(edit.merging());
     push.slow_import = args.slow_import;
     push.yes = true;
-    push_editor_changes_result(push).context(RETRY).map(Some)
+    let mut studio = push_editor_changes_result(push).context(RETRY)?;
+    if let Some(answer) = studio.as_object_mut().filter(|_| !lost.is_empty()) {
+        let names = Vec::from_iter(lost).join(", ");
+        let note = format!(
+            "Nothing tells whether Studio held other values than the files before the command under {names}; it has those of the files now."
+        );
+        crate::automation::reconcile::add_note(answer, note);
+    }
+    Ok(Some(studio))
 }
 
 const RETRY: &str =
@@ -1358,6 +1293,27 @@ mod tests {
     use super::*;
     use crate::settings::bytecode::SettingsBytecodeInstance;
     use crate::system::files::{create_unique_directory, service_settings_path};
+
+    #[test]
+    fn the_history_of_a_push_waits_for_a_program_that_reads_it() {
+        let root = crate::tests::support::temp_dir("history-held");
+        fs::create_dir_all(root.join(".renium")).unwrap();
+        let mut history = EditorHistoryTransaction::create(&root).unwrap();
+        let entry = history.stage_root.join("entry");
+        fs::create_dir(&entry).unwrap();
+        fs::write(entry.join("entry.json"), "{}").unwrap();
+        let held = fs::File::open(entry.join("entry.json")).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let published = history.publish();
+        reader.join().unwrap();
+        history.commit();
+        let kept = root.join(".renium/editor-history/entry/entry.json");
+        assert!(published.is_ok() && kept.is_file(), "{published:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_revert_studio_did_not_take_fails_with_what_the_push_answered() {
@@ -1805,10 +1761,9 @@ mod tests {
                 settings_before: Some(Arc::clone(&encoded[at * 3 / 40])),
             })
             .collect::<Vec<_>>();
-        let transaction =
-            write_editor_history_entries(&root, &entries, &HashMap::new(), &HashMap::new())
-                .unwrap()
-                .unwrap();
+        let transaction = write_editor_history_entries(&root, &entries, &HashMap::new())
+            .unwrap()
+            .unwrap();
         let mut dirs = (fs::read_dir(&transaction.stage_root).unwrap())
             .map(|entry| entry.unwrap().path())
             .collect::<Vec<_>>();

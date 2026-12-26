@@ -14,9 +14,9 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
-local contentTypes = { None = "None", Uri = "Uri", Object = "Object" }
+local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
-	return { __type = "Content", SourceType = if uri == "" then "None" else "Uri", Uri = uri }
+	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }
 end
 
 local failDisconnect = false
@@ -136,10 +136,12 @@ local services = {
 	CollectionService = { GetTags = function() return {} end, GetAllTags = function() return {} end,
 		GetTagged = function() return {} end, GetInstanceAddedSignal = function() return signal() end,
 		GetInstanceRemovedSignal = function() return signal() end,
+		HasTag = function(self, target, tag) return table.find(self:GetTags(target), tag) ~= nil end,
 		TagAdded = signal(), TagRemoved = signal() },
 	CoreGui = instance("CoreGui", "CoreGui", testGame),
 	HttpService = { GenerateGUID = function() nextRelay += 1 return `owned-relay-test-{nextRelay}` end },
 	RunService = { Heartbeat = signal() },
+	ScriptContext = { limits = {}, SetTimeout = function(self, seconds) table.insert(self.limits, seconds) end },
 }
 function testGame:GetService(name) return assert(services[name], name) end
 local codec = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeValueCodec.module.luau"), { environment = { game = testGame } })()
@@ -151,6 +153,8 @@ local dependencies = { BridgeScriptDocuments = { readSource = function(instance)
 		findCanonicalPropertyDescriptor = function(_, property)
 			return { dataType = "UDim", serialization = if property == "AbsoluteSize" then "DoesNotSerialize" else nil }
 		end } }
+dependencies.BridgeFollowers = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeFollowers.module.luau"),
+	{ environment = { game = testGame, workspace = workspace, script = { Parent = dependencies }, require = function(module) return module end } })()
 local deferred = nil
 local capturedDelays = nil
 local function flushDeferred()
@@ -161,6 +165,11 @@ local function flushDeferred()
 	end
 end
 local createdRelays = {}
+-- The native handshake, then the request that starts tracking on it.
+function createdRelays.arm(observer, relay, watched, guardId, lazy)
+	relay.Changed:Fire(relay)
+	observer.getState({ services = watched, trackingGuardId = guardId, lazyTracking = lazy })
+end
 local trackerSource = fs.readFile("tools/plugin_ws_bridge/BridgeStudioChanges.module.luau"):gsub("\r\n", "\n")
 trackerSource = trackerSource:gsub("\n\treturn api\nend", "\n\tapi.reviewState = state\n\tapi.reviewRetiring = retiringJournals\n\treturn api\nend")
 local trackerEnvironment = {
@@ -169,6 +178,7 @@ local trackerEnvironment = {
 			else if type(value) == "table" and value.ClassName then "Instance" else typeof(value) end,
 		Enum = { ContentSourceType = contentTypes, ScreenInsets = roblox.Enum.ScreenInsets },
 		script = { Parent = dependencies }, require = function(module) return module end,
+		settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
 		Instance = { new = function(class)
 			if class == "ObjectValue" or class == "BoolValue" then
 				local relay = instance(class, "Notify")
@@ -192,6 +202,7 @@ local trackerConfig = {
 	bridgeRole = "edit", bridgeRuntimeId = "test", LUA_SOURCE_CLASS = {},
 	loadPendingStudioChanges = function() end, savePendingStudioChanges = function() end,
 	shouldIgnoreInstance = function() return false end, invalidateRuntimeExportCache = function() end,
+	collisionGroups = { haveChanged = function() return false end },
 }
 for _, finish in { "finishChangeJournal", "expireChangeJournal" } do
 	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
@@ -347,7 +358,7 @@ for _, test in { { beam, "Texture", "TextureContent" }, { mesh, "MeshId", "MeshC
 	assert(#journal == 1 and journal[1].properties[canonical].value == target[canonical])
 	assert(journal[1].properties[alias] == nil, "rollback must not overwrite Object Content through a URI alias")
 	local object = instance("Folder", "ContentObject")
-	local objectContent = { __type = "Content", SourceType = "Object", Object = object }
+	local objectContent = { __type = "Content", SourceType = contentTypes.Object, Object = object }
 	tracker.expectPropertyEvent(target, canonical, objectContent)
 	target[canonical] = objectContent
 	target.Changed:Fire(canonical)
@@ -753,6 +764,12 @@ do
 		added = { true, function() testGame.DescendantAdded:Fire(moving) end },
 		removed = { true, function() storage.DescendantRemoving:Fire(moving) end },
 		undo = { true, function() history.OnUndo:Fire("Move") end },
+		groups = { true, function()
+			local haveChanged = trackerConfig.collisionGroups.haveChanged
+			trackerConfig.collisionGroups.haveChanged = function() return true end
+			tracker.noteCollisionGroups()
+			trackerConfig.collisionGroups.haveChanged = haveChanged
+		end },
 		push = { true, function() tracker.beginSuppress() tracker.endSuppress(0) end },
 		runtime = { false, function() testGame.ItemChanged:Fire(gui, "AbsoluteSize") end },
 		interface = { false, function() testGame.ItemChanged:Fire(outside, "Name") end },
@@ -772,6 +789,45 @@ do
 	capturedDelays = nil
 end
 print("Unsaved changes: edits, undo steps and pushes count, reads, runtime values and new services do not")
+
+do
+	local groups, last = "one", "one"
+	local none = trackerConfig.collisionGroups
+	trackerConfig.collisionGroups = {
+		haveChanged = function() local changed = groups ~= last last = groups return changed end,
+		read = function() return groups end,
+		encode = function(data) return { _type = "BinaryString", base64 = data } end,
+	}
+	testGame.ItemChanged = signal()
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true, Workspace = true })
+	tracker.configurePropertyCandidates({ Workspace = { "Gravity" } })
+	local exported = {}
+	tracker.observeExports(function() end, function(item, property) table.insert(exported, `{item.Name}.{property}`) end)
+	tracker.getState({ services = { "ReplicatedStorage", "Workspace" } })
+	local function changes(data, own)
+		local before = tracker.serviceGeneration("Workspace")
+		groups = data
+		tracker.noteCollisionGroups()
+		tracker.noteCollisionGroups()
+		assert(#exported == 1 and exported[1] == "Workspace.CollisionGroupData", "an export must read changed groups once more")
+		table.clear(exported)
+		local found = tracker.getState({ start = false }).propertyChanges
+		assert(#found == (if own then 0 else 1) and (tracker.serviceGeneration("Workspace") > before) == not own)
+		if not own then
+			assert(found[1].property == "CollisionGroupData" and found[1].value.base64 == data)
+			tracker.getState({ start = false, clearPending = true })
+		end
+	end
+	changes("two", false)
+	tracker.beginSuppress()
+	tracker.expectPropertyEvent(workspace, "CollisionGroupData", "three")
+	changes("three", true)
+	tracker.endSuppress(0)
+	changes("four", false)
+	tracker.stop()
+	trackerConfig.collisionGroups = none
+end
+print("Collision groups: a change in Studio is told once, a push's own is not")
 
 for _, shared in { false, true } do
 	testGame.ItemChanged = if shared then signal() else nil
@@ -1100,6 +1156,32 @@ tracker.stop()
 remove(wide)
 remove(deepRoot)
 print("Bulk subtree tracking: bounded ancestor/sibling scans, exact duplicate ordinals and subsequent deletion preserved")
+
+-- One that leaves two parents within one script run leaves both to be numbered
+-- anew, though its going was numbered while it still stood there.
+do
+	tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	tracker.getState({ reset = true })
+	local first, second = instance("Folder", "First"), instance("Folder", "Second")
+	local passing = instance("Part", "Passing", first)
+	add(first, storage)
+	add(second, storage)
+	deferred = {}
+	for _, parent in { first, second } do
+		if passing.Parent ~= parent then add(passing, parent) end
+		storage.DescendantRemoving:Fire(passing)
+		table.clear(parent.children)
+		passing.Parent = nil
+	end
+	local ordinals = tracker.reviewState.ordinalCacheByParent
+	for _, parent in { first, second } do ordinals[parent] = { ordinals = {}, counts = {} } end
+	flushDeferred()
+	deferred = nil
+	assert(ordinals[first].dirtyFrame ~= nil and ordinals[second].dirtyFrame ~= nil, "a parent kept its ordinals")
+	tracker.stop()
+	remove(first)
+	remove(second)
+end
 
 -- Parent observations compare object identity; names/ordinals have their own events.
 tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
@@ -2141,6 +2223,32 @@ do
 			table.remove(storage.children, table.find(storage.children, existing))
 		end
 	end
+	for _, armed in { true, false } do
+		testGame.ItemChanged = signal()
+		local existing = instance("Folder", "LiveExisting", storage)
+		local attributes = { Keep = false }
+		function existing:GetAttributes() return table.clone(attributes) end
+		function existing:GetAttribute(name) return attributes[name] end
+		local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+		local start = { services = { "ReplicatedStorage" }, start = true, reset = true, replaceServices = true,
+			lazyTracking = true, deferNativeTracking = true }
+		local pending = observer.getState(start)
+		local relay = createdRelays[#createdRelays]
+		assert(pending.nativeTrackingDeferred and pending.nativeAttributeRelay[2] == relay.Name
+			and not observer.getState({ start = false }).tracking, "Live Sync tracks Studio before its native observer")
+		if armed then relay.Changed:Fire(relay) end
+		start.deferNativeTracking = false
+		assert(observer.getState(start).tracking and existing.AttributeChanged:Count() == (if armed then 0 else 1),
+			"Live Sync connects to every instance only where no native observer began")
+		attributes.Keep = true
+		if armed then relay.Changed:Fire(existing) else existing.AttributeChanged:Fire("Keep") end
+		assert(observer.getState({ start = false }).dirtyServices[1] == "ReplicatedStorage", "Live Sync lost an attribute")
+		start.deferNativeTracking = true
+		assert(observer.getState(start).nativeTrackingDeferred == nil, "Live Sync that runs waits for an observer again")
+		observer.getState({ stop = true })
+		assert(relay.destroyed and existing.AttributeChanged:Count() == 0)
+		table.remove(storage.children, table.find(storage.children, existing))
+	end
 	testGame.ItemChanged = savedItemChanged
 end
 print("Native tracking startup: 100 existing-instance, fallback, cancelled-lease and persistent transitions retain first edits and clean up")
@@ -2180,6 +2288,53 @@ do
 	for key, value in pairs(saved) do collection[key] = value end
 end
 print("Tag discovery: 100 immediate first/last memberships, both removal orders, reuse and listener cleanup passed")
+do
+	local collection = services.CollectionService
+	local saved = table.clone(collection)
+	local held = {}
+	local added, removed = signal(), signal()
+	collection.GetTags = function() return table.clone(held) end
+	collection.GetAllTags = function() return { "Carried" } end
+	collection.GetInstanceAddedSignal = function() return added end
+	collection.GetInstanceRemovedSignal = function() return removed end
+	testGame.ItemChanged = signal()
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	observer.getState({ services = { "ReplicatedStorage" }, reset = true })
+	local carrier, plain = instance("Folder", "Carrier", storage), instance("Folder", "Plain", storage)
+	local function advances(event, tags, target)
+		held = tags
+		local before = observer.serviceGeneration("ReplicatedStorage")
+		event:Fire(target or carrier)
+		return observer.serviceGeneration("ReplicatedStorage") > before
+	end
+	assert(advances(storage.DescendantAdded, { "Carried" }), "an instance that came was missed")
+	assert(not advances(added, { "Carried" }), "the tag an instance came with was taken for an edit")
+	assert(advances(removed, {}) and advances(added, { "Carried" }), "a tag edit after an arrival was missed")
+	assert(advances(storage.DescendantRemoving, { "Carried" }), "an instance that left was missed")
+	assert(not advances(removed, { "Carried" }), "the tag an instance left with was taken for an edit")
+	assert(advances(storage.DescendantAdded, {}, plain) and advances(added, { "Carried" }, plain),
+		"the first tag of an instance that came without one was missed")
+	observer.stop()
+	for _, child in { carrier, plain } do table.remove(storage.children, table.find(storage.children, child)) end
+	table.clear(collection)
+	for key, value in pairs(saved) do collection[key] = value end
+end
+print("Carried tags: what an instance comes and goes with is no edit, and an edit right after it is")
+do
+	local limits = services.ScriptContext.limits
+	deferred = {}
+	local observer = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
+	local root = instance("Folder", "Long")
+	table.clear(limits)
+	observer.expectParentChange(root, storage)
+	observer.expectParentChange(root, storage)
+	assert(#limits == 1 and limits[1] > 60, "a long change of Renium's own kept Studio's short script limit")
+	flushDeferred()
+	assert(#limits == 2 and limits[2] == 7, "the user's script limit did not come back")
+	deferred = nil
+	observer.stop()
+end
+print("Script limit: raised once for Renium's own change and set back to the user's")
 
 do
 	local savedItemChanged = testGame.ItemChanged
@@ -2205,7 +2360,7 @@ do
 			observer.getState({ services = { "ReplicatedStorage" }, trackingGuardId = "proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			local relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "ReplicatedStorage" }, "proof")
 			local proof = assert(observer.capturePushProof())
 			assert(observer.verifyPushProof(proof) and not observer.verifyPushProof(proof + 1))
 			local released = observer.getState({ start = false, releaseTrackingGuardId = "proof", retainPushProof = proof })
@@ -2227,7 +2382,7 @@ do
 					nativeAttributeRelay = true, deferNativeTracking = true })
 				local nextRelay = createdRelays[#createdRelays]
 				assert(nextRelay ~= relay and relay.destroyed)
-				nextRelay.Changed:Fire(nextRelay)
+				createdRelays.arm(observer, nextRelay, { "ReplicatedStorage" }, "new-host")
 				relay.Changed:Fire(nil)
 				observer.beginChangeJournal("new-host", { "ReplicatedStorage" })
 				nextRelay.Changed:Fire(localScript)
@@ -2283,7 +2438,7 @@ do
 			observer.getState({ services = { "Workspace", "ReplicatedStorage" }, trackingGuardId = "terrain-proof",
 				nativeAttributeRelay = true, deferNativeTracking = true })
 			relay = createdRelays[#createdRelays]
-			relay.Changed:Fire(relay)
+			createdRelays.arm(observer, relay, { "Workspace", "ReplicatedStorage" }, "terrain-proof")
 			local proof = assert(observer.capturePushProof())
 			observer.getState({ start = false, releaseTrackingGuardId = "terrain-proof", retainPushProof = proof })
 			fault = true
@@ -2334,7 +2489,7 @@ do
 			if observation == "native" then
 				observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 				relay = createdRelays[#createdRelays]
-				relay.Changed:Fire(relay)
+				createdRelays.arm(observer, relay, watched, "first")
 			else
 				observer.getState({ services = watched, trackingGuardId = "first", captureLocalPushProof = true })
 			end
@@ -2491,7 +2646,7 @@ do
 		observer.configurePropertyCandidates({ Part = { "Transparency" } })
 		observer.getState({ services = watched, trackingGuardId = "first", nativeAttributeRelay = true, deferNativeTracking = true })
 		context.relay = createdRelays[#createdRelays]
-		context.relay.Changed:Fire(context.relay)
+		createdRelays.arm(observer, context.relay, watched, "first")
 		context.proof = assert(observer.capturePushProof())
 		observer.getState({ start = false, releaseTrackingGuardId = "first", retainPushProof = context.proof, retainSeconds = 100 })
 		context.observer = observer
@@ -2617,45 +2772,71 @@ do
 	context.observer.stop()
 	for _, item in { corner, beam, mesh, localScript } do item.GetDebugId = nil end
 
-	-- Studio moves what a joint holds, a model's pivot with its primary part
-	-- and a package's link with no event: such an entry names nothing, while
-	-- an unjoined part and its attachment outside any package keep theirs.
+	-- Studio moves what a joint holds, fits the joint and moves a model's pivot
+	-- with its primary part with no event: these are named with the entry they
+	-- follow. A package's link moves the same way, and what a constraint, an
+	-- attachment of a joined part or a joint with another part moves is unknown.
 	local rig = instance("Model", "Rig", storage)
 	local loose, hub = instance("Part", "Loose", rig), instance("Part", "Hub", rig)
-	local joints = { instance("Motor6D", "Motor", rig), instance("WeldConstraint", "Weld", rig),
-		instance("RigidConstraint", "Rigid", rig), instance("NoCollisionConstraint", "Apart", rig) }
+	local joints = { motor = instance("Motor6D", "Motor", rig), weld = instance("WeldConstraint", "Weld", rig),
+		rigid = instance("RigidConstraint", "Rigid", rig), apart = instance("NoCollisionConstraint", "Apart", rig),
+		group = "Hub:CFrame Loose:CFrame Weld:C0,C1,CFrame0,State" }
 	local free = instance("Part", "Free", storage)
 	local kit = instance("Model", "Kit", storage)
 	instance("PackageLink", "PackageLink", kit)
 	local car = instance("Model", "Car", storage)
 	car.PrimaryPart = instance("Part", "Body", instance("Folder", "Frame", car))
-	loose.joints = { joints[2] }
+	for _, joint in { joints.motor, joints.weld } do joint.Part0, joint.Part1 = loose, hub end
+	loose.joints, loose.connected = { joints.rigid, joints.weld }, { hub }
 	hub.connected = { loose }
 	local function names(item, property: string?)
-		function item:GetDebugId(scope) return if scope == 32 then `{self.Name}-id` else nil end
+		local items = table.clone(storage:GetDescendants())
+		for index, item in items do
+			function item:GetDebugId() return `0_{index}` end
+		end
 		context = start()
-		testGame.ItemChanged:Fire(item, property or "CFrame")
-		local entries = scope(context).touched.ReplicatedStorage
+		if type(item) == "function" then
+			item()
+		else
+			testGame.ItemChanged:Fire(item, property or "CFrame")
+		end
+		local found = {}
+		for _, entry in scope(context).touched.ReplicatedStorage do
+			if entry.kind == "values" then
+				found[#found + 1] = entry.pathSegments[#entry.pathSegments] .. ":"
+					.. if entry.debugId == nil then "?" else table.concat(entry.properties, ",")
+			end
+		end
 		context.observer.stop()
-		item.GetDebugId = nil
-		return #entries == 1 and entries[1].kind == "values" and entries[1].debugId ~= nil
+		for _, item in items do item.GetDebugId = nil end
+		table.sort(found)
+		return table.concat(found, " ")
 	end
-	for _, item in { loose, hub, instance("Attachment", "Socket", hub), kit, instance("Part", "Packed", instance("Folder", "Inside", kit)),
-		car.PrimaryPart, table.unpack(joints) } do
-		assert(not names(item), `{item.Name} names nothing`)
+	assert(names(loose) == joints.group and names(hub) == joints.group, "a moved part names those joined to it and their joints")
+	assert(names(joints.weld, "Enabled") == "Hub:CFrame Loose:CFrame Weld:C0,C1,CFrame0,Enabled,State", "a joint names what it joins")
+	assert(names(joints.motor, "C0") == "Hub:CFrame Loose:CFrame Motor:C0,C1,CFrame0,State Weld:C0,C1,CFrame0,State", "and the other joints of that")
+	assert(names(car.PrimaryPart) == "Body:CFrame Car:WorldPivot", "a primary part names its model's pivot")
+	assert(names(joints.weld, "Part1") == "Weld:?", "a joint does not tell the part it had")
+	for _, item in { instance("Attachment", "Socket", hub), joints.rigid, joints.apart, kit, instance("Part", "Packed", instance("Folder", "Inside", kit)) } do
+		assert(string.find(names(item), `{item.Name}:?`, 1, true), `{item.Name} names nothing`)
 	end
-	assert(names(free) and names(instance("Attachment", "Held", free)), "an unjoined part and its attachment keep their names")
+	assert(names(free) == "Free:CFrame" and names(instance("Attachment", "Held", free)) == "Held:CFrame", "an unjoined part and its attachment name themselves")
 	for _, item in { loose, hub, car.PrimaryPart } do
-		assert(names(item, "Transparency"), `the look of {item.Name} moves nothing it is joined to`)
+		assert(names(item, "Transparency") == `{item.Name}:Transparency`, `the look of {item.Name} moves nothing it is joined to`)
 	end
-	assert(not names(kit.children[2], "Transparency"), "what a package holds names nothing of its look either")
+	assert(names(kit.children[2], "Transparency") == "Inside:?", "what a package holds names nothing of its look either")
+	-- A joint that is gone may have moved its parts before.
+	assert(names(function()
+		storage.DescendantRemoving:Fire(joints.motor)
+		relocate(joints.motor, nil)
+	end) == joints.group, "a joint that left names what it joined")
 	-- Scaling a model resizes its parts and changes its stored scale with no
 	-- event on the model: a size named under a model names nothing.
 	local crate = instance("Model", "Crate", storage)
 	local plank = instance("Part", "Plank", instance("Folder", "Sides", crate))
-	assert(not names(plank, "Size"), "a part resized under a model names nothing")
-	assert(names(plank, "Transparency") and names(plank), "its other values keep their names")
-	assert(names(free, "Size"), "a part resized outside any model keeps its names")
+	assert(names(plank, "Size") == "Plank:?", "a part resized under a model names nothing")
+	assert(names(plank, "Transparency") == "Plank:Transparency" and names(plank) == "Plank:CFrame", "its other values keep their names")
+	assert(names(free, "Size") == "Free:CFrame,Size", "a part resized outside any model keeps its names")
 	-- The rule's cost at the most entries a service answers with, each part
 	-- eight folders deep, against the same answer without the rule.
 	local deep = instance("Folder", "Level1", storage)
@@ -2678,7 +2859,7 @@ do
 		if folder.ClassName == "Folder" then counted(folder, "FindFirstChildOfClass") end
 	end
 	counted(deep, "FindFirstChildOfClass")
-	local unruledSource, rules = trackerSource:gsub("select%(2, pcall%(joined, instance, fields%)%) == false", "true")
+	local unruledSource, rules = trackerSource:gsub("pcall%(BridgeFollowers%.name, [^)]*%)", "true, true")
 	assert(rules == 1, "the rule stands where the test takes it out")
 	local unruled = luau.load(unruledSource, { environment = environment })()
 	local function answered(module)
@@ -3106,7 +3287,7 @@ do
 	})
 	local relay = createdRelays[#createdRelays]
 	assert(relay ~= nil, "expiry test must create native attribute relay")
-	relay.Changed:Fire(relay)
+	createdRelays.arm(expiryObserver, relay, { "ReplicatedStorage", "Workspace" }, "expiry-guard", true)
 	local proofId = assert(expiryObserver.capturePushProof())
 	expiryObserver.getState({
 		start = false,
@@ -3128,5 +3309,43 @@ do
 	remove(holder)
 	expiryObserver.stop()
 	testGame.ItemChanged = savedItemChanged
+end
+-- However many parts of an assembly changed, Studio is asked once for all of it.
+for _, size in { 200, 300 } do
+	local parts, asked = {}, 0
+	for index = 1, size do
+		local part = instance("Part", `Joined{index}`)
+		function part:GetConnectedParts()
+			asked += 1
+			return table.clone(parts)
+		end
+		parts[index] = part
+	end
+	local followed = { parts = 0, named = {} }
+	for _, part in parts do
+		local all = dependencies.BridgeFollowers.name(followed, part, { CFrame = true }, 256)
+		assert(all == (size == 200), `{size} joined parts are {if all then "" else "not "}named`)
+	end
+	assert(asked == 1, `{size} joined parts were listed {asked} times`)
+end
+-- Studio says nothing of a Position written to a part that a Weld holds.
+do
+	local watch = dependencies.BridgeFollowers.watchPositions
+	local arm, post = instance("Part", "Arm"), instance("Part", "Post")
+	local moved, still = instance("Weld", "Moved"), instance("Motor6D", "Still")
+	for _, joint in { moved, still } do
+		joint.Part0, joint.Part1, joint.C0, joint.C1 = post, arm, 1, 1
+	end
+	function workspace:QueryDescendants(class) return if class == "JointInstance" then { moved, still } else {} end
+	for _, code in { "p.CFrame += v", "print(p.Position)", "if p.Position == v then end", "local Positions = {}" } do
+		assert(watch(code) == nil, `{code} writes no Position`)
+	end
+	for _, code in { "p.Position = v", "p.Position += v", 'p["Position"] = v' } do
+		local tell, told = watch(code), {}
+		moved.C1 += 1
+		tell(function(item, name) table.insert(told, `{item.Name}.{name}`) end)
+		assert(table.concat(told, " ") == "Moved.C1 Arm.CFrame", `{code}: {table.concat(told, " ")}`)
+	end
+	workspace.QueryDescendants = nil
 end
 print("Lock-time engine mutation receipt (unlisted class/name + user edit rejection) and cached relay expiry without promotion passed")

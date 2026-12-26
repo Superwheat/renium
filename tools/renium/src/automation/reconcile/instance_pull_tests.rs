@@ -224,6 +224,74 @@ fn pull(
 }
 
 #[test]
+fn a_part_moved_outside_the_world_names_the_state_of_its_weld() {
+    let end = |id: &str| json!({"_type": "Ref", "settingsId": id});
+    let at = |y: f64| json!({"_type": "CFrame", "components": [0.0, y, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]});
+    // Two parts and the weld between them, whose offset is 5.
+    let model = |y: f64, weld: Value| {
+        let mut values = json!({"Part0": end("p1"), "Part1": end("p2"), "CFrame0": at(5.0)});
+        for (name, value) in weld.as_object().unwrap() {
+            match value.is_null() {
+                true => values.as_object_mut().unwrap().remove(name),
+                false => values
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(name.clone(), value.clone()),
+            };
+        }
+        encoded(&settings_document(vec![
+            row("rs", "Store", "Folder", None, json!({})),
+            row("p1", "P1", "Part", Some(0), json!({})),
+            row("p2", "P2", "Part", Some(0), json!({"CFrame": at(y)})),
+            row("weld", "Weld", "WeldConstraint", Some(1), values),
+        ]))
+    };
+    let settled = |service: &str, before: Vec<u8>, now: Vec<u8>| {
+        let mut store = TouchedStore {
+            service: service.into(),
+            path: PathBuf::new(),
+            now,
+            restructured: None,
+        };
+        settles_weld_states(&before, &mut store)
+            .unwrap()
+            .then_some(store.now)
+    };
+    let storage = |before, now| settled("ReplicatedStorage", before, now);
+    let (none, apart) = (json!({}), json!({"State": 3}));
+    let moved = model(8.0, none.clone());
+    assert_eq!(
+        storage(model(5.0, none.clone()), moved.clone()),
+        Some(model(8.0, apart.clone()))
+    );
+    assert_eq!(
+        settled("Workspace", model(5.0, none.clone()), moved.clone()),
+        Some(moved.clone())
+    );
+    // The part went back, or on.
+    assert_eq!(
+        storage(model(8.0, apart.clone()), model(5.0, apart.clone())),
+        Some(model(5.0, none.clone()))
+    );
+    let further = model(9.0, apart.clone());
+    assert_eq!(storage(model(8.0, apart), further.clone()), Some(further));
+    // Studio takes the offset of a new weld from where its parts stand.
+    let new = model(8.0, json!({"State": 1}));
+    assert_eq!(
+        storage(model(5.0, json!({"State": 1})), new.clone()),
+        Some(new)
+    );
+    // The files moved the part, or never held the offset: Studio's is unknown.
+    assert_eq!(storage(moved.clone(), model(9.0, none.clone())), None);
+    assert_eq!(storage(moved.clone(), moved.clone()), Some(moved));
+    let without = json!({"CFrame0": null});
+    assert_eq!(
+        storage(model(5.0, without.clone()), model(8.0, without)),
+        None
+    );
+}
+
+#[test]
 fn named_values_are_written_as_a_whole_pull_writes_them() {
     let studio = edited(|place| {
         set(place, "p1", "Transparency", json!(0.5));
@@ -306,8 +374,9 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
     let now = ProjectSnapshot {
         entries: BTreeMap::from([(script.clone(), file("return 2").unwrap())]),
     };
-    let sent = sent_values(&script, file("return 1").as_ref(), &now);
-    assert!(sent.unwrap().is_none());
+    let then = HeldEntries::from([(script.clone(), file("return 1"))]);
+    let sent = Sent::since(&then, &now, &mut HeldEntries::new()).unwrap();
+    assert_eq!(sent.files, [script].into());
 }
 
 #[test]
@@ -329,6 +398,12 @@ fn a_difference_studio_did_not_name_falls_back() {
         pull(&studio, &p1),
         Err("Value differs where Studio named no change".into())
     );
+    // The bounds of the meshes in a model are Studio's to keep up to date.
+    let studio = edited(|place| {
+        set(place, "p1", "Transparency", json!(0.5));
+        set(place, "p1", "ModelMeshSize", json!([4.0, 1.0, 2.0]));
+    });
+    assert_eq!(pull(&studio, &p1), Ok(Some(encoded(&studio))));
     // A UniqueId is never Studio's to change.
     let studio = edited(|place| set(place, "p1", "UniqueId", unique_id("u9")));
     assert_eq!(
@@ -460,6 +535,100 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
 }
 
 #[test]
+fn a_script_edited_in_studio_writes_its_file_alone() {
+    const CODE: [&str; 3] = ["Workspace", "Model", "Code"];
+    let scripted = |class: &str, values: Value| {
+        let place = edited(|place| {
+            (place.instances).push(row("code", "Code", class, Some(2), values));
+        });
+        decode_settings_bytecode(&encoded(&place)).unwrap()
+    };
+    let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
+    let files = |file: &str, text: &str, document: &SettingsBytecode| ProjectSnapshot {
+        entries: BTreeMap::from([
+            (store.clone(), SnapshotEntry::File(encoded(document))),
+            (file.into(), SnapshotEntry::File(text.into())),
+        ]),
+    };
+    let edit = || touched("code", &CODE, &["Source"]);
+    let written_by = |held: &ProjectSnapshot,
+                      document: &SettingsBytecode,
+                      (entry, roots): (TouchedInstance, usize),
+                      text: Option<&str>| {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(document), &[entry])?;
+        assert_eq!(plan.roots.len(), roots);
+        let captured = (plan.roots.iter())
+            .map(|root| captured_with(document, &root.debug_id, &schemas()))
+            .collect::<Vec<_>>();
+        let texts = vec![text.map(str::to_string)];
+        plan.files((held, &store), (&captured, texts), &UnlikeValues::new())
+            .map(|files| {
+                (files.into_iter())
+                    .map(|file| (file.path, String::from_utf8(file.now).unwrap()))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let written = |held: &ProjectSnapshot, document: &SettingsBytecode, text: Option<&str>| {
+        let written = written_by(held, document, (edit(), 0), text);
+        let mut entry = edit();
+        entry.fields.as_mut().unwrap().attributes = true;
+        assert_eq!(written_by(held, document, (entry, 1), text), written);
+        written
+    };
+    let client = json!({"RunContext": {"_type": "EnumItem", "enumType": "Enum.RunContext", "name": "Client"}});
+    for (class, values, file) in [
+        ("ModuleScript", json!({}), "src/Workspace/Model/Code.luau"),
+        (
+            "ModuleScript",
+            json!({}),
+            "src/Workspace/Model/Code/init.luau",
+        ),
+        ("Script", client, "src/Workspace/Model/Code.run-client.luau"),
+    ] {
+        let document = scripted(class, values);
+        let held = files(file, "return 1\r\n", &document);
+        let now = written(&held, &document, Some("return 2\n"));
+        assert_eq!(now, Ok(vec![(file.into(), "return 2\n".into())]));
+        assert_eq!(written(&held, &document, Some("return 1\n")), Ok(vec![]));
+        assert_eq!(
+            written(&held, &document, None),
+            Err("the text of a script did not read".into())
+        );
+    }
+    let module = scripted("ModuleScript", json!({}));
+    assert_eq!(
+        written(&files("src/Other.luau", "", &module), &module, Some("")),
+        Err("a script with another text has no file".into())
+    );
+    // Of two of one name the capture says which it is.
+    let mut twins = scripted("ModuleScript", json!({"UniqueId": unique_id("u3")}));
+    let twin = json!({"UniqueId": unique_id("u4")});
+    (twins.instances).push(row("twin", "Code", "ModuleScript", Some(2), twin));
+    let held = files("src/Workspace/Model/Code_2.luau", "", &twins);
+    let twin = || touched("twin", &CODE, &["Source"]);
+    let file = PathBuf::from("src/Workspace/Model/Code_2.luau");
+    assert_eq!(
+        written_by(&held, &twins, (twin(), 1), Some("return 2")),
+        Ok(vec![(file, "return 2".into())])
+    );
+
+    // What changed since the proof is in a text read after it.
+    let holds = |known: TouchedInstance, since: TouchedInstance| {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&module), &[known]).unwrap();
+        plan.holds(&since) && plan.name_since(&[since]).is_ok()
+    };
+    let attribute = || {
+        let mut entry = touched("code", &CODE, &[]);
+        entry.fields.as_mut().unwrap().attributes = true;
+        entry
+    };
+    assert!(holds(edit(), edit()));
+    assert!(!holds(edit(), attribute()));
+    assert!(!holds(attribute(), edit()));
+    assert!(!holds(edit(), touched("code", &CODE, &[])));
+}
+
+#[test]
 fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
     let plan = StoreInstancePull::plan(
         "Workspace",
@@ -561,7 +730,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             outside: vec![7],
         };
         let (bytes, _) = plan
-            .apply(captured, &known, (&references, None, in_order))?
+            .apply(captured, &known, (&references, None, in_order), None)?
             .unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let ids = rows.iter().map(|row| row.settings_id.as_str());
@@ -625,6 +794,7 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             ],
             native_properties_by_instance: None,
             unread_root_fields: Vec::new(),
+            open_root_fields: Vec::new(),
         },
     )
     .unwrap();

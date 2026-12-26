@@ -67,6 +67,23 @@ fn add_instance_creates_scripts_adopts_files_and_refuses_conflicts() {
         local["sourceWrites"],
         json!(["<root>/src/Workspace/Lobby/Client.client.luau"])
     );
+    // A parent that only its file gives is no missing folder.
+    let kit = fx.service_dir("Workspace").join("Kit/init.luau");
+    fs::create_dir_all(kit.parent().unwrap()).unwrap();
+    fs::write(&kit, "return 'kit'\n").unwrap();
+    for (parent, name) in [("Kit", "Pad"), ("Kit.Deep", "Knob")] {
+        fx.text(&["ba", "-f", &store, "-I", parent, "-n", name, "-c", "Part"])
+            .ok();
+    }
+    let rows = fx.read_store("Workspace").instances;
+    let kits = rows.iter().filter(|row| row.name == "Kit");
+    let kits = kits.map(|row| &*row.class_name).collect::<Vec<_>>();
+    assert_eq!(kits, ["ModuleScript"]);
+    let above = |name: &str| {
+        let row = rows.iter().find(|row| row.name == name).unwrap();
+        &*rows[row.parent_index.unwrap()].name
+    };
+    assert_eq!(["Pad", "Knob", "Deep"].map(above), ["Kit", "Deep", "Kit"]);
     let adopted_file = fx.service_dir("Workspace").join("Adopted.luau");
     fs::write(&adopted_file, "return 'adopted'\n").unwrap();
     let adopted = fx
@@ -2920,11 +2937,13 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     place.load(format!("{LUAU_AT} {known}")).exec().unwrap();
     let mut first = border(1);
     first.settings_id = Some("b1".to_string());
-    run_chunk(&place, destroy_luau(&[first], None));
+    run_chunk(&place, destroy_luau(std::slice::from_ref(&first), None));
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
         "Border:first,Border:second"
     );
+
+    waits_for_what_studio_renamed(first, &which);
 
     let place = mock_place();
     let renames = StudioPrep {
@@ -2964,7 +2983,7 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
     let mut item = settings_instance("item", "Item", "Folder", Some(0));
     item.attributes.insert("Which".into(), json!("stored"));
     assert_eq!(
-        read_back_verifies(&rows[0], &stored.path_segments, &item, &which),
+        read_back_verifies(&rows[0], (&stored.path_segments, [true; 2]), &item, &which),
         Some(true)
     );
     let removed = run_chunk(&place, destroy_luau(&[stored], None));
@@ -2979,6 +2998,74 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
         children_in(&place, "Workspace"),
         "Spare:-,Border:first,Border:second,Border:third"
     );
+}
+
+/// Nothing changes before it is known where Studio, which renamed it, has the
+/// instance `first` of the store.
+fn waits_for_what_studio_renamed(
+    first: crate::editor::types::EditorInstancePath,
+    which: &crate::bytecode::edit::ReadBack,
+) {
+    use crate::bytecode::edit::{
+        LUAU_AT, Standing, StudioChunk, destroy_luau, read_back_luau, read_back_verifies,
+    };
+
+    let place = mock_place();
+    let renamed = r#"local third = at({{"Workspace", "Borders", "Border"}, {1, 1, 3}}) third.Name = "Own" function storedInstance(service, id) return if id == "b1" then third else nil end"#;
+    place.load(format!("{LUAU_AT} {renamed}")).exec().unwrap();
+    let renames = StudioPrep {
+        paths: vec![border(1), first.clone()],
+        renames: vec![(0, "Edge".to_string()), (1, "Mid".to_string())],
+        ..Default::default()
+    };
+    for chunk in [
+        destroy_luau(&[border(1), first.clone()], None),
+        renames.luau(),
+    ] {
+        let placed = Standing::All;
+        let answer = run_chunk(&place, StudioChunk { placed, ..chunk });
+        assert_eq!(answer, json!({"lost": [["Workspace", "b1"]]}));
+        assert_eq!(
+            children_in(&place, "Workspace.Borders"),
+            "Border:first,Border:second,Own:third"
+        );
+    }
+    let rows = run_in(&place, &read_back_luau(&[first], which));
+    assert_eq!(rows[0]["@Which"], json!("third"), "{rows}");
+    assert_eq!(rows[0]["path"], json!("Workspace.Borders.Own"));
+    let mut third = settings_instance("b1", "Border", "Folder", Some(1));
+    third.attributes.insert("Which".into(), json!("third"));
+    for (name, places, verified) in [
+        ("Border", [false, false], Some(true)),
+        ("Border", [true, false], Some(false)),
+        ("Own", [true, false], Some(true)),
+        ("Own", [true, true], None),
+    ] {
+        let path = ["Workspace", "Elsewhere", name].map(String::from);
+        let told = read_back_verifies(&rows[0], (&path, places), &third, which);
+        assert_eq!(told, verified, "{name} {places:?}");
+    }
+    // One found by its place of the last sync is known by its id afterwards.
+    let place = mock_place();
+    let known = "local known = {} function storedInstance(service, id, inst) known[id] = inst or known[id] return known[id] end";
+    place.load(known).exec().unwrap();
+    let mut third = border(3);
+    third.settings_id = Some("b1".to_string());
+    let renames = StudioPrep {
+        paths: vec![third.clone()],
+        renames: vec![(0, "Mid".to_string())],
+        ..Default::default()
+    };
+    let placed = Standing::Of(["b1".to_string()].into());
+    run_chunk(
+        &place,
+        StudioChunk {
+            placed,
+            ..renames.luau()
+        },
+    );
+    let rows = run_in(&place, &read_back_luau(&[third], which));
+    assert_eq!(rows[0]["path"], json!("Workspace.Borders.Mid"), "{rows}");
 }
 
 #[test]

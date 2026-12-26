@@ -1142,7 +1142,7 @@ pub(super) enum Commands {
     )]
     StudioChangeState(StudioChangeStateArgs),
     #[command(name = "lon", alias = "live-start", about = "Start Live Sync")]
-    LiveStart(StudioChangeStateArgs),
+    LiveStart(LiveStartArgs),
     #[command(
         name = "lof",
         alias = "live-stop",
@@ -3935,9 +3935,72 @@ pub(crate) enum CollabRelayAction {
 }
 
 #[derive(Parser)]
+pub(crate) struct LiveStartArgs {
+    #[command(flatten)]
+    pub(crate) bridge: BridgeConnectionArgs,
+    #[arg(
+        long = "wait",
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        default_missing_value = "10",
+        help = "After starting, wait up to SECONDS (default 10, at most 120) for the first comparison and watched file changes to finish syncing"
+    )]
+    pub(crate) settle_wait_seconds: Option<f64>,
+    #[arg(help = "Include full change details", long)]
+    pub(crate) details: bool,
+    #[arg(
+        help = "Resolve first-connection conflicts toward one side",
+        long,
+        value_name = "studio|editor"
+    )]
+    pub(crate) prefer: Option<String>,
+    #[arg(
+        help = "Decide one conflict by the id `rbx lst` shows (repeatable; files = editor)",
+        long = "resolve",
+        num_args = 1..,
+        value_name = "ID=studio|editor",
+        value_parser = crate::automation::reconcile::conflict_decision_argument
+    )]
+    pub(crate) resolve: Vec<String>,
+    #[arg(
+        help = "First-connection mode: reconcile applies the comparison, verify only reports differences (default: liveSync.initialSyncPriority)",
+        long,
+        value_name = "reconcile|verify"
+    )]
+    pub(crate) initial_sync_priority: Option<String>,
+    #[arg(
+        help = "Side that wins first-connection conflicts (default: liveSync.initialConflictPreference)",
+        long,
+        value_name = "none|studio|editor"
+    )]
+    pub(crate) initial_conflict_preference: Option<String>,
+    #[arg(
+        help = "In a Team Create place, move Live Sync here from the collaborator whose Renium runs it; theirs stops",
+        long
+    )]
+    pub(crate) take_over: bool,
+}
+
+impl LiveStartArgs {
+    /// Arguments for one Live Sync operation that takes no options.
+    pub(crate) fn plain(bridge: BridgeConnectionArgs, details: bool) -> Self {
+        Self {
+            bridge,
+            settle_wait_seconds: None,
+            details,
+            prefer: None,
+            resolve: Vec::new(),
+            initial_sync_priority: None,
+            initial_conflict_preference: None,
+            take_over: false,
+        }
+    }
+}
+
+#[derive(Parser)]
 pub(super) struct StudioChangeStateArgs {
     #[command(flatten)]
-    pub(super) bridge: BridgeConnectionArgs,
+    pub(super) start: LiveStartArgs,
     #[arg(
         help = "Services to track (comma-separated or repeated)",
         short,
@@ -3995,56 +4058,14 @@ pub(super) struct StudioChangeStateArgs {
         value_name = "SECONDS"
     )]
     pub(super) event_wait_seconds: Option<f64>,
-    #[arg(
-        long = "wait",
-        value_name = "SECONDS",
-        num_args = 0..=1,
-        default_missing_value = "10",
-        help = "After starting, wait up to SECONDS (default 10, at most 120) for the first comparison and watched file changes to finish syncing"
-    )]
-    pub(super) settle_wait_seconds: Option<f64>,
     #[arg(help = "Bind tracking to the current project context", long)]
     pub(super) context_bound: bool,
-    #[arg(help = "Include full change details", long)]
-    pub(super) details: bool,
-    #[arg(
-        help = "Resolve first-connection conflicts toward one side",
-        long,
-        value_name = "studio|editor"
-    )]
-    pub(super) prefer: Option<String>,
-    #[arg(
-        help = "Decide one conflict by the id `rbx lst` shows (repeatable; files = editor)",
-        long = "resolve",
-        num_args = 1..,
-        value_name = "ID=studio|editor",
-        value_parser = crate::automation::reconcile::conflict_decision_argument
-    )]
-    pub(super) resolve: Vec<String>,
-    #[arg(
-        help = "First-connection mode: reconcile applies the comparison, verify only reports differences (default: liveSync.initialSyncPriority)",
-        long,
-        value_name = "reconcile|verify"
-    )]
-    pub(super) initial_sync_priority: Option<String>,
-    #[arg(
-        help = "Side that wins first-connection conflicts (default: liveSync.initialConflictPreference)",
-        long,
-        value_name = "none|studio|editor"
-    )]
-    pub(super) initial_conflict_preference: Option<String>,
-    #[arg(
-        help = "In a Team Create place, move Live Sync here from the collaborator whose Renium runs it; theirs stops",
-        long
-    )]
-    pub(super) take_over: bool,
 }
 
-impl StudioChangeStateArgs {
-    /// Arguments for one Live Sync operation that takes no tracking options.
-    pub(crate) fn plain(bridge: BridgeConnectionArgs, details: bool) -> Self {
+impl From<LiveStartArgs> for StudioChangeStateArgs {
+    fn from(start: LiveStartArgs) -> Self {
         Self {
-            bridge,
+            start,
             services: Vec::new(),
             reset: false,
             replace_services: false,
@@ -4058,14 +4079,7 @@ impl StudioChangeStateArgs {
             runtime_id: None,
             suppress_seconds: None,
             event_wait_seconds: None,
-            settle_wait_seconds: None,
             context_bound: false,
-            details,
-            prefer: None,
-            resolve: Vec::new(),
-            initial_sync_priority: None,
-            initial_conflict_preference: None,
-            take_over: false,
         }
     }
 }
@@ -4092,12 +4106,13 @@ pub(crate) struct LiveStatusArgs {
 
 impl From<LiveStatusArgs> for StudioChangeStateArgs {
     fn from(args: LiveStatusArgs) -> Self {
-        Self {
+        LiveStartArgs {
             settle_wait_seconds: args.settle_wait_seconds,
             initial_sync_priority: args.initial_sync_priority,
             initial_conflict_preference: args.initial_conflict_preference,
-            ..Self::plain(args.bridge, args.details)
+            ..LiveStartArgs::plain(args.bridge, args.details)
         }
+        .into()
     }
 }
 
@@ -4111,7 +4126,7 @@ pub(crate) struct LiveControlArgs {
 
 impl From<LiveControlArgs> for StudioChangeStateArgs {
     fn from(args: LiveControlArgs) -> Self {
-        Self::plain(args.bridge, args.details)
+        LiveStartArgs::plain(args.bridge, args.details).into()
     }
 }
 
@@ -4338,6 +4353,7 @@ pub(super) struct PushEditorChangesArgs {
     pub(super) changed_paths_files: Vec<PathBuf>,
     #[arg(
         help = "Only push these settings IDs",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         short = 'i',
         long = "target-settings-id",
         alias = "id"
@@ -4455,6 +4471,9 @@ pub(super) struct PushEditorChangesArgs {
     #[arg(skip)]
     pub(crate) replaced:
         Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::ReplacedFiles>>>,
+    /// Is told what the push of an edit finds in Studio.
+    #[arg(skip)]
+    pub(crate) found: Option<std::sync::Arc<std::sync::Mutex<crate::editor::types::FoundValues>>>,
     /// Is told what the push sends.
     #[arg(skip)]
     pub(crate) told: Option<std::sync::mpsc::Sender<crate::editor::types::SentParts>>,
@@ -4490,6 +4509,14 @@ pub(super) struct PushEditorChangesArgs {
 }
 
 impl PushEditorChangesArgs {
+    /// Whether the push takes of the stores it names some instances or values
+    /// alone.
+    pub(crate) fn sends_parts_of_stores(&self) -> bool {
+        !self.target_settings_ids.is_empty()
+            || !self.target_properties.is_empty()
+            || self.upsert_instances_only
+    }
+
     pub(super) fn new(project: ProjectSourceArgs, bridge: BridgeConnectionArgs) -> Self {
         Self {
             project,
@@ -4526,6 +4553,7 @@ impl PushEditorChangesArgs {
             pair_state: None,
             written_stores: None,
             replaced: None,
+            found: None,
             told: None,
             dropped: None,
             lost_stores: Vec::new(),
@@ -4970,7 +4998,7 @@ pub(super) struct BytecodeSetSourceArgs {
     )]
     pub(super) value_str: Option<String>,
     #[arg(
-        help = "Read the source from a file instead of an argument — use this for large scripts that exceed the OS command-line length limit",
+        help = "Read the source from a file instead of an argument; use this for large scripts that exceed the OS command-line length limit",
         long,
         alias = "src-file",
         value_name = "PATH"

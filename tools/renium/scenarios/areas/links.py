@@ -164,7 +164,7 @@ def pack_refusals(ctx: Context):
     missing = ctx.rbx("lkp", "--link-folder", "links", "--id", "nope", "--service", RS, "--path", '["ReplicatedStorage","Nope"]', ok=False, timeout=60)
     ctx.expect_in("Instance not found: ReplicatedStorage.Nope", missing.error, "missing instance refused")
     clash = ctx.rbx("lkp", "--share", "--link-folder", "x", "--service", RS, "--path", SHARED, ok=False, timeout=60)
-    ctx.expect(clash.code == 2 and "cannot be used with" in clash.stderr, f"--share with --link-folder: exit {clash.code} {clash.stderr[:200]}")
+    ctx.expect(clash.code == 1 and "exclude each other" in clash.stderr, f"--share with --link-folder: exit {clash.code} {clash.stderr[:200]}")
 
 
 def packed_source_survives_a_push(ctx: Context):

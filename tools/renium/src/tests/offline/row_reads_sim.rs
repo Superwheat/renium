@@ -80,7 +80,7 @@ fn merged(scratch: &Fixture, files: [&[u8]; 3], prefer: Option<bool>) -> Result<
     let (whole, conflicts) = merge_settings_documents(base, ours, theirs, &mut sides);
     let said = |conflicts: &[VcMergeConflict]| {
         (conflicts.iter())
-            .map(|conflict| (conflict.path.clone(), conflict.detail.clone()))
+            .map(|conflict| (conflict.rows, conflict.words()))
             .collect::<Vec<_>>()
     };
     let done = match merge_stores_by_rows(files[0], files[1], files[2], &mut sides).map_err(text)? {

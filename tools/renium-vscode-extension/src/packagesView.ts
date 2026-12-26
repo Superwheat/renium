@@ -131,7 +131,7 @@ export class LinkDecorationProvider implements vscode.FileDecorationProvider {
     if (info.drift) {
       return new vscode.FileDecoration(
         "L!",
-        `Link → ${info.linkId} (edited — reverts to source on sync)`,
+        `Link → ${info.linkId} (edited, reverts to source on sync)`,
         new vscode.ThemeColor("gitDecoration.modifiedResourceForeground"),
       );
     }

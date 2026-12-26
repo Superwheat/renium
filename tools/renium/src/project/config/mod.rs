@@ -49,7 +49,9 @@ pub(crate) use parts::{
     DescribedFiles, ProjectParts, is_described_json, only_gives_values, project_part,
     remembered_files, services_given_values, syncs_parts, write_project_parts,
 };
-pub(crate) use write_back::{Unheld, absent_folders, composed_services};
+pub(crate) use write_back::{
+    Unheld, UnheldKind, absent_folders, composed_services, retain_unmade, unheld_note,
+};
 
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -1237,11 +1239,16 @@ impl OwnedFilterCandidate {
 
 struct ReverseOwner {
     target: Vec<String>,
-    ordinals: Vec<usize>,
     source: PathBuf,
     ownership: MountOwnership,
     ignore_unknown_instances: bool,
     optional: bool,
+}
+
+impl ReverseOwner {
+    fn place(&self) -> ProjectTarget {
+        ProjectTarget::from_parts(self.target.clone(), Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -2074,6 +2081,23 @@ pub(crate) fn project_target_source_mappings(
     let mut mappings = Vec::new();
     append(loaded, &[], mounted, &mut BTreeSet::new(), &mut mappings)?;
     Ok(mappings)
+}
+
+/// What the project at `root` maps below its services: the source of each
+/// place.
+pub(crate) fn mapped_places(root: &Path) -> Result<BTreeMap<Vec<String>, String>> {
+    let Some(loaded) = try_load_project(None, Some(root))? else {
+        return Ok(BTreeMap::new());
+    };
+    let mounts = (loaded.project.mounts.iter())
+        .map(|mount| Ok((target_segments(&mount.target)?, mount.source.clone())))
+        .collect::<Result<Vec<_>>>()?;
+    let nodes = project_tree_nodes(&loaded.project.tree).into_iter();
+    let nodes = nodes.filter_map(|(target, node)| Some((target, node.path?)));
+    Ok((nodes.chain(mounts))
+        .filter(|(target, _)| target.len() > 1)
+        .map(|(target, source)| (target, path_slash(&source)))
+        .collect())
 }
 
 pub(crate) fn project_tree_nodes(

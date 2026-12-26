@@ -58,14 +58,15 @@ use crate::snapshot::export::{
     ExportProjectStage, PublishEntryState, PullGuard, SyncedFiles, capture_exported_services,
     export_snapshots_with_warm_bridge, publish_digest,
 };
-use crate::snapshot::refs::{remap_record_reference_ids, settings_instance_path, store_service};
+use crate::snapshot::refs::{InstanceNames, remap_record_reference_ids, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 use crate::system::files::{
-    OnDrop, absolutize_under, atomic_write_file, atomic_write_note, canonical_path,
-    check_utf8_name, create_unique_directory, is_service_settings_file_name, service_settings_path,
-    unless_gone,
+    FILES_GO_FOR_A_MOMENT, OnDrop, absolutize_under, atomic_write_file, atomic_write_note,
+    canonical_path, check_utf8_name, create_unique_directory, is_service_settings_file_name,
+    retry_denied, service_settings_path, still_gone, unless_gone,
 };
 
+mod aside;
 pub(crate) mod history;
 mod store;
 
@@ -81,6 +82,7 @@ pub(crate) mod import_settle;
 mod kept_scripts;
 mod lost_files;
 mod lost_stores;
+mod mapped;
 mod merge;
 mod moved_files;
 mod moves_across;
@@ -92,6 +94,7 @@ mod push_flow;
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
+mod renamed;
 mod replacement;
 mod silence;
 #[cfg(test)]
@@ -107,6 +110,8 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
+use aside::sent_aside;
+pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
@@ -114,6 +119,7 @@ pub(crate) use file_edits::holds_digest;
 pub(crate) use guards::*;
 pub(crate) use identity::*;
 pub(crate) use lost_stores::*;
+pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
     Chosen, Followed, InLine, Reach, follow_before_push, follow_moved_files, follow_moves_offline,
@@ -126,12 +132,14 @@ pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
+pub(crate) use renamed::{follow_names, note_open_place};
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
 #[cfg(test)]
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
+    stage_by_contents, stage_in_kept_order,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;

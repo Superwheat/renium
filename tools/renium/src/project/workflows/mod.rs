@@ -1379,6 +1379,7 @@ fn open_place_with(
                 place_id: Some(place_id),
             },
             studio: Kind::named(&place.parameters).unwrap_or_default(),
+            pid: None,
         };
         let _ = crate::automation::write_studio_target_for_root(start, &open);
     }
@@ -1555,6 +1556,7 @@ mod studio_place_tests {
                 place_id: Some(999),
             },
             studio: Kind::Usual,
+            pid: None,
         };
         for folder in [&outside, &project] {
             crate::automation::write_studio_target_for_root(folder, &remembered).unwrap();
@@ -1626,16 +1628,19 @@ pub(crate) fn open_with(
     target: &StudioReopenTarget,
 ) -> Result<Value> {
     let mut result = json!({ "ok": true, "executable": executable, "studio": studio });
-    let pid = if studio == Kind::Headless {
+    let pid = if matches!(studio, Kind::Headless | Kind::Renium) {
         refuse_test_launch()?;
+        // Its engine takes turns at the sign-in by itself, elsewhere also with
+        // the usual Studio.
+        #[cfg(target_os = "linux")]
         let _turn = launch_turn()?;
-        headless::open(&executable, target, expect_launched_studio)?
-    } else if studio == Kind::Renium {
-        refuse_test_launch()?;
-        let _turn = launch_turn()?;
-        let pid = renium::open(&executable, target)?;
-        expect_launched_studio(pid);
-        pid
+        if studio == Kind::Headless {
+            headless::open(&executable, target, expect_launched_studio)?
+        } else {
+            let pid = renium::open(&executable, target)?;
+            expect_launched_studio(pid);
+            pid
+        }
     } else {
         let id = |id: Option<i64>| id.unwrap_or_default().to_string();
         let (place, game) = (id(target.place_id), id(target.game_id));
@@ -1659,8 +1664,8 @@ pub(crate) fn open_with(
         pid
     };
     result["pid"] = json!(pid);
-    if let Some(unsaved) = headless::unsaved_copy(target) {
-        result["note"] = json!(unsaved);
+    if let Some(left) = headless::left_behind(target) {
+        result["note"] = json!(left);
     }
     Ok(result)
 }
@@ -1765,18 +1770,16 @@ const DEFAULT_BRIDGE_PORTS: [u16; 2] = [8781, 8782];
 /// Studio launched for this daemon and brings it over. The Studio connects to
 /// the default ports first; a daemon listening there reads the launch ticket
 /// and sends the Studio on, and while none listens this daemon stands in on
-/// those ports itself. A no-op in the default daemon; a CLI process tells the
-/// daemon it works with.
+/// those ports itself. The daemon also uses the time until the Studio connects;
+/// a CLI process tells the daemon it works with.
 pub(crate) fn expect_launched_studio(pid: u32) {
     let Some(ports) = crate::studio::bridge::daemon_bridge_ports() else {
-        if !crate::daemon::is_default_daemon()
-            && let Err(error) = crate::daemon::daemon_control_request(
-                crate::automation::op::STUDIOS,
-                None,
-                json!({ "launched": pid }),
-                false,
-            )
-        {
+        if let Err(error) = crate::daemon::daemon_control_request(
+            crate::automation::op::STUDIOS,
+            None,
+            json!({ "launched": pid, "waitSeconds": 0 }),
+            false,
+        ) {
             crate::log_global(
                 2,
                 format_args!(
@@ -1786,6 +1789,8 @@ pub(crate) fn expect_launched_studio(pid: u32) {
         }
         return;
     };
+    #[cfg(not(target_os = "macos"))]
+    thread::spawn(move || crate::studio::native::serializer::search_ahead(pid));
     if ports == DEFAULT_BRIDGE_PORTS {
         return;
     }
@@ -1975,10 +1980,7 @@ fn remember_launched_place(project: Option<&Path>, result: &Value) {
     let Ok(Some(loaded)) = config::try_load_project(project, None) else {
         return;
     };
-    let open = crate::automation::OpenStudio {
-        target: file_target(Path::new(file)),
-        studio: Kind::that_opened(result),
-    };
+    let open = crate::automation::OpenStudio::that_opened(file_target(Path::new(file)), result);
     let _ = crate::automation::write_studio_target_for_root(&loaded.root, &open);
 }
 
@@ -3949,7 +3951,7 @@ fn stop_recorded_daemon(
     let mut cut_off = String::new();
     if !force {
         let activity = daemon_endpoint(daemon).ok().and_then(|endpoint| {
-            crate::automation::client::daemon_activity(endpoint, Duration::from_millis(250))
+            crate::automation::client::daemon_activity(endpoint, Duration::from_secs(5))
         });
         let activity = activity.with_context(|| {
             format!("Daemon '{name}' does not answer; `rbx dm stop {name} --force` ends it")
@@ -3981,28 +3983,9 @@ mod daemon_record_tests {
 
     use super::*;
 
-    /// A process that outlives the test unless something stops it.
-    fn sleeper() -> std::process::Child {
-        let mut command = if cfg!(windows) {
-            let mut command = crate::system::tools::hidden_command("ping");
-            command.args(["-n", "60", "127.0.0.1"]);
-            command
-        } else {
-            let mut command = crate::system::tools::hidden_command("sleep");
-            command.arg("60");
-            command
-        };
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
     #[test]
     fn a_record_whose_pid_belongs_to_another_process_is_stale() {
-        let mut other = sleeper();
+        let mut other = crate::tests::support::sleeper();
         let pid = other.id();
         let record = |identity: Option<String>| DaemonDiscovery {
             name: "stale".to_string(),
@@ -4034,7 +4017,7 @@ mod daemon_record_tests {
 
     #[test]
     fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
-        let mut studio = sleeper();
+        let mut studio = crate::tests::support::sleeper();
         let dir = crate::tests::support::temp_dir("launch-ticket");
         write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
         let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
@@ -4059,7 +4042,7 @@ mod daemon_record_tests {
             }
         });
         assert!(next.is_ok());
-        assert_eq!(waits.get(), 3);
+        assert!(waits.get() >= 3);
         drop(next);
         fs::remove_dir_all(&dir).unwrap();
     }

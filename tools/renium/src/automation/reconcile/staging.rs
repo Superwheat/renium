@@ -428,14 +428,9 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
             scopes.push(relative.to_path_buf());
         }
     }
-    scopes.sort_by_key(|path| path.components().count());
-    let mut collapsed = Vec::<PathBuf>::new();
-    for scope in scopes {
-        if !collapsed.iter().any(|parent| scope.starts_with(parent)) {
-            collapsed.push(scope);
-        }
-    }
-    Ok(collapsed)
+    scopes.sort_unstable();
+    scopes.dedup_by(|scope, above| scope.starts_with(above));
+    Ok(scopes)
 }
 
 pub(crate) fn validate_editor_package_links(
@@ -515,7 +510,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
                 bail!("{}", missing_store_message(&[&path]));
             }
             let alone = by_changed
-                .then(|| edited_store_alone(&path, current_entry, previous_entry))
+                .then(|| edited_store_alone(current_entry, previous_entry))
                 .flatten();
             let change = match alone {
                 Some(change) => change,
@@ -732,13 +727,13 @@ pub(crate) fn selected_push_delta_services(
     context: &BoundContext,
     args: &PushEditorChangesArgs,
 ) -> Result<Option<Vec<String>>> {
-    if !args.target_settings_ids.is_empty()
-        || !args.target_properties.is_empty()
-        || args.upsert_instances_only
-    {
+    if !args.target_settings_ids.is_empty() || args.replace_studio && args.sends_parts_of_stores() {
         return Ok(None);
     }
     let changed_paths = expand_editor_changed_paths(args)?;
+    if changed_paths.is_empty() && args.sends_parts_of_stores() {
+        return Ok(Some(sync_services()));
+    }
     let (root, source) = (Path::new(&context.root), Path::new(&context.source));
     // Only Studio's copy tells what a deleted script was where no store does.
     let gone_without_a_store = |path: &Path| {

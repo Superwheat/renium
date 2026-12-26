@@ -52,20 +52,32 @@ jobs:
   windows-build:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.windows-verdict == ''
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(vars.BUILD_MACHINE || '"ubuntu-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: tools/renium
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.25.0
+      # Microsoft's headers and libraries, which take a quarter of an hour to download.
+      - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          path: ~/.cache/cargo-xwin/xwin
+          key: cargo-xwin-0.25.0
       - name: Build the candidate CLI
-        run: cargo build --locked --manifest-path tools/renium/Cargo.toml
+        run: sh tools/cargo-windows.sh x86_64-pc-windows-msvc build --locked --manifest-path tools/renium/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
           name: native-canary-cli
-          path: tools/renium/target/debug/renium.exe
+          path: tools/renium/target/x86_64-pc-windows-msvc/debug/renium.exe
   windows:
     needs: [newest, windows-build]
     runs-on: [self-hosted, Windows, X64]

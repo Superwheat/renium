@@ -8,9 +8,9 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use rbx_binary::{FlatDom, FlatInstance};
-use rbx_dom_weak::UstrMap;
-use rbx_dom_weak::types::{Ref as RbxRef, VariantType as RbxVariantType};
-use rbx_reflection::{DataType as RbxDataType, ReflectionDatabase};
+use rbx_dom_weak::types::Ref as RbxRef;
+use rbx_dom_weak::{InstanceBuilder, UstrMap, WeakDom};
+use rbx_reflection::ReflectionDatabase;
 use serde_json::{Value, json};
 
 use crate::app::context;
@@ -23,12 +23,14 @@ use crate::automation::runtime::pull_summary;
 use crate::cli::ImportPlaceArgs;
 use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
+use crate::project::place_file::{numbered, stand_in_at};
 use crate::rbx::decode::{
-    NativePropertyFilter, native_property_filter,
+    NativePropertyFilter, is_class_default, native_property_filter,
     rbx_properties_to_unshared_native_settings_records,
 };
 use crate::rbx::encode::settings_root_indices;
-use crate::rbx::model::{BytecodeModelImportRefs, RbxPlaceFormat, is_service_class};
+use crate::rbx::model::{BytecodeModelImportRefs, RbxPlaceFormat, is_service_class, refer_to};
+use crate::roblox::services::explorer_service_order;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::{
@@ -62,6 +64,7 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     let flat = read_place(&args.input, &services)?;
     let whole = args.services.concat().trim().is_empty();
     let left_out = whole.then(|| left_out(&flat, &services));
+    let others = other_services(&flat)?;
     let project = (project_root.as_path(), args.src_dir.as_path());
     let guard = match args.replace_local {
         true => None,
@@ -69,7 +72,7 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     };
     let (imported, services, published) =
         import_services(project, flat, &services, guard, total_started)?;
-    let base = crate::rbx::model::record_import(&project_root, &args.input, whole)?;
+    let base = crate::rbx::model::record_import(&project_root, &args.input, whole, others)?;
     remember_import(
         &project_root,
         &args.input,
@@ -80,10 +83,10 @@ pub(crate) fn import_place_file(mut args: ImportPlaceArgs) -> Result<()> {
     result["instances"] = json!(imported);
     result["importBase"] = json!(base);
     if let Some(left_out) = left_out.filter(|left_out| !left_out.is_empty()) {
-        let file = path_word(&args.input);
+        let file = crate::rbx::model::OTHER_SERVICES_FILE;
         let named = left_out.keys().next().map_or("", String::as_str);
         result["note"] = json!(format!(
-            "leftOut has the services Renium does not sync: they stay as they are in what is built; `rbx v {file} {named}` shows one"
+            "leftOut has the services Renium does not sync: {file} keeps them as they are for what is built; `rbx v {file} {named}` shows one"
         ));
         result["leftOut"] = json!(left_out);
     }
@@ -109,6 +112,62 @@ fn left_out(flat: &FlatDom, services: &[String]) -> BTreeMap<String, String> {
             (service, told)
         })
         .collect()
+}
+
+/// The services of a place that Renium does not sync, as a place of their own.
+/// Something stands there for what they refer to in the others.
+fn other_services(flat: &FlatDom) -> Result<Option<Vec<u8>>> {
+    let children = children_by_index(flat);
+    let synced = |row: &usize| explorer_service_order(&flat.instances[*row].class).is_some();
+    let mut rows = flat.root_indices.clone();
+    rows.retain(|row| !synced(row));
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let mut next = 0;
+    while let Some(&row) = rows.get(next) {
+        let instance = &flat.instances[row];
+        let parent = (instance.parent_index)
+            .map_or(dom.root_ref(), |parent| flat.instances[parent].referent);
+        let builder = InstanceBuilder::new(instance.class)
+            .with_referent(instance.referent)
+            .with_name(&instance.name)
+            .with_properties(instance.properties.iter().cloned());
+        dom.insert(parent, builder);
+        rows.extend(&children[row]);
+        next += 1;
+    }
+    let refers = |row: &usize| {
+        let values = flat.instances[*row].properties.iter();
+        values.filter_map(|(_, value)| rbx_variant_referent(value))
+    };
+    let outside = (rows.iter().flat_map(refers))
+        .filter(|to| to.is_some() && dom.get_by_ref(*to).is_none())
+        .collect::<AHashSet<_>>();
+    if !outside.is_empty() {
+        let paths = PlacePaths::new(flat, |instance| outside.contains(&instance.referent));
+        for row in &rows {
+            let instance = &flat.instances[*row];
+            for (name, value) in &instance.properties {
+                let to = rbx_variant_referent(value).and_then(|to| {
+                    Some((
+                        paths.segments.get(&to)?.clone(),
+                        paths.ordinals[&to].clone(),
+                    ))
+                });
+                if let Some((segments, ordinals)) = to {
+                    let to = stand_in_at(&mut dom, &numbered(segments, ordinals));
+                    let owner = dom.get_by_ref_mut(instance.referent);
+                    let value = owner.and_then(|owner| owner.properties.get_mut(name));
+                    refer_to(value.context("A copied instance lost a value")?, to);
+                }
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, dom.root().children())?;
+    Ok(Some(bytes))
 }
 
 /// Brings a service the project does not hold in from the place the project
@@ -305,6 +364,7 @@ fn read_place(path: &Path, services: &[String]) -> Result<FlatDom> {
         .retain_defaults_for_classes(services.iter().cloned().collect())
         .deserialize_flat(Cursor::new(bytes))
         .with_context(|| format!("{} is not a valid place file", path.display()))?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     if let Some(hulls) = xml_hulls {
         let paths = PlacePaths::new(&flat, |instance| {
             (instance.properties.iter())
@@ -466,6 +526,7 @@ fn empty_service_parts(service: &str) -> ExportedSnapshotParts {
         }],
         native_properties_by_instance: Some(vec![Vec::new()]),
         unread_root_fields: Vec::new(),
+        open_root_fields: Vec::new(),
     }
 }
 
@@ -663,8 +724,18 @@ fn convert_service(
     let convert = |saved: SavedInstance| -> Result<_> {
         let (local, class_name) = (saved.local, saved.class.as_str());
         let filter = &filters[&saved.class];
-        let properties = saved.properties.iter().map(|(name, value)| (name, value));
-        let (mut native_properties, mut properties, mut attributes, source) =
+        let properties = (saved.properties.iter())
+            .filter(|(name, value)| match name.as_str() {
+                "HistoryId" => false,
+                "UniqueId" => with_unique_ids && local > 0,
+                // Every service has these, and mostly to say that it has none.
+                "Capabilities" | "SourceAssetId" if local == 0 => {
+                    !is_class_default(database, class_name, name, value)
+                }
+                _ => true,
+            })
+            .map(|(name, value)| (name, value));
+        let (mut native_properties, mut properties, attributes, source) =
             rbx_properties_to_unshared_native_settings_records(
                 class_name,
                 properties,
@@ -701,35 +772,11 @@ fn convert_service(
         if let Some(source) = source {
             properties.insert("Source".to_string(), Value::String(source));
         }
-        properties.retain(|name, value| {
-            name == "Capabilities"
-                || with_unique_ids && name == "UniqueId"
-                || is_engine_data_property(database, class_name, name)
-                || is_binary_engine_value(value)
-                || !crate::editor::review::is_engine_managed_editor_property(
-                    class_name, name, database,
-                )
-        });
         if local == 0 {
-            // A saved root field the native writer handles (Lighting's
-            // PrioritizeLightingQuality, Workspace's physics settings) stays
-            // whether or not the reflection database knows it as saved.
-            properties.retain(|name, _| {
-                crate::editor::native_roots::is_property(class_name, name)
-                    || !crate::rbx::decode::is_unsaved_service_property(database, class_name, name)
-            });
             if class_name == "Lighting" {
                 normalize_lighting_clock(&mut native_properties, &mut properties);
             }
-            native_properties.retain(|property| {
-                !crate::rbx::decode::is_unsaved_service_property(
-                    database,
-                    class_name,
-                    &property.name,
-                )
-            });
             properties.insert("Archivable".to_string(), Value::Bool(true));
-            attributes.retain(|name, _| !name.starts_with("RBX"));
         }
         let instance = SnapshotInstance {
             name: saved.name,
@@ -753,49 +800,14 @@ fn convert_service(
         instances: converted,
         native_properties_by_instance: Some(native_by_instance),
         unread_root_fields: Vec::new(),
+        open_root_fields: Vec::new(),
     })
-}
-
-/// Engine-built data stored as a SharedString or NetAssetRef (collision
-/// hulls, union meshes, trees and holders, aero meshes, terrain material
-/// tables) and the asset a part came from are part of the place even though
-/// Roblox hides them.
-/// A binary or shared string the reflection database does not describe
-/// (the `AnimationRigData` tables, `KeyframeSequence.GuidBinaryString`) is
-/// engine data the place needs back; it carries no editable meaning but a
-/// place built without it loses what the engine stored.
-fn is_binary_engine_value(value: &Value) -> bool {
-    matches!(
-        value.get("_type").and_then(Value::as_str),
-        Some("BinaryString" | "SharedString")
-    )
-}
-
-fn is_engine_data_property(
-    database: &ReflectionDatabase<'_>,
-    class_name: &str,
-    property_name: &str,
-) -> bool {
-    property_name == "SourceAssetId"
-        || crate::rbx::encode::rbx_property_descriptor(database, class_name, property_name)
-            .is_some_and(|descriptor| {
-                matches!(
-                    descriptor.data_type,
-                    RbxDataType::Value(
-                        RbxVariantType::SharedString
-                            | RbxVariantType::NetAssetRef
-                            | RbxVariantType::BinaryString
-                    )
-                )
-            })
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs::File;
     use std::path::PathBuf;
-
-    use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     use super::*;
     use crate::app::output::capture_json_output;
@@ -1072,7 +1084,7 @@ mod tests {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let workspace = dom.insert(
             dom.root_ref(),
-            InstanceBuilder::new("Workspace").with_property("SourceAssetId", 5i64),
+            InstanceBuilder::new("Workspace").with_property("SourceAssetId", -1i64),
         );
         let door = dom.insert(
             workspace,

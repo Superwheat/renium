@@ -180,18 +180,29 @@ pub(crate) fn rows_by_id(
     instances: &[SettingsBytecodeInstance],
     held: &[SettingsBytecodeInstance],
 ) -> Vec<Option<usize>> {
+    /// As many are looked for one by one before all get a table.
+    const LOOKED_FOR: usize = 8;
     let rows = std::sync::LazyLock::new(|| {
         let rows = held.iter().enumerate();
         let rows = rows.map(|(row, held)| (held.settings_id.as_str(), row));
         rows.collect::<ahash::AHashMap<_, _>>()
     });
-    (instances.par_iter().enumerate())
-        .map(|(row, instance)| {
-            let id = instance.settings_id.as_str();
-            let stays = held.get(row).is_some_and(|held| held.settings_id == id);
-            stays.then_some(row).or_else(|| rows.get(id).copied())
-        })
-        .collect()
+    let (mut next, mut looked_for) = (0, 0);
+    let row_of = |instance: &SettingsBytecodeInstance| {
+        let id = instance.settings_id.as_str();
+        let is_it = |held: &SettingsBytecodeInstance| held.settings_id == id;
+        let row = if held.get(next).is_some_and(is_it) {
+            Some(next)
+        } else if looked_for < LOOKED_FOR {
+            looked_for += 1;
+            held.par_iter().position_last(is_it)
+        } else {
+            rows.get(id).copied()
+        };
+        next = row.map_or(next, |row| row + 1);
+        row
+    };
+    instances.iter().map(row_of).collect()
 }
 
 /// Studio puts an instance that gets a new parent after the children that
@@ -255,7 +266,7 @@ pub(crate) fn put_behind_parents(document: &mut SettingsBytecode) {
 /// Puts the instances of `document` in the order `arranged`. Returns the new
 /// index of every old index, or `None` where that is their order already or
 /// does not hold each of them.
-fn arrange(document: &mut SettingsBytecode, arranged: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn arrange(document: &mut SettingsBytecode, arranged: &[usize]) -> Option<Vec<usize>> {
     let count = document.instances.len();
     if arranged.len() != count
         || arranged
@@ -599,6 +610,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn rows_are_paired_through_moves_and_additions() {
+        let rows = |ids: &str| {
+            let row = |id: char| {
+                SettingsBytecodeInstance::new(id.to_string(), String::new(), String::new(), None)
+            };
+            ids.chars().map(row).collect::<Vec<_>>()
+        };
+        for (now, stand) in [
+            ("abcdef", "012345"),
+            ("abdcef", "013245"),
+            ("abxcdef", "01-2345"),
+            ("abef", "0145"),
+            ("fxa", "5-0"),
+            ("", ""),
+        ] {
+            let stand = stand
+                .chars()
+                .map(|row| row.to_digit(10).map(|row| row as usize));
+            assert_eq!(
+                rows_by_id(&rows(now), &rows("abcdef")),
+                stand.collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn remove_instance_remaps_ref_properties() {

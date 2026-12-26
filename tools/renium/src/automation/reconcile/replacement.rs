@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use anyhow::anyhow;
 
 use super::*;
-use crate::settings::bytecode::blocks::store_payload_len;
+use crate::settings::bytecode::blocks::{decode_rows_with_structure, store_payload_len};
 use crate::settings::bytecode::property_edit::Moved;
 use crate::settings::equivalence::{ByOrder, canonicalize_instances, run_is_told};
 use crate::settings::tree::settings_children_by_parent;
@@ -52,7 +52,7 @@ pub(crate) fn prepare_project_replacement_from(
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     read: StoresRead,
 ) -> Result<HashSet<PathBuf>> {
-    prepare_project_replacement_importing(desired, observed, paths, prepared, read, None)
+    prepare_project_replacement_importing(desired, observed, paths, prepared, (read, true), None)
 }
 
 /// The stores a push imports anew although Studio holds their instances
@@ -87,13 +87,14 @@ pub(crate) fn imported_services(
 
 /// `prepare_project_replacement_from` for a project whose stores may be
 /// imported anew where most of their instances differ: `imported` takes the
-/// paths of those.
+/// paths of those. Without `imports` the plan imports no store, so each is
+/// compared with all that Studio holds.
 pub(crate) fn prepare_project_replacement_importing(
     desired: &ProjectSnapshot,
     observed: &ProjectSnapshot,
     paths: &HashSet<PathBuf>,
     prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
-    read: StoresRead,
+    (read, imports): (StoresRead, bool),
     imported: Option<&ImportedStores>,
 ) -> Result<HashSet<PathBuf>> {
     let documents = paths
@@ -244,20 +245,21 @@ pub(crate) fn prepare_project_replacement_importing(
                     .enumerate()
                     .map(|(index, instance)| (instance.settings_id.as_str(), index))
                     .collect::<HashMap<_, _>>();
-                let reusable = previous
-                    .instances
-                    .iter()
-                    .enumerate()
-                    .any(|(index, instance)| {
-                        instance.parent_index.is_some()
-                            && !is_protected_engine_container(&previous, index)
-                            && !is_reconciliation_protected_workspace_camera(&previous, index)
-                            && current_by_id
-                                .get(instance.settings_id.as_str())
-                                .is_some_and(|&other| {
-                                    settings_instances_equal(&current, other, &previous, index)
-                                })
-                    });
+                let reusable = !imports
+                    || previous
+                        .instances
+                        .iter()
+                        .enumerate()
+                        .any(|(index, instance)| {
+                            instance.parent_index.is_some()
+                                && !is_protected_engine_container(&previous, index)
+                                && !is_reconciliation_protected_workspace_camera(&previous, index)
+                                && current_by_id
+                                    .get(instance.settings_id.as_str())
+                                    .is_some_and(|&other| {
+                                        settings_instances_equal(&current, other, &previous, index)
+                                    })
+                        });
                 // With no incoming authored objects there is no native payload
                 // to replace this service. Keep outgoing identities so the delta
                 // planner can remove them, including children of locked containers.
@@ -346,10 +348,7 @@ pub(crate) fn moved_between_stores(plan: &ReconcilePushPlan) -> Option<HashSet<S
             if !plan.recreated_settings_ids.contains(id) {
                 continue;
             }
-            if plan
-                .recreated_instances
-                .contains(&(change.service.clone(), id.clone()))
-            {
+            if plan.recreates(&change.service, id) {
                 return None;
             }
             moved.insert(id.clone());
@@ -737,9 +736,8 @@ pub(super) fn sparse_document(
     version: u8,
     as_stored: bool,
 ) -> Result<SettingsBytecode> {
-    for instance in &mut instances {
-        crate::settings::held::stand_unchanged(&mut instance.properties);
-    }
+    (instances.par_iter_mut())
+        .for_each(|instance| crate::settings::held::stand_unchanged(&mut instance.properties));
     rows_read(
         SettingsBytecode { version, instances },
         read,
@@ -940,8 +938,8 @@ fn told_apart(
     Ok(unlike + differing.len() - compared)
 }
 
-/// The instances of a store a push reads whole: the ones that differ or name
-/// another by its id, and what a comparison reads of an instance whatever it
+/// The instances of a store a push reads whole: the ones that differ or, by
+/// `named`, name another by its id, and what a comparison reads of an instance whatever it
 /// holds, the roots and the cameras. `walk_ancestors` walks each read row to
 /// its root; `scripts_too` also reads every `Script` row because its
 /// `RunContext` is part of its file name.
@@ -954,7 +952,7 @@ pub(super) fn instances_read(
     let mut read = (0..count)
         .map(|index| {
             differs[index]
-                || named[index]
+                || named.get(index) == Some(&true)
                 || instances[index].parent_index.is_none()
                 || instances[index].class_name == "Camera"
                 || scripts_too && instances[index].class_name == "Script"
@@ -1131,7 +1129,7 @@ fn changed_instances_alone(
     if pair.is_some_and(|pair| same.lock_recover().contains(&pair)) {
         return Ok(ChangedInstances::None);
     }
-    let how = (files_too, imports_heavy, viewport_first, false);
+    let how = (files_too, imports_heavy, viewport_first);
     let changed = changed_instances_compared(path, desired, observed, how)?;
     if let (ChangedInstances::None, Some(pair)) = (&changed, pair) {
         let mut same = same.lock_recover();
@@ -1152,7 +1150,7 @@ fn changed_instances_compared(
     path: &Path,
     desired: Option<&SnapshotEntry>,
     observed: Option<&SnapshotEntry>,
-    how: (bool, bool, bool, bool),
+    how: (bool, bool, bool),
 ) -> Result<ChangedInstances> {
     static APART: std::sync::OnceLock<Mutex<HashSet<PathBuf>>> = std::sync::OnceLock::new();
     let apart = APART.get_or_init(Default::default);
@@ -1632,9 +1630,6 @@ fn moved_for_placed(
     Some(Some(moved))
 }
 
-/// `changed_instances_alone` for copies whose instances stand at the same
-/// places, one run apart, or as `told` pairs them. `as_stored` is for two
-/// copies of the files' own (`edited_store_alone`). `structures` are the
 enum PlacedFiles {
     Whole(SettingsBytecode, Vec<[u8; 16]>, Vec<bool>),
     Rows(Box<crate::settings::bytecode::property_edit::StoreRows>),
@@ -1737,12 +1732,14 @@ fn load_placed_files_whole(desired_bytes: &[u8]) -> Result<Option<PlacedFiles>> 
     Ok(Some(PlacedFiles::Whole(current, digests, named)))
 }
 
+/// `changed_instances_alone` for copies whose instances stand at the same
+/// places, one run apart, or as `told` pairs them. `structures` are the
 /// instances of the files' copy and of Studio's without their values, where
 /// they were read before (`structures_of`).
 fn changed_instances_placed(
     desired: Option<&SnapshotEntry>,
     observed: Option<&SnapshotEntry>,
-    (files_too, imports_heavy, viewport_first, as_stored): (bool, bool, bool, bool),
+    (files_too, imports_heavy, viewport_first): (bool, bool, bool),
     told: Option<Told>,
     structures: Option<(SettingsBytecode, SettingsBytecode)>,
 ) -> Result<ChangedInstances> {
@@ -1925,7 +1922,7 @@ fn changed_instances_placed(
     }
     let beside_run = told.is_none() && moved.and_then(Moved::run).is_some();
     let no_kept;
-    let kept_for_read = if told.is_some() && !as_stored {
+    let kept_for_read = if told.is_some() {
         no_kept = vec![false; studio_count];
         &no_kept
     } else {
@@ -1948,14 +1945,7 @@ fn changed_instances_placed(
         // read where they hold what the matching weighs otherwise.
         let twins = beside_run.then(|| twins_of_both((&skeleton, files_instances), files_of));
         let copies = (desired_bytes.as_slice(), observed_bytes.as_slice());
-        // With the instances one copy alone holds.
-        let unlike = told_apart(copies, &differing, (&mut differs, twins.as_deref()), moved)?
-            + (0..studio_count)
-                .filter(|&index| files_of(index).is_none())
-                .count()
-            + (0..count)
-                .filter(|&index| studio_of(index).is_none())
-                .count();
+        let unlike = told_apart(copies, &differing, (&mut differs, twins.as_deref()), moved)?;
         if unlike > MAX_CHANGED_INSTANCES && imports_heavy {
             // Neither copy is whole beside the ones the import reads, which
             // start from the files' instances as their digests left them.
@@ -1982,26 +1972,15 @@ fn changed_instances_placed(
             let Ok((rows, _)) = decode_rows(desired_bytes, read) else {
                 return Ok(ChangedInstances::Whole(None));
             };
-            sparse_document(
-                files.instances,
-                read,
-                rows,
-                SETTINGS_BINARY_VERSION,
-                as_stored,
-            )?
+            sparse_document(files.instances, read, rows, SETTINGS_BINARY_VERSION, false)?
         }
     };
-    let mut previous = sparse_document(skeleton, &read, rows, current.version, as_stored)?;
+    let mut previous = sparse_document(skeleton, &read, rows, current.version, false)?;
     let hand_over =
         |current: SettingsBytecode| Ok(ChangedInstances::Whole((!files_too).then_some(current)));
     if settings_documents_positionally_equivalent(&current, &previous) {
         return Ok(ChangedInstances::None);
     }
-    let stored_ids = as_stored.then(|| {
-        let ids = previous.instances.iter();
-        ids.map(|instance| instance.settings_id.clone())
-            .collect::<Vec<_>>()
-    });
     let aligned = match (told, moved.and_then(Moved::run)) {
         (Some(told), _) => {
             take_settings_ids(&mut previous, told.ids);
@@ -2057,13 +2036,7 @@ fn changed_instances_placed(
             return Ok(ChangedInstances::Apart((!files_too).then_some(current)));
         }
     }
-    // Two copies of the files' own share their ids: an alignment that gives
-    // an instance another id took it for one the files hold under that id.
-    let kept = stored_ids.is_none_or(|ids| {
-        let now = previous.instances.iter();
-        ids.iter().eq(now.map(|instance| &instance.settings_id))
-    });
-    if !aligned || !kept {
+    if !aligned {
         return hand_over(current);
     }
     #[cfg(test)]
@@ -2329,24 +2302,54 @@ fn read_where_paired(
 }
 
 /// The change of a store the files hold edited since Live Sync pushed it
-/// last, from the instances that differ between the two copies
-/// (`changed_instances_alone`, of both). The copies share their ids and Live
-/// Sync aligns neither, so the change is taken only where the alignment
-/// leaves each instance of the earlier copy the id it had, and each instance
-/// read is the one `editor_settings_document` gives. `None` where the whole
-/// documents are prepared: for copies that hold the same, which no instance
-/// read here tells from copies under other ids, and for what this reading
-/// refuses, which is the whole decode's to refuse.
+/// last, read by the instances its two copies hold another way
+/// (`rows_placed_apart`) and those a request names them beside
+/// (`instances_read`). The copies share their ids, and each instance read is
+/// the one `editor_settings_document` gives. `None` where the whole documents
+/// are prepared: for more than `MAX_CHANGED_INSTANCES`, and for what this
+/// reading refuses, which is the whole decode's to refuse.
 pub(crate) fn edited_store_alone(
-    path: &Path,
     current: Option<&SnapshotEntry>,
     previous: Option<&SnapshotEntry>,
 ) -> Option<PreparedEditorSettingsChange> {
-    let how = (true, false, false, true);
-    match changed_instances_compared(path, current, previous, how) {
-        Ok(ChangedInstances::Prepared(change)) => Some(*change),
-        _ => None,
+    let (Some(SnapshotEntry::File(current)), Some(SnapshotEntry::File(previous))) =
+        (current, previous)
+    else {
+        return None;
+    };
+    if !compared_by_instances(current, previous) {
+        return None;
     }
+    let ([(files, files_apart), (synced, synced_apart)], [in_synced, in_files]) =
+        crate::project::version_control::rows_placed_apart(current, previous).ok()??;
+    let read_with = |structure: &SettingsBytecode, rows: Vec<usize>| {
+        let mut wanted = vec![false; structure.instances.len()];
+        for row in rows {
+            wanted[row] = true;
+        }
+        instances_read(&structure.instances, (&wanted, &[]), (true, true))
+    };
+    let mut synced_read = read_with(&synced, synced_apart);
+    let of_files = (synced_read.iter()).filter_map(|row| in_files[*row]);
+    let files_read = read_with(&files, files_apart.into_iter().chain(of_files).collect());
+    synced_read.extend(files_read.iter().filter_map(|row| in_synced[*row]));
+    synced_read.sort_unstable();
+    synced_read.dedup();
+    if files_read.len().max(synced_read.len()) > MAX_CHANGED_INSTANCES {
+        return None;
+    }
+    let document = |store: &[u8], structure: Arc<SettingsBytecode>, read: &[usize]| {
+        let rows = decode_rows_with_structure(store, &structure.instances, read)?;
+        let instances = structure.bare().instances;
+        sparse_document(instances, read, rows, SETTINGS_BINARY_VERSION, true)
+    };
+    let (current, previous) = rayon::join(
+        || document(current, files, &files_read),
+        || document(previous, synced, &synced_read),
+    );
+    let (mut current, previous) = (current.ok()?, previous.ok()?);
+    crate::settings::equivalence::inherit_workspace_viewport_reference(&mut current, &previous);
+    Some(PreparedEditorSettingsChange { previous, current })
 }
 
 fn replaced_store_for_diff(
@@ -2730,12 +2733,13 @@ fn native_replacement_eligible(context: &BoundContext) -> Result<bool> {
 }
 
 fn delta_weight(current: &SettingsBytecode, previous: &SettingsBytecode) -> DeltaWeight {
-    let previous_by_id = previous
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.as_str(), index))
-        .collect::<HashMap<_, _>>();
+    let unread = |instance: &SettingsBytecodeInstance| {
+        crate::settings::held::stands_unchanged(&instance.properties)
+    };
+    let previous_by_id = (previous.instances.iter())
+        .filter(|instance| !unread(instance))
+        .map(|instance| (instance.settings_id.as_str(), instance))
+        .collect::<AHashMap<_, _>>();
     let mut weight = DeltaWeight::default();
     for instance in &current.instances {
         if instance.parent_index.is_none() {
@@ -2749,13 +2753,11 @@ fn delta_weight(current: &SettingsBytecode, previous: &SettingsBytecode) -> Delt
         {
             weight.replacement_writes += 1;
         }
-        let Some(&other) = previous_by_id.get(instance.settings_id.as_str()) else {
+        let Some(other) =
+            (previous_by_id.get(instance.settings_id.as_str())).filter(|_| !unread(instance))
+        else {
             continue;
         };
-        let other = &previous.instances[other];
-        if crate::settings::held::stands_unchanged(&other.properties) {
-            continue;
-        }
         // The same rules as the comparison: an asset id in another spelling, a
         // hull that encodes the same fidelity or a field the capture cannot
         // know is no write. A saved override that the files dropped is reset

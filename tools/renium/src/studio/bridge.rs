@@ -33,7 +33,8 @@ use crate::system::LockRecover;
 
 pub(crate) const DEFAULT_EXPORT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_BRIDGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_BRIDGE_REASSEMBLY_BYTES: usize = 512 * 1024 * 1024;
+/// The longest text Luau can make.
+pub(crate) const MAX_BRIDGE_REASSEMBLY_BYTES: usize = 1 << 30;
 pub(crate) const BRIDGE_DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const BRIDGE_ROLE_EDIT: &str = "edit";
 pub(crate) const BRIDGE_ROLE_PLAY_SERVER: &str = "play-server";
@@ -72,6 +73,8 @@ pub(crate) fn package_notice_connected(pid: u32) -> bool {
 pub(crate) fn daemon_bridge_ports() -> Option<Vec<u16>> {
     DAEMON_BRIDGE_PORTS.get().cloned()
 }
+/// The most that goes to Studio in one request where it can go in several:
+/// Studio's window stands still while it reads one.
 pub(crate) const MAX_BRIDGE_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRIDGE_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BRIDGE_UNRELATED_MESSAGES: usize = 64;
@@ -767,6 +770,8 @@ impl NativeConnectionPreparation {
         thread::spawn(move || {
             let _ = crate::studio::native::serializer::keep_layout(pid);
         });
+        #[cfg(windows)]
+        crate::studio::shader_cache_windows::keep_small(pid);
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
@@ -1418,7 +1423,7 @@ impl BridgeServer {
             [client, ..] => Some(client.clone()),
         };
         if session.is_none() {
-            return crate::studio::automation::sessions::no_play();
+            return crate::studio::automation::sessions::no_play(self);
         }
         let closed = session.and_then(|session| {
             let routing = self.routing.lock_recover();
@@ -1475,6 +1480,25 @@ impl BridgeServer {
         runtime.map(|runtime| runtime.id.clone())
     }
 
+    /// Lets go of the Play runtimes of a channel that closed their connection.
+    fn drop_closed_play(&self, channel: &BridgeChannel) {
+        let Ok(sockets) = channel.sockets.try_lock() else {
+            return;
+        };
+        let play = sockets
+            .iter()
+            .filter(|(_, connection)| connection.role != BRIDGE_ROLE_EDIT)
+            .map(|(key, connection)| (key.clone(), connection.clone()))
+            .collect::<Vec<_>>();
+        drop(sockets);
+        for (key, connection) in play {
+            let socket = connection.io.try_lock();
+            if socket.is_ok_and(|mut socket| self.drain_socket_notifications(&mut socket)) {
+                Self::remove_connection(channel, &key, &connection);
+            }
+        }
+    }
+
     /// The routable Play runtimes of `target` that the Edit window `owner`, or
     /// without one the window this request selected, has connected, by number.
     /// Studio numbers the players of a local test and gives no number twice;
@@ -1486,6 +1510,7 @@ impl BridgeServer {
     ) -> Vec<PlayRuntime> {
         let mut found: Vec<(PlayRuntime, Option<i64>)> = Vec::new();
         for channel in &self.channels {
+            self.drop_closed_play(channel);
             let snapshots = match channel.sockets.try_lock() {
                 Ok(sockets) => Self::refresh_channel_snapshots(channel, &sockets),
                 Err(TryLockError::Poisoned(poisoned)) => {
@@ -2802,20 +2827,20 @@ impl BridgeServer {
         let accepted_at = Instant::now();
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let stream = SharedTcpStream::from(stream);
+        stream.set_read_timeout(Some(Duration::from_secs(5)));
 
         let socket_config = WebSocketConfig::default()
             .read_buffer_size(256 * 1024)
             .write_buffer_size(32 * 1024)
-            .max_write_buffer_size(MAX_BRIDGE_MESSAGE_BYTES)
             .max_message_size(Some(MAX_BRIDGE_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_BRIDGE_MESSAGE_BYTES))
             .accept_unmasked_frames(false);
         let seen_origin = Arc::new(Mutex::new(None::<String>));
         let recorded_origin = Arc::clone(&seen_origin);
         let socket = accept_hdr_with_config(
-            SharedTcpStream::from(stream),
+            stream,
             move |request: &Request, response: Response| {
                 let origin = request
                     .headers()
@@ -2869,9 +2894,9 @@ impl BridgeServer {
         bridge_socket.bridge_info = bridge_info;
         bridge_socket.studio_pid = Self::studio_pid_for_peer(&bridge_socket.peer, port).ok();
 
-        let _ = bridge_socket
+        bridge_socket
             .socket
-            .get_mut()
+            .get_ref()
             .set_read_timeout(Some(BRIDGE_DEFAULT_RESPONSE_TIMEOUT));
         let _ = bridge_socket
             .socket
@@ -3217,8 +3242,16 @@ impl BridgeServer {
             || studio.is_some_and(|pid| !crate::daemon::is_process_alive(*pid))
     }
 
-    fn retire_ended_studio(&self, runtime: &str, target: BridgeTarget) -> Result<()> {
-        if self.studio_ended(runtime) {
+    /// Fails once a runtime that is gone cannot come back: its Studio has
+    /// ended, or the Play it was in.
+    fn retire_ended_runtime(&self, runtime: &str, target: BridgeTarget) -> Result<()> {
+        use crate::studio::automation::sessions::how_it_ended;
+        let play_ended = || {
+            let window = request_edit_runtime().or_else(crate::app::context::automation_runtime);
+            let window = window.filter(|window| target != BridgeTarget::Edit && window != runtime);
+            window.is_some_and(|window| how_it_ended(self, &window).is_some())
+        };
+        if self.studio_ended(runtime) || play_ended() {
             self.retire_runtime(runtime);
             bail!(ended_text(target));
         }
@@ -3788,7 +3821,7 @@ impl BridgeServer {
                         &role,
                         error,
                     )?);
-                    self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
+                    self.retire_ended_runtime(&context.runtime_pin.runtime_id, context.target)?;
                 }
             }
         }
@@ -3821,7 +3854,7 @@ impl BridgeServer {
 
         while Instant::now() < lock_deadline {
             if !connected {
-                self.retire_ended_studio(&context.runtime_pin.runtime_id, context.target)?;
+                self.retire_ended_runtime(&context.runtime_pin.runtime_id, context.target)?;
             }
             let (result, found) = self.try_call_pinned_socket(context, &mut last_error, call)?;
             connected = found;
@@ -4166,6 +4199,10 @@ impl BridgeServer {
     pub(crate) fn drain_socket_notifications(&self, socket: &mut BridgeSocket) -> bool {
         let mut closed = false;
         if socket.socket.get_mut().set_nonblocking(true).is_ok() {
+            socket
+                .socket
+                .get_ref()
+                .set_read_timeout(Some(Duration::ZERO));
             // Inventory is observational: a chatty client must not monopolize it.
             for _ in 0..128 {
                 match socket.socket.read() {
@@ -4180,7 +4217,10 @@ impl BridgeServer {
                         let _ = socket.socket.send(Message::Pong(payload));
                     }
                     Err(tungstenite::Error::Io(error))
-                        if error.kind() == io::ErrorKind::WouldBlock =>
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
                     {
                         break;
                     }
@@ -4740,9 +4780,9 @@ impl BridgeServer {
     }
 
     pub(crate) fn configure_request_timeout(bridge_socket: &mut BridgeSocket, timeout: Duration) {
-        let _ = bridge_socket
+        bridge_socket
             .socket
-            .get_mut()
+            .get_ref()
             .set_read_timeout(Some(timeout));
         let _ = bridge_socket
             .socket
@@ -4790,13 +4830,6 @@ impl BridgeServer {
             params: crate::settings::held::AsPayloads(params),
             profile: crate::app::profile::enabled().then_some(true),
         })?;
-        if payload.len() > MAX_BRIDGE_REQUEST_BYTES {
-            bail!(
-                "Bridge request for {method} is {} bytes, above the {MAX_BRIDGE_REQUEST_BYTES}-byte safety limit",
-                payload.len()
-            );
-        }
-
         Ok(payload)
     }
 
@@ -4882,9 +4915,9 @@ impl BridgeServer {
             } else {
                 remaining.min(BRIDGE_QUICK_SOCKET_ATTEMPT_TIMEOUT)
             };
-            let _ = bridge_socket
+            bridge_socket
                 .socket
-                .get_mut()
+                .get_ref()
                 .set_read_timeout(Some(poll_timeout));
             let message = match bridge_socket.socket.read() {
                 Ok(message) => message,
@@ -5019,7 +5052,11 @@ impl BridgeServer {
                 }
                 Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                 Message::Close(frame) => {
-                    bail!("Bridge closed while waiting for {method}: {frame:?}");
+                    let why = frame.map_or_else(
+                        || "Studio was closed or restarted, or loaded its plugins again".into(),
+                        |frame| frame.to_string(),
+                    );
+                    bail!("Bridge closed while waiting for {method}: {why}");
                 }
             }
         }
@@ -5305,7 +5342,7 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
 
 /// What to say when more work waits for this computer's processors than they
 /// can do.
-fn overload() -> Option<String> {
+pub(crate) fn overload() -> Option<String> {
     #[cfg(unix)]
     {
         let cores = thread::available_parallelism().ok()?.get();

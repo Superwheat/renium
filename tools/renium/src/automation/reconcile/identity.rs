@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::StudioReopenTarget;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PairIdentity {
@@ -79,6 +80,14 @@ impl PairIdentity {
             hash.update(local_file.as_bytes());
         }
         crate::system::files::hex(&hash.finalize())
+    }
+
+    pub(super) fn target(&self) -> StudioReopenTarget {
+        StudioReopenTarget {
+            file: self.local_file.as_ref().map(PathBuf::from),
+            game_id: self.game_id,
+            place_id: self.place_id,
+        }
     }
 
     pub(crate) fn same_pair(&self, other: &Self) -> bool {
@@ -229,9 +238,18 @@ pub(crate) struct PairRecord {
     /// What verify mode found different, path by path (`push:` / `pull:`).
     #[serde(default)]
     pub(crate) differences: Vec<String>,
+    /// Whether Studio holds what no file of the project can say, which only a
+    /// comparison of both sides whole tells.
+    #[serde(default)]
+    pub(crate) studio_differs: bool,
 }
 
 impl PairRecord {
+    /// The state of Studio in which it holds the last sync and nothing else.
+    pub(crate) fn synced_checkpoint(&self) -> Option<&StudioCheckpoint> {
+        (self.studio_checkpoint.as_ref()).filter(|_| !self.studio_differs)
+    }
+
     /// Whether conflicts or verify differences wait for a decision; writes
     /// hold until they are settled.
     pub(crate) fn has_open_review(&self) -> bool {
@@ -322,24 +340,12 @@ pub(crate) fn saved_pair_identities(root: &Path, experience: &Path) -> Result<Ve
 pub(crate) fn saved_studio_target_for_root(
     root: &Path,
     experience: &Path,
-) -> Result<Option<crate::automation::StudioReopenTarget>> {
+) -> Result<Option<StudioReopenTarget>> {
     let mut targets = Vec::new();
     for identity in saved_pair_identities(root, experience)? {
-        let file = identity
-            .local_file
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        let game_id = identity.game_id.filter(|id| *id > 0);
-        let place_id = identity.place_id.filter(|id| *id > 0);
-        if file.is_none() && place_id.is_none() {
-            continue;
-        }
-        let target = crate::automation::StudioReopenTarget {
-            file,
-            game_id,
-            place_id,
-        };
-        if !targets.contains(&target) {
+        let mut target = identity.target();
+        target.file = target.file.filter(|path| path.is_file());
+        if target.names_a_place() && !targets.contains(&target) {
             targets.push(target);
         }
     }
@@ -418,8 +424,10 @@ pub(super) fn write_full_record(
     context: &BoundContext,
     key: &str,
     record: &PairRecord,
+    synced: &[PathBuf],
 ) -> Result<()> {
     write_record(context, key, record)?;
+    settle_aside(Path::new(&context.root), key, synced, false)?;
     let path = pull_state_path(Path::new(&context.root), key);
     if let Err(error) = fs::remove_file(path)
         && error.kind() != io::ErrorKind::NotFound

@@ -137,7 +137,8 @@ impl<'a> Folders<'a> {
 /// The stores the last sync had and the files lost, from the project's root.
 fn lost_since<'a>(root: &Path, synced: &'a SyncedFiles) -> impl Iterator<Item = &'a PathBuf> {
     let stores = synced.hashes.keys().filter(|path| is_store_path(path));
-    stores.filter(move |store| !root.join(store).exists())
+    let lost = stores.filter(|store| !root.join(store).exists());
+    still_gone(root, lost.collect()).into_iter()
 }
 
 fn names_of(path: &Path) -> Place {
@@ -424,10 +425,18 @@ fn follow_moves(
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
         files = folders.script_files();
     }
-    let held = files.iter().collect::<HashSet<_>>();
-    let gone = (synced.hashes.iter())
-        .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
-        .collect::<Vec<_>>();
+    let missing = |files: &[PathBuf]| {
+        let held = files.iter().collect::<HashSet<_>>();
+        (synced.hashes.iter())
+            .filter(|(path, _)| is_source_path(path) && !held.contains(&root.join(path)))
+            .collect::<Vec<_>>()
+    };
+    let mut gone = missing(&files);
+    let paths = gone.iter().map(|(path, _)| path);
+    if still_gone(root, paths.collect()).len() < gone.len() {
+        files = folders.script_files();
+        gone = missing(&files);
+    }
     // A store that gives a script another place than the last sync did, such
     // as after a move no sync has sent.
     let mut edited = folders.named.keys().cloned().collect::<BTreeSet<_>>();
@@ -529,10 +538,10 @@ fn follow_moves(
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script
-/// that moved from or to one of those, the files that took another name along,
-/// and the files gone from there, each with the other form its script's file has
-/// now, but for those gone with a store. One that moved to such a service is
-/// refused.
+/// that moved from or to one of those, and of each other that moved in such a
+/// store, the files that took another name along, and the files gone from there,
+/// each with the other form its script's file has now, but for those gone with a
+/// store. One that moved to such a service is refused.
 pub(crate) fn with_moved(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -546,18 +555,28 @@ pub(crate) fn with_moved(
         (store.strip_prefix(root)).is_ok_and(|store| lost.contains(&store.to_path_buf()))
     };
     let mut paths = BTreeSet::new();
-    let (along, scripts) =
+    let mut left = HashSet::new();
+    let (along, mut scripts) =
         (followed.into_iter()).partition::<Vec<_>, _>(|script| script.from.is_empty());
-    for script in scripts {
-        let gone = script.from == script.to && chosen.has_folder(&script.from);
-        if !gone && !chosen.has(&script.from) && !chosen.has(&script.to) {
-            continue;
+    loop {
+        let sent = |script: &mut Followed| {
+            let gone = script.from == script.to && chosen.has_folder(&script.from);
+            gone || chosen.has(&script.from)
+                || chosen.has(&script.to)
+                || script.stores.iter().any(|store| paths.contains(store))
+        };
+        let sent = scripts.extract_if(.., sent).collect::<Vec<_>>();
+        if sent.is_empty() {
+            break;
         }
-        if is_lost(&script.stores[1]) {
-            return Err(script.refused(root));
+        for script in sent {
+            if is_lost(&script.stores[1]) {
+                return Err(script.refused(root));
+            }
+            paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
+            paths.insert(script.file);
+            left.insert(place_key(&script.from));
         }
-        paths.extend(script.stores.into_iter().filter(|store| !is_lost(store)));
-        paths.insert(script.file);
     }
     let along = (along.into_iter())
         .filter(|script| paths.contains(&script.stores[0]))
@@ -568,7 +587,10 @@ pub(crate) fn with_moved(
         .filter(|path| is_source_path(path))
         .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
-        .filter(|path| script_place(root, path).is_some_and(|place| chosen.has(&place)))
+        .filter(|path| {
+            script_place(root, path)
+                .is_some_and(|place| chosen.has(&place) || left.contains(&place_key(&place)))
+        })
         .filter(|path| !path.exists())
         .flat_map(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
@@ -610,13 +632,17 @@ pub(crate) fn list_where_moved(
 /// `follow_moved_files` before a push of the files, with all their scripts in
 /// place where it sends a store. A push of chosen files follows where one of
 /// them moved, and sends the moved instances too, and the scripts that are
-/// gone from a chosen folder.
+/// gone from a chosen folder. A merged edit leaves the other scripts as they are.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &mut PushEditorChangesArgs,
 ) -> Result<()> {
-    if args.verify || !args.target_settings_ids.is_empty() || !args.target_properties.is_empty() {
+    if args.verify
+        || args.merged_from.is_some()
+        || !args.target_settings_ids.is_empty()
+        || !args.target_properties.is_empty()
+    {
         return Ok(());
     }
     let synced = synced_files(context, bridge)?;
@@ -660,12 +686,11 @@ pub(crate) fn follow_before_push(
 /// where the script holds instances and `Name.luau` where it holds none.
 pub(crate) fn script_file_form(path: &Path, holds: bool) -> Option<PathBuf> {
     let (file, folder) = (path.file_name()?.to_str()?, path.parent()?);
-    if let Some(kind) = file.strip_prefix("init.") {
-        let name = folder.file_name()?.to_str()?;
-        return (!holds).then(|| folder.with_file_name(format!("{name}.{kind}")));
-    }
     let naming = config::cached_script_naming(folder);
-    let name = crate::editor::paths::infer_source_script(file, &naming)?.1?;
+    let Some(name) = crate::editor::paths::infer_source_script(file, &naming)?.1 else {
+        let (name, kind) = (folder.file_name()?.to_str()?, file.strip_prefix("init")?);
+        return (!holds).then(|| folder.with_file_name(format!("{name}{kind}")));
+    };
     let kind = file.strip_prefix(&name)?;
     holds.then(|| folder.join(&name).join(format!("init{kind}")))
 }
@@ -1079,30 +1104,37 @@ impl Stores<'_> {
         Ok(self.last.get_mut(service).expect("the store is read above"))
     }
 
-    /// Where the files hold the script the last sync left as `id` in
-    /// `service`: a move the last sync has not sent may have taken it
+    /// Where the files hold the scripts the last sync left as `ids` in
+    /// `service`: a move the last sync has not sent may have taken one
     /// elsewhere.
-    fn now_at(&mut self, service: &str, id: &str) -> Result<Option<Place>> {
+    fn now_at(
+        &mut self,
+        service: &str,
+        mut ids: HashSet<String>,
+    ) -> Result<HashMap<String, Place>> {
         let others = self.folders.list().into_iter();
         let others = others.filter(|other| other != service);
+        let mut places = HashMap::new();
         for service in std::iter::once(service.to_string()).chain(others) {
+            if ids.is_empty() {
+                break;
+            }
             self.store(&service)?;
             let folder = &self.folders.named[&service];
             let store = &self.read[&service];
-            let Some(&row) = store.rows.get(id).filter(|row| store.is_script(**row)) else {
-                continue;
-            };
-            if store
-                .packed(&service, self.links.as_ref(), &[row])
-                .contains(&row)
-            {
-                return Ok(None);
-            }
-            let path = selected_editor_source_paths(&store.document, &service, folder, &[row]);
-            let path = path.into_iter().flatten().next();
-            return Ok(path.and_then(|path| self.folders.place(&path)));
+            let mut rows = (ids.iter())
+                .filter_map(|id| store.rows.get(id).copied())
+                .filter(|row| store.is_script(*row))
+                .collect::<Vec<_>>();
+            ids.retain(|id| (store.rows.get(id)).is_none_or(|row| !store.is_script(*row)));
+            let packed = store.packed(&service, self.links.as_ref(), &rows);
+            rows.retain(|row| !packed.contains(row));
+            let paths = selected_editor_source_paths(&store.document, &service, folder, &rows);
+            places.extend(rows.into_iter().zip(paths).filter_map(|(row, path)| {
+                Some((store.id(row).to_string(), self.folders.place(&path?)?))
+            }));
         }
-        Ok(None)
+        Ok(places)
     }
 
     /// The scripts of `service` whose files are gone from where its store has
@@ -1138,28 +1170,29 @@ impl Stores<'_> {
                     now: false,
                 }));
             }
-            let digest = match &was {
-                Some(Row { service, row, .. }) => {
-                    self.last(service)?;
-                    let (last, folder) = (&self.last[service], &self.folders.named[service]);
-                    let path =
-                        selected_editor_source_paths(&last.document, service, folder, &[*row]);
-                    let path = path.into_iter().flatten().next();
-                    let path = path
-                        .as_deref()
-                        .and_then(|path| path.strip_prefix(self.root).ok());
-                    path.and_then(|path| self.synced.hashes.get(path)).cloned()
-                }
-                None => None,
-            };
             scripts.push(Script {
                 was,
                 from: at.clone(),
                 id,
                 at,
                 holds,
-                digest: digest.unwrap_or_default(),
+                digest: String::new(),
             });
+        }
+        for (service, last) in &self.last {
+            let of_it = scripts.iter_mut().filter_map(|script| {
+                let was = script.was.as_ref().filter(|was| was.service == *service)?;
+                Some((was.row, &mut script.digest))
+            });
+            let (rows, digests) = of_it.unzip::<_, _, Vec<_>, Vec<_>>();
+            let folder = &self.folders.named[service];
+            let paths = selected_editor_source_paths(&last.document, service, folder, &rows);
+            for (digest, path) in digests.into_iter().zip(paths) {
+                let path = (path.as_deref()).and_then(|path| path.strip_prefix(self.root).ok());
+                if let Some(held) = path.and_then(|path| self.synced.hashes.get(path)) {
+                    digest.clone_from(held);
+                }
+            }
         }
         Ok(scripts)
     }
@@ -1204,9 +1237,8 @@ impl Stores<'_> {
                 places.insert(place_key(&at), path);
             }
         }
-        let mut scripts = Vec::new();
-        let mut unknown = Vec::new();
-        let mut respelled = BTreeMap::new();
+        let mut left = Vec::new();
+        let mut left_in = BTreeMap::<String, HashSet<String>>::new();
         for (path, digest) in gone {
             let Some(at) = self.folders.place(&self.root.join(path)) else {
                 continue;
@@ -1219,7 +1251,22 @@ impl Stores<'_> {
             // A push that met a conflict sends a script to its new place and
             // leaves the copy of the store as it was.
             let now = last.is_none();
-            let Some((row, id)) = last.or(script(self.store(&at[0])?)) else {
+            let found = last.or(script(self.store(&at[0])?));
+            if let Some((_, id)) = &found {
+                left_in.entry(at[0].clone()).or_default().insert(id.clone());
+            }
+            left.push((at, (*digest).clone(), now, found));
+        }
+        let mut now_at = HashMap::new();
+        for (service, ids) in left_in {
+            now_at.insert(service.clone(), self.now_at(&service, ids)?);
+        }
+        let mut scripts = Vec::new();
+        let mut known = HashSet::new();
+        let mut unknown = Vec::new();
+        let mut respelled = BTreeMap::new();
+        for (at, digest, now, found) in left {
+            let Some((row, id)) = found else {
                 // It has a new file to itself all the same.
                 if self.staged {
                     scripts.push(Script {
@@ -1228,7 +1275,7 @@ impl Stores<'_> {
                         id: String::new(),
                         at,
                         holds: false,
-                        digest: (*digest).clone(),
+                        digest,
                     });
                 }
                 continue;
@@ -1238,11 +1285,10 @@ impl Stores<'_> {
                 row,
                 now,
             });
-            let digest = (*digest).clone();
-            if scripts.iter().any(|known: &Script| known.id == id) {
+            if known.contains(&id) {
                 continue;
             }
-            let Some(now) = self.now_at(&at[0], &id)? else {
+            let Some(now) = now_at[&at[0]].get(&id).cloned() else {
                 unknown.push(Script {
                     was,
                     from: at.clone(),
@@ -1264,6 +1310,7 @@ impl Stores<'_> {
                     let holds = store
                         .at(&now)
                         .is_some_and(|row| !store.children[row].is_empty());
+                    known.insert(id.clone());
                     scripts.push(Script {
                         was,
                         from: at,
@@ -1279,14 +1326,12 @@ impl Stores<'_> {
             self.batch(&json!(respelled.into_values().collect::<Vec<_>>()))?;
             self.read.clear();
         }
+        let named = |script: &Script| (script.id.clone(), script.at[0].clone());
+        let mut known = scripts.iter().map(named).collect::<HashSet<_>>();
         for service in edited {
-            for script in self.left_behind(service, &places)? {
-                let same =
-                    |known: &Script| (&known.id, &known.at[0]) == (&script.id, &script.at[0]);
-                if !scripts.iter().any(same) {
-                    scripts.push(script);
-                }
-            }
+            let mut left = self.left_behind(service, &places)?;
+            left.retain(|script| known.insert(named(script)));
+            scripts.extend(left);
         }
         // A store that is gone may hold those that no other does.
         let (held, mut files) =
@@ -1566,16 +1611,15 @@ impl Stores<'_> {
         service: &str,
         files: &[&NewFile],
     ) -> Result<()> {
+        let last = self.last(service)?;
         let mut lost = Vec::new();
         for file in files {
-            let last = self.last(service)?;
-            if let Some(row) = last.at(&file.at).filter(|row| last.is_script(*row)) {
-                let id = last.id(row).to_string();
-                if self.now_at(service, &id)?.is_none() {
-                    lost.push(row);
-                }
-            }
+            let row = last.at(&file.at).filter(|row| last.is_script(*row));
+            lost.extend(row.map(|row| (row, last.id(row).to_string())));
         }
+        let ids = lost.iter().map(|(_, id)| id.clone()).collect();
+        let now = self.now_at(service, ids)?;
+        lost.retain(|(_, id)| !now.contains_key(id));
         let store = self.folders.store(service);
         let kept = (!lost.is_empty()).then(|| store.strip_prefix(self.root));
         let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
@@ -1585,7 +1629,7 @@ impl Stores<'_> {
         let mut rows = (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
             .collect();
-        for row in lost {
+        for (row, _) in lost {
             super::kept_scripts::give_instance(document, &last, row, &mut rows);
         }
         Ok(())
@@ -1826,15 +1870,15 @@ impl Stores<'_> {
         let mut ways = BTreeMap::<[String; 2], (usize, Step)>::new();
         let scripts = (moves.iter().map(|moving| place_key(&moving.to))).collect::<HashSet<_>>();
         for moving in std::mem::take(moves) {
+            if self.store(&moving.to[0])?.at(&moving.to).is_some() {
+                continue;
+            }
             let from = self.gone_to(&moving.at);
             let store = self.store(&from[0])?;
             let Some(row) = store.at(&from) else {
                 continue;
             };
             let id = store.id(row).to_string();
-            if self.store(&moving.to[0])?.at(&moving.to).is_some() {
-                continue;
-            }
             let step = match self.moved_folder(row, (&from, &moving.to), &scripts)? {
                 Some(folder) => folder,
                 None => Step {
@@ -2165,6 +2209,79 @@ mod tests {
         );
         assert_eq!(server[1], "Deep Deep2");
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn both_forms_of_a_script_file_stand_at_one_place() {
+        let root = project_dir("script-file-forms");
+        let folder = root.join("src/ReplicatedStorage/Kit");
+        for name in ["init", "Kit", "Kit.spec", "init.spec", "init.server_2"] {
+            for kind in ["luau", "lua", "server.luau", "client.luau", "plugin.luau"] {
+                let file = folder.join(format!("{name}.{kind}"));
+                let other = other_file_form(&file).unwrap();
+                let places = [&file, &other].map(|file| script_place(&root, file).unwrap());
+                assert_eq!(places[0], places[1], "{}", file.display());
+                assert_eq!(other_file_form(&other), Some(file));
+            }
+        }
+    }
+
+    /// `Kit/init.spec.luau` is the file of a script in Kit, not of Kit.
+    #[test]
+    fn a_script_whose_name_starts_with_init_keeps_its_file() -> Result<()> {
+        let scripts = [
+            ("Kit/init.luau", "Kit", "ModuleScript", 0),
+            ("Kit.spec.luau", "Kit.spec", "ModuleScript", 0),
+            ("Kit/init.spec.luau", "init.spec", "ModuleScript", 1),
+            ("Kit/init.story.server.luau", "init.story", "Script", 1),
+            ("Kit/init.test.client.luau", "init.test", "LocalScript", 1),
+            ("Kit/init.server_2.luau", "init.server_2", "ModuleScript", 1),
+        ];
+        for (reach, known, held) in [
+            (Reach::Replacing, 6, 6),
+            (Reach::Replacing, 2, 6),
+            (Reach::Whole, 2, 6),
+            (Reach::Moves, 2, 2),
+        ] {
+            let root = project_dir("scripts-named-init");
+            let source = root.join("src");
+            let store = service_settings_path(&source.join("ReplicatedStorage"));
+            write_store(&store, &new_store_document(&store, "ReplicatedStorage")?)?;
+            let mut document = SettingsBytecode::read_file(&store)?;
+            for (_, name, class, parent) in &scripts[..known] {
+                (document.instances).push(settings_instance(*name, *name, *class, Some(*parent)));
+            }
+            write_store(&store, &document)?;
+            let file = |name: &str| Path::new("src/ReplicatedStorage").join(name);
+            for (name, ..) in scripts {
+                crate::system::files::atomic_write_file(&root.join(file(name)), name.as_bytes())?;
+            }
+            let synced = scripts[..known].iter();
+            let synced = synced.map(|(name, ..)| (file(name), sha256_hex(name.as_bytes())));
+            let synced = SyncedFiles {
+                hashes: Arc::new(synced.collect()),
+                ..Default::default()
+            };
+            follow_moves((&root, &source), &synced, None, reach)?;
+            for (name, ..) in scripts {
+                assert_eq!(fs::read_to_string(root.join(file(name)))?, name);
+            }
+            let files = crate::automation::tools::script_files(&source);
+            assert_eq!(files.len(), scripts.len(), "{files:?}");
+            let document = SettingsBytecode::read_file(&store)?;
+            let mut names = document.instances[1..]
+                .iter()
+                .map(|row| (&*row.name, row.parent_index));
+            let mut wanted = scripts[..held]
+                .iter()
+                .map(|(_, name, _, parent)| (*name, Some(*parent)));
+            assert_eq!(
+                names.by_ref().collect::<BTreeSet<_>>(),
+                wanted.by_ref().collect()
+            );
+            fs::remove_dir_all(root)?;
+        }
         Ok(())
     }
 

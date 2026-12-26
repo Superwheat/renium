@@ -1,4 +1,6 @@
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -30,6 +32,45 @@ pub(crate) fn settings_instance(
     )
 }
 
+/// The folder of this crate. A test program built on another system names it
+/// without the drive Windows reads it from.
+pub(crate) fn source_dir() -> PathBuf {
+    std::path::absolute(env!("CARGO_MANIFEST_DIR")).unwrap()
+}
+
+/// Both ends of a new connection within this computer.
+pub(crate) fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let served = accept_from(&listener, &client);
+    (client, served)
+}
+
+/// The listener's end of the connection of `client`. A client of another
+/// program that still tries the port's last owner can come before it.
+fn accept_from(listener: &TcpListener, client: &TcpStream) -> TcpStream {
+    let own = client.local_addr().unwrap();
+    loop {
+        let (served, from) = listener.accept().unwrap();
+        if from == own {
+            return served;
+        }
+    }
+}
+
+#[test]
+fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let [mut stranger, mut client] =
+        [(); 2].map(|()| TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    stranger.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    client.write_all(b"ours").unwrap();
+    let mut received = [0; 4];
+    let mut served = accept_from(&listener, &client);
+    served.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"ours");
+}
+
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -42,6 +83,25 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     crate::system::files::canonical_path(&path)
         .map(crate::system::files::strip_extended_prefix)
         .unwrap_or(path)
+}
+
+/// A process that outlives the test unless something stops it.
+pub(crate) fn sleeper() -> std::process::Child {
+    let mut command = if cfg!(windows) {
+        let mut command = crate::system::tools::hidden_command("ping");
+        command.args(["-n", "60", "127.0.0.1"]);
+        command
+    } else {
+        let mut command = crate::system::tools::hidden_command("sleep");
+        command.arg("60");
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// An empty project whose stores already have their place below `instances`.
@@ -139,6 +199,11 @@ pub(crate) fn run_seeds_and(
                     }))
                     .unwrap_or_else(|_| Err("it panicked".to_string()));
                     if let Err(failure) = outcome {
+                        if asked.is_some() {
+                            // Past the test's capture: a run that is stopped
+                            // has told what it found.
+                            let _ = writeln!(std::io::stderr(), "seed {seed}: {failure}");
+                        }
                         let steps = match replay {
                             Some(_) => format!("{}\n", log.join("\n")),
                             None => String::new(),

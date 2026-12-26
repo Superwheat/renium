@@ -737,15 +737,22 @@ fn stage_tree_node(
             node.class_name.as_deref().or(container_class),
             node.id.as_deref(),
         )?;
-        update_stage_instance(
-            stage,
-            target,
-            class_name,
-            node.id.as_deref(),
-            &properties,
-            &attributes,
-            node.tags.as_deref(),
-        )?;
+        // A node that nothing fills describes the first of its name.
+        let mut ordinals = active_target_ordinals(target);
+        if node.path.is_none() {
+            ordinals.resize(target.len(), 1);
+        }
+        with_target_parts(target, &ordinals, |target| {
+            update_stage_instance(
+                stage,
+                target,
+                class_name,
+                node.id.as_deref(),
+                &properties,
+                &attributes,
+                node.tags.as_deref(),
+            )
+        })?;
     }
     for (name, value) in &node.children {
         if name.starts_with('$') {
@@ -1006,11 +1013,10 @@ fn update_stage_instance(
         let selected = ordinal.unwrap_or(1);
         let (matched, match_count) =
             select_named_child(&document, Some(parent_index), name, selected);
-        if ordinal.is_none() && match_count > 1 {
+        if ordinal.is_none() && final_node && match_count > 1 {
             bail!(
-                "Projection target '{}' is ambiguous because '{}' has duplicate children",
-                target.join("."),
-                name
+                "The project files hold {} {match_count} times, and a file or folder of the project goes into it too. Give each of them a name of its own.",
+                target.join(".")
             );
         }
         if selected > match_count + 1 {
@@ -1813,6 +1819,8 @@ fn select_named_child(
     (found, count)
 }
 
+/// The instance at `target`: of several with one name the one its ordinal
+/// tells, or the first.
 pub(super) fn find_document_target_optional_with_ordinals(
     document: &SettingsBytecode,
     target: &[String],
@@ -1829,14 +1837,6 @@ pub(super) fn find_document_target_optional_with_ordinals(
         found = matched;
         if match_count == 0 {
             return Ok(None);
-        }
-        let ordinal = ordinals.get(depth).copied();
-        if ordinal.is_none() && match_count > 1 {
-            bail!(
-                "Projection target '{}' is ambiguous at '{}'",
-                target.join("."),
-                name
-            );
         }
         if selected > match_count {
             return Ok(None);

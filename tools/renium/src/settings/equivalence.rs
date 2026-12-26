@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::EXTERNAL_SOURCE_MARKER;
 use super::bytecode::{
-    SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
+    SETTINGS_BINARY_VERSION, SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
     encode_settings_bytecode_over, is_known_default_property_value, is_reference_object,
 };
 #[cfg(test)]
@@ -136,6 +136,11 @@ fn align_settings_bytes(
     if reference_bytes == observed_bytes {
         return Ok(SettingsAlignment::Equivalent);
     }
+    if !keep_viewport_camera
+        && let Some(aligned) = aligned_in_place(reference_bytes, observed_bytes)?
+    {
+        return Ok(aligned);
+    }
     let decode_started = std::time::Instant::now();
     let cache_key = settings_alignment_cache_key(reference_bytes, observed_bytes);
     if cache_key.is_some_and(settings_alignment_is_cached) {
@@ -166,6 +171,74 @@ fn align_settings_bytes(
             previous: Some(reference_bytes),
         },
     )
+}
+
+/// `align_settings_bytes` of two stores in blocks that hold the same instances
+/// under the same ids and most of them in the same blocks, from those with
+/// other values alone; `None` where the whole documents have to say.
+fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<SettingsAlignment>> {
+    use crate::settings::bytecode::blocks::{
+        BlockStore, RowBatches, is_block_store, values_unlike,
+    };
+    if !is_block_store(reference) || !is_block_store(observed) {
+        return Ok(None);
+    }
+    let held = BlockStore::open(reference)?.blocks_held_by(&BlockStore::open(observed)?)?;
+    if held.iter().filter(|held| **held).count() * 2 < held.len() {
+        return Ok(None);
+    }
+    let Some(unlike) = values_unlike(reference, observed)? else {
+        return Ok(None);
+    };
+    let places = |names: &BTreeSet<String>| {
+        ["UniqueId", "CurrentCamera"]
+            .iter()
+            .any(|name| names.contains(*name))
+    };
+    if unlike.values().any(places) {
+        return Ok(None);
+    }
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let store = RowBatches::open_holding(reference)?;
+    let ids = store.ids();
+    let mut seen = AHashSet::with_capacity(ids.len());
+    // Another session gives its own ids to other instances again.
+    let told_by_ids = |row: &usize| {
+        std::iter::successors(Some(*row), |row| store.structure()[*row].parent_index)
+            .all(|row| !ids[row].starts_with("debug:"))
+    };
+    if !ids.iter().all(|id| seen.insert(id.as_str())) || !rows.iter().all(told_by_ids) {
+        return Ok(None);
+    }
+    let roots = SettingsBytecode {
+        version: SETTINGS_BINARY_VERSION,
+        instances: (store.structure().iter())
+            .filter(|instance| instance.parent_index.is_none())
+            .cloned()
+            .collect(),
+    };
+    let mut held = store.read(&rows)?;
+    let mut now = RowBatches::open_holding(observed)?.read(&rows)?;
+    for instance in held.iter_mut().chain(&mut now) {
+        stabilize_instance_references(instance, &ids);
+    }
+    if canonicalize_instances(&mut held).is_err() || canonicalize_instances(&mut now).is_err() {
+        return Ok(None);
+    }
+    let no_ids = AHashMap::new();
+    let paired = PairedStoreIds {
+        service: store_service(&roots),
+        left: &no_ids,
+        right: &no_ids,
+    };
+    let same = held.iter().zip(&now).all(|(held, now)| {
+        (held.class_name == "PackageLink" || values_equal_with_ids(held, now, paired))
+            && !instance_adds_values(held, now)
+    });
+    Ok(Some(match same {
+        true => SettingsAlignment::Equivalent,
+        false => SettingsAlignment::Changed(observed.to_vec()),
+    }))
 }
 
 /// A pull's alignment for a caller that holds both stores decoded already:
@@ -4066,8 +4139,12 @@ fn prepare_subtree_levels(
 
 #[inline]
 fn property_name_is_stable_no_ref(name: &str, value: &Value) -> bool {
-    // Studio adds the last two to a mesh the files made, once it has loaded.
-    !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
+    // Studio adds the last two to a mesh the files made, once it has loaded,
+    // and an empty Content where a place it opens has none.
+    let is_no_content =
+        name.ends_with("Content") && value["_type"] == "Content" && value["value"] == "";
+    !is_no_content
+        && !matches!(name, "ScriptGuid" | "MeshSize" | "PhysicalConfigData")
         && !reconciliation_property_is_derived(name)
         && !reconciliation_property_is_metadata(name, value)
 }
@@ -9821,13 +9898,15 @@ pub(crate) fn reconciliation_property_is_unknown_when_absent(
     class_name: &str,
     name: &str,
 ) -> bool {
-    // Every capture and store spells a script's Disabled flag as Enabled and
-    // carries it only for a disabled script, so a record without it says the
-    // script is enabled; reflection alone would call the field unserialized.
+    // Every capture and store spells a script's Disabled flag and a weld's
+    // State of 0 as Enabled and carries it only for a disabled one, so a record
+    // without it says it is enabled; reflection alone would call the field
+    // unserialized.
     if name == "Enabled"
-        && database.is_some_and(|database| {
-            crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
-        })
+        && (class_name == "WeldConstraint"
+            || database.is_some_and(|database| {
+                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BaseScript")
+            }))
     {
         return false;
     }
@@ -11139,6 +11218,120 @@ mod tests {
             aligned.instances[2].properties["Value"]["settingsId"],
             "editor:target"
         );
+    }
+
+    /// Two stores of the same instances align by those that hold other values
+    /// as their whole documents do.
+    #[test]
+    fn stores_of_the_same_instances_align_by_their_unlike_rows_as_whole_documents_do() {
+        let instance = |id: &str, class: &str, parent, properties: Value| {
+            let mut instance =
+                SettingsBytecodeInstance::new(id.into(), class.into(), class.into(), parent);
+            instance.properties = properties.as_object().unwrap().clone();
+            instance
+        };
+        let store = |changes: &[(usize, &str, Value)]| {
+            let mut instances = vec![
+                instance(
+                    "root",
+                    "Workspace",
+                    None,
+                    json!({"CurrentCamera": {"_type": "Ref", "settingsId": "store:camera"}}),
+                ),
+                instance(
+                    "store:camera",
+                    "Camera",
+                    Some(0),
+                    json!({"FieldOfView": 70}),
+                ),
+                instance("store:part", "Part", Some(0), json!({"Transparency": 0.1})),
+                instance(
+                    "22a2",
+                    "ObjectValue",
+                    Some(0),
+                    json!({"Value": {"_type": "Ref", "settingsId": "store:part"}}),
+                ),
+                instance(
+                    "store:link",
+                    "PackageLink",
+                    Some(2),
+                    json!({"VersionNumber": 1}),
+                ),
+                instance("debug:0_7", "Decal", Some(2), json!({"Transparency": 0})),
+            ];
+            instances.extend((0..9_000).map(|index| {
+                let id = format!("store:{index}");
+                SettingsBytecodeInstance::new(id, format!("F{index}"), "Folder".into(), Some(0))
+            }));
+            for (row, name, value) in changes {
+                (instances[*row].properties).insert((*name).into(), value.clone());
+            }
+            let version = SETTINGS_BINARY_VERSION;
+            encode_settings_bytecode(&SettingsBytecode { version, instances }).unwrap()
+        };
+        let documents = |alignment| match alignment {
+            SettingsAlignment::Equivalent => None,
+            SettingsAlignment::Changed(bytes) => {
+                let mut document = decode_settings_bytecode(&bytes).unwrap();
+                stabilize_settings_reference_ids(&mut document);
+                Some(document.instances)
+            }
+        };
+        let reference = store(&[]);
+        for (changes, in_place, equivalent) in [
+            (vec![(2, "Transparency", json!(0.75))], true, false),
+            (vec![(2, "Transparency", json!(0.1_f32))], true, true),
+            (
+                vec![(3, "Value", json!({"_type": "Ref", "instanceIndex": 3}))],
+                true,
+                true,
+            ),
+            (
+                vec![(3, "Value", json!({"_type": "Ref", "instanceIndex": 2}))],
+                true,
+                false,
+            ),
+            (vec![(4, "VersionNumber", json!(2))], true, true),
+            (vec![(5, "Transparency", json!(0.5))], false, false),
+            (
+                vec![
+                    (4, "VersionNumber", json!(2)),
+                    (1, "FieldOfView", json!(50)),
+                ],
+                true,
+                false,
+            ),
+            (
+                vec![(
+                    2,
+                    "UniqueId",
+                    json!({"_type": "UniqueId", "value": "00000000000000000000000000000a01"}),
+                )],
+                false,
+                false,
+            ),
+        ] {
+            let observed = store(&changes);
+            let told = aligned_in_place(&reference, &observed).unwrap();
+            assert_eq!(told.is_some(), in_place, "{changes:?}");
+            let whole = align_settings_documents(
+                decode_settings_bytecode(&reference).unwrap(),
+                decode_settings_bytecode(&observed).unwrap(),
+                AlignmentInput {
+                    observed_bytes: ObservedBytes::Given(&observed),
+                    keep_viewport_camera: false,
+                    cache_key: None,
+                    started: Instant::now(),
+                    stored_as_observed: None,
+                    previous: Some(&reference),
+                },
+            );
+            let whole = documents(whole.unwrap());
+            assert_eq!(whole.is_none(), equivalent, "{changes:?}");
+            if let Some(told) = told {
+                assert_eq!(documents(told), whole, "{changes:?}");
+            }
+        }
     }
 
     #[test]

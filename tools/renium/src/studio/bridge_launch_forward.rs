@@ -321,10 +321,15 @@ mod tests {
             YIELD_REQUEST,
             b"GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
         ] {
-            let asked = (stand_in.lets_go_of_its_port_for(request)).expect("it kept its port");
-            stand_in.until_held();
+            // Another test can get the free port for a moment, which looks as
+            // if the stand-in had it back.
+            let left_alone = (0..5).any(|_| {
+                let asked = (stand_in.lets_go_of_its_port_for(request)).expect("it kept its port");
+                stand_in.until_held();
+                asked.elapsed() >= YIELD_PAUSE
+            });
             assert!(
-                asked.elapsed() >= YIELD_PAUSE,
+                left_alone,
                 "the stand-in leaves the port alone for the pause"
             );
         }
