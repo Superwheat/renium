@@ -4338,6 +4338,7 @@ pub(super) struct PushEditorChangesArgs {
     pub(super) changed_paths_files: Vec<PathBuf>,
     #[arg(
         help = "Only push these settings IDs",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         short = 'i',
         long = "target-settings-id",
         alias = "id"
