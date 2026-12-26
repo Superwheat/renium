@@ -55,7 +55,7 @@ pub(crate) struct Places(ahash::AHashMap<(Vec<String>, Vec<usize>), Vec<usize>>)
 
 impl Places {
     /// Gives the instance at `segments` its other place.
-    fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
+    pub(crate) fn stand(&self, segments: &[String], ordinals: &mut Vec<usize>) {
         if !self.0.is_empty()
             && let Some(place) = (self.0).get(&(segments.to_vec(), ordinals.clone()))
         {
