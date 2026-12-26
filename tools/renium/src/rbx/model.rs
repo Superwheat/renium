@@ -417,12 +417,12 @@ impl RbxPlaceFormat {
 
     /// `read` without the values of a binary file that are their reflection
     /// default bit for bit: those are named by instance instead, so that a
-    /// reader states them again where it needs them. What `left_out` names of
-    /// a class is not read. An XML file is read whole.
+    /// reader states them again where it needs them. Of a class for which `wanted` gives
+    /// names, in lower case, only those are read. An XML file is read whole.
     pub(crate) fn read_sparse(
         self,
         path: &Path,
-        left_out: &dyn Fn(&str) -> HashSet<String>,
+        wanted: &dyn Fn(&str) -> Option<HashSet<String>>,
     ) -> Result<rbx_binary::SparseDom> {
         let (Self::Binary, reader) = self.open(path)? else {
             return Ok(rbx_binary::SparseDom {
@@ -431,7 +431,7 @@ impl RbxPlaceFormat {
             });
         };
         rbx_binary::Deserializer::new()
-            .deserialize_sparse_without(reader, left_out)
+            .deserialize_sparse_of(reader, wanted)
             .with_context(|| format!("Failed to read {}", path.display()))
     }
 
