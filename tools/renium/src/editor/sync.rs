@@ -5954,6 +5954,20 @@ fn push_with_root_availability(
     )
 }
 
+/// Leaves out of a push of files what Studio holds already, by the last sync
+/// and by what the push found.
+fn leave_held_values(changes: &mut EditorChangeSet, args: &PushEditorChangesArgs) -> Result<()> {
+    if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
+        && args.edited_values.is_empty()
+    {
+        let whole = sends_whole_instances(args, changes);
+        let leave = crate::automation::reconcile::leave_held_values;
+        leave(changes, &last.state, &mut found.lock_recover(), whole)?;
+        super::native_roots::normalize_resets(changes)?;
+    }
+    Ok(())
+}
+
 fn push_with_reader_platform(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -6047,14 +6061,7 @@ fn push_with_reader_platform(
             filtered,
         });
     }
-    if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
-        && args.edited_values.is_empty()
-    {
-        let whole = sends_whole_instances(&args, &changes);
-        let leave = crate::automation::reconcile::leave_held_values;
-        leave(&mut changes, &last.state, &mut found.lock_recover(), whole)?;
-        super::native_roots::normalize_resets(&mut changes)?;
-    }
+    leave_held_values(&mut changes, &args)?;
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
     } else {
