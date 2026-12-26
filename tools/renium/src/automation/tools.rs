@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::mcp::checks::quoted;
-use crate::app::output::{automation_token, print_json_output, print_tables};
+use crate::app::output::{print_json_output, print_tables};
 use crate::automation::luau_outline::{
     LuauPart, Part, luau_functions, luau_functions_around, luau_parts,
 };
@@ -221,9 +221,7 @@ pub(crate) fn asset_search_command(args: AssetSearchArgs) -> anyhow::Result<()> 
         anyhow::ensure!(!ids.is_empty(), "Nothing was found for {:?}", args.query);
         let output = match shot {
             Some(file) => std::path::absolute(file)?,
-            None => {
-                crate::system::captures::new_file(&format!("{}.png", automation_token("assets")))?
-            }
+            None => crate::system::captures::new_file("assets", "png")?,
         };
         let missing = crate::cloud::assets::pictures::sheet(&ids, &output)?;
         result["shot"] = json!(output);

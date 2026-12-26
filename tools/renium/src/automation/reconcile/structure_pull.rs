@@ -1049,14 +1049,11 @@ pub(super) fn restructured_stores(
     let premise = match proof {
         None => ScopedPremise::Held,
         Some(proof) => {
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
-                BridgeTarget::Edit,
+            let state = studio_change_state(
+                bridge,
                 runtime,
-                Some(Duration::from_secs(10)),
+                json!({"start": false, "verifyPushProof": proof, "scopePushProof": true}),
             )?;
-            ensure_plugin_api_ok(&state)?;
             let since = ProofScope::parse(&state["pushProofScope"]);
             if state["pushProofMatches"] == true {
                 ScopedPremise::Held

@@ -161,7 +161,7 @@ function BridgePerformance.create(context)
 			table.move(RENDER_FIELDS, 1, #RENDER_FIELDS, #frames + 1, frames)
 			table.move(DRAW_FIELDS, 1, #DRAW_FIELDS, #counters + 1, counters)
 		else
-			notes[1] = "the counters of drawing exist only in Edit and on a play client (--player 1)"
+			notes[1] = "counters of drawing: only with -p 1 and in Edit"
 		end
 		frames, counters = selectFields(frames, missing), selectFields(counters, missing)
 		if context.client and table.find(counters, "DataReceiveKbps") and stats.DataReceiveKbps == 0 then

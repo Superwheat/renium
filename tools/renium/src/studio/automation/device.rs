@@ -493,7 +493,11 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
     }
     if args.devices.len() < 2 {
         let device = args.devices.first().map(String::as_str);
-        return print_json_result(&step(&args, device, args.shot.clone())?, false);
+        let mut entry = step(&args, device, args.shot.clone())?;
+        if crate::app::output::compact_text_output() {
+            entry = short(entry, &args);
+        }
+        return print_json_result(&entry, false);
     }
     let mut ok = true;
     let mut devices = Vec::new();
@@ -505,6 +509,28 @@ pub(crate) fn command(args: StudioDeviceArgs) -> Result<()> {
         devices.push(row(entry, device));
     }
     print_json_result(&json!({ "ok": ok, "devices": devices }), false)
+}
+
+/// What a change of the device leaves on the screen, and the names of a list.
+fn short(mut answer: Value, args: &StudioDeviceArgs) -> Value {
+    if args.action == "list" && !args.details {
+        return answer["devices"].take();
+    }
+    if !matches!(args.action.as_str(), "set" | "stop") || args.details {
+        return answer;
+    }
+    let failed = answer["ok"] != true;
+    let scaling = args
+        .scaling_mode
+        .as_ref()
+        .map(|_| answer["scalingMode"].take());
+    let mut short = row(answer, "off");
+    if !short["clients"].is_null() {
+        short["device"].take();
+    }
+    short["ok"] = failed.then_some(false).into();
+    short["scalingMode"] = scaling.unwrap_or_default();
+    compact_json(short)
 }
 
 /// The file to keep a picture in, or `None` for one of Renium's own.

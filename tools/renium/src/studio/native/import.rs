@@ -3153,16 +3153,24 @@ fn prepare_import_groups(
     let wanted = (absent.iter())
         .flat_map(|above| above.roots.values().flatten())
         .collect::<HashSet<_>>();
+    let service_of = |referent: RbxRef| {
+        let above = |at: &RbxRef| Some(build.dom.get_by_ref(*at)?.parent());
+        std::iter::successors(Some(referent), above).find_map(|at| {
+            let mut roots = build.service_roots.iter();
+            roots.find_map(|(service, root)| (*root == at).then_some(service))
+        })
+    };
+    // An id is that of one instance only in its own store.
     let by_id = (build.settings_ids_by_ref.iter())
         .filter(|(_, id)| wanted.contains(id))
-        .map(|(referent, id)| (id, *referent))
+        .filter_map(|(referent, id)| Some(((service_of(*referent)?, id), *referent)))
         .collect::<HashMap<_, _>>();
     for above in absent {
         let ids = (above.roots.iter())
             .flat_map(|(name, ids)| ids.iter().map(move |id| (name, id)))
             .collect::<HashSet<_>>();
         let parent = (ids.iter())
-            .find_map(|(_, id)| build.dom.get_by_ref(*by_id.get(id)?))
+            .find_map(|(_, id)| build.dom.get_by_ref(*by_id.get(&(&above.service, *id))?))
             .and_then(|root| build.dom.get_by_ref(root.parent()));
         let (roots, root_settings_ids) = (parent.into_iter())
             .flat_map(|parent| parent.children())

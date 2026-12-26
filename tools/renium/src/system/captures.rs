@@ -1,11 +1,40 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::app::timing::current_millis;
+
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const KEEP_BYTES: u64 = 1 << 30;
+/// The start of 2026, for short names.
+const NAMES_SINCE: u64 = 1_767_225_600_000;
+
+pub(crate) fn new_file(kind: &str, extension: &str) -> Result<PathBuf> {
+    file(&format!("{kind}-{}.{extension}", new_name()))
+}
+
+/// The milliseconds of its making in base 36, one later where two are made at
+/// once.
+fn new_name() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = (current_millis() as u64).saturating_sub(NAMES_SINCE);
+    let after = |last: u64| now.max(last + 1);
+    let last = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(after(last))
+        })
+        .unwrap_or_default();
+    let mut left = after(last);
+    let mut name = Vec::new();
+    while left > 0 {
+        name.push(char::from_digit((left % 36) as u32, 36).unwrap_or_default());
+        left /= 36;
+    }
+    name.iter().rev().collect()
+}
 
 fn directory() -> Result<PathBuf> {
     Ok(if cfg!(test) {
@@ -20,7 +49,7 @@ pub(crate) fn is_own(file: &Path) -> bool {
     directory().is_ok_and(|directory| file.parent() == Some(&directory))
 }
 
-pub(crate) fn new_file(name: &str) -> Result<PathBuf> {
+pub(crate) fn file(name: &str) -> Result<PathBuf> {
     let directory = directory()?;
     fs::create_dir_all(&directory)
         .with_context(|| format!("Failed to create {}", directory.display()))?;
@@ -88,4 +117,13 @@ fn captures_do_not_pile_up_and_recent_ones_stay() {
     remove_old(&root, 100);
     assert_eq!(kept(), ["1-first-client.mp4", "2-second-client.mp4"]);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_capture_has_a_short_name_of_its_own() {
+    let names = std::iter::repeat_with(new_name)
+        .take(500)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(names.len(), 500);
+    assert!(names.iter().all(|name| name.len() <= 8), "{names:?}");
 }
