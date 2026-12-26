@@ -67,7 +67,7 @@ fn a_push_holds_its_scripts_in_memory_unless_they_are_read_from_its_stage() -> R
     for composed in [false, true] {
         let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &[])?;
         let paths = project.entries.keys().cloned().collect();
-        let held = push_flow::stage_sent_paths(&stage, paths, &project, composed)?;
+        let held = push_flow::stage_sent_paths(&stage, (paths, &[]), &project, composed)?;
         let written = |path: &PathBuf| stage.project_root.join(path).is_file();
         assert_eq!([&new, &lua, &store].map(written), [composed, true, true]);
         let held = held.map(|files| files.file_bytes(&stage.project_root.join(&new)).is_some());

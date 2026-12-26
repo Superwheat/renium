@@ -2033,7 +2033,7 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            let sent = changes.studio.clone();
+            let sent = (changes.studio.clone(), &*push_plan.changed_paths);
             let virtual_files =
                 super::push_flow::stage_sent_paths(&stage, sent, &merged, composed)?;
             log_reconcile_timing("staged project write", phase);
@@ -2920,9 +2920,7 @@ impl Coordinator {
         log_reconcile_timing("incremental stage", phase);
         let phase = Instant::now();
         apply_snapshot_paths(&stage.project_root, &supporting_paths, &supporting)?;
-        let sent = (changed.iter().chain(&plan.changed_paths))
-            .cloned()
-            .collect();
+        let sent = (changed.clone(), &*plan.changed_paths);
         let virtual_files =
             super::push_flow::stage_sent_paths(&stage, sent, &current, requires_stage)?;
         log_reconcile_timing("incremental staged write", phase);
