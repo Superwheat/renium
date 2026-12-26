@@ -35,6 +35,7 @@
 ### Bug fixes
 
 - **Device of another place.** A device you set with `rbx dev` in one Studio no longer appears in the next Studio you open with another place.
+- **Errors from the right Studio.** With several Studios open, the server errors that a test or input step shows below its answer came from whichever Studio was selected last. They now come from the Studio of that step.
 - **Opening several Studios on macOS no longer signs you out.** Renium 0.7.7 promised this for macOS too, but it did not recognize the form in which Studio stores the sign-in there, so nothing was protected. From this version on it holds for every Studio that runs with Renium's helper, including the players of a test.
 - **Scripts whose names start with `init.`** `Kit/init.spec.luau`, `init.storybook.luau`, and the like keep their files. 0.7.7 could move them beside their folder as `Kit.spec.luau`, in the project and in Studio, or write them over a script that already stood there. Moved files kept their text: move them back and run `rbx ps`. Overwritten text comes back with `rbx rev --path FILE`.
 - **New files beside a new `init.luau`.** Adding `Kit/init.luau` and other new files to `Kit/` in one push now brings all of them to Studio. In 0.7.7 the others were missing there although the push said it was verified, and Live Sync then removed their files from the project.
