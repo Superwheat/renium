@@ -59,6 +59,7 @@ const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 const FAILURE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+const KILLED: &str = "something ended its program, and what was not saved is lost";
 
 /// The file in which a running program says how to reach it.
 #[derive(Clone, PartialEq)]
@@ -266,7 +267,7 @@ impl Film {
             let over = self.drawing.is_over()?;
             self.read.extend(self.left.take()?);
             if self.read.is_empty() {
-                ensure!(!over, "Headless Studio ended the recording");
+                ensure!(!over, "Play ended");
                 if !wait {
                     return Ok(None);
                 }
@@ -473,7 +474,7 @@ fn crash_of(
             }
             session.forget();
             Some(format!(
-                "The Studio that had this place open ended by itself: {}.",
+                "The Studio that had this place open has ended: {}.",
                 why.trim_end_matches('.')
             ))
         })
@@ -765,7 +766,8 @@ impl Session {
         self.0.with_extension("place")
     }
 
-    /// Removes the files of a program that has ended or failed.
+    /// Removes the files of a program that has ended or failed. One that was
+    /// killed left them, and its place tells that where it opens next.
     fn forget_dead(&self) {
         let older = |file: &Path, limit| {
             let at = fs::metadata(file).and_then(|file| file.modified());
@@ -773,8 +775,14 @@ impl Session {
         };
         let ended = match self.ready() {
             // One that is busy takes no connection either, and lives.
-            Ok(Some(Ready::Listens { port, .. })) => connect(port, STATUS_LIMIT * 2)
-                .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused),
+            Ok(Some(Ready::Listens { port, .. })) => {
+                if connect(port, STATUS_LIMIT * 2)
+                    .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+                {
+                    let _ = fs::write(&self.0, json!({ "error": KILLED }).to_string());
+                }
+                false
+            }
             // Its place may still open again, which tells why it ended.
             Ok(Some(Ready::Failed { .. })) => older(&self.0, FAILURE_KEPT),
             // Another Renium may still start it.
@@ -968,7 +976,10 @@ impl Session {
 
     /// Ends the engine with the test it runs. The place is not saved.
     pub(crate) fn close(&self) -> Result<()> {
-        self.call("close", json!({}), CLOSE_LIMIT).map(drop)
+        self.call("close", json!({}), CLOSE_LIMIT)?;
+        // Its process ends a little later, and nobody shall wait for it then.
+        let _ = fs::remove_file(self.place_file());
+        Ok(())
     }
 }
 
@@ -1121,7 +1132,7 @@ mod tests {
             film
         };
         let error = after(5).next(true).unwrap_err().to_string();
-        assert!(error.contains("ended the recording"), "{error}");
+        assert!(error.contains("Play ended"), "{error}");
         let heard = after(2).sound().unwrap();
         assert_eq!(heard.iter().map(|packet| packet.frames).sum::<u32>(), 480);
         let sample = f32::from_le_bytes(heard[0].payload[..4].try_into().unwrap());
@@ -1146,7 +1157,7 @@ mod tests {
         assert!(error.to_string().contains("did not answer"), "{error}");
         drop((knocks, listener));
         session.forget_dead();
-        assert!(!session.0.exists() && !session.place_file().exists());
+        assert_eq!(session.failure().as_deref(), Some(KILLED));
     }
 
     fn nobody_waits_for_one_that_closes(session: &Session, pid: u32, place: &StudioReopenTarget) {
@@ -1164,9 +1175,7 @@ mod tests {
         assert!(session.is_signed_out());
         fs::remove_file(&signed_out).unwrap();
         session.close().unwrap();
-        for file in [&session.0, &session.place_file()] {
-            fs::remove_file(file).unwrap();
-        }
+        fs::remove_file(&session.0).unwrap();
         assert_eq!(windows(), (vec![], vec![pid]), "it is closing");
         workflows::TEST_STUDIO_WINDOWS.set(None);
     }
