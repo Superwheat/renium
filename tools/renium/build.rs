@@ -687,7 +687,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
                     "-framework",
                     "QuartzCore",
                     "-Wl,-dead_strip",
-                    "-Wl,-U,__ZN10QEventLoop4execE6QFlagsINS_17ProcessEventsFlagEE",
+                    "-Wl,-U,__ZN11QDataStream17commitTransactionEv",
                     "-Wl,-U,__ZN12QLocalSocket15connectToServerERK7QString6QFlagsIN9QIODevice12OpenModeFlagEE",
                     "-o",
                 ]);
