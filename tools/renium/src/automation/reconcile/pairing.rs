@@ -1454,8 +1454,10 @@ pub(crate) fn instance_differences(
     attributes.dedup();
     for name in attributes {
         let (left, right) = (live.attributes.get(name), files.attributes.get(name));
-        if let (Some(left), Some(right)) = (left, right)
-            && crate::settings::equivalence::reconciliation_values_equal(left, right, false)
+        if crate::settings::equivalence::is_engine_managed_attribute(name)
+            || left.zip(right).is_some_and(|(left, right)| {
+                crate::settings::equivalence::reconciliation_values_equal(left, right, false)
+            })
         {
             continue;
         }

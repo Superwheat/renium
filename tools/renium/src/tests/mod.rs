@@ -1585,14 +1585,15 @@ fn vc_merge_conflicts_on_same_property_and_prefer_resolves() {
         vc_test_instance("root", "S", "Folder", None, &[]),
         vc_test_instance("c", "Part", "Part", Some(0), &[("A", json!(1))]),
     ]);
-    let ours = settings_document(vec![
-        vc_test_instance("root", "S", "Folder", None, &[]),
-        vc_test_instance("c", "Part", "Part", Some(0), &[("A", json!(2))]),
-    ]);
-    let theirs = settings_document(vec![
-        vc_test_instance("root", "S", "Folder", None, &[]),
-        vc_test_instance("c", "Part", "Part", Some(0), &[("A", json!(3))]),
-    ]);
+    let side = |value: i64| {
+        let mut part = vc_test_instance("c", "Part", "Part", Some(0), &[("A", json!(value))]);
+        (part.attributes).insert("RBX_OnlyStudios".into(), json!(value));
+        settings_document(vec![
+            vc_test_instance("root", "S", "Folder", None, &[]),
+            part,
+        ])
+    };
+    let (ours, theirs) = (side(2), side(3));
     let (_, conflicts) = merge_settings_documents(&base, &ours, &theirs, None);
     assert_eq!(conflicts.len(), 1);
     assert_eq!(
