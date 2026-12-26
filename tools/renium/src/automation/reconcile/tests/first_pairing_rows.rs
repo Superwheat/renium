@@ -145,7 +145,7 @@ fn merged(
         let store = settings_document(merged.entries.get(path))?;
         instances = (store.instances.iter().enumerate())
             .map(|(row, instance)| {
-                let place = settings_instance_path(&store, row);
+                let place = InstanceNames::default().path(&store, row);
                 let (class, values) = (&instance.class_name, &instance.properties);
                 format!("{} {place} {class} {values:?}", instance.settings_id)
             })

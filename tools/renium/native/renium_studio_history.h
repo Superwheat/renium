@@ -254,7 +254,7 @@ static void KeepUndo(std::uintptr_t model, const std::string& token, std::functi
     if (auto* push = Registered(model, token)) push->undo.push_back(std::move(undo));
 }
 
-static void KeepRead(std::uintptr_t model, const std::string& token, std::function<const std::string&()> endRead) {
+[[maybe_unused]] static void KeepRead(std::uintptr_t model, const std::string& token, std::function<const std::string&()> endRead) {
     std::lock_guard lock(registrationsMutex);
     auto* push = endedReads.contains(token) ? nullptr : Registered(model, token);
     if (!push) throw std::runtime_error("The push of this read has ended");

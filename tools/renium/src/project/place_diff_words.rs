@@ -816,29 +816,24 @@ pub(crate) fn conflict_lines(
     sides: &[SettingsBytecode],
 ) -> Vec<String> {
     let named = sides.iter().map(Named::new).collect::<Vec<_>>();
-    let mut known = HashMap::new();
-    for (side, named) in sides.iter().zip(&named) {
-        for (row, instance) in side.instances.iter().enumerate() {
-            (known.entry(instance.settings_id.as_str())).or_insert((named, row, instance));
-        }
-    }
     let mut lines = Vec::<(&str, Line)>::new();
     for conflict in conflicts {
         let id = conflict.settings_id.as_str();
         let change = if conflicts.len() > CONFLICTS {
-            conflict.detail.clone()
+            conflict.words()
         } else {
-            format!("[{}] {}", vc_conflict_id(conflict), conflict.detail)
+            format!("[{}] {}", vc_conflict_id(conflict), conflict.words())
         };
         match lines.last_mut().filter(|(last, _)| *last == id) {
             Some((_, line)) => line.change += &format!("; {change}"),
             None => {
-                let (path, class) = match known.get(id) {
-                    Some((named, row, instance)) => {
-                        (named.path(*row).join("."), instance.class_name.clone())
-                    }
-                    None => (conflict.path.clone(), conflict.path.clone()),
-                };
+                let held = named.iter().zip(sides).zip(conflict.rows);
+                let held = held.filter_map(|(side, row)| Some((side, row?))).next();
+                let told = held.map(|((named, side), row)| {
+                    let class = side.instances[row].class_name.clone();
+                    (named.path(row).join("."), class)
+                });
+                let (path, class) = told.unwrap_or_default();
                 let line = Line {
                     told: Told::Changed,
                     class,

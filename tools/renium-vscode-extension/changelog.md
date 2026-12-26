@@ -14,9 +14,10 @@
 - **Whole pushes on macOS in places with many materials.** `rbx ps` now writes every `SurfaceAppearance` and verifies it. In a place of 209,000 instances with 13,854 of them it takes 16.5 s (was 50 s, and 3,765 were left for the next push).
 - **First sync of a big place.** When a project and its open place were never synced and one side got something new, the first `rbx pl` or `rbx ps` reads only what differs. In a place of 222,000 instances on Linux the first pull takes 5 s (was 9.5 s) and the first push 7 s (was 11 s).
 - **First `rbx rm` in a big project.** With 2,000 folders it takes 0.4 s (was 2.6 s).
-- **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s).
+- **Pushes of thousands of scripts.** Pushing 4,000 new scripts takes 4 s (was 8 s), and after 4,000 were deleted `rbx ps` asks for your approval after about 1 s (was 13 s). With Live Sync, a new folder of 2,000 scripts is in Studio after about 2.5 s (was 6 s).
 - **Nothing from Renium in your Output.** Studio no longer shows "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead" once per session because of Renium.
 - **Sooner ready after opening.** Renium prepares its access to Studio while Studio still starts, so on Linux `rbx so` takes 16.7 s instead of 17.5 and the first two `rbx pl` after it together 2.4 s instead of 3.2.
+- **Clearer conflicts.** A conflict says which of several instances with the same name it is about, where Studio has that instance if it is another place, and what a reference points to on each side. `rbx vcm` names the targets of references by their place too, no longer by an ID.
 
 ### Bug fixes
 
@@ -37,6 +38,7 @@
 - **Saving an open place under another name.** After Save As in Studio, the project goes on with the new file: commands, what was last synced, and Live Sync. Before, every command failed with "No Studio runtime connected to this project", and `rbx lof` left Live Sync running.
 - **Tests that end themselves.** When a game ends its test with `EndTest`, `rbx play -s`, `rbx test`, and the commands after them say at once that it ended and with which value. They waited 8 to 90 seconds before and then said that no Play session was running or that it never started. `rbx play -s` in the last moment of such a test starts a new one instead of answering "already running".
 - **Starting right after a test that you stopped in Studio.** `rbx play -s` starts the next one within the usual time. Before, it could wait 60 seconds for the stopped test and start nothing, or answer that a test was already running. While a Run that you started in Studio is up, it now says so at once instead of waiting 70 seconds for a player.
+- **A test that you paused in Studio.** `rbx l --server`, `rbx play -s --until`, and `rbx test` say at once that the test is paused and how to go on. Before, they said it was stopping or restarting, or gave up after 60 seconds.
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.

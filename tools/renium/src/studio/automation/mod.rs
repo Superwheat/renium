@@ -3826,6 +3826,7 @@ fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String
 #[derive(Default)]
 struct ServerPlayers {
     running: bool,
+    paused: Option<String>,
     spawns: bool,
     names: Vec<String>,
     left: Vec<String>,
@@ -3849,6 +3850,7 @@ fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> 
     };
     Ok(ServerPlayers {
         running: listed["running"] != false,
+        paused: listed["paused"].as_str().map(str::to_string),
         spawns: listed["spawns"] != false,
         names: names("players"),
         left: names("left"),
@@ -3977,6 +3979,7 @@ fn attach_play_readiness(
             .and_then(|server| server_players(bridge, server).ok())
             .unwrap_or_default();
         if (server.running && server.names.len() + server.left.len() >= needed)
+            || server.paused.is_some()
             || started.elapsed() >= limit
             || given_up()
         {
@@ -3986,6 +3989,10 @@ fn attach_play_readiness(
     };
     let (running, joined) = (server.running, server.names.len());
     result["serverReady"] = json!(running);
+    if let Some(paused) = server.paused {
+        result["readyError"] = json!(paused);
+        return;
+    }
     if needed == 0 {
         return;
     }
