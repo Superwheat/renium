@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
-use crate::app::output::{automation_token, print_json_output};
+use crate::app::output::print_json_output;
 use crate::bytecode::add_batch::{BatchOp, run_batch};
 use crate::bytecode::missing::add_engine_instances;
 use crate::bytecode::resolve_bytecode_cli_settings_file;
@@ -78,7 +78,7 @@ pub(crate) fn run(args: &TerrainArgs) -> Result<()> {
     let verdict = judge::judge(&layers, &store);
     let path = match &args.output {
         Some(path) => path.clone(),
-        None => captures::new_file(&format!("{}.png", automation_token("terrain")))?,
+        None => captures::new_file("terrain", "png")?,
     };
     let terrain = store.of_class("Terrain").next();
     let terrain = terrain.map(|row| &store.document.instances[row]);

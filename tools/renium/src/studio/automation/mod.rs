@@ -11,8 +11,8 @@ use full_moon::ast;
 use serde_json::{Map, Value, json};
 
 use crate::app::output::{
-    ReportedFailure, automation_token, ensure_luau_api_ok, ensure_plugin_api_ok, log_global,
-    print_json_output, print_json_result, print_tables,
+    ReportedFailure, ensure_luau_api_ok, ensure_plugin_api_ok, log_global, print_json_output,
+    print_json_result, print_tables,
 };
 use crate::app::timing::current_millis;
 use crate::automation::reconcile::{BASELINE_IDLE, SHOWN_CONFLICTS, conflict_line};
@@ -656,7 +656,13 @@ fn send_luau(
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
     let mut lift = None;
-    let timed = written.is_some_and(frames::times_frames) && !runs_on_server(bridge, target);
+    let timed = written.is_some_and(frames::times_frames);
+    if timed {
+        let kept = request["keepAliveSeconds"].as_f64();
+        let after = kept.filter(|_| written.is_some_and(frames::goes_on));
+        request["realSeconds"] = json!(after.unwrap_or_default());
+    }
+    let timed = timed && !runs_on_server(bridge, target);
     if timed {
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
@@ -7140,7 +7146,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         .flatten();
     let output = match &args.output {
         Some(output) => output.clone(),
-        None => captures::new_file(&format!("{}.png", automation_token("shot")))?,
+        None => captures::new_file("shot", "png")?,
     };
     let view = View::take(bridge, gui_target, player, &wanted, None)?;
     // A picture of one thing is about that thing; another one also says what
@@ -7575,11 +7581,12 @@ fn input_command_result(
 }
 
 /// A wait's record without the echo of its request, its seconds rounded to
-/// one decimal and its `--result` value in the short form of a Luau result; a
-/// timed-out wait keeps its last value and error.
+/// one decimal where it had to wait and its `--result` value in the short form
+/// of a Luau result; a timed-out wait keeps its last value and error.
 fn compact_wait_record(record: &mut Map<String, Value>) {
     record.remove("action");
     record.remove("condition");
+    let held = record.get("ok") == Some(&json!(true));
     if let Some(value) = record.get_mut("result") {
         *value = result_text::compact_value(value);
     }
@@ -7587,6 +7594,17 @@ fn compact_wait_record(record: &mut Map<String, Value>) {
         if let Some(seconds) = record.get(key).and_then(Value::as_f64) {
             record.insert(key.to_string(), json!((seconds * 10.0).round() / 10.0));
         }
+    }
+    if held && record.get("elapsedSeconds") == Some(&json!(0.0)) {
+        record.remove("elapsedSeconds");
+    }
+    leave_ok_out(record);
+}
+
+/// A failure says `"ok": false`, so what else an answer says is enough.
+fn leave_ok_out(answer: &mut Map<String, Value>) {
+    if answer.len() > 1 && answer.get("ok") == Some(&json!(true)) {
+        answer.remove("ok");
     }
 }
 
@@ -7627,13 +7645,29 @@ pub(crate) fn compact_input_result(
             {
                 map.remove("path");
             }
+            // It is the picture of a client and has the width a click needs.
+            if map.contains_key("clickAs") {
+                for key in ["target", "width", "height"] {
+                    map.remove(key);
+                }
+            }
+            leave_ok_out(map);
         }
+        op::GOTO => leave_ok_out(map),
         op::INPUT => {
-            // Virtual input is the default method; a null count or list means
-            // no click was sent; a screenshot written where it was asked for
-            // is confirmed without repeating the path.
-            map.remove("action");
-            map.remove("ok");
+            // Virtual input is the default method; `hits` and
+            // `unconfirmedClicks` tell of each click that no button took; a
+            // screenshot written where it was asked for is confirmed without
+            // repeating the path.
+            for key in ["action", "actions", "verifiedClicks"] {
+                map.remove(key);
+            }
+            if let Some(keys) = map.get_mut("keysObserved").and_then(Value::as_object_mut) {
+                keys.retain(|_, observed| *observed != json!(true));
+                if keys.is_empty() {
+                    map.remove("keysObserved");
+                }
+            }
             if map.get("inputMethod") == Some(&json!("virtual")) {
                 map.remove("inputMethod");
             }
@@ -7641,6 +7675,7 @@ pub(crate) fn compact_input_result(
             if requested_output.is_some_and(|output| map.get("shot") == Some(output)) {
                 map.insert("shot".to_string(), Value::Bool(true));
             }
+            leave_ok_out(map);
         }
         _ => {}
     }
@@ -9477,8 +9512,7 @@ mod compact_result_tests {
             json!({
                 "clients": 1, "ok": true,
                 "shot": {
-                    "ok": true, "path": "a.png", "width": 1654, "height": 760, "target": "studio",
-                    "clickAs": "X,Y@1654",
+                    "path": "a.png", "clickAs": "X,Y@1654",
                 },
             })
         );
@@ -9525,13 +9559,28 @@ mod compact_result_tests {
             "clickAs": "X,Y@2199",
         });
         compact_input_result(op::SHOT, &mut shot, None);
+        assert_eq!(shot, json!({ "path": "a.png", "clickAs": "X,Y@2199" }));
+        let mut studio = json!({
+            "ok": true, "path": "a.png", "width": 2199, "height": 886, "target": "studio",
+        });
+        compact_input_result(op::SHOT, &mut studio, None);
         assert_eq!(
-            shot,
-            json!({
-                "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                "target": "play-client", "clickAs": "X,Y@2199",
-            })
+            studio,
+            json!({ "path": "a.png", "width": 2199, "height": 886, "target": "studio" })
         );
+
+        let mut keys = json!({
+            "ok": true, "action": "input", "actions": 3, "inputMethod": "virtual",
+            "verifiedClicks": 1, "unconfirmedClicks": 1, "keysObserved": { "W": true, "E": false },
+        });
+        compact_input_result(op::INPUT, &mut keys, None);
+        assert_eq!(
+            keys,
+            json!({ "unconfirmedClicks": 1, "keysObserved": { "E": false } })
+        );
+        let mut pause = json!({ "ok": true, "actions": 1, "verifiedClicks": 0 });
+        compact_input_result(op::INPUT, &mut pause, None);
+        assert_eq!(pause, json!({ "ok": true }));
 
         for ok in [true, false] {
             let mut input = json!({
@@ -9543,14 +9592,14 @@ mod compact_result_tests {
                 },
             });
             compact_input_result(op::INPUT, &mut input, None);
-            input.as_object_mut().unwrap().remove("ok");
-            assert_eq!(
-                input,
-                json!({
-                    "actions": 1, "framesReview": "a.mp4.review/selection.png",
-                    "video": "a.mp4", "actionMs": 210,
-                })
-            );
+            let mut expected = json!({
+                "framesReview": "a.mp4.review/selection.png", "video": "a.mp4", "actionMs": 210,
+            });
+            if !ok {
+                expected["ok"] = json!(false);
+                expected["actions"] = json!(1);
+            }
+            assert_eq!(input, expected);
         }
     }
 
