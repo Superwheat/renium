@@ -252,6 +252,12 @@ fn simulate(seed: u64, counts: &Counts) -> Result<(), String> {
     };
     let mut now = before.clone();
     edit(seed, &mut rng, &mut now);
+    // `rbx bs` leaves one spelling of the property it sets.
+    for instance in &mut now.instances {
+        if instance.properties.contains_key("Size") {
+            instance.properties.remove("size");
+        }
+    }
     // A file that states no camera of the viewport takes the earlier one.
     if rng.below(6) == 0 {
         now.instances[0].properties.remove("CurrentCamera");
