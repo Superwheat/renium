@@ -5,11 +5,8 @@
 ### Improvements
 
 - **Opening a place with much unsaved work.** When Studio opens a place without work it had taken before, sending 28,000 values below one folder again takes under a minute instead of two. `rbx ps -i ID` of such a folder takes 18 s (was two minutes).
-- **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–17 s), and a push that gives 90,000 parts a value takes 2.4 s (was 18 s).
 - **`rbx ps -u` of a whole service.** It sends only what changed in the files, and so does `-t PROPERTY`. In a place of 205,000 instances on Linux it takes 0.7 s after one value changed, and 0.1 s when nothing did (was about two minutes).
-- **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (was 3.2–3.7 s). `rbx lon` and `rbx cmp studio` do the same.
 - **Fast pulls and pushes in big places full of tags.** Renium no longer loses track of Studio's changes in such a place, which made every command read all of it again. In a place of 212,000 instances with 216,000 tags on Linux, `rbx ps` and `rbx pl` with nothing new take about 0.2 s (was 13–14 s), and a push that gives 55,800 parts a value takes 2.2 s (was 15 s).
-- **`rbx ps -u` of a whole service.** It sends only what Studio lacks or holds another way. In a place of 211,000 instances on Linux it takes 1.4 s after 20 values changed in the files, and less than 0.2 s when nothing did. Before, either took more than two minutes.
 - **Incremental pulls after pushing instances.** After you push an instance you added, removed, renamed, or moved, the next `rbx pl` reads only what changed. In a 200,000-instance place on macOS it takes 0.6–0.9 s (3.2–3.7 s in 0.7.6). `rbx lon` and `rbx cmp studio` do the same.
 - **Quicker answer to a wrong name.** `rbx pr` says after 2 seconds instead of 8 that a Play client shows nothing of that name.
 - **Values Studio does not keep.** A project with such a value no longer makes every push and pull read the whole place again.
