@@ -6,8 +6,8 @@ use super::history::{
     Held, KeptPieces, OwnOfStore, Sides, SyncHistory, committed_entries, entry_id, held,
 };
 use super::lost_files::LostFiles;
-use super::replacement::rows_as_whole;
 use super::open_place::OPENED_ID;
+use super::replacement::rows_as_whole;
 use super::unlike_rows::{instances_apart, instances_at, store_changed, with_ids};
 use super::*;
 use crate::app::context;
@@ -2535,7 +2535,10 @@ fn with_what_may_have_moved(
             let place = above.find_map(|id| stands.get(id));
             if let Some(path) = place {
                 let order = (depth, rows.at[&instance.settings_id]);
-                under.entry(path.clone()).or_default().push((order, instance));
+                under
+                    .entry(path.clone())
+                    .or_default()
+                    .push((order, instance));
             }
         }
         for (path, mut instances) in under {

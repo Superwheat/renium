@@ -970,18 +970,11 @@ impl<'a> Paired<'a> {
     }
 }
 
-/// Where what stood at `place` stands after the moves `went`.
-fn gone_by<'a>(went: impl IntoIterator<Item = &'a [Place; 2]>, place: &Place) -> Place {
-    let mut place = place.clone();
-    for [from, to] in went {
-        if place.len() >= from.len() && place_key(&place[..from.len()]) == place_key(from) {
-            place.splice(..from.len(), to.iter().cloned());
-        }
-    }
-    place
+/// Whether `place` is `above` or below it.
+fn stands_in(place: &Place, above: &Place) -> bool {
+    place.len() >= above.len() && place_key(&place[..above.len()]) == place_key(above)
 }
 
-/// How often each line stands in `text`.
 fn line_counts(text: &str) -> HashMap<&str, usize> {
     let mut counts = HashMap::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -1508,7 +1501,7 @@ impl Stores<'_> {
     ) -> Result<BTreeMap<String, Vec<(usize, &'a Script)>>> {
         let mut services = BTreeMap::<String, Vec<_>>::new();
         for script in gone {
-            let service = gone_by(&self.went, &script.at).swap_remove(0);
+            let service = self.gone_to(&script.at).swap_remove(0);
             let store = self.store(&service)?;
             let row = store.rows.get(&script.id).copied();
             if let Some(row) = row.filter(|row| store.is_script(*row)) {
@@ -1783,6 +1776,17 @@ impl Stores<'_> {
         Ok(())
     }
 
+    /// Where what stood at `place` stands after the moves.
+    fn gone_to(&self, place: &Place) -> Place {
+        let mut place = place.clone();
+        for [from, to] in &self.went {
+            if stands_in(&place, from) {
+                place.splice(..from.len(), to.iter().cloned());
+            }
+        }
+        place
+    }
+
     fn batch(&mut self, ops: &Value) -> Result<()> {
         let resolve = |folder: &str| -> Result<_> {
             let folder = self.folders.named.get(folder);
@@ -1875,7 +1879,7 @@ impl Stores<'_> {
             if self.store(&moving.to[0])?.at(&moving.to).is_some() {
                 continue;
             }
-            let from = gone_by(&self.went, &moving.at);
+            let from = self.gone_to(&moving.at);
             let store = self.store(&from[0])?;
             let Some(row) = store.at(&from) else {
                 continue;
@@ -1921,21 +1925,30 @@ impl Stores<'_> {
 
     /// The scripts below one that moved whose own files stayed: they go back.
     fn stayed(&self, files: &[PathBuf]) -> Vec<Move> {
-        let left = (self.went.iter()).map(|[from, _]| self.folders.path(from));
-        let left = left.filter(|folder| folder.is_dir()).collect::<Vec<_>>();
-        let stayed = |path: &Path| left.iter().any(|folder| path.starts_with(folder));
-        let within = |[from, to]: &&[Place; 2]| from[0] == to[0];
-        let files = files.iter().filter(|file| self.is_synced(file));
-        let moves = files.filter_map(|file| {
-            let at = self.folders.place(file)?;
-            if stayed(file) {
-                return Some(Move { to: at.clone(), at });
+        let mut left = Vec::new();
+        for (step, [from, to]) in self.went.iter().enumerate() {
+            if !self.folders.path(from).is_dir() {
+                continue;
             }
-            // Its file went along where what is above it moved in the store.
-            let to = gone_by(self.went.iter().filter(within), &at);
-            stayed(&self.folders.path(&to)).then_some(Move { at, to })
+            left.push((self.folders.path(from), from.len(), from));
+            // They went along where what was above them moved in its store.
+            let mut was = from.clone();
+            for [before, now] in self.went[..step].iter().rev() {
+                if from[0] != to[0] && before[0] == now[0] && stands_in(&was, now) {
+                    was.splice(..now.len(), before.iter().cloned());
+                }
+            }
+            if was != *from {
+                left.insert(0, (self.folders.path(&was), was.len(), from));
+            }
+        }
+        let stayed = files.iter().filter_map(|file| {
+            let (_, depth, from) = left.iter().find(|(folder, ..)| file.starts_with(folder))?;
+            let at = self.folders.place(file).filter(|_| self.is_synced(file))?;
+            let to = [from, at.get(*depth..)?].concat();
+            Some(Move { at, to })
         });
-        moves.collect()
+        stayed.collect()
     }
 
     /// The highest folder above the script at `row` that went as a whole:

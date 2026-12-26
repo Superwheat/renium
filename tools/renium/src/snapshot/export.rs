@@ -2443,7 +2443,8 @@ impl PullGuard {
         let known = |path: &PathBuf| {
             (self.last_sync.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
         };
-        let lost = |path: &&PathBuf| is_store_path(path) && known(path) && self.is_lost(path, local);
+        let lost =
+            |path: &&PathBuf| is_store_path(path) && known(path) && self.is_lost(path, local);
         incoming.keys().filter(lost).collect()
     }
 

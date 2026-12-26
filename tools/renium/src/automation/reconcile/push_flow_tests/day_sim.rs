@@ -1610,6 +1610,29 @@ impl<'a> Day<'a> {
         studio_marks(&twins).into_keys().collect()
     }
 
+    /// What Studio gave up to the files, or was without in a sync or a pull,
+    /// stays gone when it opens its place.
+    fn note_given_up(&mut self, before: &[Marks; 2], after: &[Marks; 2], answer: &Answer) {
+        let synced = answer.live && !answer.held;
+        let pulled =
+            answer.text.contains("\"services\":") && !answer.text.contains("\"conflicts\":");
+        let mut there = self.saved.clone();
+        if let Some(one) = answer.one {
+            (there.nodes).retain(|id, _| self.saved.service_of(id) == Some(one));
+        }
+        let there = studio_marks(&there);
+        let gone = self.saved_own.iter().filter(|mark| {
+            !after.iter().any(|side| side.contains_key(*mark))
+                && (synced
+                    || pulled && there.contains_key(*mark)
+                    || answer.yields[1] && before[1].contains_key(*mark))
+        });
+        for mark in gone.cloned().collect::<Vec<_>>() {
+            self.saved_own.remove(&mark);
+            self.dropped[0].insert(mark);
+        }
+    }
+
     fn check(&mut self, before: &[Marks; 2], answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -1787,25 +1810,7 @@ impl<'a> Day<'a> {
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
         self.dropped[0].extend(self.leaving.iter().cloned());
-        // What Studio gave up to the files, or was without in a sync or a pull of
-        // all, stays gone when it opens its place.
-        let pulled =
-            answer.text.contains("\"services\":") && !answer.text.contains("\"conflicts\":");
-        let mut there = self.saved.clone();
-        if let Some(one) = answer.one {
-            (there.nodes).retain(|id, _| self.saved.service_of(id) == Some(one));
-        }
-        let there = studio_marks(&there);
-        let gone = self.saved_own.iter().filter(|mark| {
-            on(&after, mark) == [false; 2]
-                && (live && !answer.held
-                    || pulled && there.contains_key(*mark)
-                    || answer.yields[1] && before[1].contains_key(*mark))
-        });
-        for mark in gone.cloned().collect::<Vec<_>>() {
-            self.saved_own.remove(&mark);
-            self.dropped[0].insert(mark);
-        }
+        self.note_given_up(before, &after, answer);
         for mark in after[0]
             .keys()
             .filter(|mark| after[1].contains_key(*mark) && !self.leaving.contains(*mark))
@@ -2125,7 +2130,10 @@ fn what_may_have_moved_into_a_lost_store_is_kept() -> Result<()> {
     for side in day.stand()? {
         let tool = side.iter().filter(|place| place.ends_with("Storage/Tool"));
         assert_eq!(tool.count(), 1, "{side:?}");
-        assert!(side.iter().any(|place| place.ends_with("Storage/Tool/Level")));
+        assert!(
+            side.iter()
+                .any(|place| place.ends_with("Storage/Tool/Level"))
+        );
     }
     Ok(())
 }
