@@ -4,6 +4,8 @@
 
 use super::structure_pull::restructured_stores;
 use super::*;
+use crate::project::package_links::LinkCFrame;
+use crate::rbx::encode::weld_stand;
 use crate::settings::bytecode::blocks::UnlikeValues;
 
 /// The most stored instances a pull of chosen instances captures and compares
@@ -515,8 +517,8 @@ fn accepted_row(
     (fields, sent): (Option<&TouchedFields>, Option<&BTreeSet<String>>),
 ) -> std::result::Result<SettingsBytecodeInstance, String> {
     use crate::settings::equivalence::{
-        pull_leaves_value, reconciliation_store_values_map_equal,
-        reconciliation_value_contains_reference as refers,
+        pull_leaves_value, reconciliation_property_is_always_engine_state as is_engine_state,
+        reconciliation_store_values_map_equal, reconciliation_value_contains_reference as refers,
     };
     let class = held.class_name.as_str();
     let named =
@@ -543,10 +545,15 @@ fn accepted_row(
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());
         if name == "UniqueId" || carried && !named {
-            if name == "UniqueId" || !pull_leaves_value(Some(service), class, name, (was, now)) {
+            if name != "UniqueId" && pull_leaves_value(Some(service), class, name, (was, now)) {
+                continue;
+            }
+            // Studio keeps some values up to date itself, such as the bounds
+            // of the meshes in a model that moved, and says nothing of them.
+            if name == "UniqueId" || now.is_none() || !is_engine_state(Some(database), class, name)
+            {
                 return Err(format!("{name} differs where Studio named no change"));
             }
-            continue;
         }
         if !carried {
             if named {
@@ -886,6 +893,101 @@ pub(super) fn refused(reason: impl Into<Refused>) -> Result<Taken> {
     Ok(Err(reason.into()))
 }
 
+/// Names the State of the welds in `store` whose parts moved since `before`, as
+/// a capture of the whole service does: see `name_state_of_apart_welds`. False
+/// where only that capture tells the offset Studio has of one.
+fn settles_weld_states(before: &[u8], store: &mut TouchedStore) -> Result<bool> {
+    use crate::settings::bytecode::property_edit::decode_for_property_edit;
+    if store.service == "Workspace" {
+        return Ok(true);
+    }
+    let (mut document, mut retained) = decode_for_property_edit(&store.now)?;
+    let welds = (document.instances.iter().enumerate())
+        .filter(|(_, instance)| instance.class_name == "WeldConstraint")
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    if welds.is_empty() {
+        return Ok(true);
+    }
+    for name in ["Part0", "Part1", "CFrame0", "State"] {
+        retained.give(&mut document, &welds, name)?;
+    }
+    let held = (welds.into_iter())
+        .filter_map(|weld| {
+            let values = &document.instances[weld].properties;
+            let state = values.get("State").and_then(crate::rbx::encode::json_i64);
+            let part = |name| {
+                let part = values.get(name)?.get("instanceIndex")?;
+                crate::settings::bytecode::settings_reference_index(part)
+            };
+            (state.unwrap_or(3) == 3).then_some((weld, [part("Part0")?, part("Part1")?]))
+        })
+        .collect::<Vec<_>>();
+    let parts = held.iter().flat_map(|(_, parts)| *parts);
+    retained.give(&mut document, &parts.collect::<Vec<_>>(), "CFrame")?;
+
+    let (mut earlier, mut columns) = decode_for_property_edit(before)?;
+    let id = |row: usize| document.instances[row].settings_id.as_str();
+    let mut rows = (held.iter())
+        .flat_map(|(weld, [part0, part1])| [*weld, *part0, *part1])
+        .map(|row| (id(row), None))
+        .collect::<HashMap<_, _>>();
+    for (row, instance) in earlier.instances.iter().enumerate() {
+        if let Some(found) = rows.get_mut(instance.settings_id.as_str()) {
+            *found = Some(row);
+        }
+    }
+    let found = rows.values().flatten().copied().collect::<Vec<_>>();
+    columns.give(&mut earlier, &found, "CFrame")?;
+
+    let mut changed = Vec::new();
+    for (weld, parts) in held {
+        let was = |row: usize| Some(&earlier.instances[rows[id(row)]?]);
+        let place = |part: &SettingsBytecodeInstance| part.properties.get("CFrame").cloned();
+        let now = parts.map(|part| Some(&document.instances[part]));
+        if was(weld).is_none()
+            || parts.map(was).map(|part| part.map(place)) == now.map(|part| part.map(place))
+        {
+            continue;
+        }
+        let values = &document.instances[weld].properties;
+        let offset = values.get("CFrame0").and_then(LinkCFrame::from_json);
+        let apart = |[part0, part1]: [Option<&SettingsBytecodeInstance>; 2]| {
+            let place = |part| {
+                place(part).map_or(Some(LinkCFrame::IDENTITY), |place| {
+                    LinkCFrame::from_json(&place)
+                })
+            };
+            Some(weld_stand(offset?, [place(part0?)?, place(part1?)?]).1)
+        };
+        let named = values.contains_key("State");
+        match (apart(parts.map(was)), apart(now)) {
+            (None, _) | (_, None) => return Ok(false),
+            (Some(true), _) if !named => return Ok(false),
+            (_, Some(apart)) if apart != named => changed.push((weld, apart)),
+            _ => {}
+        }
+    }
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    if store.restructured.is_some() {
+        return Ok(false);
+    }
+    let rows = changed.iter().map(|(weld, _)| *weld).collect::<Vec<_>>();
+    retained.materialize(&mut document, &rows)?;
+    for (weld, apart) in changed {
+        let values = &mut document.instances[weld].properties;
+        if apart {
+            values.insert("State".into(), json!(3));
+        } else {
+            values.remove("State");
+        }
+    }
+    store.now = retained.encode(&document)?;
+    Ok(true)
+}
+
 /// The stores of `held` as Studio holds them now, where the instances it
 /// touched, which are all that pushes `sent`, tell it to `take`; the rest of
 /// what `moved` names is for a capture of whole services.
@@ -915,6 +1017,14 @@ pub(crate) fn taken_in_parts(
         match take(&named)? {
             Ok(mut taken) => {
                 whole.append(&mut taken.whole);
+                for store in &mut taken.stores {
+                    if let Some(SnapshotEntry::File(before)) = held.entries.get(&store.path)
+                        && !settles_weld_states(before, store)?
+                    {
+                        log_not_taken(&format!("{}: the offset of a weld", store.service));
+                        whole.insert(store.service.clone());
+                    }
+                }
                 whole = moved.with_referring(whole, held)?;
                 if !whole.is_empty() && taken.premise != ScopedPremise::Held {
                     return Ok(TouchedStores::none(moved.captured()));
@@ -1218,7 +1328,7 @@ pub(crate) fn captured_subtrees(
     capture: crate::studio::native::serializer::NativeInstances,
 ) -> Result<Vec<CapturedSubtree>> {
     use rbx_dom_weak::types::Variant;
-    let flat = rbx_binary::Deserializer::new()
+    let mut flat = rbx_binary::Deserializer::new()
         .elide_defaults(true)
         .retain_defaults_for_properties(
             (crate::rbx::encode::RETAINED_DEFAULT_PROPERTIES.iter())
@@ -1227,6 +1337,7 @@ pub(crate) fn captured_subtrees(
         )
         .flat_property_filter(Arc::new(HashMap::new()))
         .deserialize_flat(std::io::Cursor::new(capture.bytes.as_slice()))?;
+    crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     let unique_id = |instance: &rbx_binary::FlatInstance| {
         instance
             .properties

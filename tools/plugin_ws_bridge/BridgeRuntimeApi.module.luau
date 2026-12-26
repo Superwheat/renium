@@ -3553,12 +3553,18 @@ updateMouse()
 		end
 	end
 
+	local function whyPaused(): string?
+		return if RunService.RunState == Enum.RunState.Paused
+			then "This test is paused in Studio and goes on once Resume is pressed there; `rbx play -r` starts a new one"
+			else nil
+	end
+
 	local gamepadProfile, pausedProfile
 	function api.sendVirtualInput(params)
 		local operationGeneration = cancellationGeneration
 		assertOperationOwnership(operationGeneration)
 		if not RunService:IsRunning() or not RunService:IsClient() then
-			return { ok = false, error = "Virtual input requires a Play client" }
+			return { ok = false, error = whyPaused() or "Virtual input requires a Play client" }
 		end
 		lastPress.touched = lastPress.touched or UserInputService.TouchEnabled
 		if params.gamepadProfile then
@@ -5885,12 +5891,6 @@ updateMouse()
 			assert(back.ok, back.error)
 		end)
 		return shown.before
-	end
-
-	local function whyPaused(): string?
-		return if RunService.RunState == Enum.RunState.Paused
-			then "This test is paused in Studio and goes on once Resume is pressed there; `rbx play -r` starts a new one"
-			else nil
 	end
 
 	function api.executeLuau(params)

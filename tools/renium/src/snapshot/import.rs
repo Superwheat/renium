@@ -3287,33 +3287,29 @@ mod projection_tests {
         Ok(())
     }
 
-    /// A camera past what a store may hold fails its pull the way it failed
-    /// before a digest could answer for the state.
     #[test]
-    fn a_camera_past_the_store_limit_fails_the_pull() -> Result<()> {
-        let parent = std::env::temp_dir().join("renium-camera-limit-tests");
+    fn a_pull_takes_values_of_more_than_128_mb() -> Result<()> {
+        let parent = std::env::temp_dir().join("renium-large-value-tests");
         fs::create_dir_all(&parent)?;
         let root = crate::system::files::create_unique_directory(&parent, "limit-")?;
         let _cleanup = OnDrop::new(|| {
             let _ = fs::remove_dir_all(&root);
         });
         let source = root.join("src");
-        let small = workspace_state(Map::from_iter([("FieldOfView".into(), json!(70))]), 0.5)?;
-        let huge = workspace_state(
-            (0..5)
-                .map(|index| {
-                    (
-                        format!("Huge{index}"),
-                        json!(format!("{index}{}", "a".repeat(30 << 20))),
-                    )
-                })
-                .chain([("FieldOfView".into(), json!(70))])
-                .collect(),
-            0.5,
-        )?;
-        assert!(encode_service_settings_binary(&huge).is_err());
-        import_service_tree(&small, &root, &source, None, "Workspace")?;
-        assert!(import_service_tree(&huge, &root, &source, None, "Workspace").is_err());
+        let camera = Map::from_iter([("FieldOfView".into(), json!(70))]);
+        let mut state = workspace_state(camera, 0.5)?;
+        import_service_tree(&state, &root, &source, None, "Workspace")?;
+        for index in 0..5 {
+            let text = format!("{index}{}", "a".repeat(30 << 20));
+            let last = state.instances.last_mut().context("no instance")?;
+            last.attributes.insert(format!("Huge{index}"), json!(text));
+        }
+        import_service_tree(&state, &root, &source, None, "Workspace")?;
+        let store = fs::read(service_settings_path(&source.join("Workspace")))?;
+        let written = crate::settings::bytecode::decode_settings_bytecode(&store)?;
+        let written = (written.instances.iter()).find_map(|row| row.attributes.get("Huge4"));
+        let held = (state.instances.iter()).find_map(|row| row.attributes.get("Huge4"));
+        assert!(held.is_some() && written == held);
         Ok(())
     }
 

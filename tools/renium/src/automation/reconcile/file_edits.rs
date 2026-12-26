@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
+use super::unlike_rows::held_structure;
 use super::*;
 use crate::project::package_links::LinkEnforcement;
 use crate::snapshot::export::is_store_path;
@@ -188,9 +189,10 @@ pub(super) fn last_sync_of(
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
             None
-        } else if held.is_some()
+        } else if let Some(there) = held
             && (file.is_none() && files.hashes.contains_key(path)
-                || service_has_only_native_containers(&settings_document(held)?))
+                || held_structure(there)
+                    .is_some_and(|held| service_has_only_native_containers(&held)))
         {
             held.cloned()
         } else {
@@ -365,21 +367,19 @@ pub(super) fn edits_over_studio(
         if left.changed.is_empty() {
             return Ok(None);
         }
-        if args.merged_from.is_none() {
-            let changes = MergeChanges {
-                editor: left.changed.clone(),
-                studio: differences.clone(),
-                ..Default::default()
-            };
-            return Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
-                merged: project.clone(),
-                changes,
-                prepared: std::mem::take(prepared),
-                unsent: left_unsent.cloned().collect(),
-                own: own_changes([files_alone, project], project, (&left.new, left))?,
-                ..Default::default()
-            }))));
-        }
+        let changes = MergeChanges {
+            editor: left.changed.clone(),
+            studio: differences.clone(),
+            ..Default::default()
+        };
+        return Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
+            merged: project.clone(),
+            changes,
+            prepared: std::mem::take(prepared),
+            unsent: left_unsent.cloned().collect(),
+            own: own_changes([files_alone, project], project, (&left.new, left))?,
+            ..Default::default()
+        }))));
     }
     // A merge knows an instance's script file by its place.
     let ordered = studio_order::in_order_of_the_files(&both, aligned)?;
