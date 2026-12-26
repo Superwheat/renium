@@ -1864,6 +1864,30 @@ enum Hold {
     Push,
 }
 
+/// What a read of `services` of the model's `studio` leaves in the stage at
+/// `stage` over the files under `root`: these services alone, their stores as
+/// a pull aligns them.
+fn read_services(
+    studio: &ProjectSnapshot,
+    (scopes, services): (&BTreeMap<String, [PathBuf; 2]>, &[String]),
+    (root, stage): (&Path, &Path),
+) -> Result<ProjectSnapshot> {
+    let scopes = (services.iter())
+        .filter_map(|service| scopes.get(service).cloned())
+        .flatten()
+        .collect::<Vec<_>>();
+    let files = capture_snapshot(root, &scopes)?;
+    let scope = ScopeSet::new(&scopes);
+    let mut studio = studio.clone();
+    studio.entries.retain(|path, _| scope.contains(path));
+    let captured = super::sim::pulled_over(&files, &studio)?;
+    let staged = (captured.entries.keys().chain(files.entries.keys()))
+        .cloned()
+        .collect::<HashSet<_>>();
+    apply_snapshot_paths(stage, &staged, &captured)?;
+    Ok(captured)
+}
+
 /// One Live Sync start of the model's start `drawn`, with the pull's
 /// baseline held or Studio captured. Studio is the model's: a capture
 /// stages what it holds over the files, an export writes the services it is
@@ -1942,16 +1966,10 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
         let mut captures = slot.borrow_mut();
         captures.clear();
         for _ in 0..9 {
-            let (studio, root, paths) = (studio.clone(), root.to_path_buf(), paths.clone());
+            let (studio, root, scopes) = (studio.clone(), root.to_path_buf(), scopes.clone());
             captures.push_back(Box::new(move |_| {
-                let (_, stage) = last_requested();
-                let files = capture_snapshot(&root, &paths)?;
-                let captured = super::sim::pulled_over(&files, &studio.borrow())?;
-                let staged = (captured.entries.keys().chain(files.entries.keys()))
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                apply_snapshot_paths(&stage, &staged, &captured)?;
-                Ok(captured)
+                let (services, stage) = last_requested();
+                read_services(&studio.borrow(), (&scopes, &services), (&root, &stage))
             }));
         }
     });
@@ -1964,19 +1982,8 @@ fn drawn_live_start(kind: Drawn, drawn: &super::sim::DrawnStart, hold: Hold) -> 
     crate::snapshot::export::STUDIO_EXPORT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move |services, stage| {
             exported.set(exported.get() + 1);
-            let scopes = (services.iter())
-                .flat_map(|service| by_service.get(service).cloned())
-                .flatten()
-                .collect::<Vec<_>>();
-            let files = capture_snapshot(&stage.import_project_root, &scopes)?;
-            let scope = ScopeSet::new(&scopes);
-            let mut studio = held.borrow().clone();
-            studio.entries.retain(|path, _| scope.contains(path));
-            let captured = super::sim::pulled_over(&files, &studio)?;
-            let staged = (captured.entries.keys().chain(files.entries.keys()))
-                .cloned()
-                .collect::<HashSet<_>>();
-            apply_snapshot_paths(&stage.import_project_root, &staged, &captured)
+            let stage = stage.import_project_root.as_path();
+            read_services(&held.borrow(), (&by_service, services), (stage, stage)).map(|_| ())
         }));
     });
     let sent = std::rc::Rc::new(RefCell::new(Sent::default()));
@@ -2319,7 +2326,7 @@ fn same_drawn_end(
 fn seeded_starts_over_a_held_pull_end_as_a_capture_and_merge_do() {
     crate::tests::support::run_seeds_and(
         120,
-        &[200, 440, 911, 1141, 1496, 5382],
+        &[200, 440, 911, 1141, 1496, 5382, 997_101_354],
         run_drawn_start_seed,
     );
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
