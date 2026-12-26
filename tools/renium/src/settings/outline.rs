@@ -45,7 +45,7 @@ impl Outline {
         if !blocks::is_block_store(bytes) {
             let outline = Self::of(
                 decode_settings_bytecode_container(bytes)?.1,
-                &DecodeBudget::for_store(),
+                &DecodeBudget::for_store(bytes.len()),
             )?;
             let rows = of(&outline);
             if !rows.is_empty() {

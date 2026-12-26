@@ -1534,7 +1534,7 @@ impl<'a> BlockStore<'a> {
             rows = usize::saturating_add(rows, count);
         }
         // Readers make room for the rows before they read the structure.
-        DecodeBudget::for_store().instances(rows)?;
+        DecodeBudget::for_store(bytes.len()).instances(rows)?;
         anyhow::ensure!(
             counts.iter().all(|count| *count <= blocks.len()),
             "A pool entry of the block store is named by more blocks than it has"
@@ -1554,7 +1554,7 @@ impl<'a> BlockStore<'a> {
                 .context("The frames of the block store run past its end")?;
         }
         let read_pool = pool.iter().map(|_| Mutex::new(None)).collect();
-        let budget = DecodeBudget::for_store();
+        let budget = DecodeBudget::for_store(bytes.len());
         let store = Self {
             bytes,
             writer,
@@ -1592,7 +1592,7 @@ impl<'a> BlockStore<'a> {
     /// The store whose whole reads hold each payload of some size once, by
     /// its handle (see `settings::held`).
     pub(crate) fn holding(mut self) -> Self {
-        self.budget = DecodeBudget::for_store().holding_payloads();
+        self.budget = DecodeBudget::for_store(self.bytes.len()).holding_payloads();
         self
     }
 

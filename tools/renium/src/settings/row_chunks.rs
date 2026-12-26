@@ -154,7 +154,7 @@ pub(crate) fn decode_for_row_chunks(
         return Ok((structure, RetainedRowColumns::of_blocks(blocks)));
     }
     let (version, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_store().holding_payloads();
+    let budget = DecodeBudget::for_store(bytes.len()).holding_payloads();
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -214,7 +214,7 @@ impl RetainedRowColumns {
             strings: Vec::new(),
             groups: Vec::new(),
             cursors: Vec::new(),
-            budget: DecodeBudget::for_store(),
+            budget: DecodeBudget::for_store(0),
             instance_count: blocks.rows(),
             next_row: 0,
             referenced: None,
@@ -338,7 +338,7 @@ impl RetainedRowColumns {
         if let Some(blocks) = &self.blocks {
             return blocks.project(document, names, project);
         }
-        let budget = DecodeBudget::for_store().holding_payloads();
+        let budget = DecodeBudget::new(self.budget.pot.allowed).holding_payloads();
         let scope = ValueScope::from_owned(&self.strings, self.instance_count, &budget);
         for group in self.groups.iter().filter(|group| names(&group.name)) {
             budget.property_group(group.count, &group.name, group.kind)?;

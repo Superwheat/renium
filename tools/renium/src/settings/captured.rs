@@ -20,7 +20,7 @@ pub(super) fn convert(state: &ServiceState) -> Result<SettingsBytecode> {
     let scope = ConversionScope {
         lookup: &lookup,
         instance_count: records.len(),
-        budget: &DecodeBudget::for_store(),
+        budget: &DecodeBudget::unlimited(),
     };
     let chunks = (records.par_chunks(CONVERT_CHUNK_ROWS))
         .map(|records| convert_chunk(state, records, scope))
@@ -177,7 +177,7 @@ fn validate_records_and_camera(
             states[index] = 2;
         }
     }
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: n,
@@ -810,7 +810,7 @@ fn compact_captured_state(
     const COMPACT_SUBCHUNK_ROWS: usize = 256;
 
     let _span = crate::app::profile::span("captured store compact document");
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let ids: Vec<String> = records
         .iter()
         .map(|record| Ok(bare_instance(record, &unlimited)?.settings_id))
@@ -884,7 +884,7 @@ fn hydrate_captured_rows(
     let mut sorted = rows.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
@@ -1658,7 +1658,7 @@ fn document_row_digests(
     Arc<blocks::ShardedMap<(usize, usize), [u8; 16]>>,
 )> {
     let _span = crate::app::profile::span("captured store instance digests");
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
@@ -2285,7 +2285,7 @@ fn changed_rows<'a>(
     );
 
     let file = stored.file;
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::for_store(file.len());
     let (camera, mut read) = match stored.read {
         Some(mut read) => (read.viewport_camera.take(), Some(read)),
         None => (None, None),
@@ -2984,13 +2984,13 @@ fn skeleton_parallel(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Result<SettingsBytecode> {
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &budget,
     };
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let instances = records
         .par_iter()
         .map(|record| {
@@ -3016,13 +3016,13 @@ fn skeleton(
     records: &[SettingsBinaryInstance<'_>],
     lookup: &SettingsBinaryInstanceLookup<'_>,
 ) -> Result<SettingsBytecode> {
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::unlimited();
     let scope = ConversionScope {
         lookup,
         instance_count: records.len(),
         budget: &budget,
     };
-    let unlimited = DecodeBudget::new(usize::MAX);
+    let unlimited = DecodeBudget::unlimited();
     let mut instances = Vec::with_capacity(records.len());
     for record in records {
         if record.parent_index.is_none() || record.class_name == "Camera" {

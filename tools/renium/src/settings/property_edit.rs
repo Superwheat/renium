@@ -102,7 +102,7 @@ pub(crate) fn decode_for_property_edit(
         return Ok((document, columns));
     }
     let (version, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::for_store(bytes.len());
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -243,7 +243,7 @@ pub(crate) fn decode_rows(
         return super::blocks::decode_rows(bytes, rows);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::for_store(bytes.len());
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -427,7 +427,7 @@ fn row_digests_of(
             .row_digests(whole, &[], structure, plan);
     }
     let (_, payload) = decode_settings_bytecode_container(bytes)?;
-    let budget = DecodeBudget::for_store();
+    let budget = DecodeBudget::for_store(bytes.len());
     let mut reader = BytecodeReader::new(&payload);
     let SettingsPayloadHeader {
         strings,
@@ -1023,7 +1023,7 @@ fn materialized_value(value: &NativeSettingsValue, kind: u8) -> Result<Value> {
     }
     let mut bytes = Vec::with_capacity(48);
     write_native_value_payload(value, kind, &SettingsStringIdMap::default(), &mut bytes)?;
-    let budget = DecodeBudget::new(usize::MAX);
+    let budget = DecodeBudget::unlimited();
     let scope = ValueScope::from_owned(&[], 0, &budget);
     decode_raw_value_payload(&mut BytecodeReader::new(&bytes), kind, scope, 0)
 }

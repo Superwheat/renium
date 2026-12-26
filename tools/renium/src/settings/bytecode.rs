@@ -247,12 +247,14 @@ pub(crate) const SETTINGS_REFERENCE_SELECTOR_KEYS: [&str; 9] = [
 /// What the one frame of a store before v12 holds at most.
 const MAX_COLUMN_STORE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SETTINGS_VALUE_DEPTH: usize = 128;
-/// The memory any store may take once it is decoded. A decoded value takes far
-/// more than its bytes in the file, and a payload of one repeated value
-/// compresses to almost nothing, so a file of a few kilobytes can ask for
-/// gigabytes. What a store takes beyond this comes out of the computer's free
-/// memory, of which all stores together get at most half.
+/// The memory any store may take once it is decoded, and what each byte of its
+/// file adds. A decoded value takes far more than its bytes in the file, and a
+/// payload of one repeated value compresses to almost nothing, so a file of a
+/// few kilobytes can ask for gigabytes. What a store takes beyond this comes
+/// out of the computer's free memory, of which all stores together get at most
+/// half.
 const SETTINGS_DECODE_BASE_BYTES: usize = 1 << 30;
+const SETTINGS_DECODE_BYTES_PER_FILE_BYTE: usize = 256;
 const SETTINGS_DECODE_GROWTH_BYTES: usize = 64 << 20;
 /// What the decoder charges, rounded up from what the types take: a value
 /// slot (in a group, an array or a map), a map without its slots, and the
@@ -800,7 +802,7 @@ pub(crate) fn decode_settings_bytecode(bytes: &[u8]) -> Result<SettingsBytecode>
         return blocks::BlockStore::open(bytes)?.decode();
     }
     let (version, decoded) = decode_settings_bytecode_container(bytes)?;
-    decode_settings_bytecode_document(version, &decoded, &DecodeBudget::for_store())
+    decode_settings_bytecode_document(version, &decoded, &DecodeBudget::for_store(bytes.len()))
 }
 
 /// The document of a store for a pull or a push to compare, plan from and
@@ -817,7 +819,7 @@ pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsB
     decode_settings_bytecode_document(
         version,
         &decoded,
-        &DecodeBudget::for_store().holding_payloads(),
+        &DecodeBudget::for_store(bytes.len()).holding_payloads(),
     )
 }
 
@@ -836,7 +838,9 @@ pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) 
         return true;
     };
     let mut reader = BytecodeReader::new(&decoded);
-    let Ok(header) = decode_settings_payload_header(&mut reader, &DecodeBudget::for_store()) else {
+    let Ok(header) =
+        decode_settings_payload_header(&mut reader, &DecodeBudget::for_store(bytes.len()))
+    else {
         return true;
     };
     (header.instances.iter().map(|row| row.settings_id.as_str()))
@@ -886,7 +890,7 @@ fn decode_settings_bytecode_if_contains_any_string_set(
     Ok(Some(decode_settings_bytecode_document(
         version,
         &decoded,
-        &DecodeBudget::for_store(),
+        &DecodeBudget::for_store(bytes.len()),
     )?))
 }
 
@@ -936,7 +940,8 @@ fn decode_settings_bytecode_structure(bytes: &[u8]) -> Result<SettingsBytecode> 
     }
     let (version, decoded) = decode_settings_bytecode_container(bytes)?;
     let mut reader = BytecodeReader::new(&decoded);
-    let header = decode_settings_payload_header(&mut reader, &DecodeBudget::for_store())?;
+    let header =
+        decode_settings_payload_header(&mut reader, &DecodeBudget::for_store(bytes.len()))?;
     Ok(SettingsBytecode {
         version,
         instances: header.instances,
@@ -1304,6 +1309,8 @@ struct DecodeBudget {
 }
 
 struct Pot {
+    /// What it holds without asking for free memory.
+    allowed: usize,
     remaining: AtomicUsize,
     /// What this pot got out of the computer's free memory.
     grown: AtomicUsize,
@@ -1366,6 +1373,7 @@ impl DecodeBudget {
     fn new(bytes: usize) -> Self {
         Self {
             pot: Arc::new(Pot {
+                allowed: bytes,
                 remaining: AtomicUsize::new(bytes),
                 grown: AtomicUsize::new(0),
             }),
@@ -1406,15 +1414,23 @@ impl DecodeBudget {
         }
     }
 
-    fn for_store() -> Self {
-        Self::new(SETTINGS_DECODE_BASE_BYTES)
+    fn for_store(file_bytes: usize) -> Self {
+        Self::new(
+            SETTINGS_DECODE_BASE_BYTES
+                .saturating_add(file_bytes.saturating_mul(SETTINGS_DECODE_BYTES_PER_FILE_BYTE)),
+        )
+    }
+
+    /// For what this process holds in another form already.
+    fn unlimited() -> Self {
+        Self::new(usize::MAX)
     }
 
     /// Gives back all a reader of a store may take, for a pass that reads
     /// again what an earlier pass of the reader read.
     fn renew(&self) {
         self.pot.give_back();
-        (self.pot.remaining).store(SETTINGS_DECODE_BASE_BYTES, Ordering::Relaxed);
+        (self.pot.remaining).store(self.pot.allowed, Ordering::Relaxed);
     }
 
     fn take(&self, bytes: usize) -> Result<()> {
@@ -6297,7 +6313,7 @@ mod tests {
             }
             let decode = |bytes: &[u8], pool: &rayon::ThreadPool| {
                 pool.install(|| {
-                    let budget = DecodeBudget::new(usize::MAX);
+                    let budget = DecodeBudget::unlimited();
                     let scope = ValueScope::from_owned(&[], count * 4, &budget);
                     decode_property_group_body(bytes, "Numeric", kind, count, scope)
                 })
@@ -6471,6 +6487,14 @@ mod tests {
         assert!(first.pot.grow(100, 150).is_err());
         drop(second);
         first.pot.grow(100, 150).unwrap();
+
+        let own = SETTINGS_DECODE_BASE_BYTES + SETTINGS_DECODE_BYTES_PER_FILE_BYTE * 7;
+        let store = DecodeBudget::for_store(7);
+        for _ in 0..2 {
+            store.take(own).unwrap();
+            assert!(store.take(1).is_err());
+            store.renew();
+        }
     }
 
     fn hierarchy_instance(
