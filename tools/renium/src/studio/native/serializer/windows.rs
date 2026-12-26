@@ -56,6 +56,8 @@ mod layout;
 mod memory_areas;
 #[path = "windows_observation.rs"]
 mod observation;
+#[path = "windows_pace.rs"]
+mod pace;
 #[path = "windows_package_notice.rs"]
 mod package_notice;
 #[path = "windows_properties.rs"]
@@ -80,6 +82,7 @@ pub(crate) use gamepad::{
 pub(crate) use import::read_service_payload;
 pub(crate) use layout::{keep_layout, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
+pub(crate) use pace::skip_waits;
 pub(crate) use package_notice::suppress_package_notices;
 pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};

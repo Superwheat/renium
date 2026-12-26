@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_os = "macos"))]
 use std::sync::{Mutex, PoisonError};
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use std::thread;
 #[cfg(not(target_os = "macos"))]
 use std::time::Duration;
@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[cfg(not(target_os = "macos"))]
-use super::{MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok};
+use super::{
+    MAX_KEY_HOLD_MS, call_execute_luau, ensure_luau_ok_in_context, ensure_plugin_api_ok, pause,
+};
 use super::{
     VirtualInputFailure, add_screen, frames, input_target, merge_virtual_input_results,
     note_system_ui, put_returned, read_screen, samples, send_virtual_input, virtual_wait_actions,
@@ -1579,7 +1581,7 @@ fn run_gamepad_sequence(
             state.flush_gamepad(ctx, sent)?;
             let ms = action.ms.unwrap_or(0).min(MAX_KEY_HOLD_MS);
             if ms > 0 {
-                thread::sleep(Duration::from_millis(ms));
+                pause(ctx.bridge, Duration::from_millis(ms));
             }
             continue;
         }
@@ -2093,7 +2095,8 @@ fn os_input_result_at(
                 position = Some((to_x, to_y));
             }
             InputActionKind::Wait => {
-                thread::sleep(Duration::from_millis(action.ms.unwrap_or(0).min(10_000)));
+                let ms = action.ms.unwrap_or(0).min(10_000);
+                pause(bridge, Duration::from_millis(ms));
             }
             InputActionKind::WaitFor => {
                 let path = action

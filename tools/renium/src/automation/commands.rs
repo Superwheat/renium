@@ -1893,7 +1893,7 @@ mod open_check_tests {
         assert_eq!(
             after,
             json!({
-                "actions": 1, "shot": "a.png", "clickAs": "X,Y@2199",
+                "shot": "a.png", "clickAs": "X,Y@2199",
                 "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
             })
         );
@@ -1902,8 +1902,7 @@ mod open_check_tests {
             json!({
                 "ok": false, "actions": 1,
                 "shot": {
-                    "ok": true, "path": "a.png", "width": 2199, "height": 886,
-                    "target": "play-client", "clickAs": "X,Y@2199",
+                    "path": "a.png", "clickAs": "X,Y@2199",
                     "looksWrong": ["Hud.Play: 20x20 px, too small to tap"],
                 },
             })
@@ -2005,9 +2004,9 @@ mod open_check_tests {
         crate::daemon::TEST_DAEMON.set(None);
         assert_eq!(
             looked,
-            json!({ "actions": 0, "read": { "Trade.Ask.Text": "Accept?" }, "result": 7 })
+            json!({ "read": { "Trade.Ask.Text": "Accept?" }, "result": 7 })
         );
-        assert_eq!(clicked, json!({ "actions": 1, "changed": "nothing" }));
+        assert_eq!(clicked, json!({ "changed": "nothing" }));
     }
 
     fn words(line: &str) -> Vec<String> {

@@ -42,10 +42,10 @@ use crate::snapshot::export::{
 use crate::snapshot::import::parse_services;
 use crate::studio::automation::{
     compact_live_status, condition_client, editor_review_decision_result, execute_luau_result,
-    get_console_output_result, goto_result, input_result, kill_orphans_result, load_view,
-    orphan_summaries, press_result, record_end_result, record_start_result, screen_condition,
-    screen_result, sessions, shot_result, start_stop_play_result, studio_change_state_result,
-    type_result, ui_result, wait_until_result,
+    fixed_wait_seconds, get_console_output_result, goto_result, input_result, kill_orphans_result,
+    load_view, orphan_summaries, pass_time, press_result, record_end_result, record_start_result,
+    screen_condition, screen_result, sessions, shot_result, start_stop_play_result,
+    studio_change_state_result, type_result, ui_result, wait_until_result,
 };
 use crate::studio::bridge::{
     BridgeRequestLease, BridgeServer, BridgeTarget, EditGateGuard, RequestEditRuntime,
@@ -930,12 +930,15 @@ pub(crate) fn pull_into_files(
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
         Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        with_edited_beside_lost,
     };
     let mut args = automation_pull_args(context, parameters)?;
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
-    let parsed_services = parse_services(&args.services)?;
+    let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
+        parsed_services = with_edited_beside_lost(context, &synced, parsed_services);
+        args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
@@ -1068,7 +1071,14 @@ pub(crate) fn pull_summary(services: &[String], published: &PublishedProjectChan
         result["next"] = json!(kept_files_next(services, published));
     }
     let unheld = crate::project::config::unheld_note(&published.unheld);
+    let back = (!published.back.is_empty()).then(|| {
+        format!(
+            "Back in the files, as each was deleted or moved into a service whose store was gone: {}.",
+            automation::reconcile::named_paths(&published.back)
+        )
+    });
     let mut notes = Vec::from_iter(unheld.as_deref());
+    notes.extend(back.as_deref());
     if !published.read_only_links_restored.is_empty() {
         result["readOnlyLinksRestored"] = json!(published.read_only_links_restored);
         notes.push(
@@ -2989,6 +2999,9 @@ fn automation_dispatch_operation(
         }
         op::WAIT => {
             let parsed = studio_args::wait(Path::new(&context.root), parameters)?;
+            if let Some(seconds) = fixed_wait_seconds(&parsed.condition) {
+                return Ok(json!({ "waitedSeconds": pass_time(bridge, seconds) }));
+            }
             if let Some(expected) = parameters.get("editRuntimeId").and_then(Value::as_str)
                 && context.runtime_id.as_deref() != Some(expected)
             {

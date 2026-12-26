@@ -1,6 +1,7 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
+local BridgePace = require(script.Parent.BridgePace)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
 	else (if script.Parent and script.Parent:FindFirstChild("BridgeWatchdog")
@@ -3047,60 +3048,51 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return player and player.Character
 	end
 
-	-- The one of `instances` nearest to the player here, or else to the camera.
-	local function nearestOf(instances)
-		local player = game:GetService("Players").LocalPlayer
-		local body = player and player.Character and player.Character.PrimaryPart
-		local from = if body then body.Position else workspace.CurrentCamera.CFrame.Position
-		local nearest, least = nil, math.huge
-		for _, instance in instances do
-			local at = if instance:IsA("BasePart") then instance.Position elseif instance:IsA("Model") then instance:GetPivot().Position else nil
-			local away = if at then (at - from).Magnitude else math.huge
-			if away < least then
-				nearest, least = instance, away
-			end
-		end
-		return nearest
-	end
-
-	function api.resolveWorldInstance(pathText)
+	-- What `pathText` names in the world, from Workspace unless it starts at
+	-- `game`. Of several the one nearest to `from`, or to the player's character
+	-- and else the camera, that is not in `passed`; and then how many there are.
+	function api.resolveWorldInstance(pathText: string, from: Vector3?, passed: { [any]: boolean }?): (any, string?, number?)
 		if pathText == "" then
 			return nil, "Missing world instance path"
 		end
 		local segments = splitAutomationPath(pathText)
-		local current = game
-		local index = 1
-		local firstName = parseGuiSegment(segments[1] or "")
-		if firstName == "game" then
-			index = 2
-		elseif firstName == "Workspace" or firstName == "workspace" then
-			current = game:GetService("Workspace")
-			index = 2
-		else
-			current = game:GetService("Workspace")
-		end
-		while index <= #segments do
+		local first = parseGuiSegment(segments[1])
+		local found = { if first == "game" then game else workspace }
+		local players = game:GetService("Players")
+		for index = if first == "game" or first == "Workspace" or first == "workspace" then 2 else 1, #segments do
 			local name, ordinal = parseGuiSegment(segments[index])
-			local matches = sameNameChildren(current, name)
-			local nextInstance = if ordinal ~= nil
-				then matches[ordinal]
-				elseif #matches > 1 then nearestOf(matches)
-				else matches[1] or current == workspace and characterOf(name)
-			if nextInstance == nil and ordinal == nil and #matches > 1 then
-				return nil,
-					("Segment '%s' matched %d instances under %s; add [n] ordinals"):format(
-						name,
-						#matches,
-						current:GetFullName()
-					)
+			local matches = {}
+			for _, parent in found do
+				local named = sameNameChildren(parent, name)
+				if ordinal then
+					named = { named[ordinal] }
+				end
+				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if not nextInstance then
-				return nil, ("Path segment '%s' not found under %s"):format(segments[index], current:GetFullName())
+			if #matches == 0 and found[1] == workspace and not ordinal then
+				matches = { characterOf(name) }
 			end
-			current = nextInstance
-			index += 1
+			if #matches == 0 then
+				return nil, ("Path segment '%s' not found under %s"):format(segments[index], found[1]:GetFullName())
+			end
+			found = matches
 		end
-		return current
+		if #found == 1 then
+			return found[1]
+		end
+		local player = players.LocalPlayer
+		local character = player and player.Character
+		local at = from or if character then character:GetPivot().Position else workspace.CurrentCamera.CFrame.Position
+		local nearest, distance = nil, math.huge
+		for _, instance in found do
+			local away = if instance:IsA("PVInstance") and not (passed and passed[instance])
+				then (instance:GetPivot().Position - at).Magnitude
+				else math.huge
+			if away < distance then
+				nearest, distance = instance, away
+			end
+		end
+		return nearest, `{#found} instances are called {pathText}; add [n]`, #found
 	end
 
 	local function underPointer(position: Vector2, scope)
@@ -3270,13 +3262,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if target or found.candidates or not inWorld or string.find(path, "::", 1, true) then
 			return target, found
 		end
-		local object, problem = api.resolveWorldInstance(path)
+		local object, problem, several = api.resolveWorldInstance(path)
 		if object == nil then
-			return nil, { ok = false, absent = true, error = problem }
+			return nil, { ok = false, absent = several == nil, error = problem }
 		elseif not (object:IsA("BasePart") or object:IsA("Model")) then
 			return nil, { ok = false, error = `{object:GetFullName()} is not a BasePart, Model or GUI element` }
 		end
-		return object, 1
+		return object, several or 1
 	end
 
 	function api.getGuiBounds(params)
@@ -4057,10 +4049,16 @@ updateMouse()
 				clickable = if gui and not open then clickableGuiPaths(target) else nil,
 			}
 		end
+		local matches = {}
+		local function noteNearest(action, target, count: number)
+			if count > 1 then
+				table.insert(matches, { step = action.step, path = pathOf(target), of = count })
+			end
+		end
 		local actionUnixMs, timedAction
 		local function actsNow(action)
 			if action == timedAction then
-				actionUnixMs = DateTime.now().UnixTimestampMillis
+				actionUnixMs = BridgePace.unixMillis()
 			end
 		end
 		local function restGui(target, action)
@@ -4090,6 +4088,7 @@ updateMouse()
 			if target == nil then
 				return nil, refuse(action, found.error)
 			end
+			noteNearest(action, target, found)
 			restGui(target, action)
 			local aim = aimAt(target, nil, action.finger ~= nil)
 			local position = aim.position or (if press then nil else aim.center)
@@ -4293,6 +4292,7 @@ updateMouse()
 			if target == nil then
 				return refuse(action, found.error)
 			end
+			noteNearest(action, target, found)
 			restGui(target, action)
 			local aim = aimAt(target)
 			if aim.position == nil then
@@ -4765,21 +4765,21 @@ updateMouse()
 			local button = nil
 			if label ~= nil then
 				local wanted = normalizedLabel(label)
-				local matches = {}
+				local named = {}
 				for _, descendant in CoreGui:GetDescendants() do
 					if
 						descendant:IsA("GuiButton")
 						and isEffectivelyVisible(descendant)
 						and (normalizedLabel(buttonLabel(descendant)) == wanted or string.lower(descendant.Name) == wanted)
 					then
-						matches[#matches + 1] = descendant:GetFullName()
+						named[#named + 1] = descendant:GetFullName()
 						button = descendant
 					end
 				end
-				if #matches == 0 then
+				if #named == 0 then
 					error(`No visible Roblox button is labelled or named '{label}'{openPromptButtonsNote()}`, 0)
-				elseif #matches > 1 then
-					error(`'{label}' matches {#matches} Roblox buttons: {table.concat(matches, "; ")}`, 0)
+				elseif #named > 1 then
+					error(`'{label}' matches {#named} Roblox buttons: {table.concat(named, "; ")}`, 0)
 				end
 			else
 				for _, object in coreGuiObjectsAt(position) do
@@ -4821,7 +4821,7 @@ updateMouse()
 			end
 			finishCoreGui(report)
 		end
-		local matches, skipped = {}, {}
+		local skipped = {}
 		local step
 		local ok, result = xpcall(function()
 			local hotbarSlot, native, submittedBy
@@ -4857,7 +4857,7 @@ updateMouse()
 					finishProfile = frameProfile(actions[1].profileSeconds)
 					assertOperationOwnership(operationGeneration)
 					if actions[1].timed then
-						actionUnixMs, timedAction = DateTime.now().UnixTimestampMillis, action
+						actionUnixMs, timedAction = BridgePace.unixMillis(), action
 					end
 					measure = false
 				end

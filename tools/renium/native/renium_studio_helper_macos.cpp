@@ -62,6 +62,8 @@ void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
 extern "C" bool ReniumSignInKept();
 extern "C" void ReniumKeepSignIn();
+const char* ReniumPace(const std::string&);
+const char* ReniumPaceProblem();
 extern "C" bool ReniumStudioAudio(unsigned, unsigned*, unsigned*, unsigned*, bool*, char*, std::size_t);
 
 #if defined(_WIN32)
@@ -2366,7 +2368,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 9 ||
+        request.command < 1 || request.command == 2 || request.command > 10 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2513,6 +2515,18 @@ static bool HandleClient(int client)
             response.status = 0;
         }
         catch (const std::exception& error) { SetError(response, error.what()); }
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 10)
+    {
+        // Kind 1 only asks whether this Studio's clock can skip waits.
+        const auto problem = request.titleLength != 0 || request.reserved > 1 ? "invalid clock request"
+            : request.reserved ? ReniumPaceProblem() : ReniumPace(path);
+        if (problem)
+            SetError(response, problem);
+        else
+            response.status = 0;
         WriteExact(client, &response, sizeof(response));
         return false;
     }

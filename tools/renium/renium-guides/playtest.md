@@ -41,6 +41,7 @@ These options work on `play -s`, `play -r` and `test`:
 
 - `--until EXPR` waits for Luau on the server and returns its value. Paths (`Main.Shop`, `'me@Coins>=50'`) and what reads `PlayerGui` or `LocalPlayer` are checked on the client.
 - `--client-until EXPR` does the same on client 1, for what a client shows.
+- Seconds are the game's own, in `wait 30s`, in `-t` and in answers. While a command waits, the test runs as fast as the computer works through its frames, so `wait 30s` is often back after 5. It keeps real time while `perf` or a recording runs, someone uses Studio's window, or the game waits for an answer from the web or for the end of a sound.
 - `--until-console TEXT` waits for a console line of either side that contains the text.
 - `-t SECONDS` holds for all of them: 120 by default, 3600 at most. The checks may take what is left of it.
 - `--server LUAU` and `--client LUAU` run in the order you type them, so the second one can read what the first one did.

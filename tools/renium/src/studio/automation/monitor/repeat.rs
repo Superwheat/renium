@@ -150,7 +150,7 @@ fn side(args: &MonitorArgs, server: bool, look: Look) -> Result<Side> {
     };
     // The game keeps the counts between the looks, and every heap holds them.
     let first = (look == Look::First).then(count).transpose()?;
-    let heap = captures::new_file(&format!("{}.json", automation_token(target)))?;
+    let heap = captures::new_file(target, "json")?;
     ask(
         &args.bridge,
         &Parameters {
