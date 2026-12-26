@@ -928,6 +928,7 @@ do
 		assertSessionOwnership = function(generation) assert(generation == 1) end,
 		armSessionExpiry = function() end, beginSessionOperation = function() end,
 		endSessionOperation = function() end,
+		releaseNativeFence = function() end,
 		finishNativeServiceImport = function()
 			assert(receipts == 1, "Completion must validate the receipt first")
 			finishes += 1

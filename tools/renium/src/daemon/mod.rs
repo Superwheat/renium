@@ -1117,7 +1117,7 @@ fn send_bind(bind: Value) -> Result<Option<automation::Response>> {
         id: current_millis().min(u128::from(u64::MAX)) as u64,
         op: automation::op::BIND,
         cx: None,
-        p: bind,
+        p: request_with_notices(bind),
     })
 }
 

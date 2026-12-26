@@ -263,6 +263,7 @@ local function dataModel(role)
 			IsRunning = function()
 				return not isEdit
 			end,
+			IsRunMode = function() end,
 		},
 		UserInputService = {
 			TouchEnabled = true,

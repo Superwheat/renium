@@ -94,6 +94,7 @@ mod push_flow;
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
+mod renamed;
 mod replacement;
 mod silence;
 #[cfg(test)]
@@ -131,13 +132,14 @@ pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
+pub(crate) use renamed::{follow_names, note_open_place};
 pub(crate) use replacement::*;
 pub(crate) use staging::*;
 #[cfg(test)]
 pub(crate) use studio_order::Apart;
 pub(crate) use studio_order::{
     KeptOrder, Places, keep_order, kept_order, name_in_kept_order, place_targets, places_in_files,
-    stage_in_kept_order,
+    stage_by_contents, stage_in_kept_order,
 };
 use studio_order::{StudiosOrder, studios_order};
 pub(crate) use types::*;

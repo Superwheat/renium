@@ -1,4 +1,5 @@
 use super::*;
+use crate::automation::StudioReopenTarget;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PairIdentity {
@@ -79,6 +80,14 @@ impl PairIdentity {
             hash.update(local_file.as_bytes());
         }
         crate::system::files::hex(&hash.finalize())
+    }
+
+    pub(super) fn target(&self) -> StudioReopenTarget {
+        StudioReopenTarget {
+            file: self.local_file.as_ref().map(PathBuf::from),
+            game_id: self.game_id,
+            place_id: self.place_id,
+        }
     }
 
     pub(crate) fn same_pair(&self, other: &Self) -> bool {
@@ -331,24 +340,12 @@ pub(crate) fn saved_pair_identities(root: &Path, experience: &Path) -> Result<Ve
 pub(crate) fn saved_studio_target_for_root(
     root: &Path,
     experience: &Path,
-) -> Result<Option<crate::automation::StudioReopenTarget>> {
+) -> Result<Option<StudioReopenTarget>> {
     let mut targets = Vec::new();
     for identity in saved_pair_identities(root, experience)? {
-        let file = identity
-            .local_file
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        let game_id = identity.game_id.filter(|id| *id > 0);
-        let place_id = identity.place_id.filter(|id| *id > 0);
-        if file.is_none() && place_id.is_none() {
-            continue;
-        }
-        let target = crate::automation::StudioReopenTarget {
-            file,
-            game_id,
-            place_id,
-        };
-        if !targets.contains(&target) {
+        let mut target = identity.target();
+        target.file = target.file.filter(|path| path.is_file());
+        if target.names_a_place() && !targets.contains(&target) {
             targets.push(target);
         }
     }

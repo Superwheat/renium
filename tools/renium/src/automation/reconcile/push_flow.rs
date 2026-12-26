@@ -2724,10 +2724,12 @@ fn push_compared_project(
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let last = synced_files(context, bridge)?;
-    let synced = |path: &Path| last.kept(path).filter(|_| captured(path));
+    let before = |path: &Path| push_args.merged_from.as_ref()?.get(path)?.clone();
+    let held = |path: &Path| last.kept(path).or_else(|| before(path));
+    let synced = |path: &Path| held(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
     let apart = kept_order(&last.path)?;
-    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, captured)?;
+    let kept_ids = studio_order::ids_in_kept_order(&compared, &studio, &last, (captured, held))?;
     let (aligned, moved) = studio_order::aligned_as_the_files(
         &compared,
         &mut studio,
@@ -2736,7 +2738,8 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
-    left.files.retain(|path, _| !moved.contains(path));
+    let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
+    left.files.retain(|path, _| !is_moved(path));
     // The files get the ids they know back with what Studio held.
     let held = (!kept_ids.is_empty()).then(|| {
         let mut held = studio.clone();
@@ -2808,6 +2811,7 @@ fn push_compared_project(
             project: &project,
             studio: &studio,
             aligned: &aligned,
+            held: moved.is_none().then_some(&studio),
             beside,
             as_synced: &as_synced,
             left,
@@ -3517,10 +3521,23 @@ fn push_named(
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    if is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH {
+    let upserts_stores = upserts_whole_stores(&args, &paths)?;
+    if is_unchanged && (upserts_stores || instances_in(&edited) >= EDITED_IN_ONE_PATCH) {
         leased = leased.and_then(LeasedBaseline::with_files);
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    if upserts_stores && let Some(ids) = upserted_ids(context, bridge, &paths, unchanged)? {
+        if ids.is_empty() {
+            let answer = ["ok", "unchanged"].map(|key| (key.into(), json!(true)));
+            let answer = Map::from_iter(answer);
+            if let Some(leased) = leased {
+                leased.follow(context, bridge, (None, &answer), None);
+            }
+            return Ok(answer);
+        }
+        args.target_settings_ids = ids;
+        args.exact_target_ids = true;
+    }
     let send = || push_chosen(context, bridge, args, unchanged);
     let (mut summary, settled) =
         settled_while(context, &synced, (edit.as_ref(), Some(push)), send)?;
@@ -3624,20 +3641,21 @@ fn push_named(
     Ok(summary)
 }
 
+/// The stores a push sent parts of, those parts, whether all of them were new
+/// to Studio, and what it held of them.
+type SentOfStores<'a> = (
+    &'a [PathBuf],
+    &'a crate::editor::types::SentParts,
+    (bool, &'a crate::editor::types::FoundValues),
+);
+
 /// The history entry of a push of named files: `replaced` has what it wrote
 /// over. Of the stores that it sent `parts` of, all new to Studio or not, it
 /// takes those parts back, to the values `found` in Studio.
 pub(super) fn keep_named_push(
     context: &BoundContext,
     synced: &SyncedFiles,
-    (edit, (stores, parts, (is_new, found))): (
-        Option<&str>,
-        (
-            &[PathBuf],
-            &crate::editor::types::SentParts,
-            (bool, &crate::editor::types::FoundValues),
-        ),
-    ),
+    (edit, (stores, parts, (is_new, found))): (Option<&str>, SentOfStores<'_>),
     (replaced, summary): (
         &mut crate::editor::types::ReplacedFiles,
         &mut Map<String, Value>,
@@ -3775,6 +3793,70 @@ fn instances_in(edited: &[crate::editor::types::EditedValues]) -> usize {
     edited.iter().map(|edit| edit.ids.len()).sum()
 }
 
+/// Whether a push that only adds and updates names whole stores, which go to
+/// Studio as the files hold them.
+fn upserts_whole_stores(args: &PushEditorChangesArgs, paths: &[PathBuf]) -> Result<bool> {
+    let root = &args.project.project_root;
+    Ok(args.upsert_instances_only
+        && args.target_settings_ids.is_empty()
+        && args.changed_paths_files.is_empty()
+        && !paths.is_empty()
+        && paths.len() == args.changed_paths.len()
+        && (paths.iter()).all(|path| crate::snapshot::export::is_store_path(path))
+        && crate::editor::sync::project_pushes_stores_as_held(args)?
+        && super::staging::packing_link_enforcement(root, &args.project.src_root)?.is_none())
+}
+
+/// Each instance of the `stores` that Studio does not hold as they do, by the
+/// `leased` baseline where there is one, or a capture. None where Studio has
+/// none of a store, or it does not say (`ids_apart`): then every one goes.
+fn upserted_ids(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    stores: &[PathBuf],
+    leased: Option<&LeasedBaseline<'_>>,
+) -> Result<Option<Vec<String>>> {
+    let files = capture_snapshot(Path::new(&context.root), stores)?;
+    let captured;
+    let studio = if let Some(leased) = leased {
+        &leased.followed.held.project
+    } else {
+        let services = services_for_snapshot_paths(context, &stores.iter().cloned().collect());
+        captured = captured_stores(context, bridge, &services)?;
+        &captured
+    };
+    let mut ids = Vec::new();
+    for path in stores {
+        let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(studio))) =
+            (files.entries.get(path), studio.entries.get(path))
+        else {
+            return Ok(None);
+        };
+        let Some(apart) = super::unlike_rows::ids_apart(files, studio)? else {
+            return Ok(None);
+        };
+        let store = Path::new(&context.root).join(path);
+        let service =
+            crate::editor::paths::service_from_changed_path(Path::new(&context.source), &store)
+                .with_context(|| format!("{} is no store of a service", path.display()))?;
+        ids.extend(apart.iter().map(|id| format!("{service}/{id}")));
+    }
+    Ok(Some(ids))
+}
+
+/// Studio's stores of these services.
+fn captured_stores(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+) -> Result<ProjectSnapshot> {
+    let stage = super::guards::project_comparison_stage(context, services)?;
+    let (captured, ..) = capture_studio_services_in_memory_options(
+        context, bridge, services, &stage, false, true, None,
+    )?;
+    Ok(captured)
+}
+
 /// The service of a store and the patch that gives Studio the `edited` values
 /// as its `bytes` hold them, empty where it has them, made against `held`,
 /// Studio's copy of the store, or a capture. None for few values, for a project
@@ -3808,12 +3890,7 @@ pub(super) fn edited_values_patch(
     let held = if let Some(held) = held {
         held
     } else {
-        let services = std::slice::from_ref(&service);
-        let stage = super::guards::project_comparison_stage(context, services)?;
-        captured = capture_studio_services_in_memory_options(
-            context, bridge, services, &stage, false, true, None,
-        )?
-        .0;
+        captured = captured_stores(context, bridge, std::slice::from_ref(&service))?;
         let Some(SnapshotEntry::File(held)) = captured.entries.get(store.strip_prefix(root)?)
         else {
             return Ok(None);

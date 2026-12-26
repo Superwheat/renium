@@ -323,6 +323,15 @@ pub(crate) fn connect(
     channel_index: usize,
     info: BridgeInfoPayload,
 ) -> TcpStream {
+    connect_from(std::process::id(), bridge, channel_index, info)
+}
+
+pub(crate) fn connect_from(
+    studio: u32,
+    bridge: &BridgeServer,
+    channel_index: usize,
+    info: BridgeInfoPayload,
+) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, address) = listener.accept().unwrap();
@@ -334,7 +343,7 @@ pub(crate) fn connect(
         BridgeConnection::new(BridgeSocket {
             port: channel.port,
             peer: address.to_string(),
-            studio_pid: Some(std::process::id()),
+            studio_pid: Some(studio),
             role: info.bridge_role.clone(),
             last_focused_at: Instant::now(),
             bridge_info: info,
@@ -511,6 +520,14 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
         codec_version: "compact-v5-schema-9".into(),
         many_at_once: true,
         ..Default::default()
+    }
+}
+
+/// What the connected Studios have open is `place` from now on.
+pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
+    for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {
+        connection.bridge_info.place_id = Some(place);
+        connection.io.lock().unwrap().bridge_info.place_id = Some(place);
     }
 }
 
@@ -1082,7 +1099,7 @@ fn verify_push_dispatch_reads_sources_without_replacement_or_review() {
     for responder in responders {
         responder.join().unwrap();
     }
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

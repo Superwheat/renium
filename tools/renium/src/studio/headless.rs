@@ -331,7 +331,7 @@ pub(crate) fn program() -> Result<PathBuf> {
 pub(crate) fn open(
     program: &Path,
     target: &StudioReopenTarget,
-    started: impl FnOnce(u32),
+    started: impl FnMut(u32),
 ) -> Result<u32> {
     let plugin = crate::app::setup::bundled_plugin()
         .context("The Studio plugin Renium.rbxm is not beside Renium. Install Renium again")?;
@@ -343,7 +343,7 @@ fn open_with(
     plugin: &Path,
     sessions: &Path,
     target: &StudioReopenTarget,
-    started: impl FnOnce(u32),
+    mut started: impl FnMut(u32),
 ) -> Result<u32> {
     let target = StudioReopenTarget {
         file: target.file.as_deref().map(place_file_path),
@@ -375,7 +375,12 @@ fn open_with(
     let opened = opening
         .join()
         .unwrap_or_else(|_| bail!("Opening the place in headless Studio failed"))
-        .and_then(|_| engine.context("Headless Studio names no engine"));
+        .and_then(|status| {
+            // On a busy computer it answered nothing before this.
+            let late = engine.is_none().then(|| engine_in(&status)).flatten();
+            late.into_iter().for_each(started);
+            (engine.or(late)).context("Headless Studio names no engine")
+        });
     if opened.is_err() {
         let _ = session.close();
     }
@@ -593,12 +598,13 @@ pub(crate) fn same_place(one: &StudioReopenTarget, other: &StudioReopenTarget) -
 
 /// The place that the program names by its file or its numbers.
 fn named_place(place: &Value) -> Option<StudioReopenTarget> {
+    let id = |name| place[name].as_i64().filter(|id| *id > 0);
     let target = StudioReopenTarget {
         file: place.as_str().and_then(own_path),
-        game_id: place["universeId"].as_i64(),
-        place_id: place["placeId"].as_i64(),
+        game_id: id("universeId"),
+        place_id: id("placeId"),
     };
-    (target.file.is_some() || target.place_id.is_some()).then_some(target)
+    target.names_a_place().then_some(target)
 }
 
 /// Starts a program, which outlives this process, and tells how to ask whether
@@ -645,6 +651,22 @@ fn start(
     )
     .with_context(|| format!("Failed to start {}", program.display()))?;
     Ok(move || !crate::daemon::is_process_alive(pid))
+}
+
+/// The processes a `status` names: `edit`, and the server and clients of a test.
+fn processes_in(status: &Value) -> Vec<(String, u32)> {
+    let processes = status["processes"].as_array().into_iter().flatten();
+    let named = |process: &Value| {
+        let pid = process[PID].as_u64()?.try_into().ok()?;
+        Some((process["name"].as_str()?.to_owned(), pid))
+    };
+    processes.filter_map(named).collect()
+}
+
+/// The pid of the engine that holds the place.
+fn engine_in(status: &Value) -> Option<u32> {
+    let mut processes = processes_in(status).into_iter();
+    processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
 }
 
 impl Session {
@@ -823,21 +845,13 @@ impl Session {
         Some(self.status().ok()?["preparing"].as_str()?.to_owned())
     }
 
-    /// Its processes by name: `edit`, and the server and clients of a test.
     fn processes(&self) -> Result<Vec<(String, u32)>> {
-        let status = self.status()?;
-        let processes = status["processes"].as_array().into_iter().flatten();
-        let named = |process: &Value| {
-            let pid = process[PID].as_u64()?.try_into().ok()?;
-            Some((process["name"].as_str()?.to_owned(), pid))
-        };
-        Ok(processes.filter_map(named).collect())
+        Ok(processes_in(&self.status()?))
     }
 
     /// The pid of the engine that holds the place.
     pub(super) fn engine(&self) -> Option<u32> {
-        let mut processes = self.processes().ok()?.into_iter();
-        processes.find_map(|(name, pid)| (name == "edit").then_some(pid))
+        engine_in(&self.status().ok()?)
     }
 
     /// The server and the clients of the test it runs.
@@ -855,6 +869,11 @@ impl Session {
         play.is_ok_and(|play| play.as_str().is_some_and(|play| play != "Stopped"))
     }
 
+    /// Whether its window waits for a person to sign in. The place opens then.
+    pub(crate) fn is_signed_out(&self) -> bool {
+        (self.status()).is_ok_and(|status| status["signed_in"] == false)
+    }
+
     /// The place that is open or opens. The one in a window is asked for, since
     /// its user can open another.
     pub(crate) fn place(&self) -> Option<StudioReopenTarget> {
@@ -865,6 +884,18 @@ impl Session {
             Ok(Some(Ready::Failed { place, .. })) => named_place(&place),
             _ => named_place(&self.status().ok()?["place"]),
         }
+    }
+
+    /// The title that Studio's own window would have.
+    pub(crate) fn title(&self) -> Option<String> {
+        let name = match self.place() {
+            Some(place) => match (place.file, place.place_id) {
+                (Some(file), _) => file.display().to_string(),
+                (None, id) => format!("Place {}", id?),
+            },
+            None => self.status().ok()?["place"]["name"].as_str()?.to_owned(),
+        };
+        Some(format!("{name} - Roblox Studio"))
     }
 
     /// The 3D view of the process `pid`, or of the client that a test of one
@@ -922,17 +953,22 @@ mod tests {
             let engine = fs::read_to_string(place.with_file_name("engine")).unwrap_or_default();
             let engine = engine.trim().parse::<u32>().ok();
             let answer = match request["method"].as_str().unwrap() {
-                "open" if request["params"]["path"] == path => {
-                    thread::sleep(Duration::from_millis(200));
-                    json!({ "result": {} })
+                "status" if place.with_file_name("busy").exists() => json!({ "result": {} }),
+                method @ ("open" | "status") => {
+                    if method == "open" {
+                        assert_eq!(request["params"]["path"], path);
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    json!({ "result": {
+                        "signed_in": !place.with_file_name("signed-out").exists(),
+                        "place": { "placeId": 0, "universeId": 0, "name": "Place1" },
+                        "play": "Running(Solo)",
+                        "processes": [
+                            { "name": "edit", "pid": 32, "unix_pid": engine },
+                            { "name": "server", "pid": 36, "unix_pid": 7 },
+                        ],
+                    } })
                 }
-                "status" => json!({ "result": {
-                    "play": "Running(Solo)",
-                    "processes": [
-                        { "name": "edit", "pid": 32, "unix_pid": engine },
-                        { "name": "server", "pid": 36, "unix_pid": 7 },
-                    ],
-                } }),
                 "capture" => {
                     let path = request["params"]["path"].as_str().unwrap();
                     let pixels = if request["params"]["on"] == "client" {
@@ -972,6 +1008,17 @@ mod tests {
             // One that hung is no longer listened to.
             let _ = writeln!(&stream, "{answer}");
         }
+    }
+
+    fn one_too_busy_to_answer_is_named_by_its_opening(
+        home: &StandIn,
+        start: impl Fn(&mut dyn FnMut(u32)) -> u32,
+    ) {
+        fs::write(home.0.join("busy"), "").unwrap();
+        let mut told = None;
+        let pid = start(&mut |pid| told = Some(pid));
+        assert_eq!(told, Some(pid));
+        crate::studio::input::terminate_studio_process(pid).unwrap();
     }
 
     fn draws_until_dropped(view: &View) {
@@ -1034,6 +1081,11 @@ mod tests {
         }));
         let windows = || workflows::place_windows(Some(place), Path::new(""), "", &[]);
         assert_eq!(windows(), (vec![pid], vec![]));
+        assert!(!session.is_signed_out());
+        let signed_out = session.0.with_file_name("../signed-out");
+        fs::write(&signed_out, "").unwrap();
+        assert!(session.is_signed_out());
+        fs::remove_file(&signed_out).unwrap();
         session.close().unwrap();
         for file in [&session.0, &session.place_file()] {
             fs::remove_file(file).unwrap();
@@ -1097,6 +1149,16 @@ mod tests {
         }
         draws_until_dropped(&session.clone().view(pid, true).unwrap());
         films_what_it_shows_and_plays(&session.clone().view(pid, false).unwrap());
+        assert!(
+            session
+                .title()
+                .unwrap()
+                .ends_with("/My Game.rbxl - Roblox Studio")
+        );
+        let place = fs::read(session.place_file()).unwrap();
+        fs::remove_file(session.place_file()).unwrap();
+        assert_eq!(session.title().unwrap(), "Place1 - Roblox Studio");
+        fs::write(session.place_file(), place).unwrap();
         let left = fs::read_dir(home.0.join("sessions")).unwrap().flatten();
         let left = left.map(|file| file.file_name().into_string().unwrap());
         assert!(
@@ -1107,6 +1169,10 @@ mod tests {
         nobody_waits_for_one_that_closes(&session, pid, &target(&home, "My Game.rbxl"));
         crate::studio::input::terminate_studio_process(pid).unwrap();
         assert!(of(std::process::id()).is_none());
+
+        one_too_busy_to_answer_is_named_by_its_opening(&home, |told| {
+            start(&home, "My Game.rbxl", told).unwrap()
+        });
 
         for (script, says) in [
             (

@@ -288,8 +288,8 @@ pub(super) fn automation_pull_args(
     })
 }
 
-/// Says of an edit that Studio changed itself what it removes: only a merge
-/// tells whether that may go.
+/// Says of an edit that Studio changed itself what it removes, or that no sync
+/// tells what it names there: only a merge tells whether that may go.
 pub(crate) const TAKEN_BY_A_MERGE: &str = "takenByAMerge";
 
 /// The command whose edit a request has Studio take.
@@ -1383,6 +1383,7 @@ fn prepare_studios_for_update(parameters: &Value, bridge: &BridgeServer) -> Resu
             closed.push(automation::OpenStudio {
                 target: studio.target,
                 studio: kind,
+                pid: None,
             });
         }
     }
@@ -1483,6 +1484,7 @@ fn close_studio_by_pid(
         let open = automation::OpenStudio {
             target: studio.target.clone(),
             studio: Kind::of(studio.pid),
+            pid: None,
         };
         for affected_context in &affected {
             state.remember_studio(affected_context, open.clone());
@@ -1562,6 +1564,7 @@ fn close_studio(
     let open = automation::OpenStudio {
         target: studio.target.clone(),
         studio: Kind::of(pid),
+        pid: None,
     };
     state.remember_studio(context, open);
     state.clear_studio_launch(context);
@@ -1865,10 +1868,7 @@ fn open_studio_with(
     });
     let mut result = reuse_or_launch(context, target.clone(), state, bridge, own, studio)?;
     if own && (from_lookup || universe_confirmed(&target, reason, own_place.as_ref(), &result)) {
-        let open = automation::OpenStudio {
-            target: target.clone(),
-            studio: Kind::that_opened(&result),
-        };
+        let open = automation::OpenStudio::that_opened(target.clone(), &result);
         state.remember_studio(context, open);
     }
     if let (false, "given", Some(game), Some(place)) =
@@ -1953,45 +1953,45 @@ fn reuse_or_launch(
     kind: Kind,
 ) -> Result<Value> {
     let connected = connected_edit_studios(bridge);
+    let opened = automation::opened_studio(Path::new(&context.root))
+        .filter(|(place, _)| crate::studio::headless::same_place(place, &target))
+        .map(|(_, pid)| pid);
     // One that was just killed counts as connected until its memory is gone.
-    if let Some(studio) = (connected.iter())
-        .find(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+    let mut open = (connected.iter())
+        .filter(|studio| studio.target == target && crate::daemon::is_process_alive(studio.pid))
+        .map(|studio| (studio.pid, target.clone()))
+        .collect::<Vec<_>>();
+    if let Some(target_file) = target.file.as_deref()
+        && !open.iter().any(|(pid, _)| Some(*pid) == opened)
     {
-        return Ok(json!({
-            "ok": true,
-            "alreadyOpen": true,
-            "pid": studio.pid,
-            "runtimeId": studio.runtime_id,
-            "target": target,
-        }));
-    }
-    if let Some(target_file) = target.file.as_deref() {
         let target_file =
             fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
         // Only Edit windows have a place open: the server and clients of an
         // orphaned test show the same file and must not pass for it.
-        if let Some((pid, file)) = crate::studio::automation::test_processes::edit_window_pids(
+        let windows = crate::studio::automation::test_processes::edit_window_pids(
             &crate::studio::automation::test_processes::studio_process_table(),
-        )
-        .into_iter()
-        .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
-        .find(|(_, file)| fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file)
-        {
-            let mut result = json!({
-                "ok": true,
-                "alreadyOpen": true,
-                "pid": pid,
-                "target": automation::StudioReopenTarget {
-                    file: Some(file),
-                    game_id: None,
-                    place_id: None,
-                },
-            });
-            if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
-                result["runtimeId"] = json!(studio.runtime_id);
-            }
-            return Ok(result);
+        );
+        open.extend(
+            (windows.into_iter())
+                .filter_map(|pid| local_place_path_for_pid(pid).map(|file| (pid, file)))
+                .filter(|(_, file)| {
+                    fs::canonicalize(file).unwrap_or_else(|_| file.clone()) == target_file
+                })
+                .map(|(pid, file)| (pid, workflows::file_target(&file))),
+        );
+    }
+    let is_other = |(pid, _): &(u32, _)| (Some(*pid) != opened, Kind::of(*pid) != kind);
+    if let Some((pid, target)) = open.into_iter().min_by_key(is_other) {
+        let mut result = json!({
+            "ok": true,
+            "alreadyOpen": true,
+            "pid": pid,
+            "target": target,
+        });
+        if let Some(studio) = connected.iter().find(|studio| studio.pid == pid) {
+            result["runtimeId"] = json!(studio.runtime_id);
         }
+        return Ok(result);
     }
     if let Some(result) = state.recent_studio_launch(context, &target) {
         return Ok(result);
@@ -2582,6 +2582,12 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
+    let by_merge = || json!({ "results": [{ TAKEN_BY_A_MERGE: true }] });
+    if let Some(edit) = &edit
+        && edit.names_untold(Path::new(&context.root), &synced_files(context, bridge)?)?
+    {
+        return Ok(by_merge());
+    }
     let mut leased = match edit {
         Some(_) => {
             let args = automation_push_args(context, &json!({}), false)?;
@@ -2595,7 +2601,7 @@ fn luau_operation(
         let merges = held.studio_changed_what_goes(context, edit)?;
         if merges {
             held.follow(context, bridge, (None, &Map::new()), None);
-            return Ok(json!({ "results": [{ TAKEN_BY_A_MERGE: true }] }));
+            return Ok(by_merge());
         }
         leased = Some(held);
     }
@@ -2683,10 +2689,21 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
-    let undone = args
-        .sent_edit
-        .as_ref()
-        .map(|edit| edit.merged_from(Path::new(&context.root)));
+    let root = Path::new(&context.root);
+    let untold = match &args.sent_edit {
+        Some(edit) => edit.names_untold(root, &synced_files(context, bridge)?)?,
+        None => false,
+    };
+    if untold {
+        args = PushEditorChangesArgs {
+            sent_edit: args.sent_edit.map(SentEdit::merging),
+            read_back: args.read_back,
+            yes: args.yes,
+            override_packages: args.override_packages,
+            ..automation_push_args(context, &json!({}), reviewed)?
+        };
+    }
+    let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
     if args.verify {
@@ -2695,7 +2712,7 @@ fn push_operation(
             &summary, parameters, false,
         )));
     }
-    let whole = !push_is_filtered(parameters);
+    let whole = untold || !push_is_filtered(parameters);
     let delta_services = if whole {
         None
     } else {
@@ -3356,6 +3373,10 @@ fn automation_dispatch_managed(
     {
         return Ok(result);
     }
+    let approved = (operation == op::PUSH)
+        .then(|| approved_by_live_sync(context, parameters, state))
+        .flatten();
+    let parameters = approved.as_ref().unwrap_or(parameters);
     let writes_project = matches!(
         operation,
         op::PULL
@@ -3377,7 +3398,7 @@ fn automation_dispatch_managed(
     // A direct edit arrives on a context of its own; only a context attached
     // to the running session can pause it and pull the edit into the files.
     if writes_studio_directly {
-        let _ = state.live_sync().attach(context, bridge);
+        let _ = state.live_sync().attach(context);
     }
     if pauses_file_watcher {
         state.live_sync().pause(context.id);
@@ -4120,7 +4141,7 @@ fn automation_live_operation_result(
     let attached_session = if options.manage_files {
         state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     } else {
         false
@@ -4455,7 +4476,7 @@ fn restore_persisted_live_sync(
             .map_err(automation_failure)?
         || state
             .live_sync()
-            .attach(context, bridge)
+            .attach(context)
             .map_err(automation_failure)?
     {
         return Ok(());
@@ -5642,6 +5663,22 @@ fn left_to_live_sync(
     })
 }
 
+/// A push of file edits beside a Live Sync that is writing asks for no approval:
+/// it sends the same edits by itself, whatever the answer is.
+fn approved_by_live_sync(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+) -> Option<Value> {
+    let sends =
+        parameters["replaceStudio"] != true && state.live_sync().delivers_file_edits(context.id);
+    sends.then(|| {
+        let mut approved = parameters.clone();
+        approved["yes"] = json!(true);
+        approved
+    })
+}
+
 fn automation_response(
     mut request: automation::Request,
     state: &automation::State,
@@ -6754,6 +6791,95 @@ mod tests {
     }
 
     #[test]
+    fn commands_stay_in_the_studio_the_project_opened_when_a_person_opens_the_place_too() {
+        use crate::project::workflows::{StudioWindow, TEST_STUDIO_WINDOWS};
+        use crate::studio::bridge::routing_tests::{connect, connect_from, edit_info, fixture};
+        fn window_on(place: i64) -> Vec<StudioWindow> {
+            let line = format!("RobloxStudioBeta.exe --placeId {place} --universeId 10");
+            let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            vec![(std::process::id(), line, Some(now))]
+        }
+        let root = reopen_project("person-opens-too", Some("published:10:5"));
+        let bridge = fixture();
+        let state = automation::State::default();
+        let bound = || {
+            let bound = try_bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+            bound.map(|context| context.runtime_id)
+        };
+        let runtime = |name: &str| Ok(Some(name.to_string()));
+        let mut persons = crate::tests::support::sleeper();
+        let _person = connect_from(persons.id(), &bridge, 0, edit_info("person", 5));
+        assert_eq!(bound(), runtime("person"));
+        let opened = |pid| {
+            let open = automation::OpenStudio {
+                target: published(10, 5),
+                studio: Kind::Headless,
+                pid,
+            };
+            automation::write_studio_target_for_root(&root, &open).unwrap();
+        };
+        opened(Some(std::process::id()));
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(5)));
+        assert_eq!(bound(), Ok(None), "its own is not connected yet");
+        TEST_STUDIO_WINDOWS.set(Some(|| window_on(6)));
+        assert_eq!(bound(), runtime("person"), "its own shows another place");
+        TEST_STUDIO_WINDOWS.set(None);
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        assert_eq!(bound(), runtime("own"));
+        let (_, answer) = ro((&state, &bridge), &root, (None, false), None);
+        assert_eq!(answer["runtimeId"], "own");
+        opened(None);
+        let several = bound().unwrap_err();
+        assert!(
+            several.ends_with(
+                "`rbx so <file|placeId>` takes one of them for the commands that follow"
+            )
+        );
+        ro((&state, &bridge), &root, (None, false), Some("10:5"));
+        assert!(matches!(bound(), Ok(Some(_))));
+        persons.kill().unwrap();
+        persons.wait().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_goes_on_with_its_open_place_under_another_name() {
+        use crate::automation::reconcile::synced_files;
+        use crate::studio::bridge::routing_tests::{connect, edit_info, fixture, name_places};
+        let root = reopen_project("renamed-place", Some("published:10:5"));
+        let (bridge, state) = (fixture(), automation::State::default());
+        let bound = || bind_as_command(&state, &bridge, &root, op::PUSH, &json!({}));
+        let open = automation::OpenStudio {
+            target: published(10, 5),
+            studio: Kind::Headless,
+            pid: None,
+        };
+        automation::write_studio_target_for_root(&root, &open).unwrap();
+        let _own = connect(&bridge, 0, edit_info("own", 5));
+        let last = synced_files(&bound(), &bridge).unwrap();
+        let file = PathBuf::from("src/Main.luau");
+        let synced = [(file.clone(), "what both sides held".to_owned())];
+        let folder = [PathBuf::from("src")];
+        (last.advance(&folder, &[], synced.into_iter(), Default::default())).unwrap();
+        name_places(&bridge, 7);
+        let told = crate::daemon::fixture_request_notices(Default::default());
+        let now = bound();
+        assert!(told()[0].contains("open as place 7 of universe 10 now"));
+        assert_eq!(
+            (now.runtime_id.as_deref(), now.place_id),
+            (Some("own"), Some(7))
+        );
+        let last = synced_files(&now, &bridge).unwrap();
+        assert_eq!(last.digest(&file), Some("what both sides held"));
+        assert!(state.live_sync().enabled(&now, &bridge).unwrap());
+        assert_eq!(
+            automation::studio_target_for_root(&root),
+            Some(published(10, 7))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_given_or_pinned_place_is_never_saved_as_the_project_place() {
         use crate::studio::bridge::routing_tests::{connect, edit_info, fixture};
         let root = reopen_project("given-pinned-place", Some("published:10:5"));
@@ -6842,6 +6968,7 @@ mod tests {
             let open = automation::OpenStudio {
                 target: last,
                 studio: Kind::Headless,
+                pid: None,
             };
             automation::write_studio_target_for_root(&root, &open).unwrap();
             let state = automation::State::default();
@@ -6850,6 +6977,7 @@ mod tests {
             let unsaved = automation::OpenStudio {
                 target: serde_json::from_value(json!({})).unwrap(),
                 studio: Kind::Usual,
+                pid: None,
             };
             let before = state.studio_target(&context);
             state.remember_studio(&context, unsaved);
@@ -7564,7 +7692,11 @@ mod tests {
         }
         let studios = TwoStudios::open();
         let context = studios.state.context(studios.a).unwrap();
+        let approved = |push: Value| approved_by_live_sync(&context, &push, &studios.state);
+        assert!(approved(json!({})).is_none());
         (studios.state.live_sync()).fixture_writing(studios.a, &studios.root);
+        assert_eq!(approved(json!({ "yes": false })).unwrap()["yes"], true);
+        assert!(approved(json!({ "replaceStudio": true })).is_none());
         let gate = studios
             .bridge
             .acquire_edit_gate(Some("gate-a"), "live-sync");

@@ -626,15 +626,15 @@ fn in_another_order(
     key: &str,
     (files, studio): (&ProjectSnapshot, &mut ProjectSnapshot),
 ) -> Result<Option<(ProjectSnapshot, ProjectSnapshot)>> {
-    let kept = kept_order(&super::types::pull_state_path(root, key))?;
-    let Some(synced) = (kept.values().any(|apart| apart.namesakes))
-        .then(|| saved_synced_files(root, key))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(None);
-    };
+    let state = super::types::pull_state_path(root, key);
+    let synced = super::types::last_synced_files(&state).unwrap_or_else(|| SyncedFiles {
+        path: state,
+        ..Default::default()
+    });
     let apart = studio_order::stores_in_kept_order(files, studio, &synced)?;
+    if apart.entries.is_empty() {
+        return Ok(None);
+    }
     let mut standing = files.clone();
     studio_order::stand_as_studio(&mut standing, files, &apart)?;
     Ok((standing != *files).then_some((apart, standing)))
@@ -1932,7 +1932,7 @@ impl Coordinator {
                 Ok(baseline)
             },
         )?;
-        let (mut merged, conflicts, mut changes) = match comparison {
+        let (mut merged, mut conflicts, mut changes) = match comparison {
             Comparison::Merged {
                 merged,
                 conflicts,
@@ -1959,6 +1959,10 @@ impl Coordinator {
         log_reconcile_timing("merge", phase);
 
         if !conflicts.is_empty() {
+            if let Some((there, standing)) = &apart {
+                let sides = [standing, &editor];
+                studio_order::name_scripts_as_the_files(&mut conflicts, there, sides)?;
+            }
             return hold_for_conflicts(context, setup, &mut record, &studio_state, conflicts);
         }
 

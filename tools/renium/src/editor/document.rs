@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::{RefCell, RefMut};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,7 +17,8 @@ use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
 };
 use crate::system::files::{
-    fnv1a_hex, normalized_child_stem_key, service_settings_path, validate_filesystem_instance_name,
+    fnv1a_hex, normalized_child_stem_key, service_settings_path, unique_child_stem,
+    validate_filesystem_instance_name,
 };
 
 pub(crate) fn read_editor_service_settings(
@@ -93,19 +95,55 @@ pub(crate) fn restore_script(
 
 /// The children and settings ids of a document, kept up to date with the
 /// instances an ensure adds, so that ensuring many sources reads the whole
-/// document once. The ids are read when an ensure first adds an instance.
+/// document once. The ids are read when an ensure first adds an instance, and
+/// the names of a parent's children when a file under it is first looked for.
 #[derive(Default)]
 pub(crate) struct EditorDocumentIndex {
     pub(crate) children: Vec<Vec<usize>>,
+    names: RefCell<HashMap<usize, ChildNames>>,
     ids: Option<HashSet<String>>,
+}
+
+/// The children of one parent by the stem of their files and by their names.
+#[derive(Default)]
+struct ChildNames {
+    by_stem: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
+    used_stems: HashSet<String>,
+    next_suffixes: HashMap<String, usize>,
+}
+
+impl ChildNames {
+    fn add(&mut self, document: &SettingsBytecode, child: usize) {
+        let SettingsBytecodeInstance {
+            name, class_name, ..
+        } = &document.instances[child];
+        let (used, next) = (&mut self.used_stems, &mut self.next_suffixes);
+        let stem = unique_child_stem(name, class_name, used, next);
+        self.by_stem.insert(normalized_child_stem_key(&stem), child);
+        self.by_name.entry(name.clone()).or_default().push(child);
+    }
 }
 
 impl EditorDocumentIndex {
     pub(crate) fn new(document: &SettingsBytecode) -> Self {
         Self {
             children: settings_children_by_parent(document),
-            ids: None,
+            ..Self::default()
         }
+    }
+
+    fn names(&self, document: &SettingsBytecode, parent: usize) -> RefMut<'_, ChildNames> {
+        RefMut::map(self.names.borrow_mut(), |names| {
+            names.entry(parent).or_insert_with(|| {
+                crate::settings::tree::count_whole_store_pass();
+                let mut names = ChildNames::default();
+                for &child in self.children.get(parent).into_iter().flatten() {
+                    names.add(document, child);
+                }
+                names
+            })
+        })
     }
 
     fn ids(&mut self, document: &SettingsBytecode) -> &HashSet<String> {
@@ -124,9 +162,24 @@ impl EditorDocumentIndex {
             && parent < index
         {
             self.children[parent].push(index);
+            if let Some(names) = self.names.get_mut().get_mut(&parent) {
+                names.add(document, index);
+            }
         }
         if let Some(ids) = &mut self.ids {
             ids.insert(instance.settings_id.clone());
+        }
+    }
+
+    /// Notes that the instance at `index` got another class: `unique_child_stem`
+    /// gives a module with a dot in its name another stem.
+    pub(crate) fn class_changed(&self, document: &SettingsBytecode, index: usize) {
+        let instance = &document.instances[index];
+        if let Some(parent) = instance
+            .parent_index
+            .filter(|_| instance.name.contains('.'))
+        {
+            self.names.borrow_mut().remove(&parent);
         }
     }
 
@@ -136,21 +189,33 @@ impl EditorDocumentIndex {
         parent: usize,
         stem: &str,
     ) -> Option<usize> {
-        let wanted = normalized_child_stem_key(stem);
-        editor_child_stems(document, &self.children[parent])
-            .into_iter()
-            .find_map(|(index, child_stem, _)| {
-                (normalized_child_stem_key(&child_stem) == wanted).then_some(index)
-            })
+        let names = self.names(document, parent);
+        names.by_stem.get(&normalized_child_stem_key(stem)).copied()
     }
 
-    fn name_ordinal(&self, document: &SettingsBytecode, parent: usize, child: usize) -> usize {
-        let name = &document.instances[child].name;
-        self.children[parent]
-            .iter()
-            .filter(|index| document.instances[**index].name == *name)
-            .position(|index| *index == child)
-            .map_or(1, |position| position + 1)
+    /// The children of `parent` named as the one at `child`, itself included.
+    fn namesakes(
+        &self,
+        document: &SettingsBytecode,
+        parent: usize,
+        child: usize,
+    ) -> RefMut<'_, Vec<usize>> {
+        RefMut::map(self.names(document, parent), |names| {
+            (names.by_name)
+                .entry(document.instances[child].name.clone())
+                .or_default()
+        })
+    }
+
+    pub(crate) fn name_ordinal(
+        &self,
+        document: &SettingsBytecode,
+        parent: usize,
+        child: usize,
+    ) -> usize {
+        let namesakes = self.namesakes(document, parent, child);
+        let at = namesakes.iter().position(|index| *index == child);
+        at.map_or(1, |position| position + 1)
     }
 
     /// An id for a new instance, made from its parent and name: a push whose
@@ -307,6 +372,7 @@ pub(crate) fn ensure_editor_source_target_with_index(
             }
             target_previous_class_name = Some(held.clone());
             change_class(&mut document.instances[child_index], &spec.class_name);
+            index.class_changed(document, child_index);
             changed = true;
             target_class_replaced = true;
         }
@@ -373,13 +439,8 @@ pub(crate) fn ensure_editor_source_target_with_index(
     {
         let name = document.instances[instance].name.as_str();
         if let Some(parent) = document.instances[instance].parent_index {
-            sibling_counts.entry((parent, name)).or_insert_with(|| {
-                index.children[parent]
-                    .iter()
-                    .copied()
-                    .filter(|sibling| document.instances[*sibling].name == name)
-                    .collect()
-            });
+            (sibling_counts.entry((parent, name)))
+                .or_insert_with(|| index.namesakes(document, parent, instance).clone());
         }
     }
     let upsert_instances = upsert_instance_paths

@@ -1405,6 +1405,18 @@ static void CapturePropertyIdentities(const std::shared_ptr<PropertyCallTask>& t
     }
 }
 
+static std::string PropertyText(std::uint64_t getter, std::uint64_t descriptor, std::uint64_t target)
+{
+    return reinterpret_cast<std::string (*)(void*, void*)>(getter)(
+        reinterpret_cast<void*>(descriptor), reinterpret_cast<void*>(target));
+}
+
+static bool SetPropertyText(std::uint64_t setter, std::uint64_t descriptor, std::uint64_t target, const std::string& text)
+{
+    return reinterpret_cast<bool (*)(void*, void*, const std::string*)>(setter)(
+        reinterpret_cast<void*>(descriptor), reinterpret_cast<void*>(target), &text);
+}
+
 struct PropertyManyEngine
 {
     std::uint64_t model, classOffset, selfOffset, parentOffset;
@@ -1432,12 +1444,17 @@ struct PropertyManyEngine
         return RetainOwner(held) ? std::shared_ptr<void>(held, ReleaseOwner) : nullptr;
     }
     std::string Get(const renium_property_many::Binding& binding, std::uint64_t target) const {
-        return reinterpret_cast<std::string (*)(void*, void*)>(binding.getter)(
-            reinterpret_cast<void*>(binding.descriptor), reinterpret_cast<void*>(target));
+        return PropertyText(binding.getter, binding.descriptor, target);
     }
     bool Set(const renium_property_many::Binding& binding, std::uint64_t target, const std::string& text) const {
-        return reinterpret_cast<bool (*)(void*, void*, const std::string*)>(binding.setter)(
-            reinterpret_cast<void*>(binding.descriptor), reinterpret_cast<void*>(target), &text);
+        return SetPropertyText(binding.setter, binding.descriptor, target, text);
+    }
+    std::shared_ptr<std::vector<renium_property_many::Held>> SetsBack(const std::string& recording) const {
+        auto fields = std::make_shared<std::vector<renium_property_many::Held>>();
+        renium_history::KeepUndo(model, recording, [fields] {
+            renium_property_many::SetBack(*fields, PropertyText, SetPropertyText);
+        });
+        return fields;
     }
 };
 

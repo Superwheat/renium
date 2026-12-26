@@ -426,6 +426,7 @@ function BridgePluginRuntime.start(context)
 		})
 		return epoch
 	end
+	Config.collisionGroups = CollisionGroupsModule
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -1309,6 +1310,7 @@ function BridgePluginRuntime.start(context)
 		expectParentChange = Config.studioChanges.expectParentChange,
 		expectPropertyEvent = Config.studioChanges.expectPropertyEvent,
 		samplePropertyChange = Config.studioChanges.samplePropertyChange,
+		noteCollisionGroups = Config.studioChanges.noteCollisionGroups,
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
@@ -2148,10 +2150,7 @@ function BridgePluginRuntime.start(context)
 			local collisionGroups = if state.nativeRootPropertyValues ~= nil
 				then state.nativeRootPropertyValues.CollisionGroupData
 				else CollisionGroupsModule.read()
-			properties.CollisionGroupData = {
-				_type = "BinaryString",
-				base64 = buffer.tostring(EncodingService:Base64Encode(buffer.fromstring(collisionGroups))),
-			}
+			properties.CollisionGroupData = CollisionGroupsModule.encode(collisionGroups)
 			-- Persist the viewport role as a reference, never as an editable setting.
 			-- Names and sibling ordinals cannot identify it after Studio reopens.
 			properties.CurrentCamera = serializeValue(service.CurrentCamera, state)
@@ -5017,6 +5016,7 @@ function BridgePluginRuntime.start(context)
 			or method == "cancelEditorReconcile"
 			or method == "cancelEditorPushReview"
 			or method == "finishEditorBinaryExport"
+		Config.studioChanges.noteCollisionGroups()
 		local answer = editorSync.withRequestLease(
 			leaseId,
 			allowCancelled,

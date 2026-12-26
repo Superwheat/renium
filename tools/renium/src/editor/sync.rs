@@ -37,9 +37,9 @@ use crate::editor::document::{
 };
 use crate::editor::history::save_editor_history_entries;
 use crate::editor::paths::{
-    EditorChildStemCache, build_editor_instance_paths, build_editor_instance_paths_for_indices,
-    editor_directory_target, editor_run_context_value, infer_editor_source_path_spec,
-    infer_source_script, place_key, script_of_folder, script_place, service_from_changed_path,
+    build_editor_instance_paths, build_editor_instance_paths_for_indices, editor_directory_target,
+    editor_run_context_value, infer_editor_source_path_spec, infer_source_script, place_key,
+    script_of_folder, script_place, service_from_changed_path,
 };
 use crate::editor::review::{
     EditorReviewOutcome, OutsideReferencePaths, ProtectedPlaceCache,
@@ -9339,7 +9339,6 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     };
     let mut documents: HashMap<String, Option<Arc<SettingsBytecode>>> = HashMap::new();
     let mut source_children: HashMap<String, EditorDocumentIndex> = HashMap::new();
-    let mut source_stems: HashMap<String, EditorChildStemCache> = HashMap::new();
     let mut stood_for = bulk::StoodFor::new();
     let mut changed_services = EditorChangedServices::default();
     let mut seen_paths = HashSet::new();
@@ -9414,8 +9413,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     document,
                     (&service, src_root),
                     &absolute_path,
-                    &index.children,
-                    &mut source_stems,
+                    index,
                     &stood_for,
                 )
             })
@@ -9503,12 +9501,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     settings_before,
                 });
                 snapshot.created(document, added_from, target.settings_id.as_deref());
-                bulk::forget_added(
-                    (&mut source_children, &mut source_stems),
-                    &service,
-                    document,
-                    added_from,
-                );
+                bulk::forget_index(&mut source_children, &service, true);
             }
             mapped_target = Some(target);
         }
@@ -9530,7 +9523,6 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     references: &mut store_references,
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
-                    stems: &mut source_stems,
                     stood_for: &stood_for,
                     seen_paths: &mut seen_paths,
                     changed_services: &mut changed_services,
@@ -9575,12 +9567,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     let snapshot = snapshots.entry(service.clone()).or_default();
                     changed_services.dirty.insert(service.clone());
                     let settings_before = if stays_as_folder {
-                        let children = &(source_children.get(&service))
-                            .expect("the service's index is built above")
-                            .children;
+                        let held = (source_children.get(&service))
+                            .expect("the service's index is built above");
+                        let children = &held.children;
                         let settings_before =
                             snapshot.before_changing_subtree(document, children, Some(index))?;
                         change_class(&mut document.instances[index], "Folder");
+                        held.class_changed(document, index);
                         let mut descriptor = bulk::descriptor_for_known_path(
                             document,
                             children,
@@ -9637,10 +9630,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                             document,
                             (&service, src_root),
                             index,
-                            &(source_children.get(&service))
-                                .expect("the service's index is built above")
-                                .children,
-                            &mut source_stems,
+                            (source_children.get(&service))
+                                .expect("the service's index is built above"),
                             &inspected_paths[next..],
                         );
                         remove_instances_at_indices(document, &[index], true)?;
@@ -9671,11 +9662,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         source_key: Some(editor_source_key_from_target(target)),
                         settings_before: Some(settings_before),
                     });
-                    bulk::forget_deleted(
-                        (&mut source_children, &mut source_stems),
-                        &service,
-                        stays_as_folder,
-                    );
+                    bulk::forget_index(&mut source_children, &service, stays_as_folder);
                 }
             }
             continue;

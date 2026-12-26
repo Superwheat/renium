@@ -1410,10 +1410,11 @@ impl VcMergeContext<'_> {
                 o.cloned()
             } else if known && same(o, b) {
                 t.cloned()
-            } else if label == "property"
-                && self.property_is_engine_state(key, o.or(t).unwrap_or(&Value::Null))
-            {
-                // The engine recomputes these on load, so a difference is not
+            } else if match label {
+                "property" => self.property_is_engine_state(key, o.or(t).unwrap_or(&Value::Null)),
+                _ => crate::settings::equivalence::is_engine_managed_attribute(key),
+            } {
+                // The engine writes these itself, so a difference is not
                 // an authored change on either side.
                 o.cloned()
             } else {

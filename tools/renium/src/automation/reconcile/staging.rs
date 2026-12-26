@@ -428,14 +428,9 @@ pub(crate) fn baseline_scopes(context: &BoundContext, paths: &[PathBuf]) -> Resu
             scopes.push(relative.to_path_buf());
         }
     }
-    scopes.sort_by_key(|path| path.components().count());
-    let mut collapsed = Vec::<PathBuf>::new();
-    for scope in scopes {
-        if !collapsed.iter().any(|parent| scope.starts_with(parent)) {
-            collapsed.push(scope);
-        }
-    }
-    Ok(collapsed)
+    scopes.sort_unstable();
+    scopes.dedup_by(|scope, above| scope.starts_with(above));
+    Ok(scopes)
 }
 
 pub(crate) fn validate_editor_package_links(

@@ -6,7 +6,7 @@ use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::diff::{EditorSiblingGroupCounts, editor_instance_descriptor_from_path};
 use crate::editor::document::EditorDocumentIndex;
-use crate::editor::paths::editor_source_index_with_cache;
+use crate::editor::paths::editor_source_index;
 use crate::editor::types::EditorSourcePathSpec;
 use crate::settings::bytecode::encode_settings_bytecode;
 use crate::settings::tree::{editor_child_stems, editor_service_root_index};
@@ -143,47 +143,15 @@ pub(super) fn referring_by_index(document: &SettingsBytecode, removed: &[usize])
         .collect()
 }
 
-/// After a script was created in `service`: drops the child stems of the
-/// parents that gained the instances from `added_from` on, while the other
-/// parents keep theirs and the index stays as the creation kept it.
-pub(super) fn forget_added(
-    (indexes, stems): (
-        &mut HashMap<String, EditorDocumentIndex>,
-        &mut HashMap<String, EditorChildStemCache>,
-    ),
+/// After a script file of `service` was created or deleted: drops the
+/// service's index, unless it `stays` as true as it was.
+pub(super) fn forget_index(
+    indexes: &mut HashMap<String, EditorDocumentIndex>,
     service: &str,
-    document: &SettingsBytecode,
-    added_from: usize,
+    stays: bool,
 ) {
-    if per_file() {
+    if !stays || per_file() {
         indexes.remove(service);
-        stems.remove(service);
-        return;
-    }
-    let Some(stems) = stems.get_mut(service) else {
-        return;
-    };
-    for instance in &document.instances[added_from..] {
-        if let Some(parent) = instance.parent_index {
-            stems.remove(&parent);
-        }
-    }
-}
-
-/// After a script file of `service` was deleted: drops the service's index
-/// and child stems, which a script that turned into a folder leaves as they
-/// were.
-pub(super) fn forget_deleted(
-    (indexes, stems): (
-        &mut HashMap<String, EditorDocumentIndex>,
-        &mut HashMap<String, EditorChildStemCache>,
-    ),
-    service: &str,
-    stays_as_folder: bool,
-) {
-    if !stays_as_folder || per_file() {
-        indexes.remove(service);
-        stems.remove(service);
     }
 }
 
@@ -516,22 +484,14 @@ pub(super) fn script_of(
     document: &SettingsBytecode,
     (service, src_root): (&str, &Path),
     path: &Path,
-    children: &[Vec<usize>],
-    stems: &mut HashMap<String, EditorChildStemCache>,
+    children: &EditorDocumentIndex,
     stood_for: &StoodFor,
 ) -> Option<(usize, EditorSourceTarget)> {
     let known = stood_for
         .get(service)
         .and_then(|ids| ids.get(&path_key(path)));
     let Some(id) = known else {
-        return editor_source_index_with_cache(
-            document,
-            service,
-            &src_root.join(service),
-            path,
-            children,
-            stems.entry(service.to_string()).or_default(),
-        );
+        return editor_source_index(document, service, &src_root.join(service), path, children);
     };
     let index = document_instance_index_by_settings_id(document, id)?;
     let mut paths = build_editor_instance_paths_for_indices(document, service, &[index]);
@@ -553,13 +513,12 @@ pub(super) fn note_stood_for(
     document: &SettingsBytecode,
     (service, src_root): (&str, &Path),
     index: usize,
-    children: &[Vec<usize>],
-    stems: &mut HashMap<String, EditorChildStemCache>,
+    children: &EditorDocumentIndex,
     following: &[InspectedPath],
 ) {
     let parent = document.instances[index].parent_index;
     if stood_for.contains_key(service)
-        || parent.is_none_or(|parent| stems_are_names(document, &children[parent]))
+        || parent.is_none_or(|parent| stems_are_names(document, &children.children[parent]))
     {
         return;
     }
@@ -569,7 +528,7 @@ pub(super) fn note_stood_for(
         .filter(|(path, ..)| of_service(path))
         .filter_map(|(path, ..)| {
             let place = (service, src_root);
-            let found = script_of(document, place, path, children, stems, stood_for);
+            let found = script_of(document, place, path, children, stood_for);
             Some((path_key(path), found?.1.settings_id?))
         })
         .collect();
@@ -686,7 +645,6 @@ pub(super) struct DeletedScriptRun<'a> {
     pub(super) references: &'a mut HashMap<String, StoreReferences>,
     pub(super) referrers: &'a mut HashMap<String, StoreReferrers>,
     pub(super) indexes: &'a mut HashMap<String, EditorDocumentIndex>,
-    pub(super) stems: &'a mut HashMap<String, EditorChildStemCache>,
     pub(super) stood_for: &'a StoodFor,
     pub(super) seen_paths: &'a mut HashSet<String>,
     pub(super) changed_services: &'a mut EditorChangedServices,
@@ -761,8 +719,7 @@ impl DeletedScriptRun<'_> {
             document,
             (self.service, self.src_root),
             path,
-            &self.indexes.get(self.service)?.children,
-            self.stems,
+            self.indexes.get(self.service)?,
             self.stood_for,
         );
         let path = path.to_path_buf();
@@ -908,7 +865,6 @@ impl DeletedScriptRun<'_> {
         append_editor_reference_hit_repairs(self.changes, hits, document, &service);
         self.referrers.remove(&service);
         self.indexes.remove(&service);
-        self.stems.remove(&service);
         Ok(())
     }
 }

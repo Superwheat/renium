@@ -281,10 +281,15 @@ pub(crate) fn apply(
         matches!(state["state"].as_str(), Some("open" | "prepared")),
         "Mesh geometry transaction is no longer active"
     );
-    write_all(bridge, &writes, &texts)
+    write_all(bridge, &writes, &texts, state["historyRecording"].as_str())
 }
 
-fn write_all(bridge: &BridgeServer, writes: &[GeometryWrite], texts: &[String]) -> Result<()> {
+fn write_all(
+    bridge: &BridgeServer,
+    writes: &[GeometryWrite],
+    texts: &[String],
+    recording: Option<&str>,
+) -> Result<()> {
     use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
     let paths = writes.iter().map(|write| NativePropertyPath {
         segments: &write.path_segments,
@@ -301,6 +306,7 @@ fn write_all(bridge: &BridgeServer, writes: &[GeometryWrite], texts: &[String]) 
         bridge,
         &paths.collect::<Vec<_>>(),
         &fields.collect::<Vec<_>>(),
+        recording,
     )
 }
 

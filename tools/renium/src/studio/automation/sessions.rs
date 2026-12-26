@@ -189,7 +189,13 @@ pub(super) fn over(bridge: &BridgeServer, edit_runtime_id: &str) -> Option<Strin
     if has_server(bridge, edit_runtime_id) {
         return None;
     }
-    how_it_ended(bridge, edit_runtime_id)
+    let status = super::ended_play_status(bridge, edit_runtime_id)?;
+    let sessions = SESSIONS.lock_recover();
+    let Some(session) = sessions.get(edit_runtime_id) else {
+        return Some("The Play that was started in Studio has ended".to_string());
+    };
+    let told = session.how_it_ended();
+    Some(told.unwrap_or_else(|| session.how_it_ended_itself(&status)))
 }
 
 /// The answer to a request for a client of a window that has no Play.

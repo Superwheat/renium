@@ -182,15 +182,19 @@ pub(crate) fn pull_changed_values(
 }
 
 /// The same for a stored file no pull remembers, by comparing the two
-/// documents instance by instance. The answer comes with whether every
-/// instance but the viewport camera is the same in both.
+/// documents instance by instance.
 /// The optional gate has the same dedicated-thread contract as above.
 pub(crate) fn pull_changed_document_rows(
     state: &ServiceState,
     now: &PulledRows,
     stored: &[u8],
     store_gate: Option<&Mutex<()>>,
-) -> Result<Option<(crate::settings::equivalence::SettingsAlignment, bool)>> {
+) -> Result<
+    Option<(
+        crate::settings::equivalence::SettingsAlignment,
+        captured::Beside,
+    )>,
+> {
     captured::changed_document_rows(state, now, stored, store_gate)
 }
 

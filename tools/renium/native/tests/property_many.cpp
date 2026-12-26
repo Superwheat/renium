@@ -11,6 +11,7 @@ struct Instance { Object object; std::string value; };
 struct Engine {
     std::uint64_t model = 1;
     unsigned sets = 0, reads = 0, time = 100, asked = 0;
+    std::map<std::string, std::shared_ptr<std::vector<Held>>> recordings;
     // The share is over after `time` more looks at the clock.
     std::chrono::steady_clock::time_point Now() { return std::chrono::steady_clock::time_point{asked++ > time ? kShare : std::chrono::milliseconds{}}; }
     void Check(const Binding& binding) { if (binding.table != 7) throw std::runtime_error("descriptor"); }
@@ -28,6 +29,9 @@ struct Engine {
         if (text != "ignored") reinterpret_cast<Instance*>(instance)->value = text;
         return true;
     }
+    std::shared_ptr<std::vector<Held>> SetsBack(const std::string& recording) {
+        return recordings[recording] = std::make_shared<std::vector<Held>>();
+    }
 };
 
 struct Batch {
@@ -44,14 +48,14 @@ struct Batch {
     }
     void Read(unsigned node) { rows.push_back({{node, 0, 0, 0}, ""}); }
     void Write(unsigned node, std::string text) { rows.push_back({{node, 0, 1, static_cast<std::uint32_t>(text.size())}, text}); }
-    std::string Bytes() const {
+    std::string Bytes(const std::string& recording = "") const {
         std::string bytes, texts;
         const auto add = [&](const auto& value) { bytes.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
-        add(Header{static_cast<std::uint32_t>(nodes.size()), static_cast<std::uint32_t>(bindings.size()), static_cast<std::uint32_t>(rows.size()), 0});
+        add(Header{static_cast<std::uint32_t>(nodes.size()), static_cast<std::uint32_t>(bindings.size()), static_cast<std::uint32_t>(rows.size()), static_cast<std::uint32_t>(recording.size())});
         for (const auto& node : nodes) add(node);
         for (const auto& binding : bindings) add(binding);
         for (const auto& row : rows) { add(row.first); texts += row.second; }
-        return bytes + texts;
+        return bytes + recording + texts;
     }
 };
 
@@ -76,6 +80,18 @@ int main() {
     batch.instances[2].value = "odd";
     Engine again;
     assert(Answers(Run(again, batch.Bytes()))[2] == "failed Studio raised an unknown exception");
+
+    // What a recorded task set is set back once, to what stood before the first.
+    batch.instances[2].value = "throws";
+    Batch twice;
+    twice.Write(0, "new"); twice.Write(1, "old"); twice.Write(0, "newer"); twice.Write(1, "refused");
+    Engine recorded;
+    Run(recorded, twice.Bytes("push"));
+    assert(twice.instances[0].value == "newer" && recorded.recordings.size() == 1 && recorded.recordings["push"]->size() == 3);
+    const auto get = [&](std::uint64_t, std::uint64_t, std::uint64_t instance) { return recorded.Get({}, instance); };
+    const auto set = [&](std::uint64_t, std::uint64_t, std::uint64_t instance, const std::string& text) { return recorded.Set({}, instance, text); };
+    SetBack(*recorded.recordings["push"], get, set);
+    assert(twice.instances[0].value == "old" && twice.instances[1].value == "old" && recorded.sets == 5);
 
     // Nothing is set unless every target still stands where the host found it.
     const auto refused = [](auto change) {
