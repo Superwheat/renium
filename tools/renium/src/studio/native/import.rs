@@ -2762,18 +2762,23 @@ fn additive_subtree(
     Some(AdditiveRows { selected, anchors })
 }
 
-fn additive_references_stay_inside(
+/// Whether the added rows can be imported without the rest of their store: a
+/// reference that leads out of them is applied once they are there.
+fn additive_references_stand_alone(
     document: &SettingsBytecode,
     service: &str,
     rows: &AdditiveRows,
 ) -> Result<bool> {
-    use crate::rbx::encode::model_references_stay_in_selection;
+    use crate::rbx::encode::{
+        model_references_are_told_by_selection, model_references_stay_in_selection,
+    };
     use crate::rbx::model::BytecodeModelExportRefs;
     let root = rows.selected[0];
     let imported = (rows.selected.iter().copied())
         .filter(|index| !rows.anchors.contains(index))
         .collect::<HashSet<_>>();
-    let stays_inside = |refs: &BytecodeModelExportRefs| -> Result<bool> {
+    type Told = fn(&Value, &BytecodeModelExportRefs) -> Result<bool>;
+    let all = |told: Told, refs: &BytecodeModelExportRefs| -> Result<bool> {
         for &index in &imported {
             let row = &document.instances[index];
             for value in row
@@ -2785,7 +2790,7 @@ fn additive_references_stay_inside(
                 .map(|(_, value)| value)
                 .chain(row.attributes.values())
             {
-                if !model_references_stay_in_selection(value, refs).with_context(|| {
+                if !told(value, refs).with_context(|| {
                     format!(
                         "Cannot resolve an additive reference in {service}.{}",
                         row.name
@@ -2801,46 +2806,34 @@ fn additive_references_stay_inside(
         service: Some(service),
         ..Default::default()
     };
-    // Most additions contain no references. Only a reference-bearing subtree
-    // needs the store's structural index; no outside row's values are read.
-    if !stays_inside(&refs)? {
-        // These legacy separator collisions use the ordinary full path index.
-        if document
-            .instances
-            .iter()
-            .any(|row| row.name.contains(['\0', '\u{1}']))
-        {
-            return Ok(false);
-        }
-        let outside = RbxRef::new();
-        for (index, row) in document.instances.iter().enumerate() {
-            let target = if imported.contains(&index) {
-                RbxRef::none()
-            } else {
-                outside
-            };
-            refs.by_index.insert(index, target);
-            if refs
-                .by_settings_id
-                .insert(&row.settings_id, target)
-                .is_some_and(|old| old != target)
-            {
-                return Ok(false);
-            }
-        }
-        let mut paths = crate::rbx::place_paths::PlaceReferencePaths::default();
-        paths.add_service(
-            document,
-            root,
-            &(0..document.instances.len()).collect::<Vec<_>>(),
-            &refs.by_index,
-        );
-        refs.global_paths = Some(std::sync::Arc::new(paths));
-        if !stays_inside(&refs)? {
-            return Ok(false);
-        }
+    // Most additions contain no references.
+    if all(model_references_stay_in_selection, &refs)? {
+        return Ok(true);
     }
-    Ok(true)
+    refs.by_settings_id = (imported.iter())
+        .map(|index| (&*document.instances[*index].settings_id, RbxRef::none()))
+        .collect();
+    // The full index takes ids that are not the added rows' own and the
+    // collisions of legacy separators.
+    let needs_index = |(index, row): (usize, &SettingsBytecodeInstance)| {
+        row.name.contains(['\0', '\u{1}'])
+            || refs.by_settings_id.contains_key(&*row.settings_id) && !imported.contains(&index)
+    };
+    if document.instances.iter().enumerate().any(needs_index) {
+        return Ok(false);
+    }
+    let outside = RbxRef::new();
+    let target = |index: &usize| match imported.contains(index) {
+        true => RbxRef::none(),
+        false => outside,
+    };
+    refs.by_index = (rows.selected.iter())
+        .map(|index| (*index, target(index)))
+        .collect();
+    let mut paths = crate::rbx::place_paths::PlaceReferencePaths::default();
+    paths.add_service(document, root, &rows.selected, &refs.by_index);
+    refs.global_paths = Some(std::sync::Arc::new(paths));
+    all(model_references_are_told_by_selection, &refs)
 }
 
 fn independent_additive_document(
@@ -2878,13 +2871,12 @@ fn independent_additive_document(
                             crate::settings::bytecode::visit_reference_objects_mut(
                                 record,
                                 |object| {
-                                    if let Some(next) = object
-                                        .get("instanceIndex")
-                                        .and_then(
-                                            crate::settings::bytecode::settings_reference_index,
-                                        )
-                                        .and_then(|index| remap.get(&index))
-                                    {
+                                    if let Some(index) = object.get("instanceIndex").and_then(
+                                        crate::settings::bytecode::settings_reference_index,
+                                    ) {
+                                        // One that leads out is the index of none here.
+                                        let next =
+                                            remap.get(&index).copied().unwrap_or(selected.len());
                                         object.insert("instanceIndex".into(), json!(next + 1));
                                     }
                                 },
@@ -2931,7 +2923,7 @@ fn additive_document_from_file(
                 columns.materialize_references(&mut document, &wanted)?;
                 // Invalid selectors are application errors, not a concurrent
                 // file rewrite. Return them outside the decoder's retry.
-                match additive_references_stay_inside(&document, service, selected) {
+                match additive_references_stand_alone(&document, service, selected) {
                     Ok(independent) => independent,
                     Err(error) => return Ok(Err(error)),
                 }
@@ -2942,7 +2934,7 @@ fn additive_document_from_file(
                 crate::app::output::log_global(
                     5,
                     format_args!(
-                        "[renium] additive {service} has outside or ambiguous references; streaming the complete store"
+                        "[renium] additive {service} has references that only it tells; streaming the complete store"
                     ),
                 );
                 drop(columns);
@@ -3151,7 +3143,7 @@ fn build_editor_binary_import_for_services(
                     && !(rows.selected.iter())
                         .filter(|row| !rows.anchors.contains(row))
                         .any(|&row| stands_unchanged(&document.instances[row].properties))
-                    && additive_references_stay_inside(document, service, rows)?
+                    && additive_references_stand_alone(document, service, rows)?
                 {
                     let document =
                         independent_additive_document(document, service, rows, &service_dir);
@@ -3331,6 +3323,21 @@ fn build_editor_binary_import_for_services(
             .entry(instance_path_parts_key(&segments, &ordinals))
             .or_default()
             .extend(names);
+    }
+    for referent in imported_refs.iter().copied() {
+        let Some(weld) = (build.dom.get_by_ref(referent)).filter(|weld| {
+            let state = weld.properties.get(&rbx_dom_weak::Ustr::from("State"));
+            weld.class == "WeldConstraint" && state == Some(&RbxVariant::Int32(3))
+        }) else {
+            continue;
+        };
+        let (segments, ordinals) = omitted_paths.parts(weld.referent());
+        if segments[0] != "Workspace" {
+            post_apply_properties_by_path
+                .entry(instance_path_parts_key(&segments, &ordinals))
+                .or_default()
+                .insert("State".into());
+        }
     }
     drop(omitted_paths);
     log_timing("native editor import group preparation", phase_started);

@@ -1271,8 +1271,8 @@ fn block_reads_charge_the_store_budget_as_they_decode() {
     let text = "b".repeat(POOL_MIN_BYTES - 1);
     let bytes = in_blocks(&in_rows(256, |_| Some(text.clone())), 32).unwrap();
     let store = BlockStore::open(&bytes).unwrap().holding();
-    let left = || store.budget.remaining.load(Ordering::Relaxed);
-    store.budget.remaining.store(1 << 30, Ordering::Relaxed);
+    let left = || store.budget.pot.remaining.load(Ordering::Relaxed);
+    store.budget.pot.remaining.store(1 << 30, Ordering::Relaxed);
     let most = AtomicUsize::new(0);
     let keep = |_| {
         most.fetch_max(left(), Ordering::Relaxed);
@@ -1284,10 +1284,11 @@ fn block_reads_charge_the_store_budget_as_they_decode() {
     assert!(most.into_inner() <= (1 << 30) - 32 * text.len());
     store
         .budget
+        .pot
         .remaining
         .store(((1 << 30) - left()) * 3 / 2, Ordering::Relaxed);
     let error = (store.rows(&(0..store.rows).collect::<Vec<_>>()).map(drop)).unwrap_err();
-    assert!(format!("{error:#}").contains("more memory than a file of its size may take"));
+    assert!(format!("{error:#}").contains("more memory than this computer"));
 }
 
 /// A head with a valid digest may still claim anything: frames whose content
@@ -1360,18 +1361,19 @@ fn forged_heads_are_refused_without_taking_what_they_claim() {
         BlockStore::open(file).unwrap().decode().unwrap_err()
     );
     assert!(error.contains("the pool lacks"), "{error}");
-    // A block that names a pool entry of the longest string a store may hold
-    // as each of as many properties as it may hold: every copy of a name is
-    // charged before it is made, by each read that names its properties.
-    let text = "a".repeat(MAX_SETTINGS_STRING_BYTES);
+    // A block that names one long pool entry as each of many properties: every
+    // copy of a name is charged before it is made, by each read that names its
+    // properties.
+    const NAMED: usize = 500_000;
+    let text = "a".repeat(32 << 20);
     let hash = digest(&[text.as_bytes()]);
     let mut entry = Vec::new();
     write_var_u64(&mut entry, (text.len() as u64) << 1).unwrap();
     entry.extend_from_slice(text.as_bytes());
     let mut content = vec![1, 1];
     content.extend_from_slice(&hash);
-    write_var_u64(&mut content, MAX_SETTINGS_COLLECTION_ITEMS as u64).unwrap();
-    content.resize(content.len() + MAX_SETTINGS_COLLECTION_ITEMS + 1, 0);
+    write_var_u64(&mut content, NAMED as u64).unwrap();
+    content.resize(content.len() + NAMED + 1, 0);
     let root = in_blocks(&in_rows(0, |_| None), BLOCK_ROWS).unwrap();
     let root = BlockStore::open(&root).unwrap();
     let file = assemble(
@@ -1394,16 +1396,13 @@ fn forged_heads_are_refused_without_taking_what_they_claim() {
     ];
     for read in reads {
         let error = format!("{:#}", read().unwrap_err());
-        assert!(
-            error.contains("than a file of its size may take"),
-            "{error}"
-        );
+        assert!(error.contains("more memory than this computer"), "{error}");
     }
     // A pool frame that claims more entries than it holds.
     let mut entry = Vec::new();
     write_var_u64(&mut entry, (POOL_MIN_BYTES as u64) << 1).unwrap();
     entry.extend(std::iter::repeat_n(b'a', POOL_MIN_BYTES));
-    let hashes = (0..MAX_SETTINGS_COLLECTION_ITEMS as u32)
+    let hashes = (0..NAMED as u32)
         .map(|index| {
             let mut hash = [0; 16];
             hash[12..].copy_from_slice(&index.to_be_bytes());
@@ -1448,30 +1447,12 @@ fn forged_heads_are_refused_without_taking_what_they_claim() {
         "instances and its blocks",
     );
     refused(file, &edit, "instances and its blocks");
-    // Frames that claim more than a store may hold in all are refused by the
-    // writer and, in a head made by hand, by the reader.
-    let past = [(1, claiming(MAX_SETTINGS_BYTECODE_BYTES))];
-    assert!(assemble(structure(), &entries(), &pool(), &past).is_err());
-    let frame = claiming(MAX_SETTINGS_BYTECODE_BYTES);
-    let mut head = SETTINGS_BINARY_MAGIC.to_vec();
-    head.push(SETTINGS_BINARY_VERSION);
-    for part in writer() {
-        write_var_u64(&mut head, part).unwrap();
-    }
-    let sized = |head: &mut Vec<u8>| {
-        write_var_u64(head, frame.decoded as u64).unwrap();
-        write_var_u64(head, frame.bytes.len() as u64).unwrap();
-        head.extend_from_slice(&frame.digest);
-    };
-    sized(&mut head);
-    for count in [0, 1, 1] {
-        write_var_u64(&mut head, count).unwrap();
-    }
-    sized(&mut head);
-    head.extend_from_slice(&digest(&[&head]));
-    head.extend_from_slice(&frame.bytes.repeat(2));
-    let error = format!("{:#}", BlockStore::open(&head).err().unwrap());
-    assert!(error.contains("safe size limit"), "{error}");
+    // A block of more rows than any computer has room for.
+    let mut endless = blocks();
+    endless[0].0 = 1 << 50;
+    let file = assemble(structure(), &entries(), &pool(), &endless).unwrap();
+    let error = format!("{:#}", BlockStore::open(&file).err().unwrap());
+    assert!(error.contains("more memory than this computer"), "{error}");
 }
 
 /// A root and `count` parts under it, each with the payload `payload` gives

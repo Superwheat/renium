@@ -861,10 +861,10 @@ pub(crate) fn settled_by_edit(
             && !same_structure_frame(&base.bytes, &both.bytes)
         {
             let sides = [&base.rows()?.document, &both.rows()?.document];
-            let sides = sides.map(|rows| &**rows);
-            let apart = studio_order::new_order((&files.path, path), sides, edit.is_some())?;
+            let rows = sides.map(|rows| &**rows);
+            let apart = studio_order::new_order((&files.path, path), rows, edit.is_some())?;
             order.push((path.clone(), apart));
-            moved.insert(root.join(path), sides.map(SettingsBytecode::bare));
+            moved.insert(root.join(path), sides.map(Arc::clone));
         }
         let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
@@ -989,7 +989,7 @@ pub(super) fn settle_beside_work(
 /// sync has them they do not name it so either.
 pub(super) fn refer_to_moved(
     (files, root): (&SyncedFiles, &Path),
-    moved: BTreeMap<PathBuf, [SettingsBytecode; 2]>,
+    moved: BTreeMap<PathBuf, [Arc<SettingsBytecode>; 2]>,
     left: impl Fn(&Path) -> bool,
     settled: &mut SettledFiles,
 ) -> Result<()> {
@@ -1027,9 +1027,9 @@ pub(super) fn refer_to_moved(
     let mut edited = BTreeMap::new();
     for (file, [was, now]) in moved {
         edited.insert(key(&file)?, was);
-        documents.insert(key(&file)?, now);
+        documents.insert(key(&file)?, Arc::unwrap_or_clone(now));
     }
-    let edited = edited.iter().map(|(key, store)| (key.clone(), store));
+    let edited = edited.iter().map(|(key, store)| (key.clone(), &**store));
     for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
         if let Some((path, stored)) = stores.get(&key) {
             let store = stored.encode(&documents[&key])?;
@@ -1573,7 +1573,8 @@ impl Store {
                 Some(like) => like.rows()?.clone(),
                 None => {
                     let _span = crate::app::profile::span("store instances read");
-                    Rows::of(SettingsBytecode::held_structure(&self.bytes)?)
+                    let (document, at) = SettingsBytecode::held_rows(&self.bytes)?;
+                    Rows { document, at }
                 }
             };
             _ = self.rows.set(rows);
@@ -1683,12 +1684,8 @@ struct Rows {
 
 impl Rows {
     fn of(document: Arc<SettingsBytecode>) -> Self {
-        let rows = document.instances.iter().enumerate();
-        let at = rows.map(|(row, instance)| (instance.settings_id.clone(), row));
-        Self {
-            at: Arc::new(at.collect()),
-            document,
-        }
+        let at = Arc::new(document.rows_of_ids());
+        Self { document, at }
     }
 
     fn document_mut(&mut self) -> &mut SettingsBytecode {
@@ -1787,7 +1784,7 @@ pub(super) fn moves_among_siblings(
     let moved = |id| then.at.contains_key(id) && then.parent(id) != stands.parent(id);
     Ok(!same_structure_frame(&was.bytes, &now.bytes)
         && ((ids.iter()).any(|id| stands.at.contains_key(id) && moved(id))
-            || studio_order::moved_apart(&stands.document, &then.document).is_some()))
+            || studio_order::disorder(&stands.document, &then.document).is_some()))
 }
 
 /// The values that two versions of an instance do not share, an attribute with `@`

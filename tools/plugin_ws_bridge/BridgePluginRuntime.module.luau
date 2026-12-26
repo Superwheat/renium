@@ -119,7 +119,6 @@ function BridgePluginRuntime.start(context)
 	Config.editorReviewUploads = {}
 	local EDITOR_REVIEW_UPLOAD_TTL_SECONDS = 120
 	local MAX_EDITOR_REVIEW_UPLOADS = 4
-	local MAX_EDITOR_REVIEW_CHANGES = 1000000
 	local nextEditorReviewExpiryToken = 0
 
 	local function pruneEditorReviewUploads()
@@ -4468,13 +4467,13 @@ function BridgePluginRuntime.start(context)
 		if uploadId == "" or not totalChunks or totalChunks < 1 or totalChunks > 4096 or totalChunks % 1 ~= 0 then
 			error("Invalid editor review upload")
 		end
-		if not changeCount or changeCount < 0 or changeCount > MAX_EDITOR_REVIEW_CHANGES or changeCount % 1 ~= 0 then
+		if not changeCount or changeCount < 0 or changeCount % 1 ~= 0 then
 			error("Invalid editor review change count")
 		end
 		if changesThreshold and (changesThreshold < 0 or changesThreshold % 1 ~= 0) then
 			error("Invalid editor review change threshold")
 		end
-		if not rowCount or rowCount < 1 or rowCount > MAX_EDITOR_REVIEW_CHANGES or rowCount % 1 ~= 0 then
+		if not rowCount or rowCount < 1 or rowCount % 1 ~= 0 then
 			error("Invalid editor review row count")
 		end
 		if not Config.editorReviewUploads[uploadId] and editorReviewUploadCount() >= MAX_EDITOR_REVIEW_UPLOADS then
@@ -4878,11 +4877,21 @@ function BridgePluginRuntime.start(context)
 		if p.expected then
 			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
+		local moved = if Config.startedInPlayMode then nil
+			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
+		local function run()
+			local ok, result = pcall(RuntimeApi.executeLuau, p)
+			if moved ~= nil and Config.studioChanges.noteItem ~= nil then
+				moved(Config.studioChanges.noteItem)
+			end
+			return ok, result
+		end
 		if not p.timesFrames then
-			return RuntimeApi.executeLuau(p)
+			local ok, result = run()
+			return if ok then result else error(result, 0)
 		end
 		local drawing, started = watchDrawing(), os.clock()
-		local ok, result = pcall(RuntimeApi.executeLuau, p)
+		local ok, result = run()
 		-- A chunk that only connects its counters returns at once.
 		local left = 0.2 - (os.clock() - started)
 		if left > 0 then
@@ -5162,7 +5171,6 @@ function BridgePluginRuntime.start(context)
 		fastReconnectWindowSeconds = FAST_RECONNECT_WINDOW_SECONDS,
 		connectSessionTimeoutSeconds = CONNECT_SESSION_TIMEOUT_SECONDS,
 		debugBridgeConnection = DEBUG_BRIDGE_CONNECTION,
-		maxRequestBytes = 16 * 1024 * 1024,
 		maxQueuedExclusiveRequests = 16,
 		allowedMethods = Config.bridgeMethodHandlers,
 		isExclusiveMethod = function(method, params)

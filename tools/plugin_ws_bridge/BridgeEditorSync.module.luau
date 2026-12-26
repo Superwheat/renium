@@ -18,7 +18,6 @@ local BridgeCollisionGroups = require(script.Parent.BridgeCollisionGroups)
 local BridgeReferenceOverlay = require(script.Parent.BridgeReferenceOverlay)
 local BridgeReferenceRetarget = require(script.Parent.BridgeReferenceRetarget)
 local BridgeScriptDocuments = require(script.Parent.BridgeScriptDocuments)
-local BridgeTransactionUpload = require(script.Parent.BridgeTransactionUpload)
 local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
@@ -89,9 +88,7 @@ local TRANSACTION_OUTCOME_TTL_SECONDS = 300
 local MAX_TRANSACTION_OUTCOMES = 64
 local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
 local MAX_RECONCILE_SESSIONS = 16
-local MAX_RECONCILE_ENTRIES = 1000000
 local MAX_BINARY_IMPORT_SESSIONS = 4
-local MAX_BINARY_IMPORT_BUFFERED_BYTES = 536870912
 local BINARY_IMPORT_CHUNK_BYTES = 2097152
 local COMPLETED_BINARY_IMPORT_TTL_SECONDS = 300
 local MAX_COMPLETED_BINARY_IMPORTS = 64
@@ -3145,7 +3142,6 @@ local function applyInstanceReconcileChunk(
 			resolvedEntries = {},
 			claimedInstances = {},
 			failed = false,
-			entryCount = 0,
 			updatedAt = os.clock(),
 		}
 		clearMatchedSettingsInstances(serviceName, ctx)
@@ -3167,20 +3163,6 @@ local function applyInstanceReconcileChunk(
 	local beforeReplaced = stats.instanceReplaced
 	local beforePropertyUpdated = stats.propertyUpdated
 	local entries = sortedInstanceEntries(change, serviceName)
-	local newEntries = 0
-	for _, entry in ipairs(entries) do
-		if ctx.yieldForBudget then
-			ctx.yieldForBudget()
-		end
-		if not session.desiredKeys[entry.key] then
-			newEntries += 1
-		end
-	end
-	if session.entryCount + newEntries > MAX_RECONCILE_ENTRIES then
-		session.failed = true
-		error("Editor reconcile session exceeds the supported instance count")
-	end
-	session.entryCount += newEntries
 	for _, entry in ipairs(entries) do
 		if ctx.yieldForBudget then
 			ctx.yieldForBudget()
@@ -3558,6 +3540,7 @@ local function isNativeRootProperty(instance: Instance, propertyName: string): b
 	) or (propertyName == "LightingStyle" or propertyName == "PrioritizeLightingQuality")
 		and instance == game:GetService("Lighting")
 		or propertyName == "TexturePack" and instance.ClassName == "SurfaceAppearance"
+		or propertyName == "State" and instance.ClassName == "WeldConstraint"
 		or propertyName == "ChatVersion" and instance == game:GetService("TextChatService")
 		or propertyName == "Use2022Materials" and instance == game:GetService("MaterialService")
 		or (propertyName == "ModelStreamingBehavior" or propertyName == "StreamOutBehavior"
@@ -3596,8 +3579,11 @@ local function queueNativeRootWrite(instance, propertyName, rawValue, change, ct
 	local held = if okRead
 		then propertyValuesEqual(instance, propertyName, current, value)
 		else session.createdInstances ~= nil and session.createdInstances[instance] == "loaded"
-	-- The mesh an import named is still to load.
-	if held and propertyName ~= "MeshId" and propertyName ~= "MeshContent" then
+	-- The mesh an import named is still to load, and the State of a weld went as
+	-- its parts were set. Without the native setter that one stays as it is.
+	local kept = if propertyName == "State" then session.nativePropertiesAvailable == false
+		else held and propertyName ~= "MeshId" and propertyName ~= "MeshContent"
+	if kept then
 		stats.noops += 1
 		return
 	end
@@ -3740,6 +3726,12 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 	end
 	local okWrite, err = writeDecodedProperty(instance, propertyName, decoded, ctx, stats, nativeFont)
 	if okWrite then
+		if decoded == nil and type(rawValue) == "table" and type(rawValue.pathSegments) == "table" then
+			recordProtectedWrite(stats, change, "property", propertyName, rawValue)
+			local row = stats.protectedWrites[#stats.protectedWrites]
+			row.missing = true
+			row.notKept = `Studio does not have {table.concat(rawValue.pathSegments, ".")}; \`rbx ps\` sends both`
+		end
 		return
 	end
 	recordRefusedWrite(stats, change, "property", propertyName, rawValue, err,
@@ -4448,7 +4440,7 @@ local function validateMutationRequest(
 	-- batch limit still applies when validating an actual mutation payload.
 	local maxChanges = if sourcePayloadRequired
 		then tonumber(ctx.maxChangesPerRequest) or 5000
-		else BridgeTransactionUpload.MAX_ROWS
+		else math.huge
 	validateChangeList(params.instanceChanges, "instance", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
 	validateChangeList(params.sourceChanges, "source", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
 	validateChangeList(params.propertyChanges, "property", ctx, serviceSet, classCache, maxChanges, sourcePayloadRequired)
@@ -6262,14 +6254,7 @@ function NativeSerialization.completePayload(
 		end
 	else
 		local totalBytes = buffer.len(payload)
-		if totalBytes > 536870912 then
-			local message = "Native export exceeds the supported size"
-			if payloadKey then
-				session.payloadErrors[payloadKey] = message
-			else
-				session.error = message
-			end
-		elseif payloadKey then
+		if payloadKey then
 			local payloadHash = buffer.tostring(
 				EncodingService:Base64Encode(EncodingService:ComputeBufferHash(payload, Enum.HashAlgorithm.Blake3))
 			)
@@ -8396,10 +8381,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		if rawChanges == nil then
 			return {}
 		end
-		local changesAreArray, changeCount = denseArrayLength(rawChanges)
-		-- Chunked uploads reassemble these rows, so the bound is the transaction's.
-		if not changesAreArray or changeCount > BridgeTransactionUpload.MAX_ROWS then
-			error("Editor post-commit property changes must be a bounded array")
+		if not denseArrayLength(rawChanges) then
+			error("Editor post-commit property changes must be an array")
 		end
 		for changeIndex, change in ipairs(rawChanges) do
 			if type(change) ~= "table" then
@@ -8586,7 +8569,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local nativeImportServices = includedNativeImportServices(params.nativeImportServices, includedServices)
 		local mutationPackageRoots = mutationPackages(
 			activeMutationPackageTargets(params),
-			BridgeTransactionUpload.MAX_ROWS
+			math.huge
 		)
 		local snapshotSourceChanges = changesWithoutNativeImport(params.sourceChanges or {}, nativeImportServices)
 		local snapshotPropertyChanges = changesWithoutNativeImport(params.propertyChanges or {}, nativeImportServices, true)
@@ -9775,7 +9758,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	local function validatedBinaryImportSize(params: { [string]: any }): (string, number, number)
 		local importId = tostring(params.importId or "")
 		local totalBytes = tonumber(params.totalBytes)
-		if importId == "" or not totalBytes or totalBytes < 1 or totalBytes > 536870912 or totalBytes % 1 ~= 0 then
+		if importId == "" or not totalBytes or totalBytes < 1 or totalBytes % 1 ~= 0 then
 			error("Invalid native import size")
 		end
 		local totalChunks = tonumber(params.totalChunks)
@@ -9799,21 +9782,12 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return instanceCount
 	end
 
-	local function assertBinaryImportCapacity(importId: string, totalBytes: number)
+	local function assertBinaryImportCapacity(importId: string)
 		if completedBinaryImports[importId] ~= nil then
 			error("Native import id was already completed")
 		end
 		if binaryImports[importId] == nil and countEntries(binaryImports) >= MAX_BINARY_IMPORT_SESSIONS then
 			error("Too many active native import sessions")
-		end
-		local bufferedBytes = totalBytes
-		for activeId, active in pairs(binaryImports) do
-			if activeId ~= importId then
-				bufferedBytes += tonumber(active.totalBytes) or 0
-			end
-		end
-		if bufferedBytes > MAX_BINARY_IMPORT_BUFFERED_BYTES then
-			error("Native import sessions exceed the aggregate buffered-byte limit")
 		end
 	end
 
@@ -10012,12 +9986,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		local expectedStructure = rawGroup.expectedStructure
 		if expectedStructure ~= nil then
 			validateObjectTable(expectedStructure, "Native payload structure")
-			local isArray, stringCount = denseArrayLength(expectedStructure.strings)
-			if not isArray or stringCount > MAX_RECONCILE_ENTRIES * 2 + 2
-				or type(expectedStructure.nodes) ~= "string"
-				or #expectedStructure.nodes > (MAX_RECONCILE_ENTRIES + 1) * 16
-			then
-				error("Native payload structure is invalid or oversized")
+			if not denseArrayLength(expectedStructure.strings) or type(expectedStructure.nodes) ~= "string" then
+				error("Native payload structure is invalid")
 			end
 			for _, value in ipairs(expectedStructure.strings) do
 				if type(value) ~= "string" then
@@ -10303,7 +10273,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			error("Native import viewport reference policy is invalid")
 		end
 		local instanceCount = validatedBinaryImportInstanceCount(params)
-		assertBinaryImportCapacity(importId, totalBytes)
+		assertBinaryImportCapacity(importId)
 		local wholeServices = params.nativeReplacement ~= nil
 		if wholeServices and params.nativeHandoff ~= 1 then
 			error("Update the Renium CLI for the native invocation handoff")

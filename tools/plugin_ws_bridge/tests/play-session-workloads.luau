@@ -154,6 +154,10 @@ do
 	assert(not early.running and early.paused == nil, "players of a server that does not run yet are not ready")
 	server.runService.RunState = roblox.Enum.RunState.Paused
 	assert(server.play({ listPlayers = true }).paused ~= nil, "a start hears of a test that a person paused")
+	local client = studio("play-client")
+	client.running = false
+	client.runService.RunState = roblox.Enum.RunState.Paused
+	assert(string.find(client.api.sendVirtualInput({}).error, "paused", 1, true), "input hears of it too")
 
 	server = studio("play-server")
 	server.endTestWorks = false

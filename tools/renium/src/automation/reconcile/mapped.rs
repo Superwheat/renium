@@ -8,10 +8,9 @@ use crate::system::files::{atomic_write_note, exact_path_key, read_file_if_prese
 
 type Mapped = BTreeMap<Vec<String>, String>;
 
-fn mapped_path(context: &BoundContext, bridge: &BridgeServer) -> Result<PathBuf> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let state = pull_state_path(Path::new(&context.root), &key);
-    Ok(state.with_extension("").with_extension("mapped"))
+/// The file of these beside the `state` of the last sync.
+fn mapped_path(state: &Path) -> PathBuf {
+    state.with_extension("").with_extension("mapped")
 }
 
 fn last_mapped(path: &Path) -> Result<Mapped> {
@@ -20,15 +19,11 @@ fn last_mapped(path: &Path) -> Result<Mapped> {
 }
 
 /// Keeps where the project maps its files of the `services` both sides now
-/// hold alike.
-pub(crate) fn remember_mapped(
-    context: &BoundContext,
-    bridge: &BridgeServer,
-    services: &[String],
-) -> Result<()> {
-    let path = mapped_path(context, bridge)?;
+/// hold alike, which the `state` of their last sync tells.
+pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) -> Result<()> {
+    let path = mapped_path(state);
     let last = last_mapped(&path)?;
-    let mut now = config::mapped_places(Path::new(&context.root))?;
+    let mut now = config::mapped_places(root)?;
     let mut others = last.clone();
     now.retain(|target, _| services.contains(&target[0]));
     others.retain(|target, _| !services.contains(&target[0]));
@@ -42,12 +37,11 @@ pub(crate) fn remember_mapped(
 /// Refuses a sync of `services` while Studio has something at a place that
 /// the project no longer maps.
 pub(crate) fn refuse_unmapped(
-    context: &BoundContext,
     bridge: &BridgeServer,
+    (root, state): (&Path, &Path),
     services: &[String],
 ) -> Result<()> {
-    let root = Path::new(&context.root);
-    let mut gone = last_mapped(&mapped_path(context, bridge)?)?;
+    let mut gone = last_mapped(&mapped_path(state))?;
     gone.retain(|target, _| services.contains(&target[0]));
     if gone.is_empty() {
         return Ok(());

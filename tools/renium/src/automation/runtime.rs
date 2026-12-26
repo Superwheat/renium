@@ -679,6 +679,9 @@ pub(crate) fn changed_studio(summary: &Map<String, Value>) -> bool {
         || (others.iter().filter_map(|key| summary.get(*key))).any(automation_value_is_non_empty)
 }
 
+/// How many of the values that a push could not write its answer names.
+const NAMED_UNWRITTEN: usize = 20;
+
 fn compact_push_summary(
     summary: &Map<String, Value>,
     parameters: &Value,
@@ -742,6 +745,12 @@ fn compact_push_summary(
         if let Some(value) = value.filter(|value| automation_value_is_non_empty(value)) {
             result.insert(key.to_string(), value.clone());
         }
+    }
+    if let Some(Value::Array(names)) = result.get_mut("unsupportedProperties")
+        && names.len() > NAMED_UNWRITTEN
+    {
+        let more = names.split_off(NAMED_UNWRITTEN).len();
+        names.push(json!(format!("and {more} more")));
     }
     if result.get("packageModified").and_then(Value::as_bool) == Some(true)
         && let Some(value) = summary.get("packageDialogAccepted")
@@ -926,7 +935,8 @@ pub(crate) fn pull_into_files(
     let parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
     if !args.replace_local {
-        refuse_unmapped(context, bridge, &parsed_services)?;
+        let root = Path::new(&context.root);
+        refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
         args.guard = Some(synced.guard().writing_again(gone));
@@ -949,7 +959,7 @@ pub(crate) fn pull_into_files(
         &published.settled,
         published.both.clone(),
     )?;
-    remember_mapped(context, bridge, &parsed_services)?;
+    remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
@@ -6464,6 +6474,12 @@ mod tests {
             let said = said.into_iter().flatten().collect::<Vec<_>>();
             assert_eq!(said, [(says.0, &json!(says.1))]);
         }
+        let names = (1..=25).map(|at| format!("Workspace.Part.Value{at}"));
+        let names = json!(names.collect::<Vec<_>>());
+        let summary = Map::from_iter([("unsupportedProperties".to_string(), names)]);
+        let answer = compact_push_summary(&summary, &json!({}), true);
+        let named = answer["unsupportedProperties"].as_array().unwrap();
+        assert_eq!((named.len(), &named[20]), (21, &json!("and 5 more")));
     }
 
     #[test]

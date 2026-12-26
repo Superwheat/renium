@@ -423,9 +423,23 @@ impl serde::Serialize for AsPayloads<'_> {
     }
 }
 
+#[derive(Default)]
+struct SizeWriter(usize);
+
+impl std::io::Write for SizeWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The bytes `value` takes written out as `AsPayloads`.
 pub(crate) fn payload_len(value: &Value) -> serde_json::Result<usize> {
-    let mut size = crate::settings::bytecode::captured::SizeWriter::default();
+    let mut size = SizeWriter::default();
     serde_json::to_writer(&mut size, &AsPayloads(value))?;
     Ok(size.0)
 }

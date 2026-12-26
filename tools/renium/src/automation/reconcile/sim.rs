@@ -1737,7 +1737,7 @@ fn scoped_outcome(index: usize) {
     SCOPED_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-const INSTANCE_OUTCOMES: [&str; 13] = [
+const INSTANCE_OUTCOMES: [&str; 14] = [
     "a pull of instances wrote",
     "a pull of instances found nothing to write",
     "a pull of instances met a difference Studio did not name",
@@ -1751,10 +1751,11 @@ const INSTANCE_OUTCOMES: [&str; 13] = [
     "a pull of instances wrote what Studio made of a pushed value",
     "a pull of instances met a push to an instance Studio did not name",
     "a pull of instances wrote beside a service captured whole",
+    "a pull of instances wrote the file of a script",
 ];
 
-static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 13] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 13];
+static INSTANCE_COUNTS: [std::sync::atomic::AtomicUsize; 14] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 14];
 
 fn instance_outcome(index: usize) {
     INSTANCE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2042,8 +2043,8 @@ fn try_scoped_edit(
         ])
     };
     // Values the plugin names: of the instance, or, as a model of a change
-    // it misses, of the instance's parent. A capture holds no reference, so
-    // a pull of instances counts on Studio naming each.
+    // it misses, of the instance's parent. A capture holds no reference and
+    // compares no text, so a pull of instances counts on Studio naming each.
     let misnamed = rng.below(6) == 0;
     let named = |tree: &Tree, id: &str, field: &'static str, misnamed: bool| {
         let parent = tree.nodes[id].parent.clone().filter(|parent| {
@@ -2091,7 +2092,7 @@ fn try_scoped_edit(
                 }
                 (1, "ModuleScript") => {
                     node.source = Some(format!("return {fresh}\n"));
-                    ("source", None)
+                    ("source", Some("Source"))
                 }
                 (2, _) => {
                     node.name = format!("R{fresh}");
@@ -2144,7 +2145,10 @@ fn try_scoped_edit(
                 _ => return None,
             };
             let touched = match field {
-                Some(field) => named(tree, &id, field, misnamed && what != "reference"),
+                Some(field) => {
+                    let told = matches!(what, "reference" | "source");
+                    named(tree, &id, field, misnamed && !told)
+                }
                 None => laid(tree, &id, "values"),
             };
             (format!("{what} of {id}"), touched)
@@ -2533,6 +2537,7 @@ fn scoped_pull_step(
     });
     let taken = taken.map_err(|error| format!("{error:#}"))?;
     let (wrote, beside) = (!taken.stores.is_empty(), !taken.whole.is_empty());
+    let wrote_script = (taken.stores.iter()).any(|store| is_source_path(&store.path));
     // Where Studio moved outside what is captured, a whole pull follows.
     let publishes = !beside || premise != ScopedPremise::False;
     let by_instances = publishes && taken.whole != scope;
@@ -2558,6 +2563,7 @@ fn scoped_pull_step(
             (8, kept),
             (10, !sent.values.is_empty()),
             (12, beside),
+            (13, wrote_script),
         ] {
             if wrote && reached {
                 instance_outcome(index);
@@ -2711,26 +2717,24 @@ fn instance_pull(
             }
         }
     }
+    let studio = Tree::read(whole)?;
+    let text = |script: &EditorInstancePath| {
+        (studio.nodes.iter())
+            .find(|(id, _)| studio.name_path(id) == script.path_segments)
+            .and_then(|(_, node)| node.source.clone())
+    };
     for (service, plan) in &mut plans {
-        let captured = captured_from(whole, &stores[service], &plan.roots)?;
-        let now = plan
-            .apply(&captured, sent.values.get(service).unwrap_or(&none))
+        let store = stores[service].as_path();
+        let captured = captured_from(whole, store, &plan.roots)?;
+        let texts = plan.scripts().map(|(_, script)| text(&script)).collect();
+        let sent = sent.values.get(service).unwrap_or(&none);
+        let files = plan
+            .files((held, store), (&captured, texts), sent)
             .map_err(|reason| Refused::of(service, reason))?;
-        taken
-            .stores
-            .extend(now.map(|now| touched_store((service, &stores[service]), now)));
+        taken.stores.extend(files);
     }
     *told = (plans.values().map(|plan| plan.roots.len()).sum(), nested);
     Ok(taken)
-}
-
-fn touched_store((service, path): (&str, &Path), now: Vec<u8>) -> TouchedStore {
-    TouchedStore {
-        service: service.into(),
-        path: path.into(),
-        now,
-        restructured: None,
-    }
 }
 
 /// Each store of `project` with the UniqueId Studio gives each instance.
@@ -2878,7 +2882,12 @@ fn structure_pull(
         let mut referring =
             referring_services_for_changes(held, &changes).map_err(|error| format!("{error:#}"))?;
         taken.whole.append(&mut referring);
-        (taken.stores).push(touched_store((&service, &stores[&service]), now));
+        taken.stores.push(TouchedStore {
+            path: stores[&service].clone(),
+            service: service.clone(),
+            now,
+            restructured: None,
+        });
         let entries = touched[&service].iter().flatten();
         for entry in entries.filter(|entry| !entry.debug_ids.is_empty() || entry.kind == "left") {
             match entry.kind.as_str() {

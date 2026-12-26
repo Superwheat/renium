@@ -29,14 +29,23 @@ pub(crate) struct Unkept {
     /// The files' value; `Null` where they have none.
     #[serde(rename = "value", default)]
     files: Value,
-    /// Studio's value, once a capture has shown it.
-    #[serde(default)]
+    /// Studio's value, once a capture has shown it; `Null` where it has none.
+    #[serde(
+        rename = "holds",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shown"
+    )]
     studio: Option<Value>,
     #[serde(rename = "notKept", default)]
     reason: String,
     /// Whether Studio held its own value when it was last compared.
     #[serde(default)]
     differs: bool,
+}
+
+fn shown<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 /// How a capture of Studio reads the values that files describing instances
@@ -100,6 +109,9 @@ impl Unkept {
         let mut unkept = Self::deserialize(row).ok()?;
         unkept.attribute = row["kind"] == "attribute";
         unkept.differs = true;
+        if row["missing"] == true {
+            unkept.studio = Some(Value::Null);
+        }
         if unkept.reason.is_empty() {
             unkept.reason = "scripts cannot set it".into();
         }
@@ -399,10 +411,9 @@ impl Known {
 pub(super) fn before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
-    services: &[String],
+    (key, services): (&str, &[String]),
 ) -> Result<Option<PathBuf>> {
-    let key = PairIdentity::from_context(context, bridge)?.pair_key();
-    let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
+    let mut known = Known::read(unkept_path(Path::new(&context.root), key))?;
     if !known.rows.iter().any(|row| row.is_of(services)) {
         return Ok(None);
     }
@@ -677,6 +688,20 @@ pub(crate) fn note_not_taken(summary: &mut Map<String, Value>, writes: Vec<Value
     }
 }
 
+/// Whether a push left nothing unwritten but references whose target Studio
+/// lacks: those are empty there.
+pub(super) fn lacks_targets_alone(summary: &Map<String, Value>) -> bool {
+    let count = |key: &str| {
+        summary
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let noted = summary.get(NOT_TAKEN).and_then(Value::as_array);
+    let missing = (noted.into_iter().flatten()).filter(|row| row["missing"] == true);
+    count("unsupportedProperties") == missing.count()
+}
+
 /// Remembers what a push could not make Studio hold, and names what its
 /// summary does not name yet.
 pub(crate) fn settle(
@@ -692,8 +717,9 @@ pub(crate) fn settle(
         .filter_map(Unkept::of_write)
         .collect::<Vec<_>>();
     for field in &mut fields {
-        let read = unkept.iter().find(|read| read.is_field_of(field));
-        field.studio = read.and_then(|read| read.studio.clone());
+        if let Some(read) = unkept.iter().find(|read| read.is_field_of(field)) {
+            field.studio.clone_from(&read.studio);
+        }
     }
     let found = (unkept.into_iter())
         .filter(|field| !fields.iter().any(|known| known.is_field_of(field)))

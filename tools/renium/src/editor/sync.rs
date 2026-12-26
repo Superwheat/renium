@@ -1782,9 +1782,6 @@ impl<'a> EditorTransaction<'a> {
         for row in rows {
             let row_bytes =
                 crate::settings::held::payload_len(&row)? + usize::from(!chunk.is_empty());
-            if row_bytes + 65536 > MAX_BRIDGE_REQUEST_BYTES {
-                bail!("One editor transaction row exceeds the bridge request limit");
-            }
             if !chunk.is_empty() && chunk_bytes.saturating_add(row_bytes) > MAX_BRIDGE_CHUNK_BYTES {
                 chunks.push(std::mem::take(&mut chunk));
                 chunk_bytes = 2;
@@ -5292,9 +5289,13 @@ fn warn_unsupported_properties(summary: &Map<String, Value>) {
 }
 
 /// Takes the writes out of a push's summary that Roblox answered with another
-/// value. The push of a value asked for by itself fails with them; another one
-/// goes on and names them.
-fn take_unretained_writes(summary: &mut Map<String, Value>, goes_on: bool) -> Result<()> {
+/// value. The push of a value asked for by itself fails with them, but where
+/// only the target of a reference is missing; another one goes on and names
+/// them.
+pub(crate) fn take_unretained_writes(
+    summary: &mut Map<String, Value>,
+    goes_on: bool,
+) -> Result<()> {
     let Some(Value::Array(rows)) = summary.get_mut("protectedWrites") else {
         return Ok(());
     };
@@ -5302,7 +5303,8 @@ fn take_unretained_writes(summary: &mut Map<String, Value>, goes_on: bool) -> Re
         .into_iter()
         .partition::<Vec<_>, _>(|row| row.get("notKept").is_some());
     *rows = protected;
-    if !goes_on && let Some(row) = unretained.first() {
+    let mut refused = unretained.iter().filter(|row| row["missing"] != true);
+    if !goes_on && let Some(row) = refused.next() {
         bail!("{}", row["notKept"].as_str().unwrap_or_default());
     }
     note_not_taken(summary, unretained);
@@ -5914,7 +5916,9 @@ fn push_with_reader_platform(
             unstaged_replacements.join(", ")
         );
     }
-    let mut history_transaction = if binary_import.is_some() {
+    // What a staged push replaces is in the entry of its sync.
+    let is_staged = args.link_project_root.is_some();
+    let mut history_transaction = if binary_import.is_some() || is_staged {
         None
     } else {
         save_editor_history_entries(bridge, &args.project.project_root, &changes)?
@@ -6272,10 +6276,13 @@ fn defer_imported_native_root_rows(
             return true;
         }
         let is_left_out = import.left_out(change);
-        let names = change
-            .properties
-            .keys()
-            .filter(|name| super::native_roots::is_property(&change.class_name, name))
+        let (service, class) = (&change.service, &change.class_name);
+        let names = (change.properties.iter())
+            .filter(|(name, value)| {
+                super::native_roots::is_property(class, name)
+                    || super::native_roots::is_weld_state(service, class, name, value)
+            })
+            .map(|(name, _)| name)
             .filter(|name| is_left_out(name))
             .cloned()
             .collect::<Vec<_>>();
@@ -11264,10 +11271,13 @@ pub(crate) mod sync_tests {
     #[test]
     fn imported_engine_fields_wait_for_the_import_to_land() {
         let mut import = replacement_fixture();
-        import.post_apply_properties_by_class =
-            [("SurfaceAppearance", "TexturePack"), ("MeshPart", "MeshId")]
-                .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
-                .into();
+        import.post_apply_properties_by_class = [
+            ("SurfaceAppearance", "TexturePack"),
+            ("MeshPart", "MeshId"),
+            ("WeldConstraint", "State"),
+        ]
+        .map(|(class, omitted)| (class.into(), HashSet::from([omitted.into()])))
+        .into();
         let row = |segments: &[&str], class_name: &str, properties: &[(&str, Value)]| {
             EditorPropertyChange {
                 service: "ReplicatedStorage".into(),
@@ -11308,14 +11318,19 @@ pub(crate) mod sync_tests {
                         ("SourceAssetId", json!(7)),
                     ],
                 ),
+                row(
+                    &["ReplicatedStorage", "Car", "Body", "Weld"],
+                    "WeldConstraint",
+                    &[("State", json!(3))],
+                ),
             ],
             ..EditorChangeSet::default()
         };
         defer_imported_native_root_rows(&mut changes, Some(&import));
-        assert_eq!(changes.deferred_native_rows.len(), 2);
+        assert_eq!(changes.deferred_native_rows.len(), 3);
         assert_eq!(
             individual_import_write_count(&changes.deferred_native_rows),
-            3
+            4
         );
         assert_eq!(changes.property_changes.len(), 3);
         for row in [&changes.property_changes[0], &changes.property_changes[2]] {
@@ -11693,20 +11708,23 @@ mod saved_field_review_tests {
                         }
                     }
                     "requestProtectedWriteReview" => json!({"required":true,"reviewId":"offline"}),
-                    // As the plugin answers where it cannot write a service's own field.
+                    // As the plugin answers where it cannot write a service's own field,
+                    // or lacks what a reference names.
                     "applyEditorChanges" if request["params"]["verifyOnly"] != true => {
-                        let refused = request["params"]["propertyChanges"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|row| row["properties"]["ModelStreamingBehavior"].is_object())
-                            .map(|row| {
-                                let mut row = row.clone();
-                                row["name"] = json!("ModelStreamingBehavior");
-                                row["value"] = row["properties"]["ModelStreamingBehavior"].take();
-                                row
-                            })
-                            .collect::<Vec<_>>();
+                        let rows = request["params"]["propertyChanges"].as_array();
+                        let refused = rows.into_iter().flatten().filter_map(|row| {
+                            let mut row = row.clone();
+                            let mut names = ["ModelStreamingBehavior", "Value"].into_iter();
+                            let name = names.find(|name| row["properties"][*name].is_object())?;
+                            row["name"] = json!(name);
+                            row["value"] = row["properties"][name].take();
+                            if name == "Value" {
+                                row["missing"] = json!(true);
+                                row["notKept"] = json!("Studio does not have it");
+                            }
+                            Some(row)
+                        });
+                        let refused = refused.collect::<Vec<_>>();
                         let mut counts = Map::new();
                         for change in (request["params"]["instanceChanges"].as_array())
                             .into_iter()
@@ -12603,6 +12621,28 @@ mod saved_field_review_tests {
             let beside = json!({ "CastShadow": false });
             assert_eq!(read.next(), checked.then_some(&beside));
         }
+    }
+
+    #[test]
+    fn a_reference_whose_target_studio_lacks_proves_its_service() {
+        let (bridge, _, plugin) = reviewing_bridge("apply");
+        let named = json!({"_type": "Ref", "pathSegments": ["Workspace", "Unsent"]});
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: "ReplicatedStorage".into(),
+                class_name: "ObjectValue".into(),
+                path_segments: vec!["ReplicatedStorage".into(), "Points".into()],
+                path_ordinals: vec![1, 1],
+                properties: Map::from_iter([("Value".into(), named)]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let batch = send_editor_change_batches(&bridge, &changes, None, Some("proof")).unwrap();
+        let verified = &batch.summary["fieldVerifiedServices"];
+        assert_eq!(verified, &json!(["ReplicatedStorage"]));
+        drop(bridge);
+        plugin.join().unwrap();
     }
 
     #[cfg(not(target_os = "macos"))]

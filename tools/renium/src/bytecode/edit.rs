@@ -1145,7 +1145,7 @@ const LUAU_READ: &str = "local function read(inst, name) if name == 'Tags' then 
 pub(crate) fn read_back_luau(paths: &[EditorInstancePath], read: &ReadBack) -> String {
     let targets = luau_targets(paths);
     format!(
-        "{LUAU_AT}{LUAU_READ}local rows = {{}} for _, target in {{{targets}}} do local inst = storedInstance and target[3] and storedInstance(target[1][1], target[3]) or at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do local ok, value = pcall(read, inst, name) if ok then row[name] = value end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
+        "local placed {LUAU_AT}{LUAU_READ}local rows = {{}} for _, target in {{{targets}}} do local inst = storedInstance and target[3] and storedInstance(target[1][1], target[3]) or at(target) if not inst then table.insert(rows, {{ missing = true, path = label(target) }}) else local full = inst:GetFullName() local ok, service = pcall(game.FindService, game, target[1][1]) if ok and service then full = target[1][1] .. string.sub(full, #service.Name + 1) end local row = {{ path = full, class = inst.ClassName }} for _, name in {} do local ok, value = pcall(read, inst, name) if ok then row[name] = value end end for _, name in {} do row['@' .. name] = inst:GetAttribute(name) end table.insert(rows, row) end end return rows",
         luau_string_list(&read.properties),
         luau_string_list(&read.attributes),
     )

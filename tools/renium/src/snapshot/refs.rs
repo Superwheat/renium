@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use ahash::{AHashMap, RandomState};
 use serde_json::{Map, Value, json};
@@ -99,31 +100,67 @@ impl<'a> InstanceNames<'a> {
         })
     }
 
-    fn names_in(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
+    /// The names down to an instance of `document`, the top one first.
+    fn each_name(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+        mut name: impl FnMut(&str, usize),
+    ) {
         let numbers = self.numbers(document);
         let above = std::iter::successors(Some(index), |row| document.instances[*row].parent_index);
-        let named = |row: usize| {
-            let name = &document.instances[row].name;
-            match numbers[row] {
-                0 => name.clone(),
-                number => format!("{name}[{number}]"),
+        let rows = above.take(numbers.len()).collect::<Vec<_>>();
+        for row in rows.into_iter().rev() {
+            name(&document.instances[row].name, numbers[row]);
+        }
+    }
+
+    fn joined_in(&self, document: &SettingsBytecode, index: usize, between: char) -> String {
+        let mut path = String::with_capacity(64);
+        self.each_name(document, index, |name, number| {
+            if !path.is_empty() {
+                path.push(between);
             }
-        };
-        let mut names = (above.take(numbers.len()).map(named)).collect::<Vec<_>>();
-        names.reverse();
-        names
+            path.push_str(name);
+            if number > 0 {
+                let _ = write!(path, "[{number}]");
+            }
+        });
+        path
+    }
+
+    fn placed<'b>(
+        &'b self,
+        document: &'b SettingsBytecode,
+        index: usize,
+    ) -> (&'b SettingsBytecode, usize) {
+        match &self.store {
+            Some((store, rows)) => (store, rows[index]),
+            None => (document, index),
+        }
     }
 
     /// The names down to an instance.
     pub(crate) fn names(&self, document: &SettingsBytecode, index: usize) -> Vec<String> {
-        match &self.store {
-            Some((store, rows)) => self.names_in(store, rows[index]),
-            None => self.names_in(document, index),
-        }
+        let (document, index) = self.placed(document, index);
+        let mut names = Vec::new();
+        self.each_name(document, index, |name, number| {
+            names.push(match number {
+                0 => name.to_string(),
+                number => format!("{name}[{number}]"),
+            });
+        });
+        names
     }
 
     pub(crate) fn path(&self, document: &SettingsBytecode, index: usize) -> String {
-        self.names(document, index).join("/")
+        let (document, index) = self.placed(document, index);
+        self.joined_in(document, index, '/')
+    }
+
+    pub(crate) fn dotted(&self, document: &SettingsBytecode, index: usize) -> String {
+        let (document, index) = self.placed(document, index);
+        self.joined_in(document, index, '.')
     }
 
     /// The path of an instance's parent.
@@ -157,11 +194,11 @@ impl<'a> InstanceNames<'a> {
         };
         let in_store = || {
             let store = self.store.as_ref()?.0;
-            Some(self.names_in(store, self.rows[1].row(store, id)?))
+            Some(self.joined_in(store, self.rows[1].row(store, id)?, '.'))
         };
-        let names = row(id).map(|row| self.names(document, row));
-        if let Some(names) = names.or_else(in_store) {
-            reference.insert("path".into(), Value::String(names.join(".")));
+        let path = row(id).map(|row| self.dotted(document, row));
+        if let Some(path) = path.or_else(in_store) {
+            reference.insert("path".into(), Value::String(path));
         }
     }
 }
