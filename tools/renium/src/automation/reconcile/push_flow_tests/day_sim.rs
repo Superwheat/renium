@@ -2357,7 +2357,7 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
         day.studio.borrow_mut().nodes.insert("below".into(), below);
         day.run("lon")?;
         let script = folder.join("Tool/init.luau");
-        assert_eq!(day.scripts()?, [script.clone()], "{edit:?}");
+        assert_eq!(day.scripts()?, std::slice::from_ref(&script), "{edit:?}");
         assert_eq!(fs::read_to_string(day.root.join(script))?, text);
         let studio = day.studio.borrow();
         let sources = studio.nodes.values().filter_map(|node| node.source.clone());
@@ -2462,9 +2462,9 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 27] = [
+    const FAILED: [u64; 28] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
-        6000119, 6000228, 6000538, 6001484, 996000210, 997100899, 1000000704, 1001000270,
+        6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
