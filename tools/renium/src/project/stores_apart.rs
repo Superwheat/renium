@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use super::place_diff::selected_sides;
 use super::place_file::asked_service;
-use super::version_control::{RowsOf, rows_apart};
+use super::version_control::{RowsOf, rows_placed_apart};
 use crate::automation::reconcile::{rows_as_whole, under_ids_of};
 use crate::editor::sync::is_lua_source_class;
 use crate::settings::bytecode::blocks::{
@@ -42,12 +42,14 @@ thread_local! {
 }
 
 /// One service of two projects: its stores, and of each its instances with
-/// the rows the other does not hold the same, and which of its instances a
-/// comparison may pair with others than those of their ids.
+/// the rows the other does not hold the same, the row of the other that each
+/// is, and which of its instances a comparison may pair with others than those
+/// of their ids.
 struct Apart {
     service: String,
     stores: [Vec<u8>; 2],
     sides: [RowsOf; 2],
+    at: [Vec<Option<usize>>; 2],
     unsure: [Vec<bool>; 2],
 }
 
@@ -58,9 +60,11 @@ fn store_of(root: &Path, service: &str) -> Option<Vec<u8>> {
 impl Apart {
     fn of(roots: [&Path; 2], service: &str) -> Option<Self> {
         let stores = [store_of(roots[0], service)?, store_of(roots[1], service)?];
+        let (sides, at) = rows_placed_apart(&stores[0], &stores[1]).ok()??;
         Some(Self {
             service: service.to_string(),
-            sides: rows_apart(&stores[0], &stores[1]).ok()??,
+            sides,
+            at,
             stores,
             unsure: Default::default(),
         })
@@ -152,9 +156,10 @@ pub(super) fn stores_apart(
     let apart = |mut apart: Apart| {
         if !apart.shares_ids() {
             apart.stores[1] = under_ids_of(&apart.stores[0], &apart.stores[1]).ok()??;
-            apart.sides = rows_apart(&apart.stores[0], &apart.stores[1]).ok()??;
+            (apart.sides, apart.at) =
+                rows_placed_apart(&apart.stores[0], &apart.stores[1]).ok()??;
         }
-        apart.unsure = pairs_unsurely(&apart.sides);
+        apart.unsure = pairs_unsurely(&apart.sides, &apart.at);
         (apart.mostly_same() == [true; 2]).then_some(apart)
     };
     let mut apart = (all.into_par_iter().filter_map(apart)).collect::<Vec<_>>();
@@ -417,8 +422,9 @@ impl Apart {
 
 /// Which instances of each side a comparison may pair with others than
 /// those of their ids: the ones that stand there under another name,
-/// class or parent or not at all, their twins, and all under these.
-fn pairs_unsurely(sides: &[RowsOf; 2]) -> [Vec<bool>; 2] {
+/// class or parent, in another order or not at all, their twins, and all
+/// under these.
+fn pairs_unsurely(sides: &[RowsOf; 2], at: &[Vec<Option<usize>>; 2]) -> [Vec<bool>; 2] {
     let unlike = sides.each_ref().map(|(structure, rows)| {
         let instances = rows.iter().map(|row| {
             let instance = &structure.instances[*row];
@@ -432,7 +438,10 @@ fn pairs_unsurely(sides: &[RowsOf; 2]) -> [Vec<bool>; 2] {
     [0, 1].map(|side| {
         let (structure, rows) = &sides[side];
         let instances = &structure.instances;
-        let mut unsure = twins(instances, &with_above(instances, rows));
+        let reordered = reordered(instances, &at[side]);
+        let differ = [rows, &reordered[..]].concat();
+        let mut unsure = twins(instances, &with_above(instances, &differ));
+        reordered.into_iter().for_each(|row| unsure[row] = true);
         for row in rows {
             let id = instances[*row].settings_id.as_str();
             unsure[*row] |= unlike[0].get(id) != unlike[1].get(id);
@@ -440,6 +449,21 @@ fn pairs_unsurely(sides: &[RowsOf; 2]) -> [Vec<bool>; 2] {
         with_under(instances, &mut unsure);
         unsure
     })
+}
+
+/// The instances right behind a namesake that stands behind them on the other
+/// side, where each is the row `at` says: a path to one leads to another there.
+fn reordered(instances: &[SettingsBytecodeInstance], at: &[Option<usize>]) -> Vec<usize> {
+    if at.iter().flatten().is_sorted() {
+        return Vec::new();
+    }
+    let mut last = HashMap::new();
+    (instances.iter().zip(at).enumerate())
+        .filter_map(|(row, (instance, at))| {
+            let before = last.insert((instance.parent_index, &instance.name), (*at)?);
+            (before > *at).then_some(row)
+        })
+        .collect()
 }
 
 /// The names from the service of an instance down to its own.

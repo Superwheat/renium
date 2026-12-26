@@ -987,7 +987,7 @@ fn a_failed_case_move_stops_an_edit_before_its_store() {
 
 #[test]
 fn structure_edits_of_stores_in_blocks_match_whole_documents() {
-    run_seeds_and(SEEDS, &[999_000_880], run_seed);
+    run_seeds_and(SEEDS, &[999_000_880, 1_001_000_252], run_seed);
     if std::env::var_os("RENIUM_SIM_SEED").is_some() {
         return;
     }
