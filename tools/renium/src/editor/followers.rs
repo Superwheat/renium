@@ -342,5 +342,8 @@ mod tests {
         let beside = row.split_beside().unwrap();
         assert!(row.after.keys().eq(["CFrame"]) && row.before.keys().eq(["CFrame"]));
         assert!(beside.after["MeshType"] == "FileMesh" && beside.before.len() == 1);
+        // The plugin names the type of an enum without a prefix.
+        let head = json!({"_type": "EnumItem", "enumType": "MeshType", "name": "Head"});
+        assert!(equal("SpecialMesh", "MeshType", None, Some(&head)));
     }
 }

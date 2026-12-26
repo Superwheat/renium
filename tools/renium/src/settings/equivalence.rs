@@ -25,7 +25,7 @@ use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json
 use crate::rbx::encode::{
     content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
     modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
-    rbx_property_descriptor,
+    rbx_property_descriptor, strip_enum_prefix,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::snapshot::refs::{
@@ -9527,7 +9527,9 @@ fn reconciliation_values_equal_with_ids(
                     left.get("enumType").and_then(Value::as_str),
                     right.get("enumType").and_then(Value::as_str),
                 ) {
-                    (Some(left), Some(right)) => left == right,
+                    (Some(left), Some(right)) => {
+                        strip_enum_prefix(left) == strip_enum_prefix(right)
+                    }
                     _ => true,
                 };
                 // A store written before the reflection database knew an enum
