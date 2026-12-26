@@ -10,7 +10,6 @@ use super::unlike_rows::{ids_of, store_changed, under_ids_of, with_ids, with_the
 use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
-use crate::project::place_diff::sibling_ordinals;
 use crate::settings::bytecode::blocks::{
     EditedStore, decode_rows_with_structure, is_block_store, same_structure_frame,
 };
@@ -139,23 +138,59 @@ fn told_by_studio(((segments, files), studio): Place) -> Place {
 }
 
 fn places_apart(from: &SettingsBytecode, to: &SettingsBytecode) -> Vec<Place> {
-    let (here, there) = rayon::join(|| sibling_ordinals(from), || sibling_ordinals(to));
-    let stood = rows_by_id(&from.instances, &to.instances);
-    let parent = |row: usize| from.instances[row].parent_index;
+    let (here, there) = (&from.instances, &to.instances);
+    let stood = rows_by_id(here, there);
+    // Siblings that both have under their names in one order have the ordinals
+    // of the other: only those of these parents are counted.
+    let mut unlike = vec![false; here.len()];
+    let mut shared = vec![(0, None); here.len()];
+    for (instance, at) in here.iter().zip(&stood) {
+        let Some(parent) = instance.parent_index else {
+            continue;
+        };
+        let (count, before) = &mut shared[parent];
+        let stays = at.is_some_and(|at| {
+            there[at].parent_index == stood[parent] && there[at].name == instance.name
+        });
+        unlike[parent] |= !stays || *before > *at;
+        (*count, *before) = (*count + 1, *at);
+    }
+    let mut children = vec![0; there.len()];
+    for parent in there.iter().filter_map(|instance| instance.parent_index) {
+        children[parent] += 1;
+    }
+    let mut unlike_there = vec![false; there.len()];
+    for (parent, at) in stood.iter().enumerate() {
+        if let Some(at) = *at {
+            unlike[parent] |= children[at] != shared[parent].0;
+            unlike_there[at] = unlike[parent];
+        }
+    }
+    if !unlike.contains(&true) {
+        return Vec::new();
+    }
+    let ordinals = |instances: &[SettingsBytecodeInstance], of: &[bool]| {
+        let mut counts = ahash::AHashMap::new();
+        let ordinals = instances.iter().map(|instance| {
+            let parent = instance.parent_index.filter(|parent| of[*parent])?;
+            let count = counts.entry((parent, instance.name.as_str())).or_insert(0);
+            *count += 1;
+            Some(*count)
+        });
+        ordinals.collect::<Vec<_>>()
+    };
+    let (mine, theirs) = (ordinals(here, &unlike), ordinals(there, &unlike_there));
+    let parent = |row: usize| here[row].parent_index;
     let apart = |row: usize| {
         stood[row].is_some_and(|at| {
             let above = parent(row).and_then(|above| stood[above]);
-            here[row] != there[at] || above != to.instances[at].parent_index
+            mine[row] != theirs[at] || above != there[at].parent_index
         })
     };
-    // Only what is below one that stands elsewhere among its siblings can.
-    let rows = (0..stood.len())
+    let rows = (0..here.len())
         .into_par_iter()
         .filter(|row| std::iter::successors(Some(*row), |row| parent(*row)).any(apart));
     let rows = rows.collect::<Vec<_>>();
-    if rows.is_empty() {
-        return Vec::new();
-    }
     let paths = |store: &SettingsBytecode, rows: &[usize]| {
         let service = store_service(store).unwrap_or_default();
         build_editor_instance_paths_for_indices(store, service, rows)
@@ -524,9 +559,13 @@ pub(super) fn as_last_synced(
         let Some(synced) = last.kept(path) else {
             continue;
         };
+        let as_synced = same_structure_frame(there, &synced);
         let read = |store: &[u8]| SettingsBytecode::held_structure(store);
         let [there, stands, synced] = [read(there)?, read(stands)?, read(&synced)?];
         let in_disorder = moved_apart(&there, &stands).is_some_and(|(_, apart)| apart.namesakes);
+        if in_disorder && as_synced || !in_disorder && places_apart(&stands, &synced).is_empty() {
+            continue;
+        }
         let named = if in_disorder { &there } else { &stands };
         let renamed = renamed_scripts(aligned, path, [named, &synced])?;
         let [from, to] = [named, &synced].map(|like| {
