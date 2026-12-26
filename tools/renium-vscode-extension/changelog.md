@@ -57,6 +57,7 @@
 - **Same-named instances in a project that was not synced here yet.** After a fresh clone, `rbx ps`, `rbx pl`, Live Sync, and edits with `--push` could change the wrong one of several instances with the same name, or give one the script of another, when Studio had them in a different order. They are now told apart by what they hold.
 - **Many scripts renamed while Live Sync runs.** Renaming hundreds of scripts or their folder no longer leaves old copies in Studio or scripts missing there, and 2,000 scripts renamed at once arrive in about 4 s. In 0.7.7 the next `rbx pl` could then delete those script files; `rbx rev --list` and `rbx rev --sync ID` bring them back.
 - **Pulling while both sides changed the same service.** When the files and Studio each had new changes in one service, `rbx pl` beside Live Sync kept those of the files, but neither Live Sync nor `rbx ps` sent them to Studio afterwards, and a later pull could take them out of the files. Live Sync sends them now, and conflicts such a pull leaves stay listed until you decide them.
+- **Pulling after Studio opened an unsaved place again.** `rbx pl` no longer names files as holding local work that Studio does not have when nothing in them differs.
 - **Scripts edited while they were out of their place.** When a script, or a folder around it, was moved or renamed in Studio and put back before the next `rbx pl`, and its text changed too, the file kept the old text although both sides were called equal. The pull brings the new text now.
 - **`rbx ps` beside Live Sync.** It no longer says that changes wait for approval when the running Live Sync sends them anyway.
 - **Scripts renamed or deleted after a push by name.** In a project that was built and never pulled, `rbx ps FILE` or Live Sync could send one new or renamed script and then leave other scripts that were renamed or deleted in the files under their old names in Studio for good, while both sides were called equal. Deleting their folder ended in conflicts.
@@ -95,6 +96,10 @@
 - **Tests with several players on Linux.** Right after an update, `rbx sc` and `rbx rs` of one player no longer fail with "renium.exe cannot be written" while another player's window is asked at the same moment.
 - **Scripts saved at that very moment on a busy Windows.** While Windows has no room to note a change of its disk, a file that is replaced is gone for up to 0.4 s. Renium could take that for a deletion: the script left its store or went in Studio and came back as a new one. In a shared session it was deleted for everyone, and an edit could begin a service, the API keys or the settings of another program anew. It looks again now before it takes a file for deleted. A save that Windows refuses for a moment is tried for 5 s instead of 1.
 - **Notes for agents in another encoding.** `rbx setup` leaves a `CLAUDE.md` or `AGENTS.md` that is not UTF-8 as it is. Before, it replaced the file with its own note.
+- **Empty values in `rbx cmp`.** A property that is empty in one place and missing in the other counts as equal, and the answer no longer names it under "not compared" at times.
+- **Approval of very many new instances.** `rbx ps` that waits for approval names each new topmost instance once, with the number that comes in it, and is about ten times as fast for hundreds of thousands of them.
+- **Memory of large pushes.** A push of very many new instances beside others needs about 30 % less memory.
+- **Names offered for one that is not there.** They are the same each time. Before, of two names that differ only in upper and lower case a random one was offered.
 
 ## 0.7.7 - 2026-12-25
 

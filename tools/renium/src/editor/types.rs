@@ -493,6 +493,8 @@ mod virtual_stage_files_tests {
 pub(crate) struct PreparedEditorDocuments {
     pub(crate) documents: HashMap<String, Arc<SettingsBytecode>>,
     pub(crate) native_services: HashSet<String>,
+    /// Those of them whose instances Studio has too.
+    pub(crate) replaced_services: HashSet<String>,
     /// Instances the last sync did not have, by service, whose values may be
     /// left to the import that brings them.
     pub(crate) created: Arc<HashMap<String, HashSet<String>>>,
@@ -603,6 +605,9 @@ pub(crate) struct EditorChangeSet {
     /// New instances the push has not told all of: once the import is built,
     /// what it leaves out of them is.
     pub(crate) created: CreatedStores,
+    /// By service, the ids of the new folders with attributes or tags whose
+    /// values are left in the store file.
+    pub(crate) marked_folders: HashMap<String, HashSet<String>>,
     /// Engine-set fields of imported instances, written in a follow-up
     /// transaction of the same push once the import has joined its service.
     pub(crate) deferred_native_rows: Vec<EditorPropertyChange>,

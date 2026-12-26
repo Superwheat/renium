@@ -597,9 +597,14 @@ fn existing_additive_root_reads_no_store_and_builds_nothing() -> Result<()> {
 #[test]
 fn absent_additive_root_materializes_its_subtree_with_internal_references() -> Result<()> {
     FORMATS.iter().try_for_each(|format| {
-        [Prepared::Not, Prepared::Whole, Prepared::InPart]
-            .into_iter()
-            .try_for_each(|prepared| check_scoped_additive_route(format, true, &INSIDE, prepared))
+        [
+            Prepared::Not,
+            Prepared::Whole,
+            Prepared::InPart,
+            Prepared::LeftInFile,
+        ]
+        .into_iter()
+        .try_for_each(|prepared| check_scoped_additive_route(format, true, &INSIDE, prepared))
     })
 }
 
@@ -611,7 +616,7 @@ fn an_added_instance_that_refers_outside_reads_no_other_rows() -> Result<()> {
         json!({"_type":"Ref","pathSegments":["Workspace","Unrelated"],"pathOrdinals":[1,7]}),
     ] {
         for format in FORMATS {
-            for prepared in [Prepared::Not, Prepared::InPart] {
+            for prepared in [Prepared::Not, Prepared::InPart, Prepared::LeftInFile] {
                 check_scoped_additive_route(&format, true, &reference, prepared)?;
             }
         }
@@ -869,6 +874,8 @@ enum Prepared {
     Whole,
     /// The added instances and the root are read.
     InPart,
+    /// The added root is read, and what it holds is left to the import.
+    LeftInFile,
 }
 
 fn check_scoped_additive_route(
@@ -878,6 +885,7 @@ fn check_scoped_additive_route(
     prepared: Prepared,
 ) -> Result<()> {
     let external = *reference != *INSIDE;
+    let left = prepared == Prepared::LeftInFile;
     let service = "Workspace";
     let root = crate::tests::support::temp_dir("scoped-additive-route");
     let _cleanup = crate::system::files::OnDrop::new(|| {
@@ -964,15 +972,23 @@ fn check_scoped_additive_route(
         }],
         ..Default::default()
     };
-    if prepared == Prepared::InPart {
-        for row in [1].into_iter().chain(6..document.instances.len()) {
-            crate::settings::held::stand_unchanged(&mut document.instances[row].properties);
+    let unread = match prepared {
+        Prepared::Not | Prepared::Whole => vec![],
+        Prepared::InPart => [1].into_iter().chain(6..document.instances.len()).collect(),
+        Prepared::LeftInFile => {
+            let added = document.instances[2..6].iter();
+            let added = added.map(|row| row.settings_id.clone()).collect();
+            changes.created.ids = std::sync::Arc::new([(service.into(), added)].into());
+            vec![3, 4]
         }
+    };
+    for row in unread {
+        crate::settings::held::stand_unchanged(&mut document.instances[row].properties);
     }
     let documents = match prepared {
         Prepared::Not => None,
         Prepared::Whole => Some(&mut changes.native_property_documents),
-        Prepared::InPart => Some(&mut changes.partly_read),
+        Prepared::InPart | Prepared::LeftInFile => Some(&mut changes.partly_read),
     };
     if let Some(documents) = documents {
         documents.insert(service.into(), std::sync::Arc::new(document));
@@ -1049,6 +1065,9 @@ fn check_scoped_additive_route(
                     .is_some_and(|names| names.contains("Value")),
                 "outside reference must be applied after import"
             );
+            let kept = import.kept_rows.get(service).map(|kept| &kept.rows);
+            let kept = kept.map(|rows| rows.iter().map(|(row, _)| *row).collect());
+            assert_eq!(kept, left.then(|| vec![4]));
         } else {
             let target = dom.descendants().find(|row| row.name == "Target").unwrap();
             assert_eq!(

@@ -233,7 +233,8 @@ impl OneSided {
 
 /// Takes from the instances of two paired documents what
 /// `OneSided` takes from all of a class: a store written before
-/// Studio knew a member lacks it beside newer ones that carry it.
+/// Studio knew a member lacks it beside newer ones that carry it. A value
+/// that is no difference to one left out, as an empty one, is not set aside.
 fn omit_one_sided_values(
     before: &mut SettingsBytecode,
     after: &mut SettingsBytecode,
@@ -255,25 +256,20 @@ fn omit_one_sided_values(
         let (before, after) = (&mut before.instances[row], &mut after.instances[at]);
         let class_name = after.class_name.as_str();
         let one_sided = |own: &Map<String, Value>, other: &Map<String, Value>| {
-            (own.keys())
-                .filter(|name| {
+            (own.iter())
+                .filter(|(name, _)| {
                     !other.contains_key(*name) && left_out(database, class_name, name).one_sided
                 })
-                .cloned()
-                .collect::<Vec<_>>()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<Map<_, _>>()
         };
-        let names = [
-            one_sided(&before.properties, &after.properties),
-            one_sided(&after.properties, &before.properties),
-        ];
-        for (own, names) in [&mut before.properties, &mut after.properties]
-            .into_iter()
-            .zip(names)
-        {
-            for name in names {
-                own.remove(&name);
-                *omitted.entry(name).or_default() += 1;
-            }
+        let old = one_sided(&before.properties, &after.properties);
+        let new = one_sided(&after.properties, &before.properties);
+        for field in changed_fields_of(Some(class_name), &old, &new, false) {
+            let name = field["name"].as_str().unwrap_or_default();
+            before.properties.remove(name);
+            after.properties.remove(name);
+            *omitted.entry(name.to_string()).or_default() += 1;
         }
     }
 }
