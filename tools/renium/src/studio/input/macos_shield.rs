@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::time::Duration;
 
 const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-input-shield"));
 
@@ -49,29 +50,50 @@ fn helper_path() -> Result<std::path::PathBuf> {
 }
 
 pub(super) struct InputShield {
-    child: Child,
+    child: Option<Child>,
     started: mpsc::Receiver<io::Result<String>>,
 }
 
 impl Drop for InputShield {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.take() {
+            end(child);
+        }
     }
+}
+
+/// Lets the helper take its event filter back. Killed while it starts, it can leave the filter
+/// behind, and macOS then holds the user's next click for over a second.
+fn end(mut child: Child) {
+    // SAFETY: the child has not been waited for, so the id is still its own.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    std::thread::spawn(move || {
+        for _ in 0..200 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
 
 impl InputShield {
     /// Waits until the shield is up.
     fn ready(mut self) -> Result<Self> {
         // The helper is tiny, but a loaded machine can take seconds to start it.
-        let outcome = self.started.recv_timeout(std::time::Duration::from_secs(5));
+        let outcome = self.started.recv_timeout(Duration::from_secs(5));
         if matches!(&outcome, Ok(Ok(line)) if line.trim() == "ready") {
             return Ok(self);
         }
-        let _ = self.child.kill();
         let mut said = String::new();
-        if let Some(mut stderr) = self.child.stderr.take() {
-            let _ = stderr.read_to_string(&mut said);
+        if let Some(mut child) = self.child.take() {
+            let stderr = child.stderr.take();
+            end(child);
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_string(&mut said);
+            }
         }
         if said.trim().is_empty() {
             said = match outcome {
@@ -107,7 +129,10 @@ pub(super) fn input_shield(target_pid: i32, window_number: u32) -> Result<InputS
         let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
         let _ = sender.send(result);
     });
-    let shield = InputShield { child, started };
+    let shield = InputShield {
+        child: Some(child),
+        started,
+    };
     match may_be_active(target_pid) {
         true => shield.ready(),
         false => Ok(shield),
