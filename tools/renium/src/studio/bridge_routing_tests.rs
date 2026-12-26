@@ -133,14 +133,18 @@ fn cancelled_settlement_read_does_not_wait_for_a_hung_studio() {
 #[test]
 fn a_push_that_studio_keeps_is_carried_to_its_end() {
     let commit = ("commitEditorTransaction", json!({"transactionId": "t"}));
-    let bulk = ("applyEditorBulkProperties", json!({"commit": true}));
+    // A request is as large as what it says.
+    let large = "x".repeat(40 << 20);
+    let bulk = json!({"commit": true, "data": large});
+    let bulk = ("applyEditorBulkProperties", bulk);
     let prepare = ("commitEditorTransaction", json!({"prepareOnly": true}));
     for ((method, params), kept) in [(commit, true), (bulk, true), (prepare, false)] {
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("kept-push", 20));
         let client = tungstenite::protocol::Role::Client;
+        let sizes = tungstenite::protocol::WebSocketConfig::default().max_frame_size(None);
         let _answers = respond(
-            WebSocket::from_raw_socket(stream, client, None),
+            WebSocket::from_raw_socket(stream, client, Some(sizes)),
             json!({"ok": true}),
         );
         let client = Arc::new(BridgeRequestLease::new("left-client".into()));

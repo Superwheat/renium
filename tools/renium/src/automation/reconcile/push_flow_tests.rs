@@ -795,6 +795,50 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
 }
 
 #[test]
+fn a_reference_whose_target_studio_lacks_is_known_as_empty() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let bytes = fs::read(Path::new(&context.root).join(&store))?;
+    let mut document = decode_settings_bytecode(&bytes)?;
+    let named = json!({"_type": "Ref", "pathSegments": ["Workspace", "Unsent"]});
+    let class = "ObjectValue".to_string();
+    let mut holder =
+        SettingsBytecodeInstance::new("holder".into(), "Holder".into(), class, Some(0));
+    holder.properties.insert("Value".into(), named.clone());
+    document.instances.push(holder);
+    let mut summary = summary(false);
+    summary.insert(
+        "protectedWrites".into(),
+        json!([{
+            "kind": "property", "className": "ObjectValue", "name": "Value", "value": named,
+            "pathSegments": ["ReplicatedStorage", "Holder"], "pathOrdinals": [1, 1],
+            "missing": true, "notKept": "Studio does not have Workspace.Unsent",
+        }]),
+    );
+    crate::editor::sync::take_unretained_writes(&mut summary, false)?;
+    assert_eq!(
+        summary["unsupportedProperties"],
+        json!(["ReplicatedStorage.Holder.Value (Studio does not have Workspace.Unsent)"])
+    );
+    assert!(super::unkept::lacks_targets_alone(&summary));
+    let mut other = summary.clone();
+    other["unsupportedProperties"] = json!(["Workspace.Part.Locked", "Workspace.Part.Size"]);
+    assert!(!super::unkept::lacks_targets_alone(&other));
+    settle_unkept(context, bridge, &mut summary, Vec::new())?;
+    let files = synced_files(context, bridge)?;
+    let sent = encode_settings_bytecode(&document)?;
+    let taken = KnownUnkept::taken(&files, &fixture.service, sent)?;
+    let taken = decode_settings_bytecode(&taken)?;
+    assert_eq!(
+        taken.instances.last().unwrap().properties.get("Value"),
+        None
+    );
+    Ok(())
+}
+
+#[test]
 fn both_live_coordinator_paths_remove_undo_on_an_uncommitted_refusal() -> Result<()> {
     for incremental in [false, true] {
         let mut fixture = Fixture::new()?;

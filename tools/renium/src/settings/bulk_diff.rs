@@ -85,7 +85,7 @@ fn log_fallback(service: &str, detail: std::fmt::Arguments<'_>) {
 /// for a while.
 const MAX_HELD_TREES: usize = 64;
 const MAX_HELD_ROWS: usize = 1_000_000;
-pub(crate) const IDLE_HELD_ROWS: usize = 300_000;
+const IDLE_HELD_ROWS: usize = 300_000;
 
 /// How many instances a store holds, and the length and digest of its structure.
 type TreeKey = (usize, usize, [u8; 16]);
@@ -96,6 +96,7 @@ struct HeldTree {
     key: TreeKey,
     structure: Arc<SettingsBytecode>,
     topology: OnceLock<Option<SingleStoreTopology>>,
+    rows: OnceLock<Arc<AHashMap<String, usize>>>,
 }
 
 /// The place of each row among its namesakes, the package it is of, and
@@ -104,34 +105,34 @@ type SingleStoreTopology = (Vec<u32>, Vec<Option<usize>>, Vec<bool>);
 
 fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<SingleStoreTopology> {
     let row_count = rows.len();
+    if rows.iter().skip(1).any(|row| row.parent_index.is_none()) {
+        return None;
+    }
     let mut sibling_ordinals = vec![1_u32; row_count];
-    let mut name_counts: AHashMap<(Option<usize>, &str), u32> = AHashMap::with_capacity(row_count);
-    let mut twin_first: AHashMap<(Option<usize>, &str, &str), usize> =
-        AHashMap::with_capacity(row_count);
-    let mut is_twin = vec![false; row_count];
     let mut is_package_root = vec![false; row_count];
-    for (index, row) in rows.iter().enumerate() {
-        if index > 0 && row.parent_index.is_none() {
-            return None;
-        }
-        if let Some(parent) = row.parent_index {
-            let entry = name_counts
-                .entry((Some(parent), row.name.as_str()))
-                .or_insert(0);
-            *entry += 1;
-            sibling_ordinals[index] = *entry;
-            if row.class_name == "PackageLink" {
-                is_package_root[parent] = true;
+    let count_names = || {
+        let mut counts = AHashMap::with_capacity(row_count);
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(parent) = row.parent_index {
+                let count = counts.entry((parent, row.name.as_str())).or_insert(0);
+                *count += 1;
+                sibling_ordinals[index] = *count;
+                is_package_root[parent] |= row.class_name == "PackageLink";
             }
         }
-        if let Some(first) = twin_first.insert(
-            (row.parent_index, row.name.as_str(), row.class_name.as_str()),
-            index,
-        ) {
-            is_twin[first] = true;
-            is_twin[index] = true;
+    };
+    let mut is_twin = vec![false; row_count];
+    let find_twins = || {
+        let mut twins = AHashMap::with_capacity(row_count);
+        for (index, row) in rows.iter().enumerate() {
+            let key = (row.parent_index, row.name.as_str(), row.class_name.as_str());
+            if let Some(twin) = twins.insert(key, index) {
+                is_twin[twin] = true;
+                is_twin[index] = true;
+            }
         }
-    }
+    };
+    rayon::join(count_names, find_twins);
     let mut package_root_of = vec![None; row_count];
     let mut visited = vec![false; row_count];
     let mut chain = Vec::with_capacity(64);
@@ -175,7 +176,7 @@ fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<Si
 static HELD_TREES: Mutex<Vec<Arc<HeldTree>>> = Mutex::new(Vec::new());
 
 /// Lets go of the trees read before the last ones that have `rows` together.
-pub(crate) fn hold_trees_of(rows: usize) {
+fn hold_trees_of(rows: usize) {
     let mut held = HELD_TREES.lock_recover();
     let mut left = rows;
     let kept = (held.iter().rev().take(MAX_HELD_TREES))
@@ -191,7 +192,24 @@ pub(crate) fn hold_trees_of(rows: usize) {
     drop(older);
 }
 
+/// Keeps of the trees only what a command needs first.
+pub(crate) fn rest_held_trees() {
+    hold_trees_of(IDLE_HELD_ROWS);
+    for tree in &mut *HELD_TREES.lock_recover() {
+        *tree = Arc::new(HeldTree::new(tree.key, Arc::clone(&tree.structure)));
+    }
+}
+
 impl HeldTree {
+    fn new(key: TreeKey, structure: Arc<SettingsBytecode>) -> Self {
+        Self {
+            key,
+            structure,
+            topology: OnceLock::new(),
+            rows: OnceLock::new(),
+        }
+    }
+
     fn key(store: &BlockStore<'_>) -> TreeKey {
         (store.rows, store.structure.decoded, store.structure.digest)
     }
@@ -225,11 +243,7 @@ impl HeldTree {
                 structure
             }
         };
-        let read = Arc::new(Self {
-            key,
-            structure,
-            topology: OnceLock::new(),
-        });
+        let read = Arc::new(Self::new(key, structure));
         HELD_TREES.lock_recover().push(Arc::clone(&read));
         hold_trees_of(MAX_HELD_ROWS);
         Ok(read)
@@ -254,6 +268,12 @@ impl BlockStore<'_> {
     /// `structure`, held for the next store that holds the same instances.
     pub(crate) fn held_structure(&self) -> Result<Arc<SettingsBytecode>> {
         Ok(Arc::clone(&HeldTree::of(self)?.structure))
+    }
+
+    pub(crate) fn held_rows(&self) -> Result<HeldRows> {
+        let tree = HeldTree::of(self)?;
+        let rows = (tree.rows).get_or_init(|| Arc::new(tree.structure.rows_of_ids()));
+        Ok((Arc::clone(&tree.structure), Arc::clone(rows)))
     }
 }
 
@@ -977,7 +997,7 @@ fn held_columns(
     let mut marked: Option<Vec<Cow<'_, str>>> = None;
     let mut out: AHashMap<String, Vec<(usize, ExtractedValue)>> = AHashMap::new();
     let mut groups = BytecodeReader::new(&open.content[open.rest..]);
-    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names)? {
+    for (name, kind, count, body) in read_settings_property_groups(&mut groups, &names, &budget)? {
         if (skip_unique_id && name == UNIQUE_ID) || changed.is_some_and(|set| !set.contains(name)) {
             continue;
         }
@@ -1122,10 +1142,16 @@ pub(super) fn changed_columns(
     mut also: impl FnMut(&str, u8) -> bool,
 ) -> Result<AHashSet<String>> {
     type Groups<'a> = AHashMap<&'a str, Vec<(u8, usize, &'a [u8])>>;
-    fn groups<'a>(open: &'a OpenBlock, names: &'a [String]) -> Result<Groups<'a>> {
+    fn groups<'a>(
+        store: &BlockStore<'_>,
+        open: &'a OpenBlock,
+        names: &'a [String],
+    ) -> Result<Groups<'a>> {
         let mut reader = BytecodeReader::new(&open.content[open.rest..]);
         let mut by_name = Groups::new();
-        for (name, kind, count, body) in read_settings_property_groups(&mut reader, names)? {
+        for (name, kind, count, body) in
+            read_settings_property_groups(&mut reader, names, &store.budget)?
+        {
             by_name
                 .entry(name.as_str())
                 .or_default()
@@ -1197,7 +1223,10 @@ pub(super) fn changed_columns(
     };
     let d_names = block_property_names(desired, open_d)?;
     let o_names = block_property_names(observed, open_o)?;
-    let (d, o) = (groups(open_d, &d_names)?, groups(open_o, &o_names)?);
+    let (d, o) = (
+        groups(desired, open_d, &d_names)?,
+        groups(observed, open_o, &o_names)?,
+    );
     let mut changed = AHashSet::new();
     for name in d.keys().chain(o.keys()) {
         let mut same = d.get(name).map(Vec::len) == o.get(name).map(Vec::len);

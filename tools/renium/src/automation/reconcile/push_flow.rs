@@ -2404,10 +2404,13 @@ pub(crate) fn push_project(
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
     let mut unheld = None;
+    let root = Path::new(&context.root);
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let state = pull_state_path(root, &key);
     if guard.is_none() && !push_args.replace_studio {
-        refuse_unmapped(context, bridge, services)?;
+        refuse_unmapped(bridge, (root, &state), services)?;
     }
-    let unkept = unkept::before_push(context, bridge, services)?;
+    let unkept = unkept::before_push(context, bridge, (&key, services))?;
     let pushed = push_compared_project(
         (context, bridge),
         services,
@@ -2418,7 +2421,7 @@ pub(crate) fn push_project(
     );
     let mut summary = pushed?;
     if summary.get("ok") != Some(&Value::Bool(false)) && !push_applied_nothing(&summary) {
-        remember_mapped(context, bridge, services)?;
+        remember_mapped(root, &state, services)?;
     }
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
@@ -2702,8 +2705,7 @@ fn push_compared_project(
             &mut studio,
         )?;
     }
-    super::open_place::learn_studio(context, bridge, (&studio, &project), None)?
-        .keep(context, bridge)?;
+    let learned = super::open_place::learn_studio(context, bridge, (&studio, &project), None)?;
     let _structures = super::unlike_rows::structures_apart(&project, &studio);
     let captured = |path: &Path| {
         let service = super::replacement::settings_path_service_name(path);
@@ -2801,8 +2803,10 @@ fn push_compared_project(
         )?;
         Ok(before.map_or(Cow::Borrowed(held), Cow::Owned))
     };
-    if !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty())
-        && let Some(edits) = super::file_edits::edits_over_studio(
+    let differs =
+        !(differences.is_empty() && lost.is_empty() && left.changed.is_empty() && told.is_empty());
+    let edits = differs.then(|| {
+        super::file_edits::edits_over_studio(
             context,
             bridge,
             [&project, &compared, &studio, &aligned],
@@ -2810,8 +2814,11 @@ fn push_compared_project(
             &mut prepared_settings,
             (!keeps_studio_changes, lost, &left, &told),
             &push_args,
-        )?
-    {
+        )
+    });
+    let edits = edits.transpose()?.flatten();
+    learned.keep(context, bridge)?;
+    if let Some(edits) = edits {
         let push = super::file_edits::EditsPush {
             stage: &stage,
             project: &project,
@@ -3863,7 +3870,6 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
         return Ok(false);
     }
     let unwritten = [
-        "unsupportedProperties",
         "protectedPending",
         "supplementalImportPendingWrites",
         "protectedOfflineApply",
@@ -3871,6 +3877,7 @@ fn took_the_push(summary: &Map<String, Value>) -> std::result::Result<bool, &'st
     if failed
         || summary.get("verified") == Some(&Value::Bool(false))
         || unwritten.iter().any(|key| summary.contains_key(*key))
+        || !unkept::lacks_targets_alone(summary)
     {
         return Err("the push left changes unwritten or unverified");
     }

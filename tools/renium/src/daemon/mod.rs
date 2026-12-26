@@ -597,6 +597,7 @@ fn send_operation_requests(
     requires_review: bool,
     mut send: impl FnMut(automation::Request) -> Result<automation::Response>,
 ) -> Result<automation::Response> {
+    let _span = crate::app::profile::span("the daemon's answer");
     let request = |op, p| automation::Request {
         v: automation::PROTOCOL_VERSION,
         id: current_millis().min(u128::from(u64::MAX)) as u64,

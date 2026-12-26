@@ -20,7 +20,7 @@ use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
 use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
-use crate::settings::tree::settings_children_by_parent;
+use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::is_store_path;
 use crate::snapshot::types::ServiceState;
 use crate::system::files::{read_file_if_present, write_bytes_if_changed};
@@ -138,13 +138,76 @@ fn told_by_studio(((segments, files), studio): Place) -> Place {
 }
 
 fn places_apart(from: &SettingsBytecode, to: &SettingsBytecode) -> Vec<Place> {
-    let paths = |store: &SettingsBytecode| {
-        let rows = (0..store.instances.len()).collect::<Vec<_>>();
-        let service = store_service(store).unwrap_or_default();
-        build_editor_instance_paths_for_indices(store, service, &rows)
+    places_apart_of(from, to, |_| true)
+}
+
+/// Those of the instances at the rows of `from` that `wanted` takes.
+fn places_apart_of(
+    from: &SettingsBytecode,
+    to: &SettingsBytecode,
+    wanted: impl Fn(usize) -> bool + Sync,
+) -> Vec<Place> {
+    let (here, there) = (&from.instances, &to.instances);
+    let stood = rows_by_id(here, there);
+    // Siblings that both have under their names in one order have the ordinals
+    // of the other: only those of these parents are counted.
+    let mut unlike = vec![false; here.len()];
+    let mut shared = vec![(0, None); here.len()];
+    for (instance, at) in here.iter().zip(&stood) {
+        let Some(parent) = instance.parent_index else {
+            continue;
+        };
+        let (count, before) = &mut shared[parent];
+        let stays = at.is_some_and(|at| {
+            there[at].parent_index == stood[parent] && there[at].name == instance.name
+        });
+        unlike[parent] |= !stays || *before > *at;
+        (*count, *before) = (*count + 1, *at);
+    }
+    let mut children = vec![0; there.len()];
+    for parent in there.iter().filter_map(|instance| instance.parent_index) {
+        children[parent] += 1;
+    }
+    let mut unlike_there = vec![false; there.len()];
+    for (parent, at) in stood.iter().enumerate() {
+        if let Some(at) = *at {
+            unlike[parent] |= children[at] != shared[parent].0;
+            unlike_there[at] = unlike[parent];
+        }
+    }
+    if !unlike.contains(&true) {
+        return Vec::new();
+    }
+    let ordinals = |instances: &[SettingsBytecodeInstance], of: &[bool]| {
+        let mut counts = ahash::AHashMap::new();
+        let ordinals = instances.iter().map(|instance| {
+            let parent = instance.parent_index.filter(|parent| of[*parent])?;
+            let count = counts.entry((parent, instance.name.as_str())).or_insert(0);
+            *count += 1;
+            Some(*count)
+        });
+        ordinals.collect::<Vec<_>>()
     };
-    let (here, there) = rayon::join(|| paths(from), || paths(to));
-    let stood = rows_by_id(&from.instances, &to.instances);
+    let (mine, theirs) = (ordinals(here, &unlike), ordinals(there, &unlike_there));
+    let parent = |row: usize| here[row].parent_index;
+    let apart = |row: usize| {
+        stood[row].is_some_and(|at| {
+            let above = parent(row).and_then(|above| stood[above]);
+            mine[row] != theirs[at] || above != there[at].parent_index
+        })
+    };
+    let rows = (0..here.len())
+        .into_par_iter()
+        .filter(|row| wanted(*row))
+        .filter(|row| std::iter::successors(Some(*row), |row| parent(*row)).any(apart));
+    let rows = rows.collect::<Vec<_>>();
+    let paths = |store: &SettingsBytecode, rows: &[usize]| {
+        let service = store_service(store).unwrap_or_default();
+        build_editor_instance_paths_for_indices(store, service, rows)
+    };
+    let others = rows.iter().filter_map(|row| stood[*row]);
+    let others = others.collect::<Vec<_>>();
+    let (here, there) = rayon::join(|| paths(from, &rows), || paths(to, &others));
     (here.into_iter())
         .filter_map(|(row, here)| {
             let there = there.get(&stood[row]?)?;
@@ -234,10 +297,16 @@ fn in_studios_order(files: &SettingsBytecode, studio: &SettingsBytecode) -> Opti
     })
 }
 
-pub(super) fn moved_apart(
-    files: &SettingsBytecode,
-    studio: &SettingsBytecode,
-) -> Option<(SettingsBytecode, Apart)> {
+/// Where Studio has the siblings of a store in another order than the files.
+pub(super) struct Disorder {
+    /// The rows of their parents in the files.
+    holders: ahash::AHashSet<usize>,
+    /// Those in Studio that are of another class in the files.
+    replaced: Vec<usize>,
+    namesakes: bool,
+}
+
+pub(super) fn disorder(files: &SettingsBytecode, studio: &SettingsBytecode) -> Option<Disorder> {
     let in_place = files.instances.len() == studio.instances.len()
         && (files.instances.par_iter().zip(&studio.instances)).all(|(now, was)| {
             now.settings_id == was.settings_id
@@ -285,6 +354,22 @@ pub(super) fn moved_apart(
             namesakes |= before > Some(place);
         }
     }
+    Some(Disorder {
+        holders,
+        replaced,
+        namesakes,
+    })
+}
+
+fn moved_apart(
+    files: &SettingsBytecode,
+    studio: &SettingsBytecode,
+) -> Option<(SettingsBytecode, Apart)> {
+    let Disorder {
+        holders,
+        replaced,
+        namesakes,
+    } = disorder(files, studio)?;
     let (mut store, mut studio) = (files.bare(), studio.bare());
     for row in replaced {
         studio.instances[row].settings_id.clear();
@@ -321,8 +406,9 @@ fn stores_in_disorder(
             let read = |store: &[u8]| SettingsBytecode::held_structure(store);
             let pair = read(files).and_then(|files| Ok([files, read(studio)?]));
             let pair = pair.map(|[files, studio]| {
-                let (_, apart) = moved_apart(&files, &studio)?;
-                (apart.namesakes).then(|| (path.clone(), [files, studio]))
+                disorder(&files, &studio)
+                    .filter(|disorder| disorder.namesakes)
+                    .map(|_| (path.clone(), [files, studio]))
             });
             pair.transpose()
         })
@@ -404,7 +490,11 @@ fn refer_as_the_files(
             Some(named) => SettingsBytecode::held_structure(named)?,
             None => stands.clone(),
         };
-        by_held.0.extend(places_apart(&named, wanted));
+        let places = places_apart(&named, wanted);
+        if places.is_empty() && !captured(path) {
+            continue;
+        }
+        by_held.0.extend(places);
         let named = if captured(path) { stands } else { &named };
         let moves = renamed_scripts(aligned, path, [named, wanted])?;
         moved.extend(moves.iter().map(|(from, _)| from.clone()));
@@ -502,9 +592,13 @@ pub(super) fn as_last_synced(
         let Some(synced) = last.kept(path) else {
             continue;
         };
+        let as_synced = same_structure_frame(there, &synced);
         let read = |store: &[u8]| SettingsBytecode::held_structure(store);
         let [there, stands, synced] = [read(there)?, read(stands)?, read(&synced)?];
-        let in_disorder = moved_apart(&there, &stands).is_some_and(|(_, apart)| apart.namesakes);
+        let in_disorder = disorder(&there, &stands).is_some_and(|disorder| disorder.namesakes);
+        if in_disorder && as_synced || !in_disorder && places_apart(&stands, &synced).is_empty() {
+            continue;
+        }
         let named = if in_disorder { &there } else { &stands };
         let renamed = renamed_scripts(aligned, path, [named, &synced])?;
         let [from, to] = [named, &synced].map(|like| {
@@ -674,6 +768,34 @@ pub(super) fn stand_as_studio(
     Ok(())
 }
 
+/// The row of `here` at the place of each row of `there`, where both have the
+/// same places with an instance of one class at each.
+fn rows_in_place(here: &SettingsBytecode, there: &SettingsBytecode) -> Option<Vec<usize>> {
+    let [ours, theirs] = [here, there].map(settings_children_by_parent);
+    let root = |store: &SettingsBytecode| editor_service_root_index(store, store_service(store)?);
+    let mut rows = vec![None; there.instances.len()];
+    let mut pairs = vec![(root(here)?, root(there)?)];
+    while let Some((row, at)) = pairs.pop() {
+        let (held, stands) = (&here.instances[row], &there.instances[at]);
+        if (&held.name, &held.class_name) != (&stands.name, &stands.class_name)
+            || ours[row].len() != theirs[at].len()
+        {
+            return None;
+        }
+        rows[at] = Some(row);
+        let mut named = ahash::AHashMap::<_, Vec<_>>::new();
+        for row in ours[row].iter().rev() {
+            let name = here.instances[*row].name.as_str();
+            named.entry(name).or_default().push(*row);
+        }
+        for at in &theirs[at] {
+            let row = named.get_mut(there.instances[*at].name.as_str())?.pop()?;
+            pairs.push((row, *at));
+        }
+    }
+    rows.into_iter().collect()
+}
+
 /// The ids of the files' for the instances of Studio's store `there`, whose
 /// rows `read` gives, by the order kept of those that stand `apart`, and
 /// whether what they hold does not speak for the files' own order. `None`
@@ -688,30 +810,17 @@ fn ids_as_kept(
 ) -> Result<Option<(bool, Vec<String>)>> {
     let here = SettingsBytecode::held_structure(files)?;
     let service = store_service(&here).unwrap_or_default();
-    let places = |store: &SettingsBytecode| {
-        let rows = (0..store.instances.len()).collect::<Vec<_>>();
-        let paths = build_editor_instance_paths_for_indices(store, service, &rows);
-        let paths = paths.into_iter();
-        paths.map(|(row, path)| ((path.path_segments, path.path_ordinals), row))
-    };
-    let rows_there = places(there).collect::<ahash::AHashMap<_, _>>();
-    let row_of = (here.instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.as_str(), row))
-        .collect::<ahash::AHashMap<_, _>>();
-    // The instances of the files at each row of Studio's store.
-    let stand = |store: &SettingsBytecode| {
-        let mut stand = vec![None; there.instances.len()];
-        for (place, row) in places(store) {
-            let at = *rows_there.get(&place)?;
-            let row = *row_of.get(store.instances[row].settings_id.as_str())?;
-            let same_class = here.instances[row].class_name == there.instances[at].class_name;
-            stand[at] = same_class.then_some(row);
-        }
-        stand.into_iter().collect::<Option<Vec<_>>>()
-    };
-    let (Some(in_place), Some(as_kept)) = (stand(&here), stand(&as_kept(&here, apart))) else {
+    let kept = as_kept(&here, apart);
+    let (in_place, stands) = rayon::join(
+        || rows_in_place(&here, there),
+        || rows_in_place(&kept, there),
+    );
+    let (Some(in_place), Some(stands)) = (in_place, stands) else {
         return Ok(None);
     };
+    let row_of = rows_by_id(&kept.instances, &here.instances);
+    let as_kept = stands.into_iter().filter_map(|row| row_of[row]);
+    let as_kept = as_kept.collect::<Vec<_>>();
     let moved = (0..in_place.len()).filter(|at| in_place[*at] != as_kept[*at]);
     let moved = moved.collect::<Vec<_>>();
     let mut rows = moved.iter().map(|at| as_kept[*at]).collect::<Vec<_>>();
@@ -864,18 +973,7 @@ fn places_of_the_gone(
             continue;
         }
         let left = left.into_iter().collect::<ahash::AHashSet<_>>();
-        let staying = (0..studio.instances.len()).filter(|row| !left.contains(row));
-        let staying = staying.collect::<Vec<_>>();
-        let mut moved = places_apart(&studio, &synced)
-            .into_iter()
-            .collect::<ahash::AHashMap<_, _>>();
-        let service = store_service(&studio).unwrap_or_default();
-        for path in
-            build_editor_instance_paths_for_indices(&studio, service, &staying).into_values()
-        {
-            moved.remove(&(path.path_segments, path.path_ordinals));
-        }
-        places.0.extend(moved);
+        (places.0).extend(places_apart_of(&studio, &synced, |row| left.contains(&row)));
     }
     Ok(places)
 }
@@ -888,7 +986,7 @@ pub(super) fn named_as(files: &[u8], studio: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     let read = |store: &[u8]| SettingsBytecode::held_structure(store);
     let (files, stands) = (read(files)?, read(studio)?);
-    let apart = moved_apart(&files, &stands).filter(|(_, apart)| apart.namesakes);
+    let apart = disorder(&files, &stands).filter(|disorder| disorder.namesakes);
     apart.map(|_| in_order(studio, &files)).transpose()
 }
 
@@ -1097,6 +1195,10 @@ pub(super) fn new_order(
 ) -> Result<Option<Apart>> {
     let kept = kept_order(state)?;
     let mut stood = kept.get(path).map(|apart| as_kept(was, apart));
+    // What the files have behind its siblings already is put nowhere else.
+    if edit && stood.is_none() && disorder(now, was).is_none() {
+        return Ok(None);
+    }
     if edit {
         put_placed_behind(stood.get_or_insert_with(|| was.bare()), now);
     }
@@ -1457,6 +1559,47 @@ fn a_change_names_an_instance_by_its_place_in_studio() {
     let known = place_targets(&mut given, &synced, &astray).unwrap();
     assert_eq!(given, json!([[target(3, "second"), renamed("new")]]));
     assert_eq!(known, BTreeSet::from(["second".to_string()]));
+}
+
+/// An instance has other ordinals by its own place among its namesakes, by that
+/// of one above it, and by a move to a namesake of its parent.
+#[test]
+fn places_differ_by_the_siblings_of_a_whole_lineage() {
+    let store = |rows: &[(&str, usize)]| {
+        let mut instances = vec![SettingsBytecodeInstance::new(
+            "root".into(),
+            "Workspace".into(),
+            "Workspace".into(),
+            None,
+        )];
+        instances.extend(rows.iter().map(|(id, parent)| {
+            let name = if *parent == 0 { "Same" } else { "Child" };
+            SettingsBytecodeInstance::new((*id).into(), name.into(), "Folder".into(), Some(*parent))
+        }));
+        let version = SETTINGS_BINARY_VERSION;
+        SettingsBytecode { version, instances }
+    };
+    let from = store(&[("1", 0), ("2", 0), ("in 1", 1), ("in 2", 2)]);
+    let place = |ordinals: &[usize], others: &[usize]| {
+        let segments = ["Workspace", "Same", "Child"].iter().take(ordinals.len());
+        let segments = segments.map(|name| (*name).to_string()).collect();
+        ((segments, ordinals.to_vec()), others.to_vec())
+    };
+    for (to, expected) in [
+        (vec![("1", 0), ("2", 0), ("in 2", 2), ("in 1", 1)], vec![]),
+        (
+            vec![("2", 0), ("in 2", 1)],
+            vec![place(&[1, 2], &[1, 1]), place(&[1, 2, 1], &[1, 1, 1])],
+        ),
+        (
+            vec![("1", 0), ("2", 0), ("in 1", 2)],
+            vec![place(&[1, 1, 1], &[1, 2, 1])],
+        ),
+    ] {
+        let mut apart = places_apart(&from, &store(&to));
+        apart.sort();
+        assert_eq!(apart, expected);
+    }
 }
 
 /// Studio has what comes back behind its siblings, also behind one that gets

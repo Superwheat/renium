@@ -119,16 +119,15 @@ do
 	local last = assert(editorSyncSource:find("local function addSnapshotMetadataTarget(", first, true))
 	local checks = 0
 	local validate = luau.load(editorSyncSource:sub(first, last - 1) .. "\nreturn validateMutationRequest", { environment = {
-		BridgeTransactionUpload = TransactionUpload,
 		denseArrayLength = function(values) return true, #values end,
 		validateMutationPath = function() end,
 		validatePropertyChange = function() checks += 1 end,
 	} })()
 	local ctx = { maxChangesPerRequest = 5000, allowedServices = { Workspace = true } }
-	local changes = table.create(5001, { service = "Workspace" })
+	local changes = table.create(1000001, { service = "Workspace" })
 	equal(pcall(validate, { propertyChanges = changes }, ctx), false, "direct mutation still enforces batch limit")
 	equal(validate({ propertyChanges = changes }, ctx, false)[1], "Workspace", "transaction accepts aggregate metadata")
-	equal(checks, 5001, "aggregate metadata validates every row")
+	equal(checks, 1000001, "aggregate metadata validates every row")
 	changes[5001] = { service = "OutsideScope" }
 	equal(pcall(validate, { propertyChanges = changes }, ctx, false), false, "aggregate metadata preserves service boundary")
 end
@@ -549,6 +548,8 @@ local uploads = TransactionUpload.create(function(transaction)
 	uploadedTransactions[#uploadedTransactions + 1] = transaction
 	return { ok = true }
 end, function() end, ValueEquality.exactValuesEqual)
+uploads.begin({ transactionId = "large-upload", totalChunks = 1, rowCount = 1000001 }, "lease-a")
+uploads.cancel({ transactionId = "large-upload" }, "lease-a")
 uploads.begin({ transactionId = "lease-upload", totalChunks = 1, rowCount = 1 }, "lease-a")
 local wrongLeaseOk = pcall(uploads.append, {
 	transactionId = "lease-upload",

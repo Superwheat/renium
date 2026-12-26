@@ -924,7 +924,7 @@ pub(super) fn remember_sent(
                 && let now = settled.get(path).unwrap_or(now)
                 && !same_structure_frame(&was, now)
             {
-                let versions = [&was[..], now].map(SettingsBytecode::decode_structure);
+                let versions = [&was[..], now].map(SettingsBytecode::held_structure);
                 let [was, now] = versions;
                 moved.insert(root.join(path), [was?, now?]);
             }

@@ -3,6 +3,8 @@
 //! a project syncs with has what its last save held beside the last sync, so
 //! that work lost with a crash or an unsaved close is known to be missing.
 
+use std::thread::JoinHandle;
+
 use super::*;
 use crate::project::storage;
 use crate::snapshot::export::is_store_path;
@@ -396,22 +398,35 @@ fn remove_others(document: &mut SettingsBytecode, ids: &HashSet<&str>) -> Result
 /// Studio's store with each value that means the same as the files write it,
 /// and without `all` with the instances alone that the files' one has too: the
 /// others are Studio's own, and the files never deleted them.
-fn studio_store(
+pub(super) fn studio_store(
     files: Option<&SnapshotEntry>,
-    studio: &[u8],
+    studio: Vec<u8>,
     all: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let files = settings_document(files)?;
-    let mut held = settings_document(Some(&SnapshotEntry::File(studio.to_vec())))?;
-    if !align_settings_ids_to_reference(&files, &mut held) {
+    let studio = SnapshotEntry::File(studio);
+    let unlike = super::unlike_rows::unlike_rows([None, files, Some(&studio)], None, None)?;
+    let (files, mut held, rows) = match unlike {
+        Some(([_, files, held], rows)) => (files, held, Some(rows)),
+        None => (
+            settings_document(files)?,
+            settings_document(Some(&studio))?,
+            None,
+        ),
+    };
+    if rows.is_none() && !align_settings_ids_to_reference(&files, &mut held) {
         return Ok(None);
     }
+    let own = rows.is_some().then(|| held.clone());
     if !all {
         let ids = files.instances.iter().map(|row| row.settings_id.as_str());
         remove_others(&mut held, &ids.collect())?;
     }
     align_equivalent_values(&files, &mut held);
-    Ok(Some(encode_settings_bytecode(&held)?))
+    let store = match rows {
+        Some(rows) => rows.studio.encoded(held, own.as_ref())?,
+        None => encode_settings_bytecode(&held)?,
+    };
+    Ok(Some(store))
 }
 
 fn state_of(context: &BoundContext, identity: &PairIdentity) -> Result<Option<PlaceState>> {
@@ -563,6 +578,9 @@ pub(super) fn follow_save(context: &BoundContext, key: &str, record: &PairRecord
     state.write(&open)
 }
 
+/// A store as `studio_store` gives it, worked out beside the sync.
+type WorkedOut = JoinHandle<Result<Option<Vec<u8>>>>;
+
 /// What Studio held as a sync began, which its place file is taken to hold
 /// once that sync is through.
 #[derive(Default)]
@@ -571,13 +589,13 @@ pub(super) struct Learned {
     file: u64,
     changed: Digests,
     /// The stores that the files do not have so.
-    stores: Vec<(PathBuf, Vec<u8>)>,
+    stores: Vec<(PathBuf, WorkedOut)>,
     compared: Vec<PathBuf>,
     assumed: Option<Assumed>,
 }
 
 impl Learned {
-    pub(super) fn keep(self, context: &BoundContext, bridge: &BridgeServer) -> Result<()> {
+    pub(super) fn keep(mut self, context: &BoundContext, bridge: &BridgeServer) -> Result<()> {
         let identity = PairIdentity::from_context(context, bridge)?;
         let state = state_of(context, &identity)?;
         let Some(state) = state.filter(|state| state.file.digest == self.file) else {
@@ -587,8 +605,11 @@ impl Learned {
             path: pull_state_path(Path::new(&context.root), &identity.pair_key()),
             ..Default::default()
         };
-        for (path, store) in &self.stores {
-            files.keep(path, store, None)?;
+        for (path, store) in self.stores {
+            if let Some(store) = store.join().expect("Learning a store panicked")? {
+                files.keep(&path, &store, None)?;
+                (self.changed).insert(path, Some(crate::system::files::sha256_hex(&store)));
+            }
         }
         state.learn(&files, self.changed, self.compared, || self.assumed)
     }
@@ -645,36 +666,34 @@ pub(super) fn learn_studio(
                 _ => None,
             };
             if now.as_ref() == was || was.is_none() && held.is_none() {
-                return Ok(None);
+                return None;
             }
             let same = compared.is_some_and(|(_, by)| {
                 ![&by.editor, &by.studio].iter().any(|by| by.contains(*path))
             });
-            let (Some(held), false) = (held, same || held == file) else {
-                return Ok(Some((
-                    (*path).clone(),
-                    now.filter(|_| held.is_some()),
-                    None,
-                )));
-            };
-            if !is_store_path(path) {
-                return Ok(Some(((*path).clone(), digest(held), None)));
-            }
-            let known = files.entries.get(*path);
-            let store = studio_store(known, held, compared.is_some())?;
-            Ok(store.map(|store| ((*path).clone(), digest(&store), Some(store))))
+            Some(match (held, same || held == file) {
+                (Some(held), false) if is_store_path(path) => ((*path).clone(), Err(held.clone())),
+                (Some(held), false) => ((*path).clone(), Ok(digest(held))),
+                _ => ((*path).clone(), Ok(now.filter(|_| held.is_some()))),
+            })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let mut learned = Learned {
         file: state.file.digest,
         compared: compared.map_or(Vec::new(), |(paths, _)| paths.to_vec()),
         ..Default::default()
     };
-    for (path, digest, store) in found.into_iter().flatten() {
-        (learned.stores).extend(store.map(|store| (path.clone(), store)));
-        learned.changed.insert(path, digest);
+    for (path, held) in found.into_iter().flatten() {
+        match held {
+            Ok(digest) => _ = learned.changed.insert(path, digest),
+            Err(held) => {
+                let (known, all) = (files.entries.get(&path).cloned(), compared.is_some());
+                let store = std::thread::spawn(move || studio_store(known.as_ref(), held, all));
+                learned.stores.push((path, store));
+            }
+        }
     }
-    if !learned.changed.is_empty() {
+    if !learned.changed.is_empty() || !learned.stores.is_empty() {
         let files = compared.map_or(Assumed::Some, |_| Assumed::All);
         learned.assumed = unless_saved(context, bridge, files);
     }
@@ -1208,7 +1227,7 @@ mod tests {
             })
         };
         let files = SnapshotEntry::File(store(&["Both", "New"])?);
-        let both = studio_store(Some(&files), &store(&["Own", "Both"])?, false)?;
+        let both = studio_store(Some(&files), store(&["Own", "Both"])?, false)?;
         assert_eq!(both, Some(store(&["Both"])?));
         Ok(())
     }
