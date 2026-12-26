@@ -1996,13 +1996,16 @@ pub(super) fn stage_replace_push_paths(
 }
 
 /// Lays out in the stage what a push sends of `project`, its scripts only in
-/// memory. The stage of a `composed` project is read as a whole and gets all.
+/// memory: `paths` and the files its plan names, where both sides can hold the
+/// same. One left out would be gone, and its script with it. The stage of a
+/// `composed` project is read as a whole and gets all.
 pub(super) fn stage_sent_paths(
     stage: &ExportProjectStage,
-    mut paths: HashSet<PathBuf>,
+    (mut paths, planned): (HashSet<PathBuf>, &[PathBuf]),
     project: &ProjectSnapshot,
     composed: bool,
 ) -> Result<Option<Arc<crate::editor::types::VirtualStageFiles>>> {
+    paths.extend(planned.iter().cloned());
     let holds = |path: &Path| !composed && super::merge::is_source_path(path);
     let held = hold_in_memory(&stage.project_root, &mut paths, holds, project);
     apply_snapshot_paths(&stage.project_root, &paths, project)?;
@@ -2358,7 +2361,7 @@ fn retry_full_push_without_bulk(
     } else {
         stage_sent_paths(
             input.stage,
-            input.mutation_paths.clone(),
+            (input.mutation_paths.clone(), &fallback_plan.changed_paths),
             input.project,
             false,
         )?
@@ -3004,7 +3007,8 @@ fn push_compared_project(
     } else {
         let mut staged_paths = mutation_paths.clone();
         staged_paths.extend(supporting_settings_scopes(context, &mutation_paths)?);
-        stage_sent_paths(&stage, staged_paths, &project, requires_stage)?
+        let sent = (staged_paths, &*plan.changed_paths);
+        stage_sent_paths(&stage, sent, &project, requires_stage)?
     };
     let (prepared_documents, mut prepared_verification) =
         split_prepared_settings_for_push(prepared_settings, &project)?;

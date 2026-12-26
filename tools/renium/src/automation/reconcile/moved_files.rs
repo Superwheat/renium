@@ -681,7 +681,8 @@ pub(crate) fn list_where_moved(
 /// `follow_moved_files` before a push of the files, with all their scripts in
 /// place where it sends a store. A push of chosen files follows where one of
 /// them moved, and sends the moved instances too, and the scripts that are
-/// gone from a chosen folder. A merged edit leaves the other scripts as they are.
+/// gone from a chosen folder, but no other edit of the stores those are in. A
+/// merged edit leaves the other scripts as they are.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -727,6 +728,7 @@ pub(crate) fn follow_before_push(
     let folders = (root, Path::new(&context.source));
     let followed = follow_moves(folders, &synced, Some(bridge), reach)?;
     let too = with_moved(context, &synced, followed, &some)?;
+    args.only_named |= !sends_store && !too.is_empty();
     args.changed_paths.extend(too);
     Ok(())
 }

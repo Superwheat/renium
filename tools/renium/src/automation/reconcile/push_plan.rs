@@ -704,13 +704,14 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
                 )?;
                 log_reconcile_timing("incremental settings delta", phase);
                 if plan.target_settings_ids.len() > targets_before {
-                    let texts = moved_script_texts(
+                    let (texts, unread) = moved_script_texts(
                         &path,
                         prepared,
                         (studio, merged),
                         (&plan, targets_before),
                     )?;
                     plan.changed_paths.extend(texts);
+                    plan.unread.extend(unread);
                     plan.changed_paths.push(path);
                 }
                 continue;
@@ -743,16 +744,17 @@ pub(crate) fn reconciliation_push_plan_for_paths_with_prepared_settings(
 /// moves or renames in the store at `path`, itself or with what they are in,
 /// and that hold another text than the script has in Studio, and the files that
 /// still stand where one of them was: where one goes or comes, Studio can hold
-/// another script with the same text, and the path alone does not tell.
+/// another script with the same text, and the path alone does not tell. Then
+/// those of all these files that neither side has.
 fn moved_script_texts(
     path: &Path,
     change: &PreparedEditorSettingsChange,
     (studio, merged): (&ProjectSnapshot, &ProjectSnapshot),
     (plan, from): (&ReconcilePushPlan, usize),
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let service = settings_service_name(path, &change.current, &change.previous)?;
     if plan.initial_native_services.contains(&service) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let moved = (plan.target_settings_ids[from..].iter())
         .filter_map(|target| Some(target.split_once('/')?.1))
@@ -770,7 +772,7 @@ fn moved_script_texts(
         .map(|script| script.settings_id.as_str())
         .collect::<HashSet<_>>();
     if scripts.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let paths = |store: &SettingsBytecode, holds: &ProjectSnapshot| {
         let rows = (store.instances.iter().enumerate())
@@ -794,7 +796,13 @@ fn moved_script_texts(
         let text = merged.entries.get(now)?;
         (!entries_equivalent(now, held, Some(text))).then(|| now.clone())
     });
-    Ok(differ.chain(stay).collect())
+    let is_unread = |path: &&PathBuf| {
+        ![studio, merged]
+            .iter()
+            .any(|side| side.entries.contains_key(*path))
+    };
+    let unread = now.values().chain(was.values()).filter(is_unread).cloned();
+    Ok((differ.chain(stay).collect(), unread.collect()))
 }
 
 pub(crate) fn append_recreated_reference_pushes(

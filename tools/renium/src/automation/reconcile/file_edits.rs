@@ -891,6 +891,7 @@ impl MergedEdits {
         let mut staged = changes.studio.clone();
         staged.extend(supporting_settings_scopes(context, &changes.studio)?);
         let composed = push_flow::requires_temporary_stage(root)?;
+        let staged = (staged, &*plan.changed_paths);
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
             mut generated,
