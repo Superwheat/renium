@@ -1857,15 +1857,15 @@ impl Stores<'_> {
         let mut ways = BTreeMap::<[String; 2], (usize, Step)>::new();
         let scripts = (moves.iter().map(|moving| place_key(&moving.to))).collect::<HashSet<_>>();
         for moving in std::mem::take(moves) {
+            if self.store(&moving.to[0])?.at(&moving.to).is_some() {
+                continue;
+            }
             let from = self.gone_to(&moving.at);
             let store = self.store(&from[0])?;
             let Some(row) = store.at(&from) else {
                 continue;
             };
             let id = store.id(row).to_string();
-            if self.store(&moving.to[0])?.at(&moving.to).is_some() {
-                continue;
-            }
             let step = match self.moved_folder(row, (&from, &moving.to), &scripts)? {
                 Some(folder) => folder,
                 None => Step {
