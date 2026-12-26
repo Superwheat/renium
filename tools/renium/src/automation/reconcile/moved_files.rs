@@ -1739,8 +1739,8 @@ impl Stores<'_> {
             let store = &self.read[name];
             let file = self.folders.store(name);
             for (row, folder) in rows {
-                let above = store.above(*row, 1);
-                if above.is_some_and(|above| rows.contains_key(&above)) {
+                let above = |row: &usize| store.above(*row, 1);
+                if std::iter::successors(above(row), above).any(|row| rows.contains_key(&row)) {
                     continue;
                 }
                 ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
@@ -2421,6 +2421,10 @@ mod tests {
                 ("Open", "Folder", 0),
                 ("E", "ModuleScript", 10),
                 ("Emptied", "Folder", 0),
+                ("Outer", "Folder", 0),
+                ("Middle", "ModuleScript", 13),
+                ("Inner", "Folder", 14),
+                ("Low", "ModuleScript", 15),
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
@@ -2440,6 +2444,8 @@ mod tests {
                 "Tagged/C",
                 "Open/E",
                 "Emptied/F",
+                "Outer/Middle/init",
+                "Outer/Middle/Inner/Low",
             ];
             let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
             let synced = SyncedFiles {
