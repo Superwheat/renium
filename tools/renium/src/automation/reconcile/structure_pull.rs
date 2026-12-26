@@ -147,7 +147,7 @@ impl<'t> StructurePull<'t> {
         };
         let mut touched = Vec::new();
         for entry in entries {
-            if let Some(name) = names_refused(entry) {
+            if let Some(name) = names_refused(entry, false) {
                 return Err(format!("{name} changed"));
             }
             match entry.kind.as_str() {
@@ -220,7 +220,7 @@ impl<'t> StructurePull<'t> {
     pub(crate) fn holds(&self, entry: &TouchedInstance) -> bool {
         entry.kind == "values"
             && entry.fields.is_some()
-            && names_refused(entry).is_none()
+            && names_refused(entry, false).is_none()
             && (self.camera.as_ref() == Some(&entry.path_segments)
                 || (self.roots.iter()).any(|root| {
                     root.entry.path_segments == entry.path_segments

@@ -535,6 +535,100 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
 }
 
 #[test]
+fn a_script_edited_in_studio_writes_its_file_alone() {
+    const CODE: [&str; 3] = ["Workspace", "Model", "Code"];
+    let scripted = |class: &str, values: Value| {
+        let place = edited(|place| {
+            (place.instances).push(row("code", "Code", class, Some(2), values));
+        });
+        decode_settings_bytecode(&encoded(&place)).unwrap()
+    };
+    let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
+    let files = |file: &str, text: &str, document: &SettingsBytecode| ProjectSnapshot {
+        entries: BTreeMap::from([
+            (store.clone(), SnapshotEntry::File(encoded(document))),
+            (file.into(), SnapshotEntry::File(text.into())),
+        ]),
+    };
+    let edit = || touched("code", &CODE, &["Source"]);
+    let written_by = |held: &ProjectSnapshot,
+                      document: &SettingsBytecode,
+                      (entry, roots): (TouchedInstance, usize),
+                      text: Option<&str>| {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(document), &[entry])?;
+        assert_eq!(plan.roots.len(), roots);
+        let captured = (plan.roots.iter())
+            .map(|root| captured_with(document, &root.debug_id, &schemas()))
+            .collect::<Vec<_>>();
+        let texts = vec![text.map(str::to_string)];
+        plan.files((held, &store), (&captured, texts), &UnlikeValues::new())
+            .map(|files| {
+                (files.into_iter())
+                    .map(|file| (file.path, String::from_utf8(file.now).unwrap()))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let written = |held: &ProjectSnapshot, document: &SettingsBytecode, text: Option<&str>| {
+        let written = written_by(held, document, (edit(), 0), text);
+        let mut entry = edit();
+        entry.fields.as_mut().unwrap().attributes = true;
+        assert_eq!(written_by(held, document, (entry, 1), text), written);
+        written
+    };
+    let client = json!({"RunContext": {"_type": "EnumItem", "enumType": "Enum.RunContext", "name": "Client"}});
+    for (class, values, file) in [
+        ("ModuleScript", json!({}), "src/Workspace/Model/Code.luau"),
+        (
+            "ModuleScript",
+            json!({}),
+            "src/Workspace/Model/Code/init.luau",
+        ),
+        ("Script", client, "src/Workspace/Model/Code.run-client.luau"),
+    ] {
+        let document = scripted(class, values);
+        let held = files(file, "return 1\r\n", &document);
+        let now = written(&held, &document, Some("return 2\n"));
+        assert_eq!(now, Ok(vec![(file.into(), "return 2\n".into())]));
+        assert_eq!(written(&held, &document, Some("return 1\n")), Ok(vec![]));
+        assert_eq!(
+            written(&held, &document, None),
+            Err("the text of a script did not read".into())
+        );
+    }
+    let module = scripted("ModuleScript", json!({}));
+    assert_eq!(
+        written(&files("src/Other.luau", "", &module), &module, Some("")),
+        Err("a script with another text has no file".into())
+    );
+    // Of two of one name the capture says which it is.
+    let mut twins = scripted("ModuleScript", json!({"UniqueId": unique_id("u3")}));
+    let twin = json!({"UniqueId": unique_id("u4")});
+    (twins.instances).push(row("twin", "Code", "ModuleScript", Some(2), twin));
+    let held = files("src/Workspace/Model/Code_2.luau", "", &twins);
+    let twin = || touched("twin", &CODE, &["Source"]);
+    let file = PathBuf::from("src/Workspace/Model/Code_2.luau");
+    assert_eq!(
+        written_by(&held, &twins, (twin(), 1), Some("return 2")),
+        Ok(vec![(file, "return 2".into())])
+    );
+
+    // What changed since the proof is in a text read after it.
+    let holds = |known: TouchedInstance, since: TouchedInstance| {
+        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&module), &[known]).unwrap();
+        plan.holds(&since) && plan.name_since(&[since]).is_ok()
+    };
+    let attribute = || {
+        let mut entry = touched("code", &CODE, &[]);
+        entry.fields.as_mut().unwrap().attributes = true;
+        entry
+    };
+    assert!(holds(edit(), edit()));
+    assert!(!holds(edit(), attribute()));
+    assert!(!holds(attribute(), edit()));
+    assert!(!holds(edit(), touched("code", &CODE, &[])));
+}
+
+#[test]
 fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
     let plan = StoreInstancePull::plan(
         "Workspace",
