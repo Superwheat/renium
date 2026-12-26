@@ -166,7 +166,12 @@ end
 function character.moveBody(offset)
 	local height = TOP - HIPS
 	local center = character.feet + Vector3.new(0, HIPS + 0.05 + height / 2, 0)
-	if offset.Magnitude > 0 and not sweep(center, Vector3.new(1.6, height, 1.6), offset) then
+	local hit = offset.Magnitude > 0 and sweep(center, Vector3.new(1.6, height, 1.6), offset)
+	if hit and hit.Instance.isLoose then
+		hit.Instance.CFrame += offset
+		hit = nil
+	end
+	if offset.Magnitude > 0 and not hit then
 		character.feet += offset
 		return true
 	end
@@ -631,6 +636,16 @@ part(Workspace, "Laser", Vector3.new(0, 2, -10), Vector3.new(60, 4, 1), kill)
 Workspace:FindFirstChild("Laser").CanCollide = false
 table.clear(Workspace:FindFirstChild("Laser").children)
 says(go({ { 0, 3, -20 } }), "touching Workspace.Laser", "a killer found by its touch alone")
+
+for name, height in { Figure = 5, Crate = 12 } do
+	scene()
+	part(Workspace, "Ground", Vector3.new(0, -0.5, 0), Vector3.new(400, 1, 400))
+	local loose = part(new("Model", Workspace, { Name = "Loose" }), name, Vector3.new(0, height / 2, -20), Vector3.new(4, height, 4))
+	loose.isLoose = true
+	local pushed = go({ if name == "Crate" then "Loose.Crate" else "Loose" })
+	arrives(pushed, 1, `{name} that slides along when it is pushed`)
+	assert(string.find(pushed.reached[1], "touched", 1, true) and loose.CFrame.Z > -32, `{pushed.reached[1]}, pushed to {loose.CFrame.Z}`)
+end
 
 scene()
 part(Workspace, "Shelf", Vector3.new(30, 19.5, 0), Vector3.new(20, 1, 20))

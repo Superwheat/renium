@@ -62,6 +62,7 @@
 - **A test that you paused in Studio.** `rbx l --server`, `rbx inp`, `rbx play -s --until`, and `rbx test` say at once that the test is paused and how to go on. Before, they said it was stopping or restarting, or gave up after 60 seconds.
 - **Muting before the first sound.** On Windows, `rbx audio mute` no longer reports a failure when Studio has not played anything yet.
 - **Graphics level for one test.** A level set with `rbx gfx set --play` stays after a picture or recording with `--size`.
+- **Walking to something loose.** `rbx go` to a figure or a crate that slides along when the character pushes it ends as soon as it is touched. Before, the character could push it across the map until the time ran out, or over its edge.
 - **Input on slow screens.** `rbx inp` no longer says a key was not observed when the game took it a slow frame later.
 - **Updates on Windows.** An update no longer fails with "Access is denied" when another program, such as a virus scanner, reads the new files at that moment. Renium kept the old version then, and an update that it did by itself was tried again only after six hours.
 - **Stopping a busy background process.** `rbx dm stop` gives it 5 seconds to answer, so it no longer fails on a loaded computer.

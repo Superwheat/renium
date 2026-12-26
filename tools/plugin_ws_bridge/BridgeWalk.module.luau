@@ -911,6 +911,7 @@ function BridgeWalk.create(context)
 			local function follow(route, found)
 				local index = 1
 				local anchor, anchoredAt = root.Position, os.clock()
+				local nearest, nearestAt = math.huge, os.clock()
 				while true do
 					local node = route[index]
 					local feet = feetNow()
@@ -949,6 +950,12 @@ function BridgeWalk.create(context)
 						anchor, anchoredAt = root.Position, os.clock()
 					elseif os.clock() - anchoredAt > 0.4 and not airborne() then
 						return node == nil and lastGap <= TOUCH_REACH, `blocked at {place(root.Position)}`, node
+					end
+					-- What slides along when it is pushed never stops the character.
+					if node or lastGap < nearest - 0.1 then
+						nearest, nearestAt = lastGap, os.clock()
+					elseif lastGap <= TOUCH_REACH and os.clock() - nearestAt > 0.4 and not airborne() then
+						return true
 					end
 					if node and not airborne() and (spotOf(node) - feet).Magnitude > 4 + body.speed / 30 then
 						table.insert(falls, `strayed from the way to {node.floor:GetFullName()} at {place(root.Position)}`)
