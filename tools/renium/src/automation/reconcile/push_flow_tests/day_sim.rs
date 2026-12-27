@@ -2803,6 +2803,43 @@ fn a_folder_that_took_the_place_of_a_script_stays_one_while_a_store_is_gone() ->
 }
 
 #[test]
+fn a_script_with_a_child_brought_back_is_written_where_its_store_was_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("level", "Level", "Folder", "tool"),
+            ("pointer", "Pointer", "ObjectValue", "root2"),
+        ],
+    )?;
+    day.save()?;
+    (day.studio.borrow_mut().nodes.get_mut("pointer").unwrap()).value = Some("level".into());
+    day.run("pl")?;
+    day.reopen()?;
+    day.studio.borrow_mut().nodes.remove("level");
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    fs::remove_dir_all(day.root.join("src/ReplicatedStorage"))?;
+    let _lease = day.bridge.activate_request_lease(Arc::new(
+        crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+    ))?;
+    day.arm();
+    let setup = day.start(writing_pair())?;
+    let mut configuration = writing_pair();
+    let sides = (setup.conflicts.iter())
+        .map(|found| (found.id.clone(), found.only.unwrap_or(ConflictSide::Editor)));
+    configuration.decisions = sides.collect();
+    day.arm();
+    let setup = day.start(configuration)?;
+    assert!(setup.error.is_none(), "{:?}", setup.error);
+    assert!(day.studio.borrow().nodes.contains_key("level"));
+    let file = Path::new("src/ReplicatedStorage/Tool/init.luau");
+    assert_eq!(day.scripts()?, [file]);
+    assert_eq!(fs::read_to_string(day.root.join(file))?, "return 'tool'\n");
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;

@@ -1046,11 +1046,13 @@ pub(crate) fn settle_script_paths(
             first.map(|at| paths[at].clone());
         // A script whose form did not change stays in the file both sides have,
         // but not one that held instances at the last sync or on both sides.
+        // Files that lost the store have it in Studio's form only.
+        let lost = sides.lost.contains(&settings_path);
         let [had, files_name, studio_names] = [&baseline_paths, &editor_paths, &studio_paths]
             .map(|paths| paths.values().map(PathBuf::as_path).collect::<HashSet<_>>());
         let merged_paths = paths_as_held(merged_paths, |path| {
             let on_both = [editor, studio].map(|side| side.entries.contains_key(path));
-            let named = files_name.contains(path) && studio_names.contains(path);
+            let named = (lost || files_name.contains(path)) && studio_names.contains(path);
             on_both == [true; 2] && !had.contains(path) && !named
         });
         let merged_store =
