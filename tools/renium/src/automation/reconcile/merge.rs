@@ -1090,6 +1090,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
+        let no_text = SnapshotEntry::File(Vec::new());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
@@ -1102,7 +1103,9 @@ pub(crate) fn settle_script_paths(
             let (editor_path, studio_path) = match (editor_path, studio_by_merged_id.get(id)) {
                 (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
                 (Some(path), None) => {
-                    one_sided.push((desired, editor.entries.get(path)));
+                    // Where its text went with the store, Studio gets it empty.
+                    let text = editor.entries.get(path).or(lost.then_some(&no_text));
+                    one_sided.push((desired, text));
                     continue;
                 }
                 (None, Some(path)) => {

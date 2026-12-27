@@ -2809,7 +2809,7 @@ fn a_script_with_a_child_brought_back_is_written_where_its_store_was_gone() -> R
         &fixture,
         &[
             ("tool", "Tool", "ModuleScript", "root"),
-            ("level", "Level", "Folder", "tool"),
+            ("level", "Level", "ModuleScript", "tool"),
             ("pointer", "Pointer", "ObjectValue", "root2"),
         ],
     )?;
@@ -2833,9 +2833,13 @@ fn a_script_with_a_child_brought_back_is_written_where_its_store_was_gone() -> R
     let setup = day.start(configuration)?;
     assert!(setup.error.is_none(), "{:?}", setup.error);
     assert!(day.studio.borrow().nodes.contains_key("level"));
-    let file = Path::new("src/ReplicatedStorage/Tool/init.luau");
-    assert_eq!(day.scripts()?, [file]);
-    assert_eq!(fs::read_to_string(day.root.join(file))?, "return 'tool'\n");
+    let files = ["Tool/Level.luau", "Tool/init.luau"];
+    let files = files.map(|file| Path::new("src/ReplicatedStorage").join(file));
+    assert_eq!(day.scripts()?, files);
+    assert_eq!(
+        fs::read_to_string(day.root.join(&files[1]))?,
+        "return 'tool'\n"
+    );
     Ok(())
 }
 
