@@ -30,7 +30,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 - Reported again: first do what the user did, with the same input.
 - A Play the user started: read in it, change nothing, leave it running.
 
-"No errors" proves nothing else, and errors come with every reply. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list, no closing question.
+"No errors" proves nothing else. After its answer every command that touches a Play tells what you have not heard yet: `[error]` lines of the server and all clients, also from your own chunks, and `[player]` lines when the character was hurt, fell or died. A test in which one of them came proves nothing until you know why. They go to stderr: in a shell never send it to `/dev/null` or through `head` and `grep`. After a fix repeat only what failed. When the check itself breaks, change the method. If a reply said that the place is not saved, end the work with `rbx save`: it saves in the background, so never ask the user to do it (Team Create needs no save). Then read the request again line by line and answer: first the answer or the change the user sees, then only a cause, a limit, what you could not check, or what the user must do. One sentence is enough for a small change. No test list, no closing question.
 
 ## Calling rbx
 
@@ -95,6 +95,7 @@ Without Live Sync, Studio's changes come with `rbx pl` and file changes go with 
 - The project is plain files: commit `src`, `instances`, `RENIUM/checks` and `renium.project.jsonc`. `rbx vci` once per clone makes `git diff` and `git merge` understand the stores. Who changed it and when: `rbx cmp HEAD Workspace.Map.Door --log`; `git revert` takes one old change back and keeps the later ones. CI needs only `rbx`: `rbx build`, `rbx ck src --types`, `rbx test --offline` (the `NAME.spec.luau` scripts, without Studio).
 - Another agent on the project: your own Git worktree and your own place in it (`rbx bep -o place.rbxl`, `rbx so place.rbxl`) before you write to Studio. Never stop or restart a Play you did not start.
 - Publishing, uploads and purchases need the user's authorization. Game settings, products, bans and live servers go through `rbx oc` (`rbx oc routes`), not place files.
+- Studio's plugins: `rbx sp` lists their buttons and panels, `rbx sp "Tag Editor"` presses one, `rbx sp "Tag Editor" click Search text Lava --shot` works in its panel: `RENIUM/plugins.md`.
 - A newer Renium: `rbx upd apply` when no Play is running, then reread the guides. A Renium failure: `RENIUM/bug-reports.md`.
 
 ## When a command is not above

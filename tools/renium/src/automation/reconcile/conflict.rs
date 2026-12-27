@@ -1174,9 +1174,9 @@ mod tests {
         let text = |base: &[u8], files: &str| {
             id_of(
                 Conflict::new(ConflictKind::Script, Path::new("src/A.luau"), "a".into()).texts(
-                    Some(&SnapshotEntry::File(base.to_vec())),
-                    Some(&SnapshotEntry::File(files.as_bytes().to_vec())),
-                    Some(&SnapshotEntry::File(b"c\n".to_vec())),
+                    Some(&SnapshotEntry::file(base.to_vec())),
+                    Some(&SnapshotEntry::file(files.as_bytes().to_vec())),
+                    Some(&SnapshotEntry::file(b"c\n")),
                 ),
             )
         };

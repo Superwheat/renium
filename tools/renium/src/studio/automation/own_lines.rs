@@ -33,7 +33,7 @@ fn told(place: &Captures, inline: &str) -> String {
 
 /// `text` with every such place as `line N`, or `FILE:N` for a chunk from a
 /// file; a line of a trace that only repeats the place of the error goes.
-fn own_lines(text: &str) -> String {
+pub(super) fn own_lines(text: &str) -> String {
     let mut lines = Vec::<String>::new();
     for line in text.lines() {
         let line = PLACE.replace_all(line, |place: &Captures| told(place, "line"));
@@ -102,6 +102,13 @@ pub(super) fn names_a_place(error: &str) -> bool {
         .split_once(": ")
         .and_then(|(place, _)| place.rsplit_once(':'))
         .is_some_and(|(_, line)| line.parse::<u32>().is_ok())
+}
+
+/// The file of the chunk a text first names, None inside for one without.
+pub(super) fn chunk_file(text: &str) -> Option<Option<String>> {
+    let place = PLACE.captures(text)?;
+    let file = place.get(1).or_else(|| place.get(2));
+    Some(file.map(|file| file.as_str().to_string()))
 }
 
 /// The first of the caller's lines a trace goes through.

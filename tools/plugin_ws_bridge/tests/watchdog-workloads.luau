@@ -431,6 +431,7 @@ do
 			Parent = {
 				BridgeValueCodec = codec,
 				BridgeWatchdog = load("BridgeWatchdog"),
+				BridgeNews = require("./bridge-news")(),
 				BridgeRun = require("./bridge-run")(codec, {
 					game = game,
 					Enum = { FinishRecordingOperation = { Cancel = "Cancel", Commit = "Commit" } },

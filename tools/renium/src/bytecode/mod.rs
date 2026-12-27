@@ -62,9 +62,8 @@ use crate::cli::{
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
 use crate::editor::paths::{
-    FileMove, ServiceScripts, StorePaths, build_editor_instance_paths,
-    build_editor_source_paths_by_index, build_editor_source_paths_by_index_with_children,
-    name_without_file_ending, script_file_names,
+    FileMove, ServiceScripts, StorePaths, StoreScripts, build_editor_instance_paths,
+    build_editor_source_paths_by_index, name_without_file_ending, script_file_names,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
@@ -100,6 +99,7 @@ use crate::system::files::{
     local_state_of, path_key, read_file_if_present, service_settings_path, set_path_readonly,
     validate_filesystem_instance_name, write_bytes_if_changed,
 };
+use crate::system::listing::{ListedOnce, Listing, list_again};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -342,8 +342,15 @@ fn canonical_stored_property_name(
 /// Script its RunContext, which names its source file. It holds the scripts
 /// that have files now, whatever tool made, renamed or removed those.
 pub(crate) fn read_store(path: &Path) -> Result<(SettingsBytecode, Option<RowReader>)> {
-    let (document, rows, _) = with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)?;
+    let (document, rows, _) = read_placed_store(path)?;
     Ok((document, rows))
+}
+
+/// A store as `read_store` reads it, with what its script files say.
+type PlacedStore = (SettingsBytecode, Option<RowReader>, StoreScripts);
+
+fn read_placed_store(path: &Path) -> Result<PlacedStore> {
+    with_scripts_of_files(path, SettingsBytecode::read_by_rows(path)?)
 }
 
 /// `read_store` of a store that a structural edit may follow on, with what
@@ -353,8 +360,8 @@ pub(crate) fn read_store_ahead(
     path: &Path,
 ) -> Result<(SettingsBytecode, Option<RetainedPropertyColumns>)> {
     let (document, stored) = with_script_contexts(read_for_structural_edit(path)?)?;
-    Ok(match ServiceScripts::merged(path, &document)? {
-        Some((document, _)) => (document, None),
+    Ok(match ServiceScripts::merged(path, &document)?.merged {
+        Some(document) => (document, None),
         None => (document, Some(stored)),
     })
 }
@@ -374,11 +381,12 @@ pub(crate) fn read_whole_store(path: &Path) -> Result<(SettingsBytecode, Option<
 fn with_scripts_of_files(
     path: &Path,
     read: (SettingsBytecode, Option<RowReader>),
-) -> Result<StoreWithFiles> {
+) -> Result<PlacedStore> {
     let (document, rows) = with_run_contexts(read)?;
-    Ok(match ServiceScripts::merged(path, &document)? {
-        Some((document, moves)) => (document, None, moves),
-        None => (document, rows, Vec::new()),
+    let mut scripts = ServiceScripts::merged(path, &document)?;
+    Ok(match scripts.merged.take() {
+        Some(document) => (document, None, scripts),
+        None => (document, rows, scripts),
     })
 }
 
@@ -409,15 +417,16 @@ pub(crate) fn read_store_with_files(path: &Path) -> Result<StoreWithFiles> {
         true => (SettingsBytecode::read_file(path)?, None),
         false => SettingsBytecode::read_by_rows(path)?,
     };
-    with_scripts_of_files(path, read)
+    let (document, rows, scripts) = with_scripts_of_files(path, read)?;
+    Ok((document, rows, scripts.moves))
 }
 
 /// The scripts and values of a store, decoded whole, as `read_store` gives
 /// them.
 fn read_decoded_store(path: &Path) -> Result<SettingsBytecode> {
     let document = SettingsBytecode::read_file(path)?;
-    let merged = ServiceScripts::merged(path, &document)?;
-    Ok(merged.map_or(document, |(document, _)| document))
+    let merged = ServiceScripts::merged(path, &document)?.merged;
+    Ok(merged.unwrap_or(document))
 }
 
 /// What the script files are to an edit of the store of their instances.
@@ -494,7 +503,8 @@ fn with_script_contexts(
 /// The document of `ServiceScripts::merged`, with its script files moved to
 /// where it places them.
 fn placed_scripts(path: &Path, document: &SettingsBytecode) -> Result<Option<SettingsBytecode>> {
-    let Some((merged, moves)) = ServiceScripts::merged(path, document)? else {
+    let StoreScripts { merged, moves, .. } = ServiceScripts::merged(path, document)?;
+    let Some(merged) = merged else {
         return Ok(None);
     };
     if !moves.is_empty() {
@@ -575,6 +585,20 @@ struct HighLevelBytecodeContext {
     canonical_settings_ids_by_index: Vec<Option<String>>,
     source_paths_by_index: Vec<Option<PathBuf>>,
     _projection: Option<config::ProjectionStage>,
+}
+
+/// Frees a store of a large place beside what follows the command.
+impl Drop for HighLevelBytecodeContext {
+    fn drop(&mut self) {
+        let store = (
+            std::mem::take(&mut self.document),
+            self.rows.take(),
+            std::mem::take(&mut self.paths),
+            std::mem::take(&mut self.canonical_settings_ids_by_index),
+            std::mem::take(&mut self.source_paths_by_index),
+        );
+        rayon::spawn(move || drop(store));
+    }
 }
 
 impl HighLevelBytecodeContext {
@@ -683,6 +707,7 @@ fn high_level_context(
     pulls: bool,
 ) -> Result<HighLevelBytecodeContext> {
     validate_filesystem_instance_name(service, "service")?;
+    let _listed = ListedOnce::begin();
     let (project_root, src_root) = configured_project_layout(project_root, src_root)?;
     let src_root = absolutize_under(&project_root, &src_root);
     let canonical_service_dir = src_root.join(service);
@@ -697,8 +722,8 @@ fn high_level_context(
         .as_ref()
         .map_or(canonical_service_dir, |stage| stage.root().join(service));
     let projected_settings = service_settings_path(&service_dir);
-    let (document, rows) = if projected_settings.exists() {
-        read_store(&projected_settings)
+    let (document, rows, scripts) = if projected_settings.exists() {
+        read_placed_store(&projected_settings)
             .with_context(|| format!("Failed to read {}", projected_settings.display()))?
     } else if let Some(loaded) = loaded.as_ref()
         && service_dir.is_dir()
@@ -709,7 +734,7 @@ fn high_level_context(
             &config::project_script_naming(&loaded.project),
             &[],
         )?;
-        (document, None)
+        (document, None, StoreScripts::default())
     } else if loaded.is_none() {
         return Err(config::no_project(Some(&project_root)));
     } else {
@@ -723,13 +748,13 @@ fn high_level_context(
         });
         ids.collect()
     });
-    let mut source_paths_by_index = build_editor_source_paths_by_index_with_children(
-        &document,
-        service,
-        &service_dir,
-        paths.children(&document),
-    );
+    let places = scripts.places;
+    let mut source_paths_by_index = places
+        .and_then(|places| places.of(service, &service_dir))
+        .unwrap_or_else(|| build_editor_source_paths_by_index(&document, service, &service_dir));
     if let (Some(loaded), Some(projection)) = (loaded.as_ref(), projection.as_ref()) {
+        let listing = Listing::of(&src_root);
+        let real_root = canonical_path(&src_root).unwrap_or_else(|_| src_root.clone());
         let resolve = |source: &mut Option<PathBuf>| -> Result<()> {
             let staged = source.take();
             let staged = staged
@@ -737,7 +762,10 @@ fn high_level_context(
                 .map(|path| path.strip_prefix(projection.root()));
             if let Some(Ok(relative)) = staged {
                 let path = config::staged_path_to_project_source(loaded, relative)?;
-                *source = Some(canonical_path(&path).unwrap_or(path));
+                *source = Some(match path.strip_prefix(&src_root) {
+                    Ok(below) if listing.has(&path) => real_root.join(below),
+                    _ => canonical_path(&path).unwrap_or(path),
+                });
             }
             Ok(())
         };
@@ -842,6 +870,7 @@ pub(crate) fn is_property(instance: &SettingsBytecodeInstance, name: &str) -> bo
 struct Stores<'a> {
     project: &'a ProjectSourceArgs,
     opened: BTreeMap<String, HighLevelBytecodeContext>,
+    _listed: ListedOnce,
 }
 
 impl<'a> Stores<'a> {
@@ -849,6 +878,7 @@ impl<'a> Stores<'a> {
         Self {
             project,
             opened: BTreeMap::new(),
+            _listed: ListedOnce::begin(),
         }
     }
 
@@ -5198,11 +5228,11 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
             .is_none_or(|(document, _, _)| target.find(document, &settings_file).is_err());
     let (document, service, source_paths) = if use_project {
         let service = project_service.context("Project service is missing")?;
-        let context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
+        let mut context = high_level_context(Path::new("."), Path::new("src"), service, true)?;
         (
-            context.document,
-            context.service,
-            Some(context.source_paths_by_index),
+            std::mem::take(&mut context.document),
+            std::mem::take(&mut context.service),
+            Some(std::mem::take(&mut context.source_paths_by_index)),
         )
     } else {
         let (document, service, _) =
@@ -6184,6 +6214,7 @@ fn pull_missing_service_store(settings_file: &Path) -> Result<()> {
             place.display()
         );
     }
+    list_again();
     Ok(())
 }
 

@@ -241,10 +241,7 @@ fn pull_restores_shared_stray_only_drift_without_overwriting_previous_replacemen
         .filter_map(|entry| fs::read_to_string(entry.path()).ok())
         .collect::<Vec<_>>();
     assert!(backups.contains(&"return 'studio stray'".to_string()));
-    assert!(
-        result.studio_overrides[&stray]
-            == Some(SnapshotEntry::File(b"return 'studio stray'".to_vec()))
-    );
+    assert!(result.studio_overrides[&stray] == Some(SnapshotEntry::file(b"return 'studio stray'")));
     let _ = fs::remove_dir_all(fixture.root);
 }
 

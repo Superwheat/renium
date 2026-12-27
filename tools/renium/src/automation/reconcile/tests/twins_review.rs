@@ -408,7 +408,7 @@ fn review_snapshot(document: &SettingsBytecode) -> ProjectSnapshot {
     ProjectSnapshot {
         entries: [(
             PathBuf::from("src/Workspace/__roblox_sync_settings.renium"),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),

@@ -7,7 +7,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <string>
 #include <thread>
 
@@ -35,11 +34,9 @@ static bool (*allows)(const Panel*, int) = nullptr;
 static bool onAllows(const Panel* panel, int kind)
 {
     constexpr std::uint32_t kLastOwn = 1;
-    const bool runs = allows(panel, kind);
-    if (static_cast<std::uint32_t>(panel->kind) > kLastOwn)
-        return runs;
     const Name& file = panel->file;
-    return mayRun({file.capacity > 15 ? *reinterpret_cast<const char* const*>(file.text) : file.text, file.size}, runs);
+    const std::string_view name{file.capacity > 15 ? *reinterpret_cast<const char* const*>(file.text) : file.text, file.size};
+    return mayRun(name, static_cast<std::uint32_t>(panel->kind) <= kLastOwn, allows(panel, kind));
 }
 
 static const IMAGE_NT_HEADERS* headerOf(const BYTE* image)
@@ -150,25 +147,29 @@ static bool install()
 
 struct Look
 {
-    POINT pointer;
-    bool inFront;
+    POINT pointer{};
+    int times = 0;
 };
 
-// Somebody uses this window: it keeps the focus or the pointer moves over it.
-static bool isUsed(std::optional<Look>& last)
+// Somebody uses this window: it has the focus or the pointer moves over it, and
+// not only in passing.
+static bool isUsed(Look& last)
 {
     constexpr DWORD kNow = 1000;
+    constexpr int kStays = 3;
     LASTINPUTINFO input{sizeof(input)};
-    Look now{{}, ::holdsForeground()};
-    GetCursorPos(&now.pointer);
-    const auto before = std::exchange(last, now);
-    if (!before || !GetLastInputInfo(&input) || GetTickCount() - input.dwTime > kNow)
-        return false;
-    if (before->inFront && now.inFront)
-        return true;
-    DWORD process = 0;
-    GetWindowThreadProcessId(WindowFromPoint(now.pointer), &process);
-    return process == GetCurrentProcessId() && (now.pointer.x != before->pointer.x || now.pointer.y != before->pointer.y);
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    const POINT before = std::exchange(last.pointer, pointer);
+    bool uses = GetLastInputInfo(&input) && GetTickCount() - input.dwTime < kNow;
+    if (uses && !::holdsForeground())
+    {
+        DWORD process = 0;
+        GetWindowThreadProcessId(WindowFromPoint(pointer), &process);
+        uses = process == GetCurrentProcessId() && (pointer.x != before.x || pointer.y != before.y);
+    }
+    last.times = uses ? last.times + 1 : 0;
+    return last.times >= kStays;
 }
 
 static bool isOnThisStack(const void* place)
@@ -202,7 +203,7 @@ static void watch()
         return;
     std::thread([] {
         const HANDLE missing = CreateEventA(nullptr, TRUE, FALSE, "Local\\renium-panels-missing");
-        std::optional<Look> last;
+        Look last;
         do
             Sleep(250);
         while (!complete(isUsed(last) || (lacksTools() && hasTools()), Name{}));

@@ -10,6 +10,7 @@ local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
+local FALL_SPEED = -20
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,
@@ -27,6 +28,10 @@ local function short(value): string
 	end
 	local text = tostring(value)
 	return if #text > MAX_TEXT then string.sub(text, 1, MAX_TEXT) .. "..." else text
+end
+
+local function at(position): string
+	return `{short(position.X)},{short(position.Y)},{short(position.Z)}`
 end
 
 local function listed(label, entries): string?
@@ -75,6 +80,8 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	local spawns = true
 	local died = nil
 	local cover, lookedAt = nil, -LOOK_SECONDS
+	local rootPart = nil
+	local function tell(_what: string, _message: string) end
 
 	-- When this client got what a player waits for.
 	local joined = { attached = now(), loadedBefore = game:IsLoaded() or nil, mostAssets = 0 }
@@ -131,9 +138,22 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				arrived(name)
 			elseif child:IsA("ForceField") then
 				shieldedAt = os.clock()
+			elseif child.Name == "HumanoidRootPart" then
+				rootPart = child
 			elseif child:IsA("Humanoid") then
+				local health = child.Health
+				child.HealthChanged:Connect(function(left)
+					if left < health and left > 0 then
+						tell("hurt", `was hurt: health {short(left)}/{short(child.MaxHealth)}`)
+					end
+					health = left
+				end)
 				child.Died:Connect(function()
 					died = { name = player.Name, at = os.clock() }
+					local height = if rootPart then rootPart.Position.Y else math.huge
+					tell("died", if height < workspace.FallenPartsDestroyHeight + 10
+						then "fell out of the map and died"
+						else `died{if rootPart then ` at {at(rootPart.Position)}` else ""}`)
 				end)
 			end
 		end)
@@ -180,6 +200,34 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	end
 
 	local api = {}
+
+	-- Tells what befalls the player while no command looks at him.
+	function api.tellTo(news)
+		function tell(what, message)
+			news.add("player", { key = what, message = `{player.Name} {message}` })
+		end
+		local fell = false
+		news.beforeAnswers(function()
+			local character = present()
+			local falls = false
+			if
+				rootPart
+				and character
+				and rootPart.Parent == character
+				and not rootPart.Anchored
+				and rootPart.AssemblyLinearVelocity.Y < FALL_SPEED
+			then
+				local cast = RaycastParams.new()
+				cast.FilterDescendantsInstances = { character }
+				cast.RespectCanCollide = true
+				falls = workspace:Raycast(rootPart.Position, Vector3.yAxis * -5000, cast) == nil
+			end
+			if falls and not fell then
+				tell("falls", `falls at {at(rootPart.Position)}, and nothing is below`)
+			end
+			fell = falls
+		end)
+	end
 
 	-- `act` for as long as the player is in the game.
 	function api.whileHere(act)
@@ -275,7 +323,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 			local floor = if hit then hit.Instance else nil
 			local state = unready(character)
 				or (if floor then `stands on {floor:GetFullName()}` else "is")
-			parts[1] = `{state} at {short(position.X)},{short(position.Y)},{short(position.Z)}`
+			parts[1] = `{state} at {at(position)}`
 			if humanoid and humanoid.Health < humanoid.MaxHealth then
 				table.insert(parts, `health {short(humanoid.Health)}/{short(humanoid.MaxHealth)}`)
 			end

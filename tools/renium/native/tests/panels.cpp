@@ -59,10 +59,10 @@ static void* studioBatches(void* self, void* files, void*, void*, void*, void*, 
     if (loader.ended)
         check(false, "a loader that ended loads");
     for (const char* file : *static_cast<const Files*>(files))
-        if (mayRun(file, true))
+        if (mayRun(file, *file != 'u', true))
             loader.loaded += file[0];
     for (const char* file : {"StartPage.rbxm", "Settings.rbxm"})
-        check(!mayRun(file, false), "a panel loads that Studio leaves out itself");
+        check(!mayRun(file, true, false), "a panel loads that Studio leaves out itself");
     if (meanwhile)
         std::exchange(meanwhile, nullptr)();
     return self;
@@ -139,15 +139,16 @@ int main()
 
     held = true;
     StudioLoader window{{"Dialog.rbxm", "StartPage_25298.rbxm"}}, game;
+    game.files.insert(game.files.end(), {"user_Own.rbxm"});
     onLoad(&window);
     begin(game);
     adds(window, {"Modes.rbxm", "Footer.rbxm"});
     work(game);
-    check(window.loaded == "DM" && game.loaded == "DN" && watches == 3, "a test has the panels for people");
+    check(window.loaded == "DM" && game.loaded == "DNu" && watches == 3, "a test has the panels for people");
     check(!done(false) && game.tasks.empty(), "panels load though nobody came");
     check(!done(true) && !done(true) && game.tasks.size() == 1, "panels are not asked for once");
     work(game);
-    check(window.loaded == "DMSF" && game.loaded == "DNRE" && done(true), "the missing panels do not come alone");
+    check(window.loaded == "DMSF" && game.loaded == "DNuRE" && done(true), "the missing panels do not come alone");
     adds(window, {"Ribbon.rbxm"});
     check(window.loaded == "DMSFR" && done(false), "a panel is missing though somebody is there");
     onEnd(&game);
@@ -195,9 +196,9 @@ int main()
 
     // Studio asks about panels for something else meanwhile.
     StudioLoader aside;
-    meanwhile = [] { std::thread([] { check(mayRun("Ribbon.rbxm", true), "another load lacks a panel"); }).join(); };
+    meanwhile = [] { std::thread([] { check(mayRun("Ribbon.rbxm", true, true), "another load lacks a panel"); }).join(); };
     onLoad(&aside);
-    check(mayRun("Ribbon.rbxm", true) && aside.loaded == "DN", "a load leaves something behind");
+    check(mayRun("Ribbon.rbxm", true, true) && aside.loaded == "DN", "a load leaves something behind");
 
 #ifdef _WIN32
     // Studio goes on with a load in another thread.
@@ -210,14 +211,14 @@ int main()
     }, nullptr);
     meanwhile = [] {
         SwitchToFiber(back);
-        check(!mayRun("Ribbon.rbxm", true), "a load does not go on in another thread");
+        check(!mayRun("Ribbon.rbxm", true, true), "a load does not go on in another thread");
     };
     SwitchToFiber(fiber);
-    check(mayRun("Ribbon.rbxm", true), "a thread keeps the load that left it");
+    check(mayRun("Ribbon.rbxm", true, true), "a thread keeps the load that left it");
     std::thread([&] {
         back = ConvertThreadToFiber(nullptr);
         SwitchToFiber(fiber);
-        check(mayRun("Ribbon.rbxm", true), "a load that ended is not over");
+        check(mayRun("Ribbon.rbxm", true, true), "a load that ended is not over");
     }).join();
     DeleteFiber(fiber);
 #endif

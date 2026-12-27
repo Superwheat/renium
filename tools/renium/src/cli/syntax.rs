@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -16,6 +15,7 @@ use crate::automation::luau_types::Analysis;
 use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
+use crate::system::listing::Listing;
 use crate::system::tools::child_command;
 
 #[derive(Args)]
@@ -143,15 +143,18 @@ pub(crate) fn is_luau_source(path: &Path) -> bool {
         })
 }
 
+/// Whether a file or folder of this name below a folder of scripts is not one
+/// that Wally or npm put there, nor a hidden one.
+fn is_of_the_project(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    !name.starts_with('.') && !["_Index", "node_modules"].contains(&&*name)
+}
+
 /// The Luau files below a folder, but what Wally and npm put there.
 fn scripts_below(folder: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     walkdir::WalkDir::new(folder)
         .into_iter()
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            let of_others = ["_Index", "node_modules"].contains(&&*name);
-            entry.depth() == 0 || !name.starts_with('.') && !of_others
-        })
+        .filter_entry(|entry| entry.depth() == 0 || is_of_the_project(entry.file_name()))
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file() && is_luau_source(entry.path()))
         .map(walkdir::DirEntry::into_path)
@@ -190,11 +193,11 @@ fn changed_luau_files_or_every(
     let left = AtomicBool::new(false);
     std::thread::scope(|threads| {
         let every = threads.spawn(|| {
-            let files = project_luau_files(project, &scope)?;
-            let files = files.take_while(|_| !left.load(Ordering::Relaxed));
-            let mut every = files.par_bridge().map(Checked::read).collect::<Vec<_>>();
-            every.sort_unstable_by(|one, other| one.file.cmp(&other.file));
-            Ok(every)
+            let mut files = project_luau_files(project, &scope)?;
+            files.sort_unstable();
+            files.dedup();
+            let check = |file| (!left.load(Ordering::Relaxed)).then(|| Checked::read(file));
+            Ok(files.into_par_iter().filter_map(check).collect())
         });
         let changed = changed_luau_files(&scope);
         let needed = matches!(&changed, Ok(files) if files.as_ref().is_none_or(Vec::is_empty));
@@ -238,10 +241,7 @@ fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
 /// Without git nothing says which files changed, so the whole project is
 /// checked: every Luau file under its source folder, the paths its tree
 /// names and its mounts.
-fn project_luau_files(
-    project: Option<&Path>,
-    scope: &Path,
-) -> Result<impl Iterator<Item = PathBuf> + Send + use<>> {
+fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
     use crate::project::config;
     let Some(loaded) = config::try_load_project(project, None)? else {
         bail!(
@@ -249,29 +249,30 @@ fn project_luau_files(
             scope.display()
         );
     };
-    let mut roots = vec![loaded.root.join(&loaded.project.source_root)];
-    roots.extend(
-        config::project_tree_nodes(&loaded.project.tree)
-            .into_iter()
-            .filter_map(|(_, node)| node.path.map(|path| loaded.root.join(path))),
-    );
-    roots.extend(
-        loaded
-            .project
-            .mounts
-            .iter()
-            .map(|mount| loaded.root.join(&mount.source)),
-    );
-    let (files, folders) = (roots.into_iter()).partition::<Vec<_>, _>(|root| root.is_file());
-    let files = files.into_iter().filter(|file| is_luau_source(file));
-    let mut seen = HashSet::new();
-    Ok(files
-        .chain(
-            folders
-                .into_iter()
-                .flat_map(|folder| scripts_below(&folder)),
-        )
-        .filter(move |file| seen.insert(file.clone())))
+    let source_root = loaded.root.join(&loaded.project.source_root);
+    let ours = |file: &&PathBuf| {
+        let below = file.strip_prefix(&source_root).unwrap_or(file);
+        is_luau_source(file) && below.iter().all(is_of_the_project)
+    };
+    let mut files = match source_root.is_dir() {
+        true => {
+            let listing = Listing::of(&source_root);
+            let listed = listing.under(&source_root).iter();
+            listed.filter(ours).cloned().collect()
+        }
+        false => Vec::new(),
+    };
+    let nodes = config::project_tree_nodes(&loaded.project.tree);
+    let nodes = nodes.into_iter().filter_map(|(_, node)| node.path);
+    let mounts = (loaded.project.mounts.iter()).map(|mount| mount.source.clone());
+    for root in nodes.chain(mounts).map(|source| loaded.root.join(source)) {
+        match root.is_file() {
+            true if is_luau_source(&root) => files.push(root),
+            true => {}
+            false => files.extend(scripts_below(&root)),
+        }
+    }
+    Ok(files)
 }
 
 fn changed_luau_paths(listing: &[u8], top: &Path) -> Vec<PathBuf> {

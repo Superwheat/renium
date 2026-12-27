@@ -339,7 +339,7 @@ local function dataModel(role)
 				end,
 				time = os.time,
 			},
-			script = { Parent = { BridgeValueCodec = codec, BridgeRun = { encode = function(value) return value end } } },
+			script = { Parent = { BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = { encode = function(value) return value end } } },
 			task = taskLibrary,
 			require = function(module) return module end,
 		},

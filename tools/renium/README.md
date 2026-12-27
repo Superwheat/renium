@@ -377,7 +377,7 @@ Agents and humans share the same topic guides, starting from the [agent guide](r
 | Studio lifecycle (`so`, `ro`, `sx`), place management, Studio audio (`audio`) | [advanced.md](renium-guides/advanced.md) |
 | Save/persistence state and publishing (`publish`, `--as`, `--open-cloud`) | [publishing.md](renium-guides/publishing.md) |
 | Place-file validation, Open Cloud API limits, server-side Luau checks | [publishing-validation.md](renium-guides/publishing-validation.md) |
-| Using and authoring native CLI plugins | [plugins.md](renium-guides/plugins.md) |
+| Using Studio's plugins (`sp`), using and authoring native CLI plugins | [plugins.md](renium-guides/plugins.md) |
 | Native helper probes (`native-probe`), fallbacks, Studio update compatibility | [native-compatibility.md](renium-guides/native-compatibility.md) |
 | Writing, reviewing, and uploading Renium bug reports | [bug-reports.md](renium-guides/bug-reports.md) |
 

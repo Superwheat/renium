@@ -584,6 +584,14 @@ pub(super) fn platform_trigger_studio_action(
     properties::studio_action::NativeMacStudioAction::trigger_action(pid, action)
 }
 
+pub(super) fn platform_studio_plugins(
+    pid: u32,
+    _studio_title: &str,
+    request: &str,
+) -> Result<String> {
+    properties::studio_action::studio_plugins(pid, request)
+}
+
 /// Roblox Studio's build number (742 for 0.742.x) from the running bundle.
 pub(crate) fn studio_build_number(pid: u32) -> Result<u32> {
     file_build_number(&process_executable_path(pid)?)

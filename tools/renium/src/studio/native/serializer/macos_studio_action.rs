@@ -126,6 +126,12 @@ impl NativeMacStudioAction {
     }
 }
 
+pub(in super::super) fn studio_plugins(pid: u32, request: &str) -> Result<String> {
+    let memory = Memory::for_process(pid, Duration::from_secs(10))?;
+    let answer = memory.request(16, request.as_bytes(), "")?;
+    String::from_utf8(answer).context("Studio's plugins were listed in another form")
+}
+
 /// Whether Studio's window was at work for as long as a request waits for it.
 fn ui_was_busy(error: &anyhow::Error) -> bool {
     error.is::<macos_deadline::DeadlineExceeded>()

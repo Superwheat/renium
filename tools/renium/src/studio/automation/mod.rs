@@ -50,9 +50,11 @@ mod movers;
 pub(crate) mod network;
 mod own_lines;
 mod play_names;
+pub(crate) mod play_news;
+pub(crate) mod plugins;
 pub(crate) mod property_access;
 mod pushed;
-mod recording;
+pub(crate) mod recording;
 #[cfg(target_os = "macos")]
 mod recording_apple;
 mod recording_audio;
@@ -75,7 +77,7 @@ mod wait_parts;
 mod watched_value;
 
 pub(crate) use console::{
-    attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
+    console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
 pub(crate) use movers::attach_script_notes;
@@ -656,6 +658,7 @@ fn send_luau(
     limit: f64,
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
+    request["by"] = json!(crate::daemon::request_caller().unwrap_or_default().agent);
     let mut lift = None;
     let timed = written.is_some_and(frames::times_frames);
     if timed {
@@ -765,6 +768,7 @@ fn user_luau_request(
         request["lifetimeSeconds"] = json!(runner.lifetime.max(1.0));
     } else if runner.keep_alive && target != BridgeTarget::Edit {
         request["keepAliveSeconds"] = json!(LUAU_KEEP_ALIVE_SECONDS);
+        request["goesOn"] = json!(frames::goes_on(code));
     }
     Ok(request)
 }
@@ -1502,6 +1506,8 @@ fn probe(args: &StartStopPlayArgs) -> Result<Value> {
 }
 
 pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()> {
+    // The answer reports the errors itself, once all its requests are through.
+    let _unheard = crate::daemon::hears(false);
     let starts = !args.stop && !args.leave && args.add_players.is_none() && !args.kill_orphans;
     let place = start_memory::place_root().filter(|_| starts);
     let last = place
@@ -1603,7 +1609,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         if args.join {
             monitor::record_join(&args.bridge).context("--join")?;
         }
-        let answer = daemon_control_request(operation, None, parameters, false);
+        let answer = match args.stop {
+            true => stop_play(parameters),
+            false => daemon_control_request(operation, None, parameters, false),
+        };
         if args.join
             && answer
                 .as_ref()
@@ -1618,7 +1627,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         // Live Sync settle makes the restarted one run the edited ones.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
-        let answer = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
+        let answer = stop_play(stop_parameters.clone())?;
         let stopped = answer["ok"] == true && answer["action"] == "stop";
         if args.plain {
             parameters["saves"] = json!(args.saves.unwrap_or(SavesMode::Real));
@@ -1764,6 +1773,7 @@ fn read_consoles(args: &StartStopPlayArgs, has_client: bool, result: &mut Value)
     let Some(limit) = args.console else {
         return;
     };
+    let _heard = crate::daemon::hears(true);
     result["console"] = play_console_entries("server", limit, args);
     if has_client {
         result["clientConsole"] = play_console_entries("client", limit, args);
@@ -1829,7 +1839,7 @@ fn rejoin(
     let mut stop = stop_parameters.clone();
     stop["restart"] = json!(true);
     stop["ownedLaunch"] = result["launchNonce"].clone();
-    let stopped = daemon_control_request(op::PLAY_STOP, None, stop, false)?;
+    let stopped = stop_play(stop)?;
     let start = json!({
         "restart": true,
         "blockHttp": args.block_http,
@@ -1916,17 +1926,17 @@ fn check_play_start(
     read_consoles(&args, has_client, &mut result);
     let describes =
         has_client && !args.stop && !args.no_ready && (unmet.is_some() || !args.stop_after);
-    let ends_later = args.rejoin.is_some() || args.stop_after || args.stop_on_failure;
+    let ends_here = args.rejoin.is_some() || args.stop_after || args.stop_on_failure;
+    let reports = result["alreadyRunning"] != true && args.console.is_none() && !ends_here;
     let started = result.clone();
     // Each question takes a frame of the game, so both go out together.
     let (ended, errors) = thread::scope(|scope| {
-        let errors = (describes && !ends_later && reports_errors(&args, &started))
+        let errors = (describes && reports)
             .then(|| scope.spawn(for_request(|| collect_play_console_errors(&args, &started))));
         let ended = describes.then(|| describe_players(&mut result, &args));
         let errors = errors.map(|errors| errors.join().expect("a question does not panic"));
         (ended.flatten(), errors)
     });
-    let errors = errors.filter(|_| ended.is_none());
     if let Some(ended) = ended {
         if result["alreadyRunning"] == true {
             return start_stop_play_command(args);
@@ -2162,8 +2172,8 @@ fn capture_play_shot(
     )
 }
 
-/// The console errors of a session, or of one that ran before the call only
-/// those no reply has had yet, with how many came earlier under `earlierErrors`.
+/// The console errors of a session that the caller has not heard of yet, with
+/// the most frequent of the others under `earlierErrors`.
 /// They also tell which scripts wait for a child that can never come, or in a
 /// start that failed for any that is missing.
 fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
@@ -2176,22 +2186,18 @@ fn errors_to_report(
     result: &mut Value,
     mut errors: Value,
 ) -> Option<Value> {
-    let take = |side: &mut Value| {
-        let earlier = side.as_object_mut()?.remove("earlierErrors")?;
-        earlier.as_u64()
-    };
-    let sides = errors.as_object_mut().into_iter();
-    let earlier = sides
-        .flat_map(|sides| sides.values_mut())
-        .map(|side| match side {
-            Value::Array(clients) => clients.iter_mut().filter_map(take).sum(),
-            side => take(side).unwrap_or_default(),
-        })
-        .sum::<u64>();
-    if earlier > 0 {
-        result["earlierErrors"] = json!(earlier);
+    let earlier = errors
+        .as_object_mut()
+        .and_then(|errors| errors.remove("earlier"));
+    if let Some(earlier) = earlier {
+        result["earlierErrors"] = earlier;
     }
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
+}
+
+fn stop_play(parameters: Value) -> Result<Value> {
+    let _heard = crate::daemon::hears(true);
+    daemon_control_request(op::PLAY_STOP, None, parameters, false)
 }
 
 /// Puts how the session of `stop` closed into the `result` of what stopped it.
@@ -2222,7 +2228,7 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
         }
         result["consoleErrors"] = errors;
     }
-    result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
+    result["stopped"] = match stop_play(stop_parameters) {
         Ok(stop) => {
             for field in ["deviceError", "saves"] {
                 if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
@@ -2252,6 +2258,7 @@ fn console_errors_has_entries(errors: &Value) -> bool {
 }
 
 fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Value {
+    let _heard = crate::daemon::hears(true);
     let waits = match result["ok"] == false {
         true => console::STALLS,
         false => console::STUCK,
@@ -2267,8 +2274,7 @@ fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Valu
             "client": false,
             "server": false,
             "all": true,
-            "markStep": true,
-            "sinceStep": args.stop || result["alreadyRunning"] == true,
+            "untold": true,
             "level": ["error", waits],
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
@@ -2391,7 +2397,6 @@ fn play_console_entries(side: &str, limit: u64, args: &StartStopPlayArgs) -> Val
         None,
         json!({
             "limit": limit,
-            "markStep": args.console == Some(limit),
             "sinceSeq": 0,
             "fromOldest": false,
             "clear": false,
@@ -2482,13 +2487,6 @@ fn await_console_text(
     })
 }
 
-fn reports_errors(args: &StartStopPlayArgs, result: &Value) -> bool {
-    !args.stop
-        && result["stopped"] != true
-        && result.get("console").is_none()
-        && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
-}
-
 /// Prints a Play result with its console `errors`, which it asks for unless they
 /// are known. Text mode keeps the decision fields on one JSON line and prints
 /// the consoles the result carries as text after it.
@@ -2497,7 +2495,10 @@ fn print_play_result(
     args: &StartStopPlayArgs,
     errors: Option<Value>,
 ) -> Result<()> {
-    if reports_errors(args, &result)
+    if !args.stop
+        && result["stopped"] != true
+        && result.get("console").is_none()
+        && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
         && let errors = errors.unwrap_or_else(|| collect_play_console_errors(args, &result))
         && let Some(errors) = errors_to_report(args, &mut result, errors)
     {
@@ -8672,7 +8673,9 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let launch = launch_nonce.unwrap_or_default();
+    play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
         result["waitedFor"] = json!(format!(
             "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",

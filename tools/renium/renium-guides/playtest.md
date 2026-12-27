@@ -62,7 +62,7 @@ rbx play -x
 - Play keeps the scripts it started with. `ps` and Live Sync bring edits into the Edit place meanwhile, so nothing has to be stopped for them; `play -r` starts the new code again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
-- A reply holds only the errors no earlier reply has had. `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
+- A reply holds the errors you have not been told yet, and `earlierErrors` names the most frequent of the others with how often they came. `rbx co --all --level error` lists all of them while Play runs.
 
 ## Several players, late joins and leaving
 
@@ -133,6 +133,7 @@ rbx do buy item=Cat price=80                 # with other values
 - Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it and run `rbx do shop --accept`.
 - Edits, pushes, source reads and Luau that builds something in Edit are left out of a check, and the reply names them. `do` pushes nothing itself.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
+- An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
 - Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.
 - It starts Play when the check needs it, leaves a session that was open running, and restarts one that is older than the place. It does not touch a Play someone started in Studio. Steps with `--saves copy` get a new copy of the real data on every run.
 

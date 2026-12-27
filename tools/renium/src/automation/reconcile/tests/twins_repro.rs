@@ -126,7 +126,7 @@ fn first_pairing_twins_unequal_groups_preserve_additions_and_references() {
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: [(
             PathBuf::from("instances/Workspace.renium"),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),

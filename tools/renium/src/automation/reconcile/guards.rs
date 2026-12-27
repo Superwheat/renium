@@ -163,6 +163,19 @@ impl<'a> StudioTrackingGuardRelease<'a> {
         }
     }
 
+    /// What asks Studio to end the lease beside what `request` asks of it.
+    pub(crate) fn request(&self, mut request: Value) -> Value {
+        if request.get("services").is_none() {
+            request["services"] = json!(sync_services());
+        }
+        request["start"] = json!(false);
+        request["includeGenerations"] = json!(true);
+        request["releaseTrackingGuardId"] = json!(self.guard_id);
+        request["continuesPushProof"] = json!(self.continues);
+        request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
+        request
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         let Some(guard_id) = self.guard_id.as_ref() else {
             return Ok(());
@@ -209,17 +222,10 @@ pub(crate) fn release_tracking_lease(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
     release: &mut StudioTrackingGuardRelease<'_>,
-    mut request: Value,
+    request: Value,
 ) -> Result<()> {
-    if request.get("services").is_none() {
-        request["services"] = json!(sync_services());
-    }
-    request["start"] = json!(false);
-    request["includeGenerations"] = json!(true);
-    request["releaseTrackingGuardId"] = json!(release.guard_id);
+    let mut request = release.request(request);
     request["retainPushProof"] = json!(release.proof);
-    request["continuesPushProof"] = json!(release.continues);
-    request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
     let result = studio_change_state(bridge, &guard.runtime_id, request)?;
     apply_release_tracking_result(guard, release, &result);
     Ok(())
@@ -243,17 +249,24 @@ pub(crate) fn studio_change_state(
         Some(Duration::from_secs(10)),
     )?;
     ensure_plugin_api_ok(&state)?;
-    if let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) {
-        let started = Instant::now();
-        if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
-            log_global(
-                5,
-                format_args!("[renium] Terrain observation unavailable: {error:#}"),
-            );
-        }
-        log_reconcile_timing("terrain observation", started);
-    }
+    observe_offered_terrain(bridge, runtime_id, &state);
     Ok(state)
+}
+
+/// Attaches the native observer to the relay that Studio's answer `state`
+/// offers, if it does.
+pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
+    let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) else {
+        return;
+    };
+    let started = Instant::now();
+    if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
+        log_global(
+            5,
+            format_args!("[renium] Terrain observation unavailable: {error:#}"),
+        );
+    }
+    log_reconcile_timing("terrain observation", started);
 }
 
 /// Has the native observer tell the relay at `path` of every change of
@@ -289,6 +302,15 @@ pub(crate) fn apply_release_tracking_result(
         .filter(|value| !value.is_null())
         .cloned();
     release.retained_proof_local = result["retainedPushProofLocal"] == true;
+    if release.proof.is_some() && release.retained_proof.is_none() {
+        log_global(
+            5,
+            format_args!(
+                "[renium] tracking lease: its proof is not kept: {}",
+                result["pushProofMismatch"]
+            ),
+        );
+    }
     release.proof_continues = result["pushProofContinues"] == true;
     release.studio_unchanged = generations_held(guard, result);
 }
@@ -732,6 +754,13 @@ pub(crate) fn capture_changed_studio_services(
         format_args!("[renium] selective Studio capture: {}", services.join(",")),
     );
     Ok(Some((stage, studio, current_editor)))
+}
+
+/// Every path a comparison of the whole project reads.
+pub(crate) fn project_compared_paths(context: &BoundContext) -> Result<Vec<PathBuf>> {
+    let source = bound_context::source_dir(context)?;
+    let root = Path::new(&context.root);
+    crate::snapshot::export::stage_publish_paths(root, &source, &sync_services())
 }
 
 pub(crate) fn project_comparison_stage(

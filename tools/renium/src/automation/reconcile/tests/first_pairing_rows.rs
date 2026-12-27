@@ -142,7 +142,7 @@ fn merged(
 ) -> Result<(Vec<String>, [bool; 2], Vec<String>)> {
     let path = Path::new("src/Workspace/__roblox_sync_settings.renium");
     let [files, studio] = sides.map(|side| {
-        let entry = SnapshotEntry::File(encode(side)?);
+        let entry = SnapshotEntry::file(encode(side)?);
         let entries = BTreeMap::from([(path.to_path_buf(), entry)]);
         Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
     });
@@ -163,12 +163,12 @@ fn learned(
     [files, studio]: [&SettingsBytecode; 2],
     all: bool,
 ) -> Result<Option<Vec<String>>> {
-    let files = SnapshotEntry::File(encode(files)?);
+    let files = SnapshotEntry::file(encode(files)?);
     let store = open_place::studio_store(Some(&files), encode(studio)?, all)?;
     let Some(store) = store else {
         return Ok(None);
     };
-    let mut store = settings_document(Some(&SnapshotEntry::File(store)))?;
+    let mut store = settings_document(Some(&SnapshotEntry::file(store)))?;
     let ids = unlike_rows::ids_of(&store);
     for value in (store.instances.iter_mut()).filter_map(|row| row.properties.get_mut("Value")) {
         if let Some(reference) = value.as_object_mut() {
