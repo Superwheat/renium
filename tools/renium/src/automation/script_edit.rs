@@ -226,7 +226,7 @@ fn block_pairs(text: &str, file: &str) -> Result<Vec<Pair>> {
         let read = (first.trim() == BLOCK[0])
             .then(|| until(BLOCK[1]).zip(until(BLOCK[2])))
             .flatten();
-        let Some((mut old, new)) = read else {
+        let Some((old, new)) = read else {
             bail!(
                 "Block {} of {file} is not {}, OLD, {}, NEW, {}, each mark on a line of its own",
                 pairs.len() + 1,
@@ -238,16 +238,30 @@ fn block_pairs(text: &str, file: &str) -> Result<Vec<Pair>> {
         if old.is_empty() {
             bail!("Pair {} of {file} has an empty OLD", pairs.len() + 1);
         }
-        if new.is_empty() {
-            old.push('\n');
-        }
-        pairs.push(Pair {
-            old,
-            new,
-            pattern: None,
-        });
+        pairs.push(marked_pair(old, new));
     }
     Ok(pairs)
+}
+
+fn marked_pair(mut old: String, new: String) -> Pair {
+    if new.is_empty() {
+        old.push('\n');
+    }
+    Pair {
+        old,
+        new,
+        pattern: None,
+    }
+}
+
+/// The pair of a text that has only the mark between OLD and NEW.
+fn halves(text: &str) -> Option<Pair> {
+    let lines = text.lines().collect::<Vec<_>>();
+    let mut parts = lines
+        .split(|line| line.trim_end() == BLOCK[1])
+        .map(|part| part.join("\n"));
+    let (old, new) = parts.next().zip(parts.next())?;
+    (parts.next().is_none() && !old.is_empty()).then(|| marked_pair(old, new))
 }
 
 /// Puts the blocks piped in for a lone `-` in its place.
@@ -298,7 +312,7 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
         file: args.file,
         pairs: Vec::new(),
     };
-    let mut values = args.edits.into_iter();
+    let mut values = args.edits.into_iter().peekable();
     while let Some(value) = values.next() {
         match value.as_str() {
             "--all" => request.all = true,
@@ -360,7 +374,11 @@ fn edit_request(mut args: ScriptEditArgs) -> Result<Request> {
                 target.file
             ),
             _ => {
-                let Some(new) = values.next().filter(|new| option_named(new).is_none()) else {
+                let Some(new) = values.next_if(|new| option_named(new).is_none()) else {
+                    if let Some(pair) = halves(&value) {
+                        target.pairs.push(pair);
+                        continue;
+                    }
                     bail!(
                         "Pair {} of {} has no NEW: values come in OLD NEW pairs, and an empty NEW (\"\") deletes OLD{}",
                         target.pairs.len() + 1,
@@ -2398,7 +2416,24 @@ mod tests {
         assert!(request.no_push);
         assert_eq!(request.targets[0].pairs.len(), 2);
 
+        let project = Project::new("se-halves", &[("A.luau", A), ("B.luau", B)]);
+        let ran = project.text(&[
+            "src/B.luau",
+            "local b = 1\nlocal c = 1\n=======\nlocal b, c = 1, 2",
+            "-f",
+            "src/A.luau",
+            "local a = 1\n=======\n",
+        ]);
+        assert_eq!(ran.error, None, "{}", ran.stdout);
+        assert_eq!(project.read("B.luau"), "local b, c = 1, 2\nreturn b + c\n");
+        assert_eq!(project.read("A.luau"), "return a\n");
+
         for (text, told) in [
+            ("=======\nb", "Pair 1 of src/B.luau has no NEW"),
+            (
+                "a\n=======\nb\n=======\nc",
+                "Pair 1 of src/B.luau has no NEW",
+            ),
             (
                 "<<<<<<< SEARCH\na\n>>>>>>> REPLACE",
                 "Block 1 of src/B.luau is not <<<<<<< SEARCH, OLD,",
