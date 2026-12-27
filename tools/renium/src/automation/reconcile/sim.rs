@@ -3310,7 +3310,7 @@ fn seeded_baselines_answer_as_captures_do() {
             "no seed reached: {what}"
         );
     }
-    run_seeds(160, run_scoped_pull_seed);
+    run_seeds_and(160, &[566, 639], run_scoped_pull_seed);
     for (count, what) in (SCOPED_COUNTS.iter().zip(SCOPED_OUTCOMES))
         .chain(INSTANCE_COUNTS.iter().zip(INSTANCE_OUTCOMES))
         .chain(STRUCTURE_COUNTS.iter().zip(STRUCTURE_OUTCOMES))
