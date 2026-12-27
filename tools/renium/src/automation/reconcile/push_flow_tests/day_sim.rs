@@ -2687,6 +2687,32 @@ fn a_second_pull_keeps_a_rename_below_what_studio_took_out_of_a_moved_script() -
 }
 
 #[test]
+fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("value", "Value", "StringValue", "root"),
+                ("folder", "Folder", "Folder", "value"),
+                ("gone", "Gone", "ModuleScript", "folder"),
+                ("other", "Other", "ModuleScript", "value"),
+            ],
+        )?;
+        let [here, there] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][1]));
+        fs::remove_file(here.join("Value/Folder/Gone.luau"))?;
+        fs::create_dir_all(&there)?;
+        fs::rename(here.join("Value"), there.join("Moved"))?;
+        let answer = day.run(command)?;
+        let studio = day.studio.borrow();
+        assert!(!studio.nodes.contains_key("gone"), "{command}: {answer}");
+        assert!(studio.nodes.contains_key("folder"), "{command}: {answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
