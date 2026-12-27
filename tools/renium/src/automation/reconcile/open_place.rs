@@ -856,7 +856,9 @@ pub(super) fn learn_studio(
     let known = ScopeSet::new(state.known.iter().flat_map(|open| &open.scopes));
     let within = ScopeSet::new(compared.map_or(&[][..], |(paths, _)| paths));
     let has_file = |path: &Path| files.entries.contains_key(path);
-    let gone = (last.hashes.keys())
+    let own = (studio.entries.keys())
+        .filter(|path| !last.hashes.contains_key(*path) && !is_store_path(path));
+    let gone = (last.hashes.keys().chain(own))
         .filter(|path| within.contains(path) && !has_file(path))
         .collect::<Vec<_>>();
     // Of a store that they lost the files say nothing.
