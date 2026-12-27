@@ -53,6 +53,7 @@ This release cuts token use and test times, runs commands for different Studios 
 
 **Studio, windows, and tests**
 
+- **Intermittent "Save File Failure" during `rbx save` on Windows.** In about one in a hundred saves on Windows, `rbx save` waited two minutes and reported that Studio had not written the file while Studio showed a blank "Save File Failure" dialog until someone closed it. While waiting for the save, Renium opened the place file a hundred times a second to check whether it had changed, and Windows does not let Studio replace a file another process has open. Renium now checks the timestamp from the folder and leaves the file closed until it has been replaced. No work was lost, since Studio keeps the new data in its `AutoSaves` folder and the next save succeeded.
 - **Device emulation no longer leaks across Studios.** A device set with `rbx dev` in one Studio no longer carries over into the next Studio you open for another place.
 - **Server errors come from the right Studio.** With several Studios open, server errors printed beneath a test or input result now come from that step's Studio instead of whichever Studio was selected last.
 - **Multi-Studio sign-in protection on macOS now actually works.** Renium 0.7.7 claimed this for macOS, but did not recognize how Studio stores sign-in data there, leaving it unprotected. Opening several Studios together now protects sign-in for every Studio running Renium's helper, including multiplayer test clients.
