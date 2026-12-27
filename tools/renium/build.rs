@@ -1083,6 +1083,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/renium_studio_functions.h");
     println!("cargo:rerun-if-changed=native/renium_main_thread_release.h");
     println!("cargo:rerun-if-changed=native/renium_task_context_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_code_patch_macos.h");
     println!("cargo:rerun-if-changed=native/renium_tagged_callback.h");
     println!("cargo:rerun-if-changed=native/renium_property_many.h");
     println!("cargo:rerun-if-changed=native/renium_property_task.h");
@@ -1142,6 +1143,7 @@ fn main() {
             tests.push(("sign-in", Path::new("native/tests/sign_in_macos.mm")));
             tests.push(("players", Path::new("native/tests/players.cpp")));
             tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
+            tests.push(("code-patch", Path::new("native/tests/code_patch_macos.cpp")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push((

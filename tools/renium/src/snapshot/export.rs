@@ -1721,10 +1721,8 @@ impl ExportProjectStage {
             }
             write_bytes_if_changed(&file, &now)?;
             staged.insert(path.clone(), file_publish_state(&now));
-            if !found.both.contains_key(&path) {
-                let digest = files.keep(&path, &was, None)?;
-                found.both.insert(path.clone(), Some(digest));
-            }
+            let digest = files.keep(&path, &was, None)?;
+            found.both.entry(path.clone()).or_insert(Some(digest));
             let held = found.held.entry(path);
             held.or_insert(Some(SnapshotEntry::File(was)));
         }

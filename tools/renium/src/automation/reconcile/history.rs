@@ -12,7 +12,9 @@ use crate::bytecode::{FolderSpellings, acquire_settings_file_locks};
 use crate::editor::history::{HistoryStoreRestore, restore_history_item, script_of};
 use crate::project::sourcemap::generate_project_sourcemap_at;
 use crate::project::storage;
-use crate::settings::bytecode::blocks::{BlockStore, listed_frames, same_structure_frame};
+use crate::settings::bytecode::blocks::{
+    BlockStore, is_block_store, listed_frames, same_structure_frame,
+};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
@@ -122,7 +124,7 @@ fn piece_id(piece: &[u8]) -> PieceId {
 
 /// What a file holds, and its pieces: of a store its head and its frames.
 pub(super) fn held(bytes: &[u8]) -> (Held, Pieces<'_>) {
-    let Ok(store) = BlockStore::open(bytes) else {
+    let Some(Ok(store)) = is_block_store(bytes).then(|| BlockStore::open(bytes)) else {
         let id = piece_id(bytes);
         return (Held::File(id), vec![(id, bytes)]);
     };
