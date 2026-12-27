@@ -393,7 +393,6 @@ end
 
 local function startPlay()
 	advance(3)
-	device(edit, { action = "capture-status" })
 	local started = edit.api.startStopPlay({ start = true, launchNonce = "launch" })
 	assert(started.ok, started.error)
 	advance(0.2)

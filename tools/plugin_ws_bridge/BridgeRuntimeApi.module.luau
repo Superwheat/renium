@@ -6507,6 +6507,11 @@ updateMouse()
 		local action = "status"
 		if shouldStart then
 			action = "start"
+			-- A switch of the device during the test needs Studio's own, which Studio
+			-- tells only before.
+			if not deviceSession and not api.isPlayModeRunning() then
+				api.deviceSimulator({ action = "capture-status" })
+			end
 			local requestedLaunchNonce = tostring(params.launchNonce or "")
 			if
 				requestedLaunchNonce ~= ""

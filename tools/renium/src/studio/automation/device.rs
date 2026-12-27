@@ -284,8 +284,7 @@ pub(super) fn on_every_client(result: Value) -> Result<Value> {
 }
 
 /// Applies the device a test starts with, or only looks it up for clients that
-/// have a Studio process of their own. Without one, the plugin reads Studio's
-/// own device while it still can, for a switch during the test.
+/// have a Studio process of their own.
 pub(super) fn prepare(
     bridge: &BridgeServer,
     edit: &str,
@@ -293,13 +292,6 @@ pub(super) fn prepare(
     own_processes: bool,
 ) -> Result<Option<Value>> {
     let Some(mut request) = device.cloned() else {
-        let read = json!({ "action": "capture-status" });
-        if let Err(error) = call(bridge, BridgeTarget::Edit, edit, read) {
-            log_global(
-                5,
-                format_args!("[renium] Studio's own device is unknown: {error:#}"),
-            );
-        }
         return Ok(None);
     };
     let stops = request["action"] == "stop";

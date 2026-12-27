@@ -194,7 +194,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end
 
-	function api.playerState(params)
+	local function stateNow(params)
 		if hasLeft() then
 			return { ok = true, waiting = "has left the game", hasLeft = true }
 		end
@@ -240,6 +240,16 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				state.waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
 				state.isCovered = true
 			end
+		end
+		return state
+	end
+
+	-- Answers in the frame that ends the wait, or after `within` seconds.
+	function api.playerState(params)
+		local asked, state = os.clock(), stateNow(params)
+		while state.waiting and not state.hasLeft and os.clock() - asked < (params.within or 0) do
+			task.wait()
+			state = stateNow(params)
 		end
 		return state
 	end
