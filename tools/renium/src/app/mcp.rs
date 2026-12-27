@@ -1896,7 +1896,7 @@ impl OwnedSteps {
         if queue::ground(args) != Ground::Leaves
             && let Some(lost) = self.ground.get_mut(&option_value(args, &["--place"]))
         {
-            lost.waits = true;
+            lost.waits |= !lost.no_play;
         }
     }
 
@@ -2764,7 +2764,7 @@ mod tests {
                     "ps",
                 ],
                 "xx-x--------",
-                "xx-x--------",
+                "xx-x-------x",
                 1,
                 "`inp -p 1 click Shop` failed, so `ps` did not run",
             ),
