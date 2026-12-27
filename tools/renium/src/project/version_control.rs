@@ -2271,7 +2271,7 @@ fn settle_references_to_removed_instances(
 }
 
 /// Whether the value of a reference names nothing.
-fn names_nothing(value: Option<&Value>) -> bool {
+pub(crate) fn names_nothing(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
         Some(Value::Object(reference)) => {

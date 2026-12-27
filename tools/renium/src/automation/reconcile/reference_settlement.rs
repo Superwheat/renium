@@ -9,12 +9,14 @@
 //! that side still has it, and the reference is cleared when that side
 //! removed it; an open conflict changes neither. An instance that comes back
 //! is settled in turn, with the references it holds into its own store,
-//! which follow the side that brought it back.
+//! which follow the side that brought it back. Where the merge keeps an
+//! instance that one side removed, the references that side cleared with it
+//! come back too.
 
 use super::*;
 use crate::bytecode::edit::{instance_path_key, instance_path_parts_key};
 use crate::editor::paths::{build_editor_instance_paths, build_editor_instance_paths_for_indices};
-use crate::project::version_control::restore_removed_instances;
+use crate::project::version_control::{names_nothing, restore_removed_instances};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     SETTINGS_REFERENCE_SELECTOR_KEYS, for_each_reference, for_each_reference_mut,
@@ -344,6 +346,16 @@ struct BrokenReference {
     follows: Option<ConflictSide>,
 }
 
+impl BrokenReference {
+    fn record<'a>(&self, holder: &'a SettingsBytecodeInstance) -> &'a Map<String, Value> {
+        if self.attribute {
+            &holder.attributes
+        } else {
+            &holder.properties
+        }
+    }
+}
+
 /// The references to lost instances: every one that leads into another
 /// store, and those the instances in `restored` (put back by the settlement,
 /// by store, with the side that brought each back) hold into their own
@@ -605,6 +617,102 @@ fn lost_targets(
     Ok(lost)
 }
 
+/// A side that removed an instance refers to it in no other store either,
+/// which is no change of its own. Where the merge keeps the instance, those
+/// references come back as the other side has them.
+fn refer_to_what_stayed(outcome: &mut MergeOutcome<'_>, baseline: &ProjectSnapshot) -> Result<()> {
+    let sides = outcome.sides;
+    let changed = outcome.changes.editor.union(&outcome.changes.studio);
+    let changed = changed.filter(|path| is_store_path(path)).cloned();
+    let changed = changed.collect::<Vec<_>>();
+    for (side, other) in [(sides.editor, sides.studio), (sides.studio, sides.editor)] {
+        let (mut stayed, mut held) = (BTreeMap::new(), HashMap::new());
+        for path in &changed {
+            let entries = (
+                baseline.entries.get(path),
+                side.entries.get(path),
+                outcome.merged.get(path),
+            );
+            let (Some(base), Some(there), Some(now)) = entries else {
+                continue;
+            };
+            let (SnapshotEntry::File(on_side), SnapshotEntry::File(now)) = (there, now) else {
+                continue;
+            };
+            if same_structure_frame(on_side, now) {
+                continue;
+            }
+            if let Some((service, removed)) = LostTargets::find(path, base, there)? {
+                let now = SettingsBytecode::held_structure(now)?;
+                held.insert(
+                    service.clone(),
+                    rows_by_id(&removed.base.instances, &now.instances),
+                );
+                stayed.insert(service, removed);
+            }
+        }
+        stayed.retain(|service, removed: &mut LostTargets| {
+            (removed.paths.keys()).any(|target| held[service][*target].is_some())
+        });
+        if stayed.is_empty() {
+            continue;
+        }
+        let mut holders = BTreeMap::new();
+        let none = BTreeMap::new();
+        let references = broken_references(&baseline.entries, &stayed, &none, &mut holders)?;
+        let mut removed_there = Side::new(side);
+        let mut cleared = BTreeMap::<PathBuf, Vec<BrokenReference>>::new();
+        for reference in references {
+            let (service, target) = (&reference.service, reference.target);
+            if held[service][target].is_some()
+                && !removed_there.has_target(&stayed[service], service, target)?
+            {
+                let of_store = cleared.entry(reference.store.clone()).or_default();
+                of_store.push(reference);
+            }
+        }
+        for (store, references) in cleared {
+            let holders = &holders[&store].instances;
+            let read = |side: &BTreeMap<_, _>| settings_document(side.get(&store));
+            let before = read(outcome.merged)?;
+            let (on_side, on_other) = (read(&side.entries)?, read(&other.entries)?);
+            let rows = [&on_side, &on_other, &before]
+                .map(|document| rows_by_id(holders, &document.instances));
+            let mut document = before.clone();
+            let mut came_back = false;
+            for reference in references {
+                let rows = rows.each_ref().map(|rows| rows[reference.instance]);
+                let [Some(here), Some(there), Some(row)] = rows else {
+                    continue;
+                };
+                let value = |document: &SettingsBytecode, row: usize| {
+                    let record = reference.record(&document.instances[row]);
+                    let value = record.get(&reference.field);
+                    value.filter(|value| !names_nothing(Some(value))).cloned()
+                };
+                if value(&on_side, here).is_some() || value(&before, row).is_some() {
+                    continue;
+                }
+                let Some(kept) = value(&on_other, there) else {
+                    continue;
+                };
+                let holder = &mut document.instances[row];
+                let record = if reference.attribute {
+                    &mut holder.attributes
+                } else {
+                    &mut holder.properties
+                };
+                record.insert(reference.field, kept);
+                came_back = true;
+            }
+            if came_back {
+                outcome.rewrite_store(&store, before, &document)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What the decisions settle for the references the merge broke.
 #[derive(Default)]
 struct Settlement {
@@ -734,6 +842,12 @@ pub(super) fn settle_references_between_stores(
     let Some(baseline) = sides.baseline else {
         return Ok(());
     };
+    let mut outcome = MergeOutcome {
+        sides,
+        merged: &mut *merged,
+        changes: &mut *changes,
+    };
+    refer_to_what_stayed(&mut outcome, baseline)?;
     let mut restored = BTreeMap::<PathBuf, HashMap<String, ConflictSide>>::new();
     loop {
         let lost = lost_targets(baseline, merged, changes)?;

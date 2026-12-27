@@ -5,9 +5,10 @@
 ### Bug fixes
 
 - **References to something in another service.** After Studio renamed or moved what an `ObjectValue`, a `SoundGroup` property, or another reference in a different service points to, Live Sync kept the old path in the files, and so did `rbx pl` where the file with the reference had edits of its own. Once the place was opened again, `rbx cmp studio` showed a difference that nobody made, and a push that created the instance with that reference left it empty in Studio. The path follows now.
-- **References into a service whose store file was gone.** When Git had taken `instances/SERVICE.renium` away and Live Sync or `rbx pl` wrote it again from Studio, references in other services could keep the old path of an instance that had moved. They name its place in Studio now. The same goes for a reference that only the files have, to something Studio moved before Live Sync started.
+- **References into a service whose store file was gone.** When Git had taken `instances/SERVICE.renium` away and Live Sync or `rbx pl` wrote it again from Studio, references in other services could keep the old path of an instance that had moved. They name its place in Studio now. The same goes for a reference that only the files have, to something Studio moved before Live Sync started. After `rbx ps --replace-studio` without that file, the next Live Sync could even empty such a reference in the files and in Studio; it stays now.
 - **References to an instance that a push makes again.** When Studio deleted an instance and a push of the files brings it back, references to it from other services point to the new one. Before, they stayed on the deleted one, and after saving and opening the place the next `rbx pl` removed them from the files without a word.
 - **References to a script that a decision keeps.** When a script was deleted on one side and edited on the other and you kept it, references to it stay. Before, those in the files became empty.
+- **A new script beside one that moved to another service.** While `instances/SERVICE.renium` of the other service was gone, `rbx se`, `rbx mv`, and the other commands that edit files could take a new script in the old folder for the moved one under a new name, and the moved script's text was lost. Both are kept now.
 
 ## 0.7.8 - 2026-12-27
 
