@@ -4728,23 +4728,32 @@ function BridgePluginRuntime.start(context)
 	-- What Renium still writes itself, or takes into the files, before the commit.
 	local LEFT_TO_RENIUM = { "followers", "nativeRootWrites", "nativeGeometryWrites", "protectedWrites" }
 
-	-- Commits the push whose last request left nothing for Renium to do first.
-	function Config.endPush(p: any, result: any, terrain: string?)
-		if
-			type(p.commit) ~= "table"
-			or type(result) ~= "table"
-			or result.ok ~= true
-			or result.fallbackFullCapture == true
-			or (tonumber(result.errors) or 0) > 0
-			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
-		then
-			return
+	function Config.failed(result: any): boolean
+		return type(result) == "table" and (result.ok == false or (tonumber(result.errors) or 0) > 0)
+	end
+
+	-- Whether Renium has something to do about a change before its push is kept.
+	function Config.leavesWork(result: any): boolean
+		if type(result) ~= "table" or Config.failed(result) or result.fallbackFullCapture == true then
+			return true
 		end
 		for _, name in LEFT_TO_RENIUM do
 			local left = result[name]
 			if left ~= nil and (type(left) ~= "table" or next(left) ~= nil) then
-				return
+				return true
 			end
+		end
+		return false
+	end
+
+	-- Commits the push whose last request left nothing for Renium to do first.
+	function Config.endPush(p: any, result: any, terrain: string?)
+		if
+			type(p.commit) ~= "table"
+			or Config.leavesWork(result)
+			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
+		then
+			return
 		end
 		if terrain == nil then
 			-- What the changes made others in Studio do comes first.
@@ -5169,7 +5178,10 @@ function BridgePluginRuntime.start(context)
 			answer.first = if ok then { answer = result } else { error = tostring(result) }
 		end
 		local following = params.next
-		if following ~= nil then
+		if following ~= nil and not Config.failed(answer) then
+			if following.params.commit ~= nil and Config.leavesWork(answer) then
+				following.params.commit = nil
+			end
 			answer = table.clone(answer)
 			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
 			answer.next.skippedMs = nil

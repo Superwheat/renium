@@ -227,7 +227,8 @@ do
 		fail = function() error("refused", 0) end,
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
-	luau.load(`local Config, editorSync = ... {source}`)(methods, {
+	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tfunction Config%.endPush.-\n\tend\n"))
+	luau.load(`local Config, editorSync, commitPush = ... {ends} {source}`)(methods, {
 		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
@@ -236,6 +237,23 @@ do
 	assert(compared == 2, "each method must see the collision groups as they are")
 	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
 		"nothing follows a method that failed")
+	local kept
+	methods.bridgeMethodHandlers.tell = function(params) return params end
+	methods.bridgeMethodHandlers.keep = function(params) kept = params.commit; return { ok = true } end
+	for _, case in {
+		{ told = { ok = true, errors = 0, followers = {} }, commit = true },
+		{ told = { ok = true, errors = 0, followers = { {} } }, commit = nil },
+	} do
+		kept = nil
+		case.told.next = { method = "keep", params = { commit = true } }
+		assert(methods.handleMethod("tell", case.told, nil, "lease").next.ok and kept == case.commit,
+			"a push stays open where Renium has something to do about one of its steps")
+	end
+	for _, failed in { { ok = false }, { ok = true, errors = 1 } } do
+		failed.next = { method = "give", params = { item = 9 } }
+		methods.handleMethod("tell", failed, nil, "lease")
+		assert(#given == 2, "nothing follows a step that was refused")
+	end
 	local began
 	methods.bridgeMethodHandlers.beginEditorTransaction = function() return began end
 	local function begin(answer, method)
@@ -252,7 +270,6 @@ do
 
 	local checked, commits = nil, 0
 	source = assert(runtimeSource:match("(\tlocal function commitPush.-\n\tend\n)\tConfig%.bridgeMethodHandlers%.rollback"))
-	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tend\n"))
 	local applied = {}
 	local told = {}
 	methods.studioChanges.getState = function() return { ok = true, released = true } end

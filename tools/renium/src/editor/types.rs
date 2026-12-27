@@ -1400,6 +1400,16 @@ pub(crate) struct EditorNativeBinding {
 }
 
 impl EditorBinaryImport {
+    /// Whether it only brings new instances beside those that Studio has, which
+    /// the plugin loads.
+    pub(crate) fn only_adds(&self) -> bool {
+        !self.is_native_replacement() && self.groups.iter().all(|group| group.additive)
+    }
+
+    pub(crate) fn has_packages(&self) -> bool {
+        (self.groups.iter()).any(|group| !group.package_roots.is_empty())
+    }
+
     pub(crate) fn is_native_replacement(&self) -> bool {
         self.native_replacement.is_some() || self.pending_encode.is_some()
     }

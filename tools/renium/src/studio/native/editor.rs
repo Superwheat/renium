@@ -5223,15 +5223,17 @@ fn send_editor_binary_import(
     binary_import: &EditorBinaryImport,
     transaction_id: &str,
     container_settings: &[EditorPropertyChange],
-) -> Result<Value> {
+    after: Vec<(&'static str, Value)>,
+) -> Result<Vec<Value>> {
     #[cfg(not(target_os = "macos"))]
     if binary_import.native_replacement.is_some() {
-        return send_editor_service_replacement(
+        let answer = send_editor_service_replacement(
             bridge,
             binary_import,
             transaction_id,
             container_settings,
         );
+        return Ok(vec![answer?]);
     }
     let _ = container_settings;
     const RAW_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -5261,7 +5263,7 @@ fn send_editor_binary_import(
         "finishEditorBinaryImport",
         json!({ "importId": &import_id }),
     );
-    let import_result = (|| -> Result<Value> {
+    let import_result = (|| -> Result<Vec<Value>> {
         let started = Instant::now();
         let request_lease = bridge.active_request_lease();
         let request = crate::studio::bridge::RequestBinding::of_this_thread();
@@ -5290,9 +5292,13 @@ fn send_editor_binary_import(
             })?;
         log_timing("native editor import transfer", started);
         let started = Instant::now();
+        let steps = ending.len();
+        ending.extend(after);
         let mut answers = send(ending)?;
         log_timing("native editor import finish", started);
-        answers.pop().context("Studio did not finish the import")
+        // The last of the import is the one that ended it, or that failed.
+        answers.drain(..steps.min(answers.len()).saturating_sub(1));
+        Ok(answers)
     })();
     if import_result.is_err() {
         let _ = bridge.call(
@@ -5598,18 +5604,18 @@ fn instance_request(
     })
 }
 
+/// The changes of a push that an import does not make, as one request, or
+/// nothing where they take more.
 fn combined_editor_change_batch(
-    changes: &EditorChangeSet,
+    instance_changes: &[Cow<'_, EditorInstanceChange>],
+    source_changes: &[&EditorSourceChange],
+    property_changes: &[EditorPropertyChange],
     transaction_id: Option<&str>,
 ) -> Result<Option<Value>> {
-    let categories = usize::from(!changes.instance_changes.is_empty())
-        + usize::from(!changes.source_changes.is_empty())
-        + usize::from(!changes.property_changes.is_empty());
-    if categories == 0
-        || changes.instance_changes.len() > INSTANCE_BATCH_SIZE
-        || changes.source_changes.len() > SOURCE_BATCH_SIZE
-        || changes.property_changes.len() > INSTANCE_BATCH_SIZE
-        || changes.instance_changes.iter().any(|change| {
+    if instance_changes.len() > INSTANCE_BATCH_SIZE
+        || source_changes.len() > SOURCE_BATCH_SIZE
+        || property_changes.len() > INSTANCE_BATCH_SIZE
+        || instance_changes.iter().any(|change| {
             change.instances.len() > INSTANCE_BATCH_SIZE
                 || change.preserve_instances.len() > INSTANCE_BATCH_SIZE
                 || matches!(
@@ -5620,11 +5626,9 @@ fn combined_editor_change_batch(
     {
         return Ok(None);
     }
-    let mut sources = changes.source_changes.iter().collect::<Vec<_>>();
-    sources.sort_by(|left, right| source_change_apply_order(left, right));
     // applyEditorChanges already applies instances, then ordered sources, then
     // properties. Keep oversized and streaming operations on their chunked path.
-    let instance_changes = (changes.instance_changes.iter())
+    let instance_changes = (instance_changes.iter())
         .map(|change| {
             let (instances, preserved) = (&change.instances, &change.preserve_instances);
             let model = loaded_model(instances)?;
@@ -5633,8 +5637,8 @@ fn combined_editor_change_batch(
         .collect::<Result<Vec<_>>>()?;
     let request = json!({
         "instanceChanges": instance_changes,
-        "sourceChanges": sources,
-        "propertyChanges": &changes.property_changes,
+        "sourceChanges": source_changes,
+        "propertyChanges": property_changes,
         "transactionId": transaction_id,
     });
     Ok((serde_json::to_vec(&request)?.len() <= MAX_BRIDGE_CHUNK_BYTES).then_some(request))
@@ -5783,35 +5787,47 @@ pub(crate) struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    /// The commit of a push that is one request with all its `changes`, or
-    /// nothing where Studio has to be asked more than once for its values.
-    fn commit(&self, changes: &EditorChangeSet, transaction_id: &str) -> Result<Option<Value>> {
+    /// Has Studio commit the push with the `request` of its last changes, and
+    /// read what it holds then, unless it has to be asked more than once for
+    /// the values that the push wrote.
+    fn steps(
+        &self,
+        mut request: Value,
+        changes: &EditorChangeSet,
+        written_beside: (Option<&EditorBinaryImport>, &[EditorPropertyChange]),
+        transaction_id: &str,
+    ) -> Result<Vec<(&'static str, Value)>> {
         let mut commit = json!({ "releaseTracking": self.release });
+        let mut read_back = self.read_back;
         if !changes.files_to_studio_filters_active {
-            let written = written_fields(changes, (None, &[]), &Default::default());
+            let written = written_fields(changes, written_beside, &Default::default());
             let rows = written.into_iter().flat_map(|fields| fields.rows);
             let rows = rows.collect::<Vec<_>>();
             let check = PropertyCheck::new(&rows, &Default::default(), &Map::new());
             match property_batches(&check.rows)?.len() {
                 0 => {}
                 1 => commit["check"] = PropertyCheck::request(&check.rows, transaction_id),
-                _ => return Ok(None),
+                _ => (commit, read_back) = (Value::Null, None),
             }
         }
-        Ok(Some(commit))
+        request["commit"] = commit;
+        let read = read_back.map(|code| {
+            let request = crate::studio::automation::edit_luau_request(code);
+            ("executeLuau", request)
+        });
+        Ok(std::iter::once((APPLY, request)).chain(read).collect())
     }
 }
+
+const APPLY: &str = "applyEditorChanges";
 
 /// Sends the next steps of a push to Studio, one after the other, and gives
 /// their answers.
 pub(crate) type SendInTurn<'s> = dyn FnMut(Vec<(&'static str, Value)>) -> Result<Vec<Value>> + 's;
 
-fn apply_changes(send: &mut SendInTurn<'_>, request: Value) -> Result<Value> {
-    let answers = send(vec![("applyEditorChanges", request)])?;
-    answers
-        .into_iter()
-        .next()
-        .context("Studio did not answer the push")
+fn send_step(send: &mut SendInTurn<'_>, method: &'static str, request: Value) -> Result<Value> {
+    let answers = send(vec![(method, request)])?;
+    (answers.into_iter().next()).context("Studio did not answer the push")
 }
 
 pub(crate) fn send_editor_change_batches(
@@ -5864,8 +5880,9 @@ fn apply_pre_import_root_changes(
         crate::editor::native_roots::NativeRootVerification::default();
     if !pre_import_changes.is_empty() {
         let started = Instant::now();
-        let result = apply_changes(
+        let result = send_step(
             send,
+            APPLY,
             json!({
                 "instanceChanges": [], "sourceChanges": [],
                 "propertyChanges": pre_import_changes, "transactionId": transaction_id,
@@ -5887,15 +5904,22 @@ fn run_editor_binary_import(
     sender: (&BridgeServer, &mut SendInTurn<'_>),
     binary_import: &mut EditorBinaryImport,
     changes: &EditorChangeSet,
-    transaction_id: Option<&str>,
+    (transaction_id, after): (Option<&str>, Vec<(&'static str, Value)>),
     summary: &mut Map<String, Value>,
-) -> Result<std::collections::BTreeSet<String>> {
+) -> Result<(std::collections::BTreeSet<String>, Vec<Value>)> {
     binary_import.finish_encode()?;
     let transaction_id =
         transaction_id.context("Native editor import requires an active transaction")?;
     let container_settings = container_setting_rows(changes, binary_import);
-    let response =
-        send_editor_binary_import(sender, binary_import, transaction_id, &container_settings)?;
+    let mut answers = send_editor_binary_import(
+        sender,
+        binary_import,
+        transaction_id,
+        &container_settings,
+        after,
+    )?;
+    anyhow::ensure!(!answers.is_empty(), "Studio did not finish the import");
+    let response = answers.remove(0);
     let payload_verified_services = verified_payload_services(binary_import, &response);
     merge_editor_summary_checked(summary, &response)?;
     summary.insert(
@@ -5906,52 +5930,74 @@ fn run_editor_binary_import(
         "binaryInstances".to_string(),
         json!(binary_import.instance_count as u64),
     );
-    Ok(payload_verified_services)
+    Ok((payload_verified_services, answers))
 }
 
-fn send_instance_batches(
-    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
-    changes: &EditorChangeSet,
-    binary_import: Option<&EditorBinaryImport>,
-    transaction_id: Option<&str>,
-    summary: &mut Map<String, Value>,
-) -> Result<()> {
-    let instance_changes = changes.instance_changes.iter().filter_map(|change| {
-        let Some(import) = binary_import else {
+/// The instances of a push that its `import` does not bring.
+fn instances_beside<'c>(
+    changes: &'c EditorChangeSet,
+    import: Option<&EditorBinaryImport>,
+) -> Vec<Cow<'c, EditorInstanceChange>> {
+    let beside = changes.instance_changes.iter().filter_map(|change| {
+        let Some(import) = import else {
             return Some(Cow::Borrowed(change));
         };
         if import.imports_service(&change.service) {
             return None;
         }
-        if change.mode != "upsertInstances"
-            || !change.instances.iter().any(|instance| {
-                import.imports_path(
-                    &change.service,
-                    &instance.path_segments,
-                    &instance.path_ordinals,
-                )
-            })
-        {
-            return Some(Cow::Borrowed(change));
-        }
-        let mut remaining = change.clone();
-        remaining.instances.retain(|instance| {
-            !import.imports_path(
+        let imported = |instance: &EditorInstanceDescriptor| {
+            import.imports_path(
                 &change.service,
                 &instance.path_segments,
                 &instance.path_ordinals,
             )
-        });
+        };
+        if change.mode != "upsertInstances" || !change.instances.iter().any(imported) {
+            return Some(Cow::Borrowed(change));
+        }
+        let mut remaining = change.clone();
+        remaining.instances.retain(|instance| !imported(instance));
         (!remaining.instances.is_empty()).then_some(Cow::Owned(remaining))
     });
-    let instance_changes = instance_changes.collect::<Vec<_>>();
+    beside.collect()
+}
+
+/// The scripts of a push that its `import` does not bring, in the order in
+/// which Studio takes them.
+fn sources_beside<'c>(
+    changes: &'c EditorChangeSet,
+    import: Option<&EditorBinaryImport>,
+) -> Vec<&'c EditorSourceChange> {
+    let imported = |change: &EditorSourceChange| {
+        import.is_some_and(|import| {
+            import.imports_path(
+                &change.service,
+                &change.path_segments,
+                &change.path_ordinals,
+            )
+        })
+    };
+    let beside = changes.source_changes.iter();
+    let mut beside = beside
+        .filter(|change| !imported(change))
+        .collect::<Vec<_>>();
+    beside.sort_by(|left, right| source_change_apply_order(left, right));
+    beside
+}
+
+fn send_instance_batches(
+    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
+    instance_changes: &[Cow<'_, EditorInstanceChange>],
+    transaction_id: Option<&str>,
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
     let size = |change: &Cow<EditorInstanceChange>| {
         let alone = change.mode == "reconcileService"
             || (change.instances.iter()).any(|instance| instance.loaded.is_some());
         let more = if alone { INSTANCE_BATCH_SIZE } else { 0 };
         (change.instances.len().max(1) + more, 0)
     };
-    for together in in_requests(&instance_changes, INSTANCE_BATCH_SIZE, size) {
+    for together in in_requests(instance_changes, INSTANCE_BATCH_SIZE, size) {
         let [instance_change] = together else {
             let request = json!({
                 "instanceChanges": together,
@@ -5959,7 +6005,7 @@ fn send_instance_batches(
                 "propertyChanges": [],
                 "transactionId": transaction_id,
             });
-            let result = apply_changes(send, request)?;
+            let result = send_step(send, APPLY, request)?;
             merge_editor_summary_checked(summary, &result).inspect_err(|error| {
                 let entries = together.iter().flat_map(|change| &change.instances);
                 log_rejected_entries(error, &entries.collect::<Vec<_>>());
@@ -6008,7 +6054,7 @@ fn send_instance_batches(
                 "propertyChanges": [],
                 "transactionId": transaction_id,
             });
-            let result = apply_changes(send, request).inspect_err(|_| {
+            let result = send_step(send, APPLY, request).inspect_err(|_| {
                 if let Some(session_id) = &session_id {
                     let _ = bridge.call(
                         "cancelEditorReconcile",
@@ -6030,30 +6076,14 @@ fn send_instance_batches(
 /// has an `ending`, and gives what Studio answered to that.
 fn send_source_batches(
     send: &mut SendInTurn<'_>,
-    changes: &EditorChangeSet,
-    binary_import: Option<&EditorBinaryImport>,
+    source_changes: &[&EditorSourceChange],
     (transaction_id, ending): (Option<&str>, Option<Ending<'_>>),
     summary: &mut Map<String, Value>,
 ) -> Result<Option<Value>> {
-    let mut source_changes = changes
-        .source_changes
-        .iter()
-        .filter(|change| {
-            !binary_import.is_some_and(|import| {
-                import.imports_path(
-                    &change.service,
-                    &change.path_segments,
-                    &change.path_ordinals,
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    source_changes.sort_by(|left, right| source_change_apply_order(left, right));
-    summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
     let size =
         |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
     let (mut sent, mut committed) = (0, None);
-    for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
+    for source_batch in in_requests(source_changes, SOURCE_BATCH_SIZE, size) {
         let mut request = json!({
             "instanceChanges": [],
             "sourceChanges": source_batch,
@@ -6069,7 +6099,7 @@ fn send_source_batches(
             request["commit"] = json!({ "releaseTracking": ending.release });
         }
         sent += source_batch.len();
-        let mut result = apply_changes(send, request)?;
+        let mut result = send_step(send, APPLY, request)?;
         committed = result.get_mut("commitResult").map(Value::take);
         merge_editor_summary_checked(summary, &result)?;
     }
@@ -6134,13 +6164,40 @@ pub(crate) fn send_editor_change_batches_with_options(
         &mut summary,
     )?;
 
-    let property_changes =
-        collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
-    let payload_verified_services = match binary_import.as_deref_mut() {
-        Some(binary_import) => {
-            let sender = (bridge, &mut *send);
-            run_editor_binary_import(sender, binary_import, changes, transaction_id, &mut summary)?
+    let import = binary_import.as_deref();
+    let instance_changes = instances_beside(changes, import);
+    let source_changes = sources_beside(changes, import);
+    let property_changes = collect_post_import_property_changes(changes, import, native_import);
+    let is_import_alone =
+        instance_changes.is_empty() && source_changes.is_empty() && property_changes.is_empty();
+    // Where the rest of the push is one request, the commit can go with it.
+    let whole = pre_import_changes.is_empty()
+        && changes.bulk_property_patches.is_empty()
+        && import.is_none_or(EditorBinaryImport::only_adds);
+    let together = match whole && !(is_import_alone && ending.is_none()) {
+        true => combined_editor_change_batch(
+            &instance_changes,
+            &source_changes,
+            &property_changes,
+            transaction_id,
+        )?,
+        false => None,
+    };
+    let steps = match (together, ending, transaction_id) {
+        (Some(request), Some(ending), Some(id)) => {
+            ending.steps(request, changes, (import, &property_changes), id)?
         }
+        (Some(request), ..) => vec![(APPLY, request)],
+        (None, ..) => Vec::new(),
+    };
+    let sends_all = !steps.is_empty();
+    let (payload_verified_services, answers) = match binary_import.as_deref_mut() {
+        Some(import) => {
+            let sender = (bridge, &mut *send);
+            let with = (transaction_id, steps);
+            run_editor_binary_import(sender, import, changes, with, &mut summary)?
+        }
+        None if sends_all => (Default::default(), send(steps)?),
         None => Default::default(),
     };
 
@@ -6156,7 +6213,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     if !before_delta_patches.is_empty() {
         let started = Instant::now();
         let (verified, _) = send_bulk_property_patches(
-            bridge,
+            send,
             &before_delta_patches,
             transaction_id,
             None,
@@ -6175,61 +6232,40 @@ pub(crate) fn send_editor_change_batches_with_options(
         }
     }
 
-    let whole = binary_import.is_none()
-        && pre_import_changes.is_empty()
-        && changes.bulk_property_patches.is_empty();
-    let together = match whole {
-        true => combined_editor_change_batch(changes, transaction_id)?,
-        false => None,
-    };
     let mut committed;
     let mut read_back = None;
-    if let Some(mut request) = together {
-        let commit = match (ending, transaction_id) {
-            (Some(ending), Some(id)) => ending.commit(changes, id)?,
-            _ => None,
-        };
-        let read = ending.and_then(|ending| ending.read_back);
-        let read = read.filter(|_| commit.is_some()).map(|code| {
-            let request = crate::studio::automation::edit_luau_request(code);
-            ("executeLuau", request)
-        });
-        if let Some(commit) = commit {
-            request["commit"] = commit;
-        }
-        let steps = std::iter::once(("applyEditorChanges", request)).chain(read);
-        let mut answers = send(steps.collect())?.into_iter();
+    if sends_all {
+        let mut answers = answers.into_iter();
         let mut result = answers.next().context("Studio did not answer the push")?;
         committed = result.get_mut("commitResult").map(Value::take);
         read_back = answers.next().filter(|_| committed.is_some());
         merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
-            let entries = (changes.instance_changes.iter())
-                .flat_map(|change| &change.instances)
-                .collect::<Vec<_>>();
-            log_rejected_entries(error, &entries);
+            let entries = (instance_changes.iter()).flat_map(|change| &change.instances);
+            log_rejected_entries(error, &entries.collect::<Vec<_>>());
         })?;
     } else {
         let started = Instant::now();
-        let import = binary_import.as_deref();
         send_instance_batches(
             (bridge, &mut *send),
-            changes,
-            import,
+            &instance_changes,
             transaction_id,
             &mut summary,
         )?;
-        let is_last = whole && changes.instance_changes.is_empty() && property_changes.is_empty();
+        let is_last = whole
+            && binary_import.is_none()
+            && instance_changes.is_empty()
+            && property_changes.is_empty();
         let ending = ending.filter(|_| is_last);
         committed = send_source_batches(
             send,
-            changes,
-            import,
+            &source_changes,
             (transaction_id, ending),
             &mut summary,
         )?;
         send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
         log_timing("native editor change batches in turn", started);
     }
+    summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
     summary.insert(
         "propertySent".to_string(),
         json!((property_changes.len() + pre_import_changes.len()) as u64),
@@ -6360,7 +6396,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         let alone = !has_other_changes && before_delta_patches.is_empty();
         let ending = ending.filter(|_| alone);
         let (verified, ended) = send_bulk_property_patches(
-            bridge,
+            send,
             &after_delta_patches,
             transaction_id,
             ending,
@@ -6582,7 +6618,7 @@ fn bulk_column_row_bytes(values: &crate::editor::types::BulkPropertyValues) -> u
 }
 
 fn send_bulk_property_patches(
-    bridge: &BridgeServer,
+    send: &mut SendInTurn<'_>,
     patches: &[crate::editor::types::EditorBulkPropertyPatch],
     transaction_id: Option<&str>,
     ending: Option<Ending<'_>>,
@@ -6661,16 +6697,14 @@ fn send_bulk_property_patches(
                     tree_obj["stringCount"] = json!(patch.strings.len());
                     tree_obj["cacheKey"] = json!(tree_cache_key);
                 }
-                let result = bridge.call(
-                    "applyEditorBulkProperties",
-                    json!({
-                        "transactionId": transaction_id,
-                        "service": patch.service,
-                        "tree": tree_obj,
-                        "columns": [],
-                        "hasPackageTargets": !patch.package_targets.is_empty(),
-                    }),
-                )?;
+                let request = json!({
+                    "transactionId": transaction_id,
+                    "service": patch.service,
+                    "tree": tree_obj,
+                    "columns": [],
+                    "hasPackageTargets": !patch.package_targets.is_empty(),
+                });
+                let result = send_step(send, "applyEditorBulkProperties", request)?;
                 merge_editor_summary_checked(summary, &result)?;
                 if result.get("treeCacheHit") == Some(&Value::Bool(true)) {
                     break;
@@ -6715,7 +6749,7 @@ fn send_bulk_property_patches(
                 request["commit"] = json!({ "releaseTracking": ending.release });
             }
             *raw_bytes = 0;
-            let mut result = bridge.call("applyEditorBulkProperties", request)?;
+            let mut result = send_step(send, "applyEditorBulkProperties", request)?;
             if result.get("fallbackFullCapture") == Some(&Value::Bool(true)) {
                 fallback_reason = result
                     .get("fallbackReason")
@@ -7713,8 +7747,9 @@ fn send_property_batches(
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
     for property_batch in property_batches(property_changes)? {
-        let result = apply_changes(
+        let result = send_step(
             send,
+            APPLY,
             json!({
                 "instanceChanges": [],
                 "sourceChanges": [],

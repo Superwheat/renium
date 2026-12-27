@@ -302,34 +302,11 @@ fn terrain_rows(changes: &EditorChangeSet) -> impl Iterator<Item = &EditorProper
     })
 }
 
-/// Whether the rows have a field that only Studio's own setter writes.
-fn writes_native_properties(changes: &EditorChangeSet) -> bool {
-    changes.property_changes.iter().any(|change| {
-        (change.properties.keys().chain(&change.reset_properties))
-            .any(|name| super::native_roots::is_property(&change.class_name, name))
-    })
-}
-
 /// Whether Renium does nothing in Studio between the begin of the push and its
 /// first change, as long as that goes into no package.
-fn begins_with_a_change(
-    changes: &EditorChangeSet,
-    import: Option<&EditorBinaryImport>,
-    history_suppressed: bool,
-) -> bool {
-    changes.bulk_property_patches.is_empty()
-        && terrain_rows(changes).next().is_none()
-        && match import {
-            Some(import) => {
-                history_suppressed
-                    && !import.is_native_replacement()
-                    && (import.groups.iter()).all(|group| group.package_roots.is_empty())
-            }
-            None => {
-                history_suppressed
-                    || changes.instance_changes.is_empty() && !writes_native_properties(changes)
-            }
-        }
+fn begins_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> bool {
+    terrain_rows(changes).next().is_none()
+        && import.is_none_or(|import| !import.is_native_replacement() && !import.has_packages())
 }
 
 fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
@@ -719,6 +696,95 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    /// The new instances of a push, the values that Studio's reader leaves out
+    /// of them and the commit are one request.
+    #[test]
+    fn new_instances_and_their_commit_are_one_request() {
+        let path = vec!["ReplicatedStorage".to_string(), "New".to_string()];
+        let mut import = super::sync_tests::replacement_fixture();
+        import.post_apply_properties_by_class =
+            [("Part".into(), ["CastShadow".into()].into())].into();
+        let group = &mut import.groups[0];
+        group.additive = true;
+        group.root_paths = vec![crate::editor::types::EditorBinaryRootPath {
+            path_segments: path.clone(),
+            path_ordinals: vec![1, 1],
+        }];
+        group.instance_identities = Some(crate::editor::types::EditorBinaryStructure {
+            strings: vec!["New".into(), "Part".into()],
+            nodes: String::new(),
+        });
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: path[0].clone(),
+                class_name: "Part".into(),
+                path_segments: path,
+                path_ordinals: vec![1, 1],
+                properties: Map::from_iter([
+                    ("Anchored".into(), json!(true)),
+                    ("CastShadow".into(), json!(false)),
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(ends_with_a_change(&changes, Some(&import)));
+        import.pending_encode = Some(crate::editor::types::PendingNativeImportEncode::new(
+            thread::spawn(|| bail!("nothing to load")),
+            Default::default(),
+        ));
+        assert!(!ends_with_a_change(&changes, Some(&import)));
+        import.pending_encode = None;
+        let checked = json!({
+            "ok": true, "verifyOnly": true, "errors": 0,
+            "verified": 1, "verifyMismatches": [],
+        });
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"answer": {"ok": true, "next": {
+            "ok": true, "imported": 1, "next": {
+                "ok": true, "errors": 0,
+                "commitResult": {"ok": true, "state": "committed", "checked": checked},
+            },
+        }}});
+        let (bridge, peer) = scripted_bridge(vec![("beginEditorTransaction", began)]);
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let transaction = EditorTransaction::begin(&bridge, &changes, Some(&import), None, None);
+        let mut transaction = transaction.unwrap();
+        let ending = Ending {
+            release: None,
+            read_back: None,
+        };
+        let sent = send_changes(
+            &bridge,
+            transaction.as_mut(),
+            &changes,
+            Some(&mut import),
+            Some(ending),
+        );
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let sent = sent.unwrap();
+        assert_eq!(
+            sent.summary["fieldVerifiedServices"],
+            json!(["ReplicatedStorage"])
+        );
+        let mut transaction = transaction.unwrap();
+        transaction
+            .commit_response(sent.committed.unwrap())
+            .unwrap();
+        let asked = peer.join().unwrap();
+        let mut step = &asked[0]["first"];
+        for method in ["beginEditorBinaryImport", "finishEditorBinaryImport"] {
+            assert_eq!(step["method"], method);
+            step = &step["params"]["next"];
+        }
+        assert_eq!(step["method"], "applyEditorChanges");
+        let beside = json!({"CastShadow": false});
+        let (written, check) = (&step["params"], &step["params"]["commit"]["check"]);
+        for rows in [written, check] {
+            assert_eq!(rows["propertyChanges"][0]["properties"], beside);
+        }
+    }
+
     #[test]
     fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
         let mut began = state_response("open");
@@ -854,8 +920,10 @@ pub(super) mod transaction_recovery_tests {
             let (bridge, peer) = scripted_plugin(many_at_once, began());
             crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
             let transaction = EditorTransaction::begin(&bridge, &changes, None, None, None);
+            let mut transaction = transaction.unwrap().unwrap();
+            transaction.start((&changes, None), &[]).unwrap();
             crate::editor::native_roots::RECORDED_WRITES.set(None);
-            std::mem::forget(transaction.unwrap());
+            std::mem::forget(transaction);
             let asked = peer.join().unwrap().remove(0);
             let copied = json!([
                 { "service": "Lighting", "names": [], "ordinals": [] },
@@ -2498,7 +2566,7 @@ impl<'a> EditorTransaction<'a> {
             parameters["hasInstanceChanges"] = json!(copies);
             parameters["mutationRoots"] = json!(mutation_roots(changes, binary_import));
         }
-        let waits = begins_with_a_change(changes, binary_import, native_history_suppress);
+        let waits = begins_with_a_change(changes, binary_import);
         let mut transaction = Self {
             mutation_started,
             bridge,
@@ -2553,7 +2621,6 @@ impl<'a> EditorTransaction<'a> {
         self.bridge.send_waiting()?;
         let (bridge, mutation_started) = (self.bridge, self.mutation_started);
         let native_properties_available = parameters["nativePropertiesAvailable"] == true;
-        let native_history_suppress = parameters["nativeHistorySuppress"] == true;
         if !steps.is_empty() && fit_in_one(steps, crate::settings::held::payload_len(&parameters)?)?
         {
             parameters["first"] = in_one(steps);
@@ -2644,14 +2711,7 @@ impl<'a> EditorTransaction<'a> {
 
         // A newly imported package has no live root for native desync preflight.
         // Its first edits can still open Studio's package notice on Windows/macOS.
-        if package_mutation
-            || binary_import.is_some_and(|import| {
-                import
-                    .groups
-                    .iter()
-                    .any(|group| !group.package_roots.is_empty())
-            })
-        {
+        if package_mutation || binary_import.is_some_and(EditorBinaryImport::has_packages) {
             let watcher_started = Instant::now();
             // With the popup disabled inside Studio no dialog can appear, so the
             // accessibility watcher and its slow final pass are unnecessary.
@@ -2683,14 +2743,8 @@ impl<'a> EditorTransaction<'a> {
             );
         }
 
-        let terrain_write = terrain_rows(changes).next().is_some();
-        if terrain_write
-            || !native_history_suppress
-                && (binary_import.is_some()
-                    || package_mutation
-                    || !changes.instance_changes.is_empty()
-                    || writes_native_properties(changes))
-        {
+        // Other native writes note the recording themselves.
+        if terrain_rows(changes).next().is_some() {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
             #[cfg(not(test))]
@@ -6767,11 +6821,10 @@ fn push_with_reader_platform(
             read_back: read_back.as_deref(),
         };
         let ends_with_a_change = done
-            && binary_import.is_none()
             && pre_routed_protected_writes.is_empty()
             && rerouted_fields == 0
             && !offline_route
-            && ends_with_a_change(&changes);
+            && ends_with_a_change(&changes, binary_import.as_ref());
         if let Some(history) = history_transaction.as_mut().filter(|_| ends_with_a_change) {
             history.publish()?;
         }
@@ -7054,10 +7107,14 @@ fn ensure_editor_summary_succeeded(summary: &Map<String, Value>) -> Result<()> {
 
 /// Whether Renium has nothing to do between the last change of a push and its
 /// commit as far as `changes` tell, so that Studio can do both at once.
-fn ends_with_a_change(changes: &EditorChangeSet) -> bool {
+fn ends_with_a_change(changes: &EditorChangeSet, import: Option<&EditorBinaryImport>) -> bool {
     changes.settings_writes.is_empty()
         && changes.geometry_readbacks.is_empty()
         && (changes.bulk_property_patches.iter()).all(|patch| patch.package_targets.is_empty())
+        // The scripts of an import are read before the commit.
+        && import.is_none_or(|import| {
+            import.only_adds() && !import.has_packages() && changes.source_changes.is_empty()
+        })
 }
 
 /// The native setter finds its target by path from the service root, and an

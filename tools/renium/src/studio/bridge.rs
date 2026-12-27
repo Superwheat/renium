@@ -337,12 +337,17 @@ impl Drop for WaitingStep {
 /// Whether Studio keeps the changes of a push after this. The rest of the
 /// push then notes it for the next sync, also when nobody waits any more.
 fn commits_a_push(method: &str, params: &Value) -> bool {
-    match method {
+    let step = |step: &Value| {
+        let method = step["method"].as_str();
+        method.is_some_and(|method| commits_a_push(method, &step["params"]))
+    };
+    let commits = match method {
         "commitEditorTransaction" => params["prepareOnly"] != true,
         "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"].is_object(),
-        "beginEditorTransaction" => params["first"]["params"]["commit"].is_object(),
+        "beginEditorTransaction" => step(&params["first"]),
         _ => false,
-    }
+    };
+    commits || step(&params["next"])
 }
 
 fn bridge_request_allowed_after_cancel(method: &str, params: &Value) -> bool {
@@ -4005,7 +4010,7 @@ impl BridgeServer {
     }
 
     /// The same for `steps` that Studio may have run already: then `first` is
-    /// its answer to `in_one`.
+    /// its answer to `in_one`. None follows one that failed.
     pub(crate) fn finish_in_turn(
         &self,
         steps: Vec<(&str, Value)>,
@@ -4033,7 +4038,11 @@ impl BridgeServer {
                 }
             };
             taken = (answer.as_object_mut()).and_then(|answer| answer.remove("next"));
+            let failed = answer["ok"] == false || answer["errors"].as_f64() > Some(0.0);
             answers.push(answer);
+            if failed {
+                break;
+            }
         }
         Ok(answers)
     }
