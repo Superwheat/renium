@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -40,7 +41,7 @@ use super::adapter_format::{
 use super::model_json::{contains_reference_value, stage_model_json};
 use super::parts::{has_some_services, syncs_parts};
 use super::projection_references::{
-    canonicalize_projection_references, complete_outward_references,
+    ReferenceIndex, canonicalize_projection_references, complete_outward_references,
 };
 use super::syncback::{
     is_nested_project_path, projection_instance_path_parts, reverse_owners,
@@ -1709,10 +1710,6 @@ fn remap_mounted_document_references(
     single_root: bool,
     source: &Path,
 ) -> Result<()> {
-    let mut mounted_paths = HashMap::<Vec<String>, Vec<Vec<usize>>>::new();
-    for (segments, ordinals) in projection_instance_path_parts(mounted) {
-        mounted_paths.entry(segments).or_default().push(ordinals);
-    }
     let mut target_ordinals = active_target_ordinals(target);
     if target_ordinals.is_empty() {
         target_ordinals.resize(target.len(), 1);
@@ -1722,7 +1719,8 @@ fn remap_mounted_document_references(
         indices,
         target,
         target_ordinals: &target_ordinals,
-        internal_paths: &mounted_paths,
+        mounted: &mounted.instances,
+        by_path: OnceCell::new(),
         path_root_components: usize::from(single_root),
     };
     for (source_index, source_instance) in mounted.instances.iter().enumerate() {
@@ -1742,7 +1740,9 @@ struct MountedReferenceRemapper<'a> {
     indices: &'a HashMap<usize, usize>,
     target: &'a [String],
     target_ordinals: &'a [usize],
-    internal_paths: &'a HashMap<Vec<String>, Vec<Vec<usize>>>,
+    mounted: &'a [SettingsBytecodeInstance],
+    /// What a path without an id is looked up in.
+    by_path: OnceCell<ReferenceIndex<'a>>,
     path_root_components: usize,
 }
 
@@ -1829,22 +1829,26 @@ impl MountedReferenceRemapper<'_> {
                         });
                     let mut resolved_path_ordinals = None;
                     if let Some(path) = path_segments.as_ref() {
-                        if let Some(candidates) = self.internal_paths.get(path) {
+                        let internal =
+                            (self.by_path).get_or_init(|| ReferenceIndex::of(self.mounted));
+                        let names = path.iter().map(String::as_str).collect::<Vec<_>>();
+                        let candidates = internal.at_names(&names);
+                        if !candidates.is_empty() {
                             if let Some(ordinals) = path_ordinals.as_ref() {
                                 if ordinals.len() != path.len() {
                                     bail!(
                                         "Mounted settings reference pathOrdinals must contain one value per path segment"
                                     );
                                 }
-                                if candidates.contains(ordinals) {
+                                if internal.at_path(&names, ordinals).is_some() {
                                     internal_signal = true;
                                     resolved_path_ordinals = Some(ordinals.clone());
                                 } else {
                                     external_signal = true;
                                 }
-                            } else if candidates.len() == 1 {
+                            } else if let [candidate] = candidates[..] {
                                 internal_signal = true;
-                                resolved_path_ordinals = candidates.first().cloned();
+                                resolved_path_ordinals = Some(internal.ordinals_to(candidate));
                             } else {
                                 bail!(
                                     "Mounted settings reference path '{}' is ambiguous; include pathOrdinals",

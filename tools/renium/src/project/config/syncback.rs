@@ -46,7 +46,7 @@ use super::projection::{
     projection_field_owners, projection_source_owner_paths, refresh_stage_service_settings,
     stage_adapter, stage_mount, stage_project, target_segments,
 };
-use super::projection_references::canonicalize_projection_references;
+use super::projection_references::{canonicalize_projection_references, way_to};
 use super::validation::{validate_nested_project, validate_project};
 use super::write_back::{
     Composed, Lookups, Studio, cannot_say, described_as_held, files_of, lookups,
@@ -1987,35 +1987,24 @@ pub(super) fn projection_instance_path_parts(
 fn projection_instance_path_parts_from_instances(
     instances: &[SettingsBytecodeInstance],
 ) -> Vec<(Vec<String>, Vec<usize>)> {
-    let mut occurrence_by_index = vec![1; instances.len()];
-    let mut occurrences = HashMap::<(Option<usize>, String), usize>::new();
-    for (index, instance) in instances.iter().enumerate() {
-        let occurrence = occurrences
-            .entry((instance.parent_index, instance.name.clone()))
-            .or_insert(0);
-        *occurrence += 1;
-        occurrence_by_index[index] = *occurrence;
-    }
-    let mut paths = vec![(Vec::new(), Vec::new()); instances.len()];
-    for (index, (segments, ordinals)) in paths.iter_mut().enumerate() {
-        let mut path = Vec::new();
-        let mut path_ordinals = Vec::new();
-        let mut current = Some(index);
-        let mut seen = HashSet::new();
-        while let Some(value) = current {
-            if value >= instances.len() || !seen.insert(value) {
-                break;
-            }
-            path.push(instances[value].name.clone());
-            path_ordinals.push(occurrence_by_index[value]);
-            current = instances[value].parent_index;
-        }
-        path.reverse();
-        path_ordinals.reverse();
-        *segments = path;
-        *ordinals = path_ordinals;
-    }
-    paths
+    let mut occurrences = AHashMap::<(Option<usize>, &str), usize>::new();
+    let ordinals = (instances.iter())
+        .map(|instance| {
+            let place = (instance.parent_index, instance.name.as_str());
+            let occurrence = occurrences.entry(place).or_insert(0);
+            *occurrence += 1;
+            *occurrence
+        })
+        .collect::<Vec<_>>();
+    let path = |at| {
+        let way = way_to(instances, at);
+        let names = way.iter().map(|at| instances[*at].name.clone());
+        (
+            names.collect(),
+            way.iter().map(|at| ordinals[*at]).collect(),
+        )
+    };
+    (0..instances.len()).map(path).collect()
 }
 
 type BaselineFilterEntry = (SettingsBytecodeInstance, Option<String>, String);
