@@ -72,6 +72,13 @@ static void begin(Arguments arguments, const char* launcher)
         close(ends[1]);
 }
 
+static void stop(const Player& player)
+{
+    kill(player.process, SIGKILL);
+    waitpid(player.process, nullptr, 0);
+    close(player.server);
+}
+
 // In place of a launch by Studio.
 static bool handOver(pid_t* process, char* const texts[])
 {
@@ -81,17 +88,15 @@ static bool handOver(pid_t* process, char* const texts[])
     Player player;
     if (!take(players, asked, player))
         return false;
-    const bool stands = same(player.arguments, asked) && !waitpid(player.process, nullptr, WNOHANG)
-        && tell(player, kLaunched);
-    if (!stands)
+    if (waitpid(player.process, nullptr, WNOHANG) || !tell(player, kLaunched))
     {
-        kill(player.process, SIGKILL);
-        waitpid(player.process, nullptr, 0);
+        stop(player);
+        return false;
     }
     close(player.server);
-    if (stands && process)
+    if (process)
         *process = player.process;
-    return stands;
+    return true;
 }
 
 // In a player that started early.
