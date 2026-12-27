@@ -5619,7 +5619,8 @@ fn an_undo_leaves_a_script_nobody_sent_where_it_is() -> Result<()> {
 /// A push of a new file that holds a script of a folder that is gone moves that
 /// script. The others of the folder stay in Studio, since nobody named them.
 /// Where the script's old file stays, that is a new script's, and a push of
-/// that one moves the other as well.
+/// that one moves the other as well. One that is back when the push already
+/// took its script along goes with the next push.
 #[test]
 fn a_push_of_a_moved_script_leaves_the_others_of_its_folder() -> Result<()> {
     use crate::tests::support::settings_instance;
@@ -5628,7 +5629,12 @@ fn a_push_of_a_moved_script_leaves_the_others_of_its_folder() -> Result<()> {
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let [one, two, new] = ["Kit/One", "Kit/Two", "New"]
         .map(|name| PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")));
-    for (stays, named) in [(false, &new), (true, &new), (true, &one)] {
+    for (stays, back, named) in [
+        (false, false, &new),
+        (false, true, &new),
+        (true, false, &new),
+        (true, false, &one),
+    ] {
         let fixture = Fixture::new()?;
         let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
         let root = Path::new(&context.root);
@@ -5662,6 +5668,9 @@ fn a_push_of_a_moved_script_leaves_the_others_of_its_folder() -> Result<()> {
         args.replace_studio = false;
         args.changed_paths = vec![root.join(named)];
         super::moved_files::follow_before_push(context, bridge, &mut args, *named == one)?;
+        if back {
+            crate::system::files::atomic_write_file(&root.join(&one), b"return 1")?;
+        }
         let services = selected_push_delta_services(context, &args)?;
         let services = services.context("the script did not move")?;
         let sent = committed_push_to(&fixture, &["ReplicatedStorage"]);

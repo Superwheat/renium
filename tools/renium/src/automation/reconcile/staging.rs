@@ -35,7 +35,7 @@ pub(crate) fn packing_link_enforcement(
 }
 
 fn read_store_structure(bytes: &[u8]) -> Result<SettingsBytecode> {
-    if crate::settings::bytecode::blocks::is_block_store(bytes) {
+    if crate::settings::bytecode::blocks::reads_in_blocks(bytes) {
         crate::settings::bytecode::blocks::BlockStore::open(bytes)?.structure()
     } else {
         decode_settings_bytecode(bytes)
@@ -71,7 +71,7 @@ pub(super) fn has_inline_read_only_link_scripts(
         let SnapshotEntry::File(editor_bytes) = entry else {
             continue;
         };
-        let is_block = crate::settings::bytecode::blocks::is_block_store(editor_bytes);
+        let is_block = crate::settings::bytecode::blocks::reads_in_blocks(editor_bytes);
         let editor_doc = read_store_structure(editor_bytes)
             .with_context(|| format!("Could not read the store {}", path.display()))?;
         let service = settings_service_name(path, &editor_doc, &editor_doc)?;
@@ -154,7 +154,7 @@ pub(crate) fn pack_read_only_link_scripts_with(
         else {
             continue;
         };
-        let is_block = crate::settings::bytecode::blocks::is_block_store(editor_bytes);
+        let is_block = crate::settings::bytecode::blocks::reads_in_blocks(editor_bytes);
         let editor_doc = read_store_structure(editor_bytes)
             .with_context(|| format!("Could not read the store {}", path.display()))?;
         let service = settings_service_name(&path, &editor_doc, &editor_doc)?;
@@ -291,7 +291,7 @@ fn drop_stripped_package_links(
         let Some(SnapshotEntry::File(studio_bytes)) = studio.entries.get(&path) else {
             continue;
         };
-        if crate::settings::bytecode::blocks::is_block_store(studio_bytes) {
+        if crate::settings::bytecode::blocks::reads_in_blocks(studio_bytes) {
             let structure = crate::settings::bytecode::blocks::BlockStore::open(studio_bytes)
                 .and_then(|store| store.structure())
                 .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?;
@@ -307,7 +307,7 @@ fn drop_stripped_package_links(
         }
         let editor_link_parents = match editor.entries.get(&path) {
             Some(SnapshotEntry::File(bytes)) => {
-                let editor_doc = if crate::settings::bytecode::blocks::is_block_store(bytes) {
+                let editor_doc = if crate::settings::bytecode::blocks::reads_in_blocks(bytes) {
                     crate::settings::bytecode::blocks::BlockStore::open(bytes)
                         .and_then(|store| store.structure())
                 } else {

@@ -670,8 +670,9 @@ fn held_alike(
         .map(|row| (document.instances.get(row)).map(|named| named.settings_id.clone()))
         .collect::<Vec<_>>()
     };
-    let rows = (held.iter().enumerate())
-        .filter(|(_, held)| **held)
+    let as_written = stores[0].blocks_beside(&stores[1], false).unwrap();
+    let rows = (held.iter().zip(as_written).enumerate())
+        .filter(|(_, (held, as_written))| **held || *as_written)
         .flat_map(|(block, _)| stores[0].rows_of_block(block));
     for row in rows {
         if ids(was, row) != ids(now, row)
@@ -1050,7 +1051,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     };
-    if decode_settings_bytecode_container(&bytes).is_ok() || BlockStore::open(&v11).is_ok() {
+    if decode_settings_bytecode_container(&bytes).is_ok() || is_block_store(&v11) {
         return Err("law 1: a reader of one version took the other's file".into());
     }
     let mut oracle = decode_settings_bytecode(&v11).map_err(failed("law 2"))?;
