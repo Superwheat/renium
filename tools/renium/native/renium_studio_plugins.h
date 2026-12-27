@@ -1,7 +1,8 @@
 // The buttons, menus and questions of the plugins in Studio, listed and pressed
-// through Studio's own Qt 5. Each helper runs `ReniumStudioPlugins` on the
-// thread of Studio's windows. What is pressed is put into Qt's queue: it can
-// open a dialog that only returns once somebody answers it.
+// through Studio's own Qt 5, and the toolbar of its device emulator. Each
+// helper runs `ReniumStudioPlugins` on the thread of Studio's windows. What is
+// pressed is put into Qt's queue: it can open a dialog that only returns once
+// somebody answers it.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -167,13 +168,18 @@ inline std::vector<void*> Below(const void* parent, const char* name, void* kind
     return found.items();
 }
 
-inline std::vector<void*> Actions(const char* name = nullptr) {
+inline std::vector<void*> MainWindows() {
     QtList windows;
     Function(windows, RENIUM_QT("Widgets", "?topLevelWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ",
         "_ZN12QApplication15topLevelWidgetsEv"));
+    auto main = windows.items();
+    std::erase_if(main, [](void* window) { return !Is(window, "QMainWindow"); });
+    return main;
+}
+
+inline std::vector<void*> Actions(const char* name = nullptr) {
     std::vector<void*> actions;
-    for (const auto window : windows.items()) {
-        if (!Is(window, "QMainWindow")) continue;
+    for (const auto window : MainWindows()) {
         for (const auto action : Below(window, name,
                 RENIUM_QT("Widgets", "?staticMetaObject@QAction@@2UQMetaObject@@B", "_ZN7QAction16staticMetaObjectE")))
             if (Is(action, "PluginQAction") && Holds(action, "visible")) actions.push_back(action);
@@ -378,12 +384,27 @@ inline void Press(const std::string& id) {
     Later(actions.front(), "trigger");
 }
 
+// The switch of the device emulator's toolbar, while that is shown. Pressed
+// without it, the switch starts a device.
+inline void* DeviceToolbar() {
+    for (const auto window : MainWindows())
+        for (const auto action : Below(window, "deviceEmulatorToggleAction",
+                RENIUM_QT("Widgets", "?staticMetaObject@QAction@@2UQMetaObject@@B", "_ZN7QAction16staticMetaObjectE")))
+            if (Holds(action, "checked")) return action;
+    return nullptr;
+}
+
 // `request` is what to do and, on the lines after it, with what.
 inline std::string ReniumStudioPlugins(const std::string& request) {
     const auto end = request.find('\n');
     const auto what = request.substr(0, end);
     const auto with = end == std::string::npos ? "" : request.substr(end + 1);
     if (what == "list") return List();
+    if (what == "device-toolbar") {
+        const auto shown = DeviceToolbar();
+        if (shown && with == "close") Later(shown, "trigger");
+        return shown ? "true" : "false";
+    }
     if (what == "press") Press(with);
     else if (what == "files") UseOwnFileDialog(with == "own");
     else if (what == "fill") Fill(with);
