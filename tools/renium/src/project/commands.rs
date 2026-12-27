@@ -1470,9 +1470,11 @@ pub(crate) fn import_path_command(
         || PathBuf::from("src"),
         |project| project.project.source_root.clone(),
     );
-    let (destination, src_dir) = if let Some(path_json) = args.path_json.as_deref() {
+    let place = args.path_json.as_deref().map(parse_path_segments);
+    let place = place.transpose()?;
+    let (destination, src_dir) = if let Some(place) = &place {
         let loaded = loaded.as_ref().context("No Renium project was found")?;
-        let destination = import_path_json_destination(&source, loaded, path_json)?;
+        let destination = import_path_json_destination(&source, loaded, place)?;
         (destination, configured_src_dir)
     } else {
         let destination = args
@@ -1500,22 +1502,28 @@ pub(crate) fn import_path_command(
     }
     let PreparedImportPaths {
         writes,
-        results: file_results,
+        named,
         mut changed_paths,
-    } = prepare_import_path_files(&root, &files)?;
-    let mut result = json!({
-        "ok": true,
-        "source": source,
-        "destination": destination,
-        "files": file_results,
-        "dryRun": args.dry_run,
-    });
+    } = prepare_import_path_files(&root, &files, &destination)?;
+    let mut result = json!({ "ok": true });
+    if files.iter().any(|(_, target)| *target != destination) {
+        result["destination"] = json!(path_to_sourcemap_relative(&root, &destination));
+    }
+    for (action, mut names) in named {
+        let more = names.len().saturating_sub(IMPORTED_LISTED);
+        if more > 0 && action != "overwrite" {
+            names.truncate(IMPORTED_LISTED);
+            names.push(format!("+{more} more"));
+        }
+        result[action] = json!(names);
+    }
     if args.dry_run {
+        result["dryRun"] = json!(true);
         return print_json_output(&result, false);
     }
     apply_file_mutations(&writes, &[])?;
-    if let (Some(path_json), Some(project)) = (args.path_json.as_deref(), loaded.as_ref()) {
-        match crate::bytecode::edit::register_imported_script(project, path_json, &destination) {
+    if let (Some(place), Some(project)) = (&place, loaded.as_ref()) {
+        match crate::bytecode::edit::register_imported_script(project, place, &destination) {
             Ok(Some(instance)) => {
                 changed_paths.extend(
                     instance["changedPaths"]
@@ -1527,7 +1535,7 @@ pub(crate) fn import_path_command(
                 );
                 changed_paths.sort();
                 changed_paths.dedup();
-                result["storeInstance"] = instance;
+                result["settingsId"] = instance["settingsId"].clone();
             }
             Ok(None) => {}
             Err(error) => result["storeInstanceError"] = json!(format!("{error:#}")),
@@ -1627,14 +1635,13 @@ fn validate_import_destination_ownership(
 fn import_path_json_destination(
     source: &Path,
     loaded: &config::LoadedProject,
-    raw: &str,
+    segments: &[String],
 ) -> Result<PathBuf> {
-    let segments = parse_path_segments(raw)?;
     if segments.len() < 2 {
         bail!("--path-json must include a service and target name");
     }
     let mut relative = PathBuf::new();
-    for segment in &segments {
+    for segment in segments {
         if segment.trim().is_empty()
             || segment == "."
             || segment == ".."
@@ -1665,18 +1672,24 @@ fn import_path_json_destination(
     Ok(destination)
 }
 
+/// So many files of an imported folder are named one by one.
+pub(crate) const IMPORTED_LISTED: usize = 20;
+
 struct PreparedImportPaths {
     writes: BTreeMap<PathBuf, Vec<u8>>,
-    results: Vec<Value>,
+    /// The files by what the import does to them, those of a folder by their
+    /// paths in it.
+    named: BTreeMap<&'static str, Vec<String>>,
     changed_paths: Vec<PathBuf>,
 }
 
 fn prepare_import_path_files(
     root: &Path,
     files: &[(PathBuf, PathBuf)],
+    folder: &Path,
 ) -> Result<PreparedImportPaths> {
     let mut writes = BTreeMap::new();
-    let mut results = Vec::with_capacity(files.len());
+    let mut named = BTreeMap::<_, Vec<_>>::new();
     let mut changed_paths = Vec::with_capacity(files.len());
     for (source, destination) in files {
         let bytes =
@@ -1693,10 +1706,9 @@ fn prepare_import_path_files(
         } else {
             "create"
         };
-        results.push(json!({
-            "path": path_to_sourcemap_relative(root, destination),
-            "action": action,
-        }));
+        let below = if destination == folder { root } else { folder };
+        let name = path_to_sourcemap_relative(below, destination);
+        named.entry(action).or_default().push(name);
         if action != "unchanged" {
             writes.insert(destination.clone(), bytes);
             changed_paths.push(destination.clone());
@@ -1704,7 +1716,7 @@ fn prepare_import_path_files(
     }
     Ok(PreparedImportPaths {
         writes,
-        results,
+        named,
         changed_paths,
     })
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::project::commands::IMPORTED_LISTED;
 
 const STRUCTURED_FAILURE: &str = "command reported a structured failure";
 
@@ -1353,22 +1354,6 @@ fn sourcemap_writes_prints_filters_and_reads_the_cache() {
     );
 }
 
-fn import_result(
-    destination: &str,
-    action: &str,
-    path: &str,
-    source: &str,
-    dry_run: bool,
-) -> Value {
-    json!({
-        "destination": destination,
-        "dryRun": dry_run,
-        "files": [{"action": action, "path": path}],
-        "ok": true,
-        "source": source,
-    })
-}
-
 #[test]
 fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
     let fx = Fixture::new("import-path");
@@ -1393,31 +1378,9 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
     ]);
     assert_eq!(
         dry,
-        import_result(
-            "<root>/src/ServerScriptService/Shared.luau",
-            "create",
-            "src/ServerScriptService/Shared.luau",
-            "<root>/imports/Shared.luau",
-            true
-        )
+        json!({"ok": true, "dryRun": true, "create": ["src/ServerScriptService/Shared.luau"]})
     );
     assert!(!fx.exists("src/ServerScriptService/Shared.luau"));
-    let mut created = import_result(
-        "<root>/src/ServerScriptService/Shared.luau",
-        "create",
-        "src/ServerScriptService/Shared.luau",
-        "<root>/imports/Shared.luau",
-        false,
-    );
-    created["storeInstance"] = json!({
-        "adoptedSource": "<root>/src/ServerScriptService/Shared.luau",
-        "changedPaths": ["<root>/instances/ServerScriptService.renium"],
-        "index": 1,
-        "ok": true,
-        "pathOrdinals": [1, 1],
-        "pathSegments": ["ServerScriptService", "Shared"],
-        "settingsFile": "<root>/instances/ServerScriptService.renium",
-    });
     let mut answer = fx
         .text(&[
             "ip",
@@ -1428,10 +1391,12 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
             &root,
         ])
         .ok();
-    let id = answer["storeInstance"]["settingsId"].take();
+    let id = answer["settingsId"].take();
     assert!(id.as_str().unwrap().starts_with("editor:"), "{id}");
-    created["storeInstance"]["settingsId"] = Value::Null;
-    assert_eq!(answer, created);
+    assert_eq!(
+        answer,
+        json!({"ok": true, "create": ["src/ServerScriptService/Shared.luau"], "settingsId": null})
+    );
     assert_eq!(
         fs::read_to_string(fx.root.join("src/ServerScriptService/Shared.luau")).unwrap(),
         "return 'shared'\n"
@@ -1446,13 +1411,7 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
             &root
         ])
         .ok(),
-        import_result(
-            "<root>/src/ServerScriptService/Shared.luau",
-            "unchanged",
-            "src/ServerScriptService/Shared.luau",
-            "<root>/imports/Shared.luau",
-            false
-        )
+        json!({"ok": true, "unchanged": ["src/ServerScriptService/Shared.luau"]})
     );
     fs::write(&shared, "return 'shared v2'\n").unwrap();
     assert_eq!(
@@ -1464,8 +1423,8 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
             "-r",
             &root
         ])
-        .ok()["files"][0]["action"],
-        json!("overwrite")
+        .ok()["overwrite"],
+        json!(["src/ServerScriptService/Shared.luau"])
     );
     assert_eq!(
         fs::read_to_string(fx.root.join("src/ServerScriptService/Shared.luau")).unwrap(),
@@ -1476,16 +1435,16 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
             "ip",
             &boot,
             "--path-json",
-            "[\"ServerScriptService\",\"Boot\"]",
+            "ServerScriptService.Boot",
             "-r",
             &root,
         ])
         .ok();
     assert_eq!(
-        script["destination"],
-        json!("<root>/src/ServerScriptService/Boot.server.luau")
+        script["create"],
+        json!(["src/ServerScriptService/Boot.server.luau"])
     );
-    assert_ne!(script["storeInstance"]["settingsId"], id);
+    assert_ne!(script["settingsId"], id);
     let pack = fx
         .text(&[
             "ip",
@@ -1496,10 +1455,7 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
             &root,
         ])
         .ok();
-    assert_eq!(
-        pack["destination"],
-        json!("<root>/src/ServerScriptService/Pack.luau")
-    );
+    assert_eq!(pack["create"], json!(["src/ServerScriptService/Pack.luau"]));
     assert_eq!(
         fx.names("ServerScriptService"),
         ["ServerScriptService", "Shared", "Boot", "Pack"]
@@ -1508,6 +1464,34 @@ fn import_path_copies_scripts_and_folders_and_registers_store_instances() {
         fx.read_store("ServerScriptService").instances[2].class_name,
         "Script"
     );
+    let tree = fx.path("imports/tree");
+    let folder = [
+        "ip",
+        &tree,
+        "--destination",
+        "src/ServerStorage/Tree",
+        "-r",
+        &root,
+    ];
+    fs::create_dir_all(fx.path("src/ServerStorage/Tree")).unwrap();
+    fs::write(fx.path("src/ServerStorage/Tree/a.luau"), "return 'old'\n").unwrap();
+    assert_eq!(
+        fx.text(&folder).ok(),
+        json!({
+            "ok": true,
+            "destination": "src/ServerStorage/Tree",
+            "create": ["deep/b.server.luau"],
+            "overwrite": ["a.luau"],
+        })
+    );
+    for more in 0..IMPORTED_LISTED {
+        fs::write(format!("{tree}/c{more:02}.luau"), "return 1\n").unwrap();
+    }
+    let many = fx.text(&folder).ok();
+    assert_eq!(many["unchanged"], json!(["a.luau", "deep/b.server.luau"]));
+    assert_eq!(many["create"].as_array().unwrap().len(), IMPORTED_LISTED);
+    let last = fx.text(&folder).ok()["unchanged"][IMPORTED_LISTED].take();
+    assert_eq!(last, json!("+2 more"));
 }
 
 #[test]

@@ -1330,11 +1330,9 @@ pub(crate) fn pushed_script_files(
 /// store-backed gets its store instance too, so builds and pushes see it.
 pub(crate) fn register_imported_script(
     loaded: &crate::project::config::LoadedProject,
-    path_json: &str,
+    segments: &[String],
     destination: &Path,
 ) -> Result<Option<Value>> {
-    let segments: Vec<String> =
-        serde_json::from_str(path_json).context("--path-json must be a JSON string array")?;
     let file_name = destination
         .file_name()
         .and_then(|name| name.to_str())
@@ -1342,7 +1340,7 @@ pub(crate) fn register_imported_script(
     register_script_file(
         loaded,
         ScriptFileEntry {
-            segments: &segments,
+            segments,
             file_name,
             source: None,
             pushes: false,
