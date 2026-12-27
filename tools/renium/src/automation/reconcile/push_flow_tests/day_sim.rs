@@ -65,6 +65,9 @@ struct Day<'a> {
     /// The marks that may come back: such as the names a file put into a folder
     /// gave back to the folders above it.
     revived: BTreeSet<String>,
+    /// The marks that pulls of one service took out of the files since the last
+    /// save or sync of all: Studio may have what had them in another service.
+    taken_out: BTreeSet<String>,
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
@@ -607,6 +610,7 @@ impl<'a> Day<'a> {
             cleared: HashSet::new(),
             copied: BTreeSet::new(),
             revived: BTreeSet::new(),
+            taken_out: BTreeSet::new(),
             moved: Vec::new(),
             sent: Rc::default(),
             tracker: fixture.tracker.clone(),
@@ -628,6 +632,7 @@ impl<'a> Day<'a> {
             .open(&self.place)?
             .set_modified(UNIX_EPOCH + Duration::from_secs(self.clock))?;
         self.saved = self.studio.borrow().clone();
+        self.taken_out.clear();
         self.saved_dropped.clone_from(&self.dropped[1]);
         self.saved_alone = (studio_marks(&self.saved).into_keys())
             .filter(|mark| !self.synced.contains(mark))
@@ -685,6 +690,7 @@ impl<'a> Day<'a> {
         // The sync that place goes back to knows nothing of these, and what
         // stands above a script of the files is theirs again.
         self.revived.extend(self.saved_alone.iter().cloned());
+        self.revived.append(&mut self.taken_out);
         for script in self.scripts()? {
             let place = names_of(script.strip_prefix("src")?);
             let studio = self.studio.borrow();
@@ -2216,6 +2222,15 @@ impl<'a> Day<'a> {
             let there = self.file_marks(Some(one))?;
             let elsewhere = after[0].keys().filter(|mark| !there.contains_key(*mark));
             self.revived.extend(elsewhere.cloned());
+        }
+        let pulled = answer.text.contains("\"services\":");
+        if answer.one.is_some() && pulled {
+            let gone = before[0]
+                .keys()
+                .filter(|mark| !after[0].contains_key(*mark));
+            self.taken_out.extend(gone.cloned());
+        } else if answer.one.is_none() && (pulled || answer.live && !answer.held) {
+            self.taken_out.clear();
         }
         // What a place has again when it opens, a push leaves in Studio while a
         // store that may have held it is away.
@@ -3927,7 +3942,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
-            7500062, 7900198, 8000053, 8000261, 8000347, 1006014453,
+            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 1006014453,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
