@@ -132,6 +132,7 @@ This release cuts token use and test times, runs commands for different Studios 
 - **Scripts inside a script that moved or was deleted.** Moving `Shop/init.luau` to another folder while deleting `Shop/Sub.luau` no longer leaves `Sub` stuck in Studio (or causes later sync conflicts). Deleting a script's folder along with its scripts no longer leaves an empty Folder of that name in Studio when `rbx ps` runs.
 - **Copy placed at a renamed script's old path.** After renaming or moving a script and placing a file with the same text at its old path, Studio no longer keeps an empty script there while the push reports verified. The script now receives its text.
 - **Edited script beside a copy of its old text in a renamed folder.** When a script was edited while a copy of its old text sat beside it and the folder above them was renamed, `rbx ps` and `rbx lon` no longer overwrite the copy or delete the edited script's file (0.7.7 had this fault too).
+- **Script moved into a folder named after another moved script.** When several scripts moved in the files at once and one went into a folder named after another script that also moved (for example, `Tool.luau` became `Tool/Main.luau` and `Sword.luau` moved to `Tool/Sword.luau`), the next push or Live Sync could place `Sword` in both `Tool` and below `Main`, or only below `Main`, where no file exists. No text was lost. It now appears once in Studio, matching its file (0.7.7 had this fault too).
 
 **Live Sync, pushes, pulls, and conflicts**
 
