@@ -2539,6 +2539,7 @@ pub(crate) fn ensure_project_file(root: &Path, source_root: &Path) -> Result<Pat
     let path = root.join(PROJECT_FILE_NAME);
     fs::create_dir_all(root).with_context(|| format!("Failed to create {}", root.display()))?;
     atomic_write_file(&path, &minimal_project_file(source_root)?)?;
+    crate::system::listing::list_again();
     Ok(path)
 }
 

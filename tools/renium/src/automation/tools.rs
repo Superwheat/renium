@@ -29,7 +29,7 @@ use crate::project::sourcemap::{
     SourcemapNode, build_project_sourcemap_with_loaded, load_existing_sourcemap_root,
 };
 use crate::system::files::{canonical_path, service_settings_path};
-use crate::system::listing::{ListedOnce, Listing};
+use crate::system::listing::Listing;
 
 use super::commands::daemon_result;
 use super::script_query::{self, Query, Ranking};
@@ -1156,12 +1156,12 @@ pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
     source_tree(source).0
 }
 
-/// `script_files` of each folder in turn.
+/// The script files below each folder in turn.
 pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let _once = ListedOnce::begin();
-    Listing::of_all(folders.iter().filter(|folder| folder.is_dir()));
-    let files = folders.iter().map(|folder| script_files(folder));
-    files.collect::<Vec<_>>().concat()
+    let listing = Listing::of_all(folders);
+    let files = folders.iter().flat_map(|folder| listing.under(folder));
+    let scripts = files.filter(|file| has_script_extension(file));
+    scripts.cloned().collect()
 }
 
 /// The name a script file goes by without its folder: its file name without

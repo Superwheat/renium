@@ -717,7 +717,8 @@ fn high_level_context(
     }
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
-    let projection = loaded.as_ref().map(config::stage_project).transpose()?;
+    let staged = |loaded| config::stage_one_service(loaded, service);
+    let projection = loaded.as_ref().map(staged).transpose()?;
     let service_dir = projection
         .as_ref()
         .map_or(canonical_service_dir, |stage| stage.root().join(service));

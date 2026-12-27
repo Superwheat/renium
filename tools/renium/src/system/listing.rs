@@ -1,6 +1,7 @@
 //! The files below a folder of sources, listed once for all that one read of
 //! a project asks about them.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -44,13 +45,22 @@ pub(crate) struct Listing {
     unread: Vec<(PathBuf, String)>,
 }
 
-thread_local! {
-    static HELD: RefCell<Option<Vec<Arc<Listing>>>> = const { RefCell::new(None) };
+/// What was read while `ListedOnce` lives.
+#[derive(Default)]
+struct Held {
+    listings: Vec<Arc<Listing>>,
+    /// What `held_once` read, each with what was asked for.
+    answers: Vec<Box<dyn Any>>,
 }
 
-/// While it lives, this thread lists each folder once: for what reads the
-/// files of a project and changes none of them. The private copies it makes of
-/// them, which it does change, are not among them.
+thread_local! {
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+/// While it lives, this thread lists each folder once and reads once what goes
+/// through `held_once`: for what reads the files of a project and changes none
+/// of them. The private copies it makes of them, which it does change, are not
+/// among them.
 pub(crate) struct ListedOnce {
     outermost: bool,
     of_this_thread: PhantomData<*const ()>,
@@ -86,7 +96,35 @@ pub(crate) fn stop_holding() {
 
 /// The folders are listed anew from here on: this thread changed files.
 pub(crate) fn list_again() {
-    HELD.with_borrow_mut(|held| held.iter_mut().for_each(Vec::clear));
+    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| *held = Held::default()));
+}
+
+/// What `read` gives for `asked`, read once while `ListedOnce` lives, unless
+/// it no longer `stands`.
+pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let found = HELD.with_borrow(|held| {
+        let answers = held.iter().flat_map(|held| held.answers.iter().rev());
+        let mut answers = answers.filter_map(|held| held.downcast_ref::<(K, T)>());
+        answers.find_map(|(known, answer)| (*known == asked).then(|| answer.clone()))
+    });
+    if let Some(found) = found.filter(stands) {
+        return Ok(found);
+    }
+    let answer = read()?;
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.answers.push(Box::new((asked, answer.clone())));
+        }
+    });
+    Ok(answer)
+}
+
+pub(crate) fn is_private(path: &Path) -> bool {
+    path.iter().any(|part| part == ".renium")
 }
 
 /// What stands at and below `paths` of the folder `root`, each place once, by
@@ -173,12 +211,11 @@ impl Listing {
         }
         let _span = crate::app::profile::span("folders listed");
         let read = Arc::new(Self::read(&folders));
-        let is_private = |folder: &PathBuf| folder.iter().any(|part| part == ".renium");
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held
-                && !folders.iter().any(is_private)
+                && !folders.iter().any(|folder| is_private(folder))
             {
-                held.push(Arc::clone(&read));
+                held.listings.push(Arc::clone(&read));
             }
         });
         read
@@ -187,7 +224,7 @@ impl Listing {
     /// The listing this thread holds of `folders` (`ListedOnce`).
     fn held(folders: &[impl AsRef<Path>]) -> Option<Arc<Self>> {
         HELD.with_borrow(|held| {
-            let mut held = held.iter().flatten();
+            let mut held = held.iter().flat_map(|held| &held.listings);
             let lists = |listing: &&Arc<Self>| folders.iter().all(|at| listing.lists(at.as_ref()));
             held.find(lists).cloned()
         })

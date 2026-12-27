@@ -170,7 +170,10 @@ pub(crate) fn add_engine_instances(
         add_missing_parents(settings_file, &inside, pushes)?;
     }
     let Some(other) = others.first() else {
-        return super::lock_or_create_service_store(settings_file, &service).map(drop);
+        return match is_gone(settings_file) {
+            true => super::lock_or_create_service_store(settings_file, &service).map(drop),
+            false => Ok(()),
+        };
     };
     let of_service = crate::project::storage::service_of_store(settings_file);
     if super::find_service_store(settings_file).is_err()

@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +30,7 @@ use crate::system::files::{
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
     symlink_refusal, unless_gone,
 };
-use crate::system::listing::Listing;
+use crate::system::listing::{Listing, held_once, list_again};
 use crate::system::text::few;
 
 use super::adapter_format::{
@@ -365,6 +366,51 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     let services = stage_services(loaded, &copy.0, staged_services(loaded)?)?;
     let whole = !has_some_services(&loaded.root);
     complete_outward_references(&services, (&copy.0, &copy.0), whole)?;
+    Ok(ProjectionStage::of_copy(copy, services))
+}
+
+/// `stage_project` for what reads this service alone: it stands as in the
+/// whole project, and nothing is composed for it that it does not name. One
+/// that has its instances in its own folder and store is read there.
+pub fn stage_one_service(loaded: &LoadedProject, service: &str) -> Result<ProjectionStage> {
+    let _span = crate::app::profile::span("project stage");
+    /// The files of the project, which its reads look into together.
+    #[derive(PartialEq)]
+    struct AskedOwn(PathBuf);
+    let own = held_once(
+        AskedOwn(loaded.path.clone()),
+        |_| true,
+        || {
+            validate_project(loaded)?;
+            let own = match project_requires_temporary_stage(loaded)? {
+                true => Some((OwnFiles::of(loaded)?, staged_services(loaded)?)),
+                false => None,
+            };
+            Ok(Rc::new(own))
+        },
+    )?;
+    let Some((own, filled)) = own.as_ref().as_ref().filter(|(own, _)| !own.hold(service)) else {
+        return Ok(unstaged_project(loaded));
+    };
+    let copy = StageRoot(fresh_projection_stage(
+        &loaded.root.join(".renium").join("build-staging"),
+        "",
+    )?);
+    let composed = |services: BTreeSet<&str>| {
+        let services = services
+            .into_iter()
+            .filter(|service| filled.contains(*service));
+        stage_services(loaded, &copy.0, services.map(str::to_string).collect())
+    };
+    let mut services = composed(BTreeSet::from([service]))?;
+    let named = services.values().flat_map(|record| &record.outward);
+    let named = named
+        .map(String::as_str)
+        .filter(|named| *named != service && !own.hold(named));
+    let named = composed(named.collect())?;
+    let whole = !has_some_services(&loaded.root);
+    complete_outward_references(&services, (&copy.0, &own.source_root), whole)?;
+    services.extend(named);
     Ok(ProjectionStage::of_copy(copy, services))
 }
 
@@ -2637,6 +2683,7 @@ pub fn map_sources(loaded: &mut LoadedProject) -> Result<BTreeMap<String, String
     if !placed.is_empty() || !loaded.project.sync_rules.is_empty() {
         let text = serde_json::to_string_pretty(&serde_json::to_value(&loaded.project)?)? + "\n";
         atomic_write_file(&loaded.path, text.as_bytes())?;
+        list_again();
     }
     Ok(placed)
 }

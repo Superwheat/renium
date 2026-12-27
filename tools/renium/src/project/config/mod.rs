@@ -40,6 +40,7 @@ mod validation;
 mod write_back;
 
 use crate::system::LockRecover;
+use crate::system::listing::{held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{localization_csv_to_json, localization_json_to_csv};
@@ -65,7 +66,7 @@ use projection::{
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
     nothing_to_build, project_requires_temporary_stage, project_structural_store,
-    project_structural_store_path, stage_project, stage_project_cached,
+    project_structural_store_path, stage_one_service, stage_project, stage_project_cached,
     staged_target_is_declarative, unbuilt_sources_note,
 };
 use syncback::{
@@ -3045,10 +3046,33 @@ pub fn load_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Loa
     try_load_project(explicit, start)?.ok_or_else(|| no_project(start))
 }
 
+/// What decides which project a load gives, while its files stay as they are.
+#[derive(PartialEq)]
+struct AskedProject {
+    explicit: Option<PathBuf>,
+    start: Option<PathBuf>,
+    place: Option<String>,
+    named_root: Option<PathBuf>,
+}
+
 pub fn try_load_project(
     explicit: Option<&Path>,
     start: Option<&Path>,
 ) -> Result<Option<LoadedProject>> {
+    let asked = AskedProject {
+        explicit: explicit.map(Path::to_path_buf),
+        start: start.map(Path::to_path_buf),
+        place: crate::app::context::place_selector(),
+        named_root: crate::app::context::named_root(),
+    };
+    let stands = |held: &Option<LoadedProject>| {
+        held.as_ref()
+            .is_none_or(|loaded| !is_private(&loaded.root) && super::storage::is_prepared(loaded))
+    };
+    held_once(asked, stands, || read_project(explicit, start))
+}
+
+fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<LoadedProject>> {
     let _span = crate::app::profile::span("project configuration load");
     let Some(path) = try_resolve_project_path(explicit, start)? else {
         return Ok(None);
@@ -4583,6 +4607,35 @@ fn print_json(value: &Value, pretty: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_is_loaded_once_while_a_read_lasts() {
+        use crate::system::listing::{ListedOnce, list_again};
+        let root = crate::tests::support::temp_dir("project-held");
+        let file = root.join(PROJECT_FILE_NAME);
+        let put = |source: &str| {
+            let project = json!({ "schemaVersion": 1, "sourceRoot": source });
+            fs::write(&file, project.to_string()).unwrap();
+        };
+        let source = |start: &Path| {
+            let loaded = load_project(None, Some(start)).unwrap();
+            path_slash(&loaded.project.source_root)
+        };
+        put("one");
+        let held = ListedOnce::begin();
+        assert_eq!(source(&root), "one");
+        put("two");
+        assert_eq!(source(&root), "one");
+        crate::project::storage::forget(&root);
+        assert_eq!(source(&root), "two");
+        put("three");
+        list_again();
+        assert_eq!(source(&root), "three");
+        put("four");
+        drop(held);
+        assert_eq!(source(&root), "four");
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn earlier_user_settings_are_read_in_place_and_moved_by_a_save() -> Result<()> {
