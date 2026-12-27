@@ -298,6 +298,38 @@ pub(crate) fn studio_log_end(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&end).into_owned())
 }
 
+/// Whether a line of a log begins an entry. A message of several lines goes on
+/// without a stamp.
+fn is_stamped(line: &str) -> bool {
+    line.get(10..11) == Some("T")
+}
+
+/// Why this Studio could not save its place to the file, for a save that began
+/// at some moment, in Studio's own words.
+pub(crate) fn failed_save(pid: u32, began: SystemTime) -> Option<String> {
+    failed_save_in_log(&studio_log_end(pid)?, &log_stamp(began))
+}
+
+fn failed_save_in_log(text: &str, began: &str) -> Option<String> {
+    let mut lines = (text.lines()).skip_while(|line| !is_stamped(line) || *line < began);
+    let mut reason = String::new();
+    while let Some(line) = lines.next() {
+        if line.contains("displayLocalSaveResult - local save failure") {
+            return Some(reason);
+        }
+        if let Some((_, message)) = line.split_once("Error saving file '") {
+            let more = lines.clone().take_while(|line| !is_stamped(line));
+            let told = [message].into_iter().chain(more).collect::<Vec<_>>();
+            let told = told.join(" ");
+            let words = told
+                .split_once("' - ")
+                .map_or(told.as_str(), |(_, why)| why);
+            reason = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+    None
+}
+
 /// How a test closed that was stopped at some moment.
 #[derive(Default)]
 pub(crate) struct Closing {
@@ -351,9 +383,7 @@ pub(crate) fn closing(pids: impl IntoIterator<Item = u32>, began: SystemTime) ->
 const CLOSE_ERROR: &str = "[FLog::CloseDataModel] onBoundCloseFunctionError - ";
 
 fn close_errors_in_log(text: &str, began: &str) -> Vec<Value> {
-    // A message of several lines goes on without a stamp.
-    let since = |line: &str| line.get(10..11) == Some("T") && line >= began;
-    let mut lines = text.lines().skip_while(|line| !since(line));
+    let mut lines = (text.lines()).skip_while(|line| !is_stamped(line) || *line < began);
     let mut errors = Vec::<Value>::new();
     while let Some(line) = lines.next() {
         let error = if let Some((_, message)) = line.split_once(CLOSE_ERROR) {
@@ -2059,6 +2089,33 @@ mod tests {
                 "BindToClose in ServerScriptService.Saves was cut off after 30 s",
                 "BindToClose in ServerScriptService.Stats was still running after 30 s",
             ]
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_told_in_studios_words() {
+        let log = "2026-12-27T02:02:30.000Z,2213.5,c11c,6,Error [FLog::CreatorError] Error: Error saving file 'C:/A b.rbxl' - An earlier one.\r
+2026-12-27T02:02:30.001Z,2213.6,5a4c,6,Info [FLog::DataModelLocalFileSaver] displayLocalSaveResult - local save failure '' for C:/A b.rbxl\r
+2026-12-27T02:02:31.857Z,2214.8,c11c,6,Info [FLog::DataModelLocalFileSaver] about to saveDataModelToLocalFile\r
+2026-12-27T02:02:32.850Z,2215.8,0a7c,6,Info [FLog::DataModelLocalFileSaver] saveDataModelToLocalFile failed in 993 ms\r
+2026-12-27T02:02:32.851Z,2215.8,0a7c,6,Error [FLog::CreatorError] Error: Error saving file 'C:/A b.rbxl' - Failed to save to file 'C:/A b.rbxl'.\r
+\r
+Existing data has not been overwritten. New data is temporarily saved in 'C:/A.rbxl'. - 'boost::filesystem::rename: Access is denied'\r
+2026-12-27T02:02:32.852Z,2215.8,5a4c,6,Info [FLog::Other] unrelated\r
+";
+        let failed = |log: &str| super::failed_save_in_log(log, "2026-12-27T02:02:31.800");
+        assert_eq!(failed(log), None);
+        let end = |how: &str| {
+            format!(
+                "{log}2026-12-27T02:02:32.853Z,2215.8,5a4c,6,Info [FLog::DataModelLocalFileSaver] displayLocalSaveResult - local save {how}\n"
+            )
+        };
+        assert_eq!(failed(&end("success")), None);
+        assert_eq!(
+            failed(&end("failure '' for C:/A b.rbxl")).as_deref(),
+            Some(
+                "Failed to save to file 'C:/A b.rbxl'. Existing data has not been overwritten. New data is temporarily saved in 'C:/A.rbxl'. - 'boost::filesystem::rename: Access is denied'"
+            )
         );
     }
 

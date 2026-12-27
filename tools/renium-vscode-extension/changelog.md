@@ -9,6 +9,7 @@
 - **A lost sign-in is named at once.** When the windows of a test with players show the Roblox sign-in instead of the place, `rbx play -s` says so as soon as the first one asks. Before, it waited 100 s and then advised to start again.
 - **Long work no longer brings up "user_Renium.rbxm is not responding".** Studio showed this box when one step took longer than 10 s, for example when `rbx l` added 200,000 instances while Live Sync ran, or when the computer stood still for that long. Every command may now work for 90 s without a break. If a chunk still blocks Studio after its time limit, Renium answers the box itself, so that Studio goes on and nobody has to click. While the box is open, `rbx` names it instead of reporting an overloaded computer.
 - **The box closes with its Studio.** When a Studio crashed or was closed while this box was open, the box stayed on the screen until someone clicked it. Renium now removes it on Windows, macOS, and Linux.
+- **A save that Studio cannot make ends at once.** When the folder is read-only, the disk is full, or another program holds the file, `rbx save` and every command that saves the place now give Studio's reason and close its "Save File Failure" box. Before, they waited 120 s, and the box stayed open until someone clicked it.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
 ### Improvements
 

@@ -1305,6 +1305,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = written_at(file)?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
+    let began = std::time::SystemTime::now();
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
@@ -1312,16 +1313,34 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
-    wait_until_written(file, before, studio.pid)
+    wait_until_written(file, before, began, studio.pid)
 }
 
-fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> Result<()> {
+/// Waits for the save that Studio `began`, whose file was written `before`.
+fn wait_until_written(
+    file: &Path,
+    before: std::time::SystemTime,
+    began: std::time::SystemTime,
+    pid: u32,
+) -> Result<()> {
     use crate::studio::native::serializer::STUDIO_SAVE_TIMEOUT;
+    const LOG_STEP: Duration = Duration::from_millis(500);
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
+    let mut log_read = Instant::now();
     while !place_written_since(file, before).unwrap_or(false) {
         if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
+        }
+        if log_read.elapsed() >= LOG_STEP {
+            if let Some(reason) = crate::studio::diagnosis::failed_save(pid, began) {
+                let closed = crate::studio::automation::plugins::close_notice(pid);
+                let left = closed.err().map_or_else(String::new, |error| {
+                    format!(". Studio's box about it is still open: {error:#}")
+                });
+                bail!("Studio could not save the place. {reason}{left}");
+            }
+            log_read = Instant::now();
         }
         if Instant::now() >= deadline {
             bail!(
@@ -6817,9 +6836,46 @@ mod tests {
         std::fs::write(&file, "</roblox>").unwrap();
         let now = file.metadata().unwrap().modified().unwrap();
         assert!(!place_written_since(&file, now).unwrap());
-        let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
+        let closed = wait_until_written(&file, now, now, u32::MAX - 1).unwrap_err();
         assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Stands in for a Studio that logs why it could not save.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_save_that_studio_gave_up_is_not_waited_for() {
+        let folder =
+            crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-save-")
+                .unwrap();
+        let [file, log] = ["Place.rbxl", "0.751_Studio_1_last.log"].map(|name| folder.join(name));
+        std::fs::write(&file, "0").unwrap();
+        let before = written_at(&file).unwrap();
+        let began = std::time::SystemTime::now();
+        let stamp = crate::app::report::utc_stamp(began + Duration::from_secs(1));
+        let stamp = stamp.replace('Z', ".000Z");
+        std::fs::write(
+            &log,
+            format!(
+                "{stamp},9.1,0a7c,6,Error [FLog::CreatorError] Error: Error saving file 'Z:/Place.rbxl' - Failed to save it.\n\
+                 {stamp},9.2,5a4c,6,Info [FLog::DataModelLocalFileSaver] displayLocalSaveResult - local save failure '' for Z:/Place.rbxl\n"
+            ),
+        )
+        .unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::fs::File::open(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let failed = wait_until_written(&file, before, began, studio.id()).unwrap_err();
+        let took = started.elapsed();
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let said = "Studio could not save the place. Failed to save it.";
+        assert!(failed.to_string().starts_with(said), "{failed}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 
     /// Studio writes a place beside its file, then moves it over the file.
