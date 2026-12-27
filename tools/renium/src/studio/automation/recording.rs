@@ -2633,7 +2633,7 @@ mod tests {
         let temp = temp_path_for(&output);
         let options = RecordingOptions {
             fps: 30.0,
-            max_seconds: 0.4,
+            max_seconds: 30.0,
             audio: true,
             ..options(&output)
         };
@@ -2647,6 +2647,7 @@ mod tests {
         let (ready_tx, _ready_rx) = mpsc::sync_channel(1);
         let frame = |k: u32| picture(64, 32, |x, _| [((k * 17) % 255) as u8, x as u8, 200, 255]);
         let mut n = 0u32;
+        let stop = AtomicBool::new(false);
         let res = drive_recording(
             video,
             (Some(tap_rx), None, None),
@@ -2655,12 +2656,13 @@ mod tests {
                     Ok(None)
                 } else {
                     n += 1;
+                    stop.store(n >= 12, Ordering::Relaxed);
                     Ok(Some((frame(n), Instant::now())))
                 }
             },
             (frame(0), Instant::now()),
             &options,
-            (&AtomicBool::new(false), ready_tx, &temp),
+            (&stop, ready_tx, &temp),
         )?;
         assert!(output.is_file());
         assert!(res.frames > 1);
