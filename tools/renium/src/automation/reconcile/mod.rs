@@ -113,8 +113,7 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
-use aside::sent_aside;
-pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside, told_aside};
+pub(crate) use aside::{Aside, edited_aside, keep_aside, sent_aside, settle_aside, told_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;

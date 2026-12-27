@@ -846,6 +846,13 @@ impl ExportProjectStage {
         config::unheld_note(&self.unheld.lock_recover())
     }
 
+    /// The files edited since a sync told of what Studio changed there.
+    pub(crate) fn edited(&self) -> BTreeSet<PathBuf> {
+        let unheld = self.unheld.lock_recover();
+        let edited = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Edited);
+        edited.map(|unheld| unheld.path.clone()).collect()
+    }
+
     /// The files that the project maps only since the last sync.
     pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
         let unheld = self.unheld.lock_recover();
@@ -7194,12 +7201,15 @@ mod publication_tests {
 
     /// An edit of the file that makes the script is left aside with what Studio
     /// changed in it until a sync told of that, and is one to send from then on.
+    /// Once it is sent, what Studio changes there after that is told again.
     fn edited_once_told(
         root: &Path,
         files: &SyncedFiles,
         capture: &dyn Fn(&SyncedFiles) -> Result<ExportProjectStage>,
     ) -> Result<()> {
-        use crate::automation::reconcile::{SnapshotEntry, capture_snapshot, told_aside};
+        use crate::automation::reconcile::{
+            SnapshotEntry, capture_snapshot, sent_aside, told_aside,
+        };
         let data = PathBuf::from("src/kit/Data.json");
         let both = |stage: &ExportProjectStage| -> Result<[Option<SnapshotEntry>; 2]> {
             let own = capture_snapshot(root, stage.publish_paths())?;
@@ -7221,7 +7231,17 @@ mod publication_tests {
             assert_eq!(stage.unheld_note().is_none(), sent, "{text}");
             let studio = if sent { "[1]" } else { text };
             assert!(both(&stage)? == [holds(text), holds(studio)], "{text}");
+            let edited = stage.edited();
+            assert_eq!(edited.contains(&data), sent, "{text}");
+            sent_aside(&files.path, |path| edited.contains(path))?;
         }
+        let scopes = [data.clone()];
+        let hashes = collect_publish_hashes(root, &scopes)?;
+        let files = (files.clone()).remember(&scopes, &[], &hashes, SettledFiles::new())?;
+        fs::write(root.join(&data), "[4]")?;
+        let stage = capture(&files)?;
+        assert!(!stage.unheld().is_empty());
+        assert!(both(&stage)? == [holds("[4]"), holds("[4]")]);
         Ok(())
     }
 

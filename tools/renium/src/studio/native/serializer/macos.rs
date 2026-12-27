@@ -80,6 +80,7 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
+        NativeOperation::MeshWait => mesh_wait::probe(pid),
         NativeOperation::BackgroundLaunch
         | NativeOperation::SignIn
         | NativeOperation::TestPanels
@@ -122,6 +123,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::InstanceLimit => instance_limit(path),
+        NativeOperation::MeshWait => mesh_wait::readings(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -245,6 +247,8 @@ mod fps;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
+#[path = "macos_mesh_wait.rs"]
+mod mesh_wait;
 #[path = "macos_pace.rs"]
 mod pace;
 #[path = "macos_panels.rs"]
@@ -255,6 +259,7 @@ mod properties;
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use mesh_wait::end_mesh_waits;
 pub(crate) use pace::skip_waits;
 pub(crate) use panels::{find_panels, hold_panels};
 #[cfg(target_arch = "aarch64")]

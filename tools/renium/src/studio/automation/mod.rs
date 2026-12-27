@@ -5278,6 +5278,7 @@ fn launch_play_session(
     let mut last_progress = started;
     let mut last_seen = (false, 0usize);
     let mut ask_again = started;
+    let mut unseen = started;
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server_ready = clients
@@ -5300,7 +5301,9 @@ fn launch_play_session(
         }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
-        ask_again = Instant::now() + PLAY_POLL.max(asked.elapsed() * 2);
+        let now = Instant::now();
+        ask_again = now + PLAY_POLL.max((now - asked) * 2);
+        unseen = unseen_since(unseen, asked, now, status.is_ok());
         let last_status = match &status {
             Ok(status) => {
                 let serves = watch.serves();
@@ -5326,7 +5329,7 @@ fn launch_play_session(
         if own_windows {
             watch.check_windows()?;
         }
-        if plan.start_was_ignored(started.elapsed(), watch.begun) {
+        if plan.start_was_ignored(unseen.elapsed(), watch.begun) {
             return Ok(LaunchOutcome::Ignored(format!(
                 "no sign of the test {} s after the start request",
                 plan.sign_timeout().as_secs()
@@ -5343,6 +5346,13 @@ fn launch_play_session(
             return Err(start_timeout_error(plan, last_seen, &last_status));
         }
     }
+}
+
+/// Since when Studio has answered without showing the test it was asked for.
+/// While it stands still it does not look at the request either, so that time
+/// does not count.
+fn unseen_since(since: Instant, asked: Instant, now: Instant, answered: bool) -> Instant {
+    if answered { since + (now - asked) } else { now }
 }
 
 /// The way a running session was launched, from the Edit window's play
@@ -8888,6 +8898,37 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_studio_that_stands_still_has_not_dropped_the_start() {
+        let started = Instant::now();
+        let plan = PlayLaunchPlan::Multi(2);
+        // Asks as the start does until it is taken for dropped.
+        let dropped_after = |answers: &dyn Fn(f64) -> (f64, bool)| {
+            let (mut now, mut unseen) = (started, started);
+            loop {
+                let (took, answered) = answers((now - started).as_secs_f64());
+                let asked = now;
+                now += Duration::from_secs_f64(took);
+                unseen = unseen_since(unseen, asked, now, answered);
+                if plan.start_was_ignored(now - unseen, false) {
+                    return (now - started).as_secs();
+                }
+                now += PLAY_POLL.max((now - asked) * 2);
+            }
+        };
+        assert_eq!(dropped_after(&|_| (0.0, true)), 30);
+        assert_eq!(dropped_after(&|_| (1.0, true)), 46);
+        let stands = |at: f64| (8.0..32.5).contains(&at);
+        let still = dropped_after(&|at| {
+            if stands(at) {
+                (1.1, false)
+            } else {
+                (0.0, true)
+            }
+        });
+        assert!((60..66).contains(&still), "{still}");
+    }
+
+    #[test]
     fn every_limit_takes_an_hour_and_refuses_more_before_anything_runs() {
         use clap::Parser;
         for command in [
@@ -10671,6 +10712,21 @@ mod wait_condition_tests {
         play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
             .explain_run(code, &mut good);
         assert_eq!(good["note"], "`me` is nil: nobody is here");
+        let met = json!({
+            "name": "stand",
+            "why": "on Coin: Coin was removed after 0.1 s; it took 0.5 s",
+            "returned": "Coin was removed after 0.1 s",
+        });
+        for (result, noted) in [
+            (json!([{ "gone": "Coin was removed after 0.1 s" }]), false),
+            (json!([19]), true),
+        ] {
+            let mut stood = json!({ "ok": true, "results": result, "unnamed": [met] });
+            play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
+                .explain_run("stand(me, workspace.Coin)", &mut stood);
+            let note = "`stand` on Coin: Coin was removed after 0.1 s; it took 0.5 s";
+            assert_eq!(stood["note"] == note, noted, "{stood}");
+        }
         let mut half = json!({ "ok": true, "results": [{
             "coins": "\u{1}error: __ReniumServerRunner_4:1: no coins", "log": "error: written by the game",
         }] });
@@ -10762,6 +10818,28 @@ mod wait_condition_tests {
         );
         let strict = client_wait(&bridge, "workspace.Lobby.Typo.Open", "-t 60 --strict");
         assert_eq!(strict["expressionError"], true);
+    }
+
+    #[test]
+    fn ordinary_play_ends_a_wait_for_a_second_player() {
+        use crate::studio::bridge::routing_tests::{edit_info, fixture};
+        let saves = Saves {
+            mode: SavesMode::Real,
+            block_http: false,
+        };
+        for (window, plan, ends) in [
+            ("alone", PlayLaunchPlan::Play, true),
+            ("together", PlayLaunchPlan::Multi(1), false),
+        ] {
+            let bridge = fixture();
+            play_state_tests::data_model(&bridge, edit_info(window, 20), |_| json!({ "ok": true }));
+            sessions::began(Instant::now(), 20, window, plan, saves, None);
+            let mut explainer = play_names::Explainer::new(&bridge, BridgeTarget::Server, None);
+            explainer.unnamed =
+                vec![json!({ "name": "p2", "why": "is nil: this Play has Ann (p1) now" })];
+            let never = explainer.never_holds("return p2.Name");
+            assert_eq!(never.is_some(), ends, "{window}: {never:?}");
+        }
     }
 
     #[test]

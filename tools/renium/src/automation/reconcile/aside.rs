@@ -89,7 +89,7 @@ pub(crate) fn edited_aside(root: &Path, key: &str) -> Result<BTreeSet<PathBuf>> 
 }
 
 /// Has the next note of the last sync, one of a push, hold for those it `sent`.
-pub(super) fn sent_aside(state: &Path, sent: impl Fn(&Path) -> bool) -> Result<()> {
+pub(crate) fn sent_aside(state: &Path, sent: impl Fn(&Path) -> bool) -> Result<()> {
     let known = Aside::read(state)?;
     let mut aside = known.clone();
     for (path, kept) in &mut aside.0 {

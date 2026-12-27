@@ -136,10 +136,10 @@ static std::filesystem::path file()
     return std::filesystem::path(home ? home : "") / "Library/Application Support/Renium/test-player.txt";
 }
 
-static std::filesystem::path place()
+static std::vector<std::filesystem::path> places()
 {
     const char* home = getenv("HOME");
-    return std::filesystem::path(home ? home : "") / "Documents/Roblox/server.rbxl";
+    return {std::filesystem::path(home ? home : "") / "Documents/Roblox"};
 }
 
 static void start(const Arguments& server, const char* engine, const char* launcher)

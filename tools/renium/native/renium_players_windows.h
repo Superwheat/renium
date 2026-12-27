@@ -176,14 +176,21 @@ static DWORD WINAPI begin(void* own)
     return 0;
 }
 
-static std::filesystem::path file()
+static std::filesystem::path folder(const wchar_t* variable)
 {
     wchar_t folder[MAX_PATH]{};
-    GetEnvironmentVariableW(L"LOCALAPPDATA", folder, ARRAYSIZE(folder));
-    return std::filesystem::path(folder) / L"Renium" / L"test-player.txt";
+    GetEnvironmentVariableW(variable, folder, ARRAYSIZE(folder));
+    return folder;
 }
 
-static std::filesystem::path place() { return file().parent_path().parent_path() / L"Roblox" / L"server.rbxl"; }
+static std::filesystem::path file() { return folder(L"LOCALAPPDATA") / L"Renium" / L"test-player.txt"; }
+
+// Studio takes the one in the home of its user, and under Wine the variable for
+// it can lead elsewhere.
+static std::vector<std::filesystem::path> places()
+{
+    return {folder(L"LOCALAPPDATA") / L"Roblox", folder(L"USERPROFILE") / L"AppData" / L"Local" / L"Roblox"};
+}
 
 static bool allowed(const Arguments& server)
 {
