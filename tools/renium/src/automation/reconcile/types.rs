@@ -2,7 +2,8 @@ use super::file_edits::held_at_last_sync;
 use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
-use crate::settings::bytecode::blocks::same_structure_frame;
+use crate::settings::bytecode::blocks::{decode_rows, same_structure_frame, values_unlike};
+use crate::settings::equivalence::pulled_instance_values_unchanged;
 use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +176,44 @@ impl Pulled {
         self
     }
 
+    /// Leaves out the stores that a pull of what Studio holds would leave as the
+    /// project `now` has them: a place opened again gives its instances other
+    /// ids and spells some values otherwise.
+    pub(super) fn leave_alike(&mut self, now: &ProjectSnapshot) {
+        let alike = (self.files.par_iter())
+            .filter(|(path, was)| {
+                let target = crate::project::storage::store_target(path);
+                let (
+                    Some(SnapshotEntry::File(was)),
+                    Some(SnapshotEntry::File(now)),
+                    Some([service]),
+                    true,
+                ) = (
+                    was,
+                    now.entries.get(*path),
+                    target.as_deref(),
+                    is_store_path(path),
+                )
+                else {
+                    return false;
+                };
+                match a_pull_changes(service, now, was) {
+                    Ok(None) => true,
+                    Ok(Some(what)) => {
+                        log_global(
+                            5,
+                            format_args!("[renium] baseline: Studio had {what} in {service}"),
+                        );
+                        false
+                    }
+                    Err(_) => false,
+                }
+            })
+            .map(|(path, _)| path.clone())
+            .collect::<HashSet<_>>();
+        self.files.retain(|path, _| !alike.contains(path));
+    }
+
     /// Follows the files of a baseline to what they hold `now`, given what
     /// Studio holds with what the baseline held where Studio `moved` since,
     /// and what it left alone.
@@ -195,6 +234,35 @@ impl Pulled {
         studio.exchange(moved);
         followed
     }
+}
+
+/// What a pull of all that Studio holds in the store of `service` changes in the
+/// one of the `files`, or `None` where it leaves that as it is.
+fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
+    let paired = match same_structure_frame(files, studio) {
+        true => None,
+        false => under_ids_of(files, studio)?,
+    };
+    let studio = paired.as_deref().unwrap_or(studio);
+    let Some(unlike) = values_unlike(files, studio)? else {
+        return Ok(Some("other instances".into()));
+    };
+    let rows = unlike.keys().copied().collect::<Vec<_>>();
+    let (files, studio) = rayon::join(|| decode_rows(files, &rows), || decode_rows(studio, &rows));
+    let (mut as_held, mut as_named) = (true, true);
+    let sides = files?.0.into_iter().zip(studio?.0);
+    for ((held, now), names) in sides.zip(unlike.values()) {
+        let same = pulled_instance_values_unchanged(&held, &now, Some(service))?;
+        let (same_held, same_named) = same.unwrap_or_default();
+        let same_id = held.properties.get("UniqueId") == now.properties.get("UniqueId");
+        as_held &= same_held && same_id;
+        as_named &= same_named && same_id;
+        if !as_held && !as_named {
+            let names = Vec::from_iter(names.iter().map(String::as_str)).join(", ");
+            return Ok(Some(format!("another {names} of {}", held.name)));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) struct VerifiedFullPush {
@@ -635,6 +703,9 @@ impl VerifiedFullPush {
             return Ok(None);
         }
         self.exchange_left();
+        if let Some(pulled) = self.pulled.as_mut().filter(|pulled| pulled.captured) {
+            pulled.leave_alike(&self.project);
+        }
         let unlike = unlike_on_disk(root, &self.paths, &self.project, |_| true);
         let unsent = unlike.and_then(|unlike| {
             let edited = (unlike.into_iter()).filter(|(path, now)| {

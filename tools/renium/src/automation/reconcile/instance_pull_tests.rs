@@ -396,6 +396,45 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
     assert_eq!(told(&[]), Err(SENT_ELSEWHERE.to_string()));
 }
 
+/// A place opened again gives its instances other ids, and Studio spells some
+/// values as no file does.
+#[test]
+fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
+    let files = edited(|place| {
+        for row in &mut place.instances {
+            let id = unique_id(&format!("u-{}", row.settings_id));
+            row.properties.insert("UniqueId".into(), id);
+        }
+        set(place, "p1", "Transparency", json!(0.123));
+    });
+    let mut opened = files.clone();
+    for row in &mut opened.instances {
+        row.settings_id = format!("new-{}", row.settings_id);
+    }
+    for (id, name, target) in [
+        ("new-ws", "CurrentCamera", "new-cam"),
+        ("new-link", "Value", "new-p2"),
+    ] {
+        let target = json!({"_type": "Ref", "settingsId": target});
+        set(&mut opened, id, name, target);
+    }
+    set(&mut opened, "new-p1", "Transparency", json!(0.123_f32));
+    let mut edited = opened.clone();
+    set(&mut edited, "new-p1", "Transparency", json!(0.5));
+    let mut removed = opened.clone();
+    removed.instances.pop();
+    let store = PathBuf::from("instances/Workspace.renium");
+    let holds = |place: &SettingsBytecode| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+    };
+    for (studio, is_left) in [(&opened, true), (&edited, false), (&removed, false)] {
+        let mut pulled = types::Pulled::captured(&holds(studio), &holds(&files));
+        assert!(pulled.files.contains_key(&store));
+        pulled.leave_alike(&holds(&files));
+        assert_eq!(pulled.files.is_empty(), is_left);
+    }
+}
+
 #[test]
 fn a_difference_studio_did_not_name_falls_back() {
     let p1 = [touched("p1", &P1, &["Transparency"])];
