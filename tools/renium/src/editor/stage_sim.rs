@@ -104,7 +104,7 @@ impl Project {
         fs::create_dir_all(path.parent().unwrap()).map_err(text_of)?;
         fs::write(path, text).map_err(text_of)?;
         if self.counter.is_multiple_of(2) {
-            let written = SystemTime::now() - Duration::from_secs(3600 - self.counter as u64);
+            let written = SystemTime::now() - Duration::from_secs(3600 - self.counter);
             let file = fs::File::options().write(true).open(path);
             (file.and_then(|file| file.set_modified(written))).map_err(text_of)?;
         }
