@@ -1691,8 +1691,23 @@ impl<'a> BlockStore<'a> {
 
     /// Whether every frame of the file is as its head says.
     pub(crate) fn intact(&self) -> bool {
+        self.intact_beside(None)
+    }
+
+    /// `intact` but for the frames that `other` holds too.
+    pub(crate) fn intact_beside(&self, other: Option<&BlockStore<'_>>) -> bool {
+        let held = other.into_iter().flat_map(|other| {
+            let frames = other
+                .frames()
+                .map(move |frame| (frame.digest, (other, frame)));
+            frames.collect::<Vec<_>>()
+        });
+        let held = held.collect::<ahash::AHashMap<_, _>>();
         let frames = self.frames().collect::<Vec<_>>();
-        (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
+        (frames.par_iter()).all(|frame| {
+            let is_held = |held: &(&BlockStore<'_>, Frame)| self.holds_frame(*frame, *held);
+            held.get(&frame.digest).is_some_and(is_held) || self.frame_bytes(*frame).is_ok()
+        })
     }
 
     /// The digest of `structure_frame`, as the file holds it.
@@ -2623,7 +2638,8 @@ impl<'a> BlockStore<'a> {
 
     /// `blocks_held_by`, or where not `by_name` whether the rows have the same
     /// digests in both: those tell a reference by an id or a path as it is
-    /// written, whatever it names.
+    /// written, whatever it names. Where each instance stands at its row in
+    /// both then, only the values are said to be the same.
     pub(crate) fn blocks_beside(&self, other: &BlockStore<'_>, by_name: bool) -> Result<Vec<bool>> {
         let framed = (self.blocks.iter().enumerate())
             .map(|(index, mine)| {
@@ -2655,11 +2671,11 @@ impl<'a> BlockStore<'a> {
         let root = root.map(|root| root.name.as_str());
         (framed.into_par_iter().enumerate())
             .map(|(index, framed)| {
-                if !framed || !self.blocks[index].rows().all(same) {
-                    return Ok(false);
+                if !framed || in_place {
+                    return Ok(framed);
                 }
-                if in_place {
-                    return Ok(true);
+                if !self.blocks[index].rows().all(same) {
+                    return Ok(false);
                 }
                 let open = self.open_block(index)?;
                 let (named, alike) = self.block_references((&open, index), root)?;
