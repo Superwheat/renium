@@ -2928,7 +2928,7 @@ fn structure_pull(
         pushes.push(pushed.flatten());
         plans.push(plan);
     }
-    if since.is_some_and(|since| !StructurePull::all_hold(&plans, since)) {
+    if since.is_some_and(|since| !StructurePull::all_hold(&mut plans, since)) {
         return Err("Studio moved outside the captured instances".into());
     }
     let mut taken = TouchedStores::none(BTreeSet::new());
@@ -3986,6 +3986,29 @@ fn without_idle_ids(snapshot: &ProjectSnapshot) -> Result<ProjectSnapshot> {
     Ok(snapshot)
 }
 
+/// The first instance two copies of a store at `path` hold differently.
+fn first_difference(path: &Path, sides: [Option<&SnapshotEntry>; 2]) -> Result<String> {
+    if !crate::snapshot::export::is_store_path(path) || sides.contains(&None) {
+        return Ok(String::new());
+    }
+    let [held, taken] = sides.map(settings_document);
+    let (held, taken) = (held?, taken?);
+    let rows = crate::settings::instance::rows_by_id(&held.instances, &taken.instances);
+    let differs = held.instances.iter().zip(rows).find_map(|(held, row)| {
+        let taken = row.map(|row| &taken.instances[row]);
+        let names = held.properties.keys().map(String::as_str);
+        let told = |field: &str| {
+            let now = taken.and_then(|taken| taken.properties.get(field));
+            (held.properties.get(field) != now).then(|| {
+                let was = held.properties.get(field);
+                format!(" ({} {field}: {} to {})", held.name, json!(was), json!(now))
+            })
+        };
+        names.chain(["Value"]).find_map(told)
+    });
+    Ok(differs.unwrap_or_default())
+}
+
 /// Why a pull of Studio as `studio` holds it would write over `files`, or a
 /// push of them send anything; `None` where neither does.
 pub(super) fn unsettled(
@@ -4010,9 +4033,11 @@ pub(super) fn unsettled(
         held != taken && (file(held) || file(taken) && !holds_only_its_service(path, taken))
     });
     if let Some(path) = written {
+        let sides = [files.entries.get(path), pulled.entries.get(path)];
         return Ok(Some(format!(
-            "a pull after the start writes {}",
-            path.display()
+            "a pull after the start writes {}{}",
+            path.display(),
+            first_difference(path, sides)?
         )));
     }
     // A push reads the scripts of Studio where the files' stores put them.
