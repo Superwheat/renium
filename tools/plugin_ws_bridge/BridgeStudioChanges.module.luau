@@ -17,11 +17,11 @@ local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
 -- Past this many touched instances a service's answer is the whole service.
-local PROOF_TOUCHED_LIMIT = 256
+local PROOF_TOUCHED_LIMIT = 2048
 -- Past this many names one instance's entry names none.
 local PROOF_FIELD_LIMIT = 16
 -- The same for the instances that came to a service or left it.
-local PROOF_MEMBER_LIMIT = 4096
+local PROOF_MEMBER_LIMIT = 16384
 -- What a part can change without moving or resizing anything.
 local PART_LOOK_FIELDS = {
 	Transparency = true,
@@ -618,7 +618,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if touched == nil then return end
 		if kind == "values" then
 			local touchedField = if field == "@terrain"
-				then nil
+				then "SmoothGrid"
 				elseif type(field) == "string" and string.sub(field, 1, 5) == "@tag:" then "@tags"
 				else field
 			local fields = touched.fields[instance]
@@ -6291,7 +6291,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			if params.retainPushProof == params.verifyPushProof then
 				retainMatches = pushProofMatches == true
 			else
-				retainMatches = api.verifyPushProof(params.retainPushProof)
+				retainMatches, pushProofMismatch = api.verifyPushProof(params.retainPushProof)
 			end
 		end
 		if retainMatches then

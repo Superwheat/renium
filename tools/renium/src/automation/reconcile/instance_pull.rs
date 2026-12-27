@@ -2,16 +2,28 @@
 //! captured and replaced in the held stores, and every doubt leaves the pull
 //! to the capture of their services.
 
+use std::borrow::Cow;
+
 use super::structure_pull::restructured_stores;
 use super::*;
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::encode::weld_stand;
 use crate::settings::bytecode::blocks::UnlikeValues;
+use crate::studio::native::editor::ChosenInstance;
 
 /// The most stored instances a pull of chosen instances captures and compares
-/// under all the touched ones of a store; past it a capture of the service
-/// takes about as long.
-pub(super) const INSTANCE_PULL_ROWS: usize = 4_096;
+/// under all the touched ones of a store of `count`; past it a capture of the
+/// service takes about as long.
+pub(super) fn most_captured(count: usize) -> usize {
+    (count / 4).max(4_096)
+}
+
+/// The most stored instances under a touched one that a capture takes with it;
+/// past it the instance is read by itself.
+pub(crate) const TAKEN_WITH: usize = if cfg!(test) { 8 } else { 1_024 };
+
+/// The most touched instances one pull captures.
+const MOST_ROOTS: usize = 2_048;
 
 /// What the stores and files a pull of chosen instances does not write depend
 /// on: an instance's place, its file and whether it is exported.
@@ -89,13 +101,14 @@ struct EditedScript {
     path: EditorInstancePath,
 }
 
-/// A touched instance no other touched one stands above, which a capture
-/// takes with its subtree.
+/// A touched instance that a capture takes with its subtree, which no other
+/// such one stands above, or `alone`.
 pub(crate) struct InstanceRoot {
     pub(crate) segments: Vec<String>,
     pub(crate) ordinals: Vec<usize>,
     pub(crate) debug_id: String,
-    touched: usize,
+    pub(crate) alone: bool,
+    pub(crate) touched: usize,
 }
 
 /// One captured instance: its place among the instances of its root's
@@ -155,13 +168,15 @@ pub(crate) fn class_conversions<'c>(
 }
 
 impl StoreInstancePull {
-    /// Plans the pull of the touched instances `entries` of `service` over
-    /// its held store `bytes`, or says why there is none.
+    /// Plans the pull of the touched instances `entries` over the held store
+    /// `bytes` of the instance that the names `target` lead to from its service
+    /// down, or says why there is none.
     pub(crate) fn plan(
-        service: &str,
+        target: &[String],
         bytes: &[u8],
         entries: &[TouchedInstance],
     ) -> std::result::Result<Self, String> {
+        let (service, above) = (&target[0], target.len() - 1);
         if service == crate::roblox::schema::MATERIAL_SERVICE_CLASS {
             return Err("MaterialService keeps a stored value no capture holds".into());
         }
@@ -173,23 +188,23 @@ impl StoreInstancePull {
         let viewport = crate::settings::equivalence::workspace_current_camera_index(&document);
         let camera = viewport.and_then(|row| camera_names(&document, &children, row));
         let mut touched = Vec::<(&TouchedInstance, Vec<usize>, TouchedFields)>::new();
+        let mut places = HashSet::new();
         let mut scripts = Vec::new();
         for entry in entries {
             let fields = entry
                 .fields
                 .as_ref()
                 .ok_or("an instance changed that Studio named nothing of")?;
-            let rows = leading_to(&document, &children, &entry.path_segments);
+            if !entry.path_segments.starts_with(target) || entry.path_segments.len() <= target.len()
+            {
+                return Err("the instance of a store itself changed".into());
+            }
+            let rows = leading_to(&document, &children, &entry.path_segments[above..]);
             let is_script = !rows.is_empty()
                 && (rows.iter())
                     .all(|row| is_lua_source_class(&document.instances[*row].class_name));
             if let Some(name) = names_refused(entry, is_script) {
                 return Err(format!("{name} changed"));
-            }
-            if entry.path_segments.first().map(String::as_str) != Some(service)
-                || entry.path_segments.len() < 2
-            {
-                return Err("the service itself changed".into());
             }
             if camera.as_ref() == Some(&entry.path_segments) {
                 continue;
@@ -208,26 +223,29 @@ impl StoreInstancePull {
                     continue;
                 }
             }
-            if touched.iter().any(|(other, ..)| {
-                other.path_segments == entry.path_segments
-                    && other.path_ordinals == entry.path_ordinals
-            }) {
+            if !places.insert((&entry.path_segments, &entry.path_ordinals)) {
                 return Err("two touched instances stand at one path".into());
             }
             touched.push((entry, rows, fields.clone()));
         }
-        let roots = (touched.iter().enumerate())
-            .filter(|(_, (entry, ..))| {
-                !touched
-                    .iter()
-                    .any(|(outer, ..)| stands_within(entry, outer))
+        let alone = (touched.iter())
+            .map(|(_, rows, _)| matches!(rows[..], [row] if holds_more(&children, row, TAKEN_WITH)))
+            .collect::<Vec<_>>();
+        let with_all = (touched.iter().zip(&alone))
+            .filter(|((_, rows, _), alone)| {
+                !**alone && rows.iter().any(|row| !children[*row].is_empty())
             })
+            .map(|((entry, ..), _)| *entry)
+            .collect::<Vec<_>>();
+        let roots = (touched.iter().enumerate())
+            .filter(|(_, (entry, ..))| !with_all.iter().any(|outer| stands_within(entry, outer)))
             .map(|(at, (entry, _, fields))| {
                 let path = path_of(entry);
                 InstanceRoot {
                     segments: path.path_segments,
                     ordinals: path.path_ordinals,
                     debug_id: fields.debug_id.clone(),
+                    alone: alone[at],
                     touched: at,
                 }
             })
@@ -241,10 +259,16 @@ impl StoreInstancePull {
             let rows = &touched[root.touched].1;
             for &row in rows.iter() {
                 if under[row] == 0 {
-                    let subtree = subtree(&children, row);
+                    let subtree = if root.alone {
+                        let links = (children[row].iter().copied())
+                            .filter(|child| document.instances[*child].class_name == "PackageLink");
+                        std::iter::once(row).chain(links).collect()
+                    } else {
+                        subtree(&children, row)
+                    };
                     for &row in &subtree {
                         let class = document.instances[row].class_name.as_str();
-                        if viewport == Some(row) || matches!(class, "Terrain" | "PackageLink") {
+                        if viewport == Some(row) || class == "PackageLink" {
                             return Err(format!("a {class} stands under a touched instance"));
                         }
                     }
@@ -256,9 +280,10 @@ impl StoreInstancePull {
             }
             most += rows.iter().map(|row| under[*row]).max().unwrap_or(0);
         }
-        if most > INSTANCE_PULL_ROWS {
+        let limit = most_captured(count);
+        if most > limit {
             return Err(format!(
-                "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
+                "more than {limit} stored instances stand under the touched ones"
             ));
         }
         namesakes.sort_unstable();
@@ -268,7 +293,8 @@ impl StoreInstancePull {
         let root_of = (touched.iter().enumerate())
             .map(|(at, (entry, ..))| {
                 roots.iter().position(|root| {
-                    root.touched == at || stands_within(entry, touched[root.touched].0)
+                    root.touched == at
+                        || !root.alone && stands_within(entry, touched[root.touched].0)
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -277,7 +303,7 @@ impl StoreInstancePull {
             .map(|((_, rows, fields), root)| (rows, fields, root))
             .collect();
         Ok(Self {
-            service: service.to_string(),
+            service: service.clone(),
             document,
             retained,
             children,
@@ -301,10 +327,24 @@ impl StoreInstancePull {
         })
     }
 
+    /// The roots a capture takes by themselves.
+    fn alone(&self) -> impl Iterator<Item = &InstanceRoot> {
+        self.roots.iter().filter(|root| root.alone)
+    }
+
+    /// The class of each of them.
+    fn classes_alone(&self) -> impl Iterator<Item = &str> {
+        self.alone().map(|root| {
+            let row = self.touched[root.touched].0[0];
+            self.document.instances[row].class_name.as_str()
+        })
+    }
+
     /// The root `entry` stands at or under, by its names and ordinals.
     fn root_of(&self, entry: &TouchedInstance) -> Option<usize> {
         self.roots.iter().position(|root| {
             entry.path_segments.starts_with(&root.segments)
+                && !(root.alone && entry.path_segments.len() > root.segments.len())
                 && entry.path_ordinals.len() >= root.ordinals.len()
                 && (entry.path_ordinals.iter())
                     .zip(&root.ordinals)
@@ -324,6 +364,11 @@ impl StoreInstancePull {
                         || read && names_text_alone(fields)
                         || self.root_of(entry).is_some())
             })
+    }
+
+    /// The same of a change in `service`.
+    fn takes(&self, service: &str, entry: &TouchedInstance) -> bool {
+        self.service == service && self.holds(entry)
     }
 
     /// Takes what Studio names of the captured instances in `entries`, its
@@ -377,8 +422,11 @@ impl StoreInstancePull {
                     .ok_or("a captured root is none of the stored instances at its path")
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut read = (tops.iter())
-            .flat_map(|top| subtree(&self.children, *top))
+        let mut read = (tops.iter().zip(&self.roots))
+            .flat_map(|(top, root)| match root.alone {
+                true => vec![*top],
+                false => subtree(&self.children, *top),
+            })
             .collect::<Vec<_>>();
         read.sort_unstable();
         read.dedup();
@@ -398,6 +446,9 @@ impl StoreInstancePull {
             while let Some((at, row)) = pending.pop() {
                 if paired.insert(row, (index, at)).is_some() {
                     return Err("two captured instances are one stored instance".into());
+                }
+                if self.roots[index].alone {
+                    continue;
                 }
                 if below[at].len() != self.children[row].len() {
                     return Err("a captured instance holds other children than stored".into());
@@ -482,12 +533,12 @@ impl StoreInstancePull {
 
     /// The files of `held`, the store at `store` and those of its scripts, that
     /// hold something else than Studio does: `captured` and `sent` as `apply`
-    /// takes them, and the `texts` of `scripts`.
+    /// takes them, and the `texts` of `scripts`, whose files `told` takes.
     pub(crate) fn files(
         &mut self,
         (held, store): (&ProjectSnapshot, &Path),
         (captured, texts): (&[Vec<CapturedInstance>], Vec<Option<String>>),
-        sent: &UnlikeValues,
+        (sent, told): (&UnlikeValues, &mut BTreeSet<PathBuf>),
     ) -> std::result::Result<Vec<TouchedStore>, String> {
         let mut files = (self.apply(captured, sent)?.into_iter())
             .map(|now| (store.to_path_buf(), now))
@@ -498,43 +549,37 @@ impl StoreInstancePull {
                 Ok((rows[0], text.ok_or("the text of a script did not read")?))
             })
             .collect::<std::result::Result<Vec<_>, String>>()?;
-        files.extend(files_of_other_text(
-            (&mut self.document, &mut self.retained),
-            (held, store),
-            texts,
-        )?);
+        let mut rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        rows.sort_unstable();
+        let context = crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
+        (self.retained.give(&mut self.document, &rows, context))
+            .map_err(|_| "the store's instances do not read")?;
+        let scripts = files_of_texts(&self.document, (held, store), texts)?;
+        told.extend(scripts.iter().map(|(path, _)| path.clone()));
+        files.extend((scripts.into_iter()).filter_map(|(path, text)| Some((path, text?))));
         Ok((files.into_iter())
             .map(|(path, now)| TouchedStore {
                 service: self.service.clone(),
                 path,
-                now,
+                now: now.into(),
                 restructured: None,
             })
             .collect())
     }
 }
 
-/// The files of `held` that hold another text than Studio does, which `texts`
-/// says of the scripts at some rows of `document`, the store at `store`.
-pub(super) fn files_of_other_text(
-    (document, retained): (
-        &mut SettingsBytecode,
-        &mut crate::settings::bytecode::property_edit::RetainedPropertyColumns,
-    ),
+/// Script files, each with its text in Studio where it holds another.
+pub(super) type FilesOfTexts = Vec<(PathBuf, Option<Vec<u8>>)>;
+
+/// The files of `held` that hold the scripts at some rows of `document`, the
+/// store at `store`, whose text in Studio `texts` says.
+pub(super) fn files_of_texts(
+    document: &SettingsBytecode,
     (held, store): (&ProjectSnapshot, &Path),
     texts: Vec<(usize, String)>,
-) -> std::result::Result<Vec<(PathBuf, Vec<u8>)>, String> {
+) -> std::result::Result<FilesOfTexts, String> {
     use crate::system::text::normalized_source_bytes as normalized;
     let rows = texts.iter().map(|(row, _)| *row).collect::<Vec<_>>();
-    let mut in_order = rows.clone();
-    in_order.sort_unstable();
-    retained
-        .give(
-            document,
-            &in_order,
-            crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY,
-        )
-        .map_err(|_| "the store's instances do not read")?;
     let paths = super::merge::source_paths_of_rows(document, store, &rows)
         .map_err(|error| format!("{error:#}"))?;
     let mut files = Vec::new();
@@ -546,12 +591,22 @@ pub(super) fn files_of_other_text(
                 SnapshotEntry::File(was) => Some((path, was)),
                 _ => None,
             })
-            .ok_or("a script with another text has no file")?;
-        if !normalized(was).eq(normalized(text.as_bytes())) {
-            files.push((path, text.into_bytes()));
-        }
+            .ok_or("a script has no file")?;
+        let alike = normalized(was).eq(normalized(text.as_bytes()));
+        files.push((path, (!alike).then(|| text.into_bytes())));
     }
     Ok(files)
+}
+
+/// Whether more than `most` rows stand under `top`.
+pub(super) fn holds_more(children: &[Vec<usize>], top: usize, most: usize) -> bool {
+    let mut rows = vec![top];
+    let mut at = 0;
+    while let Some(&row) = rows.get(at).filter(|_| rows.len() <= most + 1) {
+        rows.extend(&children[row]);
+        at += 1;
+    }
+    rows.len() > most + 1
 }
 
 /// The rows right below each row.
@@ -650,7 +705,7 @@ fn paired_row(
 /// differ otherwise. A value the capture does not carry (Archivable, one the
 /// plugin's reading supplies, a reference) stays as held, where Studio did not
 /// name it and no push `sent` it.
-fn accepted_row(
+pub(super) fn accepted_row(
     (database, service): (&rbx_reflection::ReflectionDatabase<'_>, &str),
     held: &SettingsBytecodeInstance,
     captured: &CapturedValues,
@@ -684,14 +739,14 @@ fn accepted_row(
             && !was.is_some_and(refers)
             && !now.is_some_and(refers)
             && !captured.overlaid.contains(name.as_str());
-        if name == "UniqueId" || carried && !named {
-            if name != "UniqueId" && pull_leaves_value(Some(service), class, name, (was, now)) {
+        let is_id = name == "UniqueId" && !captured.overlaid.contains(name.as_str());
+        if is_id || carried && !named {
+            if !is_id && pull_leaves_value(Some(service), class, name, (was, now)) {
                 continue;
             }
             // Studio keeps some values up to date itself, such as the bounds
             // of the meshes in a model that moved, and says nothing of them.
-            if name == "UniqueId" || now.is_none() || !is_engine_state(Some(database), class, name)
-            {
+            if is_id || now.is_none() || !is_engine_state(Some(database), class, name) {
                 return Err(format!("{name} differs where Studio named no change"));
             }
         }
@@ -729,8 +784,8 @@ fn accepted_row(
 
 /// Whether Studio, naming `fields`, said the property a store holds as
 /// `name` changed: under its name, its logical one or the one a file alone
-/// gives it, as the content its named id became, or as the mirror of a
-/// Decal's named texture.
+/// gives it, as the content its named id became, as the mirror of a Decal's
+/// named texture, or as the shapes Studio makes of a Terrain's named voxels.
 fn names_property(
     database: &rbx_reflection::ReflectionDatabase<'_>,
     class: &str,
@@ -740,7 +795,9 @@ fn names_property(
     use crate::rbx::encode::rbx_logical_property_name as logical;
     use crate::settings::equivalence::serialized_only_logical_name as file_only;
     let held = logical(database, class, name).unwrap_or(name);
+    let [voxels, shapes] = crate::editor::types::TERRAIN_GRIDS;
     name == "Tags" && fields.tags
+        || name == shapes && fields.properties.iter().any(|named| named == voxels)
         || fields.properties.iter().any(|named| {
             let named = match file_only(database, class, named) {
                 Some(logical) => logical,
@@ -760,10 +817,7 @@ fn names_property(
 
 /// The premise of a pull of chosen instances once Studio moved as `now`
 /// says since its proof: inside where it changed only what `pulls` capture.
-pub(crate) fn instance_premise(
-    now: &ProofScope,
-    pulls: &BTreeMap<String, &StoreInstancePull>,
-) -> ScopedPremise {
+pub(crate) fn instance_premise(now: &ProofScope, pulls: &[&StoreInstancePull]) -> ScopedPremise {
     let ProofScope::Services {
         services, touched, ..
     } = now
@@ -771,10 +825,11 @@ pub(crate) fn instance_premise(
         return ScopedPremise::False;
     };
     let inside = services.iter().all(|service| {
-        let (Some(pull), Some(Some(entries))) = (pulls.get(service), touched.get(service)) else {
+        let Some(Some(entries)) = touched.get(service) else {
             return false;
         };
-        entries.iter().all(|entry| pull.holds(entry))
+        (entries.iter()).all(|entry| pulls.iter().any(|pull| pull.takes(service, entry)))
+            && pulls.iter().any(|pull| pull.service == *service)
     });
     if inside {
         ScopedPremise::Inside
@@ -783,15 +838,38 @@ pub(crate) fn instance_premise(
     }
 }
 
+impl ScopedPull {
+    /// What the touched instances alone make of the held stores, which are
+    /// `studio` as a capture read them, and the services that have to be
+    /// captured whole.
+    pub(super) fn touched_stores(
+        &self,
+        (bridge, runtime): (&BridgeServer, &str),
+        args: &crate::cli::PullArgs,
+        (studio, sent): (&ProjectSnapshot, &Sent),
+    ) -> Result<TouchedStores> {
+        #[cfg(test)]
+        if let Some(taken) = super::push_flow_tests::touched(&self.held.project, &self.moved) {
+            return taken;
+        }
+        touched_stores(
+            (bridge, runtime),
+            (studio, sent),
+            ((!self.live).then_some(&self.proof), true),
+            (&self.moved.clone().mapped_whole(&args.project_root)?, true),
+        )
+    }
+}
+
 /// Writes the stores `written` as a pull of their services does; `None` where
 /// that failed before it wrote any.
 pub(super) fn pull_instance_stores(
     args: &crate::cli::PullArgs,
     files: &ProjectSnapshot,
-    written: &[TouchedStore],
+    written: (&[TouchedStore], &BTreeSet<String>),
     bridge: &BridgeServer,
 ) -> Result<Option<crate::snapshot::export::PublishedProjectChanges>> {
-    if written.is_empty() {
+    if written.0.is_empty() {
         crate::snapshot::export::record_bridge_sync_completion(bridge)?;
         return Ok(Some(Default::default()));
     }
@@ -816,8 +894,11 @@ pub(crate) struct Sent {
     pub(crate) values: BTreeMap<String, UnlikeValues>,
     /// The stores of the services they changed the instances of, as the files
     /// hold them.
-    pub(crate) stores: BTreeMap<String, Vec<u8>>,
-    /// The files that no store tells.
+    pub(crate) stores: BTreeMap<String, FileBytes>,
+    /// The script files of each service they changed, made or removed, and the
+    /// folders of those.
+    pub(crate) scripts: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// The files that no instance tells.
     pub(crate) files: HashSet<PathBuf>,
     /// How Studio has the same-named siblings of these services in another
     /// order than the files.
@@ -827,11 +908,12 @@ pub(crate) struct Sent {
 impl Sent {
     /// What makes `now` of the files that held `then` at the last pull.
     /// `studio` takes the stores they changed the instances of as that left
-    /// them.
+    /// them, and `service_of` tells whose a script file is.
     pub(crate) fn since(
         then: &HeldEntries,
         now: &ProjectSnapshot,
         studio: &mut HeldEntries,
+        service_of: impl Fn(&Path) -> Option<String>,
     ) -> Result<Self> {
         let mut sent = Self::default();
         for (path, then) in then {
@@ -843,7 +925,22 @@ impl Sent {
                 Some([service]),
             ) = (then, now.entries.get(path), target.as_deref())
             else {
-                sent.files.insert(path.clone());
+                let of_scripts = [then.as_ref(), now.entries.get(path)]
+                    .into_iter()
+                    .flatten()
+                    .all(|entry| match entry {
+                        SnapshotEntry::Directory => true,
+                        SnapshotEntry::File(_) => is_source_path(path),
+                        SnapshotEntry::Symlink { .. } => false,
+                    });
+                match service_of(path).filter(|_| of_scripts) {
+                    Some(service) => sent
+                        .scripts
+                        .entry(service)
+                        .or_default()
+                        .insert(path.clone()),
+                    None => sent.files.insert(path.clone()),
+                };
                 continue;
             };
             match crate::settings::bytecode::blocks::values_unlike(before, files)? {
@@ -856,6 +953,35 @@ impl Sent {
         }
         Ok(sent)
     }
+
+    /// Refuses a pull that read the scripts of the files `told` alone of
+    /// `service` where pushes changed the file of another, or left a folder of
+    /// `files` without a script, which a pull removes.
+    pub(crate) fn scripts_told(
+        &self,
+        service: &str,
+        told: &BTreeSet<PathBuf>,
+        files: &ProjectSnapshot,
+    ) -> std::result::Result<(), String> {
+        for path in self.scripts.get(service).into_iter().flatten() {
+            let is_told = match files.entries.get(path) {
+                Some(SnapshotEntry::Directory) => holds_scripts(files, path),
+                None if !is_source_path(path) => true,
+                _ => told.contains(path),
+            };
+            if !is_told {
+                return Err(SENT_ELSEWHERE.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a script file stands under `folder` in `files`.
+pub(super) fn holds_scripts(files: &ProjectSnapshot, folder: &Path) -> bool {
+    (files.entries.range(folder.to_path_buf()..))
+        .take_while(|(path, _)| path.starts_with(folder))
+        .any(|(path, entry)| matches!(entry, SnapshotEntry::File(_)) && is_source_path(path))
 }
 
 /// Why a pull of chosen instances does not take a store a push changed.
@@ -899,6 +1025,24 @@ impl StudioMoved {
                 referring: BTreeSet::new(),
             }),
         }
+    }
+
+    /// With the services that the project at `root` maps something into
+    /// captured whole, unless the stores of those tell in which of its files
+    /// each change belongs.
+    pub(crate) fn mapped_whole(mut self, root: &Path) -> Result<Self> {
+        if let Some(loaded) = config::try_load_project(None, Some(root))? {
+            let own = config::OwnFiles::of(&loaded)?;
+            let touched = self.touched.iter_mut();
+            let mapped = touched.filter(|(service, _)| !own.hold(service));
+            for (service, touched) in mapped {
+                let nodes = own.nodes_in(service);
+                *touched = (touched.take()).filter(|entries| {
+                    nodes.is_some_and(|nodes| entries.iter().all(|entry| in_a_store(entry, nodes)))
+                });
+            }
+        }
+        Ok(self)
     }
 
     /// Has `service` be captured whole.
@@ -948,11 +1092,27 @@ impl StudioMoved {
     }
 }
 
+/// Whether what Studio says of `entry` belongs in one of the stores of its
+/// service, which `nodes` of the project's tree fill too: these may hold an
+/// instance they name, and what one may stand under them.
+fn in_a_store(entry: &TouchedInstance, nodes: &[(Vec<String>, config::ProjectNode)]) -> bool {
+    match nodes {
+        [(service, node)] if entry.kind != "values" => {
+            !node.ignore_unknown_instances.unwrap_or(false)
+                && (entry.kind != "subtree" || entry.path_segments != *service)
+        }
+        _ => {
+            entry.kind == "values"
+                && !(nodes.iter()).any(|(target, _)| entry.path_segments == *target)
+        }
+    }
+}
+
 /// A store or the file of a script Studio moved.
 pub(crate) struct TouchedStore {
     pub(crate) service: String,
     pub(crate) path: PathBuf,
-    pub(crate) now: Vec<u8>,
+    pub(crate) now: FileBytes,
     /// What `now` holds, where the files are to take it and instances came,
     /// left or took another place or name.
     pub(crate) restructured: Option<SettingsBytecode>,
@@ -1104,7 +1264,7 @@ fn settles_weld_states(before: &[u8], store: &mut TouchedStore) -> Result<bool> 
             values.remove("State");
         }
     }
-    store.now = retained.encode(&document)?;
+    store.now = retained.encode(&document)?.into();
     Ok(true)
 }
 
@@ -1123,6 +1283,7 @@ pub(crate) fn taken_in_parts(
     let mut whole = (moved.services.iter())
         .chain(sent.values.keys())
         .chain(sent.stores.keys())
+        .chain(sent.scripts.keys())
         .filter(|service| !is_named(service))
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -1189,7 +1350,73 @@ pub(super) fn too_many<'s>(roots: impl Iterator<Item = (&'s str, usize)>) -> Opt
     let roots = roots.collect::<Vec<_>>();
     let count = roots.iter().map(|(_, count)| count).sum::<usize>();
     let (service, _) = roots.iter().max_by_key(|(_, count)| count)?;
-    (count > 256).then(|| Refused::of(service, format!("{count} instances to capture")))
+    (count > MOST_ROOTS).then(|| Refused::of(service, format!("{count} instances to capture")))
+}
+
+/// One of the stores of a service: the names from there down to the instance
+/// it holds, its path and bytes, and the touched instances in it.
+type OfStore<'h> = (
+    Vec<String>,
+    &'h Path,
+    &'h FileBytes,
+    Cow<'h, [TouchedInstance]>,
+);
+
+/// The stores of `service` that hold one of `entries`, or why their names do
+/// not tell which one does.
+fn by_stores<'h>(
+    service: &str,
+    stores: &[(String, &'h PathBuf, &'h SnapshotEntry)],
+    entries: &'h [TouchedInstance],
+) -> std::result::Result<Vec<OfStore<'h>>, String> {
+    let none = "the baseline holds no store of it";
+    let mut held = (stores.iter())
+        .filter(|(name, ..)| name == service)
+        .map(|(_, path, entry)| match entry {
+            SnapshotEntry::File(bytes) => {
+                let target = crate::project::storage::store_target(path)?;
+                Some((target, path.as_path(), bytes))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|held| !held.is_empty())
+        .ok_or(none)?;
+    if held.len() == 1 {
+        let (target, path, bytes) = held.remove(0);
+        return Ok(vec![(target, path, bytes, Cow::Borrowed(entries))]);
+    }
+    let mut of_stores = BTreeMap::<usize, Vec<TouchedInstance>>::new();
+    for entry in entries {
+        let at = (held.iter().enumerate())
+            .filter(|(_, (target, ..))| entry.path_segments.starts_with(target))
+            .max_by_key(|(_, (target, ..))| target.len());
+        let (at, _) = at.ok_or(none)?;
+        of_stores.entry(at).or_default().push(entry.clone());
+    }
+    for (inner, ..) in of_stores.keys().map(|at| &held[*at]) {
+        for (outer, _, bytes) in &held {
+            if inner.len() > outer.len()
+                && inner.starts_with(outer)
+                && holds_at(bytes, &inner[outer.len() - 1..])
+                    .map_err(|_| "a store does not read")?
+            {
+                return Err("two stores hold an instance of one name".into());
+            }
+        }
+    }
+    let of_store = |(at, entries): (usize, Vec<TouchedInstance>)| {
+        let (target, path, bytes) = held[at].clone();
+        (target, path, bytes, Cow::Owned(entries))
+    };
+    Ok(of_stores.into_iter().map(of_store).collect())
+}
+
+/// Whether the names `path` lead to an instance of the store `bytes`.
+fn holds_at(bytes: &FileBytes, path: &[String]) -> Result<bool> {
+    let (document, _) = SettingsBytecode::held_rows(bytes)?;
+    let children = children_of(&document).map_err(anyhow::Error::msg)?;
+    Ok(!leading_to(&document, &children, path).is_empty())
 }
 
 fn stores_of_touched(
@@ -1219,25 +1446,30 @@ fn stores_of_touched(
                 format!("{unnamed} of {of} touched instances are not values Studio named"),
             ));
         }
-        let held = stores.iter().find(|(name, ..)| name == service);
-        let Some((_, store, SnapshotEntry::File(bytes))) = held else {
-            return refused(Refused::of(service, "the baseline holds no store of it"));
-        };
-        match StoreInstancePull::plan(service, bytes, entries) {
-            Ok(plan) => plans.push((*store, plan)),
+        let of_stores = by_stores(service, &stores, entries).and_then(|of_stores| {
+            (of_stores.into_iter())
+                .map(|(target, store, bytes, entries)| {
+                    let plan = StoreInstancePull::plan(&target, bytes, &entries)?;
+                    Ok((target.len() == 1, store, plan))
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()
+        });
+        match of_stores {
+            Ok(of_stores) => plans.extend(of_stores),
             Err(reason) => return refused(Refused::of(service, reason)),
         }
     }
-    let roots = (plans.iter()).map(|(_, plan)| (plan.service.as_str(), plan.roots.len()));
+    let roots = (plans.iter()).map(|(.., plan)| (plan.service.as_str(), plan.roots.len()));
     if let Some(too_many) = too_many(roots.clone()) {
         return refused(too_many);
     }
     let roots = roots.map(|(_, roots)| roots).sum::<usize>();
-    let Ok(subtrees) = capture_touched_instances(bridge, runtime, &plans) else {
+    let of_plans = plans.iter().map(|(.., plan)| plan).collect::<Vec<_>>();
+    let Ok(subtrees) = capture_touched_instances(bridge, runtime, &of_plans) else {
         return refused("the capture failed");
     };
-    let scripts = (plans.iter())
-        .flat_map(|(_, plan)| plan.scripts())
+    let scripts = (of_plans.iter())
+        .flat_map(|plan| plan.scripts())
         .collect::<Vec<_>>();
     let texts = match scripts.is_empty() {
         true => Ok(Vec::new()),
@@ -1249,12 +1481,22 @@ fn stores_of_touched(
     let captured_ms = elapsed_ms(started);
     let classes = (subtrees.iter().flatten().flatten())
         .map(|(instance, _)| instance.class.as_str())
+        .chain(of_plans.iter().flat_map(|plan| plan.classes_alone()))
         .collect::<BTreeSet<_>>();
+    let copies = (of_plans.iter())
+        .flat_map(|plan| plan.alone())
+        .map(|root| ChosenInstance {
+            path_segments: root.segments.clone(),
+            path_ordinals: root.ordinals.clone(),
+            debug_id: root.debug_id.clone(),
+        })
+        .collect::<Vec<_>>();
     let state = studio_change_state(
         bridge,
         runtime,
         json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-            "propertySchemaClasses": classes}),
+            "propertySchemaClasses": classes,
+            "copies": (!copies.is_empty()).then_some(&copies)}),
     );
     let Ok(state) = state else {
         return refused("Studio's state did not read");
@@ -1263,23 +1505,19 @@ fn stores_of_touched(
         .then(|| ProofScope::parse(&state["pushProofScope"]));
     let premise = match &since {
         None => ScopedPremise::Held,
-        Some(now) => {
-            let pulls = (plans.iter())
-                .map(|(_, plan)| (plan.service.clone(), plan))
-                .collect();
-            instance_premise(now, &pulls)
-        }
+        Some(now) => instance_premise(now, &of_plans),
     };
     if premise == ScopedPremise::False {
         let mut with_the_rest = touched.clone();
         let mut more = false;
         if let Some(ProofScope::Services { touched: since, .. }) = &since {
-            for (_, plan) in &plans {
-                if let Some(Some(since)) = since.get(&plan.service)
-                    && let Some(Some(all)) = with_the_rest.get_mut(&plan.service)
-                {
+            for (service, all) in &mut with_the_rest {
+                if let (Some(Some(since)), Some(all)) = (since.get(service), all) {
                     let known = all.len();
-                    all.extend(since.iter().filter(|entry| !plan.holds(entry)).cloned());
+                    let held = |entry: &&TouchedInstance| {
+                        !of_plans.iter().any(|plan| plan.takes(service, entry))
+                    };
+                    all.extend(since.iter().filter(held).cloned());
                     more |= all.len() > known;
                 }
             }
@@ -1294,27 +1532,31 @@ fn stores_of_touched(
             (&with_the_rest, false),
         );
     }
-    let schemas = match classes.is_empty() {
-        true => Some(Ok(Default::default())),
-        false => (state.get("propertySchemaByClass"))
-            .map(|schemas| crate::roblox::schema::parse_property_schema_map(Some(schemas))),
+    let copied = conversions_in(&state, classes)
+        .and_then(|conversions| Ok((copies_in(&state, &copies, &conversions)?, conversions)));
+    let Ok((copied, conversions)) = copied else {
+        return refused("the copies of the instances did not read");
     };
-    let Some(Ok(schemas)) = schemas else {
-        return refused("Studio gave no property schemas");
-    };
-    let conversions = class_conversions(rbx_reflection_database::get()?, &schemas, classes);
-    let mut written = Vec::new();
+    let mut copied = copied.into_iter();
+    let (mut written, mut told) = (Vec::new(), BTreeSet::new());
     let mut texts = texts.into_iter();
-    for ((store, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
+    for ((is_service, store, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
         let service = plan.service.clone();
         if let Some(ProofScope::Services { touched, .. }) = &since
             && let Some(Some(entries)) = touched.get(&service)
-            && let Err(reason) = plan.name_since(entries)
         {
-            return refused(Refused::of(&service, reason));
+            let entries = (entries.iter()).filter(|entry| plan.holds(entry)).cloned();
+            if let Err(reason) = plan.name_since(&entries.collect::<Vec<_>>()) {
+                return refused(Refused::of(&service, reason));
+            }
         }
-        let captured = (subtrees.iter())
-            .map(|subtree| captured_instances(&service, subtree, &conversions))
+        let captured = (plan.roots.iter().zip(subtrees))
+            .map(|(root, subtree)| {
+                if root.alone {
+                    return Ok(vec![copied.next().context("An instance has no copy")?]);
+                }
+                captured_instances(&service, subtree, &conversions)
+            })
             .collect::<Result<Vec<_>>>();
         let Ok(captured) = captured else {
             return refused(Refused::of(
@@ -1323,10 +1565,19 @@ fn stores_of_touched(
             ));
         };
         let texts = (&mut texts).take(plan.scripts.len()).collect();
-        let sent = sent.values.get(&service).unwrap_or(&none);
-        match plan.files((held, store), (&captured, texts), sent) {
+        let sent = sent
+            .values
+            .get(&service)
+            .filter(|_| *is_service)
+            .unwrap_or(&none);
+        match plan.files((held, store), (&captured, texts), (sent, &mut told)) {
             Ok(files) => written.extend(files),
             Err(reason) => return refused(Refused::of(&service, reason)),
+        }
+    }
+    for service in touched.keys() {
+        if let Err(reason) = sent.scripts_told(service, &told, held) {
+            return refused(Refused::of(service, reason));
         }
     }
     log_global(
@@ -1346,35 +1597,47 @@ fn stores_of_touched(
 }
 
 /// Has `stage` publish the stores `written` with the rest of it in place of
-/// those of `files`, and what the sourcemap says of their services.
+/// those of `files`, and what the sourcemap says of their services. Of those
+/// `edited`, whose files hold something else too, it takes all as Studio has it.
 pub(super) fn stage_instance_stores(
     args: &crate::cli::PullArgs,
     files: &ProjectSnapshot,
-    written: &[TouchedStore],
+    (written, edited): (&[TouchedStore], &BTreeSet<String>),
     stage: &mut ExportProjectStage,
 ) -> Result<()> {
-    use crate::snapshot::export::{collect_publish_hashes, file_publish_state};
+    use crate::snapshot::export::collect_publish_hashes;
     let root = &args.project_root;
     let restructured = (written.iter())
         .filter_map(|store| Some((store.service.as_str(), store.restructured.as_ref()?)))
         .collect::<Vec<_>>();
+    let mapping = crate::app::profile::span("sourcemap staged");
     let mapped = !restructured.is_empty()
         && crate::project::sourcemap::stage_restructured_services(
             &restructured,
             (root, &args.src_dir),
             &stage.project_root,
         )?;
-    let paths = (written.iter().map(|store| store.path.clone()))
+    drop(mapping);
+    let mut paths = (written.iter().map(|store| store.path.clone()))
         .chain(mapped.then(|| PathBuf::from("sourcemap.json")))
         .collect::<Vec<_>>();
+    if !edited.is_empty() {
+        let edited = edited.iter().cloned().collect::<Vec<_>>();
+        let folders = crate::snapshot::export::service_publish_paths(root, &args.src_dir, &edited)?;
+        let scope = ScopeSet::new(&folders);
+        let held = files.entries.keys().filter(|path| scope.contains(path));
+        apply_snapshot_paths(&stage.project_root, &held.cloned().collect(), files)?;
+        paths.extend(folders);
+    }
     let current = collect_publish_hashes(root, &paths)?;
-    for TouchedStore { path, now, .. } in written {
-        let read = match files.entries.get(path) {
-            Some(SnapshotEntry::File(bytes)) => Some(file_publish_state(bytes)),
-            _ => None,
-        };
+    let _span = crate::app::profile::span("stores staged");
+    for TouchedStore {
+        service, path, now, ..
+    } in written
+    {
+        let read = files.entries.get(path).map(entry_publish_state);
         anyhow::ensure!(
-            read.is_some() && current.get(path) == read.as_ref(),
+            edited.contains(service) || read.is_some() && current.get(path) == read.as_ref(),
             "A file changed since the pull read it"
         );
         let staged = stage.project_root.join(path);
@@ -1392,10 +1655,11 @@ pub(super) fn stage_instance_stores(
 fn publish_instance_stores(
     args: &crate::cli::PullArgs,
     files: &ProjectSnapshot,
-    written: &[TouchedStore],
+    written: (&[TouchedStore], &BTreeSet<String>),
     check: impl FnOnce() -> Result<()>,
     bridge: &BridgeServer,
 ) -> Result<crate::snapshot::export::PublishedProjectChanges> {
+    let _span = crate::app::profile::span("stores of a pull written");
     let root = &args.project_root;
     let mut stage = ExportProjectStage::create_for_comparison(root, &args.src_dir, &[])?;
     stage.restrict_publish_paths(&HashSet::new());
@@ -1412,19 +1676,84 @@ fn publish_instance_stores(
     Ok(published)
 }
 
-/// The instances under each root of `plans`, from one native capture of
-/// them all, each root's breadth first.
+impl CapturedInstance {
+    /// Has it stand for the instance `name` it was copied from, whose ids it
+    /// does not tell.
+    pub(crate) fn is_copy_of(&mut self, name: &str) {
+        self.name = name.to_string();
+        let mut overlaid = (*self.values.overlaid).clone();
+        for id in ["UniqueId", "HistoryId"] {
+            self.values.properties.remove(id);
+            overlaid.insert(id.to_string());
+        }
+        self.values.overlaid = Arc::new(overlaid);
+    }
+}
+
+/// How a capture converts the instances of each of `classes`, by the schemas
+/// in `state`.
+pub(super) fn conversions_in(
+    state: &Value,
+    classes: BTreeSet<&str>,
+) -> Result<HashMap<String, ClassConversion>> {
+    let schemas = match classes.is_empty() {
+        true => Default::default(),
+        false => {
+            let schemas = state.get("propertySchemaByClass");
+            let schemas = schemas.context("Studio gave no property schemas")?;
+            crate::roblox::schema::parse_property_schema_map(Some(schemas))?
+        }
+    };
+    let database = rbx_reflection_database::get()?;
+    Ok(class_conversions(database, &schemas, classes))
+}
+
+/// The copies `state` holds of the instances `asked`, as a capture of their
+/// services converts these.
+pub(super) fn copies_in(
+    state: &Value,
+    asked: &[ChosenInstance],
+    conversions: &HashMap<String, ClassConversion>,
+) -> Result<Vec<CapturedInstance>> {
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = base64::decode(state["copies"].as_str().context("Studio gave no copies")?)?;
+    let mut copies = decoded_capture(&bytes)?.instances;
+    copies.sort_by_key(|copy| copy.name.parse().unwrap_or(0));
+    let numbered = (copies.iter().enumerate()).all(|(at, copy)| copy.name == (at + 1).to_string());
+    anyhow::ensure!(
+        numbered && copies.len() == asked.len(),
+        "Studio gave other copies than asked"
+    );
+    (copies.into_iter().zip(asked))
+        .map(|(copy, asked)| {
+            let [service, .., name] = asked.path_segments.as_slice() else {
+                bail!("A service has no copy");
+            };
+            let mut captured = captured_instances(service, &[(copy, None)], conversions)?;
+            let mut copy = captured.pop().context("An instance has no copy")?;
+            copy.is_copy_of(name);
+            Ok(copy)
+        })
+        .collect()
+}
+
+/// The instances under each root of `plans` that is not `alone`, from native
+/// captures of them, each root's breadth first.
 fn capture_touched_instances(
     bridge: &BridgeServer,
     runtime: &str,
-    plans: &[(&PathBuf, StoreInstancePull)],
+    plans: &[&StoreInstancePull],
 ) -> Result<Vec<Vec<CapturedSubtree>>> {
     use crate::studio::native::serializer;
+    let nothing = |plan: &StoreInstancePull| plan.roots.iter().map(|_| Vec::new()).collect();
     let roots = (plans.iter())
-        .flat_map(|(_, plan)| &plan.roots)
+        .flat_map(|plan| &plan.roots)
+        .filter(|root| !root.alone)
         .collect::<Vec<_>>();
     if roots.is_empty() {
-        return Ok(plans.iter().map(|_| Vec::new()).collect());
+        return Ok(plans.iter().map(|plan| nothing(plan)).collect());
     }
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
     let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
@@ -1436,10 +1765,23 @@ fn capture_touched_instances(
             expected_debug_id: &root.debug_id,
         })
         .collect::<Vec<_>>();
-    let capture = serializer::capture_live_instances(pid, &title, &asked, Duration::from_secs(5))?;
-    let mut subtrees = captured_subtrees(capture)?.into_iter();
+    let mut subtrees = Vec::with_capacity(asked.len());
+    for asked in asked.chunks(serializer::ROOTS_PER_CAPTURE) {
+        let timeout = Duration::from_secs(5);
+        let capture = serializer::capture_live_instances(pid, &title, asked, timeout)?;
+        subtrees.extend(captured_subtrees(capture)?);
+    }
+    let mut subtrees = subtrees.into_iter();
     Ok((plans.iter())
-        .map(|(_, plan)| (&mut subtrees).take(plan.roots.len()).collect())
+        .map(|plan| {
+            let mut captured: Vec<CapturedSubtree> = nothing(plan);
+            for (root, captured) in plan.roots.iter().zip(&mut captured) {
+                if !root.alone {
+                    *captured = subtrees.next().unwrap_or_default();
+                }
+            }
+            captured
+        })
         .collect())
 }
 
@@ -1447,14 +1789,9 @@ fn capture_touched_instances(
 /// among them.
 pub(crate) type CapturedSubtree = Vec<(rbx_binary::FlatInstance, Option<usize>)>;
 
-/// The subtree each root of a native capture stands at the top of: the bytes
-/// decoded as a capture of a service decodes them, each root told by its
-/// UniqueId.
-pub(crate) fn captured_subtrees(
-    capture: crate::studio::native::serializer::NativeInstances,
-) -> Result<Vec<CapturedSubtree>> {
-    use rbx_dom_weak::types::Variant;
-    let mut flat = rbx_binary::Deserializer::new()
+/// `bytes` decoded as a capture of a service decodes them.
+fn decoded_capture(bytes: &[u8]) -> Result<rbx_binary::FlatDom> {
+    Ok(rbx_binary::Deserializer::new()
         .elide_defaults(true)
         .retain_defaults_for_properties(
             (crate::rbx::encode::RETAINED_DEFAULT_PROPERTIES.iter())
@@ -1462,7 +1799,16 @@ pub(crate) fn captured_subtrees(
                 .collect(),
         )
         .flat_property_filter(Arc::new(HashMap::new()))
-        .deserialize_flat(std::io::Cursor::new(capture.bytes.as_slice()))?;
+        .deserialize_flat(std::io::Cursor::new(bytes))?)
+}
+
+/// The subtree each root of a native capture stands at the top of, each told
+/// by its UniqueId.
+pub(crate) fn captured_subtrees(
+    capture: crate::studio::native::serializer::NativeInstances,
+) -> Result<Vec<CapturedSubtree>> {
+    use rbx_dom_weak::types::Variant;
+    let mut flat = decoded_capture(&capture.bytes)?;
     crate::rbx::encode::name_state_of_apart_welds(&mut flat);
     let unique_id = |instance: &rbx_binary::FlatInstance| {
         instance

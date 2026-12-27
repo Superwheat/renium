@@ -297,6 +297,35 @@ fn subtree_selectors_cover_moves_literal_names_ordinals_and_descendant_values() 
 }
 
 #[test]
+fn a_reference_to_another_twin_is_the_difference() {
+    let place = |light: [f32; 5], target: usize| {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let bricks = light.map(|light| {
+            let brick = InstanceBuilder::new("Part").with_name("Brick");
+            dom.insert(workspace, brick.with_property("Transparency", light))
+        });
+        let near = InstanceBuilder::new("ObjectValue").with_name("Near");
+        dom.insert(workspace, near.with_property("Value", bricks[target]));
+        dom
+    };
+    let services = BTreeSet::from(["Workspace".to_owned()]);
+    let (before, after) = (
+        place([0.1, 0.9, 0.9, 0.4, 0.5], 4),
+        place([0.1, 0.7, 0.7, 0.4, 0.5], 3),
+    );
+    let args = args(&["--values"]);
+    let by_rows = compare_by_rows(&before, &after, &services, &args).unwrap();
+    let whole = compare_whole(&before, &after, &services, &args).unwrap();
+    assert_eq!(by_rows.as_ref(), Some(&whole));
+    let differences = whole["differences"].as_array().unwrap();
+    let told = (differences.iter())
+        .map(|one| one["after"]["path"][1].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(told, ["Brick[2]", "Brick[3]", "Near"], "{whole}");
+}
+
+#[test]
 fn failed_place_encoding_preserves_the_existing_file() {
     let root =
         crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-place-diff-")

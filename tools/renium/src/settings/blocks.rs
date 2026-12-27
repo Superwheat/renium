@@ -2695,6 +2695,23 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Whether the two hold the same instances: the same structure frame.
+    /// The digest of its instances without their values.
+    pub(crate) fn tree(&self) -> [u8; 16] {
+        self.structure.digest
+    }
+
+    /// The stored value of the property `name` of each of `rows`, in rising
+    /// order.
+    pub(crate) fn property_of(&self, rows: &[usize], name: &str) -> Result<Vec<Option<Value>>> {
+        let mut given = Vec::with_capacity(rows.len());
+        let named = |held: &str| held == name;
+        self.read(rows, READ_AHEAD_BLOCKS, named, |_, mut values| {
+            given.push(values.properties.remove(name));
+            Ok(true)
+        })?;
+        Ok(given)
+    }
+
     pub(crate) fn holds_structure_of(&self, other: &BlockStore<'_>) -> bool {
         self.holds_frame(self.structure, (other, other.structure))
     }

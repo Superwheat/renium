@@ -97,7 +97,7 @@ local function studio(role)
 			workspace = {},
 			Enum = roblox.Enum,
 			os = setmetatable({ clock = function() return now end }, { __index = os }),
-			script = { Parent = { BridgeValueCodec = codec, BridgeRun = { encode = function(value) return value end } } },
+			script = { Parent = { BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = { encode = function(value) return value end } } },
 			task = {
 				spawn = function(callback, ...) return resume(coroutine.create(callback), ...) end,
 				defer = function(callback, ...) return resume(coroutine.create(callback), ...) end,

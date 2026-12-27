@@ -60,6 +60,8 @@ mod observation;
 mod pace;
 #[path = "windows_package_notice.rs"]
 mod package_notice;
+#[path = "windows_panels.rs"]
+mod panels;
 #[path = "windows_properties.rs"]
 mod properties;
 #[path = "windows_publish_as.rs"]
@@ -84,6 +86,7 @@ pub(crate) use layout::{keep_layout, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use pace::skip_waits;
 pub(crate) use package_notice::suppress_package_notices;
+pub(crate) use panels::find_panels;
 pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
@@ -153,7 +156,7 @@ const PARAM_CAPTURE_MODE: usize = 5880;
 const PARAM_PARENT_OFFSET: usize = 5884;
 const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
-const MAX_ROOTS: usize = 256;
+const MAX_ROOTS: usize = super::ROOTS_PER_CAPTURE;
 const REMOTE_TIMEOUT: u32 = 20_000;
 const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 
@@ -334,7 +337,9 @@ impl ProcessMemory {
         }
         let loaded: Arc<[ModuleEntry]> = list_modules(self.pid)?.into();
         if let Some(newest) = newest {
-            (LOADED.lock_recover()).insert(self.pid, (newest, Arc::clone(&loaded)));
+            let mut all = LOADED.lock_recover();
+            all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+            all.insert(self.pid, (newest, Arc::clone(&loaded)));
         }
         Ok(loaded)
     }
@@ -1318,6 +1323,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     let path = &studio_module(&modules)?.path;
     package_layout(path)?;
     undo_selection::layout(path)?;
+    let _ = panels::layout(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;
@@ -1378,7 +1384,9 @@ fn active_data_model_for_path(
         return Ok(data_model);
     }
     let data_model = find_active_data_model(memory, module, layout, &title, required_path)?;
-    cache.lock_recover().insert(
+    let mut known = cache.lock_recover();
+    known.retain(|pid, _| crate::daemon::is_process_alive(*pid));
+    known.insert(
         pid,
         CachedDataModel {
             title,
@@ -2500,6 +2508,38 @@ pub(super) fn platform_trigger_studio_action(
         window_title,
         found,
     })
+}
+
+pub(super) fn platform_studio_plugins(
+    pid: u32,
+    studio_title: &str,
+    request: &str,
+) -> Result<String> {
+    const TEXT_OFFSET: usize = 256;
+    const CAPACITY: usize = 1 << 20;
+    anyhow::ensure!(request.len() <= CAPACITY, "The request is too long");
+    let (window, _) = capture_window(pid, studio_title)?;
+    anyhow::ensure!(window != NO_WINDOW, NEEDS_WINDOW);
+    let memory = ProcessMemory::open(pid)?;
+    memory.authorize(NativeOperation::StudioActions, studio_title)?;
+    let helper = ensure_helper_loaded(&memory, &memory.modules()?)?;
+    let run = helper.export("ReniumStudioPlugins")?;
+    let mut parameters = vec![0u8; TEXT_OFFSET];
+    put_u64(&mut parameters, 8, window);
+    put_u32(&mut parameters, 16, request.len() as u32);
+    put_u32(&mut parameters, 20, CAPACITY as u32);
+    parameters.extend_from_slice(request.as_bytes());
+    let mut remote = memory.allocate(TEXT_OFFSET + CAPACITY)?;
+    memory.write(remote.address, &parameters)?;
+    let exit_code = remote.run(run, REMOTE_TIMEOUT)?;
+    parameters.truncate(TEXT_OFFSET);
+    memory.read(remote.address, &mut parameters)?;
+    if exit_code != 0 || read_u32(&parameters, 0)? != 4 {
+        bail!("{}", error_text_at(&parameters, 24));
+    }
+    let length = read_u32(&parameters, 16)? as usize;
+    let answer = memory.read_vec(remote.address + TEXT_OFFSET, length)?;
+    String::from_utf8(answer).context("Studio's plugins were listed in another form")
 }
 
 /// The window of the 3D view, for Wine, whose UI Automation names no widget.

@@ -43,9 +43,23 @@ use crate::studio::automation::{
     record_start_command, shot_command, start_stop_play_command, studio_change_state_command,
     studio_change_state_operation_command, type_command, ui_command, wait_until_command,
 };
+use crate::system::listing::ListedOnce;
 
 pub(crate) fn dispatch(command: Commands, project: Option<&Path>) -> Result<()> {
+    let reads = matches!(
+        command,
+        Commands::CheckLuau(_)
+            | Commands::ScriptSearch(_)
+            | Commands::ScriptGrep(_)
+            | Commands::ScriptRead(_)
+            | Commands::Find(_)
+            | Commands::Tree(_)
+            | Commands::Inspect(_)
+            | Commands::BytecodeGetProperty(_)
+    );
+    let listed = reads.then(ListedOnce::begin);
     let result = run(command, project);
+    drop(listed);
     remove_unused_stores();
     result
 }
@@ -151,6 +165,7 @@ fn run(command: Commands, project: Option<&Path>) -> Result<()> {
         Commands::Goto(args) => goto_command(args),
         Commands::Shot(args) => shot_command(args),
         Commands::Input(args) => commands::input(args, project),
+        Commands::StudioPlugins(args) => crate::studio::automation::plugins::command(args, project),
         Commands::RecordStart(args) => record_start_command(args),
         Commands::RecordEnd(args) => record_end_command(args),
         Commands::RecordReview(args) => crate::studio::automation::record_review_command(args),

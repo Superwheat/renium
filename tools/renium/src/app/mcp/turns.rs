@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use super::batch::Queued;
 use super::{OwnedSteps, option_value};
 use crate::project::config::try_resolve_project_path;
@@ -10,7 +12,15 @@ use crate::project::experience::resolve_experience_place;
 use crate::system::LockRecover;
 use crate::system::files::canonical_path;
 
-pub(super) const FASTEST_AGENT_TURN: Duration = Duration::from_millis(500);
+/// No agent begins a call sooner than this after the answer it read.
+pub(super) const FASTEST_AGENT_TURN: Duration = Duration::from_millis(700);
+
+/// When the agent began to write a call that came in at `came`: the fastest
+/// write 1000 characters in a second.
+pub(super) fn begun(came: Instant, arguments: &Value) -> Instant {
+    let written = Duration::from_millis(arguments.to_string().len() as u64);
+    came.checked_sub(written).unwrap_or(came)
+}
 
 struct Place {
     folder: PathBuf,
@@ -165,6 +175,11 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
     let (stopping, _) = turns.arrive(&[], now);
     stopping.cancel();
     assert!(stopping.unread_at(now) && !stopping.unread_at(later));
+    let came = Instant::now() + Duration::from_secs(1);
+    for (length, unread) in [(10, false), (600, true)] {
+        let call = serde_json::json!({"run": "x".repeat(length)});
+        assert_eq!(stopping.unread_at(begun(came, &call)), unread, "{length}");
+    }
     let (next, latest) = turns.arrive(&[], later);
     assert!(Arc::ptr_eq(&latest[0], &stopping));
     next.settle();

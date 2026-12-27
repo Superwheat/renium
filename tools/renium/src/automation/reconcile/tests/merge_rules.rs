@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::support::settings_instance;
 
 fn text(text: &str) -> SnapshotEntry {
-    SnapshotEntry::File(text.as_bytes().to_vec())
+    SnapshotEntry::file(text.as_bytes().to_vec())
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn a_part_the_last_sync_had_goes_and_its_unsaid_value_is_named() {
     let store = |parts: Vec<SettingsBytecodeInstance>| {
         let mut document = twin_document();
         document.instances.extend(parts);
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let part = |unique: bool, transparency: Option<f64>| {
         let mut part = addition("x", "A", "Part", unique);
@@ -512,13 +512,13 @@ fn only_a_script_with_a_last_sync_text_is_merged_by_line() {
     let mut conflicts = ConflictLog::new(ConflictPreference::None);
     let binary = merge_entry(
         Path::new("src/Main.luau"),
-        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'x'])),
-        Some(&SnapshotEntry::File(vec![0xff, b'\n', b'y'])),
-        Some(&SnapshotEntry::File(vec![0xfe, b'\n', b'x'])),
+        Some(&SnapshotEntry::file(vec![0xff, b'\n', b'x'])),
+        Some(&SnapshotEntry::file(vec![0xff, b'\n', b'y'])),
+        Some(&SnapshotEntry::file(vec![0xfe, b'\n', b'x'])),
         false,
         &mut conflicts,
     );
-    assert!(binary.value == Some(SnapshotEntry::File(vec![0xff, b'\n', b'y'])));
+    assert!(binary.value == Some(SnapshotEntry::file(vec![0xff, b'\n', b'y'])));
     assert_eq!(conflicts.open().len(), 1);
 }
 

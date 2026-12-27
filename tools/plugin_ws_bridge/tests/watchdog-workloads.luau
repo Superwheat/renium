@@ -407,7 +407,7 @@ do
 				if changed or step == nil then
 					step = name
 				end
-				changed = false
+				changed, canRedo = false, false
 			end,
 			FinishRecording = function(_, token) table.insert(recording, token) end,
 		},
@@ -437,6 +437,7 @@ do
 					game = game,
 					settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
 				}),
+				BridgeNews = require("./bridge-news")(),
 				BridgeRun = require("./bridge-run")(codec, {
 					game = game,
 					Enum = { FinishRecordingOperation = { Cancel = "Cancel", Commit = "Commit" } },
@@ -452,6 +453,10 @@ do
 		end,
 		change = function()
 			changed = true
+			for callback in seen do callback() end
+		end,
+		undo = function(to)
+			step, canRedo, changed = to, true, false
 			for callback in seen do callback() end
 		end,
 	}, {
@@ -499,14 +504,16 @@ do
 		{ false, nil, "plugin.change()", "rbx l" },
 		{ false, "rbx l", "plugin.change()", "rbx l " },
 		{ false, "rbx l", "local read = 1", "rbx l (read)", firstSave = true },
-		{ true, "Move", "local read = 1", "Move" },
+		{ true, "Move", "local read = 1", "Move", redo = true },
 		{ true, "Move", "plugin.change()", "rbx l" },
 		{ true, "Move", "plugin.change() error('no')", "rbx l" },
+		{ false, "rbx l", "plugin.undo('Move')", "Move", redo = true },
+		{ true, "Move", "plugin.undo('Jump')", "Jump", redo = true },
 	} do
 		canRedo, step, changed = case[1], case[2], case.firstSave == true
 		hash = if changed then {} else hash
 		api.executeLuau({ code = case[3] })
-		assert(step == case[4] and next(seen) == nil, `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
+		assert(step == case[4] and next(seen) == nil and canRedo == (case.redo == true), `{case[3]} after {case[2]} with redo {case[1]} left {step}`)
 	end
 	-- Renium's own edits leave Studio's undo alone, also where one fails.
 	for _, code in { "plugin.change()", "error('no')" } do

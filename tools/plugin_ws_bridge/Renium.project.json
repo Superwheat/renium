@@ -22,6 +22,9 @@
       "BridgeParallel": {
         "$path": "BridgeParallel.module.luau"
       },
+      "BridgePlugins": {
+        "$path": "BridgePlugins.module.luau"
+      },
       "BridgeWatchdog": {
         "$path": "BridgeWatchdog.module.luau"
       },
@@ -138,6 +141,9 @@
       },
       "BridgeScreen": {
         "$path": "BridgeScreen.module.luau"
+      },
+      "BridgeNews": {
+        "$path": "BridgeNews.module.luau"
       },
       "BridgePlayer": {
         "$path": "BridgePlayer.module.luau"

@@ -4,7 +4,7 @@
 use super::*;
 
 fn text(text: &str) -> SnapshotEntry {
-    SnapshotEntry::File(text.as_bytes().to_vec())
+    SnapshotEntry::file(text.as_bytes().to_vec())
 }
 
 fn instance(
@@ -322,7 +322,7 @@ fn a_merge_by_rows_names_instances_as_the_whole_store_does() {
     let stores = [held(1, "body1"), held(2, "body4"), held(3, "body5")];
     let open = |encode: fn(&SettingsBytecode) -> Result<Vec<u8>>| {
         let [base, files, studio] = stores.each_ref().map(|store| ProjectSnapshot {
-            entries: BTreeMap::from([(STORE.into(), SnapshotEntry::File(encode(store).unwrap()))]),
+            entries: BTreeMap::from([(STORE.into(), SnapshotEntry::file(encode(store).unwrap()))]),
         });
         let none: ConflictDecisions = ConflictPreference::None.into();
         let merged = merge_snapshots_with_changes(Some(&base), &files, &studio, none, None);

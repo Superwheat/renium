@@ -7,7 +7,7 @@ use crate::roblox::schema::{
     TYPE_ID_REF,
 };
 use crate::snapshot::types::{ExportedSnapshotParts, SnapshotInstance};
-use crate::tests::support::{settings_document, settings_instance};
+use crate::tests::support::{settings_document, settings_instance, temp_dir};
 
 fn row(
     id: &str,
@@ -201,7 +201,7 @@ fn pull_with(
     entries: &[TouchedInstance],
     schemas: &PropertySchemaMap,
 ) -> std::result::Result<Option<Vec<u8>>, String> {
-    let mut plan = StoreInstancePull::plan("Workspace", &encoded(held), entries)?;
+    let mut plan = StoreInstancePull::plan(&["Workspace".into()], &encoded(held), entries)?;
     let captured = (plan.roots.iter())
         .map(|root| captured_with(studio, &root.debug_id, schemas))
         .collect::<Vec<_>>();
@@ -250,12 +250,12 @@ fn a_part_moved_outside_the_world_names_the_state_of_its_weld() {
         let mut store = TouchedStore {
             service: service.into(),
             path: PathBuf::new(),
-            now,
+            now: now.into(),
             restructured: None,
         };
         settles_weld_states(&before, &mut store)
             .unwrap()
-            .then_some(store.now)
+            .then(|| store.now.to_vec())
     };
     let storage = |before, now| settled("ReplicatedStorage", before, now);
     let (none, apart) = (json!({}), json!({"State": 3}));
@@ -312,7 +312,8 @@ fn named_values_are_written_as_a_whole_pull_writes_them() {
         touched("tag", &TAG, &["Value"]),
         touched("p1", &P1, &["Transparency"]),
     ];
-    let plan = StoreInstancePull::plan("Workspace", &encoded(&place()), &entries).unwrap();
+    let plan =
+        StoreInstancePull::plan(&["Workspace".into()], &encoded(&place()), &entries).unwrap();
     assert_eq!(plan.roots.len(), 1);
     assert_eq!(plan.roots[0].debug_id, "p1");
     assert_eq!(pull(&studio, &entries), Ok(Some(encoded(&studio))));
@@ -363,20 +364,75 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
             Err("the capture does not hold Value, and a push sent it".into()),
         ),
     ] {
-        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&place()), &entries).unwrap();
+        let mut plan =
+            StoreInstancePull::plan(&["Workspace".into()], &encoded(&place()), &entries).unwrap();
         let captured = [captured_with(&studio, "p1", &schemas())];
         let sent = UnlikeValues::from([(row, [name.to_string()].into())]);
         assert_eq!(plan.apply(&captured, &sent), taken, "{name} of row {row}");
     }
-    // Where a push sent more than values, the services are captured.
-    let file = |text: &str| Some(SnapshotEntry::File(text.into()));
+    // Where a push sent what no instance tells, the services are captured.
+    let file = |text: &str| Some(SnapshotEntry::file(text));
     let script = PathBuf::from("src/Workspace/Run.server.luau");
     let now = ProjectSnapshot {
         entries: BTreeMap::from([(script.clone(), file("return 2").unwrap())]),
     };
     let then = HeldEntries::from([(script.clone(), file("return 1"))]);
-    let sent = Sent::since(&then, &now, &mut HeldEntries::new()).unwrap();
-    assert_eq!(sent.files, [script].into());
+    let sent = |service: Option<&str>| {
+        let of = |_: &Path| service.map(String::from);
+        Sent::since(&then, &now, &mut HeldEntries::new(), of).unwrap()
+    };
+    assert_eq!(sent(None).files, [script.clone()].into());
+    // Of a script, the pull has to have read the text.
+    let sent = sent(Some("Workspace"));
+    assert!(sent.files.is_empty());
+    let told = |scripts: &[&PathBuf]| {
+        sent.scripts_told(
+            "Workspace",
+            &scripts.iter().copied().cloned().collect(),
+            &now,
+        )
+    };
+    assert_eq!(told(&[&script]), Ok(()));
+    assert_eq!(told(&[]), Err(SENT_ELSEWHERE.to_string()));
+}
+
+/// A place opened again gives its instances other ids, and Studio spells some
+/// values as no file does.
+#[test]
+fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
+    let files = edited(|place| {
+        for row in &mut place.instances {
+            let id = unique_id(&format!("u-{}", row.settings_id));
+            row.properties.insert("UniqueId".into(), id);
+        }
+        set(place, "p1", "Transparency", json!(0.123));
+    });
+    let mut opened = files.clone();
+    for row in &mut opened.instances {
+        row.settings_id = format!("new-{}", row.settings_id);
+    }
+    for (id, name, target) in [
+        ("new-ws", "CurrentCamera", "new-cam"),
+        ("new-link", "Value", "new-p2"),
+    ] {
+        let target = json!({"_type": "Ref", "settingsId": target});
+        set(&mut opened, id, name, target);
+    }
+    set(&mut opened, "new-p1", "Transparency", json!(0.123_f32));
+    let mut edited = opened.clone();
+    set(&mut edited, "new-p1", "Transparency", json!(0.5));
+    let mut removed = opened.clone();
+    removed.instances.pop();
+    let store = PathBuf::from("instances/Workspace.renium");
+    let holds = |place: &SettingsBytecode| ProjectSnapshot {
+        entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
+    };
+    for (studio, is_left) in [(&opened, true), (&edited, false), (&removed, false)] {
+        let mut pulled = types::Pulled::captured(&holds(studio), &holds(&files));
+        assert!(pulled.files.contains_key(&store));
+        pulled.leave_alike(&holds(&files));
+        assert_eq!(pulled.files.is_empty(), is_left);
+    }
 }
 
 #[test]
@@ -436,9 +492,32 @@ fn a_difference_studio_did_not_name_falls_back() {
 }
 
 #[test]
+fn voxels_are_pulled_with_the_shapes_studio_makes_of_them() {
+    let with_terrain = |voxels: &str, shapes: &str| {
+        edited(|place| {
+            let grid = |bytes: &str| json!({"_type": "BinaryString", "base64": bytes});
+            let grids = json!({"SmoothGrid": grid(voxels), "PhysicsGrid": grid(shapes)});
+            (place.instances).push(row("terrain", "Terrain", "Terrain", Some(0), grids));
+        })
+    };
+    let held = with_terrain("AQU=", "AgM=");
+    let of_terrain =
+        |properties: &[&str]| [touched("terrain", &["Workspace", "Terrain"], properties)];
+    let dug = with_terrain("AQUB", "AgMB");
+    let pulled = pull_over(&held, &dug, &of_terrain(&["SmoothGrid"]));
+    assert_eq!(pulled, Ok(Some(encoded(&dug))));
+    let shapes_alone = with_terrain("AQU=", "AgMB");
+    assert_eq!(
+        pull_over(&held, &shapes_alone, &of_terrain(&["WaterColor"])),
+        Err("PhysicsGrid differs where Studio named no change".into())
+    );
+}
+
+#[test]
 fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
     let roots = |held: &SettingsBytecode, entries: &[TouchedInstance]| {
-        StoreInstancePull::plan("Workspace", &encoded(held), entries).map(|plan| plan.roots.len())
+        StoreInstancePull::plan(&["Workspace".into()], &encoded(held), entries)
+            .map(|plan| plan.roots.len())
     };
     let place = place();
     // A pull keeps the stored viewport camera, and so does this one.
@@ -455,7 +534,7 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
         ),
         (
             touched("ws", &["Workspace"], &["Gravity"]),
-            "the service itself changed",
+            "the instance of a store itself changed",
         ),
         (
             touched("x", &["Workspace", "Gone"], &["Value"]),
@@ -475,7 +554,7 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
         Err("two touched instances stand at one path".into())
     );
     assert_eq!(
-        StoreInstancePull::plan("MaterialService", &encoded(&place), &[]).err(),
+        StoreInstancePull::plan(&["MaterialService".into()], &encoded(&place), &[]).err(),
         Some("MaterialService keeps a stored value no capture holds".into())
     );
     let model = [touched("model", &["Workspace", "Model"], &[])];
@@ -492,22 +571,8 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
         roots(&camera_inside, &model),
         Err("a Camera stands under a touched instance".into())
     );
-    let terrain = edited(|place| {
-        (place.instances).push(row("terrain", "Terrain", "Terrain", Some(0), json!({})));
-    });
-    assert_eq!(
-        roots(
-            &terrain,
-            &[touched(
-                "terrain",
-                &["Workspace", "Terrain"],
-                &["WaterColor"]
-            )]
-        ),
-        Err("a Terrain stands under a touched instance".into())
-    );
-    // The folder and the six instances under it, and as many more as reach
-    // the limit; one more is past it.
+    // One of two of a name that stands above more than the limit; one alone is
+    // read by itself.
     let crowded = |extra: usize| {
         edited(|place| {
             for index in 0..extra {
@@ -516,22 +581,102 @@ fn a_touch_a_pull_of_instances_cannot_take_falls_back() {
             }
         })
     };
-    assert_eq!(roots(&crowded(INSTANCE_PULL_ROWS - 7), &model), Ok(1));
+    let limit = most_captured(0);
+    let twin = |extra: usize| {
+        let mut crowded = crowded(extra);
+        (crowded.instances).push(row("twin", "Model", "Model", Some(0), json!({})));
+        crowded
+    };
+    assert_eq!(roots(&twin(limit - 7), &model), Ok(1));
     assert_eq!(
-        roots(&crowded(INSTANCE_PULL_ROWS - 6), &model),
+        roots(&twin(limit - 6), &model),
         Err(format!(
-            "more than {INSTANCE_PULL_ROWS} stored instances stand under the touched ones"
+            "more than {limit} stored instances stand under the touched ones"
         ))
     );
+    assert_eq!(roots(&crowded(limit), &model), Ok(1));
     // Its namesakes are not captured with it.
     let mut many = crowded(1);
-    for index in 0..INSTANCE_PULL_ROWS {
+    for index in 0..limit {
         let model = many.instances.len();
         let (id, inside) = (format!("m{index}"), format!("i{index}"));
         (many.instances).push(row(&id, "Model", "Model", Some(0), json!({})));
         (many.instances).push(row(&inside, "Inside", "Folder", Some(model), json!({})));
     }
     assert_eq!(roots(&many, &model), Ok(1));
+}
+
+#[test]
+fn an_instance_above_many_others_is_read_by_itself() {
+    let many = |edit: &dyn Fn(&mut SettingsBytecode)| {
+        edited(|place| {
+            set(place, "model", "UniqueId", unique_id("u3"));
+            set(place, "model", "HistoryId", unique_id("h3"));
+            for index in 0..TAKEN_WITH {
+                let name = format!("V{index}");
+                (place.instances).push(row(&name, &name, "Folder", Some(2), json!({})));
+            }
+            edit(place);
+        })
+    };
+    const MODEL: [&str; 2] = ["Workspace", "Model"];
+    let held = many(&|_| {});
+    let with_attributes = |id: &str, path: &[&str], properties: &[&str]| {
+        let mut entry = touched(id, path, properties);
+        entry.fields.as_mut().unwrap().attributes = true;
+        entry
+    };
+    let entries = [
+        with_attributes("model", &MODEL, &[]),
+        touched("p1", &P1, &["Transparency"]),
+        touched("tag", &TAG, &["Value"]),
+    ];
+    let pull = |studio: &SettingsBytecode| {
+        let mut plan = StoreInstancePull::plan(&["Workspace".into()], &encoded(&held), &entries)?;
+        let roots = (plan.roots.iter())
+            .map(|root| (root.debug_id.as_str(), root.alone))
+            .collect::<Vec<_>>();
+        assert_eq!(roots, [("model", true), ("p1", false)]);
+        assert_eq!(plan.classes_alone().collect::<Vec<_>>(), ["Folder"]);
+        let mut captured = (plan.roots.iter())
+            .map(|root| captured_with(studio, &root.debug_id, &schemas()))
+            .collect::<Vec<_>>();
+        captured[0].truncate(1);
+        let ids = json!({"UniqueId": unique_id("u9"), "HistoryId": unique_id("h9")});
+        let copy = &mut captured[0][0];
+        (copy.values.properties).extend(ids.as_object().cloned().unwrap());
+        copy.name = "1".into();
+        copy.is_copy_of("Model");
+        plan.apply(&captured, &UnlikeValues::new())
+    };
+    let studio = many(&|place| {
+        (instance(place, "model").attributes).insert("Kind".into(), json!("a"));
+        set(place, "p1", "Transparency", json!(0.5));
+        set(place, "tag", "Value", json!("b"));
+    });
+    assert_eq!(pull(&studio), Ok(Some(encoded(&studio))));
+    assert_eq!(pull(&held), Ok(None));
+    let unnamed = many(&|place| set(place, "model", "Capabilities", json!(3)));
+    assert_eq!(
+        pull(&unnamed),
+        Err("Capabilities differs where Studio named no change".into())
+    );
+
+    // What changed since the proof below it is in no capture.
+    let plan = StoreInstancePull::plan(&["Workspace".into()], &encoded(&held), &entries).unwrap();
+    assert!(plan.holds(&with_attributes("model", &MODEL, &[])));
+    assert!(plan.holds(&touched("tag", &TAG, &["Value"])));
+    assert!(!plan.holds(&touched("p2", &P2, &["Transparency"])));
+
+    // A link to a package is no part of what a copy holds.
+    let packaged = many(&|place| {
+        (place.instances).push(row("pl", "PackageLink", "PackageLink", Some(2), json!({})));
+    });
+    let planned = StoreInstancePull::plan(&["Workspace".into()], &encoded(&packaged), &entries);
+    assert_eq!(
+        planned.err(),
+        Some("a PackageLink stands under a touched instance".into())
+    );
 }
 
 #[test]
@@ -546,8 +691,8 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
     let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
     let files = |file: &str, text: &str, document: &SettingsBytecode| ProjectSnapshot {
         entries: BTreeMap::from([
-            (store.clone(), SnapshotEntry::File(encoded(document))),
-            (file.into(), SnapshotEntry::File(text.into())),
+            (store.clone(), SnapshotEntry::file(encoded(document))),
+            (file.into(), SnapshotEntry::file(text)),
         ]),
     };
     let edit = || touched("code", &CODE, &["Source"]);
@@ -555,16 +700,19 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
                       document: &SettingsBytecode,
                       (entry, roots): (TouchedInstance, usize),
                       text: Option<&str>| {
-        let mut plan = StoreInstancePull::plan("Workspace", &encoded(document), &[entry])?;
+        let mut plan =
+            StoreInstancePull::plan(&["Workspace".into()], &encoded(document), &[entry])?;
         assert_eq!(plan.roots.len(), roots);
         let captured = (plan.roots.iter())
             .map(|root| captured_with(document, &root.debug_id, &schemas()))
             .collect::<Vec<_>>();
         let texts = vec![text.map(str::to_string)];
-        plan.files((held, &store), (&captured, texts), &UnlikeValues::new())
+        let mut told = BTreeSet::new();
+        let sent = (&UnlikeValues::new(), &mut told);
+        plan.files((held, &store), (&captured, texts), sent)
             .map(|files| {
                 (files.into_iter())
-                    .map(|file| (file.path, String::from_utf8(file.now).unwrap()))
+                    .map(|file| (file.path, String::from_utf8(file.now.into()).unwrap()))
                     .collect::<Vec<_>>()
             })
     };
@@ -598,7 +746,7 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
     let module = scripted("ModuleScript", json!({}));
     assert_eq!(
         written(&files("src/Other.luau", "", &module), &module, Some("")),
-        Err("a script with another text has no file".into())
+        Err("a script has no file".into())
     );
     // Of two of one name the capture says which it is.
     let mut twins = scripted("ModuleScript", json!({"UniqueId": unique_id("u3")}));
@@ -614,7 +762,8 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
 
     // What changed since the proof is in a text read after it.
     let holds = |known: TouchedInstance, since: TouchedInstance| {
-        let mut plan = StoreInstancePull::plan("Workspace", &encoded(&module), &[known]).unwrap();
+        let mut plan =
+            StoreInstancePull::plan(&["Workspace".into()], &encoded(&module), &[known]).unwrap();
         plan.holds(&since) && plan.name_since(&[since]).is_ok()
     };
     let attribute = || {
@@ -631,12 +780,12 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
 #[test]
 fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
     let plan = StoreInstancePull::plan(
-        "Workspace",
+        &["Workspace".into()],
         &encoded(&place()),
         &[touched("p1", &P1, &["Transparency"])],
     )
     .unwrap();
-    let pulls = BTreeMap::from([("Workspace".to_string(), &plan)]);
+    let pulls = [&plan];
     let premise = |services: &[&str], entries: Option<Vec<TouchedInstance>>| {
         let now = ProofScope::Services {
             services: services.iter().map(|service| service.to_string()).collect(),
@@ -688,7 +837,7 @@ fn a_change_since_the_proof_is_inside_only_under_what_the_pull_captures() {
 /// Y leaves the folder A, the first of the two X leaves it and comes back,
 /// and N comes to it.
 #[test]
-fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row() {
+fn what_came_or_moved_disturbs_no_other_row() {
     use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
     let instance = |number: usize, name: &str, class: &str, parent, mut values: Value| {
         values["UniqueId"] = unique_id(&format!("u{number}"));
@@ -722,22 +871,25 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
         ..entry("subtree", &["Workspace", "A", name])
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
-    let pull_of = |entries: &[TouchedInstance], rows, in_order| {
+    let pull_of = |entries: &[TouchedInstance], rows, for_files| {
         let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
         let references = plan.references().unwrap();
         let captured = CapturedRows {
             rows,
             outside: vec![7],
             texts: Vec::new(),
+            alone: Vec::new(),
         };
+        let sent = Sent::default();
         let (bytes, _) = plan
-            .apply(captured, &known, (&references, None, in_order), None)?
+            .apply(captured, &known, (&references, &sent, for_files), None)?
+            .store
             .unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let ids = rows.iter().map(|row| row.settings_id.as_str());
         Ok(ids.collect::<Vec<_>>().join(" "))
     };
-    let pull_told = |told: TouchedInstance, new: SettingsBytecodeInstance, in_order| {
+    let pull_told = |told: TouchedInstance, new: SettingsBytecodeInstance, for_files| {
         let entries = [
             debug_ids("came", 8),
             debug_ids("gone", 5),
@@ -745,20 +897,22 @@ fn what_came_or_moved_stands_where_a_capture_writes_it_or_disturbs_no_other_row(
             arrived("X", 3, 1),
         ];
         let rows = vec![(8, None, new), (3, None, part(3, "X", None))];
-        pull_of(&entries, rows, in_order)
+        pull_of(&entries, rows, for_files)
     };
-    let pull = |new, in_order| pull_told(arrived("N", 8, 2), new, in_order);
-    assert_eq!(pull(part(8, "N", None), true), Ok("1 2 4 3 8 6 7".into()));
-    assert_eq!(pull(part(8, "N", None), false), Ok("1 2 8 4 6 7 3".into()));
+    let pull = |new, for_files| pull_told(arrived("N", 8, 2), new, for_files);
+    for for_files in [true, false] {
+        let pulled = pull(part(8, "N", None), for_files);
+        assert_eq!(pulled, Ok("1 2 8 4 6 7 3".into()));
+    }
     let beside = json!({"Part1": {"_type": "Ref", "instanceIndex": 4}});
     assert_eq!(
         pull(instance(8, "N", "Weld", None, beside), true),
         Err("a new joint holds instances beside the captured ones".to_string())
     );
     let out_of_the_removed = [debug_ids("gone", 6), arrived("Z", 7, 1)];
-    for in_order in [true, false] {
+    for for_files in [true, false] {
         let rows = vec![(7, None, part(7, "Z", None))];
-        let pulled = pull_of(&out_of_the_removed, rows, in_order);
+        let pulled = pull_of(&out_of_the_removed, rows, for_files);
         assert_eq!(pulled, Ok("1 2 3 4 5 7".into()));
     }
     let values = touched("0_8", &["Workspace", "A", "N"], &["Transparency"]);
@@ -839,7 +993,7 @@ fn same_named_siblings_take_the_order_studio_tells() {
         }),
         ..touched("", &["Workspace", "Box", "Bus"], &[])
     };
-    let pull = |entries: &[TouchedInstance], told: Option<Vec<u64>>, in_order| {
+    let pull = |entries: &[TouchedInstance], told: Option<Vec<u64>>, for_files| {
         let mut plan = StructurePull::plan("Workspace", &held, entries, &known)?;
         assert_eq!(
             plan.unordered(None),
@@ -862,10 +1016,11 @@ fn same_named_siblings_take_the_order_studio_tells() {
                 .collect(),
             outside: Vec::new(),
             texts: Vec::new(),
+            alone: Vec::new(),
         };
-        let (bytes, changes) = plan
-            .apply(captured, &known, (&references, None, in_order), None)?
-            .unwrap();
+        let sent = Sent::default();
+        let taken = plan.apply(captured, &known, (&references, &sent, for_files), None)?;
+        let (bytes, changes) = taken.store.unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let cars = rows.iter().filter(|row| row.name == "Car");
         let cars = cars.map(|row| row.settings_id.parse().unwrap());
@@ -880,15 +1035,15 @@ fn same_named_siblings_take_the_order_studio_tells() {
     let mut stands = files.clone();
     stands.pop();
     stands.insert(2, 30);
-    for in_order in [true, false] {
+    for for_files in [true, false] {
         let gone = std::slice::from_ref(&gone);
-        assert_eq!(pull(gone, None, in_order), Ok(files.clone()));
+        assert_eq!(pull(gone, None, for_files), Ok(files.clone()));
         assert_eq!(
-            pull(gone, Some(stands.clone()), in_order),
+            pull(gone, Some(stands.clone()), for_files),
             Ok(stands.clone())
         );
         let refused = Err("Studio does not say where a same-named instance stands".into());
-        assert_eq!(pull(gone, Some(stands[1..].to_vec()), in_order), refused);
+        assert_eq!(pull(gone, Some(stands[1..].to_vec()), for_files), refused);
         let without = |of: &[u64]| {
             of.iter()
                 .copied()
@@ -896,9 +1051,86 @@ fn same_named_siblings_take_the_order_studio_tells() {
                 .collect::<Vec<_>>()
         };
         let both = [gone, std::slice::from_ref(&renamed)].concat();
-        let told = pull(&both, Some(without(&stands)), in_order);
+        let told = pull(&both, Some(without(&stands)), for_files);
         assert_eq!(told, Ok(without(&stands)));
     }
+}
+
+/// A pull of one instance that came or took another name copies nearly every
+/// block of the store, also those that hold scripts.
+#[test]
+fn a_new_or_renamed_instance_copies_the_other_blocks() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
+    const BLOCK: usize = 32;
+    const PARTS: usize = 40 * BLOCK;
+    let instance = |number: usize, name: &str, class: &str, parent| {
+        let id = unique_id(&format!("u{number}"));
+        row(
+            &number.to_string(),
+            name,
+            class,
+            parent,
+            json!({"UniqueId": id}),
+        )
+    };
+    let mut rows = vec![
+        instance(1, "Workspace", "Workspace", None),
+        instance(2, "A", "Folder", Some(0)),
+        instance(3, "B", "Folder", Some(0)),
+    ];
+    rows.extend((4..PARTS).map(|number| {
+        let folder = 1 + (number / 100) % 2;
+        match number % 5 {
+            0 => instance(number, &format!("Part{number}"), "Part", Some(folder)),
+            1 => instance(number, &format!("Code{number}"), "Script", Some(folder)),
+            _ => instance(number, "Part", "Part", Some(folder)),
+        }
+    }));
+    rows[700].properties.insert(
+        "Value".into(),
+        json!({"_type": "Ref", "instanceIndex": 720}),
+    );
+    let held = in_blocks(&settings_document(rows), BLOCK).unwrap();
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let told = |kind: &str, number: usize| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        debug_ids: vec![format!("0_{number}")],
+        ..touched("", &["Workspace"], &[])
+    };
+    let stands = |name: &str, number: usize, folder: usize, arrived| TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: format!("0_{folder}"),
+            arrived,
+        }),
+        ..touched("", &["Workspace", ["A", "B"][folder - 2], name], &[])
+    };
+    let copied = |entries: &[TouchedInstance], (number, name): (usize, &str)| {
+        let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
+        let references = plan.references().unwrap();
+        let captured = CapturedRows {
+            rows: vec![(number as u64, None, instance(number, name, "Part", None))],
+            outside: Vec::new(),
+            texts: Vec::new(),
+            alone: Vec::new(),
+        };
+        let sent = Sent::default();
+        let taken = plan.apply(captured, &known, (&references, &sent, true), None);
+        blocks_of_both(&held, &taken.unwrap().store.unwrap().0)
+    };
+    let came = [told("came", 5000), stands("New", 5000, 2, Some(1))];
+    let named = stands("Other", 410, 2, None);
+    assert_eq!(
+        [
+            copied(&came, (5000, "New")),
+            copied(&[named], (410, "Other")),
+        ],
+        [39, 39]
+    );
 }
 
 /// Studio says of a script that took a new place only where it stands, also
@@ -923,10 +1155,10 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         code(Some(1)),
         other(Some(1)),
     ]));
-    let file = |text: &str| SnapshotEntry::File(text.into());
+    let file = |text: &str| SnapshotEntry::file(text);
     let held = ProjectSnapshot {
         entries: BTreeMap::from([
-            (store.clone(), SnapshotEntry::File(bytes.clone())),
+            (store.clone(), SnapshotEntry::file(bytes.clone())),
             (of_code.clone(), file("return 1\r\n")),
             ("src/Workspace/A/Other.luau".into(), file("return 1\n")),
         ]),
@@ -948,7 +1180,7 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         ..touched("", &["Workspace"], &[])
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
-    let pull = |entries: &[TouchedInstance], rows: Vec<Row>, text: &str, in_order| {
+    let pull = |entries: &[TouchedInstance], rows: Vec<Row>, text: &str, for_files| {
         let mut plan = StructurePull::plan("Workspace", &bytes, entries, &known)?;
         let references = plan.references().unwrap();
         let texts = (rows.iter().enumerate())
@@ -962,12 +1194,14 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
             rows,
             outside: Vec::new(),
             texts,
+            alone: Vec::new(),
         };
-        let as_pulled = (&*references, None, in_order);
+        let sent = Sent::default();
+        let as_pulled = (&*references, &sent, for_files);
         let (files, _) = plan.files((&held, &store), captured, &known, as_pulled, None)?;
         Ok::<_, String>(
             (files.into_iter())
-                .map(|file| (file.path, file.now))
+                .map(|file| (file.path, file.now.into()))
                 .collect(),
         )
     };
@@ -980,16 +1214,16 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         let below = [(3, Some(0), code(None)), (4, Some(0), other(None))];
         [vec![(2, None, folder(None))], below.to_vec()].concat()
     };
-    for in_order in [true, false] {
+    for for_files in [true, false] {
         for (entries, rows) in [
             (vec![back()], alone()),
             (vec![stands(2, 1, &at_a, None)], in_folder()),
             (vec![above.clone(), back()], in_folder()),
             (vec![touched("0_3", &at_code, &["Source"])], alone()),
         ] {
-            let now = pull(&entries, rows.clone(), "return 2\n", in_order);
+            let now = pull(&entries, rows.clone(), "return 2\n", for_files);
             assert_eq!(now, Ok(vec![(of_code.clone(), b"return 2\n".to_vec())]));
-            assert_eq!(pull(&entries, rows, "return 1\n", in_order), Ok(vec![]));
+            assert_eq!(pull(&entries, rows, "return 1\n", for_files), Ok(vec![]));
         }
         let entries = [
             back(),
@@ -997,7 +1231,7 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
             stands(5, 2, &["Workspace", "A", "P"], Some(2)),
         ];
         let rows = vec![(3, None, code(None)), (5, None, part())];
-        let now = pull(&entries, rows, "return 2\n", in_order).unwrap();
+        let now = pull(&entries, rows, "return 2\n", for_files).unwrap();
         let paths = now.iter().map(|(path, _)| path).collect::<Vec<_>>();
         assert_eq!(paths, [&store, &of_code]);
     }
@@ -1079,7 +1313,8 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
     // Two touched namesakes Studio holds as one instance.
     let first = touched("twin", &P1, &["Transparency"]);
     let mut plan =
-        StoreInstancePull::plan("Workspace", &encoded(&held), &[first, second()]).unwrap();
+        StoreInstancePull::plan(&["Workspace".into()], &encoded(&held), &[first, second()])
+            .unwrap();
     let captured = [captured_of(&studio, "twin"), captured_of(&studio, "twin")];
     assert_eq!(
         plan.apply(&captured, &UnlikeValues::new()),
@@ -1099,6 +1334,103 @@ fn namesakes_are_told_apart_by_their_unique_ids() {
 
 fn captured_of(studio: &SettingsBytecode, id: &str) -> Vec<CapturedInstance> {
     captured_with(studio, id, &schemas())
+}
+
+#[test]
+fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
+    const SERVICE: &str = "ReplicatedStorage";
+    let told = |tree: &Value, files: &[&str], (path, kind): (&[&str], &str)| {
+        let root = temp_dir("pull-of-a-mapped-service");
+        fs::create_dir_all(root.join("src").join(SERVICE)).unwrap();
+        for file in files {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "{}").unwrap();
+        }
+        let project = json!({"schemaVersion": 1, "tree": {SERVICE: tree}});
+        fs::write(root.join("renium.project.jsonc"), project.to_string()).unwrap();
+        let mut entry = touched("one", path, &["Value"]);
+        entry.kind = kind.into();
+        let moved = StudioMoved {
+            touched: BTreeMap::from([
+                (SERVICE.to_string(), Some(vec![entry])),
+                ("Workspace".to_string(), Some(Vec::new())),
+            ]),
+            ..Default::default()
+        };
+        let moved = moved.mapped_whole(&root).unwrap();
+        assert!(moved.touched["Workspace"].is_some());
+        moved.touched[SERVICE].is_some()
+    };
+    let folder = json!({"Shared": {"$path": "code/shared"}});
+    let script = ["code/shared/Main.luau"];
+    let (at, below) = ([SERVICE, "Shared"], [SERVICE, "Shared", "Main"]);
+    assert!(told(&folder, &script, (&below, "values")));
+    assert!(told(&folder, &script, (&[SERVICE, "Other"], "values")));
+    assert!(!told(&folder, &script, (&at, "values")));
+    assert!(!told(&folder, &script, (&below, "subtree")));
+    let described = ["code/shared/Main.luau", "code/shared/init.meta.json"];
+    assert!(!told(&folder, &described, (&below, "values")));
+    let values = json!({"$attributes": {"Level": 1}});
+    assert!(told(&values, &[], (&[SERVICE, "Other"], "subtree")));
+    assert!(told(&values, &[], (&[SERVICE], "children")));
+    assert!(!told(&values, &[], (&[SERVICE], "values")));
+    let beside = json!({"$ignoreUnknownInstances": true});
+    assert!(told(&beside, &[], (&[SERVICE, "Other"], "values")));
+    assert!(!told(&beside, &[], (&[SERVICE, "Other"], "subtree")));
+}
+
+#[test]
+fn each_touched_instance_goes_to_the_store_that_holds_it() {
+    let store = |root: &str, class: &str, name: &str| {
+        SnapshotEntry::file(encoded(&settings_document(vec![
+            row("root", root, class, None, json!({})),
+            row("one", name, "Folder", Some(0), json!({})),
+        ])))
+    };
+    let paths = ["", "/Shared"].map(|at| PathBuf::from(format!("instances/Workspace{at}.renium")));
+    let split = |beside: &str, entries: &[TouchedInstance]| {
+        let held = [
+            store("Workspace", "Workspace", beside),
+            store("Shared", "Folder", "Main"),
+        ];
+        let stores = (paths.iter().zip(&held))
+            .map(|(path, held)| ("Workspace".to_string(), path, held))
+            .collect::<Vec<_>>();
+        let of_stores = by_stores("Workspace", &stores, entries)?;
+        let names = |entries: &[TouchedInstance]| {
+            let names = entries.iter().map(|entry| entry.path_segments.join("."));
+            names.collect::<Vec<_>>()
+        };
+        Ok::<_, String>(
+            (of_stores.iter())
+                .map(|(target, path, _, entries)| {
+                    (target.len(), path.to_path_buf(), names(entries))
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let entries = [
+        ["Workspace", "Shared", "Main"],
+        ["Workspace", "Model", "P1"],
+    ]
+    .map(|path| touched("one", &path, &["Value"]));
+    let [main, mapped] = &paths;
+    assert_eq!(
+        split("Model", &entries),
+        Ok(vec![
+            (1, main.clone(), vec!["Workspace.Model.P1".into()]),
+            (2, mapped.clone(), vec!["Workspace.Shared.Main".into()]),
+        ])
+    );
+    assert_eq!(
+        split("Shared", &entries),
+        Err("two stores hold an instance of one name".into())
+    );
+    assert_eq!(
+        split("Shared", &entries[1..]).map(|split| split.len()),
+        Ok(1)
+    );
 }
 
 #[test]
@@ -1159,7 +1491,7 @@ fn files_of_a_service_are_written_beside_one_the_project_maps() -> Result<()> {
         let written = [touched(script, b"return 1"), touched(store, &moved)];
         let paths = written.iter().map(|file| file.path.clone());
         let files = capture_snapshot(&root, &paths.collect::<Vec<_>>())?;
-        stage_instance_stores(&args, &files, &written, &mut stage)?;
+        stage_instance_stores(&args, &files, (&written, &BTreeSet::new()), &mut stage)?;
         stage.finish_projection(false)?;
         stage.publish(&root, false)?;
         for path in [kit, own, script] {

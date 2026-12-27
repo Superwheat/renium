@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -5370,6 +5370,41 @@ fn identity_group_proposals(
     identity_group_proposals_with_exact(context, observed_group, candidates, None)
 }
 
+/// References tell twins apart until one is given another of them for its
+/// target, which would have the two change places. So where one of `proposals`
+/// pairs twins that do not hold the same, a twin of the two that holds what
+/// the one at its own place does goes with that one.
+fn paired_in_place(
+    mut proposals: Vec<(usize, usize)>,
+    (observed, candidates): (&[usize], &[usize]),
+    exact_subtree: Option<&ExactSubtreeKeys>,
+    content: &impl SubtreeContent,
+) -> Vec<(usize, usize)> {
+    let same = |&(index, candidate): &(usize, usize)| match exact_subtree {
+        Some(exact) => {
+            exact.keys.0[candidate] != 0 && exact.keys.0[candidate] == exact.keys.1[index]
+        }
+        None => content.same((false, candidate), (true, index)),
+    };
+    let place = |rows: &[usize], row: usize| rows.iter().position(|other| *other == row);
+    let in_place = (proposals.iter().filter(|pair| !same(pair)))
+        .flat_map(|(index, candidate)| {
+            [place(observed, *index), place(candidates, *candidate)]
+                .map(|at| Some((*observed.get(at?)?, *candidates.get(at?)?)))
+        })
+        .flatten()
+        .filter(same)
+        .collect::<BTreeMap<_, _>>();
+    if !in_place.is_empty() {
+        let taken = in_place.values().copied().collect::<AHashSet<_>>();
+        proposals.retain(|(index, candidate)| {
+            !in_place.contains_key(index) && !taken.contains(candidate)
+        });
+        proposals.extend(in_place);
+    }
+    proposals
+}
+
 fn identity_group_proposals_with_exact(
     context: &IdentityScoreContext<'_>,
     observed_group: &[usize],
@@ -5888,15 +5923,23 @@ impl<'a> IdentityAssignment<'a> {
                     let group_started = Instant::now();
                     let observed_slice = observed_group.as_slice();
                     let observed_count = observed_slice.len();
+                    let twins = (observed_slice, &candidates[..]);
                     let proposals = if let Some(compact) = inputs.compact {
-                        score_compact_single_group(
+                        let proposals = score_compact_single_group(
                             observed_slice,
                             &candidates,
                             inputs,
                             (&self.assigned_reference, &self.assigned_observed),
                             compact,
                             ref_bearing_cache.as_mut().map(|c| (c, group_idx)),
-                        )?
+                        )?;
+                        let content = CompactContent {
+                            reference,
+                            ref_meta: compact.ref_meta,
+                            observed,
+                            obs_meta: compact.obs_meta,
+                        };
+                        paired_in_place(proposals, twins, inputs.subtree_keys, &content)
                     } else {
                         let score_context = IdentityScoreContext {
                             reference: RowSource::Full(&reference.instances),
@@ -5907,12 +5950,19 @@ impl<'a> IdentityAssignment<'a> {
                             assigned_observed: &self.assigned_observed,
                             subtree_keys: inputs.subtree_keys.map(|exact| &exact.keys),
                         };
-                        identity_group_proposals_with_exact(
+                        let proposals = identity_group_proposals_with_exact(
                             &score_context,
                             observed_slice,
                             &candidates,
                             inputs.subtree_keys,
-                        )
+                        );
+                        let content = DecodedContent {
+                            reference,
+                            ref_graph: inputs.reference_graph,
+                            observed,
+                            obs_graph: inputs.observed_graph,
+                        };
+                        paired_in_place(proposals, twins, inputs.subtree_keys, &content)
                     };
                     progressed |= self.apply_unique_proposals(proposals, inputs.observed_tree);
                     log_slow_identity_group(
@@ -11371,6 +11421,48 @@ mod tests {
             .unwrap(),
             SettingsAlignment::Equivalent
         ));
+    }
+
+    #[test]
+    fn a_reference_given_another_twin_moves_neither() {
+        let held = |prefix: &str, light: [u8; 5], target: usize| {
+            let instance = |id: &str, name: &str, class: &str, parent| {
+                SettingsBytecodeInstance::new(
+                    format!("{prefix}:{id}"),
+                    name.into(),
+                    class.into(),
+                    parent,
+                )
+            };
+            let mut instances = vec![instance("0", "Workspace", "Workspace", None)];
+            for (at, light) in light.into_iter().enumerate() {
+                let mut brick = instance(&(at + 1).to_string(), "Brick", "Part", Some(0));
+                brick.attributes.insert("Light".into(), json!(light));
+                instances.push(brick);
+            }
+            let mut near = instance("6", "Near", "ObjectValue", Some(0));
+            let to = json!({"_type": "Ref", "settingsId": format!("{prefix}:{target}")});
+            near.properties.insert("Value".into(), to);
+            instances.push(near);
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances,
+            }
+        };
+        let reference = held("editor", [1, 7, 7, 4, 5], 4);
+        for light in [[1, 9, 9, 4, 5], [1, 9, 9, 4, 8], [1, 9, 9, 8, 5]] {
+            let mut observed = held("debug", light, 5);
+            let stores = [&reference, &observed].map(encode_settings_bytecode);
+            let [one, other] = stores.map(Result::unwrap);
+            let (ids, _) = match_block_stores_compact(&one, &other).unwrap().unwrap();
+            assert!(align_settings_ids_to_reference(&reference, &mut observed));
+            for (row, instance) in observed.instances.iter().enumerate() {
+                assert_eq!(instance.settings_id, format!("editor:{row}"), "{light:?}");
+                assert_eq!(ids[row], instance.settings_id, "{light:?}");
+            }
+            let near = &observed.instances[6].properties["Value"]["settingsId"];
+            assert_eq!(near, "editor:5", "{light:?}");
+        }
     }
 
     #[test]

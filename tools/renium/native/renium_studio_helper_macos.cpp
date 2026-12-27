@@ -57,6 +57,7 @@ extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioView(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioAction(const std::string&, std::vector<unsigned char>&);
+void ReniumStudioPluginsRequest(const std::string&, std::vector<unsigned char>&);
 void ReniumStudioUiTask(void*, void (*)(void*));
 extern "C" void ReniumInitializeLaunchGuard();
 extern "C" bool ReniumSignInKept();
@@ -1984,6 +1985,11 @@ static Response PropertyTransport(
         try { ReniumStudioAction(payload, output); }
         catch (const std::exception& error) { SetError(response, error.what()); return response; }
     }
+    else if (request.reserved == 16)
+    {
+        try { ReniumStudioPluginsRequest(payload, output); }
+        catch (const std::exception& error) { SetError(response, error.what()); return response; }
+    }
     else if (request.reserved == 1 && payload.size() == 12)
     {
         std::uint64_t address = 0;
@@ -2546,11 +2552,19 @@ static void* RunServer(void*)
         return nullptr;
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    std::snprintf(
+    const char* folder = getenv("RENIUM_NATIVE_DIR");
+    const int length = std::snprintf(
         SocketPath,
         sizeof(SocketPath),
-        "/tmp/renium-studio-%d.sock",
+        "%s/renium-studio-%d.sock",
+        folder ? folder : "/tmp",
         static_cast<int>(getpid()));
+    if (length >= static_cast<int>(sizeof(SocketPath)))
+    {
+        SocketPath[0] = '\0';
+        close(server);
+        return nullptr;
+    }
     std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", SocketPath);
     unlink(SocketPath);
     if (bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
@@ -2595,9 +2609,14 @@ static void* RunServer(void*)
 #ifndef RENIUM_NATIVE_HELPER_TEST
 __attribute__((constructor)) static void StartReniumHelper()
 {
-    unsetenv("DYLD_INSERT_LIBRARIES");
-    ReniumInitializeLaunchGuard();
-    ReniumKeepSignIn();
+    // The program that keeps a Studio without a window in this folder starts
+    // its processes and signs them in.
+    if (!getenv("RENIUM_NATIVE_DIR"))
+    {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        ReniumInitializeLaunchGuard();
+        ReniumKeepSignIn();
+    }
     pthread_t thread;
     if (pthread_create(&thread, nullptr, RunServer, nullptr) == 0)
         pthread_detach(thread);

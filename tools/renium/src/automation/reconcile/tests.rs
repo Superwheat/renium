@@ -241,7 +241,7 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         recorded_files(&pull_state_path(&root, "pair"), std::slice::from_ref(&path))
             .and_then(|mut files| files.entries.remove(&path))
     };
-    assert!(recorded() == Some(SnapshotEntry::File(b"return 1".to_vec())));
+    assert!(recorded() == Some(SnapshotEntry::file(b"return 1")));
     let packs = root.join(".renium/reconcile/pair/packs");
     for entry in fs::read_dir(&packs)? {
         fs::remove_file(entry?.path())?;
@@ -310,7 +310,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         studio_differs: false,
     };
     write_record(&context, "pull-test", &record)?;
-    let studio = SnapshotEntry::File(b"return 'studio'".to_vec());
+    let studio = SnapshotEntry::file(b"return 'studio'");
     let mut restored = crate::snapshot::export::PublishedProjectChanges {
         studio_overrides: BTreeMap::from([
             (source.clone(), Some(studio.clone())),
@@ -359,7 +359,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         let advanced =
             coordinator.advance_baseline(&context, &bridge, "pull-test", &pushed, side)?;
         assert_eq!(advanced, (left.is_empty(), left), "{text}");
-        let sent = SnapshotEntry::File(b"return 'later user edit'".to_vec());
+        let sent = SnapshotEntry::file(b"return 'later user edit'");
         assert!(recorded()?.entries[&source] == sent, "{text}");
     }
     // Files edited or deleted right after a pull are still to be sent.
@@ -385,7 +385,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     );
     for path in [&source, &added] {
         let pulled = b"return 'pulled'";
-        assert!(held.entries.get(path) == Some(&SnapshotEntry::File(pulled.to_vec())));
+        assert!(held.entries.get(path) == Some(&SnapshotEntry::file(pulled.to_vec())));
         assert_eq!(
             synced.digest(path),
             Some(&*crate::system::files::sha256_hex(pulled))
@@ -429,7 +429,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
             &bridge,
         )?;
         assert_eq!(pushed.1, left, "{text}");
-        let sent = SnapshotEntry::File(b"return 'edited since'".to_vec());
+        let sent = SnapshotEntry::file(b"return 'edited since'");
         assert!(recorded()?.entries[&source] == sent, "{text}");
     }
     // A push that read the files while one was away took it out of Studio,
@@ -460,6 +460,14 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         assert_eq!(left, std::slice::from_ref(&new), "{named:?}");
         assert!(!recorded()?.entries.contains_key(&new), "{named:?}");
     }
+    // Live Sync has to know of it also where the file is back only later.
+    sent()?;
+    whole()?;
+    fs::remove_file(root.join(&new))?;
+    sent()?;
+    let (named, side) = ([root.join(&source)], BaselineSide::Pushed);
+    let taken = coordinator.advance_baseline(&context, &bridge, "pull-test", &named, side)?;
+    assert_eq!(taken.1, [new]);
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
@@ -596,17 +604,17 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
     let mut before = ProjectSnapshot {
         entries: BTreeMap::from([(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&outgoing).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&outgoing).unwrap()),
         )]),
     };
     let mut requested = ProjectSnapshot {
         entries: BTreeMap::from([(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&prepared[&path].current).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&prepared[&path].current).unwrap()),
         )]),
     };
     let source_path = PathBuf::from("src/Workspace/Unchanged.server.luau");
-    let source = SnapshotEntry::File(b"return 1".to_vec());
+    let source = SnapshotEntry::file(b"return 1");
     before.entries.insert(source_path.clone(), source.clone());
     requested.entries.insert(source_path.clone(), source);
     let mut replacement = HashMap::new();
@@ -668,7 +676,7 @@ fn full_push_clears_authored_contents_when_only_engine_containers_remain() {
         let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
             entries: BTreeMap::from([(
                 path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
             )]),
         };
         let desired = snapshot(&current);
@@ -729,7 +737,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: BTreeMap::from([(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]),
     };
     let desired = snapshot(&current);
@@ -806,6 +814,13 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
         instances: Vec::new(),
     };
     let bytes = encode_settings_bytecode(&document).unwrap();
+    let mut written = document.clone();
+    (written.instances).push(SettingsBytecodeInstance::new(
+        "players".into(),
+        "Players".into(),
+        "Players".into(),
+        None,
+    ));
     for existed in [false, true] {
         for with_snapshot in [false, true] {
             let project = if existed {
@@ -829,7 +844,7 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     fs::remove_file(&destination).unwrap();
                 }
                 let hash = existed.then(|| Sha256::digest(&bytes).into());
-                let mut changes = EditorChangeSet {
+                let writes = |document: &SettingsBytecode| EditorChangeSet {
                     settings_writes: vec![EditorSettingsWrite {
                         path: stage.join(relative),
                         expected_hash: hash,
@@ -838,11 +853,17 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                     }],
                     ..Default::default()
                 };
+                let mut changes = writes(&written);
                 let redirect = |changes: &mut EditorChangeSet, kept: &[PathBuf]| {
                     let kept = kept.iter().cloned().collect();
                     redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
                 };
                 redirect(&mut changes, &[]).unwrap();
+                let mut same = writes(&document);
+                let generated = redirect(&mut same, &[]).unwrap();
+                let is_held = existed && with_snapshot;
+                assert_eq!(same.settings_writes.is_empty(), is_held);
+                assert_eq!(generated.entries.is_empty(), is_held);
                 EditorSettingsTransaction::apply(&mut changes).unwrap();
                 if concurrent_edit {
                     assert!(changes.settings_writes.is_empty());
@@ -865,7 +886,7 @@ fn file_snapshot(entries: &[(&str, &[u8])]) -> ProjectSnapshot {
     ProjectSnapshot {
         entries: entries
             .iter()
-            .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::File(bytes.to_vec())))
+            .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::file(bytes.to_vec())))
             .collect(),
     }
 }
@@ -1110,7 +1131,7 @@ fn push_verification_follows_game_settings_policy_without_hiding_saved_values() 
         }],
     };
     let entry = |document: &SettingsBytecode| {
-        SnapshotEntry::File(encode_settings_bytecode(document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(document).unwrap())
     };
     for name in [
         "MaxPlayers",
@@ -1215,7 +1236,7 @@ fn push_verification_batch_preserves_all_failures_and_decode_errors() {
         }
         desired.entries.insert(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         );
         if service != "ServerStorage" {
             for index in [17, 1_537] {
@@ -1226,16 +1247,16 @@ fn push_verification_batch_preserves_all_failures_and_decode_errors() {
         }
         observed.entries.insert(
             path,
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         );
     }
     let script = PathBuf::from("src/ServerScriptService/Script.server.luau");
     desired
         .entries
-        .insert(script.clone(), SnapshotEntry::File(b"print(1)\n".to_vec()));
+        .insert(script.clone(), SnapshotEntry::file(b"print(1)\n"));
     observed
         .entries
-        .insert(script, SnapshotEntry::File(b"print(1)\r\n".to_vec()));
+        .insert(script, SnapshotEntry::file(b"print(1)\r\n"));
     let paths = desired.entries.keys().cloned().collect();
     let expected_paths = vec![
         PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium"),
@@ -1265,7 +1286,7 @@ fn push_verification_batch_preserves_all_failures_and_decode_errors() {
             let mut malformed = observed.clone();
             malformed
                 .entries
-                .insert(expected_paths[0].clone(), SnapshotEntry::File(vec![0]));
+                .insert(expected_paths[0].clone(), SnapshotEntry::file(vec![0]));
             assert!(
                 snapshot_intended_delta_mismatches(
                     &before,
@@ -1474,7 +1495,8 @@ fn reference_merge_store(instances: Vec<SettingsBytecodeInstance>) -> SnapshotEn
             version: SETTINGS_BINARY_VERSION,
             instances,
         })
-        .unwrap(),
+        .unwrap()
+        .into(),
     )
 }
 
@@ -1677,7 +1699,7 @@ fn a_restored_reference_target_brings_back_what_it_refers_to() {
                 Some(&reference("ServerStorage", "C", "c")),
             ));
             server.push(instance("c", "C", "ModuleScript", Some(0), None));
-            entries.insert(source_path.clone(), SnapshotEntry::File(source.to_vec()));
+            entries.insert(source_path.clone(), SnapshotEntry::file(source.to_vec()));
         }
         entries.insert(workspace_path.clone(), reference_merge_store(workspace));
         entries.insert(server_path.clone(), reference_merge_store(server));
@@ -1761,7 +1783,7 @@ fn first_pairing_unions_separate_files_and_blocks_same_file_conflicts() {
     let settings_snapshot = |document: SettingsBytecode| ProjectSnapshot {
         entries: [(
             PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium"),
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -1969,7 +1991,7 @@ fn three_way_merge_keeps_independent_changes() {
             (parent, SnapshotEntry::Directory),
             (
                 PathBuf::from("src/Folder/New.luau"),
-                SnapshotEntry::File(b"return true".to_vec()),
+                SnapshotEntry::file(b"return true"),
             ),
         ]
         .into_iter()
@@ -2004,7 +2026,8 @@ fn three_way_merge_keeps_independent_changes() {
                     version: SETTINGS_BINARY_VERSION,
                     instances,
                 })
-                .unwrap(),
+                .unwrap()
+                .into(),
             ),
         )]
         .into_iter()
@@ -2078,12 +2101,13 @@ fn three_way_merge_keeps_independent_changes() {
                             },
                         ],
                     })
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 ),
             ),
             (
                 PathBuf::from(format!("src/ReplicatedStorage/{name}.luau")),
-                SnapshotEntry::File(source.to_vec()),
+                SnapshotEntry::file(source.to_vec()),
             ),
         ]
         .into_iter()
@@ -2158,7 +2182,8 @@ fn source_edit_conflicts_with_script_deletion_before_source_enters_baseline() {
                 version: SETTINGS_BINARY_VERSION,
                 instances,
             })
-            .unwrap(),
+            .unwrap()
+            .into(),
         )
     };
     let baseline = ProjectSnapshot {
@@ -2171,7 +2196,7 @@ fn source_edit_conflicts_with_script_deletion_before_source_enters_baseline() {
             (settings_path.clone(), settings(true)),
             (
                 source_path.clone(),
-                SnapshotEntry::File(b"return 'edited before baseline'".to_vec()),
+                SnapshotEntry::file(b"return 'edited before baseline'"),
             ),
         ]
         .into_iter()
@@ -2283,13 +2308,14 @@ fn a_script_the_merge_brings_back_keeps_its_source_file() {
                     version: SETTINGS_BINARY_VERSION,
                     instances,
                 })
-                .unwrap(),
+                .unwrap()
+                .into(),
             ),
         );
         if let Some(source) = source {
             snapshot
                 .entries
-                .insert(source_path.clone(), SnapshotEntry::File(source.to_vec()));
+                .insert(source_path.clone(), SnapshotEntry::file(source.to_vec()));
         }
         snapshot
     };
@@ -2681,7 +2707,7 @@ fn native_import_settlement_keeps_checked_values_and_rejects_failed_captures() -
         Ok(ProjectSnapshot {
             entries: BTreeMap::from([(
                 path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(document)?),
+                SnapshotEntry::file(encode_settings_bytecode(document)?),
             )]),
         })
     };
@@ -2802,7 +2828,7 @@ fn omitted_engine_container_keeps_anchor_but_removes_ordinary_contents() {
             "{class_name}"
         );
         let entry =
-            |doc: &SettingsBytecode| SnapshotEntry::File(encode_settings_bytecode(doc).unwrap());
+            |doc: &SettingsBytecode| SnapshotEntry::file(encode_settings_bytecode(doc).unwrap());
         for desired in [Some(entry(&desired)), None] {
             assert_eq!(
                 settings_delta_mismatch(
@@ -2878,7 +2904,7 @@ fn ordinary_reconciliation_never_deletes_a_package_link() {
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: [(
             settings_path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -2928,7 +2954,7 @@ fn reconciliation_allows_replacing_an_entire_package_root() {
     let snapshot = |document: SettingsBytecode| ProjectSnapshot {
         entries: [(
             settings_path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -3027,7 +3053,7 @@ fn package_link_guard_uses_project_identity_not_export_ids() {
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: [(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -3110,7 +3136,7 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
     let settings_snapshot = |service: &str, document: SettingsBytecode| {
         (
             PathBuf::from(format!("src/{service}/__roblox_sync_settings.renium")),
-            SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
         )
     };
     let root = |service: &str| SettingsBytecodeInstance {
@@ -3242,6 +3268,38 @@ fn reconciliation_pushes_only_semantically_changed_instances() {
 }
 
 #[test]
+fn a_store_means_its_own_instance_by_an_id_that_is_made_anew_in_another() {
+    let store = |service: &str, holds: bool| {
+        let row = reference_merge_instance;
+        let mut rows = vec![row("root", service, service, None, None)];
+        if holds {
+            rows.push(row("2", "Target", "Folder", Some(0), None));
+        }
+        let target = json!({"_type": "Ref", "settingsId": "2"});
+        rows.push(row("3", "Holder", "ObjectValue", Some(0), Some(&target)));
+        reference_merge_store(rows)
+    };
+    let [other, own, made] = ["Lighting", "ReplicatedStorage", "ServerStorage"];
+    let path = |service: &str| PathBuf::from(format!("instances/{service}.renium"));
+    let project = ProjectSnapshot {
+        entries: BTreeMap::from([
+            (path(other), store(other, false)),
+            (path(own), store(own, true)),
+            (path(made), store(made, true)),
+        ]),
+    };
+    let mut plan = ReconcilePushPlan {
+        recreated_settings_ids: HashSet::from(["2".to_string()]),
+        recreated_instances: HashMap::from([(made.to_string(), HashSet::from(["2".to_string()]))])
+            .into(),
+        ..Default::default()
+    };
+    append_recreated_reference_pushes(&project, &HashMap::new(), &mut plan).unwrap();
+    plan.target_settings_ids.sort();
+    assert_eq!(plan.target_settings_ids, ["Lighting/3", "ServerStorage/3"]);
+}
+
+#[test]
 fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
     let root = |service: &str| SettingsBytecodeInstance {
         settings_id: format!("{service}-root"),
@@ -3297,11 +3355,11 @@ fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
         entries: [
             (
                 replicated_path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&previous_replicated).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(&previous_replicated).unwrap()),
             ),
             (
                 storage_path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&previous_storage).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(&previous_storage).unwrap()),
             ),
         ]
         .into_iter()
@@ -3311,11 +3369,11 @@ fn incremental_cross_service_recreation_reapplies_target_service_referrers() {
         entries: [
             (
                 replicated_path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&current_replicated).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(&current_replicated).unwrap()),
             ),
             (
                 storage_path.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(&current_storage).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(&current_storage).unwrap()),
             ),
         ]
         .into_iter()
@@ -3383,7 +3441,8 @@ fn targeted_deletes(store: &str, place: &[&str]) {
                     version: SETTINGS_BINARY_VERSION,
                     instances,
                 })
-                .unwrap(),
+                .unwrap()
+                .into(),
             ),
         )]
         .into_iter()
@@ -3478,7 +3537,7 @@ fn a_file_identity_reused_for_another_class_is_a_new_instance_not_a_replacement(
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: [(
             settings_path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -3732,7 +3791,7 @@ fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()
     document.instances[2].parent_index = Some(1);
     let bytes = encode_settings_bytecode(&document)?;
     let store = "instances/ReplicatedStorage.renium".into();
-    (synced.entries).insert(store, SnapshotEntry::File(bytes));
+    (synced.entries).insert(store, SnapshotEntry::file(bytes));
     type Files<'a> = &'a [(&'a str, &'a str)];
     let cases: [(Files, Files); 5] = [
         (&[("Main.luau", "two")], &[]),
@@ -3767,7 +3826,7 @@ fn scripts_beside_a_lost_store_merge_in_either_form_of_their_file() -> Result<()
             let path = PathBuf::from("src/ReplicatedStorage").join(name);
             wanted
                 .entries
-                .insert(path.clone(), SnapshotEntry::File(text.as_bytes().to_vec()));
+                .insert(path.clone(), SnapshotEntry::file(text.as_bytes().to_vec()));
             assert!(changes.studio.remove(&path), "{name}");
         }
         assert!(changes.studio.is_empty(), "{:?}", changes.studio);
@@ -3866,12 +3925,12 @@ fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) ->
     let mut snapshot = ProjectSnapshot::default();
     snapshot.entries.insert(
         PathBuf::from("src/ReplicatedStorage/__roblox_sync_settings.renium"),
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
     );
     for (name, source) in files {
         snapshot.entries.insert(
             PathBuf::from("src/ReplicatedStorage").join(name),
-            SnapshotEntry::File(source.as_bytes().to_vec()),
+            SnapshotEntry::file(source.as_bytes().to_vec()),
         );
     }
     snapshot
@@ -3993,7 +4052,7 @@ fn a_script_kept_against_its_removal_does_not_take_the_text_of_the_one_that_reus
         .insert("Mark".into(), json!(1));
     studio.entries.insert(
         store,
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap()),
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap()),
     );
     let (merged, conflicts) = merge_snapshots(
         Some(&baseline),
@@ -4078,7 +4137,7 @@ fn a_script_that_loses_what_both_sides_put_into_it_has_its_plain_file() {
             let unique_id = super::sim::unique_id(&instance.settings_id);
             instance.properties.insert("UniqueId".into(), unique_id);
         }
-        let store_now = SnapshotEntry::File(encode_settings_bytecode(&document).unwrap());
+        let store_now = SnapshotEntry::file(encode_settings_bytecode(&document).unwrap());
         side.entries.insert(store.into(), store_now);
         side
     };
@@ -4916,14 +4975,16 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
             let mut entries = BTreeMap::from([(
                 path.clone(),
                 SnapshotEntry::File(
-                    in_blocks(document, block_rows).map_err(|error| format!("{error:#}"))?,
+                    in_blocks(document, block_rows)
+                        .map_err(|error| format!("{error:#}"))?
+                        .into(),
                 ),
             )]);
             for (name, files, studio) in &scripts {
                 if let Some(text) = if of_files { files } else { studio } {
                     entries.insert(
                         PathBuf::from("src/Workspace").join(name),
-                        SnapshotEntry::File(text.clone().into_bytes()),
+                        SnapshotEntry::file(text.clone().into_bytes()),
                     );
                 }
             }
@@ -5449,7 +5510,7 @@ fn an_instance_moved_to_another_store_is_pushed_from_the_changed_instances_as_th
             for (path, document) in stores.iter().zip(documents) {
                 let bytes =
                     in_blocks(document, block_rows).map_err(|error| format!("{error:#}"))?;
-                entries.insert(path.clone(), SnapshotEntry::File(bytes));
+                entries.insert(path.clone(), SnapshotEntry::file(bytes));
             }
             Ok::<_, String>(ProjectSnapshot { entries })
         };
@@ -5833,7 +5894,7 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
         let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
         let entry = |document: &SettingsBytecode| {
             encode_settings_bytecode(document)
-                .map(SnapshotEntry::File)
+                .map(SnapshotEntry::file)
                 .map_err(|error| format!("{error:#}"))
         };
         let (Ok(desired), Ok(observed), Ok(studio)) =
@@ -5959,7 +6020,7 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
         match (by_rows.1, whole.1) {
             (Some(by_rows), Some(whole)) => {
                 let document = |bytes: Vec<u8>| {
-                    settings_document(Some(&SnapshotEntry::File(bytes)))
+                    settings_document(Some(&SnapshotEntry::file(bytes)))
                         .map_err(|error| format!("{error:#}"))
                 };
                 let (by_rows, whole) = (document(by_rows)?, document(whole)?);
@@ -6053,7 +6114,7 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
             version: SETTINGS_BINARY_VERSION,
             instances,
         };
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let terrain = ("Terrain", "Terrain", 0.0, 0.0);
     let before = store(&[("A", "Part", 0.0, 0.25), ("A", "Part", 0.5, 0.75), terrain]);
@@ -6117,8 +6178,8 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     );
     let project = |module_bytes: &[u8], store_bytes: &[u8]| ProjectSnapshot {
         entries: BTreeMap::from([
-            (module.clone(), SnapshotEntry::File(module_bytes.to_vec())),
-            (store.clone(), SnapshotEntry::File(store_bytes.to_vec())),
+            (module.clone(), SnapshotEntry::file(module_bytes.to_vec())),
+            (store.clone(), SnapshotEntry::file(store_bytes.to_vec())),
         ]),
     };
     let mut held = VerifiedFullPush {
@@ -6147,7 +6208,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     let mut added = project(b"return 1", b"store");
     added.entries.insert(
         PathBuf::from("src/ReplicatedStorage/Other.luau"),
-        SnapshotEntry::File(b"return 3".to_vec()),
+        SnapshotEntry::file(b"return 3"),
     );
     assert!(sourcemap_after_push(&held, &added, &exact).is_none());
     let pulled = super::import_settle::pulled_sourcemap;
@@ -6162,7 +6223,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     assert!(pulled(&published).is_none(), "a Studio override kept");
     fs::write(root.join(&sourcemap), b"{\"name\":\"edited\"}")?;
     assert!(!sourcemap_as_left(&root, &held)?);
-    sourcemap_made_anew(&root)?;
+    sourcemap_made_anew(&root, b"{\"name\":\"edited\"}");
     assert!(
         sourcemap_as_left(&root, &held)?,
         "Renium made it anew from the files"
@@ -6335,7 +6396,7 @@ fn incremental_editor_plan_uses_persisted_ids_for_duplicate_siblings() {
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
         entries: [(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]
         .into_iter()
         .collect(),
@@ -6409,7 +6470,7 @@ fn prepared_full_push_reuses_the_same_duplicate_and_reference_mapping() {
     let snapshot = |doc: &SettingsBytecode| ProjectSnapshot {
         entries: BTreeMap::from([(
             path.clone(),
-            SnapshotEntry::File(encode_settings_bytecode(doc).unwrap()),
+            SnapshotEntry::file(encode_settings_bytecode(doc).unwrap()),
         )]),
     };
     let studio = snapshot(&observed);
@@ -6766,7 +6827,7 @@ fn a_stripped_package_link_stays_in_studio_on_the_first_comparison() {
     let mut studio = ProjectSnapshot::default();
     studio.entries.insert(
         store.clone(),
-        SnapshotEntry::File(encode_settings_bytecode(&captured).unwrap()),
+        SnapshotEntry::file(encode_settings_bytecode(&captured).unwrap()),
     );
     let links_in = |snapshot: &ProjectSnapshot| {
         settings_document(snapshot.entries.get(&store))
@@ -6804,7 +6865,7 @@ fn a_stripped_package_link_stays_in_studio_on_the_first_comparison() {
     let mut kept = ProjectSnapshot::default();
     kept.entries.insert(
         store.clone(),
-        SnapshotEntry::File(encode_settings_bytecode(&captured).unwrap()),
+        SnapshotEntry::file(encode_settings_bytecode(&captured).unwrap()),
     );
     pack_read_only_link_scripts(&root, &root.join("src"), &editor, &mut kept).unwrap();
     assert_eq!(

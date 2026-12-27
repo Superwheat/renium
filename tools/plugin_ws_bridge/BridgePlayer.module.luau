@@ -4,11 +4,13 @@ local QUIET_SECONDS = 0.3
 local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local JOIN_SECONDS = 60
+local LONGEST_FRAME = 0.1
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
+local FALL_SPEED = -20
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,
@@ -26,6 +28,10 @@ local function short(value): string
 	end
 	local text = tostring(value)
 	return if #text > MAX_TEXT then string.sub(text, 1, MAX_TEXT) .. "..." else text
+end
+
+local function at(position): string
+	return `{short(position.X)},{short(position.Y)},{short(position.Z)}`
 end
 
 local function listed(label, entries): string?
@@ -59,18 +65,23 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+-- and goes does not keep a start waiting. `played` counts LONGEST_FRAME for a
+-- frame at most: on a computer with too much to do, 5 s are only a few frames of
+-- the game, and the character comes later. `coveredBy` names a loading screen.
 -- `now` tells the time outside of the test, in Unix milliseconds.
 function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
-	local latest, latestAt = "", os.clock()
+	local played = 0
+	local latest, latestAt = "", played
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
 	local died = nil
 	local cover, lookedAt = nil, -LOOK_SECONDS
+	local rootPart = nil
+	local function tell(_what: string, _message: string) end
 
 	-- When this client got what a player waits for.
 	local joined = { attached = now(), loadedBefore = game:IsLoaded() or nil, mostAssets = 0 }
@@ -92,10 +103,14 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end)
 
+	game:GetService("RunService").Heartbeat:Connect(function(passed)
+		played += math.min(passed, LONGEST_FRAME)
+	end)
+
 	local function arrived(name)
 		if not seen[name] then
 			seen[name] = true
-			latest, latestAt = name, os.clock()
+			latest, latestAt = name, played
 		end
 	end
 
@@ -123,9 +138,22 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				arrived(name)
 			elseif child:IsA("ForceField") then
 				shieldedAt = os.clock()
+			elseif child.Name == "HumanoidRootPart" then
+				rootPart = child
 			elseif child:IsA("Humanoid") then
+				local health = child.Health
+				child.HealthChanged:Connect(function(left)
+					if left < health and left > 0 then
+						tell("hurt", `was hurt: health {short(left)}/{short(child.MaxHealth)}`)
+					end
+					health = left
+				end)
 				child.Died:Connect(function()
 					died = { name = player.Name, at = os.clock() }
+					local height = if rootPart then rootPart.Position.Y else math.huge
+					tell("died", if height < workspace.FallenPartsDestroyHeight + 10
+						then "fell out of the map and died"
+						else `died{if rootPart then ` at {at(rootPart.Position)}` else ""}`)
 				end)
 			end
 		end)
@@ -173,6 +201,34 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 
 	local api = {}
 
+	-- Tells what befalls the player while no command looks at him.
+	function api.tellTo(news)
+		function tell(what, message)
+			news.add("player", { key = what, message = `{player.Name} {message}` })
+		end
+		local fell = false
+		news.beforeAnswers(function()
+			local character = present()
+			local falls = false
+			if
+				rootPart
+				and character
+				and rootPart.Parent == character
+				and not rootPart.Anchored
+				and rootPart.AssemblyLinearVelocity.Y < FALL_SPEED
+			then
+				local cast = RaycastParams.new()
+				cast.FilterDescendantsInstances = { character }
+				cast.RespectCanCollide = true
+				falls = workspace:Raycast(rootPart.Position, Vector3.yAxis * -5000, cast) == nil
+			end
+			if falls and not fell then
+				tell("falls", `falls at {at(rootPart.Position)}, and nothing is below`)
+			end
+			fell = falls
+		end)
+	end
+
 	-- `act` for as long as the player is in the game.
 	function api.whileHere(act)
 		return function(params)
@@ -193,15 +249,15 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		if params.spawns ~= nil then
 			spawns = params.spawns
 		end
-		local quiet = os.clock() - latestAt
+		local quiet = played - latestAt
 		local character = present()
 		local waiting
 		if character then
 			waiting = unready(character)
 			local position = character:GetPivot().Position
 			if (position - restsAt).Magnitude > 0.05 then
-				restsAt, restsSince = position, os.clock()
-			elseif os.clock() - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
+				restsAt, restsSince = position, played
+			elseif played - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
 				-- A game with its own movement, or one that holds him up there.
 				waiting = nil
 			end
@@ -257,7 +313,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 			local floor = if hit then hit.Instance else nil
 			local state = unready(character)
 				or (if floor then `stands on {floor:GetFullName()}` else "is")
-			parts[1] = `{state} at {short(position.X)},{short(position.Y)},{short(position.Z)}`
+			parts[1] = `{state} at {at(position)}`
 			if humanoid and humanoid.Health < humanoid.MaxHealth then
 				table.insert(parts, `health {short(humanoid.Health)}/{short(humanoid.MaxHealth)}`)
 			end

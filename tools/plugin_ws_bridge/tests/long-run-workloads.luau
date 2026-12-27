@@ -237,6 +237,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		BridgeUnits = moduleNamed("BridgeUnits"),
 		BridgeRun = moduleNamed("BridgeRun"),
 		BridgeParallel = moduleNamed("BridgeParallel"),
+		BridgeNews = moduleNamed("BridgeNews"),
 	}
 	local values = {
 		[parent.BridgeValueCodec] = codec,
@@ -244,6 +245,7 @@ local function run(role, code, timeoutSeconds, names, file)
 		[parent.BridgePlayNames] = modules.BridgePlayNames(),
 		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
 		[parent.BridgeParallel] = { beginLongRun = function() return function() end end },
+		[parent.BridgeNews] = require("./bridge-news")(),
 	}
 	local environment = {
 		game = { GetService = function(_, name) return services[name] or anyService end, BindToClose = function() end },
@@ -278,6 +280,7 @@ local function run(role, code, timeoutSeconds, names, file)
 			timeoutSeconds = timeoutSeconds,
 			names = names,
 			file = file,
+			by = "ann",
 		})
 	end)
 	return result, now - started, api
@@ -298,7 +301,10 @@ for _, role in { "edit", "play-server", "play-client" } do
 	assert(late.timedOut and #late.output == 1, `{role}: a run that worked past its limit before it yielded keeps its output`)
 end
 local failed, _, api = run("play-server", "print('before') _G.logError('broke') task.wait(60)", 200)
-assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0, "the next step does not tell a failed run's error again")
+api.news.hand(function(news)
+	assert(#news == 1 and news[1].by == "ann", "an error names who sent its chunk")
+	return true
+end)
 assert(string.find(failed.error, "broke", 1, true) and #failed.output == 1, "a run ended by a logged error keeps its output")
 assert(run("play-server", "syntax error", 1).timedOut, "a chunk that never starts still ends at its limit")
 for _, parent in { services.ServerScriptService, playerScripts } do

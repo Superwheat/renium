@@ -85,11 +85,13 @@ pub(super) fn canonicalize_projection_references(document: &mut SettingsBytecode
 
 /// Completes the references of the services just staged in `stage` that name
 /// their target in another service by its path, as a model or metadata file
-/// does. A service that is not in `stage` is read from `rest`.
+/// does. A service that is not in `stage` is read from `rest`; where neither
+/// has it, a reference into it is wrong in the `whole` project and else stays
+/// as it is.
 pub(super) fn complete_outward_references(
     services: &BTreeMap<String, Arc<StageRecord>>,
-    stage: &Path,
-    rest: &Path,
+    (stage, rest): (&Path, &Path),
+    whole: bool,
 ) -> Result<()> {
     let mut indices = HashMap::new();
     for (service, record) in services {
@@ -109,7 +111,8 @@ pub(super) fn complete_outward_references(
                     Some(store) => {
                         ReferenceIndex::of(&SettingsBytecode::read_structure_file(&store)?)?
                     }
-                    None => ReferenceIndex::default(),
+                    None if whole => ReferenceIndex::default(),
+                    None => continue,
                 };
                 indices.insert(target.clone(), index);
             }
@@ -206,15 +209,12 @@ fn canonicalize_record_references(
                         let debug_id = raw_debug_id
                             .as_str()
                             .context("Reference debugId must be a string")?;
-                        constraints.push(
-                            index
-                                .by_settings_id
-                                .get(&format!("debug:{debug_id}"))
-                                .cloned()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .collect(),
-                        );
+                        let named = index.by_settings_id.get(&format!("debug:{debug_id}"));
+                        // Studio gives an instance another one in each session,
+                        // while its path stays.
+                        if named.is_some() || !object.contains_key("pathSegments") {
+                            constraints.push(named.into_iter().flatten().copied().collect());
+                        }
                     }
                     if let Some(raw_path_values) = object.get("pathSegments") {
                         selector_present = true;

@@ -17,9 +17,7 @@ use crate::bytecode::stabilize_reference_output;
 use crate::bytecode::value_text::{Place, value_text};
 use crate::cli::args::{VcInitArgs, VcMergeArgs, VcTextconvArgs, ViewArgs};
 use crate::editor::document::keep_fields_of;
-use crate::editor::paths::{
-    build_editor_instance_path_parts, build_editor_source_paths_by_index, path_of_parts,
-};
+use crate::editor::paths::{TreePaths, build_editor_source_paths_by_index};
 use crate::editor::sync::is_lua_source_class;
 use crate::project::package_links::RENIUM_DIR_GITIGNORE;
 pub(crate) use crate::project::place_diff_words::conflict_lines;
@@ -359,69 +357,40 @@ const OUTLINE_CHILDREN: usize = 60;
 /// path. None of it reads a value, so a store read by its rows has it whole.
 struct TextLayout {
     head: String,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
-    canonical_settings_ids_by_index: Vec<Option<String>>,
+    paths: TreePaths,
     rows: Vec<(usize, String)>,
 }
 
 impl TextLayout {
     fn of(document: &SettingsBytecode) -> Self {
-        let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
-        for (index, instance) in document.instances.iter().enumerate() {
-            children
-                .entry(instance.parent_index)
-                .or_default()
-                .push(index);
-        }
+        let children = settings_children_by_parent(document);
         let head = format!(
             "# renium store v{}: {} instances\n",
             document.version,
             document.instances.len()
         );
-        let service = document
-            .instances
-            .iter()
-            .find(|instance| instance.parent_index.is_none())
-            .map(|instance| instance.name.as_str())
-            .unwrap_or_default();
-        let (path_segments_by_index, path_ordinals_by_index) =
-            build_editor_instance_path_parts(document, service);
-        let canonical_settings_ids_by_index = document
-            .instances
-            .iter()
-            .map(|instance| Some(instance.settings_id.clone()))
+        let roots = (0..document.instances.len())
+            .filter(|index| document.instances[*index].parent_index.is_none())
             .collect::<Vec<_>>();
-        let mut stack: Vec<(usize, String)> = Vec::new();
-        for root in children
-            .get(&None)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-        {
-            stack.push((root, String::new()));
-        }
-        let mut rows = Vec::with_capacity(document.instances.len());
-        while let Some((index, parent_path)) = stack.pop() {
-            let instance = &document.instances[index];
-            let path = if parent_path.is_empty() {
-                visible(&instance.name).into_owned()
-            } else {
-                format!("{parent_path}/{}", visible(&instance.name))
+        let service = roots
+            .first()
+            .map_or("", |root| document.instances[*root].name.as_str());
+        let mut pending = (roots.iter().rev())
+            .map(|root| (*root, None))
+            .collect::<Vec<(usize, Option<usize>)>>();
+        let mut rows = Vec::<(usize, String)>::with_capacity(document.instances.len());
+        while let Some((index, parent)) = pending.pop() {
+            let name = visible(&document.instances[index].name);
+            let path = match parent.map(|parent| rows[parent].1.as_str()) {
+                Some(above) if !above.is_empty() => format!("{above}/{name}"),
+                _ => name.into_owned(),
             };
-            if let Some(kids) = children.get(&Some(index)) {
-                for kid in kids.iter().rev() {
-                    stack.push((*kid, path.clone()));
-                }
-            }
+            pending.extend((children[index].iter().rev()).map(|kid| (*kid, Some(rows.len()))));
             rows.push((index, path));
         }
         Self {
             head,
-            path_segments_by_index,
-            path_ordinals_by_index,
-            canonical_settings_ids_by_index,
+            paths: TreePaths::of(document, service, &children),
             rows,
         }
     }
@@ -526,15 +495,28 @@ impl TextLayout {
     /// The lines of `rows`, some of the layout's, which hold their values in
     /// `document`.
     fn render(&self, document: &SettingsBytecode, rows: &[(usize, String)]) -> String {
+        use std::io::Write as _;
+
         let stabilize = |record: &mut Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
-                &self.canonical_settings_ids_by_index,
+                |index| self.paths.path(document, index),
+                &[],
                 record,
             )
         };
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let value_line = |out: &mut Vec<u8>, mark: &str, key: &str, value: &Value| {
+            let _ = write!(out, "  {mark}{} = ", visible(key));
+            let from = out.len();
+            let _ = serde_json::to_writer(&mut *out, value);
+            let written = std::str::from_utf8(&out[from..]).map(visible);
+            if let Ok(Cow::Owned(escaped)) = written {
+                out.truncate(from);
+                out.extend(escaped.into_bytes());
+            }
+            out.push(b'\n');
+        };
         for (index, path) in rows {
             let instance = &document.instances[*index];
             let _ = writeln!(
@@ -559,16 +541,16 @@ impl TextLayout {
                     );
                     continue;
                 }
-                let _ = writeln!(out, "  {} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "", key, value);
             }
             let attribute_record = text_record(&instance.attributes, stabilize);
             let mut attributes: Vec<(&String, &Value)> = attribute_record.iter().collect();
             attributes.sort_by(|a, b| a.0.cmp(b.0));
             for (key, value) in attributes {
-                let _ = writeln!(out, "  @{} = {}", visible(key), visible(&value.to_string()));
+                value_line(&mut out, "@", key, value);
             }
         }
-        out
+        String::from_utf8(out).expect("JSON and names are UTF-8")
     }
 
     /// `render` of `rows` in pieces that follow one another.
@@ -600,9 +582,9 @@ pub(crate) fn settings_doc_to_text(document: &SettingsBytecode) -> String {
     TextLayout::of(document).whole(document)
 }
 
-/// The rows a view or a comparison reads at a time: those of one block of a
-/// store.
-pub(super) const VIEW_ROWS_AT_ONCE: usize = 4_096;
+/// The rows a view or a comparison reads at a time: those of eight blocks of
+/// a store, which are decoded beside one another.
+pub(super) const VIEW_ROWS_AT_ONCE: usize = 32_768;
 
 /// What gives the rows of a document their values a turn at a time, as
 /// `RowReader::walk_turns` does: the reader of a store, or the DOM of a place
@@ -772,9 +754,7 @@ pub(crate) fn vc_textconv(args: VcTextconvArgs) -> Result<()> {
 struct ViewTree {
     children_by_parent: Vec<Vec<usize>>,
     source_paths: Vec<Option<PathBuf>>,
-    path_segments_by_index: Vec<Option<Vec<String>>>,
-    path_ordinals_by_index: Vec<Option<Vec<usize>>>,
-    canonical_settings_ids_by_index: Vec<Option<String>>,
+    paths: TreePaths,
 }
 
 impl ViewTree {
@@ -786,24 +766,15 @@ impl ViewTree {
             .find(|instance| instance.parent_index.is_none())
             .map(|instance| instance.name.clone())
             .unwrap_or_default();
-        let (path_segments_by_index, path_ordinals_by_index) =
-            build_editor_instance_path_parts(document, &service);
-        let canonical_settings_ids_by_index = document
-            .instances
-            .iter()
-            .map(|instance| Some(instance.settings_id.clone()))
-            .collect::<Vec<_>>();
         let source_paths = build_editor_source_paths_by_index(
             document,
             &service,
             &super::storage::source_directory(file),
         );
         Self {
+            paths: TreePaths::of(document, &service, &children_by_parent),
             children_by_parent,
             source_paths,
-            path_segments_by_index,
-            path_ordinals_by_index,
-            canonical_settings_ids_by_index,
         }
     }
 
@@ -823,8 +794,8 @@ impl ViewTree {
         let stabilized = |mut record: Map<String, Value>| {
             stabilize_reference_output(
                 document,
-                path_of_parts(&self.path_segments_by_index, &self.path_ordinals_by_index),
-                &self.canonical_settings_ids_by_index,
+                |index| self.paths.path(document, index),
+                &[],
                 &mut record,
             );
             Value::Object(record)
