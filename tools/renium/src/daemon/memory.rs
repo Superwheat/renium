@@ -304,6 +304,10 @@ fn what_the_process_holds_counts_memory_in_use() {
             return;
         }
     }
+    let test = "daemon::memory::what_the_process_holds_counts_memory_in_use";
+    if !crate::tests::support::runs_in_its_own_process(test) {
+        return;
+    }
     let before = held();
     let taken = std::hint::black_box(vec![1u8; 256 << 20]);
     let grown = held().saturating_sub(before) >> 20;
