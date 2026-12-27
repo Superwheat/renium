@@ -38,7 +38,7 @@ use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeRepl
 use crate::project::workflows::windows_launch;
 use crate::studio::input::Place;
 use crate::studio::native::field_batch::{NativeField, NativePropertyPath};
-use crate::studio::{audio, film, fps, sound};
+use crate::studio::{audio, film, fps, hang_box, sound};
 use crate::system::LockRecover;
 
 /// Where Wine keeps the address of its system calls in every process.
@@ -156,6 +156,7 @@ fn end_with(pid: u32) -> Result<()> {
         while unsafe { WaitForSingleObject(studio as _, 1000) } == WAIT_TIMEOUT {
             memory::release_when_idle();
         }
+        hang_box::close_left();
         std::process::exit(0);
     });
     Ok(())
@@ -164,6 +165,10 @@ fn end_with(pid: u32) -> Result<()> {
 fn watch_auto_recovery_dialog(pid: u32) -> Result<()> {
     crate::studio::input::watch_auto_recovery_dialog_for_pid(pid);
     Ok(())
+}
+
+fn hang_box(pid: u32, stop: bool) -> Result<bool> {
+    Ok(hang_box::stands(pid, stop))
 }
 
 fn probe_studio_file(_: u32, studio: &Path, operation: NativeOperation) -> Result<Value> {

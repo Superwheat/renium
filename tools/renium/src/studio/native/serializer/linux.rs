@@ -529,6 +529,11 @@ pub(super) fn known(pid: u32) -> Option<Value> {
     served().contains(&pid).then(|| evidence(pid).ok())?
 }
 
+/// What `hang_box::stands` tells of a Studio in Wine.
+pub(crate) fn hang_box_stands(pid: u32, stop: bool) -> bool {
+    served().contains(&pid) && hang_box(pid, stop).unwrap_or_default()
+}
+
 type Played = std::result::Result<GamepadStateReport, (usize, Problem)>;
 
 pub(crate) fn execute_gamepad_actions(

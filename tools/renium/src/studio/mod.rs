@@ -12,6 +12,7 @@ pub(crate) mod bridge;
 pub(crate) mod diagnosis;
 pub(crate) mod film;
 pub(crate) mod fps;
+pub(crate) mod hang_box;
 pub(crate) mod headless;
 pub(crate) mod input;
 pub(crate) mod native;

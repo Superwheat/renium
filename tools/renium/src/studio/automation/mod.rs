@@ -668,9 +668,18 @@ fn send_luau(
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
+    let given = request["timeoutSeconds"].as_f64().unwrap_or_default();
     let limit = Some(Duration::from_secs_f64(limit));
-    let mut result =
-        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    let result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit);
+    if matches!(&result, Err(error) if is_response_timeout(error))
+        && target != BridgeTarget::Client
+        && !runs_on_server(bridge, target)
+        && let Ok(pid) = bridge.studio_pid_for_selector(target, player)
+    {
+        crate::studio::hang_box::end_chunk(pid, Duration::from_secs_f64(given));
+    }
+    let mut result = result?;
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);

@@ -306,6 +306,8 @@ pub(crate) use platform::process_arguments;
 pub use platform::restore_minimized;
 #[cfg(not(windows))]
 pub use platform::studio_window;
+#[cfg(windows)]
+pub(crate) use platform::window_titles;
 #[cfg(target_os = "linux")]
 pub use platform::{bring_back, open_behind};
 /// For the Renium outside of Wine.
@@ -1838,6 +1840,10 @@ mod platform {
             );
         }
         state.windows
+    }
+
+    pub(crate) fn window_titles(pid: u32) -> impl Iterator<Item = String> {
+        windows_for_pid(pid).into_iter().map(|(_, _, title)| title)
     }
 
     fn window_class(hwnd: isize) -> String {
