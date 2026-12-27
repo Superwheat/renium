@@ -1860,20 +1860,21 @@ BridgeEditorSync.decodeValue = decodeValue
 BridgeEditorSync.valuesEqual = valuesEqual
 
 local function readProperty(instance: Instance, propertyName: string): (boolean, any)
-	if instance == Workspace and propertyName == "CollisionGroupData" then
+	if propertyName == "CollisionGroupData" and instance == Workspace then
 		return true, BridgeCollisionGroups.read()
 	end
 	if propertyName == "Tags" then
 		return true, CollectionService:GetTags(instance)
 	end
-	if instance:IsA("Model") or instance:IsA("WorldModel") then
-		if propertyName == "Scale" then
-			return true, (instance :: any):GetScale()
-		elseif propertyName == "WorldPivot" or propertyName == "WorldPivotData" then
+	local isSavedPivot = propertyName == "WorldPivot" or propertyName == "WorldPivotData"
+	if (isSavedPivot or propertyName == "Scale" or propertyName == "Origin")
+		and (instance:IsA("Model") or instance:IsA("WorldModel")) then
+		if isSavedPivot then
 			return true, (instance :: any).WorldPivot
-		elseif propertyName == "Origin" then
-			return true, (instance :: any):GetPivot()
+		elseif propertyName == "Scale" then
+			return true, (instance :: any):GetScale()
 		end
+		return true, (instance :: any):GetPivot()
 	end
 	local isMaterialOverride, materialOverride = BridgeMaterialService.readOverride(instance, propertyName)
 	if isMaterialOverride then
@@ -4915,7 +4916,8 @@ end
 TransactionState.defaultsByClass = {}
 
 -- What a new instance of a class holds, by the names its properties are saved
--- under: nothing for a class that has no new ones.
+-- under: nothing for a class that has no new ones. A `direct` one is read as it
+-- is, without `readProperty`.
 function TransactionState.classDefaults(className: string, ctx: { [string]: any }): { any }
 	local defaults = TransactionState.defaultsByClass[className]
 	if defaults == nil then
@@ -4923,7 +4925,10 @@ function TransactionState.classDefaults(className: string, ctx: { [string]: any 
 		defaults = { { name = "Tags", value = {} } }
 		local function add(name: string)
 			local value = if isMade then select(2, readProperty(new, name)) else nil
-			defaults[#defaults + 1] = { name = name, value = value }
+			local isRead, direct = pcall(function()
+				return new[name]
+			end)
+			defaults[#defaults + 1] = { name = name, value = value, direct = isMade and isRead and direct == value }
 		end
 		for _, entry in ipairs(ctx.getPropertySchema(className)) do
 			if not BridgeFollowers.isView(className, entry[1]) then
@@ -4942,6 +4947,17 @@ function TransactionState.classDefaults(className: string, ctx: { [string]: any 
 		TransactionState.defaultsByClass[className] = defaults
 	end
 	return defaults
+end
+
+-- The `defaults` that `instance` may hold something else than.
+function TransactionState.unlikeDefaults(instance: any, defaults: { any }): { any }
+	local unlike = {}
+	for _, default in ipairs(defaults) do
+		if not default.direct or instance[default.name] ~= default.value then
+			unlike[#unlike + 1] = default
+		end
+	end
+	return unlike
 end
 
 -- What `instance` holds under `names`, an attribute's with `@` before it and all
@@ -4970,7 +4986,9 @@ function TransactionState.heldValues(instance: any, names: { string }, ctx: { [s
 			end
 			continue
 		elseif name == "*" then
-			for _, default in ipairs(TransactionState.classDefaults(instance.ClassName, ctx)) do
+			local defaults = TransactionState.classDefaults(instance.ClassName, ctx)
+			local isTold, unlike = pcall(TransactionState.unlikeDefaults, instance, defaults)
+			for _, default in ipairs(if isTold then unlike else defaults) do
 				local isRead, other = readProperty(instance, default.name)
 				if isRead and other ~= nil and values[default.name] == nil and not exactValuesEqual(other, default.value) then
 					values[default.name] = saved(default.name, other)

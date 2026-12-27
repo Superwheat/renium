@@ -14,6 +14,26 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
+do
+	local findStart = assert(rbxDomSource:find("local function describeProperty(", 1, true))
+	local findEnd = assert(rbxDomSource:find("local function readProperty(", findStart, true))
+	local described = 0
+	local findDescriptor = luau.load(rbxDomSource:sub(findStart, findEnd - 1) .. "\nreturn findCanonicalPropertyDescriptor", {
+		environment = {
+			database = serde.decode("json", fs.readFile("tools/vendor/rbx-dom/rbx_dom_lua/src/database.json")),
+			PropertyDescriptor = { fromRaw = function(_, class, name)
+				described += 1
+				return { className = class, name = name }
+			end },
+		},
+	})()
+	for _ = 1, 2 do
+		assert(findDescriptor("Part", "Transparency").className == "BasePart")
+		assert(findDescriptor("Part", "size").name == "Size")
+		assert(findDescriptor("Part", "NoSuchProperty") == nil and findDescriptor("NoSuchClass", "Size") == nil)
+	end
+	assert(described == 2, "a property is described once for each class")
+end
 local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
 	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }

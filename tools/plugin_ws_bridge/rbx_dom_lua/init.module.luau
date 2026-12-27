@@ -117,7 +117,7 @@ local function getWritablePropertyNames(className)
 	return names
 end
 
-local function findCanonicalPropertyDescriptor(className, propertyName)
+local function describeProperty(className, propertyName)
 	local currentClassName = className
 
 	repeat
@@ -150,6 +150,23 @@ local function findCanonicalPropertyDescriptor(className, propertyName)
 	until currentClassName == nil
 
 	return nil
+end
+
+local descriptorsByClass = {}
+
+-- Kept once found: a push asks for the same ones many thousands of times.
+local function findCanonicalPropertyDescriptor(className, propertyName)
+	local descriptors = descriptorsByClass[className]
+	if descriptors == nil then
+		descriptors = {}
+		descriptorsByClass[className] = descriptors
+	end
+	local descriptor = descriptors[propertyName]
+	if descriptor == nil then
+		descriptor = describeProperty(className, propertyName) or false
+		descriptors[propertyName] = descriptor
+	end
+	return descriptor or nil
 end
 
 local function readProperty(instance, propertyName)
