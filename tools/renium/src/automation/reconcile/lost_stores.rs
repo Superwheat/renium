@@ -176,7 +176,7 @@ pub(crate) fn gone_with_their_stores(
 }
 
 /// The folders of the scripts of the `lost` stores.
-fn folders_of(lost: &[PathBuf]) -> ScopeSet {
+pub(super) fn folders_of(lost: &[PathBuf]) -> ScopeSet {
     let project = crate::app::context::project_override().unwrap_or_default();
     let root = project.parent().unwrap_or(&project);
     let folders = script_folders(root, lost).into_iter();

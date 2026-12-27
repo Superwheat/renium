@@ -3313,6 +3313,43 @@ fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens
 }
 
 #[test]
+fn a_deleted_instance_stays_away_that_studio_got_while_its_store_was_gone() -> Result<()> {
+    for class in ["Folder", "ModuleScript"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let had = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = Some("return 2\n".to_string());
+        let grip = Node {
+            name: "Grip".into(),
+            class: class.into(),
+            parent: Some("root".into()),
+            source: source.clone().filter(|_| class == "ModuleScript"),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            nodes.insert("grip".into(), grip);
+            nodes.get_mut("tool").unwrap().source = source;
+        }
+        day.save()?;
+        day.run("ps --replace-studio")?;
+        fs::write(&store, had)?;
+        day.run("lon")?;
+        day.studio.borrow_mut().nodes.remove("grip");
+        day.run("pl")?;
+        day.reopen()?;
+        day.run("lon")?;
+        let grip = |names: &Vec<String>| names.last().is_some_and(|name| name == "Grip");
+        assert!(!day.places()?.iter().any(grip), "{class}");
+        assert!(!day.studio.borrow().nodes.contains_key("grip"), "{class}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
