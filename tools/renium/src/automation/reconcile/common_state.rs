@@ -180,8 +180,9 @@ impl SentEdit {
                 {
                     std::thread::scope(|threads| {
                         let last = || edit.last_store(&files, path);
-                        threads
-                            .spawn(|| last().map(|last| SettingsBytecode::held_structure(&last)));
+                        threads.spawn(move || {
+                            last().map(|last| SettingsBytecode::held_structure(&last))
+                        });
                         store.edited().map(drop)
                     })?;
                 }
