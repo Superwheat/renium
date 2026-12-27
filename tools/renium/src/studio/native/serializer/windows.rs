@@ -2509,8 +2509,12 @@ pub(super) fn platform_trigger_studio_action(
 
 /// The window of the 3D view, for Wine, whose UI Automation names no widget.
 pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    view_in(pid, &crate::studio::input::studio_window_title(pid)?)
+}
+
+/// The window of the 3D view that the window with this `title` shows.
+pub(crate) fn view_in(pid: u32, title: &str) -> Result<Option<i64>> {
+    let (_, found, window) = named_in_window(pid, title, "QEngineWidget", true)?;
     anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
     Ok((found == 1).then_some(window as i64))
 }
