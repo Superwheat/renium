@@ -193,8 +193,8 @@ pub(crate) fn instance_count(bytes: &[u8]) -> Option<usize> {
 /// The bytes of a store file that hold its instances and values: past the
 /// head of a v12 store, which grows with its blocks and pool entries.
 pub(crate) fn store_payload_len(bytes: &[u8]) -> usize {
-    match BlockStore::open(bytes) {
-        Ok(store) => bytes.len() - store.structure.at,
+    match is_block_store(bytes).then(|| BlockStore::open(bytes)) {
+        Some(Ok(store)) => bytes.len() - store.structure.at,
         _ => bytes.len(),
     }
 }
@@ -205,6 +205,49 @@ pub(crate) fn is_block_store(bytes: &[u8]) -> bool {
         .strip_prefix(SETTINGS_BINARY_MAGIC)
         .and_then(<[u8]>::first)
         .is_some_and(|version| (12..=SETTINGS_BINARY_VERSION).contains(version))
+}
+
+/// Whether a file is a store from before stores were cut in blocks, which a
+/// project keeps until something in it changes.
+fn is_older_store(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(SETTINGS_BINARY_MAGIC)
+        .and_then(<[u8]>::first)
+        .is_some_and(|version| {
+            (SETTINGS_BINARY_MIN_VERSION..=SETTINGS_COLUMN_VERSION).contains(version)
+        })
+}
+
+/// How many bytes of older stores are held in blocks at once, but for one
+/// that is larger alone.
+const OLDER_STORES_HELD: usize = 32 << 20;
+
+/// The older stores read last, each by its digest, in blocks: a command opens
+/// one several times.
+static OLDER_STORES: Mutex<VecDeque<([u8; 16], Arc<[u8]>)>> = Mutex::new(VecDeque::new());
+
+/// An older store as this writer writes the document it holds.
+fn older_in_blocks(bytes: &[u8]) -> Result<Vec<u8>> {
+    let id = digest(&[bytes]);
+    let find = |held: &VecDeque<([u8; 16], Arc<[u8]>)>| {
+        let held = held.iter().find(|(held, _)| *held == id);
+        held.map(|(_, store)| Arc::clone(store))
+    };
+    let held = find(&OLDER_STORES.lock_recover());
+    if let Some(store) = held {
+        return Ok(store.to_vec());
+    }
+    let store = encode_document(&super::decode_settings_bytecode(bytes)?, true, None)?;
+    let mut held = OLDER_STORES.lock_recover();
+    if find(&held).is_none() {
+        held.push_back((id, store.as_slice().into()));
+        while held.len() > 1
+            && held.iter().map(|(_, store)| store.len()).sum::<usize>() > OLDER_STORES_HELD
+        {
+            held.pop_front();
+        }
+    }
+    Ok(store)
 }
 
 /// The first half of the SHA-256 of `parts`, one after another.
@@ -837,7 +880,8 @@ fn over_previous(
 ) -> Result<Vec<u8>> {
     let read = match opened {
         Some(_) => None,
-        None => previous.and_then(|bytes| BlockStore::open(bytes).ok()),
+        None => (previous.filter(|bytes| is_block_store(bytes)))
+            .and_then(|bytes| BlockStore::open(bytes).ok()),
     };
     if let Some(store) = (opened.or(read.as_ref())).filter(|store| store.writer == writer())
         && let Ok(bytes) = write(Some(store))
@@ -1471,7 +1515,12 @@ pub(crate) fn listed_frames(head: &[u8]) -> Result<Vec<[u8; 16]>> {
 }
 
 impl<'a> BlockStore<'a> {
+    /// The store a file holds, an older one in blocks.
     pub(crate) fn open(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
+        let mut bytes = bytes.into();
+        if is_older_store(&bytes) {
+            bytes = older_in_blocks(&bytes)?.into();
+        }
         let (store, end) = Self::open_head(bytes)?;
         let held = store.bytes.len();
         anyhow::ensure!(

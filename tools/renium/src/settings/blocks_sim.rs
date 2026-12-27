@@ -1051,7 +1051,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     };
-    if decode_settings_bytecode_container(&bytes).is_ok() || BlockStore::open(&v11).is_ok() {
+    if decode_settings_bytecode_container(&bytes).is_ok() || is_block_store(&v11) {
         return Err("law 1: a reader of one version took the other's file".into());
     }
     let mut oracle = decode_settings_bytecode(&v11).map_err(failed("law 2"))?;

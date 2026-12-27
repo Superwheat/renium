@@ -459,19 +459,11 @@ impl SettingsBytecode {
 
     /// `decode_structure`, shared with whoever holds that of the same instances.
     pub(crate) fn held_structure(bytes: &[u8]) -> Result<Arc<Self>> {
-        match blocks::is_block_store(bytes) {
-            true => blocks::BlockStore::open(bytes)?.held_structure(),
-            false => Self::decode_structure(bytes).map(Arc::new),
-        }
+        blocks::BlockStore::open(bytes)?.held_structure()
     }
 
     pub(crate) fn held_rows(bytes: &[u8]) -> Result<HeldRows> {
-        if blocks::is_block_store(bytes) {
-            return blocks::BlockStore::open(bytes)?.held_rows();
-        }
-        let structure = Self::decode_structure(bytes)?;
-        let rows = structure.rows_of_ids();
-        Ok((Arc::new(structure), Arc::new(rows)))
+        blocks::BlockStore::open(bytes)?.held_rows()
     }
 
     pub(crate) fn rows_of_ids(&self) -> AHashMap<String, usize> {

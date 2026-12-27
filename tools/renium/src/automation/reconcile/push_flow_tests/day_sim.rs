@@ -2129,6 +2129,18 @@ fn day_of<'a>(fixture: &'a Fixture, below: &[(&str, &str, &str, &str)]) -> Resul
 }
 
 impl Day<'_> {
+    /// Has the stores be as Renium wrote them before it cut them in blocks,
+    /// which a project keeps until something in them changes.
+    fn write_older_stores(&self) -> Result<()> {
+        let stores = self.scopes.values().map(|[store, _]| self.root.join(store));
+        for path in stores.filter(|path| path.is_file()) {
+            let document = decode_settings_bytecode(&fs::read(&path)?)?;
+            let older = crate::settings::bytecode::encode_settings_bytecode_v11(&document)?;
+            fs::write(&path, older)?;
+        }
+        Ok(())
+    }
+
     fn pull(&self, services: &[&str]) -> Result<String> {
         self.arm();
         let (answer, _) = crate::automation::runtime::pull_into_files(
@@ -2455,6 +2467,33 @@ fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
 }
 
 #[test]
+fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
+    for (command, known) in ["pl", "ps", "lon"]
+        .iter()
+        .flat_map(|c| [(c, true), (c, false)])
+    {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("rest", "Rest", "Folder", "root2"),
+            ],
+        )?;
+        day.write_older_stores()?;
+        if !known {
+            fs::remove_dir_all(day.root.join(".renium"))?;
+        }
+        let mut added = day.studio.borrow().nodes["rest"].clone();
+        added.name = "Added".into();
+        (day.studio.borrow_mut().nodes).insert("added".into(), added);
+        day.run(command)
+            .with_context(|| format!("{command}, known {known}"))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn what_studio_deletes_from_a_store_that_a_pull_wrote_again_stays_deleted() -> Result<()> {
     for command in ["lon", "ps"] {
         let fixture = day_fixture()?;
@@ -2585,8 +2624,9 @@ fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<
     Ok(())
 }
 
-/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
-fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+/// A day whose first pull finds Studio as it saved its place, or `ahead` of
+/// it, and whose stores are at times those of an `older` Renium.
+fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = Day::begin(&fixture, seed)?;
     for _ in 0..if ahead { 6 } else { 0 } {
@@ -2605,7 +2645,11 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
     for (id, node) in &day.studio.borrow().nodes {
         log.push(format!("{id}: {node:?}"));
     }
-    for _ in 0..STEPS {
+    for step in 0..STEPS {
+        if older && (step == 0 || day.rng.below(3) == 0) {
+            day.write_older_stores()?;
+            log.push("the stores are those of an older Renium".into());
+        }
         for _ in 0..day.rng.below(3) {
             let what = day.edit_files()?;
             log.push(what);
@@ -2651,7 +2695,7 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
-        run_day(seed, false, log).map_err(|error| format!("{error:#}"))
+        run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
 }
 
@@ -2666,6 +2710,13 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375,
         ],
-        |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
+        |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
+}
+
+#[test]
+fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
+    run_seeds_and(6, &[], |seed, log| {
+        run_day(seed, [false, true], log).map_err(|error| format!("{error:#}"))
+    });
 }
