@@ -110,6 +110,7 @@ enum Assumed {
 
 /// A place file and its state on disk: `held` is what its last save held.
 struct PlaceState {
+    root: PathBuf,
     place: PathBuf,
     held: PathBuf,
     known: Option<OpenPlace>,
@@ -126,6 +127,7 @@ impl PlaceState {
             .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
         let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
         Ok(file.map(|file| Self {
+            root: root.into(),
             place: place.into(),
             held,
             known,
@@ -309,31 +311,30 @@ impl PlaceState {
     /// `files` synced since lacks it, but the place file has it there still,
     /// with what Studio had done to it by then.
     fn has_moved(
+        &self,
         held: &SyncedFiles,
         (files, path, digest): (&SyncedFiles, &Path, &str),
     ) -> Result<bool> {
-        let others = (files.hashes.iter())
-            .filter(|(other, _)| is_store_path(other) && *other != path)
-            .filter(|(other, digest)| held.hashes.get(*other) != Some(*digest))
-            .map(|(other, _)| other)
-            .collect::<Vec<_>>();
-        if others.is_empty() {
-            return Ok(false);
-        }
         let stores = held.kept(path).zip(files.kept_as(path, digest));
         let Some((was, now)) = stores.filter(|(was, now)| !same_structure_frame(was, now)) else {
             return Ok(false);
         };
-        let (_, was) = SettingsBytecode::held_rows(&was)?;
-        let (_, now) = SettingsBytecode::held_rows(&now)?;
-        let gone = was.keys().filter(|id| !now.contains_key(*id));
-        let gone = gone.collect::<Vec<_>>();
-        for other in others.into_iter().filter(|_| !gone.is_empty()) {
-            if let Some(store) = files.kept(other) {
-                let (_, there) = SettingsBytecode::held_rows(&store)?;
-                if gone.iter().any(|id| there.contains_key(*id)) {
-                    return Ok(true);
-                }
+        let ids = |store: SettingsBytecode| {
+            let rows = store.instances.into_iter();
+            rows.map(|row| row.settings_id).collect::<HashSet<_>>()
+        };
+        let now = ids(SettingsBytecode::decode_structure(&now)?);
+        let mut gone = ids(SettingsBytecode::decode_structure(&was)?);
+        gone.retain(|id| !now.contains(id));
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        // A push that left the store alone tells the last sync nothing of it.
+        let own = self.root.join(path);
+        let others = storage::store_files(&self.root)?.into_iter();
+        for store in others.filter(|store| *store != own) {
+            if !gone.is_disjoint(&ids(SettingsBytecode::read_structure_file(&store)?)) {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -361,7 +362,7 @@ impl PlaceState {
             let mut moved = Vec::new();
             for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
                 if let Some(digest) = digest
-                    && Self::has_moved(&held, (files, path, digest))?
+                    && self.has_moved(&held, (files, path, digest))?
                 {
                     moved.push(path.clone());
                 }

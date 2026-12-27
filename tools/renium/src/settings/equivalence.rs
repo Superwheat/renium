@@ -10314,18 +10314,16 @@ pub(crate) fn named_otherwise(
     let mut named = Vec::new();
     for (row, instance) in files.instances.iter().enumerate() {
         for (property, held) in &instance.properties {
-            let path = reference_path(held);
-            if !path.is_some_and(|[names, _]| names.is_some()) {
+            let Some(path @ [Some(_), _]) = reference_path(held) else {
                 continue;
-            }
+            };
             let there = others
                 .iter()
                 .zip(&rows)
                 .filter_map(|(other, rows)| other.instances[rows[row]?].properties.get(property));
-            let there = there.filter(|other| {
-                let other = reference_path(other);
-                other != path && other.is_some_and(|[names, _]| names.is_some())
-            });
+            let there = there.filter(
+                |other| matches!(reference_path(other), Some(there @ [Some(_), _]) if there != path),
+            );
             let others = there.cloned().collect::<Vec<_>>();
             if !others.is_empty() {
                 named.push(NamedOtherwise {
