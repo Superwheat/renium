@@ -1347,6 +1347,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     package_layout(path)?;
     undo_selection::layout(path)?;
     let _ = panels::layout(path);
+    let _ = panels::mesh_wait(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;

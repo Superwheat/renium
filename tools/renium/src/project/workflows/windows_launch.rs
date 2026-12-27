@@ -899,6 +899,11 @@ mod tests {
     }
 
     #[test]
+    fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
+        native_test_passes("renium-mesh-wait-test.exe");
+    }
+
+    #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
         native_test_passes("renium-shader-cache-test.exe");
     }

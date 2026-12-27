@@ -97,6 +97,9 @@ fn check_locators(
         NativeOperation::SeparateSaves => return saves::probe(memory, loaded, studio),
         NativeOperation::StudioActions => return action_probe(memory, title, loaded, studio),
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
+        NativeOperation::MeshWait if crate::studio::headless::of(memory.pid).is_some() => {
+            return Err(Unjudged::Unsupported("Renium Studio ends its tests without this").into());
+        }
         NativeOperation::LayoutSaving
         | NativeOperation::BackgroundLaunch
         | NativeOperation::TestPanels
@@ -109,7 +112,12 @@ fn check_locators(
             .into());
         }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
-        NativeOperation::TestPanels => return panels::probe(memory, studio),
+        NativeOperation::TestPanels => {
+            return panels::probe(memory, studio, panels::layout(&studio.path)?);
+        }
+        NativeOperation::MeshWait => {
+            return panels::probe(memory, studio, panels::mesh_wait(&studio.path)?);
+        }
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),

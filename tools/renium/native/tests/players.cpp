@@ -56,6 +56,9 @@ static void end(HANDLE group) { TerminateJobObject(group, kFailed); }
 
 static bool serverRuns(int server) { return WaitForSingleObject(OpenProcess(SYNCHRONIZE, FALSE, server), 100) == WAIT_TIMEOUT; }
 
+// The home of Studio's user can have it where the variable does not lead.
+static std::filesystem::path saves(const Arguments& server) { return value(server, "-number").empty() ? "home/AppData/Local/Roblox" : "Roblox"; }
+
 static void begins(const Arguments& own)
 {
     WSADATA sockets{};
@@ -113,6 +116,8 @@ static bool serverRuns(int server)
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     return getppid() == server;
 }
+
+static std::filesystem::path saves(const Arguments&) { return "Documents/Roblox"; }
 
 static void begins(const Arguments& own) { start(own, own[0].c_str(), own[0].c_str()); }
 #endif
@@ -225,14 +230,22 @@ static int plays(const Arguments& server)
 }
 
 // The place as Studio saves it for the server, with what its players emulate:
-// a short value, and a long one, which packing changes.
-static void save(const Arguments& server)
+// a short value, and a long one, which packing changes. The number of a service
+// is another one in every place, and packing changes one of its ids.
+static void save(const Arguments& server, const std::filesystem::path& home)
 {
     if (value(server, "-place") == "old")
-        return std::filesystem::last_write_time(place(), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    {
+        for (const auto& saved : std::filesystem::recursive_directory_iterator(home))
+            if (saved.path().extension() == ".rbxl")
+                std::filesystem::last_write_time(saved, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+        return;
+    }
+    const auto folder = home / saves(server);
     const std::string told = value(server, "-told"), emulated = told.empty() ? value(server, "-emulated") : told;
-    std::filesystem::create_directories(place().parent_path());
-    std::ofstream file(place(), std::ios::binary);
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "server-old.rbxl") << "of somebody else";
+    std::ofstream file(folder / ("server" + value(server, "-number") + ".rbxl"), std::ios::binary);
     file << std::string(32, 'h');
     const auto part = [&](const char* kind, std::string text, uint32_t size) {
         const uint32_t sizes[] = {static_cast<uint32_t>(text.size()), size, 0};
@@ -243,13 +256,16 @@ static void save(const Arguments& server)
         part(kind, "packed" + content, static_cast<uint32_t>(content.size()));
     };
     kept("INST", 1, "Part", "");
-    kept("INST", 2, "PlayerEmulatorService", "");
+    const char own = static_cast<char>(10 + std::atoi(value(server, "-token").c_str()));
+    kept("INST", own, "PlayerEmulatorService", "");
     part("PROP", std::string(5000, 'p'), 9000);
     kept("PROP", 1, "Token", value(server, "-token"));
-    kept("PROP", 2, "EmulatedCountryCode", emulated.substr(0, 1));
+    kept("PROP", own, "EmulatedCountryCode", emulated.substr(0, 1));
     part("PROP", "packed" + emulated.substr(1), 900);
-    kept("PROP", 2, "Tags", "");
-    kept("PROP", 3, "Token", value(server, "-token"));
+    part("PROP", std::string("packed") + own + "HistoryId\x1f", 900);
+    kept("PROP", own, "Tags", "");
+    kept("PROP", own, "UniqueId", "\x1f" + value(server, "-token"));
+    kept("PROP", own + 1, "Token", value(server, "-token"));
 }
 
 struct Case
@@ -276,7 +292,13 @@ static const Case cases[] = {
     {"the first of an updated Studio", {"-token", "12", "-emulated", "22", "-updated", "now"}, true, 0},
     {"the next of an updated Studio", {"-token", "13", "-emulated", "22"}, true, 2},
     {"a Studio with the scripts in another place", {"-token", "14", "-emulated", "22", "-scripts", "unseen"}, true, 2},
-    {"a Studio that saves the place elsewhere", {"-token", "15", "-emulated", "22", "-place", "old"}, true, 0},
+    {"another one while a test of another Studio runs", {"-token", "15", "-emulated", "23", "-number", "12"}, true, 0},
+    {"the same while a test of another Studio runs", {"-token", "16", "-emulated", "23", "-number", "12"}, true, 2},
+    {"and once more meanwhile", {"-token", "17", "-emulated", "23", "-number", "12"}, true, 4},
+    {"a Studio that saves the place elsewhere", {"-token", "18", "-emulated", "23", "-place", "old"}, true, 0},
+    {"the next of that Studio", {"-token", "19", "-emulated", "23", "-place", "old"}, true, 2},
+    {"and one more of it", {"-token", "20", "-emulated", "23", "-place", "old"}, true, 2},
+    {"another emulated player of it", {"-token", "21", "-emulated", "24", "-place", "old"}, true, 0},
 };
 
 int main(int count, char** texts)
@@ -307,6 +329,7 @@ int main(int count, char** texts)
     {
 #ifdef _WIN32
         SetEnvironmentVariableW(L"LOCALAPPDATA", folder.c_str());
+        SetEnvironmentVariableW(L"USERPROFILE", (folder / "home").c_str());
         const HANDLE allows = test.allowed ? CreateEventA(nullptr, TRUE, FALSE, ("Local\\renium-early-players-" + std::to_string(self())).c_str()) : nullptr;
         HANDLE group = nullptr;
 #else
@@ -318,7 +341,7 @@ int main(int count, char** texts)
         server.insert(server.end(), test.server.begin(), test.server.end());
         if (!value(server, "-updated").empty())
             std::filesystem::last_write_time(texts[0], std::filesystem::file_time_type::clock::now() + std::chrono::minutes(1));
-        save(server);
+        save(server, folder);
         const int early = wait(run(server, &group));
         bool left = true;
         for (int tries = 0; left && tries < 500; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
