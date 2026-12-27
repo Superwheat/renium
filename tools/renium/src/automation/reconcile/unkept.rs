@@ -264,9 +264,10 @@ impl Known {
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
-    /// What the store at `path` holds, where any of these is in it.
+    /// What the store at `path` holds, where any of these is in it. The project
+    /// file's entry of a service has that service's name and is no store.
     fn known_target(&self, path: &Path) -> Option<Vec<String>> {
-        let target = crate::project::storage::store_target(path)?;
+        let target = crate::project::storage::store_target(path).filter(|_| is_store_path(path))?;
         let mut rows = self.rows.iter();
         (!target.is_empty() && rows.any(|row| row.path_segments.starts_with(&target)))
             .then_some(target)
@@ -481,7 +482,7 @@ pub(super) fn leave_unsent(
     synced: &mut ProjectSnapshot,
 ) -> Result<()> {
     let known = Known::read(files.unkept_path())?;
-    for path in differences.iter().filter(|path| is_store_path(path)) {
+    for path in differences {
         let Some(target) = known.known_target(path) else {
             continue;
         };
@@ -521,9 +522,6 @@ pub(super) fn stand_in(
         else {
             continue;
         };
-        if !is_store_path(path) {
-            continue;
-        }
         if let Some(bytes) = known.stand_in(path, || Ok(wanted.clone()), || Ok(bytes.clone()))? {
             *held = SnapshotEntry::File(bytes);
         }
@@ -558,7 +556,7 @@ pub(super) fn verified_push(
     unkept.extend(readback.found_unkept(paths));
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
-    for path in paths.iter().filter(|path| is_store_path(path)) {
+    for path in paths {
         let held = std::cell::LazyCell::new(|| {
             decoded_settings_document(observed.entries.get(path)).unwrap_or_default()
         });

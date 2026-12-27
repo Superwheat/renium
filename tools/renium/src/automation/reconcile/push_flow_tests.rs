@@ -1082,6 +1082,11 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
     let setup = Coordinator::default().prepare(context, bridge, writing_pair())?;
     let noted = || unkept_note(root, &setup.key);
     assert!(noted()?.is_some_and(|note| note.contains("Transparency (Studio holds 0.0)")));
+    let mut described = held.clone();
+    let entry = PathBuf::from("renium.project.jsonc/ReplicatedStorage");
+    (described.entries).insert(entry, SnapshotEntry::File(b"{}".to_vec()));
+    let captured = super::unkept::as_captured(context, bridge, &described)?;
+    assert!(captured.into_keys().eq([store.clone()]));
     // What nothing can read of Studio is what it took, not what the files have.
     let state = synced_files(context, bridge)?.path;
     let taken = last_synced_store(&state, &fixture.service).unwrap();
