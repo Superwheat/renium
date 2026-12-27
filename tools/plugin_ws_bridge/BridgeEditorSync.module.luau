@@ -2447,13 +2447,14 @@ end
 -- imported without the size of its mesh takes its own for it. Either one
 -- renders at the asset's native scale. Loading the asset through AssetService
 -- and applying it cooks the mesh like a file load, once for all parts that
--- share it. Gives what could not be loaded.
+-- share it. A part that lost its mesh so still has the shape of it, until it is
+-- given that of an empty one. Gives what could not be loaded.
 local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: any } }
 	local assets, order = {}, {}
 	for _, mesh in meshes do
 		local part = mesh.instance :: MeshPart
 		local content = part.MeshContent
-		if content.SourceType == Enum.ContentSourceType.Uri and content.Uri ~= nil and content.Uri ~= "" then
+		if content.SourceType ~= Enum.ContentSourceType.Object then
 			local options = {
 				CollisionFidelity = if mesh.fidelity then (Enum.CollisionFidelity :: any)[mesh.fidelity] else part.CollisionFidelity,
 				RenderFidelity = part.RenderFidelity,
@@ -2470,6 +2471,9 @@ local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: 
 	local loading = #order
 	local function load(asset)
 		asset.ok, asset.donor = pcall(function()
+			if (asset.content.Uri or "") == "" then
+				return Instance.new("MeshPart")
+			end
 			return game:GetService("AssetService"):CreateMeshPartAsync(asset.content, asset.options)
 		end)
 		loading -= 1

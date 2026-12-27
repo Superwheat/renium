@@ -119,6 +119,30 @@ for _, failure in { false, true } do
 end
 
 do
+	local kinds = { Uri = "Uri", None = "None", Object = "Object" }
+	local cook = luau.load(source:sub(first, last - 1) .. "\nreturn cookMeshParts", { environment = {
+		BridgeEditorSync = { _undoHistory = { withSuppressed = function(_, work) work() end } },
+		Enum = { ContentSourceType = kinds },
+		Instance = { new = function(class) return { shape = `empty {class}`, Destroy = function() end } end },
+		game = { GetService = function()
+			return { CreateMeshPartAsync = function(_, content) return { shape = content.Uri, Destroy = function() end } end }
+		end },
+		task = { spawn = function(work, ...) work(...) end },
+		cancelExpectedEvent = function() end,
+		writePropertyForSync = function() return true end,
+	} })()
+	local parts, meshes = {}, {}
+	for index, content in { { SourceType = kinds.Uri, Uri = "arm" }, { SourceType = kinds.None }, { SourceType = kinds.Object } } do
+		parts[index] = { MeshContent = content, shape = "old", IsDescendantOf = function() return true end,
+			ApplyMesh = function(part, donor) part.shape = donor.shape end }
+		meshes[index] = { index = index, instance = parts[index] }
+	end
+	assert(#cook(meshes, { expectPropertyEvent = function() return {} end }) == 0)
+	assert(parts[1].shape == "arm" and parts[2].shape == "empty MeshPart" and parts[3].shape == "old",
+		"a part whose mesh was taken away must lose its shape")
+end
+
+do
 	local runtime = fs.readFile("tools/plugin_ws_bridge/BridgePluginRuntime.module.luau")
 	local begin = assert(runtime:find("local function getDefaultTransportProperties(", 1, true))
 	local finish = assert(runtime:find("local function getDefaultTransportFastCompareProperties(", begin, true))
