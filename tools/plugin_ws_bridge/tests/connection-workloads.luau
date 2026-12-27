@@ -185,6 +185,18 @@ sockets[#sockets].Closed:Fire()
 local reconnect = assert(reconnectTimer())
 awayTimers[1].callback()
 assert(liveSyncReleases == 1, "a daemon that stays away gives up its Live Sync claim")
+config.bridgeChannels[1].fastReconnectUntil = 0
+for _ = 1, 8 do
+	reconnect.callback()
+	table.clear(timers)
+	sockets[#sockets].Error:Fire(0, "nothing listens")
+	reconnect = nil
+	for _, timer in timers do
+		if timer.seconds < 30 then reconnect = timer end
+	end
+	assert(reconnect and reconnect.seconds <= 2, "a command that starts Renium waits at most two seconds for Studio")
+end
+assert(reconnect.seconds == 2, "tries without an answer become rarer")
 reconnect.callback()
 sockets[#sockets].Opened:Fire()
 assert(config.hasOpenChannel())
