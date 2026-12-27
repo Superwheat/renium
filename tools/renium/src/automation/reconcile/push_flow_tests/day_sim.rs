@@ -1562,8 +1562,10 @@ impl<'a> Day<'a> {
         lost: bool,
     ) -> Result<Answer> {
         let replaces = args.replace_studio;
-        let answer = follow_before_push(self.context, self.bridge, &mut args).and_then(|()| {
-            match selected_push_delta_services(self.context, &args)? {
+        let followed = follow_before_push(self.context, self.bridge, &mut args, false);
+        let answer = followed.and_then(|()| {
+            let services = selected_push_delta_services(self.context, &args)?;
+            match services {
                 Some(services) => {
                     push_project_delta(self.context, self.bridge, &services, args, None)
                 }

@@ -31,7 +31,7 @@ use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
-    EditedAreMissing, StudioChangedScripts, apply_editor_delete_with_warm_bridge,
+    EditedAreMissing, ScriptLeft, StudioChangedScripts, apply_editor_delete_with_warm_bridge,
     apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
@@ -2748,7 +2748,7 @@ fn push_operation(
     }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
-    crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
+    crate::automation::reconcile::follow_before_push(context, bridge, &mut args, false)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
         return Ok(Value::Object(compact_push_summary(
@@ -2776,11 +2776,20 @@ fn push_operation(
             let has_entry = args.sent_edit.is_some();
             let is_compared = |error: &anyhow::Error| {
                 error.is::<StudioChangedScripts>()
+                    || error.is::<ScriptLeft>()
                     || !has_entry
                         && (error.is::<NamesakesNotPlaced>() || error.is::<EditedAreMissing>())
             };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
                 Err(error) if is_compared(&error) => {
+                    if error.is::<ScriptLeft>() {
+                        automation::reconcile::follow_before_push(
+                            context,
+                            bridge,
+                            &mut merged,
+                            true,
+                        )?;
+                    }
                     if let Ok(left) = error.downcast::<NamesakesNotPlaced>() {
                         merged.changed_paths.extend(left.files);
                         merged.target_settings_ids.extend(left.ids);
