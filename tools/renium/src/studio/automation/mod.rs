@@ -4607,8 +4607,8 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, args, saves, device, wait))?;
+        let launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
                 already_running_result(existing, &edit_runtime_id)
@@ -4661,7 +4661,37 @@ fn start_play_with_retries(
                 result["network"] = json!(connected);
             }
         }
-        attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+        // The players' windows get their size and device while the game gets ready.
+        let opened = thread::scope(|scope| {
+            let opening = plan
+                .players()
+                .filter(|_| result["alreadyRunning"] != true)
+                .map(|_| {
+                    let clients = result["clients"].as_array().into_iter().flatten();
+                    let players = clients
+                        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let (lease, edit) = (bridge.active_request_lease(), &edit_runtime_id);
+                    scope.spawn(for_request(move || {
+                        let _lease = bridge.inherit_request_lease(lease)?;
+                        device::open_clients(bridge, edit, &players, device, &thread::sleep)
+                    }))
+                });
+            attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+            opening.map_or(Ok(None), |opening| {
+                opening.join().expect("opening windows does not panic")
+            })
+        });
+        match opened {
+            Ok(Some(device)) => result["device"] = device,
+            Ok(None) => {}
+            Err(error) => {
+                cancel_test_launch_best_effort(bridge, &launch, wait);
+                sessions::failed(&edit_runtime_id);
+                return Err(error);
+            }
+        }
         if let Some(ended) = sessions::over(bridge, &edit_runtime_id) {
             if result["alreadyRunning"] == true {
                 continue;
@@ -4771,23 +4801,9 @@ fn start_attempt(
         )?,
         waited.elapsed().as_millis() - waited_ms,
     );
-    let mut applied_device =
-        device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
+    let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();
-    let launched = launch_play_session(bridge, launch, plan, wait).and_then(|outcome| {
-        if own_processes && let LaunchOutcome::Started(result) = &outcome {
-            let clients = result["clients"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-                .cloned()
-                .collect::<Vec<_>>();
-            applied_device =
-                device::open_clients(bridge, &launch.edit_runtime_id, &clients, device, wait)?;
-        }
-        Ok(outcome)
-    });
+    let launched = launch_play_session(bridge, launch, plan, wait);
     #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     let note = || {
