@@ -3187,6 +3187,33 @@ fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()>
 }
 
 #[test]
+fn a_script_deleted_before_the_first_pull_stays_away_when_its_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = Day::begin(&fixture, 1)?;
+    let mut nodes = day.studio.borrow().nodes.clone();
+    nodes.retain(|_, node| node.parent.is_none());
+    let tool = Node {
+        name: "Tool".into(),
+        class: "ModuleScript".into(),
+        parent: Some("root".into()),
+        source: Some("return 'tool'\n".into()),
+        value: None,
+        attributes: BTreeMap::new(),
+    };
+    day.studio.borrow_mut().nodes = nodes.clone();
+    day.studio.borrow_mut().nodes.insert("tool".into(), tool);
+    day.save()?;
+    day.studio.borrow_mut().nodes = nodes;
+    day.run("pl")?;
+    day.reopen()?;
+    assert!(day.studio.borrow().nodes.contains_key("tool"));
+    day.run("lon")?;
+    assert!(day.scripts()?.is_empty());
+    assert!(!day.studio.borrow().nodes.contains_key("tool"));
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
