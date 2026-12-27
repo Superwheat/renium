@@ -1295,6 +1295,7 @@ impl ExportProjectStage {
             held,
             back,
             merged,
+            unlike,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1544,6 +1545,7 @@ impl ExportProjectStage {
             settled: staged,
             both,
             back,
+            unlike,
             written,
         })
     }
@@ -1650,7 +1652,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some((pulled, held, merged_apart)) = self.merge_edits(
+            if let Some((pulled, held, merged_apart, unlike)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1661,7 +1663,7 @@ impl ExportProjectStage {
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
-                found.back = pulled.back;
+                (found.back, found.unlike) = (pulled.back, unlike);
                 let stores = staged.keys().filter(|path| is_store_path(path));
                 found.merged = stores
                     .filter(|path| scope.contains(path))
@@ -1859,7 +1861,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<(PulledEdits, StudioOverrides, StoresApart)>> {
+    ) -> Result<Option<Merged>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1966,7 +1968,15 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some((pulled, held, apart)))
+        let mut theirs = BTreeMap::new();
+        if !pulled.conflicts.is_empty() {
+            let stores = unlike.iter().filter(|path| is_store_path(path));
+            theirs.extend(stores.filter_map(|path| match studio.entries.get(path)? {
+                SnapshotEntry::File(bytes) => Some((path.clone(), bytes.clone())),
+                _ => None,
+            }));
+        }
+        Ok(Some((pulled, held, apart, theirs)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -2203,7 +2213,18 @@ struct Unsynced {
     back: Vec<String>,
     /// The stores of the services that were merged.
     merged: Vec<PathBuf>,
+    /// Beside a conflict, Studio's side of the stores that differ from it.
+    unlike: BTreeMap<PathBuf, FileBytes>,
 }
+
+/// What `merge_edits` answers, with Studio's side of the stores that differ from
+/// it beside a conflict.
+type Merged = (
+    PulledEdits,
+    StudioOverrides,
+    StoresApart,
+    BTreeMap<PathBuf, FileBytes>,
+);
 
 /// The files `edited` with all else of the services they belong to, without
 /// those of a service whose store is to be `left`.
@@ -2585,12 +2606,20 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) both: SettledFiles,
     /// The instances that `with_what_may_have_moved` put back.
     pub(crate) back: Vec<String>,
+    /// Beside a conflict in merged services, what Studio has of the stores that
+    /// the files hold otherwise.
+    pub(crate) unlike: BTreeMap<PathBuf, FileBytes>,
     /// What the publish wrote at the `changed_roots`, which somebody may have
     /// edited since.
     pub(crate) written: ProjectSnapshot,
 }
 
 impl PublishedProjectChanges {
+    /// Whether the files have all that Studio changed in what the pull read.
+    pub(crate) fn took_all(&self) -> bool {
+        self.conflicts.is_empty() && self.unheld.is_empty()
+    }
+
     /// Whether the files and what the pull kept back of them tell all that
     /// Studio holds.
     pub(crate) fn tells_all_of_studio(&self) -> bool {

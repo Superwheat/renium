@@ -1231,13 +1231,14 @@ pub(crate) fn stores_before(
 
 /// Takes what a pull changed in the last sync, which was `last`, for what the
 /// place file holds. What Studio no longer had in the stores that were `before`
-/// may be in a service that the pull did not read.
+/// may be in a service that the pull did not read, or where it did not take it:
+/// one that read `all` tells which.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
     last: &SyncedFiles,
     pulled: &crate::snapshot::export::PublishedProjectChanges,
-    before: Vec<(PathBuf, FileBytes)>,
+    (all, before): (bool, Vec<(PathBuf, FileBytes)>),
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let now = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
@@ -1248,13 +1249,27 @@ pub(crate) fn learn_pulled(
             gone.extend(gone_between([was, now])?);
         }
     }
-    if !gone.is_empty()
+    if (all || !gone.is_empty())
         && let Some(state) = state_of(context, &identity)?
-        && let Some(open) = &state.known
+        && let Some(known) = &state.known
     {
-        let mut open = open.clone();
+        let mut open = known.clone();
         open.elsewhere.extend(gone);
-        state.write(&open)?;
+        let mut conflicts = pulled.conflicts.iter().filter(|path| is_store_path(path));
+        if all
+            && !open.elsewhere.is_empty()
+            && pulled.unheld.is_empty()
+            && conflicts.all(|store| pulled.unlike.contains_key(store))
+        {
+            let mut there = HashSet::new();
+            for store in pulled.unlike.values() {
+                there.extend(ids_in(SettingsBytecode::decode_structure(store)?));
+            }
+            open.elsewhere.retain(|id| there.contains(id));
+        }
+        if open != *known {
+            state.write(&open)?;
+        }
     }
     let kept = [&pulled.preserved, &pulled.gone, &pulled.conflicts];
     let compared = match kept.iter().all(|kept| kept.is_empty()) {
