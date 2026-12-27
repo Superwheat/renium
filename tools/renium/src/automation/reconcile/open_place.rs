@@ -11,6 +11,7 @@ use super::lost_stores::gone_with_stores;
 use super::*;
 use crate::bytecode::references::PlacedStores;
 use crate::project::storage;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     for_each_reference, strict_reference_path, visit_reference_objects_mut,
 };
@@ -303,6 +304,41 @@ impl PlaceState {
         self.write(&open)
     }
 
+    /// Whether the files moved an instance since the save, that `held` then
+    /// had in its store at `path`, to another store. The store of `digest` that
+    /// `files` synced since lacks it, but the place file has it there still,
+    /// with what Studio had done to it by then.
+    fn has_moved(
+        held: &SyncedFiles,
+        (files, path, digest): (&SyncedFiles, &Path, &str),
+    ) -> Result<bool> {
+        let others = (files.hashes.iter())
+            .filter(|(other, _)| is_store_path(other) && *other != path)
+            .filter(|(other, digest)| held.hashes.get(*other) != Some(*digest))
+            .map(|(other, _)| other)
+            .collect::<Vec<_>>();
+        if others.is_empty() {
+            return Ok(false);
+        }
+        let stores = held.kept(path).zip(files.kept_as(path, digest));
+        let Some((was, now)) = stores.filter(|(was, now)| !same_structure_frame(was, now)) else {
+            return Ok(false);
+        };
+        let (_, was) = SettingsBytecode::held_rows(&was)?;
+        let (_, now) = SettingsBytecode::held_rows(&now)?;
+        let gone = was.keys().filter(|id| !now.contains_key(*id));
+        let gone = gone.collect::<Vec<_>>();
+        for other in others.into_iter().filter(|_| !gone.is_empty()) {
+            if let Some(store) = files.kept(other) {
+                let (_, there) = SettingsBytecode::held_rows(&store)?;
+                if gone.iter().any(|id| there.contains_key(*id)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Takes `changed`, what `files` last synced from Studio, for what the
     /// place file holds there, or `assumed` to. Where a sync has compared both
     /// sides since the last save the file has none of it. `compared` are the
@@ -322,6 +358,15 @@ impl PlaceState {
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
+            let mut moved = Vec::new();
+            for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
+                if let Some(digest) = digest
+                    && Self::has_moved(&held, (files, path, digest))?
+                {
+                    moved.push(path.clone());
+                }
+            }
+            changed.retain(|path, _| !moved.contains(path));
         }
         open.scopes.extend(compared);
         if !changed.is_empty() {
