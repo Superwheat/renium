@@ -384,18 +384,13 @@ inline void Press(const std::string& id) {
     Later(actions.front(), "trigger");
 }
 
-// The button that closes the toolbar of the device emulator, while that is shown.
-inline void* DeviceToolbarClose() {
-    const auto any = RENIUM_QT("Core", "?staticMetaObject@QObject@@2UQMetaObject@@B", "_ZN7QObject16staticMetaObjectE");
-    for (const auto window : MainWindows()) {
-        for (const auto list : Below(window, "DeviceList", any)) {
-            if (!Holds(list, "visible")) continue;
-            const auto toolbar = Qt<void*(const void*)>(
-                RENIUM_QT("Core", "?parent@QObject@@QEBAPEAV1@XZ", "_ZNK7QObject6parentEv"), list);
-            const auto buttons = Below(toolbar, "CloseButton", any);
-            if (!buttons.empty()) return buttons.front();
-        }
-    }
+// The switch of the device emulator's toolbar, while that is shown. Pressed
+// without it, the switch starts a device.
+inline void* DeviceToolbar() {
+    for (const auto window : MainWindows())
+        for (const auto action : Below(window, "deviceEmulatorToggleAction",
+                RENIUM_QT("Widgets", "?staticMetaObject@QAction@@2UQMetaObject@@B", "_ZN7QAction16staticMetaObjectE")))
+            if (Holds(action, "checked")) return action;
     return nullptr;
 }
 
@@ -406,9 +401,9 @@ inline std::string ReniumStudioPlugins(const std::string& request) {
     const auto with = end == std::string::npos ? "" : request.substr(end + 1);
     if (what == "list") return List();
     if (what == "device-toolbar") {
-        const auto button = DeviceToolbarClose();
-        if (button && with == "close") Later(button, "click");
-        return button ? "true" : "false";
+        const auto shown = DeviceToolbar();
+        if (shown && with == "close") Later(shown, "trigger");
+        return shown ? "true" : "false";
     }
     if (what == "press") Press(with);
     else if (what == "files") UseOwnFileDialog(with == "own");

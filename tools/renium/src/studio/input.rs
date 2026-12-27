@@ -406,7 +406,7 @@ pub(crate) fn has_studio_window(pid: u32) -> bool {
     crate::studio::headless::of(pid).is_none()
 }
 
-/// Closes the toolbar that the device emulator shows beside the view, where it
+/// Closes the toolbar that the device emulator shows above the view, where it
 /// is open.
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
