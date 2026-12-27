@@ -102,6 +102,8 @@ Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults 
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
 - In Play a picture of the world also says when the light was still changing or the camera stood inside a part: such a picture proves nothing about light or place, so take it again.
+- Of the world it also names large things that look solid and let players through, and particles that fly through a wall or a roof. In Play it compares with the server: "CanCollide is on on the server and off on the client" is a script on the client.
+- Of a recorded camera it says when the view stays turned after a shake: add the shake to where the camera belongs, not to where it was the frame before.
 - `re` names the faults of the screen that was filmed.
 - `looked` says what a look at a large map has not reached yet. The same call goes on there.
 - No `looksWrong` means none of these faults. Whether it looks good you must see yourself.
@@ -119,6 +121,8 @@ rbx rf src/ReplicatedStorage/Sounds.luau 9120386436 step.ogg     # the sounds a 
 - `sounds` lists what played in the clip, when, how often, how loud at the player's ear and from how far. `soundsWrong` names what did not load, played twice, was cut off or crackles.
 - `heard` is measured from the sound itself: loudness in LUFS, `hits` (the seconds at which something sets in, to compare with the frames) and `silent`, the stretches without a sound. Only it has what `SoundService:PlayLocalSound` and `PlayOnRemove` play.
 - Recordings on a Mac have no sound track and no `heard`. Elsewhere it is recorded wherever the focus goes and while Renium mutes Studio too; with `rbx audio off` the speakers play it meanwhile. Read `audio` and `audioError` before you hand over a clip that needs sound. `--no-audio` leaves it out.
+- You need no recording to hear of a fault. A client listens to its own sounds for the whole test, and the next command that touches the test tells it once, as `[sound]`: what plays twice at once, is cut off, reaches no listener, is hardly heard because something else is ten times louder all the while, or is heard far off through a wall because nobody set its `RollOffMaxDistance`.
+- `rf` and the upload of a sound name files that begin or end in the middle of their wave: these click each time they play.
 - `rf` names sounds far louder or quieter than the rest with the `Volume` that evens them, sounds without the SoundGroup they are kept in, and in `notPublic` those that play only in their owner's games.
 
 ## Phones, tablets and screen sizes: `rbx dev`
