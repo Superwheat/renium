@@ -588,6 +588,9 @@ pub(crate) struct EditorChangeSet {
     pub(crate) property_changes: Vec<EditorPropertyChange>,
     pub(crate) bulk_property_patches: Vec<EditorBulkPropertyPatch>,
     pub(crate) history_entries: Vec<EditorHistoryEntry>,
+    /// What Studio holds of the scripts that the push changes, by service and
+    /// source key; none of one it lacks.
+    pub(crate) live_sources: HashMap<(String, String), Option<String>>,
     /// The project's script files by where the staged copy has them.
     pub(crate) staged_scripts: HashMap<String, PathBuf>,
     pub(crate) settings_writes: Vec<EditorSettingsWrite>,

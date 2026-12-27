@@ -1183,8 +1183,6 @@ pub(super) mod transaction_recovery_tests {
             }
             let mut answers = vec![
                 ("getLiveSourceBatch", holds("return 1\n")),
-                ("getEditorMutationPackages", answer(json!({"packages": []}))),
-                ("getLiveSourceBatch", holds("return 1\n")),
                 ("beginEditorTransaction", began),
             ];
             if !with_begin {
@@ -1208,12 +1206,12 @@ pub(super) mod transaction_recovery_tests {
             let summary = push_editor_changes_with_warm_bridge(args, &bridge);
             crate::editor::native_roots::RECORDED_WRITES.set(None);
             let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
-            let first = &asked[3]["first"];
+            let first = &asked[1]["first"];
             assert_eq!(first["method"], "applyEditorChanges");
             let sent = if with_begin {
                 &first["params"]
             } else {
-                &asked[4]
+                &asked[2]
             };
             assert_eq!(sent["commit"], true);
             assert_eq!(sent["releaseTracking"]["releaseTrackingGuardId"], "push");
@@ -6213,10 +6211,10 @@ fn push_with_reader_platform(
         look_up_reordered(&changes, &args, bridge)?;
     }
     let phase_started = Instant::now();
-    let unchanged_sources = if prepared_binary_import.is_none() {
+    let (unchanged_sources, has_scripts) = if prepared_binary_import.is_none() {
         drop_unchanged_source_changes(bridge, &mut changes, &args)?
     } else {
-        0
+        (0, false)
     };
     log_timing("native editor unchanged source filter", phase_started);
     let select = |changes: &EditorChangeSet, missing: Option<&_>| match prepared_binary_import {
@@ -6259,6 +6257,13 @@ fn push_with_reader_platform(
         let mut targets = import.holders();
         targets.extend(editor_mutation_package_targets(&changes, None, makes));
         targets
+    } else if has_scripts
+        && changes.instance_changes.is_empty()
+        && changes.property_changes.is_empty()
+        && changes.bulk_property_patches.is_empty()
+    {
+        // Studio has them, and tells their packages as the push begins.
+        Vec::new()
     } else {
         editor_mutation_package_targets(&changes, None, |_, _| false)
     };
@@ -7800,6 +7805,9 @@ pub(crate) fn live_source_texts(
     bridge: &BridgeServer,
     scripts: Vec<(String, EditorInstancePath)>,
 ) -> Result<Vec<Option<String>>> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
     #[cfg(test)]
     if let Some(texts) = LIVE_TEXTS.with(|slot| slot.borrow().as_ref().map(|read| read(&scripts))) {
         return Ok(texts);
@@ -7903,12 +7911,13 @@ fn fetch_live_source_batch(
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
 // Where the push takes an instance away or puts one, what Studio holds now is
-// another script's text. Returns how many it dropped.
+// another script's text. Returns how many it dropped, and whether Studio has
+// every script of the push.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
     args: &PushEditorChangesArgs,
-) -> Result<usize> {
+) -> Result<(usize, bool)> {
     let own = changes.source_changes.len();
     if args.replaced.is_some() {
         let removed = removed_scripts(changes);
@@ -7921,9 +7930,15 @@ fn drop_unchanged_source_changes(
         .filter_map(|(index, change)| (!change.deleted && change.source.is_some()).then_some(index))
         .collect::<Vec<_>>();
     if indexes.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
-    let sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let mut sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let live = |index: &usize| {
+        let live = sources.get(index)?.as_ref().ok()?;
+        let class = &changes.source_changes[*index].class_name;
+        (live.class_name.as_ref() == Some(class)).then_some(live)
+    };
+    let has_all = (0..own).all(|index| live(&index).is_some());
     let placed = placed_by(changes);
     let unchanged = indexes
         .iter()
@@ -7934,25 +7949,28 @@ fn drop_unchanged_source_changes(
             let mut ends = (1..=names.len().min(ordinals.len())).rev();
             *index < own
                 && !ends.any(|end| placed.contains(&(&names[..end], &ordinals[..end])))
-                && matches!(
-                    sources.get(index),
-                    Some(Ok(live))
-                        if live.class_name.as_deref() == Some(change.class_name.as_str())
-                            && studio_holds_source(
-                                change.source.as_deref().unwrap_or_default(),
-                                &live.source
-                            )
-                )
+                && live(index).is_some_and(|live| {
+                    let source = change.source.as_deref().unwrap_or_default();
+                    studio_holds_source(source, &live.source)
+                })
         })
         .collect::<HashSet<_>>();
     if let Some(replaced) = &args.replaced {
         let edited = indexes.iter().filter(|index| !unchanged.contains(index));
         let held = held_by_studio(changes, edited, &sources, args)?;
         replaced.lock_recover().extend(held);
-        changes.source_changes.truncate(own);
     }
+    for index in indexes.iter().filter(|index| !unchanged.contains(index)) {
+        let change = &changes.source_changes[*index];
+        let key = (change.service.clone(), editor_source_key(change));
+        let live = sources.remove(index).and_then(|live| live.ok());
+        changes
+            .live_sources
+            .insert(key, live.map(|live| live.source));
+    }
+    changes.source_changes.truncate(own);
     if unchanged.is_empty() {
-        return Ok(0);
+        return Ok((0, has_all));
     }
     if global_log_enabled(5) {
         for index in &unchanged {
@@ -7989,7 +8007,7 @@ fn drop_unchanged_source_changes(
         index += 1;
         keep
     });
-    Ok(unchanged.len())
+    Ok((unchanged.len(), has_all))
 }
 
 /// Where the push makes an instance, and from where to where it moves one.
