@@ -130,7 +130,9 @@ static Loader& known(void* self)
     return *loaders.emplace_back(std::make_unique<Loader>(Loader{self, isHeld()}));
 }
 
-static bool mayRun(std::string_view file, bool runs)
+// The late load brings what is missing and nothing else: a plugin of the user
+// would run twice.
+static bool mayRun(std::string_view file, bool studiosOwn, bool runs)
 {
     const std::lock_guard lock(mutex);
     const Turn* turn = runs ? Turn::here() : nullptr;
@@ -139,8 +141,8 @@ static bool mayRun(std::string_view file, bool runs)
     const auto name = nameOf(file);
     auto& loader = turn->loader;
     if (turn->late)
-        return std::find(loader.coming.begin(), loader.coming.end(), name) != loader.coming.end();
-    if (loader.came || !isForPeople(name))
+        return studiosOwn && std::find(loader.coming.begin(), loader.coming.end(), name) != loader.coming.end();
+    if (loader.came || !studiosOwn || !isForPeople(name))
         return true;
     loader.missing.emplace_back(name);
     return false;
