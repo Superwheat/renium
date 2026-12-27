@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.8 - 2026-12-27
+## 0.7.8 - 2026-12-28
 
 This release cuts token use and test times, runs commands for different Studios in parallel, scales sync and builds to 2.4 million instances and 182 MB of Terrain, and fixes dozens of rare edge cases in Live Sync, partial pushes, same-named instances, and multi-Studio workflows.
 
