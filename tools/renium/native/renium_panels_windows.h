@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Windows.h>
-#include <TlHelp32.h>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -149,17 +148,6 @@ static bool install()
     return installed = true;
 }
 
-static bool hasTools()
-{
-    PROCESSENTRY32W process{sizeof(process)};
-    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    bool has = false;
-    for (BOOL more = Process32FirstW(all, &process); more && !has; more = Process32NextW(all, &process))
-        has = !_wcsicmp(process.szExeFile, L"StudioMCP.exe");
-    CloseHandle(all);
-    return has;
-}
-
 struct Look
 {
     POINT pointer;
@@ -191,20 +179,21 @@ static bool isOnThisStack(const void* place)
     return low <= at && at < high;
 }
 
-static std::string eventName(const std::string& pid)
+static bool isTold(const std::string& event)
 {
-    return "Local\\renium-panels-held-" + pid;
+    const HANDLE told = OpenEventA(SYNCHRONIZE, FALSE, event.c_str());
+    return told && CloseHandle(told);
 }
+
+static std::string heldName(const std::string& pid) { return "Local\\renium-panels-held-" + pid; }
 
 // Renium has this event while it starts a test in a Studio, and every window
 // of such a test has its own for those that it opens.
-static bool isHeld(const std::string& pid)
-{
-    const HANDLE event = OpenEventA(SYNCHRONIZE, FALSE, eventName(pid).c_str());
-    return event && CloseHandle(event);
-}
+static bool isHeld() { return isTold(heldName(std::to_string(GetCurrentProcessId()))); }
 
-static bool isHeld() { return isHeld(std::to_string(GetCurrentProcessId())); }
+// Renium looks for the program that brings an agent Studio's own tools as long
+// as a test lacks panels.
+static bool hasTools() { return isTold("Local\\renium-studio-tools"); }
 
 static void watch()
 {
@@ -212,12 +201,12 @@ static void watch()
     if (watching.exchange(true))
         return;
     std::thread([] {
-        constexpr int kLook = 16;
+        const HANDLE missing = CreateEventA(nullptr, TRUE, FALSE, "Local\\renium-panels-missing");
         std::optional<Look> last;
-        int looks = 0;
         do
             Sleep(250);
-        while (!complete(isUsed(last) || (++looks % kLook == 0 && lacksTools() && hasTools()), Name{}));
+        while (!complete(isUsed(last) || (lacksTools() && hasTools()), Name{}));
+        CloseHandle(missing);
         watching = false;
         if (!complete(false, Name{}))
             watch();
@@ -226,8 +215,8 @@ static void watch()
 
 static void start(const std::string& task, const std::string& parent)
 {
-    if (install() && (task == "StartServer" || task == "StartClient") && isHeld(parent))
-        CreateEventA(nullptr, TRUE, FALSE, eventName(std::to_string(GetCurrentProcessId())).c_str());
+    if (install() && (task == "StartServer" || task == "StartClient") && isTold(heldName(parent)))
+        CreateEventA(nullptr, TRUE, FALSE, heldName(std::to_string(GetCurrentProcessId())).c_str());
 }
 #endif
 }
