@@ -323,28 +323,33 @@ impl Known {
     }
 
     /// The stores of `held`, a copy of Studio that a push or a pull left with
-    /// the files' values of these, as Studio holds them; `None` where a value
-    /// of it is not known.
+    /// the files' values of these, as Studio holds them, and whether each of
+    /// these is in one: other files may give it. `None` where a value of it is
+    /// not known.
     fn as_studio_holds(
         &self,
         held: &ProjectSnapshot,
         services: &[String],
-    ) -> Result<Option<HeldEntries>> {
+    ) -> Result<Option<(HeldEntries, bool)>> {
         let mut studio = HeldEntries::new();
-        if (self.rows.iter()).any(|row| row.is_of(services) && row.studio.is_none()) {
+        let rows = self.rows.iter().filter(|row| row.is_of(services));
+        if rows.clone().any(|row| row.studio.is_none()) {
             return Ok(None);
         }
+        let stored = std::cell::Cell::new(0);
         for (path, entry) in &held.entries {
             let (Some(target), SnapshotEntry::File(store)) = (self.known_target(path), entry)
             else {
                 continue;
             };
             let left = self.without(&target, store, |row| {
-                row.studio.clone().filter(|_| row.is_of(services))
+                let held = row.studio.clone().filter(|_| row.is_of(services))?;
+                stored.set(stored.get() + 1);
+                Some(held)
             })?;
             studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::File(store)))));
         }
-        Ok(Some(studio))
+        Ok(Some((studio, stored.get() == rows.count())))
     }
 
     /// The store of `service` that a sync left, as Studio took it.
@@ -422,7 +427,7 @@ pub(super) fn before_push(
         join_pending_targeted_baseline(bridge, runtime);
         let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
         if let Some(mut held) = held
-            && let Some(studio) = known.as_studio_holds(&held.project, services)?
+            && let Some((studio, true)) = known.as_studio_holds(&held.project, services)?
             && !studio.keys().any(|path| held.left.changed.contains(path))
         {
             held.give_studios(studio);
@@ -449,7 +454,7 @@ pub(super) fn as_captured(
         return Ok(HeldEntries::new());
     }
     let studio = known.as_studio_holds(held, &sync_services())?;
-    Ok(studio.unwrap_or_default())
+    Ok(studio.map_or_else(HeldEntries::new, |(studio, _)| studio))
 }
 
 /// Names what differs still after a push of `services`, and forgets the rest
