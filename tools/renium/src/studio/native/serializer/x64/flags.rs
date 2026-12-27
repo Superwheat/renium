@@ -6,7 +6,6 @@ use super::image::PeImage;
 use anyhow::Result;
 
 pub(crate) fn storage(image: &PeImage<'_>, name: &str) -> Result<usize> {
-    const ROW: usize = 4;
     let texts = image.text(name);
     let is_name = |value: &Value| {
         value
@@ -25,12 +24,6 @@ pub(crate) fn storage(image: &PeImage<'_>, name: &str) -> Result<usize> {
         .flat_map(|call| call.arguments.iter().filter_map(Value::constant))
         .map(|at| at as usize)
         .filter(|at| image.is_writable(*at));
-    // The next writable address in the name's row.
-    let listed = image.pointers(&texts).into_iter().filter_map(|(_, slot)| {
-        (1..ROW)
-            .filter_map(|next| image.pointer(slot + next * 8))
-            .find(|at| image.is_writable(*at))
-    });
     // The flag itself holds its name behind its value, from the start or once
     // its initializer ran.
     let named = |flag: &usize| {
@@ -45,8 +38,26 @@ pub(crate) fn storage(image: &PeImage<'_>, name: &str) -> Result<usize> {
     };
     only(
         &format!("value of the flag {name}"),
-        called.chain(listed).filter(named),
+        called.chain(rows(image, &texts)).filter(named),
     )
+}
+
+/// The value of a flag that is registered in a table, whatever its type.
+pub(crate) fn listed(image: &PeImage<'_>, name: &str) -> Result<usize> {
+    only(
+        &format!("row of the flag {name}"),
+        rows(image, &image.text(name)),
+    )
+}
+
+/// The next writable address in each row that begins with one of these names.
+fn rows(image: &PeImage<'_>, names: &[usize]) -> impl Iterator<Item = usize> {
+    const ROW: usize = 4;
+    image.pointers(names).into_iter().filter_map(|(_, slot)| {
+        (1..ROW)
+            .filter_map(|next| image.pointer(slot + next * 8))
+            .find(|at| image.is_writable(*at))
+    })
 }
 
 #[cfg(test)]

@@ -644,6 +644,8 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_layout_policy.h".to_string(),
         "native/renium_layout_windows.h".to_string(),
         "native/renium_memory_areas_windows.h".to_string(),
+        "native/renium_panels.h".to_string(),
+        "native/renium_panels_windows.h".to_string(),
         "native/renium_players.h".to_string(),
         "native/renium_players_windows.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
@@ -1139,6 +1141,7 @@ fn main() {
                     Path::new("native/tests/property_exception_windows.cpp"),
                 ),
                 ("layout", Path::new("native/tests/layout_windows.cpp")),
+                ("panels", Path::new("native/tests/panels.cpp")),
             ]);
         }
         if target_os == "macos" {
