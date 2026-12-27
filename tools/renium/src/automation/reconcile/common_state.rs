@@ -3341,11 +3341,43 @@ fn settled_beside(
 /// the other two, the last sync's and Studio's: without what the files alone
 /// have, and with the last sync's of what both changed.
 fn without_own_changes(stores: [&Vec<u8>; 3]) -> Result<Arc<Store>> {
-    let [base, studio, files] = stores.map(|store| Store::of(store.clone()));
-    let with_own = with_change(&base, [&studio, &files], (None, &AHashSet::new()))?;
+    let [mut base, studio, files] = stores.map(|store| Store::of(store.clone()));
+    let with_own = |base: &Arc<Store>| {
+        let with_own = with_change(base, [&studio, &files], (None, &AHashSet::new()))?;
+        // Those that both sides have elsewhere fell with what the files alone
+        // removed there.
+        let mut fell = gone_between(files.rows()?, with_own.rows()?);
+        let had = base.rows()?;
+        fell.retain(|id| had.get(id).is_some());
+        anyhow::Ok((with_own, fell))
+    };
+    let (mut own_beside, mut fell) = with_own(&base)?;
+    if !fell.is_empty() {
+        base = placed_as_in(&files, &base, &fell)?;
+        (own_beside, fell) = with_own(&base)?;
+    }
     // Those below an instance that is new on both sides found no parent there.
     let mut own = gone_between(files.rows()?, studio.rows()?);
     let had = base.rows()?;
     own.retain(|id| had.get(id).is_none());
-    with_change(&base, [&with_own, &files], (None, &own))
+    own.extend(fell);
+    with_change(&base, [&own_beside, &files], (None, &own))
+}
+
+/// The store `base` with the instances `ids` below what holds them in `files`,
+/// where it has that.
+fn placed_as_in(files: &Store, base: &Arc<Store>, ids: &AHashSet<String>) -> Result<Arc<Store>> {
+    let now = files.rows()?;
+    base.changed(&[], |both| {
+        for row in both.at_ids(ids) {
+            let instances = &both.document.instances;
+            let parent = now.parent(&instances[row].settings_id);
+            let parent = parent.and_then(|parent| both.at.get(parent)).copied();
+            let mut above = std::iter::successors(parent, |above| instances[*above].parent_index);
+            if parent.is_some() && above.all(|above| above != row) {
+                both.document_mut().instances[row].parent_index = parent;
+            }
+        }
+        Ok(())
+    })
 }

@@ -2604,6 +2604,48 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
 }
 
 #[test]
+fn a_second_pull_keeps_a_rename_below_what_studio_took_out_of_a_moved_script() -> Result<()> {
+    for group in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("moved", "Moved", "ModuleScript", "root"),
+                ("kept", "Kept", "ModuleScript", "moved"),
+                ("named", "Named", "ModuleScript", "kept"),
+                ("both", "Both", "ModuleScript", "root"),
+            ],
+        )?;
+        let [here, there] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][1]));
+        let named = here.join("Moved/Kept/Named.luau");
+        fs::rename(&named, named.with_file_name("Renamed.luau"))?;
+        fs::create_dir_all(&there)?;
+        fs::rename(here.join("Moved"), there.join("Moved"))?;
+        fs::write(here.join("Both.luau"), "return 1\n")?;
+        let mut studio = day.studio.borrow_mut();
+        let into = if group { "group" } else { "root" };
+        if group {
+            let mut folder = studio.nodes["kept"].clone();
+            folder.name = "Group".into();
+            folder.class = "Folder".into();
+            folder.parent = Some("root".into());
+            folder.source = None;
+            studio.nodes.insert("group".into(), folder);
+        }
+        studio.nodes.get_mut("kept").unwrap().parent = Some(into.into());
+        studio.nodes.get_mut("both").unwrap().source = Some("return 2\n".into());
+        drop(studio);
+        let renamed = here.join(if group { "Group/Kept" } else { "Kept" });
+        for _ in 0..2 {
+            let answer = day.run("pl")?;
+            assert!(renamed.join("Renamed.luau").is_file(), "{into}: {answer}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
