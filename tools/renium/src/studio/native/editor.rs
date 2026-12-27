@@ -5276,20 +5276,19 @@ fn send_editor_binary_import(
             ending.insert(0, begin);
         } else {
             send(vec![begin])?;
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(bridge.channel_count().clamp(1, chunks.len()))
+                .build()
+                .context("Failed to initialize native import transfer workers")?
+                .install(|| {
+                    chunks.par_iter().try_for_each(|chunk| -> Result<()> {
+                        let _request = request.enter();
+                        let _lease = bridge.inherit_request_lease(request_lease.clone())?;
+                        let (method, params) = append(chunk);
+                        bridge.call(method, params).map(|_| ())
+                    })
+                })?;
         }
-        let transfer_threads = bridge.channel_count().min(chunks.len()).max(1);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(transfer_threads)
-            .build()
-            .context("Failed to initialize native import transfer workers")?
-            .install(|| {
-                chunks.par_iter().try_for_each(|chunk| -> Result<()> {
-                    let _request = request.enter();
-                    let _lease = bridge.inherit_request_lease(request_lease.clone())?;
-                    let (method, params) = append(chunk);
-                    bridge.call(method, params).map(|_| ())
-                })
-            })?;
         log_timing("native editor import transfer", started);
         let started = Instant::now();
         let steps = ending.len();

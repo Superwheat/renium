@@ -472,7 +472,7 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
-    fn small_changes_after_each_other_go_to_studio_in_one_request() {
+    fn small_changes_beside_a_large_one_go_to_studio_in_one_request() {
         let modes = [
             "deleteInstances",
             "upsertInstances",
@@ -480,7 +480,7 @@ pub(super) mod transaction_recovery_tests {
             "reconcileService",
             "upsertInstances",
         ];
-        let changes = EditorChangeSet {
+        let mut changes = EditorChangeSet {
             instance_changes: Vec::from(modes.map(|mode| EditorInstanceChange {
                 mode: mode.into(),
                 service: "Workspace".into(),
@@ -494,13 +494,15 @@ pub(super) mod transaction_recovery_tests {
             "applyEditorChanges",
             json!({"ok": true, "result": {"ok": true}}),
         );
-        let (bridge, peer) = scripted_bridge(vec![answer; 3]);
+        let large = vec![EditorInstanceDescriptor::default(); INSTANCE_BATCH_SIZE + 1];
+        changes.instance_changes[4].instances = large;
+        let (bridge, peer) = scripted_bridge(vec![answer; 4]);
         send_editor_change_batches(&bridge, &changes, None, None).unwrap();
         let sent = peer.join().unwrap();
         let sent = sent
             .iter()
             .map(|asked| asked["instanceChanges"].as_array().unwrap().len());
-        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1]);
+        assert_eq!(sent.collect::<Vec<_>>(), [3, 1, 1, 1]);
     }
 
     #[test]
@@ -2744,7 +2746,7 @@ impl<'a> EditorTransaction<'a> {
         }
 
         // Other native writes note the recording themselves.
-        if terrain_rows(changes).next().is_some() {
+        if let Some(change) = terrain_rows(changes).next() {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
             #[cfg(not(test))]
@@ -2752,7 +2754,7 @@ impl<'a> EditorTransaction<'a> {
             if !mocked {
                 let token = match result.get("historyRecording").and_then(Value::as_str) {
                     Some(token) => Some(token),
-                    None if terrain_write && native_properties_available => {
+                    None if native_properties_available => {
                         anyhow::bail!(
                             "Terrain sync needs the Studio history hook; reload the plugin or check native compatibility"
                         );
@@ -2768,10 +2770,7 @@ impl<'a> EditorTransaction<'a> {
                     #[cfg(not(target_os = "macos"))]
                     let mut registered_terrain = false;
                     #[cfg(not(target_os = "macos"))]
-                    if terrain_write
-                        && native_properties_available
-                        && let Some(change) = terrain_rows(changes).next()
-                    {
+                    if native_properties_available {
                         let (mut batch, mut terrain) = match prewarmed_terrain.take() {
                             Some(Ok(prepared)) => prepared,
                             Some(Err(error)) => return Err(error),
@@ -2808,11 +2807,9 @@ impl<'a> EditorTransaction<'a> {
                             pid,
                             &title,
                             token,
-                            terrain_write && native_properties_available,
+                            native_properties_available,
                         )?;
-                        if native_properties_available
-                            && let Some(change) = terrain_rows(changes).next()
-                        {
+                        if native_properties_available {
                             let mut terrain = crate::studio::native::serializer::prepare_terrain(
                                 pid,
                                 &title,
@@ -8088,6 +8085,10 @@ fn fetch_live_editor_sources(
     }
     if batch_start < indexes.len() {
         batches.push(&indexes[batch_start..]);
+    }
+    if let [batch] = batches[..] {
+        // What waits for this thread's next question goes with it.
+        return fetch_live_source_batch(bridge, changes, batch, transaction_id);
     }
     let request_lease = bridge.active_request_lease();
     let request = crate::studio::bridge::RequestBinding::of_this_thread();
