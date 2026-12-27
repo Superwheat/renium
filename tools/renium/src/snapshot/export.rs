@@ -20,9 +20,10 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
-    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders, sync_services,
+    KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
+    SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
+    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files, pulled_edits,
+    script_folders, sync_services,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -1095,8 +1096,10 @@ impl ExportProjectStage {
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let instance_changed =
-                        rewrite_moved_references(&mut instance.properties, &moved)
-                            | rewrite_moved_references(&mut instance.attributes, &moved);
+                        rewrite_moved_references(&mut instance.properties, &moved, |_, _| true)
+                            | rewrite_moved_references(&mut instance.attributes, &moved, |_, _| {
+                                true
+                            });
                     if instance_changed && instance.class_name == "PackageLink" {
                         bail!(
                             "A PackageLink refers to a moved instance and cannot be edited directly"
@@ -1632,6 +1635,7 @@ impl ExportProjectStage {
             merges = !moved.is_empty();
         }
         let known = kept.len();
+        let mut apart = StoresApart::new();
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
@@ -1642,7 +1646,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some((pulled, held)) = self.merge_edits(
+            if let Some((pulled, held, merged_apart)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1654,7 +1658,7 @@ impl ExportProjectStage {
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 found.back = pulled.back;
-                merged = scope;
+                (merged, apart) = (scope, merged_apart);
             }
         }
         let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
@@ -1697,7 +1701,70 @@ impl ExportProjectStage {
         found.gone.sort_unstable();
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
+        self.name_as_the_files(guard, project_root, (current, staged), (&mut found, apart))?;
         Ok(found)
+    }
+
+    /// Has the stores that the pull writes name what the files have elsewhere
+    /// than Studio, and keep there, by its place in the files. Both sides hold
+    /// them as Studio does.
+    fn name_as_the_files(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &mut BTreeMap<PathBuf, PublishEntryState>,
+        ),
+        (found, mut apart): (&mut Unsynced, StoresApart),
+    ) -> Result<()> {
+        let Some(files) = &guard.last_sync else {
+            return Ok(());
+        };
+        let is_written = |(path, state): &(&PathBuf, &PublishEntryState)| {
+            is_store_path(path) && !found.kept.contains(path) && current.get(*path) != Some(*state)
+        };
+        let written = staged.iter().filter(is_written);
+        let written = written.map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        if written.is_empty() {
+            return Ok(());
+        }
+        for path in files.hashes.keys().filter(|path| is_store_path(path)) {
+            let here = project_root.join(path);
+            let read = |file: &Path| anyhow::Ok(read_file_if_present(file)?.map(FileBytes::from));
+            let sides = if found.kept.contains(path) {
+                [read(&self.project_root.join(path))?, read(&here)?]
+            } else if guard.beside_moves && !self.publish_baseline.contains_key(path) {
+                let is = read(&here)?;
+                let same = is.as_ref().map(FileBytes::sha256) == files.digest(path);
+                [files.kept(path).filter(|_| !same), is]
+            } else {
+                continue;
+            };
+            if let [Some(was), Some(is)] = sides
+                && !same_structure_frame(&was, &is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(&store));
+                apart.push((here, [was?, is?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for path in written.into_iter().filter(|_| !places.is_empty()) {
+            let file = self.project_root.join(&path);
+            let was = fs::read(&file)?;
+            let Some(now) = places.named_in_store(&was)? else {
+                continue;
+            };
+            write_bytes_if_changed(&file, &now)?;
+            staged.insert(path.clone(), file_publish_state(&now));
+            if !found.both.contains_key(&path) {
+                let digest = files.keep(&path, &was, None)?;
+                found.both.insert(path.clone(), Some(digest));
+            }
+            let held = found.held.entry(path);
+            held.or_insert(Some(SnapshotEntry::file(was)));
+        }
+        Ok(())
     }
 
     /// The stores and scripts to keep with those `kept` where a script of these
@@ -1776,7 +1843,8 @@ impl ExportProjectStage {
     /// Merges the files under `scope` into what the stage holds of them: what
     /// Studio changed since the last sync beside what the files did. A script
     /// that Studio has in another form, as one of `forms` or since it moved in
-    /// the files, stays in the files' one.
+    /// the files, stays in the files' one. Also answers the stores that have
+    /// instances elsewhere than Studio's then.
     fn merge_edits(
         &self,
         guard: &PullGuard,
@@ -1784,7 +1852,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides, StoresApart)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1872,6 +1940,18 @@ impl ExportProjectStage {
                 (path.clone(), held)
             })
             .collect();
+        let mut apart = StoresApart::new();
+        for path in unlike.iter().filter(|path| is_store_path(path)) {
+            if let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = [&studio.entries, merged].map(|side| side.get(path))
+                && !same_structure_frame(was, is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(store));
+                apart.push((project_root.join(path), [was?, is?]));
+            }
+        }
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
             match merged.get(path) {
@@ -1879,7 +1959,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some((pulled, held)))
+        Ok(Some((pulled, held, apart)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -2490,6 +2570,8 @@ pub(crate) struct PullGuard {
     last_sync: Option<SyncedFiles>,
     leaves_missing_stores: bool,
     gone_with_stores: Arc<HashSet<PathBuf>>,
+    /// Whether the files have instances elsewhere than at the last sync.
+    beside_moves: bool,
     unkept: Option<PathBuf>,
 }
 
@@ -2555,6 +2637,7 @@ impl PullGuard {
             last_sync: None,
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
+            beside_moves: false,
             unkept: None,
         }
     }
@@ -2574,6 +2657,13 @@ impl PullGuard {
     pub(crate) fn writing_again(self, gone: HashSet<PathBuf>) -> Self {
         Self {
             gone_with_stores: Arc::new(gone),
+            ..self
+        }
+    }
+
+    pub(crate) fn beside_moves(self, beside_moves: bool) -> Self {
+        Self {
+            beside_moves,
             ..self
         }
     }
@@ -2748,6 +2838,7 @@ impl SyncedFiles {
             last_sync: Some(self.clone()),
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
+            beside_moves: false,
             unkept: Some(self.unkept_path()),
         }
     }

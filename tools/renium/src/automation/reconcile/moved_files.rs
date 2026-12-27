@@ -296,6 +296,17 @@ pub(crate) fn follow_moved_files(
     follow_moves(folders, synced, Some(bridge), reach)
 }
 
+/// `follow_moved_files` before a pull. Also answers whether the stores have an
+/// instance elsewhere than at the last sync.
+pub(crate) fn follow_before_pull(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    synced: &SyncedFiles,
+) -> Result<(Vec<Followed>, bool)> {
+    let folders = (Path::new(&context.root), Path::new(&context.source));
+    follow_all_moves(folders, synced, Some(bridge), Reach::Moves)
+}
+
 /// `follow_moved_files` before the files are compared with Studio as a whole.
 /// The stores gain an instance for each script file another tool added too and
 /// lose that of each it removed, or have a folder in its place where it holds
@@ -420,13 +431,26 @@ fn follow_moves(
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
 ) -> Result<Vec<Followed>> {
+    follow_all_moves(folders, synced, bridge, reach).map(|(followed, _)| followed)
+}
+
+fn follow_all_moves(
+    folders: (&Path, &Path),
+    synced: &SyncedFiles,
+    bridge: Option<&BridgeServer>,
+    reach: Reach<'_>,
+) -> Result<(Vec<Followed>, bool)> {
     let mut followed = Vec::new();
     let mut looks = 0;
     loop {
         looks += 1;
         match follow_as_found(folders, synced, bridge, reach, &mut followed) {
             Err(error) if looks < 20 && error.is::<FileIsBack>() => list_again(),
-            done => return done.map(|()| followed),
+            Err(error) => return Err(error),
+            Ok(apart) => {
+                let apart = apart || !followed.is_empty();
+                return Ok((followed, apart));
+            }
         }
     }
 }
@@ -437,7 +461,7 @@ fn follow_as_found(
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
     followed: &mut Vec<Followed>,
-) -> Result<()> {
+) -> Result<bool> {
     let new = |path: &PathBuf| {
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
@@ -490,14 +514,15 @@ fn follow_as_found(
             .collect();
     }
     drop(hashing);
+    let apart = !edited.is_empty();
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
     let gone_folders = folders.gone_since(synced, &files, reach != Reach::Moves);
     let numbered = reach != Reach::Moves && numbered_beside(root, &gone);
     let mut whole = matches!(reach, Reach::Whole | Reach::Replacing);
     let any = moved || numbered || !gone_folders.is_empty() || whole && (some_gone || some_new);
-    if synced.hashes.is_empty() || !any && edited.is_empty() {
-        return Ok(());
+    if synced.hashes.is_empty() || !any && !apart {
+        return Ok(apart);
     }
     list_again();
     let on_disk = files.clone();
@@ -509,7 +534,7 @@ fn follow_as_found(
     };
     if let Some(loaded) = &loaded {
         if !moved && !numbered && gone_folders.is_empty() {
-            return Ok(());
+            return Ok(apart);
         }
         // The build takes on what other tools added and removed.
         whole = false;
@@ -575,7 +600,7 @@ fn follow_as_found(
     if bridge.is_some() && changed.len() > 1 {
         stores.follow_across(&changed)?;
     }
-    Ok(())
+    Ok(apart)
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script

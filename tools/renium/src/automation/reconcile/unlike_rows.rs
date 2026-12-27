@@ -889,7 +889,7 @@ pub(super) fn store_changed(
 }
 
 /// The store the merge wrote, read where `previous`, Studio's document of
-/// that merge, is.
+/// that merge, is, and as `instances_read` has it for a push.
 pub(super) fn merged_beside(
     previous: &SettingsBytecode,
     merged: Option<&SnapshotEntry>,
@@ -902,10 +902,10 @@ pub(super) fn merged_beside(
         .map(|instance| instance.settings_id.as_str())
         .collect::<HashSet<_>>();
     let structure = SettingsBytecode::decode_structure(merged)?;
-    let read = (structure.instances.iter().enumerate())
-        .filter(|(_, instance)| !unread.contains(instance.settings_id.as_str()))
-        .map(|(row, _)| row)
+    let differs = (structure.instances.iter())
+        .map(|instance| !unread.contains(instance.settings_id.as_str()))
         .collect::<Vec<_>>();
+    let read = instances_read(&structure.instances, (&differs, &[]), (true, false));
     let rows = decode_rows_with_structure(merged, &structure.instances, &read)?;
     sparse_document(structure.instances, &read, rows, structure.version, false)
 }

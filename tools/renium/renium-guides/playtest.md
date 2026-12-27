@@ -59,7 +59,7 @@ rbx play -r --push Main Shop
 rbx play -x
 ```
 
-- Play keeps the scripts it started with, and Live Sync may hold edits back until it ends. `play -r` applies them and starts again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
+- Play keeps the scripts it started with. `ps` and Live Sync bring edits into the Edit place meanwhile, so nothing has to be stopped for them; `play -r` starts the new code again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds only the errors no earlier reply has had. `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.

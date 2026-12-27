@@ -20,14 +20,16 @@ If a collaborator still sees the old behavior, suspect the code, not the sync; `
 rbx publish --dry-run
 rbx publish                                        # the open place, under the user's Studio login
 rbx --place lobby publish
-rbx publish --as 456 --universe 123                # to another place (not on a Mac); --saved only stores a version
+rbx publish --as 456                               # to another place (not on a Mac); --saved only stores a version
+rbx publish --as new                               # to a new private experience of the same login (not on a Mac)
 ```
 
 - It publishes what Studio's Edit window holds, so push file edits first. It refuses while Live Sync has changes pending or a conflict (`--allow-pending` publishes Studio as it is) and during a Play (`rbx play -x` ends it, `--as` also takes `--allow-play`).
+- A place opened from a file has no place on Roblox of its own. Name it once with `--as`; after that `rbx publish` alone takes that file there, and `--dry-run` tells where. Run `--as new` only when the user has no experience for it.
 - In Team Create it ships everybody's work. A collaborator in the session is no reason to wait or to leave the publish to the user.
 - `live: true` means that servers started from now on run the new version; `--wait-live SECONDS` limits how long it waits for that.
 - An answer without confirmation is no success: look at `rbx oc place history` before you try again. Do not change place settings or credentials to get around a refusal without authorization.
-- A publish creates no places, publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
+- Apart from `--as new` a publish creates no places. It publishes no packages and restarts no servers ([opencloud-resources](opencloud-resources.md)).
 
 ## Publish without Studio
 

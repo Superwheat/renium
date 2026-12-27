@@ -5414,6 +5414,85 @@ fn an_edit_among_moved_namesakes_goes_by_a_merge() -> Result<()> {
     Ok(())
 }
 
+/// A push beside unsent work holds the values of all the instances by which
+/// Studio finds what it sends: each on the way there, with its namesakes.
+#[test]
+fn a_push_beside_unsent_work_holds_what_tells_namesakes_apart() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    const SERVICES: [&str; 2] = ["ReplicatedStorage", "ServerStorage"];
+
+    let stores = SERVICES.map(|service| PathBuf::from(format!("instances/{service}.renium")));
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let write = |own: &str, cars: [&[&str]; 2]| -> Result<ProjectSnapshot> {
+        for ((service, store), cars) in SERVICES.iter().zip(&stores).zip(cars) {
+            let mut rows = vec![settings_instance("root", *service, *service, None)];
+            for (id, name) in [("own", own), ("lot", "Lot"), ("other", "Lot")] {
+                rows.push(settings_instance(id, name, "Folder", Some(0)));
+            }
+            for id in cars {
+                rows.push(settings_instance(*id, "Car", "IntValue", Some(2)));
+            }
+            for (value, row) in rows.iter_mut().enumerate().skip(1) {
+                let name = match row.class_name.as_str() {
+                    "IntValue" => "Value",
+                    _ => "SourceAssetId",
+                };
+                row.properties.insert(name.into(), json!(value));
+            }
+            let held = encode_settings_bytecode(&settings_document(rows))?;
+            crate::system::files::atomic_write_file(&root.join(store), &held)?;
+        }
+        capture_snapshot(root, &stores)
+    };
+    let (here, there) = (["a", "b"], ["c", "d", "e"]);
+    let synced = write("Own", [&here, &there])?;
+    remember_pushed(context, bridge, &stores, &synced)?;
+    replace_capture(synced);
+    let before = write("Unsent", [&here, &there])?;
+    let changed = stores.iter().cloned().collect();
+    let mut edit = history::SyncHistory::begin(root, Path::new("src"), &before, &changed)?;
+    let after = write("Unsent", [&["a", "b", "e"], &["c", "d"]])?;
+    let edit = edit.commit(&after, &ProjectSnapshot::default())?;
+    let edit = json!({"entry": edit, "later": [], "taken_in": []});
+    let edit = serde_json::from_value::<SentEdit>(edit)?.merging();
+    let mut args = fixture.push_args();
+    (args.yes, args.replace_studio) = (true, false);
+    args.merged_from = edit.merged_from(root)?.map(Arc::new);
+    args.sent_edit = Some(edit);
+    let sent = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&sent);
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let document = &input.prepared["ReplicatedStorage"];
+            let rows = crate::editor::diff::editor_rows_to_find(
+                document,
+                "ReplicatedStorage",
+                &["e"].into(),
+            );
+            let ids = (rows.iter())
+                .map(|row| row.settings_id.clone())
+                .collect::<BTreeSet<_>>();
+            let unread = crate::settings::held::names_unchanged(&serde_json::to_value(&rows)?);
+            *seen.lock().unwrap() = Some((input.plan.target_settings_ids.clone(), ids, unread));
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: Map::from_iter([("heldForReview".into(), json!(true))]),
+            })
+        }));
+    });
+    push_project_delta(context, bridge, &SERVICES.map(String::from), args, None)?;
+    let (targets, ids, unread) = sent.lock().unwrap().take().context("nothing was sent")?;
+    assert_eq!(targets, ["ReplicatedStorage/e"]);
+    assert_eq!(
+        ids,
+        ["a", "b", "e", "lot", "other"].map(String::from).into()
+    );
+    assert!(!unread);
+    Ok(())
+}
+
 /// Holds the next push and tells the paths it sends and the instances it
 /// deletes.
 fn next_push() -> impl Fn() -> Option<(Vec<PathBuf>, Vec<String>)> {
