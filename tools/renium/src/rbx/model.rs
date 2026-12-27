@@ -923,6 +923,12 @@ fn canonicalize_settings_reference_documents_scoped(
         target: &CanonicalSettingsRefTarget,
         remove_instance_index: bool,
     ) -> bool {
+        // A store keeps a reference to one of its own instances as its row.
+        // The rest of it here is no change of the store.
+        let is_row = target.service == owner_service
+            && !remove_instance_index
+            && object.contains_key("instanceIndex")
+            && !has_selector(object);
         let mut changed = false;
         let settings_id = Value::String(target.settings_id.clone());
         if object.get("settingsId") != Some(&settings_id) {
@@ -961,7 +967,7 @@ fn canonicalize_settings_reference_documents_scoped(
         {
             changed = true;
         }
-        changed
+        changed && !is_row
     }
 
     fn selected(
@@ -1042,16 +1048,16 @@ fn canonicalize_settings_reference_documents_scoped(
     let _rewritten = crate::app::profile::span("references rewritten");
     let mut changed_services = BTreeSet::new();
     for (service, document) in documents.iter_mut() {
-        let mut changed = false;
-        for (index, instance) in document.instances.iter_mut().enumerate() {
-            for value in instance.properties.values_mut() {
-                changed = visit(value, service, index, &context) || changed;
-            }
-            for value in instance.attributes.values_mut() {
-                changed = visit(value, service, index, &context) || changed;
-            }
-        }
-        if changed {
+        let instances = document.instances.par_iter_mut().enumerate();
+        let changed = instances.map(|(index, instance)| {
+            let values = instance.properties.values_mut();
+            values
+                .chain(instance.attributes.values_mut())
+                .fold(false, |changed, value| {
+                    visit(value, service, index, &context) || changed
+                })
+        });
+        if changed.reduce(|| false, |one, other| one || other) {
             changed_services.insert(service.clone());
         }
     }

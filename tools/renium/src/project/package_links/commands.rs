@@ -1505,6 +1505,11 @@ fn load_link_settings_documents(
     })
 }
 
+fn drop_documents(documents: HashMap<PathBuf, SettingsBytecode>) {
+    let documents = documents.into_values();
+    documents.for_each(crate::settings::equivalence::drop_settings_document);
+}
+
 pub(super) fn apply_project_links_inner(
     args: &LinkApplyArgs,
     project_root: &Path,
@@ -1746,11 +1751,15 @@ pub(super) fn apply_project_links_inner(
     }
 
     let mut studio_overrides = BTreeMap::new();
-    if !args.check {
-        documents.retain(|path, _| {
+    if args.check {
+        drop_documents(documents);
+    } else {
+        let (written, read) = documents.into_iter().partition(|(path, _)| {
             exact_path_key(&settings_outputs[path]) != exact_path_key(path)
                 || dirty_settings.contains(&exact_path_key(path))
         });
+        documents = written;
+        drop_documents(read);
         stage_settings_document_writes(
             &documents,
             &settings_outputs,
@@ -1805,6 +1814,7 @@ pub(super) fn apply_project_links_inner(
             exact_path_key(&left.0) == exact_path_key(&right.0)
                 && exact_path_key(&left.1) == exact_path_key(&right.1)
         });
+        drop_documents(documents);
         for (root, directory) in changes.transaction_prune_dirs.drain(..) {
             let _ = prune_empty_source_dirs(&root, &directory);
         }
@@ -2443,6 +2453,7 @@ fn project_link_status(
         })
         .collect();
 
+    drop_documents(settings_documents);
     json!({
         "ok": true,
         "manifest": manifest_path,

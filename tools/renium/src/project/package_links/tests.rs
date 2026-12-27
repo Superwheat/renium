@@ -128,6 +128,10 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     .unwrap();
     write_package_link_manifest(&dir, "ReplicatedStorage", true, &["First", "Second"]);
     link_apply(test_link_apply_args(&dir)).unwrap();
+    let applied = fs::read(&store).unwrap();
+    let again = capture_json_output(|| link_apply(test_link_apply_args(&dir))).unwrap();
+    assert_eq!(again["changedPaths"], json!([]), "{again}");
+    assert_eq!(fs::read(&store).unwrap(), applied);
     let check = || {
         let mut args = test_link_apply_args(&dir);
         args.check = true;
