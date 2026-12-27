@@ -10,8 +10,9 @@ use std::hash::BuildHasher;
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use super::CommandJob;
 use super::{COMMAND_TIMEOUT, OUTPUT_DRAIN, Step, step_subcommand};
+use crate::system::LockRecover;
 
 const WORKER_TOKEN_ENV: &str = "RENIUM_MCP_WORKER_TOKEN";
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -59,6 +61,8 @@ pub(super) struct Worker {
     stdin: Option<BufWriter<ChildStdin>>,
     stdout_rx: Receiver<PipeMessage>,
     stderr_rx: Receiver<PipeMessage>,
+    /// What the command that runs has written to stderr.
+    notes: Arc<Mutex<Vec<u8>>>,
     seq: u64,
     pub(super) version: Option<String>,
     alive: bool,
@@ -114,13 +118,17 @@ impl Worker {
             .stderr
             .take()
             .context("Worker stderr pipe was not created")?;
-        let stdout_rx = spawn_pipe_reader(stdout, stdout_marker(&token).into_bytes());
-        let stderr_rx = spawn_pipe_reader(stderr, stderr_marker(&token).into_bytes());
+        let notes = Arc::default();
+        let stdout_marker = stdout_marker(&token).into_bytes();
+        let stdout_rx = spawn_pipe_reader(stdout, stdout_marker, Arc::default());
+        let stderr_marker = stderr_marker(&token).into_bytes();
+        let stderr_rx = spawn_pipe_reader(stderr, stderr_marker, Arc::clone(&notes));
         Ok(Self {
             child,
             stdin: Some(BufWriter::new(stdin)),
             stdout_rx,
             stderr_rx,
+            notes,
             seq: 0,
             version: None,
             alive: true,
@@ -134,12 +142,18 @@ impl Worker {
         self.alive && installed_at(&self.program) == self.installed
     }
 
+    /// Reads what the command that runs has written to stderr so far.
+    pub(super) fn notes(&self) -> impl Fn() -> String + use<> {
+        let notes = Arc::clone(&self.notes);
+        move || String::from_utf8_lossy(&notes.lock_recover()).into_owned()
+    }
+
     pub(super) fn run_step(
         &mut self,
         args: &[String],
         input: Option<&str>,
         cwd: &Path,
-        cancelled: &AtomicBool,
+        stops: &dyn Fn() -> bool,
         check: bool,
     ) -> WorkerRun {
         if !self.alive {
@@ -162,10 +176,10 @@ impl Worker {
         }
         self.seq = seq;
         let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let stdout_frame = wait_for_pipe(&self.stdout_rx, deadline, cancelled);
+        let stdout_frame = wait_for_pipe(&self.stdout_rx, deadline, stops);
         let stderr_frame = match &stdout_frame {
             PipeWait::Frame { .. } | PipeWait::Closed(_) => {
-                wait_for_pipe(&self.stderr_rx, Instant::now() + OUTPUT_DRAIN, cancelled)
+                wait_for_pipe(&self.stderr_rx, Instant::now() + OUTPUT_DRAIN, stops)
             }
             PipeWait::Cancelled => PipeWait::Cancelled,
             PipeWait::TimedOut => PipeWait::TimedOut,
@@ -334,10 +348,10 @@ impl PipeWait {
 fn wait_for_pipe(
     rx: &Receiver<PipeMessage>,
     deadline: Instant,
-    cancelled: &AtomicBool,
+    stops: &dyn Fn() -> bool,
 ) -> PipeWait {
     loop {
-        if cancelled.load(Ordering::Relaxed) {
+        if stops() {
             return PipeWait::Cancelled;
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -355,13 +369,15 @@ fn wait_for_pipe(
 fn spawn_pipe_reader(
     mut pipe: impl Read + Send + 'static,
     marker: Vec<u8>,
+    unfinished: Arc<Mutex<Vec<u8>>>,
 ) -> Receiver<PipeMessage> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
         let mut chunk = [0u8; PIPE_CHUNK];
         loop {
-            match pipe.read(&mut chunk) {
+            let read = pipe.read(&mut chunk);
+            let mut buf = unfinished.lock_recover();
+            match read {
                 Ok(0) | Err(_) => {
                     let _ = tx.send(PipeMessage::Closed {
                         partial: String::from_utf8_lossy(&buf).into_owned(),
@@ -376,7 +392,7 @@ fn spawn_pipe_reader(
                         }
                     }
                     if buf.is_empty() && buf.capacity() > RETAINED_BUFFER_LIMIT {
-                        buf = Vec::new();
+                        *buf = Vec::new();
                     }
                 }
             }
