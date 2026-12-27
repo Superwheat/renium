@@ -460,6 +460,14 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         assert_eq!(left, std::slice::from_ref(&new), "{named:?}");
         assert!(!recorded()?.entries.contains_key(&new), "{named:?}");
     }
+    // Live Sync has to know of it also where the file is back only later.
+    sent()?;
+    whole()?;
+    fs::remove_file(root.join(&new))?;
+    sent()?;
+    let (named, side) = ([root.join(&source)], BaselineSide::Pushed);
+    let taken = coordinator.advance_baseline(&context, &bridge, "pull-test", &named, side)?;
+    assert_eq!(taken.1, [new]);
     let _ = fs::remove_dir_all(root);
     Ok(())
 }
