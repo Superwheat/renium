@@ -34,6 +34,7 @@ pub(crate) fn store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> 
 pub(crate) fn rewrite_moved_references(
     record: &mut Map<String, Value>,
     moved: &HashMap<String, MovedReference>,
+    is_it: impl Fn(&Map<String, Value>, &MovedReference) -> bool,
 ) -> bool {
     let mut changed = false;
     visit_reference_objects_mut(record, |object| {
@@ -49,8 +50,8 @@ pub(crate) fn rewrite_moved_references(
         else {
             return;
         };
-        let Some(target) = moved.get(&instance_path_parts_key(&path_segments, &path_ordinals))
-        else {
+        let target = moved.get(&instance_path_parts_key(&path_segments, &path_ordinals));
+        let Some(target) = target.filter(|target| is_it(object, target)) else {
             return;
         };
         changed = true;
