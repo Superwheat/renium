@@ -2659,6 +2659,48 @@ fn a_script_both_sides_deleted_stays_away_when_the_store_it_came_from_goes() -> 
 }
 
 #[test]
+fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens_again()
+-> Result<()> {
+    for (command, below) in [
+        ("lon", true),
+        ("ps --replace-studio", true),
+        ("ps --replace-studio", false),
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("grip", "Grip", "ModuleScript", "root"),
+            ],
+        )?;
+        fs::remove_file(day.root.join("src/ReplicatedStorage/Tool.luau"))?;
+        let edit = |id: &str, change: fn(&mut Node)| {
+            change(day.studio.borrow_mut().nodes.get_mut(id).unwrap());
+        };
+        match below {
+            true => edit("grip", |grip| grip.parent = Some("tool".into())),
+            false => edit("tool", |tool| tool.source = Some("return 2\n".into())),
+        }
+        day.save()?;
+        day.run("pl")?;
+        day.run(command)?;
+        let grip = [
+            "src/ReplicatedStorage/Grip.luau",
+            "src/ReplicatedStorage/Tool/Grip.luau",
+        ];
+        let grip = [PathBuf::from(grip[usize::from(below)])];
+        assert_eq!(day.scripts()?, grip, "{command}, {below}");
+        day.reopen()?;
+        day.run("lon")?;
+        assert_eq!(day.scripts()?, grip, "{command}, {below}, opened again");
+        let class = (day.studio.borrow().nodes.get("tool")).map(|tool| tool.class.clone());
+        assert_eq!(class.as_deref(), below.then_some("Folder"));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
