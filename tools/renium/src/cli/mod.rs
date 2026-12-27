@@ -3734,7 +3734,6 @@ pub(super) struct ShotArgs {
         long,
         value_name = "1,8,21",
         value_delimiter = ',',
-        num_args = 1..=6,
         value_parser = clap::value_parser!(u8).range(1..=21),
         conflicts_with_all = ["frames_ms", "same_as", "like", "level"]
     )]

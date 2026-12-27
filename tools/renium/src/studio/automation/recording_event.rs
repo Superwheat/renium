@@ -60,7 +60,8 @@ impl Event {
                 Ok(Some(answer)) if answer["ok"] != false => {
                     let ago = answer["result"].as_f64().map(|at| now_ms() as f64 - at);
                     let ago = ago.unwrap_or_default().clamp(0.0, LATEST_MS);
-                    let ago = Duration::from_secs_f64(ago / 1000.0);
+                    // It may have held since the look before.
+                    let ago = Duration::from_secs_f64(ago / 1000.0 + INTERVAL);
                     Ok(Instant::now().checked_sub(ago).unwrap_or_else(Instant::now))
                 }
                 Ok(answer) => Err(answer
