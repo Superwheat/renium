@@ -4664,14 +4664,28 @@ function BridgePluginRuntime.start(context)
 		end
 		return result
 	end
-	-- Commits a push and gives its tracking lease back: each request takes a
-	-- frame of Studio. Gives how the lease ended beside what the commit did.
-	local function commitPush(p: any, terrain: string?): (any, any)
-		local released = nil
-		endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
-		local ok, committed = pcall(editorSync.commitTransaction, p)
+	-- Commits a push whose values Studio holds and gives its tracking lease
+	-- back: each request takes a frame of Studio.
+	local function commitPush(p: any, terrain: string?): any
+		local checked, released = nil, nil
+		if type(p.check) == "table" then
+			-- The push stays open where Studio holds other values than it wrote.
+			checked = editorSync.applyChanges(p.check)
+			if checked.ok ~= true or checked.errors > 0 or #checked.verifyMismatches > 0 then
+				return { ok = true, transactionId = p.transactionId, state = "open", checked = checked }
+			end
+		end
+		local ok, committed = nil, nil
+		local tracked = transactionExpectations[tostring(p.transactionId or "")] ~= nil
+		if tracked then
+			endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
+			ok, committed = pcall(editorSync.commitTransaction, p)
+		else
+			ok, committed = pcall(BridgePluginRuntime.withSuppression, Config.studioChanges, editorSync.commitTransaction, p)
+		end
 		if
 			ok
+			and tracked
 			and type(p.releaseTracking) == "table"
 			and type(committed) == "table"
 			and committed.state == "committed"
@@ -4687,29 +4701,15 @@ function BridgePluginRuntime.start(context)
 		if not ok then
 			error(committed, 0)
 		end
-		return committed, released
-	end
-
-	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
-		local checked = nil
-		if type(p.check) == "table" then
-			-- The push stays open where Studio holds other values than it wrote.
-			checked = editorSync.applyChanges(p.check)
-			if checked.ok ~= true or checked.errors > 0 or #checked.verifyMismatches > 0 then
-				return { ok = true, transactionId = p.transactionId, state = "open", checked = checked }
-			end
-		end
-		local committed, released = nil, nil
-		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
-			committed, released = commitPush(p)
-		else
-			committed = BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
-		end
 		if checked ~= nil or released ~= nil then
 			committed = table.clone(committed)
 			committed.checked, committed.releaseResult = checked, released
 		end
 		return committed
+	end
+
+	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
+		return commitPush(p)
 	end
 	Config.bridgeMethodHandlers.rollbackEditorTransaction = function(p)
 		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
@@ -4725,28 +4725,37 @@ function BridgePluginRuntime.start(context)
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.finishBinaryImport, p)
 	end
 
-	-- Commits the push whose last request left nothing for Renium to do first,
-	-- and gives its tracking lease back: each request takes a frame of Studio.
+	-- What Renium still writes itself, or takes into the files, before the commit.
+	local LEFT_TO_RENIUM = { "followers", "nativeRootWrites", "nativeGeometryWrites", "protectedWrites" }
+
+	-- Commits the push whose last request left nothing for Renium to do first.
 	function Config.endPush(p: any, result: any, terrain: string?)
 		if
-			p.commit ~= true
+			type(p.commit) ~= "table"
 			or type(result) ~= "table"
 			or result.ok ~= true
 			or result.fallbackFullCapture == true
-			-- The files take in what moved along before the commit.
-			or result.followers ~= nil
 			or (tonumber(result.errors) or 0) > 0
-			or (type(result.protectedWrites) == "table" and #result.protectedWrites > 0)
 			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
 		then
 			return
 		end
-		local ok, committed, released = pcall(commitPush, {
-			transactionId = p.transactionId,
-			releaseTracking = p.releaseTracking,
-		}, terrain)
-		if ok and type(committed) == "table" then
-			result.commitResult, result.releaseResult = committed, released
+		for _, name in LEFT_TO_RENIUM do
+			local left = result[name]
+			if left ~= nil and (type(left) ~= "table" or next(left) ~= nil) then
+				return
+			end
+		end
+		if terrain == nil then
+			-- What the changes made others in Studio do comes first.
+			task.defer(coroutine.running())
+			coroutine.yield()
+		end
+		local ending = table.clone(p.commit)
+		ending.transactionId = p.transactionId
+		local ok, committed = pcall(commitPush, ending, terrain)
+		if ok and type(committed) == "table" and committed.state ~= "open" then
+			result.commitResult = committed
 		end
 	end
 

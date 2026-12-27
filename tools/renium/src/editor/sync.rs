@@ -79,7 +79,7 @@ use crate::studio::bridge::{
     MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
 };
 use crate::studio::native::editor::{
-    FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
+    Ending, FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
     send_editor_change_batches,
 };
 use crate::studio::native::import::{
@@ -358,6 +358,12 @@ fn first_answer(mut first: Value, steps: &[(&str, Value)]) -> Result<Value> {
     Ok(first["answer"].take())
 }
 
+/// The result of the Luau that went along with the commit of a push.
+fn what_was_read(answer: Option<Value>) -> Option<Value> {
+    let read = answer.filter(|read| read["ok"] == true);
+    read.map(|mut read| read["results"][0].take())
+}
+
 fn editor_transaction_state(result: &Value) -> Option<&str> {
     result.get("state").and_then(Value::as_str)
 }
@@ -632,7 +638,7 @@ pub(super) mod transaction_recovery_tests {
             crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
             let mut transaction =
                 EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
-            let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, (false, None));
+            let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, None);
             crate::editor::native_roots::RECORDED_WRITES.set(None);
             let mut sent = sent.unwrap();
             let check = sent.unchecked.map(|check| (check, &mut sent.summary));
@@ -654,6 +660,65 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    /// Studio commits an edited value with the request that writes it, after a
+    /// look at what it holds, unless something of the push is left to Renium.
+    #[test]
+    fn an_edited_value_and_its_commit_are_one_request() {
+        let committed = json!({
+            "ok": true, "state": "committed", "verifiedPushProof": 7,
+            "checked": {
+                "ok": true, "verifyOnly": true, "errors": 0,
+                "verified": 1, "verifyMismatches": [],
+            },
+        });
+        let read = json!({"ok": true, "results": [[{"path": "Workspace.Crate"}]]});
+        for ends in [true, false] {
+            let mut applied = json!({
+                "ok": true, "errors": 0, "attributeUpdated": 1, "sourcesHeld": 0,
+                "next": if ends { read.clone() } else { json!({"ok": false}) },
+            });
+            if ends {
+                applied["commitResult"] = committed.clone();
+            }
+            let mut began = state_response("open");
+            began["result"]["first"] = json!({"answer": applied});
+            let mut answers = vec![
+                (
+                    "getEditorMutationPackages",
+                    json!({"ok": true, "result": {"packages": []}}),
+                ),
+                ("beginEditorTransaction", began),
+            ];
+            if !ends {
+                let mut alone = committed.clone();
+                alone["next"] = read.clone();
+                let alone = json!({"ok": true, "result": alone});
+                answers.push(("commitEditorTransaction", alone));
+            }
+            let (bridge, peer) = scripted_bridge(answers);
+            let (root, mut args) = edited_crate();
+            args.yes = true;
+            args.read_back = Some("return {}".into());
+            args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
+            assert_eq!(summary["fieldVerifiedServices"], json!(["Workspace"]));
+            assert_eq!(summary["verifiedPushProof"], 7);
+            assert_eq!(summary["readBack"], json!([{"path": "Workspace.Crate"}]));
+            let applied = &asked[1]["first"]["params"];
+            assert_eq!(applied["next"]["method"], "executeLuau");
+            let commits = [Some(&applied["commit"]), asked.get(2)];
+            for commit in commits.into_iter().flatten() {
+                assert_eq!(commit["releaseTracking"]["releaseTrackingGuardId"], "push");
+                let row = &commit["check"]["propertyChanges"][0];
+                assert_eq!(row["attributes"], json!({"Tier": 2}));
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
         let mut began = state_response("open");
@@ -666,7 +731,7 @@ pub(super) mod transaction_recovery_tests {
         crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
         let mut transaction =
             EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
-        let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, (false, None));
+        let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, None);
         crate::editor::native_roots::RECORDED_WRITES.set(None);
         let sent = EditorTransaction::finish(transaction.as_mut(), sent.map(|_| ()));
         assert!(format!("{:#}", sent.unwrap_err()).contains("no such parent"));
@@ -1307,7 +1372,8 @@ pub(super) mod transaction_recovery_tests {
             if ends {
                 applied["sourcesHeld"] = json!(1);
                 applied["commitResult"] = committed.clone();
-                applied["releaseResult"] = json!({"ok": true, "retainedPushProof": 7});
+                applied["commitResult"]["releaseResult"] =
+                    json!({"ok": true, "retainedPushProof": 7});
             }
             let mut began = state_response("open");
             if with_begin {
@@ -1345,8 +1411,10 @@ pub(super) mod transaction_recovery_tests {
             } else {
                 &asked[2]
             };
-            assert_eq!(sent["commit"], true);
-            assert_eq!(sent["releaseTracking"]["releaseTrackingGuardId"], "push");
+            assert_eq!(
+                sent["commit"]["releaseTracking"]["releaseTrackingGuardId"],
+                "push"
+            );
             assert_eq!(summary["sourceVerified"], 1);
             assert_eq!(summary["verifiedPushProof"], 7);
             assert_eq!(summary.contains_key("_inlineReleaseResult"), ends);
@@ -2936,16 +3004,14 @@ impl<'a> EditorTransaction<'a> {
         };
         let mut answer = answers.next().unwrap_or_default();
         if let Some((check, summary)) = check {
-            let checked = check.take_in(self.bridge, answer["checked"].take(), summary);
+            let answers = vec![answer["checked"].take()];
+            let checked = check.take_in(self.bridge, answers, summary);
             if editor_transaction_state(&answer) == Some("open") {
                 checked?;
             }
         }
         let mut status = self.commit_response(answer)?;
-        status.read_back = answers
-            .next()
-            .filter(|read| read["ok"] == true)
-            .map(|mut read| read["results"][0].take());
+        status.read_back = what_was_read(answers.next());
         Ok(status)
     }
 
@@ -6344,7 +6410,7 @@ fn send_changes(
     transaction: Option<&mut EditorTransaction<'_>>,
     changes: &EditorChangeSet,
     binary_import: Option<&mut EditorBinaryImport>,
-    (inline_commit, inline_release): (bool, Option<&Value>),
+    ending: Option<Ending<'_>>,
 ) -> Result<crate::studio::native::editor::EditorBatchResult> {
     let Some(transaction) = transaction else {
         return send_editor_change_batches(bridge, changes, binary_import, None);
@@ -6355,8 +6421,7 @@ fn send_changes(
         changes,
         binary_import,
         Some(&id),
-        inline_commit,
-        inline_release,
+        ending,
     )?;
     // It may have had nothing to send.
     transaction.start((changes, None), &[])?;
@@ -6693,33 +6758,34 @@ fn push_with_reader_platform(
     )?;
     let result = (|| {
         log_timing("native editor transaction begin", phase_started);
-        let can_inline_commit = can_inline_commit(
-            transaction.as_ref(),
-            &changes,
-            binary_import.is_some(),
-            !pre_routed_protected_writes.is_empty(),
-            rerouted_fields,
-            offline_route,
-        );
-        let (mut summary, mut unchecked, mut inline_commit_result, mut inline_release_result) = {
-            let phase_started = Instant::now();
-            let release = args.inline_release_tracking.as_ref();
-            let result = send_changes(
-                bridge,
-                transaction.as_mut(),
-                &changes,
-                binary_import.as_mut(),
-                (can_inline_commit, release.filter(|_| can_inline_commit)),
-            );
-            log_timing("native editor change batches", phase_started);
-            let batch = result?;
-            (
-                batch.summary,
-                batch.unchecked,
-                batch.commit_result,
-                batch.release_result,
-            )
+        // What is still written after the commit is read after that.
+        let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
+        let read_back = (args.read_back.as_deref().filter(|_| done))
+            .map(|read| read_by_ids(read, &changes.property_changes));
+        let ending = Ending {
+            release: args.inline_release_tracking.as_ref().filter(|_| done),
+            read_back: read_back.as_deref(),
         };
+        let ends_with_a_change = done
+            && binary_import.is_none()
+            && pre_routed_protected_writes.is_empty()
+            && rerouted_fields == 0
+            && !offline_route
+            && ends_with_a_change(&changes);
+        if let Some(history) = history_transaction.as_mut().filter(|_| ends_with_a_change) {
+            history.publish()?;
+        }
+        let phase_started = Instant::now();
+        let sent = send_changes(
+            bridge,
+            transaction.as_mut(),
+            &changes,
+            binary_import.as_mut(),
+            ends_with_a_change.then_some(ending),
+        );
+        log_timing("native editor change batches", phase_started);
+        let sent = sent?;
+        let (mut summary, mut unchecked) = (sent.summary, sent.unchecked);
         if handle_bulk_fallback_capture(&summary, transaction.as_mut())? {
             return Ok(summary);
         }
@@ -6831,21 +6897,20 @@ fn push_with_reader_platform(
                 summary.insert("verified".into(), json!(false));
             }
         } else if let Some(transaction) = transaction.as_mut() {
-            let commit_outcome = if let Some(inline_result) = inline_commit_result.take() {
-                transaction.commit_response(inline_result)
+            let commit_outcome = if let Some(committed) = sent.committed {
+                let status = transaction.commit_response(committed);
+                status.map(|status| EditorCommitStatus {
+                    read_back: what_was_read(sent.read_back),
+                    ..status
+                })
             } else {
                 let defer_terrain_proof = binary_import
                     .as_ref()
                     .is_some_and(EditorBinaryImport::is_native_replacement);
-                // What is still written after the commit is read after that.
-                let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
-                let read_back = (args.read_back.as_deref().filter(|_| done))
-                    .map(|read| read_by_ids(read, &changes.property_changes));
-                let release = args.inline_release_tracking.as_ref();
                 transaction.commit_with_options(
                     defer_terrain_proof,
-                    read_back.as_deref(),
-                    release.filter(|_| done && !defer_terrain_proof),
+                    ending.read_back,
+                    ending.release.filter(|_| !defer_terrain_proof),
                     unchecked.take().map(|check| (check, &mut summary)),
                 )
             };
@@ -6867,7 +6932,7 @@ fn push_with_reader_platform(
         if let Some(mut status) = commit_status {
             let released = status.released.take();
             add_editor_commit_status(&mut summary, status);
-            if let Some(release_result) = released.or_else(|| inline_release_result.take()) {
+            if let Some(release_result) = released {
                 summary.insert("_inlineReleaseResult".to_string(), release_result);
             }
         }
@@ -6987,34 +7052,12 @@ fn ensure_editor_summary_succeeded(summary: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Whether a push sends only values or only scripts that Studio checks itself,
-/// so that the request with the last of them can commit it.
-fn can_inline_commit(
-    transaction: Option<&EditorTransaction<'_>>,
-    changes: &EditorChangeSet,
-    has_binary_import: bool,
-    has_pre_routed: bool,
-    rerouted_fields: usize,
-    offline_route: bool,
-) -> bool {
-    let (values, scripts) = (&changes.bulk_property_patches, &changes.source_changes);
-    let sends = transaction.is_some()
-        && match (values.is_empty(), scripts.is_empty()) {
-            (false, true) => (values.iter()).all(|patch| patch.package_targets.is_empty()),
-            (true, false) => {
-                (scripts.iter()).all(|script| !script.deleted && script.source.is_some())
-            }
-            _ => false,
-        };
-    sends
-        && changes.instance_changes.is_empty()
-        && changes.property_changes.is_empty()
-        && changes.deferred_native_rows.is_empty()
-        && changes.settings_writes.is_empty()
-        && !has_binary_import
-        && !has_pre_routed
-        && rerouted_fields == 0
-        && !offline_route
+/// Whether Renium has nothing to do between the last change of a push and its
+/// commit as far as `changes` tell, so that Studio can do both at once.
+fn ends_with_a_change(changes: &EditorChangeSet) -> bool {
+    changes.settings_writes.is_empty()
+        && changes.geometry_readbacks.is_empty()
+        && (changes.bulk_property_patches.iter()).all(|patch| patch.package_targets.is_empty())
 }
 
 /// The native setter finds its target by path from the service root, and an
@@ -7297,7 +7340,7 @@ fn apply_deferred_native_rows(
     let mut transaction = None;
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
-        let applied = send_changes(bridge, transaction.as_mut(), &changes, None, (false, None))?;
+        let applied = send_changes(bridge, transaction.as_mut(), &changes, None, None)?;
         let mut follow_up = applied.summary;
         let errors = follow_up
             .get("errors")
@@ -7440,7 +7483,7 @@ fn apply_editor_change_with_warm_bridge(
     }
     let mut transaction = EditorTransaction::begin(bridge, &changes, None, None, None)?;
     let result = (|| {
-        let sent = send_changes(bridge, transaction.as_mut(), &changes, None, (false, None))?;
+        let sent = send_changes(bridge, transaction.as_mut(), &changes, None, None)?;
         let mut summary = sent.summary;
         let errors = summary.get("errors").and_then(Value::as_f64).unwrap_or(0.0);
         if summary.get("ok").and_then(Value::as_bool) == Some(false) || errors > 0.0 {

@@ -265,17 +265,18 @@ fn step_reply(tracker: &mut Tracker, (method, params): (&str, &Value), runtime: 
             {"index": 0, "source": tracker.script, "className": "ModuleScript"}
         ]}),
         "beginEditorTransaction" => {
-            let mut release = params["first"]["params"]["releaseTracking"].clone();
+            let mut release = params["first"]["params"]["commit"]["releaseTracking"].clone();
             let released = release.is_object().then(|| {
                 release["retainPushProof"] = json!({"test": true});
                 tracker_reply(tracker, &release, runtime)
             });
             let committed = json!({
-                "ok": true, "state": "committed", "verifiedPushProof": {"test": true}
+                "ok": true, "state": "committed", "verifiedPushProof": {"test": true},
+                "releaseResult": released,
             });
             json!({"state": "open", "first": {"answer": {
                 "ok": true, "sourceUpdated": 1, "sourcesHeld": 1,
-                "commitResult": committed, "releaseResult": released,
+                "commitResult": committed,
             }}})
         }
         _ => tracker_reply(tracker, params, runtime),
@@ -5330,7 +5331,7 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
         crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
         let summary = push_targeted(context, bridge, push);
         crate::editor::native_roots::RECORDED_WRITES.set(None);
-        assert_eq!(summary?["sourceUpdated"], 1);
+        assert_eq!(summary?["sourceUpdated"].as_f64(), Some(1.0));
         assert_eq!(fixture.tracker.lock().unwrap().asked[..asked.len()], *asked);
         let next = LeasedBaseline::take(context, bridge, &args)?;
         let is_held = next.is_some_and(|next| next.guard().is_some());

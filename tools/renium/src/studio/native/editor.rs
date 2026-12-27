@@ -5605,7 +5605,7 @@ fn combined_editor_change_batch(
     let categories = usize::from(!changes.instance_changes.is_empty())
         + usize::from(!changes.source_changes.is_empty())
         + usize::from(!changes.property_changes.is_empty());
-    if categories < 2
+    if categories == 0
         || changes.instance_changes.len() > INSTANCE_BATCH_SIZE
         || changes.source_changes.len() > SOURCE_BATCH_SIZE
         || changes.property_changes.len() > INSTANCE_BATCH_SIZE
@@ -5763,10 +5763,43 @@ pub(crate) fn collect_post_import_property_changes(
 pub(crate) struct EditorBatchResult {
     pub(crate) summary: Map<String, Value>,
     pub(crate) individual_dispatches: usize,
-    pub(crate) commit_result: Option<Value>,
-    pub(crate) release_result: Option<Value>,
+    /// How Studio committed the push with its last change, where it did.
+    pub(crate) committed: Option<Value>,
+    /// What it answered to the Luau that went along.
+    pub(crate) read_back: Option<Value>,
     /// What Studio still has to be asked for before the commit.
     pub(crate) unchecked: Option<FieldCheck>,
+}
+
+/// What a push ends with if its last change can take the commit along: each
+/// request takes a frame of Studio, and Studio commits it only where nothing
+/// of it is left for Renium to do.
+#[derive(Clone, Copy)]
+pub(crate) struct Ending<'a> {
+    /// Gives back the tracking lease under which the push ran.
+    pub(crate) release: Option<&'a Value>,
+    /// Luau that reads what Studio holds then.
+    pub(crate) read_back: Option<&'a str>,
+}
+
+impl Ending<'_> {
+    /// The commit of a push that is one request with all its `changes`, or
+    /// nothing where Studio has to be asked more than once for its values.
+    fn commit(&self, changes: &EditorChangeSet, transaction_id: &str) -> Result<Option<Value>> {
+        let mut commit = json!({ "releaseTracking": self.release });
+        if !changes.files_to_studio_filters_active {
+            let written = written_fields(changes, (None, &[]), &Default::default());
+            let rows = written.into_iter().flat_map(|fields| fields.rows);
+            let rows = rows.collect::<Vec<_>>();
+            let check = PropertyCheck::new(&rows, &Default::default(), &Map::new());
+            match property_batches(&check.rows)?.len() {
+                0 => {}
+                1 => commit["check"] = PropertyCheck::request(&check.rows, transaction_id),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(commit))
+    }
 }
 
 /// Sends the next steps of a push to Studio, one after the other, and gives
@@ -5792,7 +5825,6 @@ pub(crate) fn send_editor_change_batches(
         changes,
         binary_import,
         transaction_id,
-        false,
         None,
     )?;
     if let Some(check) = sent.unchecked.take() {
@@ -5877,159 +5909,15 @@ fn run_editor_binary_import(
     Ok(payload_verified_services)
 }
 
-pub(crate) fn send_editor_change_batches_with_options(
+fn send_instance_batches(
     (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
     changes: &EditorChangeSet,
-    mut binary_import: Option<&mut EditorBinaryImport>,
+    binary_import: Option<&EditorBinaryImport>,
     transaction_id: Option<&str>,
-    inline_commit: bool,
-    inline_release: Option<&Value>,
-) -> Result<EditorBatchResult> {
-    let mut summary = Map::new();
-    summary.insert("ok".to_string(), Value::Bool(true));
-    let instance_queued = changes
-        .instance_changes
-        .iter()
-        .map(|change| change.instances.len())
-        .sum::<usize>();
-    summary.insert("instanceQueued".to_string(), json!(instance_queued as u64));
-    summary.insert(
-        "sourceQueued".to_string(),
-        json!(changes.source_changes.len() as u64),
-    );
-    let bulk_instances = changes
-        .bulk_property_patches
-        .iter()
-        .map(|patch| patch.instance_count)
-        .sum::<usize>();
-    summary.insert(
-        "propertyQueued".to_string(),
-        json!((changes.property_changes.len() + bulk_instances) as u64),
-    );
-
-    if changes.instance_changes.is_empty()
-        && changes.source_changes.is_empty()
-        && changes.property_changes.is_empty()
-        && changes.bulk_property_patches.is_empty()
-    {
-        summary.insert("noops".to_string(), json!(0));
-        return Ok(EditorBatchResult {
-            summary,
-            individual_dispatches: 0,
-            commit_result: None,
-            release_result: None,
-            unchecked: None,
-        });
-    }
-
-    // Material mode changes Terrain's default colors. Lighting changes rebuild
-    // the rendered scene: set them before populating it. These retained fields
-    // are excluded from the binary payload and use the ordinary undo fences.
-    let native_import = binary_import
-        .as_deref()
-        .is_some_and(EditorBinaryImport::is_native_replacement);
-    let (pre_import_changes, mut pre_import_verification) = apply_pre_import_root_changes(
-        (bridge, &mut *send),
-        changes,
-        native_import,
-        transaction_id,
-        &mut summary,
-    )?;
-
-    let property_changes =
-        collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
-    let payload_verified_services = match binary_import.as_deref_mut() {
-        Some(binary_import) => {
-            let sender = (bridge, &mut *send);
-            run_editor_binary_import(sender, binary_import, changes, transaction_id, &mut summary)?
-        }
-        None => Default::default(),
-    };
-
-    let has_other_changes = binary_import.is_some()
-        || !changes.instance_changes.is_empty()
-        || !changes.source_changes.is_empty()
-        || !changes.property_changes.is_empty();
-    let (before_delta_patches, after_delta_patches) = partition_bulk_patches_by_service(
-        &changes.bulk_property_patches,
-        &changes.instance_changes,
-    );
-    let mut bulk_verified_services = std::collections::BTreeSet::new();
-    let mut commit_result = None;
-    let mut release_result = None;
-    if !before_delta_patches.is_empty() {
-        let started = Instant::now();
-        let (verified, _, _) = send_bulk_property_patches(
-            bridge,
-            &before_delta_patches,
-            transaction_id,
-            false,
-            None,
-            &mut summary,
-        )?;
-        log_timing("native editor bulk property patches", started);
-        bulk_verified_services.extend(verified);
-        if summary.get("fallbackFullCapture").and_then(Value::as_bool) == Some(true) {
-            return Ok(EditorBatchResult {
-                summary,
-                individual_dispatches: 0,
-                commit_result: None,
-                release_result: None,
-                unchecked: None,
-            });
-        }
-    }
-
-    if binary_import.is_none()
-        && pre_import_changes.is_empty()
-        && changes.bulk_property_patches.is_empty()
-        && let Some(request) = combined_editor_change_batch(changes, transaction_id)?
-    {
-        let result = apply_changes(send, request)?;
-        merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
-            let entries = changes
-                .instance_changes
-                .iter()
-                .flat_map(|change| &change.instances)
-                .collect::<Vec<_>>();
-            log_rejected_entries(error, &entries);
-        })?;
-        summary.insert(
-            "sourceSent".to_string(),
-            json!(changes.source_changes.len()),
-        );
-        summary.insert(
-            "propertySent".to_string(),
-            json!(changes.property_changes.len()),
-        );
-        let native_root_verification =
-            crate::editor::native_roots::apply(bridge, &mut summary, transaction_id, changes)?;
-        if changes.capture_before_terrain
-            && let Some(grids) = native_root_verification.before_terrain_grids.clone()
-        {
-            summary.insert("_beforeTerrainGrids".to_string(), grids);
-        }
-        crate::editor::native_geometry::apply(bridge, &mut summary, transaction_id)?;
-        let unchecked = verify_in_place_editor_fields(
-            bridge,
-            changes,
-            (None, &[]),
-            transaction_id,
-            &native_root_verification,
-            &std::collections::BTreeSet::new(),
-            &mut summary,
-        )?;
-        return Ok(EditorBatchResult {
-            summary,
-            individual_dispatches: native_root_verification.completed_dispatches,
-            commit_result: None,
-            release_result: None,
-            unchecked,
-        });
-    }
-
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
     let instance_changes = changes.instance_changes.iter().filter_map(|change| {
-        let Some(import) = binary_import.as_deref() else {
+        let Some(import) = binary_import else {
             return Some(Cow::Borrowed(change));
         };
         if import.imports_service(&change.service) {
@@ -6072,7 +5960,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 "transactionId": transaction_id,
             });
             let result = apply_changes(send, request)?;
-            merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
+            merge_editor_summary_checked(summary, &result).inspect_err(|error| {
                 let entries = together.iter().flat_map(|change| &change.instances);
                 log_rejected_entries(error, &entries.collect::<Vec<_>>());
             })?;
@@ -6131,16 +6019,27 @@ pub(crate) fn send_editor_change_batches_with_options(
                     );
                 }
             })?;
-            merge_editor_summary_checked(&mut summary, &result)
+            merge_editor_summary_checked(summary, &result)
                 .inspect_err(|error| log_rejected_entries(error, instances))?;
         }
     }
+    Ok(())
+}
 
+/// Sends the scripts of a push, the last of them with the commit if the push
+/// has an `ending`, and gives what Studio answered to that.
+fn send_source_batches(
+    send: &mut SendInTurn<'_>,
+    changes: &EditorChangeSet,
+    binary_import: Option<&EditorBinaryImport>,
+    (transaction_id, ending): (Option<&str>, Option<Ending<'_>>),
+    summary: &mut Map<String, Value>,
+) -> Result<Option<Value>> {
     let mut source_changes = changes
         .source_changes
         .iter()
         .filter(|change| {
-            !binary_import.as_deref().is_some_and(|import| {
+            !binary_import.is_some_and(|import| {
                 import.imports_path(
                     &change.service,
                     &change.path_segments,
@@ -6153,7 +6052,7 @@ pub(crate) fn send_editor_change_batches_with_options(
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
     let size =
         |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
-    let mut sent = 0;
+    let (mut sent, mut committed) = (0, None);
     for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
         let mut request = json!({
             "instanceChanges": [],
@@ -6163,24 +6062,178 @@ pub(crate) fn send_editor_change_batches_with_options(
         });
         let held = summary.get("sourcesHeld").and_then(Value::as_f64);
         let is_last = sent + source_batch.len() == source_changes.len();
-        if inline_commit && is_last && held.unwrap_or(0.0) == sent as f64 {
-            request["commit"] = json!(true);
-            request["releaseTracking"] = json!(inline_release);
+        if is_last
+            && held.unwrap_or(0.0) == sent as f64
+            && let Some(ending) = ending
+        {
+            request["commit"] = json!({ "releaseTracking": ending.release });
         }
         sent += source_batch.len();
         let mut result = apply_changes(send, request)?;
-        commit_result = result.get_mut("commitResult").map(Value::take);
-        release_result = result.get_mut("releaseResult").map(Value::take);
-        merge_editor_summary_checked(&mut summary, &result)?;
+        committed = result.get_mut("commitResult").map(Value::take);
+        merge_editor_summary_checked(summary, &result)?;
+    }
+    Ok(committed)
+}
+
+pub(crate) fn send_editor_change_batches_with_options(
+    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
+    changes: &EditorChangeSet,
+    mut binary_import: Option<&mut EditorBinaryImport>,
+    transaction_id: Option<&str>,
+    ending: Option<Ending<'_>>,
+) -> Result<EditorBatchResult> {
+    let mut summary = Map::new();
+    summary.insert("ok".to_string(), Value::Bool(true));
+    let instance_queued = changes
+        .instance_changes
+        .iter()
+        .map(|change| change.instances.len())
+        .sum::<usize>();
+    summary.insert("instanceQueued".to_string(), json!(instance_queued as u64));
+    summary.insert(
+        "sourceQueued".to_string(),
+        json!(changes.source_changes.len() as u64),
+    );
+    let bulk_instances = changes
+        .bulk_property_patches
+        .iter()
+        .map(|patch| patch.instance_count)
+        .sum::<usize>();
+    summary.insert(
+        "propertyQueued".to_string(),
+        json!((changes.property_changes.len() + bulk_instances) as u64),
+    );
+
+    if changes.instance_changes.is_empty()
+        && changes.source_changes.is_empty()
+        && changes.property_changes.is_empty()
+        && changes.bulk_property_patches.is_empty()
+    {
+        summary.insert("noops".to_string(), json!(0));
+        return Ok(EditorBatchResult {
+            summary,
+            individual_dispatches: 0,
+            committed: None,
+            read_back: None,
+            unchecked: None,
+        });
     }
 
+    // Material mode changes Terrain's default colors. Lighting changes rebuild
+    // the rendered scene: set them before populating it. These retained fields
+    // are excluded from the binary payload and use the ordinary undo fences.
+    let native_import = binary_import
+        .as_deref()
+        .is_some_and(EditorBinaryImport::is_native_replacement);
+    let (pre_import_changes, mut pre_import_verification) = apply_pre_import_root_changes(
+        (bridge, &mut *send),
+        changes,
+        native_import,
+        transaction_id,
+        &mut summary,
+    )?;
+
+    let property_changes =
+        collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
+    let payload_verified_services = match binary_import.as_deref_mut() {
+        Some(binary_import) => {
+            let sender = (bridge, &mut *send);
+            run_editor_binary_import(sender, binary_import, changes, transaction_id, &mut summary)?
+        }
+        None => Default::default(),
+    };
+
+    let has_other_changes = binary_import.is_some()
+        || !changes.instance_changes.is_empty()
+        || !changes.source_changes.is_empty()
+        || !changes.property_changes.is_empty();
+    let (before_delta_patches, after_delta_patches) = partition_bulk_patches_by_service(
+        &changes.bulk_property_patches,
+        &changes.instance_changes,
+    );
+    let mut bulk_verified_services = std::collections::BTreeSet::new();
+    if !before_delta_patches.is_empty() {
+        let started = Instant::now();
+        let (verified, _) = send_bulk_property_patches(
+            bridge,
+            &before_delta_patches,
+            transaction_id,
+            None,
+            &mut summary,
+        )?;
+        log_timing("native editor bulk property patches", started);
+        bulk_verified_services.extend(verified);
+        if summary.get("fallbackFullCapture").and_then(Value::as_bool) == Some(true) {
+            return Ok(EditorBatchResult {
+                summary,
+                individual_dispatches: 0,
+                committed: None,
+                read_back: None,
+                unchecked: None,
+            });
+        }
+    }
+
+    let whole = binary_import.is_none()
+        && pre_import_changes.is_empty()
+        && changes.bulk_property_patches.is_empty();
+    let together = match whole {
+        true => combined_editor_change_batch(changes, transaction_id)?,
+        false => None,
+    };
+    let mut committed;
+    let mut read_back = None;
+    if let Some(mut request) = together {
+        let commit = match (ending, transaction_id) {
+            (Some(ending), Some(id)) => ending.commit(changes, id)?,
+            _ => None,
+        };
+        let read = ending.and_then(|ending| ending.read_back);
+        let read = read.filter(|_| commit.is_some()).map(|code| {
+            let request = crate::studio::automation::edit_luau_request(code);
+            ("executeLuau", request)
+        });
+        if let Some(commit) = commit {
+            request["commit"] = commit;
+        }
+        let steps = std::iter::once(("applyEditorChanges", request)).chain(read);
+        let mut answers = send(steps.collect())?.into_iter();
+        let mut result = answers.next().context("Studio did not answer the push")?;
+        committed = result.get_mut("commitResult").map(Value::take);
+        read_back = answers.next().filter(|_| committed.is_some());
+        merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
+            let entries = (changes.instance_changes.iter())
+                .flat_map(|change| &change.instances)
+                .collect::<Vec<_>>();
+            log_rejected_entries(error, &entries);
+        })?;
+    } else {
+        let started = Instant::now();
+        let import = binary_import.as_deref();
+        send_instance_batches(
+            (bridge, &mut *send),
+            changes,
+            import,
+            transaction_id,
+            &mut summary,
+        )?;
+        let is_last = whole && changes.instance_changes.is_empty() && property_changes.is_empty();
+        let ending = ending.filter(|_| is_last);
+        committed = send_source_batches(
+            send,
+            changes,
+            import,
+            (transaction_id, ending),
+            &mut summary,
+        )?;
+        send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
+        log_timing("native editor change batches in turn", started);
+    }
     summary.insert(
         "propertySent".to_string(),
         json!((property_changes.len() + pre_import_changes.len()) as u64),
     );
-    let started = Instant::now();
-    send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
-    log_timing("native editor property batches", started);
 
     // Native mesh writes rebuild geometry, which moves welded neighbours and
     // resizes the part, so the rows written before them are applied again.
@@ -6259,10 +6312,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             &native_root_verification,
             &mut summary,
         )?;
-        let expected_fields = rows
-            .iter()
-            .map(|row| row.properties.len() + row.attributes.len() + row.deleted_attributes.len())
-            .sum::<usize>();
+        let expected_fields = field_count(&rows);
         crate::app::output::log_global(
             5,
             format_args!(
@@ -6307,21 +6357,20 @@ pub(crate) fn send_editor_change_batches_with_options(
     }
     if !after_delta_patches.is_empty() {
         let started = Instant::now();
-        let can_inline = inline_commit && !has_other_changes && before_delta_patches.is_empty();
-        let (verified, committed, released) = send_bulk_property_patches(
+        let alone = !has_other_changes && before_delta_patches.is_empty();
+        let ending = ending.filter(|_| alone);
+        let (verified, ended) = send_bulk_property_patches(
             bridge,
             &after_delta_patches,
             transaction_id,
-            can_inline,
-            if can_inline { inline_release } else { None },
+            ending,
             &mut summary,
         )?;
         log_timing("native editor bulk property patches", started);
         bulk_verified_services.extend(verified);
-        commit_result = committed;
-        release_result = released;
+        committed = ended;
     }
-    let unchecked = verify_in_place_editor_fields(
+    let mut unchecked = verify_in_place_editor_fields(
         bridge,
         changes,
         (binary_import.as_deref(), &property_changes),
@@ -6330,11 +6379,16 @@ pub(crate) fn send_editor_change_batches_with_options(
         &bulk_verified_services,
         &mut summary,
     )?;
+    if let Some(committed) = &mut committed
+        && let Some(check) = unchecked.take()
+    {
+        check.take_in(bridge, vec![committed["checked"].take()], &mut summary)?;
+    }
     Ok(EditorBatchResult {
         summary,
         individual_dispatches: native_root_verification.completed_dispatches,
-        commit_result,
-        release_result,
+        committed,
+        read_back,
         unchecked,
     })
 }
@@ -6531,18 +6585,12 @@ fn send_bulk_property_patches(
     bridge: &BridgeServer,
     patches: &[crate::editor::types::EditorBulkPropertyPatch],
     transaction_id: Option<&str>,
-    inline_commit: bool,
-    inline_release: Option<&Value>,
+    ending: Option<Ending<'_>>,
     summary: &mut Map<String, Value>,
-) -> Result<(
-    std::collections::BTreeSet<String>,
-    Option<Value>,
-    Option<Value>,
-)> {
+) -> Result<(std::collections::BTreeSet<String>, Option<Value>)> {
     let mut verified_services = std::collections::BTreeSet::new();
     let mut sent_instances = 0_u64;
-    let mut commit_result = None;
-    let mut release_result = None;
+    let mut committed = None;
     let mut old_value_columns: Map<String, Value> = Map::new();
     let mut fallback_full_capture = false;
     let mut fallback_reason: Option<String> = None;
@@ -6642,7 +6690,7 @@ fn send_bulk_property_patches(
         let mut flush = |tree: &mut Option<Value>,
                          columns: &mut Vec<Value>,
                          raw_bytes: &mut usize,
-                         commit: bool|
+                         is_last: bool|
          -> Result<bool> {
             if tree.is_none() && columns.is_empty() {
                 return Ok(false);
@@ -6663,14 +6711,11 @@ fn send_bulk_property_patches(
             if has_columns && patch.return_old_values {
                 request["returnOldValues"] = Value::Bool(true);
             }
-            if commit {
-                request["commit"] = Value::Bool(true);
-                if let Some(release) = inline_release {
-                    request["releaseTracking"] = release.clone();
-                }
+            if let Some(ending) = ending.filter(|_| is_last) {
+                request["commit"] = json!({ "releaseTracking": ending.release });
             }
             *raw_bytes = 0;
-            let result = bridge.call("applyEditorBulkProperties", request)?;
+            let mut result = bridge.call("applyEditorBulkProperties", request)?;
             if result.get("fallbackFullCapture") == Some(&Value::Bool(true)) {
                 fallback_reason = result
                     .get("fallbackReason")
@@ -6688,14 +6733,7 @@ fn send_bulk_property_patches(
             if let Some(returned) = result.get("oldValueColumns").and_then(Value::as_array) {
                 service_old_columns.extend(returned.iter().cloned());
             }
-            if commit {
-                if let Some(committed) = result.get("commitResult").cloned() {
-                    commit_result = Some(committed);
-                }
-                if let Some(released) = result.get("releaseResult").cloned() {
-                    release_result = Some(released);
-                }
-            }
+            committed = result.get_mut("commitResult").map(Value::take);
             merge_editor_summary_checked(summary, &result)?;
             total_verified += result.get("verified").and_then(Value::as_u64).unwrap_or(0);
             protected_count += result
@@ -6754,7 +6792,7 @@ fn send_bulk_property_patches(
                 &mut inline_tree,
                 &mut pending_columns,
                 &mut pending_raw_bytes,
-                inline_commit && is_last_patch,
+                is_last_patch,
             )?
         {
             fallback_full_capture = true;
@@ -6764,7 +6802,7 @@ fn send_bulk_property_patches(
             if let Some(reason) = fallback_reason {
                 summary.insert("fallbackReason".to_string(), Value::String(reason));
             }
-            return Ok((std::collections::BTreeSet::new(), None, None));
+            return Ok((std::collections::BTreeSet::new(), None));
         }
         if !service_old_columns.is_empty() {
             old_value_columns.insert(patch.service.clone(), Value::Array(service_old_columns));
@@ -6795,7 +6833,7 @@ fn send_bulk_property_patches(
         "propertySent".to_string(),
         json!(already_sent + sent_instances),
     );
-    Ok((verified_services, commit_result, release_result))
+    Ok((verified_services, committed))
 }
 
 /// Reads back what a push wrote, and notes the services that hold all of it.
@@ -6804,7 +6842,7 @@ fn send_bulk_property_patches(
 fn verify_in_place_editor_fields(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
-    (binary_import, after_import): (Option<&EditorBinaryImport>, &[EditorPropertyChange]),
+    written_beside: (Option<&EditorBinaryImport>, &[EditorPropertyChange]),
     transaction_id: Option<&str>,
     native_roots: &crate::editor::native_roots::NativeRootVerification,
     bulk_verified_services: &std::collections::BTreeSet<String>,
@@ -6818,6 +6856,92 @@ fn verify_in_place_editor_fields(
     let Some(transaction_id) = transaction_id else {
         return Ok(None);
     };
+    let untouched = |service: &&String| {
+        let mut others = (changes.property_changes.iter().map(|row| &row.service))
+            .chain(
+                changes
+                    .instance_changes
+                    .iter()
+                    .map(|change| &change.service),
+            )
+            .chain(
+                (changes.source_changes.iter())
+                    .filter(|change| change.deleted)
+                    .map(|change| &change.service),
+            )
+            .chain(
+                (written_beside.0.iter())
+                    .flat_map(|import| import.groups.iter().map(|group| &group.service)),
+            );
+        !others.any(|other| other == *service)
+    };
+    let bulk = bulk_verified_services.iter().filter(untouched);
+    note_verified_services(summary, bulk.cloned())?;
+
+    let mut rows = Vec::new();
+    let mut expected = BTreeMap::new();
+    for written in written_fields(changes, written_beside, bulk_verified_services) {
+        let made = summary.get("instancesVerified");
+        let made = made.and_then(|counts| counts[written.service].as_u64());
+        if written
+            .made
+            .is_none_or(|expected| made.unwrap_or(0) == expected as u64)
+        {
+            expected.insert(written.service.to_string(), field_count(&written.rows));
+            rows.extend(written.rows);
+        }
+    }
+    let check = FieldCheck {
+        check: PropertyCheck::new(&rows, native_roots, summary),
+        expected,
+        transaction_id: transaction_id.to_string(),
+    };
+    if property_batches(&check.check.rows)?.len() == 1 {
+        return Ok(Some(check));
+    }
+    check.run(bridge, summary)?;
+    Ok(None)
+}
+
+fn field_count(rows: &[EditorPropertyChange]) -> usize {
+    let fields = |row: &EditorPropertyChange| {
+        row.properties.len() + row.attributes.len() + row.deleted_attributes.len()
+    };
+    rows.iter().map(fields).sum()
+}
+
+/// Notes that Studio holds all that the push wrote to `services`.
+fn note_verified_services(
+    summary: &mut Map<String, Value>,
+    services: impl IntoIterator<Item = String>,
+) -> Result<()> {
+    let mut services = services.into_iter().map(Value::from).peekable();
+    if services.peek().is_some() {
+        let noted = summary
+            .entry("fieldVerifiedServices")
+            .or_insert_with(|| json!([]));
+        let noted = noted
+            .as_array_mut()
+            .context("Invalid list of verified services")?;
+        noted.extend(services);
+    }
+    Ok(())
+}
+
+/// The fields a push writes to one service that Studio can be asked for again,
+/// and how many instances it has to tell there as made.
+struct WrittenFields<'c> {
+    service: &'c str,
+    rows: Vec<EditorPropertyChange>,
+    made: Option<usize>,
+}
+
+/// What a push writes, without the services of which Studio cannot prove all.
+fn written_fields<'c>(
+    changes: &'c EditorChangeSet,
+    (binary_import, after_import): (Option<&EditorBinaryImport>, &[EditorPropertyChange]),
+    bulk_verified_services: &std::collections::BTreeSet<String>,
+) -> Vec<WrittenFields<'c>> {
     let database = rbx_reflection_database::get().ok();
     let resolve_reset = |class_name: &str, name: &str| -> Option<Value> {
         if name == "Tags" || (class_name == "MeshPart" && name == "CollisionFidelity") {
@@ -6880,53 +7004,26 @@ fn verify_in_place_editor_fields(
                 })
         })
         .collect::<std::collections::BTreeSet<_>>();
-    let is_only = field_services.len() == 1;
-    let mut unchecked = None;
-    let mut verified_services = Vec::new();
-    for service in field_services {
-        let structural = changes
-            .instance_changes
-            .iter()
-            .filter(|change| change.service == service)
-            .any(|change| {
+    let written = |service: &'c str| {
+        let changed =
+            || (changes.instance_changes.iter()).filter(move |change| change.service == service);
+        let structural = changed().any(|change| {
+            change.mode == "deleteInstances"
+                || (change.instances.iter()).any(|instance| !instance.anchor_only)
+        });
+        let made = |change: &EditorInstanceChange| {
+            let made = change.instances.iter().filter(|instance| {
                 change.mode == "deleteInstances"
-                    || change
-                        .instances
-                        .iter()
-                        .any(|instance| !instance.anchor_only)
+                    || binary_import.is_none_or(|import| {
+                        !import.imports_path(
+                            service,
+                            &instance.path_segments,
+                            &instance.path_ordinals,
+                        )
+                    })
             });
-        if structural {
-            let expected_instances = changes
-                .instance_changes
-                .iter()
-                .filter(|change| change.service == service)
-                .map(|change| {
-                    change
-                        .instances
-                        .iter()
-                        .filter(|instance| {
-                            change.mode == "deleteInstances"
-                                || binary_import.is_none_or(|import| {
-                                    !import.imports_path(
-                                        service,
-                                        &instance.path_segments,
-                                        &instance.path_ordinals,
-                                    )
-                                })
-                        })
-                        .count()
-                })
-                .sum::<usize>();
-            if summary
-                .get("instancesVerified")
-                .and_then(|counts| counts.get(service))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                != expected_instances as u64
-            {
-                continue;
-            }
-        }
+            made.count()
+        };
         // Additive roots have the identity/class receipt of the reader or the
         // plugin, and those of the reader their supplemental fields above.
         // Verify what was written beside their payload here.
@@ -6949,61 +7046,21 @@ fn verify_in_place_editor_fields(
                     }
                 }
                 row
-            })
-            .collect::<Vec<_>>();
-        let expected = rows
-            .iter()
-            .map(|row| row.properties.len() + row.attributes.len() + row.deleted_attributes.len())
-            .sum::<usize>();
-        let check = PropertyCheck::new(&rows, native_roots, summary);
-        if is_only && property_batches(&check.rows)?.len() == 1 {
-            unchecked = Some(FieldCheck {
-                check,
-                expected,
-                service: service.to_string(),
-                transaction_id: transaction_id.to_string(),
             });
-            continue;
+        WrittenFields {
+            service,
+            rows: rows.collect(),
+            made: structural.then(|| changed().map(made).sum()),
         }
-        let verified = check.run(bridge, transaction_id, summary)?;
-        // Skipped native-only fields are not a proof. Keep that service's full
-        // readback without discarding complete proofs for other services.
-        if verified == expected as u64 {
-            verified_services.push(service);
-        }
-    }
-    for service in bulk_verified_services {
-        let has_other_changes = changes
-            .property_changes
-            .iter()
-            .any(|row| row.service == *service)
-            || changes
-                .instance_changes
-                .iter()
-                .any(|change| change.service == *service)
-            || changes
-                .source_changes
-                .iter()
-                .any(|change| change.service == *service && change.deleted)
-            || binary_import
-                .is_some_and(|import| import.groups.iter().any(|group| group.service == *service));
-        if !has_other_changes && !verified_services.contains(&service.as_str()) {
-            verified_services.push(service.as_str());
-        }
-    }
-    if !verified_services.is_empty() {
-        summary.insert("fieldVerifiedServices".into(), json!(verified_services));
-    }
-
-    Ok(unchecked)
+    };
+    field_services.into_iter().map(written).collect()
 }
 
-/// The values a push wrote to its only service, which Studio has not been
-/// asked for again yet.
+/// The values a push wrote, which Studio has not been asked for again yet, and
+/// how many they are in each service.
 pub(crate) struct FieldCheck {
     check: PropertyCheck,
-    expected: usize,
-    service: String,
+    expected: BTreeMap<String, usize>,
     transaction_id: String,
 }
 
@@ -7012,27 +7069,23 @@ impl FieldCheck {
         PropertyCheck::request(&self.check.rows, &self.transaction_id)
     }
 
-    /// Notes the service if Studio's `answer` to `request` has all of it.
+    /// Notes the services of which Studio's `answers` to the batches of rows
+    /// have all.
     pub(crate) fn take_in(
         self,
         bridge: &BridgeServer,
-        answer: Value,
+        answers: Vec<Value>,
         summary: &mut Map<String, Value>,
     ) -> Result<()> {
-        let verified = self.check.take_in(bridge, vec![answer], summary)?;
-        if verified == self.expected as u64 {
-            let services = summary.entry("fieldVerifiedServices");
-            let services = services.or_insert_with(|| json!([])).as_array_mut();
-            services
-                .context("Invalid list of verified services")?
-                .push(self.service.into());
-        }
-        Ok(())
+        let (verified, open) = self.check.take_in(bridge, answers, summary)?;
+        let is_told = verified + open.len() as u64 == self.expected.values().sum::<usize>() as u64;
+        let services = self.expected.into_keys().filter(|_| is_told);
+        note_verified_services(summary, services.filter(|service| !open.contains(service)))
     }
 
     pub(crate) fn run(self, bridge: &BridgeServer, summary: &mut Map<String, Value>) -> Result<()> {
-        let answer = bridge.call("applyEditorChanges", self.request())?;
-        self.take_in(bridge, answer, summary)
+        let answers = self.check.ask(bridge, &self.transaction_id)?;
+        self.take_in(bridge, answers, summary)
     }
 }
 
@@ -7096,13 +7149,17 @@ fn verify_native_property_rows(
     native_roots: &crate::editor::native_roots::NativeRootVerification,
     summary: &mut Map<String, Value>,
 ) -> Result<u64> {
-    PropertyCheck::new(rows, native_roots, summary).run(bridge, transaction_id, summary)
+    let check = PropertyCheck::new(rows, native_roots, summary);
+    let answers = check.ask(bridge, transaction_id)?;
+    Ok(check.take_in(bridge, answers, summary)?.0)
 }
 
 /// The rows whose values Studio has to hold, and how many it is known to.
 struct PropertyCheck {
     rows: Vec<EditorPropertyChange>,
     verified: Option<u64>,
+    /// The service of each value that Studio did not keep.
+    refused: Vec<String>,
 }
 
 impl PropertyCheck {
@@ -7115,6 +7172,7 @@ impl PropertyCheck {
             return Self {
                 rows: Vec::new(),
                 verified: None,
+                refused: Vec::new(),
             };
         }
         let mut verified = rows
@@ -7125,7 +7183,7 @@ impl PropertyCheck {
         let not_kept = (refused.into_iter().flatten())
             .filter(|write| write.get("notKept").is_some())
             .collect::<Vec<_>>();
-        let mut empty = 0;
+        let (mut empty, mut gone) = (0, Vec::new());
         // Credit the native setter's exact readback once. Ask the plugin to read
         // the remaining fields, including native setters that were already equal
         // and therefore needed no native invocation.
@@ -7140,11 +7198,16 @@ impl PropertyCheck {
                         && ordinals == json!(row.path_ordinals)
                         && let Some(name) = write["name"].as_str()
                     {
+                        let before = field_count(std::slice::from_ref(&row));
                         let sent = row.properties.remove(name).is_some();
                         // The plugin wrote that a reference has no target there.
-                        empty += u64::from(sent && write["missing"] == true);
+                        let is_empty = sent && write["missing"] == true;
+                        empty += u64::from(is_empty);
                         row.attributes.remove(name);
                         row.deleted_attributes.retain(|deleted| deleted != name);
+                        let removed = before - field_count(std::slice::from_ref(&row));
+                        let refused = removed - usize::from(is_empty);
+                        gone.extend(std::iter::repeat_n(row.service.clone(), refused));
                     }
                 }
                 row
@@ -7159,6 +7222,7 @@ impl PropertyCheck {
         Self {
             rows,
             verified: Some(verified),
+            refused: gone,
         }
     }
 
@@ -7169,29 +7233,27 @@ impl PropertyCheck {
         })
     }
 
-    fn run(
-        self,
-        bridge: &BridgeServer,
-        transaction_id: &str,
-        summary: &mut Map<String, Value>,
-    ) -> Result<u64> {
-        let answers = property_batches(&self.rows)?
-            .into_iter()
+    fn ask(&self, bridge: &BridgeServer, transaction_id: &str) -> Result<Vec<Value>> {
+        (property_batches(&self.rows)?.into_iter())
             .map(|batch| bridge.call("applyEditorChanges", Self::request(batch, transaction_id)))
-            .collect::<Result<Vec<_>>>()?;
-        self.take_in(bridge, answers, summary)
+            .collect()
     }
 
-    /// Counts the values Studio holds by its `answers` to the batches of rows.
+    /// Counts the values Studio holds by its `answers` to the batches of rows,
+    /// and names the service of each that it lacks or nothing can read.
     fn take_in(
         self,
         bridge: &BridgeServer,
         answers: Vec<Value>,
         summary: &mut Map<String, Value>,
-    ) -> Result<u64> {
-        let Self { rows, verified } = self;
+    ) -> Result<(u64, Vec<String>)> {
+        let Self {
+            rows,
+            verified,
+            refused: mut open,
+        } = self;
         let Some(mut verified) = verified else {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         };
         let mut mismatches = Vec::new();
         let mut unread = Vec::new();
@@ -7227,9 +7289,14 @@ impl PropertyCheck {
             mismatches.join(", ")
         );
         let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
-        verified += held.into_iter().filter(|held| *held).count() as u64;
+        for ((row, _), held) in unread.iter().zip(held) {
+            match held {
+                true => verified += 1,
+                false => open.push(rows[*row].service.clone()),
+            }
+        }
         summary.insert("nativePropertiesVerified".to_string(), json!(verified));
-        Ok(verified)
+        Ok((verified, open))
     }
 }
 

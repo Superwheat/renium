@@ -251,13 +251,19 @@ do
 	assert(#given == 3, "a package leaves its sync before a push goes into it")
 
 	local checked, commits = nil, 0
-	source = assert(runtimeSource:match("Config%.bridgeMethodHandlers%.commitEditorTransaction = function.-\n\tend\n"))
-	luau.load(`local Config, editorSync, transactionExpectations, commitPush = ... {source}`)(methods, {
+	source = assert(runtimeSource:match("(\tlocal function commitPush.-\n\tend\n)\tConfig%.bridgeMethodHandlers%.rollback"))
+	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tend\n"))
+	local applied = {}
+	local told = {}
+	methods.studioChanges.getState = function() return { ok = true, released = true } end
+	luau.load(`local Config, editorSync, transactionExpectations, task = ... local endingTerrain {source} {ends}`)(methods, {
 		applyChanges = function(check) assert(check.verifyOnly); return checked end,
-	}, { push = true }, function() commits += 1; return { state = "committed" }, { released = true } end)
+		commitTransaction = function() commits += 1; return { state = "committed" } end,
+	}, { push = true }, { defer = function(thread) table.insert(told, thread) end })
 	local function commit(answer)
 		checked = answer
-		return methods.bridgeMethodHandlers.commitEditorTransaction({ transactionId = "push", check = if answer then { verifyOnly = true } else nil })
+		return methods.bridgeMethodHandlers.commitEditorTransaction({ transactionId = "push", releaseTracking = {},
+			check = if answer then { verifyOnly = true } else nil })
 	end
 	local held = commit({ ok = true, errors = 0, verifyMismatches = {} })
 	assert(held.state == "committed" and held.checked == checked and held.releaseResult.released and commits == 1)
@@ -266,6 +272,27 @@ do
 		local open = commit(other)
 		assert(open.state == "open" and open.checked == other and commits == 2, "a push that Studio does not hold stays open")
 	end
+
+	-- A change takes the commit of its push along where nothing is left to do.
+	local function change(result, answer)
+		checked = answer or { ok = true, errors = 0, verifyMismatches = {} }
+		applied = { ok = true, errors = 0, sourcesHeld = 0, protectedWrites = {} }
+		for name, value in result do applied[name] = value end
+		local push = coroutine.create(methods.endPush)
+		local before = commits
+		assert(coroutine.resume(push, { transactionId = "push", sourceChanges = {}, commit = { releaseTracking = {}, check = { verifyOnly = true } } }, applied))
+		if coroutine.status(push) == "suspended" then
+			assert(commits == before and table.remove(told) == push, "what others in Studio do about it comes first")
+			assert(coroutine.resume(push))
+		end
+		return commits > before
+	end
+	assert(change({}) and applied.commitResult.checked == checked and applied.commitResult.releaseResult.released)
+	for _, left in { { followers = 2 }, { protectedWrites = { {} } }, { nativeRootWrites = { {} } }, { nativeGeometryWrites = { {} } },
+		{ errors = 1 }, { ok = false }, { sourcesHeld = 1 }, { fallbackFullCapture = true } } do
+		assert(not change(left) and applied.commitResult == nil, "Renium has something to do before the commit")
+	end
+	assert(not change({}, { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }) and applied.commitResult == nil)
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end

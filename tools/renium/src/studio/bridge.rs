@@ -339,8 +339,8 @@ impl Drop for WaitingStep {
 fn commits_a_push(method: &str, params: &Value) -> bool {
     match method {
         "commitEditorTransaction" => params["prepareOnly"] != true,
-        "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"] == true,
-        "beginEditorTransaction" => params["first"]["params"]["commit"] == true,
+        "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"].is_object(),
+        "beginEditorTransaction" => params["first"]["params"]["commit"].is_object(),
         _ => false,
     }
 }
