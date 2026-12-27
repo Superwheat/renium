@@ -5172,6 +5172,78 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     takes_an_edit_beside_studios_own_back(&fixture, args, (&store, &first), &bytes)
 }
 
+/// A push of one service sends nothing of another that the files changed too, and
+/// what Studio holds stays known.
+#[test]
+fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+
+    let fixture = Fixture::new()?;
+    let (context, services) = (&fixture.context, sync_services());
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let names = ["ReplicatedStorage", "ServerStorage"];
+    let stores = names.map(|name| PathBuf::from(format!("instances/{name}.renium")));
+    let write = |value: &str| {
+        (names.into_iter().zip(&stores)).try_for_each(|(name, store)| {
+            let mut row = settings_instance("sent", "Sent", "StringValue", Some(0));
+            row.properties.insert("Value".into(), json!(value));
+            settings_document(vec![settings_instance("root", name, name, None), row])
+                .write_file(&root.join(store))
+        })
+    };
+    write("first")?;
+    let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+    let paths = stage.publish_paths().to_vec();
+    let project = capture_snapshot(root, &paths)?;
+    remember_pushed(context, bridge, &paths, &project)?;
+    let mut args = fixture.push_args();
+    (args.yes, args.replace_studio) = (true, false);
+    let known = VerifiedFullPush {
+        connections: bridge.runtime_connection_signature("push-fixture"),
+        input: full_push_cache_input(&args, &services)?,
+        project: project.clone(),
+        paths,
+        proof: json!({"held": true}),
+        expires: Instant::now() + Duration::from_secs(600),
+        sourcemap: None,
+        pulled: None,
+        left: LeftAlone::default(),
+        relay: None,
+    };
+    (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+    let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+    fixture.tracker.lock().unwrap().edits = unmoved.collect();
+    write("second")?;
+    let files = capture_snapshot(root, &stores)?;
+    let sent = Arc::new(Mutex::new(BTreeSet::new()));
+    let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let ids = input.plan.target_settings_ids.iter();
+            let ids = ids.filter_map(|id| id.split('/').next().map(String::from));
+            let patches = input.plan.bulk_property_patches.iter();
+            let patches = patches.map(|patch| patch.service.clone());
+            seen.lock().unwrap().extend(ids.chain(patches));
+            tracker.lock().unwrap().committed = true;
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    args.changed_paths.push(root.join(&stores[0]));
+    push_project_delta(context, bridge, &[names[0].into()], args, None)?;
+    assert_eq!(*sent.lock().unwrap(), [names[0].into()].into());
+    let held = bridge.verified_full_pushes.lock_recover();
+    let held = held.get("push-fixture").context("no baseline is held")?;
+    for (store, side) in stores.iter().zip([&files, &project]) {
+        let is_as_sent = held.project.entries[store] == side.entries[store];
+        assert!(is_as_sent, "{}", store.display());
+    }
+    Ok(())
+}
+
 /// A push of files that Studio held already changes nothing, so the place is as
 /// known after it as before. So it is after an edit whose request took the lease
 /// and gave it back, which nothing makes under one where Studio changed itself.

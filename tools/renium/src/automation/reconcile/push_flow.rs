@@ -106,6 +106,9 @@ enum NamedPush {
     Unchanged(Map<String, Value>),
     /// Nothing else changed either, so it is the push of the whole project.
     AllThatChanged,
+    /// Studio is as held, so the whole project is compared and what the push
+    /// does not name stays aside.
+    Beside,
     Part,
 }
 
@@ -130,6 +133,13 @@ fn push_scope<'a>(
         NamedPush::Unchanged(answer) => ControlFlow::Break(answer),
         NamedPush::Part => ControlFlow::Continue((services, replace, whole)),
         NamedPush::AllThatChanged if push_args.sends_parts_of_stores() => {
+            ControlFlow::Continue((all_services, false, true))
+        }
+        NamedPush::Beside => {
+            if !push_args.only_named {
+                push_args.services = services.to_vec();
+                push_args.only_named = true;
+            }
             ControlFlow::Continue((all_services, false, true))
         }
         NamedPush::AllThatChanged => {
@@ -188,13 +198,21 @@ fn named_push(
         };
         let unchanged = !sent_again && same(&named)?;
         let names_part = push_args.only_named && !push_args.chooses_by_id();
-        let all_that_changed = !push_args.replace_studio && !names_part;
-        let known = unchanged || all_that_changed && same(&others)?;
-        if !known || !held_proof_matches(context, bridge, &cached)? {
+        let all_that_changed =
+            !unchanged && !push_args.replace_studio && !names_part && same(&others)?;
+        let is_beside = !push_args.replace_studio
+            && !push_args.sends_parts_of_stores()
+            && push_args.merged_from.is_none()
+            && !requires_temporary_stage(root)?;
+        let is_known = unchanged || all_that_changed || is_beside;
+        if !is_known || !held_proof_matches(context, bridge, &cached)? {
             return Ok(NamedPush::Part);
         }
-        if !unchanged {
+        if all_that_changed {
             return Ok(NamedPush::AllThatChanged);
+        }
+        if !unchanged {
+            return Ok(NamedPush::Beside);
         }
         cached.renew();
         own_changes::unchanged_answer(context, bridge, services, &cached.left)
