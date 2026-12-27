@@ -5001,8 +5001,12 @@ impl BridgeServer {
                 }
             }
             if remaining.is_zero() {
+                let shows = (bridge_socket.studio_pid)
+                    .filter(|_| timeout >= ONLY_BUSY)
+                    .and_then(crate::studio::hang_box::told)
+                    .unwrap_or("Studio is busy or shows a dialog");
                 return Err(BridgeResponseTimeout(format!(
-                    "{method} timed out after {:.1} s on port {}: Studio is busy or shows a dialog. See `rbx status`, then run the command again",
+                    "{method} timed out after {:.1} s on port {}: {shows}. See `rbx status`, then run the command again",
                     timeout.as_secs_f64(),
                     bridge_socket.port
                 ))
@@ -5331,9 +5335,11 @@ pub(crate) fn parse_bridge_raw_chunk(mut text: String) -> Result<Option<(u64, Br
     Ok(Some((id, chunk)))
 }
 
+/// Studio is only busy for as long as this, not held up by something.
+const ONLY_BUSY: Duration = Duration::from_secs(3);
+
 /// What a command is told of a runtime that is connected and answers nothing.
 fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
-    const BUSY: Duration = Duration::from_secs(3);
     let (named, close) = pid.map_or_else(
         || (String::new(), "rbx sx".to_string()),
         |pid| (format!(" (pid {pid})"), format!("rbx sx --pid {pid}")),
@@ -5347,14 +5353,12 @@ fn silent_text(role: &str, pid: Option<u32>, silent: Duration) -> String {
         format!(
             "It is suspended: `kill -CONT {pid}` lets it go on with what was sent to it. `{close} --terminate` closes it without saving, and `rbx ro` opens the place again"
         )
-    } else if silent < BUSY {
+    } else if silent < ONLY_BUSY {
         "It is busy or shows a dialog. See `rbx status`, then run the command again".to_owned()
     } else if let Some(stands) = pid.and_then(crate::studio::native::serializer::wine_stands) {
         stands
-    } else if pid.is_some_and(|pid| crate::studio::hang_box::stands(pid, false)) {
-        format!(
-            "It shows \"user_Renium.rbxm is not responding\", as what Renium was asked for there has run for long without a break. The box goes by itself once that is done; Yes in it ends only that. `{close} --terminate` closes Studio without saving"
-        )
+    } else if let Some(shows) = pid.and_then(crate::studio::hang_box::told) {
+        format!("{shows}. `{close} --terminate` closes Studio without saving")
     } else {
         let (cause, next) = match who {
             "Studio" => (

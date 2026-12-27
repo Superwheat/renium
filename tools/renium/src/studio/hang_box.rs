@@ -28,6 +28,13 @@ pub(crate) fn stands(pid: u32, stop: bool) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) use crate::studio::native::serializer::hang_box_stands as stands;
 
+/// What to say of the box of the Studio `pid` while it is open.
+pub(crate) fn told(pid: u32) -> Option<&'static str> {
+    stands(pid, false).then_some(
+        "It shows \"user_Renium.rbxm is not responding\", as what Renium was asked for there has run for long without a break. The box goes by itself once that is done; Yes in it ends only that",
+    )
+}
+
 /// Has Studio end a chunk that ran for longer than the `limit` it was given and
 /// lets nothing else run: only the box can do that.
 pub(crate) fn end_chunk(pid: u32, limit: Duration) {
