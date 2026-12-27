@@ -600,7 +600,7 @@ refused(function() root(first) end, "CharacterAutoLoads is off", "a player who n
 -- Standing somewhere, and what the game did next.
 studio("server")
 local player, _, humanoid, body = join("Ann", 7)
-_, stand, rec, change, till, saved = get({ "stand", "rec", "change", "till", "saved" })
+notes, stand, rec, change, till, saved = get({ "stand", "rec", "change", "till", "saved" })
 local floor = part(world.Workspace, "Baseplate", Vector3.new(0, -8, 0), Vector3.new(500, 16, 500))
 local pad = part(world.Workspace, "Pad", Vector3.new(20, 1, 0), Vector3.new(4, 2, 4))
 local coin = part(world.Workspace, "Coin", Vector3.new(0, 3, 40), Vector3.new(1, 1, 1), { CanCollide = false })
@@ -615,6 +615,7 @@ player.AttributeChanged:Connect(function()
 	table.insert(turned, player:GetAttribute("_ReniumFacing") or "done")
 end)
 local onPad = stood(pad)
+equal(#notes, 0, "a character that just stands there is no news")
 assert(turned[1] == Vector3.new(0, 0, 1) and turned[2] == "done", `their client is told where they face: {turned[1]}, {turned[2]}`)
 assert(onPad.on == pad and onPad.at == Vector3.new(20, 5, 0), `stands on the top: {onPad.at}`)
 assert(body.AssemblyLinearVelocity == Vector3.zero and onPad.touched == false, "no speed is left")
@@ -636,7 +637,9 @@ onFrame = function()
 	end
 end
 local collected = stood(coin)
-assert(collected.touched and collected.gone == "Coin was removed" and collected.on == floor, "a coin is taken")
+assert(collected.touched and string.match(collected.gone, "^Coin was removed after 0%.?%d* s$") and collected.on == floor, `a coin is taken: {collected.gone}`)
+has(whyOf(notes, "stand").why, `on Coin: {collected.gone}; it took 0.`, "a chunk that does not return the report")
+equal(whyOf(notes, "stand").returned, collected.gone, "what tells that it does")
 onFrame = function()
 	if body.Position.X > 15 then
 		player.Character:PivotTo(CFrame.new(0, 3, 0))
