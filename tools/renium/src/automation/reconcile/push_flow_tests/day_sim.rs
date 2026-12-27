@@ -65,6 +65,9 @@ struct Day<'a> {
     /// The marks that may come back: such as the names a file put into a folder
     /// gave back to the folders above it.
     revived: BTreeSet<String>,
+    /// The marks that pulls of one service took out of the files since the last
+    /// save or sync of all: Studio may have what had them in another service.
+    taken_out: BTreeSet<String>,
     /// What moved on disk since the last command, from where and to where.
     moved: Vec<[PathBuf; 2]>,
     sent: Rc<Cell<bool>>,
@@ -607,6 +610,7 @@ impl<'a> Day<'a> {
             cleared: HashSet::new(),
             copied: BTreeSet::new(),
             revived: BTreeSet::new(),
+            taken_out: BTreeSet::new(),
             moved: Vec::new(),
             sent: Rc::default(),
             tracker: fixture.tracker.clone(),
@@ -628,6 +632,7 @@ impl<'a> Day<'a> {
             .open(&self.place)?
             .set_modified(UNIX_EPOCH + Duration::from_secs(self.clock))?;
         self.saved = self.studio.borrow().clone();
+        self.taken_out.clear();
         self.saved_dropped.clone_from(&self.dropped[1]);
         self.saved_alone = (studio_marks(&self.saved).into_keys())
             .filter(|mark| !self.synced.contains(mark))
@@ -685,6 +690,7 @@ impl<'a> Day<'a> {
         // The sync that place goes back to knows nothing of these, and what
         // stands above a script of the files is theirs again.
         self.revived.extend(self.saved_alone.iter().cloned());
+        self.revived.append(&mut self.taken_out);
         for script in self.scripts()? {
             let place = names_of(script.strip_prefix("src")?);
             let studio = self.studio.borrow();
@@ -763,6 +769,31 @@ impl<'a> Day<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Lets the values that a push named as not kept stand as the files' in
+    /// `studio`, as the next pull has them.
+    fn stand_in(&self, files: &ProjectSnapshot, studio: &mut ProjectSnapshot) -> Result<()> {
+        let key = self.identity.pair_key();
+        let mut known = KnownUnkept::read(unkept_path(&self.root, &key))?;
+        for (path, held) in &mut studio.entries {
+            if let (Some(SnapshotEntry::File(wanted)), SnapshotEntry::File(bytes)) =
+                (files.entries.get(path), &*held)
+                && let Some(given) =
+                    known.stand_in(path, || Ok(wanted.to_vec()), || Ok(bytes.to_vec()))?
+            {
+                *held = SnapshotEntry::file(given);
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the next pull or push of everything would still change something.
+    fn unsettled(&self) -> Result<Option<String>> {
+        let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
+        let files = without_dangling_references(self.found_by_session(&studio)?)?;
+        self.stand_in(&files, &mut studio)?;
+        super::super::sim::unsettled(&files, &studio)
     }
 
     /// The files with Studio's places in those references, which only the
@@ -2033,6 +2064,46 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
+    /// What the sides may have again after a command: `was` in the files before
+    /// it, and what the `files` and `studio` have now.
+    fn note_coming_back(
+        &mut self,
+        [was, files, studio]: [&Marks; 3],
+        answer: &Answer,
+    ) -> Result<()> {
+        // A pull that names what it keeps says of what Studio removed that
+        // the files still have it.
+        if !answer.live {
+            let kept = files.keys().filter(|mark| self.dropped[1].contains(*mark));
+            for mark in kept.cloned().collect::<Vec<_>>() {
+                if self.names(&mark, &answer.text)? {
+                    self.revived.insert(mark);
+                }
+            }
+        }
+        // A removal that a command for one service took is over: what the files
+        // had moved to another service is new there.
+        if let Some(one) = answer.one {
+            let there = self.file_marks(Some(one))?;
+            let elsewhere = files.keys().filter(|mark| !there.contains_key(*mark));
+            self.revived.extend(elsewhere.cloned());
+        }
+        let pulled = answer.text.contains("\"services\":");
+        if answer.one.is_some() && pulled {
+            let gone = was.keys().filter(|mark| !files.contains_key(*mark));
+            self.taken_out.extend(gone.cloned());
+        } else if answer.one.is_none() && (pulled || answer.live && !answer.held) {
+            self.taken_out.clear();
+        }
+        // What a place has again when it opens, a push leaves in Studio while a
+        // store that may have held it is away.
+        if answer.lost && !self.away.is_empty() {
+            let left = studio.keys().filter(|mark| self.dropped[0].contains(*mark));
+            self.revived.extend(left.cloned());
+        }
+        Ok(())
+    }
+
     fn check(&mut self, before: &[Marks; 2], stood: &Tree, answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -2176,10 +2247,8 @@ impl<'a> Day<'a> {
                     on(&after, mark)
                 ));
             }
-            let studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
-            let files = without_dangling_references(self.found_by_session(&studio)?)?;
             if twins.is_empty()
-                && let Some(unsettled) = super::super::sim::unsettled(&files, &studio)?
+                && let Some(unsettled) = self.unsettled()?
             {
                 failures.push(unsettled);
             }
@@ -2198,33 +2267,7 @@ impl<'a> Day<'a> {
         if !answer.held && answer.one.is_none() && self.away.is_empty() {
             self.leaving.clear();
         }
-        // A pull that names what it keeps says of what Studio removed that
-        // the files still have it.
-        if !live {
-            let kept = after[0]
-                .keys()
-                .filter(|mark| self.dropped[1].contains(*mark));
-            for mark in kept.cloned().collect::<Vec<_>>() {
-                if self.names(&mark, &answer.text)? {
-                    self.revived.insert(mark);
-                }
-            }
-        }
-        // A removal that a command for one service took is over: what the files
-        // had moved to another service is new there.
-        if let Some(one) = answer.one {
-            let there = self.file_marks(Some(one))?;
-            let elsewhere = after[0].keys().filter(|mark| !there.contains_key(*mark));
-            self.revived.extend(elsewhere.cloned());
-        }
-        // What a place has again when it opens, a push leaves in Studio while a
-        // store that may have held it is away.
-        if answer.lost && !self.away.is_empty() {
-            let left = after[1]
-                .keys()
-                .filter(|mark| self.dropped[0].contains(*mark));
-            self.revived.extend(left.cloned());
-        }
+        self.note_coming_back([&before[0], &after[0], &after[1]], answer)?;
         self.leaving.extend(self.fileless_marks()?);
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
@@ -3747,6 +3790,55 @@ fn a_script_deleted_before_the_first_pull_stays_away_when_its_place_opens_again(
 }
 
 #[test]
+fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Result<()> {
+    let below = [
+        ("box", "Box", "Folder", "root2"),
+        ("tool", "Tool", "ModuleScript", "box"),
+        ("level", "Level", "Folder", "tool"),
+    ];
+    let services = ["ServerStorage", "ReplicatedStorage"];
+    for (command, moves) in [("ps", false), ("lon", false), ("ps", true), ("lon", true)] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.save()?;
+        if moves {
+            day.move_row("box", services, "root")?;
+        }
+        let into = ["root", "root2"][usize::from(moves)];
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).parent = Some(into.into());
+        if moves {
+            day.run("ps")?;
+        }
+        let service = services[usize::from(moves)];
+        day.run(&format!("pl {service}"))?;
+        day.reopen()?;
+        let answer = day.run(command)?;
+        let is_there = day.studio.borrow().nodes.contains_key("level");
+        assert!(is_there, "{command}, moves {moves}: {answer}");
+        day.run("pl")?;
+        let [files, studio] = day.stand()?;
+        let place = format!("{service}/Box/Tool/Level");
+        assert!(files.contains(&place), "{command}, moves {moves}");
+        assert_eq!(files, studio, "{command}, moves {moves}");
+    }
+    // What a sync of all services has not found either was deleted.
+    for command in ["pl", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.save()?;
+        (day.studio.borrow_mut().nodes).retain(|id, _| !["tool", "level"].contains(&&**id));
+        day.run("pl ServerStorage")?;
+        day.run(command)?;
+        day.reopen()?;
+        day.run("ps")?;
+        let [files, studio] = day.stand()?;
+        assert_eq!(files, BTreeSet::from(["ServerStorage/Box".into()]));
+        assert_eq!(files, studio, "{command}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -3849,11 +3941,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 40] = [
+    const FAILED: [u64; 44] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
-        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 1006014513,
+        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
+        1006014513,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
@@ -3877,7 +3970,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
-            7500062, 1006014453,
+            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );

@@ -5,7 +5,7 @@ local roblox = require("@lune/roblox")
 local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local SOURCE = fs.readFile("tools/plugin_ws_bridge/BridgeSounds.module.luau")
 
-local clock, due, all, signals
+local clock, due, all, signals, wall, news
 local Fake = {}
 Fake.__index = function(self, key)
 	return Fake[key] or rawget(self, "fields")[key]
@@ -75,7 +75,7 @@ local function sound(name, fields)
 	local defaults = {
 		Name = name, SoundId = "rbxassetid://" .. name, Volume = 1, TimeLength = 2, TimePosition = 0, Looped = false,
 		Playing = false, IsLoaded = true, RollOffMinDistance = 10, RollOffMaxDistance = 100,
-		RollOffMode = Enum.RollOffMode.Linear, Parent = "SoundService",
+		RollOffMode = Enum.RollOffMode.Linear, Parent = "SoundService", PlaybackLoudness = 200,
 	}
 	for key, value in fields or {} do
 		defaults[key] = value
@@ -147,6 +147,9 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 	}
 	local env = {
 		game = {
+			IsLoaded = function()
+				return true
+			end,
 			DescendantAdded = signal(signals.added),
 			GetService = function(_, name)
 				return services[name]
@@ -161,7 +164,12 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 				return found
 			end,
 		},
-		workspace = { CurrentCamera = { CFrame = CFrame.new() } },
+		workspace = { CurrentCamera = { CFrame = CFrame.new() }, Raycast = function()
+			return wall and { Instance = wall }
+		end },
+		RaycastParams = { new = function()
+			return { AddToFilter = function() end }
+		end },
 		os = { clock = function()
 			return clock
 		end },
@@ -170,13 +178,20 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 		end },
 		task = { delay = function(seconds, callback)
 			table.insert(due, { at = clock + seconds, callback = callback })
-		end },
+		end, spawn = function() end },
 		Enum = Enum,
 	}
 	local world = before()
-	local report, stop = luau.load(SOURCE, { environment = env })().follow(function(target)
+	local Sounds = luau.load(SOURCE, { environment = env })()
+	local function pathOf(target)
 		return target.Name
-	end)
+	end
+	if news then
+		Sounds.watch(pathOf, news)
+		act(world)
+		return "", ""
+	end
+	local report, stop = Sounds.follow(pathOf)
 	pass(1)
 	act(world)
 	local lines, faults = report(if fresh then 0.999 else 1, seconds or 30, fresh)
@@ -244,6 +259,7 @@ do -- what a player hears wrong
 			sound("6", { SoundId = "" }),
 			sound("7", { SoundId = "rbxasset://sounds/step.mp3", Looped = true }),
 			sound("8", { SoundId = "rbxasset://sounds/run.mp3", IsLoaded = false }),
+			sound("9", { SoundId = "rbxasset://Renium-0a/1b.ogg", Looped = true }),
 		}
 	end, function(world)
 		for _, each in world do
@@ -255,6 +271,7 @@ do -- what a player hears wrong
 		pass(0.25)
 		halt(world[5])
 		halt(world[8])
+		halt(world[10])
 		world[6].Parent = nil
 		pass(0.5)
 	end)
@@ -263,7 +280,8 @@ do -- what a player hears wrong
 		.. "3b: plays twice at once, also as 3 (at 0 s)\n"
 		.. "2: set in 0.35 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)\n"
 		.. "4: cut off at volume 1 in its loop; fade it out first (at 0.5 s)\n"
-		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)")
+		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)\n"
+		.. "9: cut off at volume 1 in its loop; fade it out first (at 0.5 s)")
 end
 
 do -- what an input played, beside music and steps, one sound still loading
@@ -282,6 +300,71 @@ do -- what an input played, beside music and steps, one sound still loading
 	end, nil, true)
 	same(lines, "2: 0, 2 s long, volume 1\n4: 0, 2 s long, volume 1")
 	same(faults, "4: set in 0.23 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)")
+end
+
+do -- an effect nobody hears under the music, and one that comes through
+	local _, faults = recorded(function()
+		play(sound("1", { Looped = true, PlaybackLoudness = 400 }))
+		return { sound("2", { PlaybackLoudness = 30 }), sound("3", { Volume = 0.3 }), sound("4", { PlaybackLoudness = 0 }) }
+	end, function(world)
+		for _, each in world do
+			play(each)
+			pass(2.1)
+		end
+	end)
+	same(faults, "2: hardly heard: 1 is 13 times louder all the while (at 0 s)")
+end
+
+do -- a radio through walls whose range nobody set
+	local function radio(range)
+		return recorded(function()
+			return sound("1", { Looped = true, RollOffMaxDistance = range, Parent = new("Part", { Position = Vector3.new(52, 0, 0) }) })
+		end, function(world)
+			play(world)
+			pass(1)
+		end)
+	end
+	wall = { Name = "Wall", Anchored = true, Transparency = 0 }
+	local _, faults = radio(10000)
+	same(faults, "1: heard 52 studs away through Wall: its RollOffMaxDistance is still the default 10000")
+	_, faults = radio(200)
+	same(faults, "")
+	wall = nil
+	_, faults = radio(10000)
+	same(faults, "")
+end
+
+do -- a whole game, asked now and then
+	local asked, told = nil, {}
+	news = { beforeAnswers = function(look)
+		asked = look
+	end, add = function(kind, entry)
+		table.insert(told, `{kind} {entry.message}`)
+	end }
+	recorded(function()
+		play(sound("1", { Looped = true }))
+		return { sound("2"), sound("3", { Looped = true }), sound("4", { IsLoaded = false }) }
+	end, function(world)
+		for _, each in world do
+			play(each)
+		end
+		pass(0.03)
+		play(world[1])
+		pass(1)
+		asked()
+		asked()
+		for _ = 1, 2 do
+			play(world[2])
+			pass(0.5)
+			halt(world[2])
+			pass(0.5)
+			asked()
+		end
+		pass(3)
+		asked()
+	end)
+	news = nil
+	same(table.concat(told, "\n"), "sound 3: cut off at volume 1 in its loop; fade it out first")
 end
 
 do -- a button that clicks when it is pressed and when it is let go

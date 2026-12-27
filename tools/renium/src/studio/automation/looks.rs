@@ -1,14 +1,14 @@
 //! Says what looks wrong in a picture that was just taken. The plugin judges
 //! boxes and parts; this measures the letters and icons it asks about in the
 //! picture itself, and tells a fault in full once.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use super::*;
 use crate::system::LockRecover;
 
 const MOST_LINES: usize = 6;
-const REMEMBERED: Duration = Duration::from_secs(600);
+pub(super) const REMEMBERED: Duration = Duration::from_secs(600);
 
 pub(super) type Pixels<'a> = (u32, u32, &'a [u8]);
 type Line = (f64, String);
@@ -30,6 +30,41 @@ pub(super) fn ask(
             Some(Duration::from_secs(3)),
         )
         .unwrap_or_else(|error| json!({ "problem": error.to_string() }))
+}
+
+/// Asks the server which of the parts that look solid to a player and let them
+/// through are solid there. Around the same parts as a moment ago it is not
+/// asked again.
+pub(super) fn let_through(bridge: &BridgeServer, soft: Value) -> Option<Line> {
+    static LAST: Mutex<Option<(Instant, Value, Option<Line>)>> = Mutex::new(None);
+    let parts = soft.as_array()?;
+    if let Some((at, asked, line)) = &*LAST.lock_recover()
+        && at.elapsed() < Duration::from_secs(30)
+        && *asked == soft
+    {
+        return line.clone();
+    }
+    let solid = ask(bridge, BridgeTarget::Server, None, json!({ "soft": soft }));
+    let line = through_line(parts, &solid["solid"]);
+    if solid["ok"] == true {
+        *LAST.lock_recover() = Some((Instant::now(), soft, line.clone()));
+    }
+    line
+}
+
+fn through_line(parts: &[Value], solid: &Value) -> Option<Line> {
+    let solid = solid.as_array()?;
+    let first = parts.get(solid.first()?.as_u64()? as usize - 1)?[3].as_str()?;
+    let more = match solid.len() - 1 {
+        0 => String::new(),
+        more => format!(" and through {more} more parts around it"),
+    };
+    Some((
+        77.,
+        format!(
+            "{first}: players walk through it{more}: CanCollide is on on the server and off on the client"
+        ),
+    ))
 }
 
 /// The faults in what a runtime saw, and Edit under `edit` with it.
@@ -105,6 +140,13 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Edit and a client name the same fault of what both have, each with its
+    // own numbers.
+    let mut named_now = HashSet::new();
+    lines.retain(|(_, line)| {
+        let (place, fault) = line.split_once(": ").unwrap_or((line, ""));
+        named_now.insert(format!("{place}: {}", play_news::without_numbers(fault)))
+    });
     let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
@@ -215,6 +257,10 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
             continue;
         };
         let (right, low) = (right / across, low / down);
+        if ink["even"] == true {
+            lines.extend(uneven_sign(path, &frame, (right, low), (across, down)));
+            continue;
+        }
         let text = ink["text"].as_str();
         let slack = |outer: f64, inner: f64, scale: f64| (outer - inner).max(0.) / scale;
         let least_right = (0.06 * slack(frame.width, expected.width, across))
@@ -257,6 +303,30 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
     for (index, more) in alike.into_values().filter(|(_, more)| *more > 0) {
         lines[index].1 += &format!(" (and {more} more like it)");
     }
+}
+
+/// A cross or a plus that sits beside the middle of its button. It is the same
+/// on all sides, so already a pixel or two show.
+fn uneven_sign(
+    path: &str,
+    frame: &Area,
+    (right, low): (f64, f64),
+    (across, down): (f64, f64),
+) -> Option<Line> {
+    let side = (frame.width / across).min(frame.height / down);
+    if right.hypot(low) < (0.035 * side).max(1.2) {
+        return None;
+    }
+    let far = |off: f64, less: &str, more: &str| {
+        let side = if off < 0. { less } else { more };
+        (off.abs() >= 0.5).then(|| format!("{:.1} px {side}", off.abs()))
+    };
+    let off = [far(right, "left", "right"), far(low, "up", "down")];
+    let off = off.into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    Some((
+        40.,
+        format!("{path}: its sign is drawn {off} of the middle"),
+    ))
 }
 
 /// Letters with nothing drawn behind them that hardly stand out from the world
@@ -445,6 +515,24 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn what_only_the_server_holds_solid_is_named_once() {
+        let part = |name: &str| json!([1.5, 2, 3, name]);
+        let parts = [
+            part("Workspace.Bed"),
+            part("Workspace.Fern"),
+            part("Workspace.Sofa"),
+        ];
+        assert!(through_line(&parts, &json!([])).is_none());
+        assert!(through_line(&parts, &Value::Null).is_none());
+        let line = |solid: Value| through_line(&parts, &solid).unwrap().1;
+        assert!(line(json!([3])).starts_with("Workspace.Sofa: players walk through it: "));
+        assert!(
+            line(json!([1, 3]))
+                .starts_with("Workspace.Bed: players walk through it and through 1 more parts")
+        );
+    }
+
     /// The picture is drawn at twice the size the boxes are given in.
     #[test]
     fn letters_and_icons_are_measured_where_they_are_drawn() {
@@ -478,6 +566,20 @@ mod tests {
         assert_eq!(
             told_of(&[button, halves, letters(262, 232)], label("PLAY")),
             none
+        );
+
+        let cross = |x, y| {
+            let mut ink = label("X");
+            ink["box"] = json!([100, 100, 40, 40]);
+            ink["ink"] = json!([112, 108, 16, 24]);
+            ink["even"] = json!(true);
+            told_of(&[([200, 200, 80, 80], BLUE), ([x, y, 24, 24], WHITE)], ink)
+        };
+        assert_eq!(cross(228, 228), none);
+        assert_eq!(cross(229, 227), none, "half a pixel");
+        assert_eq!(
+            cross(230, 225),
+            ["Hud.Play: its sign is drawn 1.0 px right and 1.5 px up of the middle"]
         );
 
         let icon = json!({
@@ -667,6 +769,10 @@ mod tests {
                 "could not look at everything: no camera"
             ]
         );
+        let steam = |share: u32| json!([{ "t": format!("Workspace.Pot.Steam: {share} % of its particles fly through Workspace.Roof"), "w": 64 }]);
+        let both = json!({ "world": steam(36), "edit": { "world": steam(34) } });
+        let both = told(&bridge, lines(&both, None), false).unwrap();
+        assert_eq!(both.len(), 1, "{both:?}");
         let alike = json!({ "world": (0..8).map(|i| json!({ "t": format!("Workspace.Rock[{i}]: has no texture"), "w": 60 }))
             .chain([json!({ "t": "Workspace.Door: does nothing", "w": 40 })]).collect::<Vec<_>>() });
         let alike = told(&bridge, lines(&alike, None), false).unwrap();

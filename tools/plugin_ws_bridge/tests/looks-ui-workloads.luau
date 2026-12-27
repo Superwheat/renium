@@ -265,6 +265,21 @@ local wrong = {
 		{ "Card.Coins: text and background are both 240,240,240, nobody can read it" },
 	},
 	{
+		"grey letters on a grey that is hardly another",
+		PC,
+		{ { "Card", 600, 300, 400, 200, { back = 1, ground = { 52, 52, 56 } }, { "Note", 20, 20, 250, 30, { text = "Sold out", color = { 70, 70, 74 } } } } },
+		{ "Card.Note: text 70,70,74 hardly stands out from its background 52,52,56" },
+	},
+	{
+		"a message that ends on the crosshair",
+		PC,
+		{
+			{ "Crosshair", 957, 537, 6, 6, { back = 1, pill = true } },
+			{ "Message", 760, 520, 400, 40, { text = "Your bag is full", tw = 200, size = 24, layer = { order = 5, index = 2 } } },
+		},
+		{ "Message: its text lies on Crosshair" },
+	},
+	{
 		"a line of specks",
 		PC,
 		{ { "Card", 600, 300, 400, 200, PANEL, { "Note", 20, 20, 250, 20, { text = "Offer ends at midnight", size = 5, color = { 20, 20, 20 } } } } },
@@ -425,6 +440,17 @@ local good = {
 			{ "List", 0, 0, 500, 300, { clips = true, reach = { x = 600, y = 300, w = 500, h = 600 } }, { "Late", 0, 330, 130, 40, button({ z = 9 }) }, { "Later", 60, 350, 130, 40, button({ z = 9 }) } },
 			{ "Note", 0, 335, 500, 30, { text = "Restocks every hour", tw = 220, ax = 0 } },
 		},
+	} },
+	{ "clear buttons that catch every click, and boards along the edges of the screen", PHONE, {
+		{ "Catch", 0, 0, 874, 402, { press = true } },
+		{ "Left", 0, 0, 120, 402, PANEL },
+		{ "Top", 0, 0, 874, 60, PANEL },
+	} },
+	{ "a count on its own slot, grey letters that can be read, and a message beside the crosshair", PC, {
+		{ "Slot", 900, 980, 70, 70, PANEL, { "Dot", 30, 30, 10, 10, { back = 1 } }, { "Count", 0, 20, 70, 30, { text = "12", z = 3 } } },
+		{ "Card", 600, 300, 400, 200, { back = 1, ground = { 35, 35, 40 } }, { "Note", 20, 20, 250, 30, { text = "Sold out", color = { 85, 85, 90 } } } },
+		{ "Crosshair", 957, 537, 6, 6, { back = 1 } },
+		{ "Message", 760, 560, 400, 40, { text = "Your bag is full", tw = 200, size = 24 } },
 	} },
 	{ "a button that grows from its middle", PC, {
 		{ "Shop", 32, 497, 176, 66, button({ anchor = { 0.5, 0.5 }, rest = { x = 40, y = 500, w = 160, h = 60 } }) },

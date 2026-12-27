@@ -6,6 +6,16 @@
 local BridgeUiFaults = {}
 
 local WINDOW_SHARE = 0.12
+-- The most pixels on a side of a crosshair, a dot or another small mark.
+local MARK = 40
+-- Letters closer in brightness to their ground than this are guessed, not read.
+local LEAST_CONTRAST = 1.45
+-- Signs that are the same on all sides, so that one pixel beside the middle
+-- shows, as letters and as the names of icons.
+local EVEN_SIGNS = {}
+for _, sign in { "x", "X", "×", "✕", "✖", "⨯", "+", "＋", "x-large", "plus", "plus-large" } do
+	EVEN_SIGNS[sign] = true
+end
 local NO_PADDING = { l = 0, t = 0, r = 0, b = 0 }
 local EVERYWHERE = { x = -1e6, y = -1e6, w = 2e6, h = 2e6 }
 
@@ -44,6 +54,11 @@ end
 local function overlap(a, b)
 	local x, y = math.max(a.x, b.x), math.max(a.y, b.y)
 	return { x = x, y = y, w = math.min(far(a, ACROSS), far(b, ACROSS)) - x, h = math.min(far(a, DOWN), far(b, DOWN)) - y }
+end
+
+-- What reaches across the screen catches clicks, dims or frames it.
+local function spans(element, screen)
+	return element.w >= 0.98 * screen.w or element.h >= 0.98 * screen.h
 end
 
 local function apart(a, b)
@@ -322,7 +337,7 @@ local function underRoblox(element, box, least, say, screen)
 end
 
 function rules.offScreen(element, say, screen)
-	if not readable(element) then
+	if not readable(element) or element.ink == nil and fills(element, screen, 0.5) then
 		return
 	end
 	local box = if element.press then element else element.ink
@@ -363,7 +378,7 @@ function rules.windowUnderRoblox(element, say, screen)
 	while holder and (not holder.drawn or fills(holder, screen, 0.9)) do
 		holder = holder.parent
 	end
-	if holder == nil and element.solid and area(element) >= WINDOW_SHARE * area(screen) and element.w < 0.98 * screen.w then
+	if holder == nil and element.solid and area(element) >= WINDOW_SHARE * area(screen) and not spans(element, screen) then
 		underRoblox(element, element, 12, say, screen)
 	end
 end
@@ -588,6 +603,7 @@ function rules.offCenter(element, say, screen, inks)
 	if bare and only then
 		measured.color, measured.text = only.color, only.text
 	end
+	measured.even = only ~= nil and EVEN_SIGNS[only.text or only.icon] or nil
 	for _, axis in AXES do
 		local length = element[axis.len]
 		local before, after = box[axis.at] - element[axis.at], far(element, axis) - far(box, axis)
@@ -810,8 +826,26 @@ local function overlaps(elements, solids, say, screen)
 			end
 		end
 	end
+	local marks = {}
+	for _, solid in solids do
+		if #solid.kids == 0 and solid.ink == nil and not solid.hidden and not solid.turned and math.max(solid.w, solid.h) <= MARK and math.min(solid.w, solid.h) >= 2 then
+			table.insert(marks, solid)
+		end
+	end
 	for index, a in texts do
 		local ink = a.ink
+		for _, mark in marks do
+			if
+				mark.order < a.order
+				and mark.front ~= a.front
+				and sharedArea(ink, mark) >= 0.5 * area(mark)
+				and shared(ink, mark, DOWN) >= 2
+				and not meant(mark, a)
+				and whole(a, ink)
+			then
+				say(a, 71, "its text lies on %s", { other = mark })
+			end
+		end
 		for other = index + 1, #texts do
 			local b = texts[other]
 			local across = shared(ink, b.ink, ACROSS)
@@ -871,18 +905,35 @@ local function sameColor(a, b): boolean
 	return a ~= nil and b ~= nil and math.max(math.abs(a[1] - b[1]), math.abs(a[2] - b[2]), math.abs(a[3] - b[3])) <= 8
 end
 
--- Letters in the color of the one plain box that is drawn behind them, with
--- nothing between the two and nothing on top. What stands behind letters with
--- nothing drawn there only the capture shows.
+local function brightness(color): number
+	local function part(value: number): number
+		return (value / 255) ^ 2.2
+	end
+	return 0.2126 * part(color[1]) + 0.7152 * part(color[2]) + 0.0722 * part(color[3])
+end
+
+-- How many times brighter the brighter of two colors is, as WCAG counts it.
+local function contrast(a, b): number
+	local one, other = brightness(a), brightness(b)
+	return (math.max(one, other) + 0.05) / (math.min(one, other) + 0.05)
+end
+
+local function isFaint(color, ground): boolean
+	return color ~= nil and ground ~= nil and contrast(color, ground) < LEAST_CONTRAST
+end
+
+-- Letters in the color, or nearly the brightness, of the one plain box that is
+-- drawn behind them, with nothing between the two and nothing on top. What
+-- stands behind letters with nothing drawn there only the capture shows.
 local function lostText(element, seen, say, inks)
 	local ink = element.ink
 	if ink == nil or element.hidden or element.turned or element.color == nil or element.outlined or area(ink) == 0 then
 		return
 	end
 	local behind = if element.back > 0.05 then element else nil
-	local plain, bare = behind ~= nil and sameColor(element.color, element.ground), behind == nil
+	local plain, bare = behind ~= nil and isFaint(element.color, element.ground), behind == nil
 	for _, other in if plain or behind then {} else seen do
-		plain = plain or other.order < element.order and other.back >= 0.95 and sameColor(element.color, other.ground)
+		plain = plain or other.order < element.order and other.back >= 0.95 and isFaint(element.color, other.ground)
 		bare = bare and (other == element or not other.drawn or sharedArea(other, ink) == 0)
 	end
 	if bare then
@@ -900,8 +951,12 @@ local function lostText(element, seen, say, inks)
 			end
 		end
 	end
-	if behind and behind.back >= 0.95 and behind.art == 0 and not behind.turned and sameColor(element.color, behind.ground) and fills(behind, ink, 0.99) then
+	if behind == nil or behind.back < 0.95 or behind.art > 0 or behind.turned or not isFaint(element.color, behind.ground) or not fills(behind, ink, 0.99) then
+		return
+	elseif sameColor(element.color, behind.ground) then
 		say(element, 88, `text and background are both {table.concat(element.color, ",")}, nobody can read it`)
+	else
+		say(element, 57, `text {table.concat(element.color, ",")} hardly stands out from its background {table.concat(behind.ground, ",")}`, { group = "faint", at = element.front })
 	end
 end
 
