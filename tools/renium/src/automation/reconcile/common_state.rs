@@ -72,6 +72,45 @@ pub(crate) struct SentEdit {
     /// Whether what Studio changed in the same places since stays.
     #[serde(default)]
     merged: bool,
+    #[serde(skip)]
+    stores: EditedStores,
+}
+
+/// The stores that a command changed, by their paths, once something read them.
+#[derive(Clone, Default)]
+struct EditedStores(Arc<Mutex<BTreeMap<PathBuf, Arc<EditedStore>>>>);
+
+impl std::fmt::Debug for EditedStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EditedStores")
+    }
+}
+
+/// A store from before a command and after it, and what `edited_between` finds.
+struct EditedStore {
+    sides: [Arc<Store>; 2],
+    edited: OnceLock<Option<AHashSet<String>>>,
+}
+
+impl EditedStore {
+    /// Never from a job of the thread pool: a pool thread that helps to find
+    /// them would take that job and wait for itself.
+    fn edited(&self) -> Result<&AHashSet<String>> {
+        let edited = || edited_between(self.sides.each_ref()).ok();
+        let edited = self.edited.get_or_init(edited).as_ref();
+        edited.context("What the command changed in a store cannot be read")
+    }
+
+    /// Those instances and what holds them in one of the two, where each has
+    /// them.
+    fn edited_rows(&self) -> Result<[Rows; 2]> {
+        let edited = self.edited()?;
+        let [then, now] = self.sides.each_ref().map(|store| store.document());
+        let sides = [then?, now?].map(|document| Rows::named(document, edited));
+        let ids = sides.iter().flat_map(|side| side.at.keys());
+        let ids = ids.cloned().collect::<AHashSet<_>>();
+        Ok(sides.map(|side| Rows::named(side.document, &ids)))
+    }
 }
 
 impl SentEdit {
@@ -86,7 +125,56 @@ impl SentEdit {
             taken_in: context::taken_in(),
             lacking: false,
             merged: false,
+            stores: EditedStores::default(),
         })
+    }
+
+    /// The store at `path` from before the command and after it, where `kept`
+    /// has both.
+    fn edited_store(
+        &self,
+        root: &Path,
+        kept: &KeptPieces<'_>,
+        (path, sides): (&PathBuf, &Sides),
+    ) -> Result<Option<Arc<EditedStore>>> {
+        let mut stores = self.stores.0.lock_recover();
+        if let Some(store) = stores.get(path) {
+            return Ok(Some(Arc::clone(store)));
+        }
+        let now = read_file_if_present(&root.join(path))?;
+        let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
+        let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+            return Ok(None);
+        };
+        let store = Arc::new(EditedStore {
+            sides: [before, after].map(Store::of),
+            edited: OnceLock::new(),
+        });
+        stores.insert(path.clone(), Arc::clone(&store));
+        Ok(Some(store))
+    }
+
+    /// Begins to read the stores whose instances the command changed, and those
+    /// of the last sync of `files`: the request asks about them once it knows
+    /// what Studio changed.
+    pub(crate) fn read_ahead(&self, root: &Path, files: SyncedFiles) {
+        let (edit, root) = (self.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            let entry = [SyncHistory::of_id(&root, &edit.entry)?];
+            let kept = KeptPieces::of(&entry);
+            for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
+                if let Some(store) = edit.edited_store(&root, &kept, (path, sides))?
+                    && !same_structure_frame(&store.sides[0].bytes, &store.sides[1].bytes)
+                {
+                    std::thread::scope(|threads| {
+                        let last = || files.kept(path).map(|last| Store::of(last).document());
+                        threads.spawn(last);
+                        store.edited().map(drop)
+                    })?;
+                }
+            }
+            anyhow::Ok(())
+        });
     }
 
     /// The files that the command changed.
@@ -150,20 +238,18 @@ impl SentEdit {
             if is_in_order && last.is_none() {
                 continue;
             }
-            let now = read_file_if_present(&root.join(path))?;
-            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
-            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+            let Some(store) = self.edited_store(root, &kept, (path, sides))? else {
                 continue;
             };
-            let last = last.filter(|_| !same_structure_frame(&before, &after));
+            let [before, after] = &store.sides;
+            let last = last.filter(|_| !same_structure_frame(&before.bytes, &after.bytes));
             if is_in_order && last.is_none() {
                 continue;
             }
-            let [before, after] = [before, after].map(Store::of);
-            let edited = edited_between([&before, &after])?;
-            let [then, stands] = [before.rows()?, after.rows()?];
-            if let Some(last) = last.map(Store::of) {
-                let last = last.rows()?;
+            let edited = store.edited()?;
+            let [then, stands] = &store.edited_rows()?;
+            if let Some(last) = last {
+                let last = Rows::named(SettingsBytecode::held_structure(&last)?, edited);
                 let is_sent = |id: &String| {
                     let place = stands.place(id);
                     then.place(id) != place && last.place(id) == place
@@ -186,9 +272,9 @@ impl SentEdit {
                 }
             }
             let service = bytecode_service_name(&stands.document, path, "");
-            let was = before.values_of(&edited)?;
+            let was = before.values_at(&then.at_ids(edited))?;
             let mut leads_out = false;
-            for (id, now) in &after.values_of(&edited)? {
+            for (id, now) in &after.values_at(&stands.at_ids(edited))? {
                 let given = |(name, value): &(&String, &Value)| {
                     let was = was.get(id).and_then(|was| was.properties.get(*name));
                     was != Some(*value)
@@ -205,6 +291,10 @@ impl SentEdit {
                 }
             }
             leads_out &= !known;
+            let then = Rows::named(
+                Arc::clone(&then.document),
+                then.at.keys().chain(&named).collect::<Vec<_>>(),
+            );
             let target = storage::store_target(path).unwrap_or_default();
             let may_be_apart = |parent: &String| {
                 reordered.as_ref().is_none_or(|parents| {
@@ -245,21 +335,22 @@ impl SentEdit {
             if last.as_ref().map(|last| held(last).0) == sides[0] {
                 continue;
             }
-            let store = root.join(path);
-            let now = read_file_if_present(&store)?;
-            let whole = |held: &Option<Held>| kept.whole(held.as_ref()?, now.as_deref());
-            let [Some(before), Some(after)] = sides.each_ref().map(whole) else {
+            let Some(read) = self.edited_store(root, &kept, (path, sides))? else {
                 continue;
             };
-            if (last.as_ref()).is_some_and(|last| same_structure_frame(last, &before)) {
+            let store = root.join(path);
+            let before = &read.sides[0];
+            if (last.as_ref()).is_some_and(|last| same_structure_frame(last, &before.bytes)) {
                 continue;
             }
-            let last = last.map(Store::of);
-            let [before, after] = [before, after].map(Store::of);
-            let edited = edited_between([&before, &after])?;
-            let [then, stands] = [before.rows()?, after.rows()?];
-            let last = last.as_ref().map(|last| last.rows()).transpose()?;
-            let is_new = |id: &&String| last.is_none_or(|last| !last.at.contains_key(*id));
+            let edited = read.edited()?;
+            let [then, stands] = &read.edited_rows()?;
+            let known = then.at.keys().chain(stands.at.keys());
+            let known = known.cloned().collect::<AHashSet<_>>();
+            let last = last.map(|last| SettingsBytecode::held_structure(&last));
+            let last = last.transpose()?.map(|last| Rows::named(last, &known));
+            let is_new =
+                |id: &&String| (last.as_ref()).is_none_or(|last| !last.at.contains_key(*id));
             let topmost = |id: &String| {
                 let side = if then.at.contains_key(id) {
                     then
@@ -277,7 +368,7 @@ impl SentEdit {
             let rows = decode_rows_with_structure(&before.bytes, &then.document.instances, &rows)?;
             let left = super::push_flow::left_behind(root, &rows, files)?;
             left_any |= !left.ids.is_empty();
-            let ids = edited.into_iter().chain(came).collect::<Vec<_>>();
+            let ids = edited.iter().cloned().chain(came).collect::<Vec<_>>();
             chosen.files.push(store.clone());
             (chosen.files).extend(crate::bytecode::edit::pushed_script_files(
                 &store,
@@ -423,23 +514,25 @@ impl SentEdit {
     pub(super) fn removed(&self, root: &Path) -> Result<Vec<Vec<String>>> {
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let kept = KeptPieces::of(&entry);
-        let (mut before, mut after) = (Vec::new(), HashSet::new());
+        let (mut before, mut after) = (Vec::new(), Vec::new());
         for (store, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
             let path = root.join(store);
             let now = read_file_if_present(&path)?;
             let rows = |held: &Held| {
                 let bytes = kept.whole(held, now.as_deref());
                 let bytes = bytes.context("The history does not hold what the command changed")?;
-                SettingsBytecode::decode_structure(&bytes)
+                SettingsBytecode::held_structure(&bytes)
             };
             let [held, left] = sides.each_ref().map(Option::as_ref);
             before.extend(held.map(rows).transpose()?.map(|rows| (path, rows)));
-            let left = left.map(rows).transpose()?.unwrap_or_default().instances;
-            after.extend(left.into_iter().map(|row| row.settings_id));
+            after.extend(left.map(rows).transpose()?);
         }
+        let after = (after.iter().flat_map(|store| &store.instances))
+            .map(|row| row.settings_id.as_str())
+            .collect::<AHashSet<_>>();
         let removed = before.iter().flat_map(|(path, document)| {
             let rows = &document.instances;
-            let is_gone = |row: &usize| !after.contains(&rows[*row].settings_id);
+            let is_gone = |row: &usize| !after.contains(rows[*row].settings_id.as_str());
             let topmost = (0..rows.len())
                 .filter(|row| {
                     is_gone(row) && !rows[*row].parent_index.is_some_and(|at| is_gone(&at))
@@ -472,7 +565,7 @@ pub(crate) type Reordered = Option<Vec<Vec<String>>>;
 
 /// Whether one of the instances at `rows`, or one that holds it, has same-named
 /// siblings in a parent whose children `may_be_apart`.
-fn among_namesakes(
+pub(super) fn among_namesakes(
     store: &SettingsBytecode,
     rows: &[usize],
     may_be_apart: impl Fn(&String) -> bool + Copy,
@@ -480,21 +573,20 @@ fn among_namesakes(
     if rows.is_empty() {
         return false;
     }
-    let named = |row: usize| {
-        let row = &store.instances[row];
-        (row.parent_index, row.name.as_str())
-    };
-    let mut counts = AHashMap::<_, usize>::new();
-    for row in 0..store.instances.len() {
-        *counts.entry(named(row)).or_default() += 1;
-    }
-    let way =
-        |row: &usize| std::iter::successors(Some(*row), |row| store.instances[*row].parent_index);
-    (rows.iter().flat_map(way)).any(|row| {
-        let parent = store.instances[row].parent_index;
-        let parent = parent.map(|parent| &store.instances[parent].settings_id);
-        counts[&named(row)] > 1 && parent.is_some_and(may_be_apart)
-    })
+    let rows_of = &store.instances;
+    let way = |row: &usize| std::iter::successors(Some(*row), |row| rows_of[*row].parent_index);
+    let groups = (rows.iter().flat_map(way))
+        .filter_map(|row| Some((rows_of[row].parent_index?, rows_of[row].name.as_str())))
+        .collect::<AHashSet<_>>();
+    let mut parents = groups.iter().map(|(at, _)| *at).collect::<AHashSet<_>>();
+    parents.retain(|parent| may_be_apart(&rows_of[*parent].settings_id));
+    let mut found = AHashSet::new();
+    !parents.is_empty()
+        && rows_of.iter().any(|row| {
+            let at = row.parent_index.filter(|parent| parents.contains(parent));
+            let group = at.map(|parent| (parent, row.name.as_str()));
+            group.is_some_and(|group| groups.contains(&group) && !found.insert(group))
+        })
 }
 
 /// The value that `row` holds under `name`, an attribute's with `@` before it.
@@ -2024,9 +2116,17 @@ impl Store {
         self.rows.get().context("The rows were just read")
     }
 
+    /// Those alone, where none is looked for by its id.
+    fn document(&self) -> Result<Arc<SettingsBytecode>> {
+        match self.rows.get() {
+            Some(rows) => Ok(Arc::clone(&rows.document)),
+            None => SettingsBytecode::held_structure(&self.bytes),
+        }
+    }
+
     /// The instances at `rows` with their values.
     fn values(&self, rows: &[usize]) -> Result<Vec<SettingsBytecodeInstance>> {
-        let instances = &self.rows()?.document.instances;
+        let instances = &self.document()?.instances;
         rows_as_whole(
             instances,
             instances_at(&self.bytes, instances, rows)?,
@@ -2063,8 +2163,12 @@ impl Store {
         &self,
         ids: impl IntoIterator<Item = &'a String>,
     ) -> Result<HashMap<String, SettingsBytecodeInstance>> {
-        let values = self.values(&self.rows()?.at_ids(ids))?;
-        let values = values.into_iter();
+        self.values_at(&self.rows()?.at_ids(ids))
+    }
+
+    /// The ones at `rows`, by their id.
+    fn values_at(&self, rows: &[usize]) -> Result<HashMap<String, SettingsBytecodeInstance>> {
+        let values = self.values(rows)?.into_iter();
         Ok(values.map(|row| (row.settings_id.clone(), row)).collect())
     }
 
@@ -2127,6 +2231,28 @@ struct Rows {
 impl Rows {
     fn of(document: Arc<SettingsBytecode>) -> Self {
         let at = Arc::new(document.rows_of_ids());
+        Self { document, at }
+    }
+
+    /// Of the instances of `document` those that `ids` name and what holds
+    /// them.
+    fn named<'a>(
+        document: Arc<SettingsBytecode>,
+        ids: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let ids = ids.into_iter().collect::<AHashSet<_>>();
+        let instances = &document.instances;
+        let rows = (instances.par_iter()).positions(|row| ids.contains(&row.settings_id));
+        let mut at = AHashMap::new();
+        for row in rows.collect::<Vec<_>>() {
+            let mut above = Some(row);
+            while let Some(row) = above
+                && at.insert(instances[row].settings_id.clone(), row).is_none()
+            {
+                above = instances[row].parent_index;
+            }
+        }
+        let at = Arc::new(at);
         Self { document, at }
     }
 
@@ -2211,7 +2337,6 @@ pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashS
         return Ok(AHashSet::new());
     }
     let _span = crate::app::profile::span("edited instances found");
-    let [then, now] = [before.rows()?, after.rows()?];
     if is_block_store(&before.bytes)
         && is_block_store(&after.bytes)
         && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
@@ -2222,6 +2347,7 @@ pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashS
         });
         return Ok(ids.collect());
     }
+    let [then, now] = [before.rows()?, after.rows()?];
     Ok(then.at.keys().chain(now.at.keys()).cloned().collect())
 }
 

@@ -715,6 +715,24 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    #[test]
+    fn a_new_script_does_not_go_to_the_instance_of_one_that_moved_from_its_file() {
+        let (root, mut args) = edited_crate();
+        let file = PathBuf::from("src/Workspace/Honk.luau");
+        fs::create_dir_all(root.join("src/Workspace")).unwrap();
+        fs::write(root.join(&file), "return 1\n").unwrap();
+        args.edited_values.clear();
+        args.target_settings_ids.clear();
+        args.changed_paths = vec![root.join(&file)];
+        args.told = Some(std::sync::mpsc::channel().0);
+        args.last_sync = Some(Arc::new([(file, String::new())].into()));
+        let (bridge, peer) = scripted_bridge(Vec::new());
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(error.is::<ScriptLeft>(), "{error:#}");
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// No store tells of the scripts of a project that was never pulled.
     #[test]
     fn a_new_script_goes_below_the_script_that_holds_it() {
@@ -3306,6 +3324,18 @@ impl std::fmt::Display for EditedAreMissing {
 }
 impl std::error::Error for EditedAreMissing {}
 
+/// The store no longer has the script that a named file held at the last sync:
+/// what Studio has there can be another one's in the files now.
+#[derive(Debug)]
+pub(crate) struct ScriptLeft;
+
+impl std::fmt::Display for ScriptLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "A new script has the place of one that moved")
+    }
+}
+impl std::error::Error for ScriptLeft {}
+
 /// What Studio never had of what the push of a file needs, found before
 /// anything changed.
 #[derive(Debug, Default)]
@@ -3792,6 +3822,10 @@ const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 /// the import that brings them; fewer are read with the others.
 const LEFT_NEW_ROWS_MIN: usize = if cfg!(test) { 1 } else { 1024 };
 
+/// That import converts the whole store, so the new ones are at least one in
+/// this many of its instances.
+const LEFT_NEW_ROWS_SHARE: usize = if cfg!(test) { usize::MAX } else { 8 };
+
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
@@ -3956,7 +3990,7 @@ pub(crate) fn document_of_targets(
     }
     let mut new = HashSet::new();
     let below = |index: &usize| read[*index] && !chosen(&document.instances[*index]);
-    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN
+    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN.max(count / LEFT_NEW_ROWS_SHARE)
         && let Some(synced) = synced()
     {
         let synced = (synced.instances.iter())
@@ -10051,6 +10085,14 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             && exists_as_file
             && let Some(spec) = inferred_spec.as_ref()
         {
+            if args.told.is_some()
+                && args.sent_edit.is_none()
+                && let Some(last_sync) = &args.last_sync
+                && (absolute_path.strip_prefix(&args.project.project_root))
+                    .is_ok_and(|path| last_sync.contains_key(path))
+            {
+                return Err(ScriptLeft.into());
+            }
             bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
             let index = source_children
                 .get_mut(&service)

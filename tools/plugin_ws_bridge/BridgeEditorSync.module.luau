@@ -680,6 +680,7 @@ local function rememberMatchedSettingsInstance(
 			ctx.matchedSettingsIdByInstance = setmetatable({}, { __mode = "k" })
 		end
 		if ctx.matchedSettingsIdByInstance[instance] ~= settingsId then
+			BridgeEditorSync._giveUpId(session, serviceName, instance, ctx)
 			ctx.matchedSettingsIdByInstance[instance] = settingsId
 			ctx.matchedSettingsIdVersion = (tonumber(ctx.matchedSettingsIdVersion) or 0) + 1
 		end
@@ -715,6 +716,24 @@ function BridgeEditorSync._keepIdentity(session: { [string]: any }, serviceName:
 		if former.byInstance[bound] == nil then
 			former.byInstance[bound] = ids[bound] or false
 		end
+	end
+end
+
+-- An instance that a push gives another id no longer goes by the one it had: a
+-- row with that id is another instance's now.
+function BridgeEditorSync._giveUpId(session: { [string]: any }?, serviceName: string, instance: Instance, ctx: { [string]: any })
+	local former = ctx.matchedSettingsIdByInstance[instance]
+	local serviceMatches = ctx.matchedSettingsInstancesByService[serviceName]
+	if former == nil or serviceMatches[former] ~= instance then
+		return
+	end
+	if session ~= nil then
+		BridgeEditorSync._keepIdentity(session, serviceName, former, instance, ctx)
+	end
+	serviceMatches[former] = nil
+	local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
+	if type(cached) == "table" and type(cached.lookup) == "table" and cached.lookup[former] == instance then
+		cached.lookup[former] = nil
 	end
 end
 
@@ -1004,6 +1023,9 @@ local function rememberImportedIdentities(prepared: { any }, ctx: { [string]: an
 			end
 			serviceMatches[settingsId] = target
 			if settingsId ~= "1" and (first ~= 100 or strSub(settingsId, 1, 6) ~= "debug:") and byInstance[target] ~= settingsId then
+				if byInstance[target] ~= nil then
+					BridgeEditorSync._giveUpId(session, group.serviceName, target, ctx)
+				end
 				byInstance[target] = settingsId
 				versionBumps += 1
 			end

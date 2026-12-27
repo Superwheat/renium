@@ -561,6 +561,9 @@ fn follow_as_found(
         stood: HashSet::new(),
         went: Vec::new(),
     };
+    if matches!(reach, Reach::Some(_)) {
+        stores.note_replaced(&files, &edited)?;
+    }
     let (mut moves, left, gone) = stores.moved_scripts(&gone, &files, &edited, whole, bridge)?;
     if whole && reach == Reach::Whole && !stores.away.is_empty() {
         stores.refuse_taken_along(&gone, &changed)?;
@@ -588,7 +591,9 @@ fn follow_as_found(
         let along =
             |script: &Script| place_key(&stores.gone_to(&script.at)) != place_key(&script.from);
         let along = gone.into_iter().filter(along).collect::<Vec<_>>();
-        stores.add_and_remove(&[], &along)?;
+        let new = left.into_iter().filter(|file| stores.is_left(file));
+        let new = new.collect::<Vec<_>>();
+        stores.add_and_remove(&new, &along)?;
     }
     // Only a push asks which stores go together.
     changed.extend(stores.away.iter().cloned());
@@ -702,11 +707,13 @@ pub(crate) fn list_where_moved(
 /// place where it sends a store. A push of chosen files follows where one of
 /// them moved, and sends the moved instances too, and the scripts that are
 /// gone from a chosen folder, but no other edit of the stores those are in. A
-/// merged edit leaves the other scripts as they are.
+/// merged edit leaves the other scripts as they are. `left` tells that a script
+/// moved away from a chosen file that is there.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
     args: &mut PushEditorChangesArgs,
+    left: bool,
 ) -> Result<()> {
     if args.verify
         || args.merged_from.is_some()
@@ -742,12 +749,16 @@ pub(crate) fn follow_before_push(
     let reach = match sends_store {
         true if args.replace_studio => Reach::Replacing,
         true => Reach::Whole,
-        false if chosen.iter().any(moved) => Reach::Some(&some),
+        false if left || chosen.iter().any(moved) => Reach::Some(&some),
         false => return Ok(()),
     };
     let folders = (root, Path::new(&context.source));
     let followed = follow_moves(folders, &synced, Some(bridge), reach)?;
     let too = with_moved(context, &synced, followed, &some)?;
+    // A file that came back meanwhile is a new script's, which has no instance.
+    if too.iter().any(|path| is_source_path(path) && !moved(path)) {
+        follow_moves(folders, &synced, Some(bridge), reach)?;
+    }
     args.only_named |= !sends_store && !too.is_empty();
     args.changed_paths.extend(too);
     Ok(())
@@ -1254,6 +1265,38 @@ impl Stores<'_> {
         Ok(places)
     }
 
+    /// Notes the scripts that a store of the `edited` ones has elsewhere than
+    /// the last sync, where each has its file and that of a new one stands
+    /// where it was.
+    fn note_replaced(&mut self, on_disk: &[PathBuf], edited: &BTreeSet<String>) -> Result<()> {
+        let mut left = BTreeMap::<String, HashMap<String, Place>>::new();
+        let synced = on_disk.iter().filter(|path| self.is_synced(path));
+        let places = synced.filter_map(|path| self.folders.place(path));
+        let places = places.filter(|at| edited.contains(&at[0]));
+        for at in places.collect::<Vec<_>>() {
+            if self.store(&at[0])?.at(&at).is_some() {
+                continue;
+            }
+            let last = self.last(&at[0])?;
+            if let Some(row) = last.at(&at).filter(|row| last.is_script(*row)) {
+                let ids = left.entry(at[0].clone()).or_default();
+                ids.insert(last.id(row).to_string(), at);
+            }
+        }
+        for (service, left) in left {
+            for (id, now) in self.now_at(&service, left.keys().cloned().collect())? {
+                let is_its_file = |path: &&PathBuf| {
+                    let at = self.folders.place(path);
+                    at.is_some_and(|at| place_key(&at) == place_key(&now))
+                };
+                if let Some(path) = on_disk.iter().find(is_its_file) {
+                    self.note(left[&id].clone(), now, path.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The scripts of `service` whose files are gone from where its store has
     /// them, which the last sync may have left elsewhere.
     fn left_behind(
@@ -1561,6 +1604,13 @@ impl Stores<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the new `file` stands where a script was before it moved.
+    fn is_left(&self, file: &NewFile) -> bool {
+        let at = place_key(&self.names_from_root(&file.at));
+        let mut moved = self.followed.iter().filter(|moved| moved.from != moved.to);
+        !self.staged && moved.any(|moved| place_key(&moved.from) == at)
     }
 
     fn names_from_root(&self, place: &Place) -> Place {

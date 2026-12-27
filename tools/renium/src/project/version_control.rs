@@ -3,10 +3,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
@@ -3455,7 +3454,6 @@ fn stores_beside<const N: usize>(
         None,
         (&shared, None, with_unique_ids),
     )?;
-    let base_by_id = LazyLock::new(|| rows_by_id(&structure.instances));
     let count = structure.instances.len();
     let known = (&*shared, Some(&base_rows), with_unique_ids);
     let beside = |store: &BlockStore<'_>| {
@@ -3465,16 +3463,15 @@ fn stores_beside<const N: usize>(
             return Ok((rows, in_place.clone(), in_place));
         }
         let own = store.held_structure()?;
-        let in_base = (own.instances.iter())
-            .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
-            .collect::<Vec<_>>();
+        let in_base = crate::settings::instance::rows_by_id(&own.instances, &structure.instances);
         let placed = !in_base.iter().copied().eq((0..count).map(Some));
         let moved = placed.then(|| Moved::paired(in_base.clone(), count));
-        let by_id = rows_by_id(&own.instances);
-        let of_base = (structure.instances.iter())
-            .map(|row| by_id.get(row.settings_id.as_str()).copied())
-            .collect();
-        drop(by_id);
+        let mut of_base = vec![None; count];
+        for (row, at) in in_base.iter().enumerate() {
+            if let Some(at) = at {
+                of_base[*at] = Some(row);
+            }
+        }
         let rows = store_side(store, own, moved, known)?;
         anyhow::Ok((rows, in_base, of_base))
     };
@@ -3532,13 +3529,6 @@ fn store_side(
         named,
         moved,
     })
-}
-
-/// Where each instance of a read store stands, by its id, which no other has.
-fn rows_by_id(instances: &[SettingsBytecodeInstance]) -> AHashMap<&str, usize> {
-    (instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.as_str(), row))
-        .collect()
 }
 
 #[cfg(test)]

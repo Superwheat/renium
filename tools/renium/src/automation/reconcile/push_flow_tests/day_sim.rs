@@ -1562,8 +1562,10 @@ impl<'a> Day<'a> {
         lost: bool,
     ) -> Result<Answer> {
         let replaces = args.replace_studio;
-        let answer = follow_before_push(self.context, self.bridge, &mut args).and_then(|()| {
-            match selected_push_delta_services(self.context, &args)? {
+        let followed = follow_before_push(self.context, self.bridge, &mut args, false);
+        let answer = followed.and_then(|()| {
+            let services = selected_push_delta_services(self.context, &args)?;
+            match services {
                 Some(services) => {
                     push_project_delta(self.context, self.bridge, &services, args, None)
                 }
@@ -2453,6 +2455,31 @@ fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
 }
 
 #[test]
+fn what_studio_deletes_from_a_store_that_a_pull_wrote_again_stays_deleted() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("holder", "Holder", "ObjectValue", "root2"),
+                ("rest", "Rest", "Folder", "root2"),
+            ],
+        )?;
+        let tool = day.root.join("src/ReplicatedStorage/Tool.luau");
+        fs::rename(&tool, tool.with_file_name("Moved.luau"))?;
+        fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+        let named = Some("tool".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("holder").unwrap()).value = named;
+        day.run("pl")?;
+        day.studio.borrow_mut().nodes.remove("rest");
+        let answer = day.run(command)?;
+        assert!(!day.studio.borrow().nodes.contains_key("rest"), "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_below_it()
 -> Result<()> {
     for edit in ["", "return 'edited'\n"] {
@@ -2490,6 +2517,35 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
         let sources = studio.nodes.values().filter_map(|node| node.source.clone());
         assert_eq!(sources.collect::<Vec<_>>(), [text]);
     }
+    Ok(())
+}
+
+#[test]
+fn a_pull_brings_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("rest", "Rest", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "rest"),
+        ],
+    )?;
+    let [store, folder] = &day.scopes["ReplicatedStorage"];
+    let below = day.root.join(folder).join("Rest");
+    fs::remove_file(day.root.join(store))?;
+    fs::remove_dir_all(&below)?;
+    fs::write(below.with_extension("luau"), "return 1\n")?;
+    day.run("ps")?;
+    let edited = Some("return 2\n".to_string());
+    day.studio
+        .borrow_mut()
+        .nodes
+        .get_mut("rest")
+        .unwrap()
+        .source = edited;
+    let answer = day.run("pl")?;
+    let text = fs::read_to_string(below.join("init.luau"))?;
+    assert_eq!(text, "return 2\n", "{answer}");
     Ok(())
 }
 
@@ -2589,10 +2645,10 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
-        1001000539, 1002000305, 1002000701, 1003002896,
+        1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
@@ -2608,7 +2664,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489,
+            1003002802, 1006000935, 1006003489, 1006005375,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );
