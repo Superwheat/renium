@@ -788,6 +788,14 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
+    /// Why the next pull or push of everything would still change something.
+    fn unsettled(&self) -> Result<Option<String>> {
+        let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
+        let files = without_dangling_references(self.found_by_session(&studio)?)?;
+        self.stand_in(&files, &mut studio)?;
+        super::super::sim::unsettled(&files, &studio)
+    }
+
     /// The files with Studio's places in those references, which only the
     /// session finds and the next pull writes.
     fn found_by_session(&self, studio: &ProjectSnapshot) -> Result<ProjectSnapshot> {
@@ -2199,11 +2207,8 @@ impl<'a> Day<'a> {
                     on(&after, mark)
                 ));
             }
-            let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
-            let files = without_dangling_references(self.found_by_session(&studio)?)?;
-            self.stand_in(&files, &mut studio)?;
             if twins.is_empty()
-                && let Some(unsettled) = super::super::sim::unsettled(&files, &studio)?
+                && let Some(unsettled) = self.unsettled()?
             {
                 failures.push(unsettled);
             }
