@@ -306,10 +306,11 @@ pub(crate) fn fit_in_one(steps: &[(&str, Value)], more: usize) -> Result<bool> {
 }
 
 /// What only asks Studio something, with which another step may go.
-const QUESTIONS: [&str; 3] = [
+const QUESTIONS: [&str; 4] = [
     "getLiveSourceBatch",
     "getEditorMutationPackages",
     "getEditorServiceChangeGenerations",
+    "getStudioChangeState",
 ];
 
 /// A step for the Edit window with what takes its answer, whose error ends

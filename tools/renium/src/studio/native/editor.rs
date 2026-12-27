@@ -133,10 +133,10 @@ fn chosen_identities(
 /// What an export of their services holds of the instances `chosen` names
 /// and of all below them: each service, and these as if they stood right
 /// below it.
-pub(crate) fn export_chosen_instances(
-    bridge: &BridgeServer,
+pub(crate) fn export_chosen_instances<'a>(
+    bridge: &'a BridgeServer,
     chosen: &ChosenInstances,
-) -> Result<HashMap<String, ExportedSnapshotParts>> {
+) -> Result<(HashMap<String, ExportedSnapshotParts>, ExportEnding<'a>)> {
     let services = chosen.keys().cloned().collect::<Vec<_>>();
     let mut exported = HashMap::new();
     let (mut guard, _) = editor_binary_export_parts_once(
@@ -150,8 +150,28 @@ pub(crate) fn export_chosen_instances(
         &mut || Ok(()),
         BinaryExportMode::Chosen(chosen),
     )?;
-    guard.finish(false)?;
-    Ok(exported)
+    let ended = json!({ "exportId": guard.export_id.take() });
+    let step = BridgeServer::ask_beside("finishEditorBinaryExport", ended, |ended| {
+        validate_native_export_finished(&ended?)
+    });
+    let ending = ExportEnding {
+        bridge,
+        _step: step,
+    };
+    Ok((exported, ending))
+}
+
+/// The end of an export of chosen instances, which goes with this thread's next
+/// question to Studio, or once this is dropped.
+pub(crate) struct ExportEnding<'a> {
+    bridge: &'a BridgeServer,
+    _step: crate::studio::bridge::WaitingStep,
+}
+
+impl Drop for ExportEnding<'_> {
+    fn drop(&mut self) {
+        let _ = self.bridge.send_waiting();
+    }
 }
 
 pub(crate) fn property_change_needs_post_native_apply(change: &EditorPropertyChange) -> bool {
@@ -924,9 +944,9 @@ fn validate_native_export_finished(result: &Value) -> Result<()> {
 }
 
 impl EditorBinaryExportFinishGuard<'_> {
-    pub(crate) fn finish(&mut self, record_sync_completion: bool) -> Result<bool> {
+    pub(crate) fn finish(&mut self) -> Result<()> {
         let Some(export_id) = self.export_id.as_deref() else {
-            return Ok(false);
+            return Ok(());
         };
         #[cfg(not(target_os = "macos"))]
         if let Some(mut guard) = self.attribute_guard.take()
@@ -939,25 +959,16 @@ impl EditorBinaryExportFinishGuard<'_> {
             self.export_id = None;
             return Err(error);
         }
-        let result = self.bridge.call(
-            "finishEditorBinaryExport",
-            json!({
-                "exportId": export_id,
-                "recordSyncCompletion": record_sync_completion,
-            }),
-        )?;
+        let ended = json!({ "exportId": export_id });
+        let result = self.bridge.call("finishEditorBinaryExport", ended)?;
         self.export_id = None;
-        validate_native_export_finished(&result)?;
-        Ok(result
-            .get("syncCompletionRecorded")
-            .and_then(Value::as_bool)
-            == Some(true))
+        validate_native_export_finished(&result)
     }
 }
 
 impl Drop for EditorBinaryExportFinishGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.finish(false);
+        let _ = self.finish();
     }
 }
 
@@ -978,7 +989,7 @@ fn receive_editor_binary_export(bridge: &BridgeServer) -> Result<EditorBinaryExp
         None,
         None,
     )?;
-    finish_guard.finish(false)?;
+    finish_guard.finish()?;
     Ok(export)
 }
 
@@ -1009,7 +1020,6 @@ fn receive_editor_binary_export_for_runtime(
         "finishEditorBinaryExport",
         json!({
             "exportId": export.export_id.as_deref(),
-            "recordSyncCompletion": false,
         }),
         crate::studio::bridge::BridgeTarget::Edit,
         runtime_id,

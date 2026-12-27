@@ -1434,12 +1434,13 @@ pub(super) fn restructured_stores(
                 .collect::<Result<Vec<_>>>()
         });
         let exported = match chosen.is_empty() {
-            true => Ok(HashMap::new()),
-            false => export_chosen_instances(bridge, &chosen),
+            true => Ok((HashMap::new(), None)),
+            false => export_chosen_instances(bridge, &chosen)
+                .map(|(exported, ending)| (exported, Some(ending))),
         };
         (exported, read.join().expect("Reading the stores panicked"))
     });
-    let (mut exported, read) = match (exported, read) {
+    let ((mut exported, _ending), read) = match (exported, read) {
         (Ok(exported), Ok(read)) => (exported, read),
         (Err(error), _) | (_, Err(error)) => {
             return refused(format!("the capture failed: {error:#}"));
@@ -1465,19 +1466,19 @@ pub(super) fn restructured_stores(
             debug_id: (entry.fields.as_ref()).map_or_else(String::new, |f| f.debug_id.clone()),
         })
         .collect::<Vec<_>>();
-    let mut premise = ScopedPremise::Held;
+    let (mut premise, mut kept) = (ScopedPremise::Held, None);
     let mut copied = Vec::new();
     if proof.is_some() || !copies.is_empty() {
         let classes = (plans.iter())
             .flat_map(|(.., plan)| plan.classes_alone())
             .collect::<BTreeSet<_>>();
-        let state = studio_change_state(
-            bridge,
-            runtime,
-            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-                "propertySchemaClasses": (!classes.is_empty()).then_some(&classes),
-                "copies": (!copies.is_empty()).then_some(&copies)}),
-        )?;
+        let mut look = KeptProof::request(proof);
+        look["propertySchemaClasses"] = json!((!classes.is_empty()).then_some(&classes));
+        look["copies"] = json!((!copies.is_empty()).then_some(&copies));
+        let Ok(state) = studio_change_state(bridge, runtime, look) else {
+            return refused("Studio's state did not read");
+        };
+        kept = KeptProof::told(&state, proof);
         if proof.is_some() && state["pushProofMatches"] != true {
             let since = ProofScope::parse(&state["pushProofScope"]);
             if !StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
@@ -1543,6 +1544,7 @@ pub(super) fn restructured_stores(
     Ok(Ok(TouchedStores {
         stores,
         premise,
+        kept,
         whole,
     }))
 }

@@ -5128,15 +5128,11 @@ fn publish_native_import_readback(
     ProjectSnapshot,
     crate::snapshot::export::PublishedProjectChanges,
 )> {
-    let (published, _) = crate::snapshot::export::finish_export_publication(
-        Some(stage),
-        root,
-        false,
-        None,
-        || Ok(()),
-        || Ok(()),
-    )
-    .context("the import's state was not written")?;
+    let published =
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
+            Ok(())
+        })
+        .context("the import's state was not written")?;
     let current = capture_snapshot(root, paths)?;
     history::ensure_published_state(&published, &current)?;
     let written = ScopeSet::new(&published.changed_roots);

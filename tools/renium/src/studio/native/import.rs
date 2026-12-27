@@ -1624,7 +1624,7 @@ fn capture_editor_package_preflight_live<'a>(
         })
     });
     if let Some(message) = mismatch {
-        finish_guard.finish(false)?;
+        finish_guard.finish()?;
         if attempt.number < 2 {
             return capture_editor_package_preflight_live(
                 bridge,
@@ -1952,7 +1952,7 @@ fn plan_editor_package_root_retention(
     };
     log_timing("package preflight overlay fetch", started);
     if let Some(guard) = finish_guard.as_mut() {
-        guard.finish(false)?;
+        guard.finish()?;
     }
     let services = live_generations.keys().cloned().collect::<Vec<_>>();
     let generations = editor_service_change_generations(bridge, &services, &[], None)?.generations;
@@ -3428,7 +3428,7 @@ fn build_editor_binary_import_for_services(
     if live_preflight.dom.is_some() && (unresolved_desired_references || missing_reference_service)
     {
         if let Some(guard) = live_preflight.finish_guard.as_mut() {
-            guard.finish(false)?;
+            guard.finish()?;
         }
         let known_services = ordered_services.iter().cloned().collect::<HashSet<_>>();
         let force_full_snapshot = unresolved_desired_references

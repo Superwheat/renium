@@ -788,12 +788,8 @@ fn publish_checked(
     };
     let container = stage.container().to_path_buf();
     let written = std::cell::Cell::new(false);
-    let (published, _) = crate::snapshot::export::finish_export_publication(
-        Some(stage),
-        root,
-        false,
-        None,
-        || {
+    let published =
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
             stable()?;
             #[cfg(test)]
             crate::snapshot::export::publication_step(
@@ -807,24 +803,24 @@ fn publish_checked(
                 journal.record.container = Some(container);
                 Ok(())
             })
-        },
-        || {
+        })
+        .and_then(|published| {
             written.set(true);
-            stable()
-        },
-    )
-    .map_err(|error| {
-        let newer = error.is::<NewerProjectFiles>()
-            || error.is::<crate::snapshot::export::ProjectFilesChanged>();
-        if newer {
-            NewerProjectFiles {
-                written: written.get(),
+            stable()?;
+            Ok(published)
+        })
+        .map_err(|error| {
+            let newer = error.is::<NewerProjectFiles>()
+                || error.is::<crate::snapshot::export::ProjectFilesChanged>();
+            if newer {
+                NewerProjectFiles {
+                    written: written.get(),
+                }
+                .into()
+            } else {
+                error
             }
-            .into()
-        } else {
-            error
-        }
-    })?;
+        })?;
     let expected_snapshot = ProjectSnapshot {
         entries: accepted_files()
             .map(|(path, entry)| (path.clone(), entry.clone()))

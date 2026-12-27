@@ -5280,9 +5280,8 @@ mod tests {
             "return 'studio'",
         )
         .unwrap();
-        let (published, _) =
-            finish_export_publication(Some(stage), &root, false, None, || Ok(()), || Ok(()))
-                .unwrap();
+        let published =
+            finish_export_publication(Some(stage), &root, false, None, || Ok(())).unwrap();
         let mut pending = BTreeSet::new();
         reconcile_published_changes(
             &project,

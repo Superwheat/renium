@@ -2200,6 +2200,31 @@ pub(crate) enum ScopedPremise {
     False,
 }
 
+/// The proof a pull took before its capture, which Studio still held when it
+/// was asked after that, and keeps since: what it changes later comes with the
+/// next pull.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptProof {
+    /// By listeners of its own, not by those of the native relay.
+    is_local: bool,
+}
+
+impl KeptProof {
+    /// Asks whether Studio still holds `proof` and to keep it if so, or else
+    /// where it moved since.
+    pub(super) fn request(proof: Option<&Value>) -> Value {
+        json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
+            "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()})
+    }
+
+    /// What the answer `state` to that says.
+    pub(super) fn told(state: &Value, proof: Option<&Value>) -> Option<Self> {
+        (proof.is_some() && state.get("retainedPushProof") == proof).then(|| Self {
+            is_local: state["retainedPushProofLocal"] == true,
+        })
+    }
+}
+
 /// The services among `services` where Studio may have moved what another
 /// store refers to. A store writes a reference by its target's path, sibling
 /// ordinals, export and identity; values alone (properties but a name, a
@@ -2491,10 +2516,10 @@ impl ScopedPull {
             match pull_instance_stores(args, &self.held.project, stores, bridge)? {
                 Some(mut published) => {
                     in_studios_order(&read)?;
-                    let (premise, root) = (taken.premise, &args.project_root);
+                    let (held, root) = ((taken.premise, taken.kept), &args.project_root);
                     drop(taken);
                     let unsent = std::mem::take(&mut self.unsent);
-                    if let Err(error) = self.keep(bridge, runtime, root, &published, premise) {
+                    if let Err(error) = self.keep((bridge, runtime), root, &published, held) {
                         log_global(
                             5,
                             format_args!(
@@ -2513,17 +2538,15 @@ impl ScopedPull {
         }
         let TouchedStores { stores, whole, .. } = taken;
         let edited = edited(&stores);
-        let mut premise = ScopedPremise::False;
+        let (mut premise, mut kept) = (ScopedPremise::False, None);
         let mut check = || -> Result<()> {
             if self.live {
                 premise = ScopedPremise::Held;
                 return files_held(&pulled);
             }
-            let state = studio_change_state(
-                bridge,
-                runtime,
-                json!({"start": false, "verifyPushProof": self.proof, "scopePushProof": true}),
-            )?;
+            let proof = Some(&self.proof);
+            let state = studio_change_state(bridge, runtime, KeptProof::request(proof))?;
+            kept = KeptProof::told(&state, proof);
             premise = if state["pushProofMatches"] == true {
                 ScopedPremise::Held
             } else {
@@ -2560,7 +2583,8 @@ impl ScopedPull {
         in_studios_order(&read)?;
         let mut published = published;
         let unsent = std::mem::take(&mut self.unsent);
-        if let Err(error) = self.keep(bridge, runtime, &args.project_root, &published, premise) {
+        let held = (premise, kept);
+        if let Err(error) = self.keep((bridge, runtime), &args.project_root, &published, held) {
             log_global(
                 5,
                 format_args!("[renium] baseline: not kept after scoped pull: {error:#}"),
@@ -2572,14 +2596,13 @@ impl ScopedPull {
 
     /// Keeps the held files with the scoped services' files as the publish
     /// left them as the baseline, on the proof taken before the capture,
-    /// when Studio still holds that proof.
+    /// which Studio held after it and has `kept`.
     fn keep(
         mut self,
-        bridge: &BridgeServer,
-        runtime: &str,
+        (bridge, runtime): (&BridgeServer, &str),
         root: &Path,
         published: &crate::snapshot::export::PublishedProjectChanges,
-        premise: ScopedPremise,
+        (premise, mut kept): (ScopedPremise, Option<KeptProof>),
     ) -> Result<()> {
         let _span = crate::app::profile::span("baseline kept");
         let not_kept = |reason: &str| {
@@ -2601,33 +2624,26 @@ impl ScopedPull {
             not_kept("the pull wrote outside the baseline's paths");
             return Ok(());
         }
-        let (live, proof, relayed) = (self.live, &self.proof, self.held.relay.is_some());
-        let retained = || -> Result<Option<&str>> {
-            if live {
-                return Ok(None);
+        if !self.live {
+            if premise == ScopedPremise::Held && kept.is_none() {
+                // Nothing had to be captured.
+                let proof = Some(&self.proof);
+                let state = studio_change_state(bridge, runtime, KeptProof::request(proof))?;
+                kept = KeptProof::told(&state, proof);
             }
-            let state = studio_change_state(
-                bridge,
-                runtime,
-                json!({"start": false, "retainPushProof": proof, "retainSeconds": BASELINE_IDLE.as_secs()}),
-            )?;
-            if state.get("retainedPushProof") != Some(proof) {
-                return Ok(Some("Studio changed during the pull"));
+            let Some(kept) = kept else {
+                not_kept("Studio changed during the pull");
+                return Ok(());
+            };
+            if self.held.relay.is_none() && !kept.is_local {
+                not_kept("no native attribute guard");
+                return Ok(());
             }
-            let observed = relayed || state["retainedPushProofLocal"] == true;
-            Ok((!observed).then_some("no native attribute guard"))
-        };
-        let (written, retained) = rayon::join(
-            || capture_snapshot(root, &published.publish_paths),
-            crate::studio::bridge::for_request(retained),
-        );
-        if let Some(reason) = retained? {
-            not_kept(reason);
-            return Ok(());
         }
+        let written = capture_snapshot(root, &published.publish_paths)?;
         let project = match scoped_baseline(
             std::mem::take(&mut self.held.project),
-            published.as_studio_has(written?),
+            published.as_studio_has(written),
             &published.publish_paths,
             premise,
         ) {

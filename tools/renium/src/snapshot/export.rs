@@ -74,11 +74,21 @@ const BRIDGE_CODEC_VERSION: &str = BRIDGE_CODEC_VERSION_SCHEMA9;
 const SUPPORTED_BRIDGE_CODEC_VERSIONS: [&str; 2] =
     [BRIDGE_CODEC_VERSION, BRIDGE_CODEC_VERSION_SCHEMA8];
 
-pub(crate) fn record_bridge_sync_completion(bridge: &BridgeServer) -> Result<()> {
-    bridge
-        .call("recordSyncCompletion", json!({}))
-        .context("Failed to record Studio sync completion after export publication")?;
-    Ok(())
+/// Has the plugin show the time of this sync, once the command is answered.
+pub(crate) fn note_sync_completion(bridge: &BridgeServer) {
+    let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit);
+    crate::daemon::after_answer(bridge, move |bridge| {
+        let noted = info.and_then(|info| {
+            let (method, edit) = ("recordSyncCompletion", BridgeTarget::Edit);
+            bridge.call_for_runtime_with_timeout(method, json!({}), edit, &info.runtime_id, None)
+        });
+        if let Err(error) = noted {
+            log_global(
+                5,
+                format_args!("[renium] Studio does not show the time of the sync: {error:#}"),
+            );
+        }
+    });
 }
 
 pub(crate) fn is_transient_bridge_error(err: &anyhow::Error) -> bool {
@@ -4447,25 +4457,23 @@ pub(crate) fn prepare_export_execution(
 }
 
 fn finish_native_export(guard: &mut EditorBinaryExportFinishGuard<'_>) -> Result<()> {
-    let result = guard.finish(false);
+    let result = guard.finish();
     // A reported mutation already expires the plugin session. Do not let Drop
     // retry finalization (or mask its first error); an undelivered request still
     // has the existing plugin lease/expiry cleanup.
     guard.export_id = None;
-    result.map(|_| ())
+    result
 }
 
 /// `undo_source` names the script source directory of a pull whose replaced
-/// files get a sync history entry, written before the completion report so a
-/// failed report never loses the undo data.
+/// files get a sync history entry.
 pub(crate) fn finish_export_publication(
     mut stage: Option<ExportProjectStage>,
     project_root: &Path,
     repair_reference_paths: bool,
     undo_source: Option<&Path>,
     finalize_native: impl FnOnce() -> Result<()>,
-    record_completion: impl FnOnce() -> Result<()>,
-) -> Result<(PublishedProjectChanges, f64)> {
+) -> Result<PublishedProjectChanges> {
     if let Some(stage) = stage.as_mut() {
         stage.mark_settings_aligned();
         stage.keeps_written = undo_source.is_some();
@@ -4479,13 +4487,11 @@ pub(crate) fn finish_export_publication(
             ),
         );
     }
-    let started = Instant::now();
     finalize_native()?;
-    let mut sync_completion_ms = elapsed_ms(started);
     if let Some(stage) = stage.as_mut() {
         stage.restore_read_only_links()?;
     }
-    let published = if let Some(stage) = stage {
+    Ok(if let Some(stage) = stage {
         let started = Instant::now();
         let (unheld, not_sent) = (stage.unheld(), stage.not_sent_yet());
         let mut published = stage.publish(project_root, repair_reference_paths)?;
@@ -4504,11 +4510,7 @@ pub(crate) fn finish_export_publication(
         published
     } else {
         PublishedProjectChanges::default()
-    };
-    let started = Instant::now();
-    record_completion()?;
-    sync_completion_ms += elapsed_ms(started);
-    Ok((published, sync_completion_ms))
+    })
 }
 
 fn export_snapshots_core(
@@ -4615,7 +4617,8 @@ fn export_snapshots_core(
     let repair_reference_paths =
         repair_reference_paths || project_stage.order.keys().any(|path| pulled(path));
     add_to_stage(&mut project_stage)?;
-    let (published, sync_completion_ms) = finish_export_publication(
+    let publishing = Instant::now();
+    let published = finish_export_publication(
         Some(project_stage),
         &project_root,
         repair_reference_paths,
@@ -4626,8 +4629,9 @@ fn export_snapshots_core(
             }
             before_publish()
         },
-        || record_bridge_sync_completion(bridge),
     )?;
+    let publish_ms = elapsed_ms(publishing);
+    note_sync_completion(bridge);
     if purpose.is_pull()
         && let Some(last) = &args.pair_state
     {
@@ -4643,7 +4647,7 @@ fn export_snapshots_core(
     let import_critical_tail_ms = last_service_export_to_dispatcher_drain_start_ms
         + dispatcher_drain_ms
         + sourcemap_finalize_ms
-        + sync_completion_ms;
+        + publish_ms;
     let unmeasured_or_scheduler_gap_ms = (total_run_ms
         - cli_start_to_bridge_listen_ms
         - handshake_ms
@@ -4663,7 +4667,7 @@ fn export_snapshots_core(
         }
     }
     println!(
-        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_property_schema_ready_ms={bridge_info_to_property_schema_ready_ms:.1}, property_schema_ready_to_first_service_export_ms={property_schema_ready_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, sync_completion_ms={sync_completion_ms:.1}, total_run_ms={total_run_ms:.1}"
+        "[renium] run timing spans: cli_start_to_bridge_listen_ms={cli_start_to_bridge_listen_ms:.1}, all_channels_connected_to_bridge_info_ms={all_channels_connected_to_bridge_info_ms:.1}, bridge_info_to_property_schema_ready_ms={bridge_info_to_property_schema_ready_ms:.1}, property_schema_ready_to_first_service_export_ms={property_schema_ready_to_first_service_export_ms:.1}, first_service_export_to_last_service_export_ms={first_service_export_to_last_service_export_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, last_service_export_to_dispatcher_drain_start_ms={last_service_export_to_dispatcher_drain_start_ms:.1}, dispatcher_drain_ms={dispatcher_drain_ms:.1}, sourcemap_finalize_ms={sourcemap_finalize_ms:.1}, publish_ms={publish_ms:.1}, total_run_ms={total_run_ms:.1}"
     );
     println!(
         "[renium] run timing summary: total_ms={total_run_ms:.1}, core_export_ms={core_export_ms:.1}, bridge_startup_ms={cli_start_to_bridge_listen_ms:.1}, handshake_ms={handshake_ms:.1}, cumulative_service_latency_ms={cumulative_service_latency_ms:.1}, import_critical_tail_ms={import_critical_tail_ms:.1}, unmeasured_or_scheduler_gap_ms={unmeasured_or_scheduler_gap_ms:.1}"
@@ -5794,18 +5798,11 @@ mod publication_tests {
         let stage = fixture.stage.take().unwrap();
         let stage_container = stage.container.clone();
         let calls = Cell::new(0);
-        let error = finish_export_publication(
-            Some(stage),
-            &fixture.root,
-            false,
-            None,
-            || {
-                calls.set(calls.get() + 1);
-                fs::write(fixture.root.join(SOURCE), "return 'outside'\n")?;
-                bail!("Studio changed ReplicatedStorage during native export")
-            },
-            || panic!("failed capture must not record completion"),
-        )
+        let error = finish_export_publication(Some(stage), &fixture.root, false, None, || {
+            calls.set(calls.get() + 1);
+            fs::write(fixture.root.join(SOURCE), "return 'outside'\n")?;
+            bail!("Studio changed ReplicatedStorage during native export")
+        })
         .err()
         .expect("a failed guard must abort publication");
         assert_eq!(
@@ -7939,53 +7936,6 @@ mod publication_tests {
         fs::write(fixture.root.join(SOURCE), "return 'captured'\n").unwrap();
         revert_sync(&fixture.root, source, "latest").unwrap();
         assert_eq!(read(&fixture, SOURCE), "return 'original'\n");
-    }
-
-    #[test]
-    fn export_publication_completion_failure_is_not_retried_or_rolled_back() {
-        let mut fixture = Fixture::new();
-        fs::create_dir_all(fixture.root.join(".renium")).unwrap();
-        let stage = fixture.stage.take().unwrap();
-        let stage_container = stage.container.clone();
-        let calls = Cell::new(0);
-        let error = finish_export_publication(
-            Some(stage),
-            &fixture.root,
-            false,
-            Some(Path::new("src")),
-            || {
-                assert_eq!(calls.replace(1), 0);
-                Ok(())
-            },
-            || {
-                assert_eq!(calls.replace(2), 1);
-                assert_eq!(
-                    fs::read_to_string(fixture.root.join(SOURCE))?,
-                    "return 'captured'\n"
-                );
-                fs::write(
-                    fixture.root.join(SOURCE),
-                    "return 'outside after publish'\n",
-                )?;
-                bail!("completion transport failed")
-            },
-        )
-        .err()
-        .expect("completion errors must propagate");
-        assert_eq!(error.to_string(), "completion transport failed");
-        assert_eq!(calls.get(), 2);
-        assert_eq!(
-            fs::read_to_string(fixture.root.join(SOURCE)).unwrap(),
-            "return 'outside after publish'\n"
-        );
-        assert!(!stage_container.exists());
-        // The undo entry was written before the completion report ran.
-        let entries = fs::read_dir(fixture.root.join(".renium/editor-history/sync"))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().join("entry.rmp").is_file())
-            .count();
-        assert_eq!(entries, 1);
     }
 
     #[test]

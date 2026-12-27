@@ -4623,14 +4623,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExport = editorSync.readBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExportBatch = editorSync.readBinaryExportBatch
-	Config.bridgeMethodHandlers.finishEditorBinaryExport = function(p)
-		local result = editorSync.finishBinaryExport(p)
-		if p.recordSyncCompletion == true then
-			Config.recordSyncCompletion()
-			result.syncCompletionRecorded = true
-		end
-		return result
-	end
+	Config.bridgeMethodHandlers.finishEditorBinaryExport = editorSync.finishBinaryExport
 	Config.bridgeMethodHandlers.beginEditorBinaryImport = editorSync.beginBinaryImport
 	Config.bridgeMethodHandlers.appendEditorBinaryImport = editorSync.appendBinaryImport
 	Config.bridgeMethodHandlers.cancelEditorBinaryImport = editorSync.cancelBinaryImport
