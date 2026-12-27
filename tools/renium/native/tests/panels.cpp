@@ -86,11 +86,11 @@ static void adds(StudioLoader& window, Files files)
     loads(window, files);
 }
 
-static void studioMakes(void* queue, void** task, void*, Values* values)
+static void* renium_panels::makeTask(void* queue, Values values)
 {
     auto& tasks = static_cast<StudioLoader*>(queue)->tasks;
-    tasks.push_back(*values);
-    *task = &tasks.back();
+    tasks.push_back(values);
+    return &tasks.back();
 }
 
 static void studioTracks(void* loader, void* task)
@@ -98,15 +98,18 @@ static void studioTracks(void* loader, void* task)
     check(&static_cast<StudioLoader*>(loader)->tasks.back() == task, "a task is not kept by its own loader");
 }
 
-static void studioEnds(void* self) { static_cast<StudioLoader*>(self)->ended = true; }
+static void* studioEnds(void* self)
+{
+    static_cast<StudioLoader*>(self)->ended = true;
+    return self;
+}
 
 // A game's loader, which makes its task itself.
 static void begin(StudioLoader& loader)
 {
-    void* task = nullptr;
-    char name[32]{};
-    Values values{&loader, {&loader, &loader, &loader}};
-    onMake(&loader, &task, name, &values);
+    const Values values{&loader, {&loader, &loader, &loader}};
+    onTask(&loader, values);
+    makeTask(&loader, values);
 }
 
 static void work(StudioLoader& loader)
@@ -120,11 +123,8 @@ static void work(StudioLoader& loader)
     }
 }
 
-static bool done(bool wanted) { return complete(wanted, 0); }
-
 int main()
 {
-    make = studioMakes;
     track = studioTracks;
     load = studioLoads;
     batch = studioBatches;
@@ -134,8 +134,8 @@ int main()
     held = false;
     begin(own);
     work(own);
-    check(own.loaded == "DREN" && !watches && done(false), "a test the user starts lacks a panel");
-    onEnd(&own);
+    check(own.loaded == "DREN" && !watches && complete(false), "a test the user starts lacks a panel");
+    check(onEnd(&own) == &own, "the end of a loader loses its answer");
 
     held = true;
     StudioLoader window{{"Dialog.rbxm", "StartPage_25298.rbxm"}}, game;
@@ -145,23 +145,23 @@ int main()
     adds(window, {"Modes.rbxm", "Footer.rbxm"});
     work(game);
     check(window.loaded == "DM" && game.loaded == "DNu" && watches == 3, "a test has the panels for people");
-    check(!done(false) && game.tasks.empty(), "panels load though nobody came");
-    check(!done(true) && !done(true) && game.tasks.size() == 1, "panels are not asked for once");
+    check(!complete(false) && game.tasks.empty(), "panels load though nobody came");
+    check(!complete(true) && !complete(true) && game.tasks.size() == 1, "panels are not asked for once");
     work(game);
-    check(window.loaded == "DMSF" && game.loaded == "DNuRE" && done(true), "the missing panels do not come alone");
+    check(window.loaded == "DMSF" && game.loaded == "DNuRE" && complete(true), "the missing panels do not come alone");
     adds(window, {"Ribbon.rbxm"});
-    check(window.loaded == "DMSFR" && done(false), "a panel is missing though somebody is there");
+    check(window.loaded == "DMSFR" && complete(false), "a panel is missing though somebody is there");
     onEnd(&game);
     onEnd(&window);
 
     // Somebody comes before the game loads, which then ends before its task runs.
     StudioLoader left, brief;
     onLoad(&left);
-    check(!done(true), "the panels of a window were given up");
+    check(!complete(true), "the panels of a window were given up");
     begin(brief);
-    check(!done(true) && brief.tasks.size() == 1, "panels are asked for before the game loads");
+    check(!complete(true) && brief.tasks.size() == 1, "panels are asked for before the game loads");
     work(brief);
-    check(brief.loaded == "DN" && !done(false) && brief.tasks.size() == 1, "the panels of a window are not asked for");
+    check(brief.loaded == "DN" && !complete(false) && brief.tasks.size() == 1, "the panels of a window are not asked for");
     const auto late = brief.tasks;
     onEnd(&brief);
     onLoad(late.front().loader);
@@ -171,7 +171,7 @@ int main()
     StudioLoader next;
     begin(next);
     work(next);
-    check(!done(true), "the panels of the window were given up");
+    check(!complete(true), "the panels of the window were given up");
     std::thread ending;
     meanwhile = [&] {
         ending = std::thread([&] { onEnd(&left); });
@@ -180,7 +180,7 @@ int main()
     };
     work(next);
     ending.join();
-    check(left.ended && left.loaded == "DNRE" && next.loaded == "DNRE" && done(true), "a window that ends waits on");
+    check(left.ended && left.loaded == "DNRE" && next.loaded == "DNRE" && complete(true), "a window that ends waits on");
     onEnd(&next);
 
     // An agent uses Studio's own tools, or begins to while the test runs.

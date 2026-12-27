@@ -68,21 +68,24 @@ struct Loader
     void* queue = nullptr;
     Values values{};
     bool ready = false, asked = false, borrowed = false;
-    std::vector<std::string> missing, coming;
+    std::vector<std::string> missing{}, coming{};
 };
 
-// Studio's functions. More is passed on to `batch` than it takes.
+// Studio's functions. More is passed on to `batch` than it takes, and what they
+// answer is passed on where one system has an answer.
 using Batch = void* (*)(void* loader, void*, void*, void*, void*, void*, void*, void*, void*, void*);
-static void (*make)(void* queue, void** task, void* name, Values* values) = nullptr;
 static void (*track)(void* loader, void* task) = nullptr;
 static void (*load)(void* loader) = nullptr;
 static Batch batch = nullptr;
-static void (*end)(void* loader) = nullptr;
+static void* (*end)(void* loader) = nullptr;
+// Has a loader's queue run Studio's task to load panels.
+static void* makeTask(void* queue, Values values);
 
-static std::mutex mutex;
-static std::condition_variable rested;
+// These outlive this library: while a Studio exits, its loaders still end.
+static std::mutex& mutex = *new std::mutex;
+static std::condition_variable& rested = *new std::condition_variable;
 // Those that ended stay, for a task may still name them.
-static std::vector<std::unique_ptr<Loader>> loaders;
+static std::vector<std::unique_ptr<Loader>>& loaders = *new std::vector<std::unique_ptr<Loader>>;
 
 // Whether Renium starts a test in this Studio, or this is a window of one.
 static bool isHeld();
@@ -94,7 +97,7 @@ static bool isOnThisStack(const void* place);
 // thread, but on the same stack, which is what tells the loads apart.
 struct Turn
 {
-    static inline std::vector<const Turn*> all;
+    static inline std::vector<const Turn*>& all = *new std::vector<const Turn*>;
     Loader& loader;
     const bool late;
 
@@ -214,20 +217,17 @@ static void onLoad(void* self)
     }
 }
 
-static void onMake(void* queue, void** task, void* name, Values* values)
+// Studio makes the task that loads the panels of a loader.
+static void onTask(void* queue, const Values& values)
 {
-    const Values own = *values;
-    {
-        const std::lock_guard lock(mutex);
-        auto& loader = known(own.loader);
-        loader.queue = queue;
-        loader.values = own;
-    }
-    make(queue, task, name, values);
+    const std::lock_guard lock(mutex);
+    auto& loader = known(values.loader);
+    loader.queue = queue;
+    loader.values = values;
 }
 
 // Studio's end of a loader waits for the loader's own tasks.
-static void onEnd(void* self)
+static void* onEnd(void* self)
 {
     {
         std::unique_lock lock(mutex);
@@ -237,7 +237,7 @@ static void onEnd(void* self)
             loader->self = nullptr;
         }
     }
-    end(self);
+    return end(self);
 }
 
 static bool lacksTools()
@@ -249,8 +249,7 @@ static bool lacksTools()
 }
 
 // Whether all panels are there. If somebody came, has Studio load the others.
-template <class Name>
-static bool complete(bool came, const Name& name)
+static bool complete(bool came)
 {
     const std::lock_guard lock(mutex);
     bool lacks = false;
@@ -267,11 +266,8 @@ static bool complete(bool came, const Name& name)
             continue;
         Values values = (*owner)->values;
         values.loader = owner->get();
-        void* task = nullptr;
-        Name text = name;
         (*owner)->asked = true;
-        make((*owner)->queue, &task, &text, &values);
-        track((*owner)->self, task);
+        track((*owner)->self, makeTask((*owner)->queue, values));
     }
     return !lacks;
 }

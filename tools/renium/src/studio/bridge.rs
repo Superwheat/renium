@@ -929,7 +929,6 @@ impl NativeConnectionPreparation {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
-        #[cfg(not(target_os = "macos"))]
         if crate::studio::headless::of(pid).is_none() {
             thread::spawn(move || {
                 if let Err(error) = crate::studio::native::serializer::find_panels(pid) {

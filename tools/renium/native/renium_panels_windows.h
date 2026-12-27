@@ -29,7 +29,22 @@ struct Panel
     Name file;
 };
 
+static void (*make)(void* queue, void** task, Name* name, Values* values) = nullptr;
 static bool (*allows)(const Panel*, int) = nullptr;
+
+static void onMake(void* queue, void** task, Name* name, Values* values)
+{
+    onTask(queue, *values);
+    make(queue, task, name, values);
+}
+
+static void* makeTask(void* queue, Values values)
+{
+    void* task = nullptr;
+    Name name;
+    make(queue, &task, &name, &values);
+    return task;
+}
 
 static bool onAllows(const Panel* panel, int kind)
 {
@@ -206,10 +221,10 @@ static void watch()
         Look last;
         do
             Sleep(250);
-        while (!complete(isUsed(last) || (lacksTools() && hasTools()), Name{}));
+        while (!complete(isUsed(last) || (lacksTools() && hasTools())));
         CloseHandle(missing);
         watching = false;
-        if (!complete(false, Name{}))
+        if (!complete(false))
             watch();
     }).detach();
 }
