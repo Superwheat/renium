@@ -1,0 +1,60 @@
+{
+ "game": "trading-4ac8",
+ "checks": {
+  "t1a": 1.0,
+  "t1b": null,
+  "t1c": null,
+  "t2a": null,
+  "t2b": null,
+  "t2c": null,
+  "t3a": null,
+  "t3b": null,
+  "t4a": null,
+  "t4b": null,
+  "t4c": null,
+  "t5a": null,
+  "t5b": null,
+  "t6a": null,
+  "t6b": null,
+  "t7a": null,
+  "t8a": null,
+  "t8b": null
+ },
+ "stuck": null,
+ "differed": {},
+ "plays": [
+  {
+   "checks": {
+    "t1a": 1.0,
+    "t1b": null,
+    "t1c": null,
+    "t2a": null,
+    "t2b": null,
+    "t2c": null,
+    "t3a": null,
+    "t3b": null,
+    "t4a": null,
+    "t4b": null,
+    "t4c": null,
+    "t5a": null,
+    "t5b": null,
+    "t6a": null,
+    "t6b": null,
+    "t7a": null,
+    "t8a": null,
+    "t8b": null
+   },
+   "seen": {
+    "t1a": null
+   },
+   "stuck": null,
+   "trouble": [
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 249, in trading\n    press(g, 1, r\"\\btrade\\b\")\n  File \"quality/play_trading.py\", line 91, in press\n    raise RuntimeError(f\"the press did not arrive at {b['path']}\")\nRuntimeError: the press did not arrive at TradePrompt.Trade\n",
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 249, in trading\n    press(g, 1, r\"\\btrade\\b\")\n  File \"quality/play_trading.py\", line 91, in press\n    raise RuntimeError(f\"the press did not arrive at {b['path']}\")\nRuntimeError: the press did not arrive at TradePrompt.Trade\n"
+   ],
+   "stood still": [],
+   "seconds": 114,
+   "load": 0.78
+  }
+ ]
+}

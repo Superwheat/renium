@@ -276,7 +276,7 @@
         <figure>
           <figcaption>
             <div class="metric"><strong>2.5×</strong> more token efficient</div>
-            <p>than Studio MCP (1.35× vs robloxstudio-mcp). Tool tokens, o200k_base.</p>
+            <p>than Studio MCP (1.3× vs robloxstudio-mcp). Tool tokens, o200k_base.</p>
           </figcaption>
           <div class="plot">
             <svg viewBox="0 0 8 180039" preserveAspectRatio="none" aria-hidden="true">
@@ -295,7 +295,7 @@
       <details>
         <summary>See all 8 prompts</summary>
         <p>On December 27, 2026, we gave Claude Opus 5.6 at high effort (Claude Code 2.1.358) the same 8 prompts on fresh Roblox Studio places running in Wine on Linux: 3 runs per prompt with Renium 0.7.8 (commit <code>09e127992</code>), Roblox Studio MCP (Studio 0.751), and robloxstudio-mcp 3.7.0, with a 45-minute limit per run. Automated Play checks graded every finished place.</p>
-        <p>All 72 runs passed every check (24 of 24 per tool). Renium started with local files and <code>rbx init</code> guides; the other two started with only the place file. This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning. Renium was slower than robloxstudio-mcp on Pet shop (266 s vs 261 s). Previous 0.7.7 Windows run: 27.4 min / 79,541 tokens vs Studio MCP 35.0 min / 207,440 tokens (28% faster, 2.6× fewer; different OS, so seconds are not directly comparable). Quality scores and new charts are pending. See <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md" style="text-decoration:underline;text-underline-offset:3px">every prompt, earlier set, change, and full disclosure</a>.</p>
+        <p>All 72 runs passed every check (24 of 24 per tool). Renium started with local files and <code>rbx init</code> guides; the other two started with only the place file. This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning. Renium was slower than robloxstudio-mcp on Pet shop (266 s vs 261 s after subtracting network waits; 275.5 s vs 281.8 s by the clock). Blind quality scores from three Claude Opus 5.6 judges showed no clear difference (95.1%, 95.1%, and 94.4%; with the first result of one re-judged Renium game, 94.5%, 95.1%, and 94.4%, putting Studio MCP ahead). Previous 0.7.7 Windows run: 27.4 min / 79,541 tokens vs Studio MCP 35.0 min / 207,440 tokens (28% faster, 2.6× fewer; different OS, so seconds are not directly comparable). See <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md" style="text-decoration:underline;text-underline-offset:3px">every prompt, earlier set, change, quality score, and full disclosure</a>.</p>
         <div class="scroll" tabindex="0" role="region" aria-label="Prompt results">
           <table aria-label="Time and tool tokens by prompt">
             <thead>

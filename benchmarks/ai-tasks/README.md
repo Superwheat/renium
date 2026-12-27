@@ -2,9 +2,9 @@
 
 This folder documents the game-making benchmark comparing **Renium** against **Roblox's built-in Studio MCP** and **[robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp)** on eight everyday Roblox game-building prompts. An AI agent (Claude Opus 5.6 at high effort in Claude Code) built or fixed each game in a fresh Roblox Studio place, and an automated script opened each finished place and played it like a player would.
 
-> **Current results (Renium 0.7.8, Linux):** All **72 runs finished and passed every check** (24 of 24 per tool; 990 individual checks, zero timeouts, zero agent errors, zero rounds set aside). Across one run of all 8 prompts (sum of each prompt's 3-run mean), Renium 0.7.8 took **1,146 s** (`19m 06s`), **71,314** tool tokens (`o200k_base`), **38.3** tool calls, and **$4.60**; Studio MCP took **2,159 s** (`35m 59s`, Renium **88% faster**), **180,039** tokens (**2.52x**), **342.3** calls, and **$8.96**; robloxstudio-mcp 3.7.0 took **1,608 s** (`26m 48s`, Renium **40% faster**), **95,945** tokens (**1.35x**), **308.0** calls, and **$6.12**.
+> **Current results (Renium 0.7.8, Linux):** All **72 runs finished and passed every check** (24 of 24 per tool; 990 individual checks, zero timeouts, zero agent errors, zero rounds set aside). Across one run of all 8 prompts (sum of each prompt's 3-run mean), Renium 0.7.8 took **1,146 s** (`19m 06s`), **71,314** tool tokens (`o200k_base`), **38.3** tool calls, and **$4.60**; Studio MCP took **2,159 s** (`35m 59s`, Renium **88% faster**), **180,039** tokens (**2.5x**), **342.3** calls, and **$8.96**; robloxstudio-mcp 3.7.0 took **1,608 s** (`26m 48s`, Renium **40% faster**), **95,945** tokens (**1.3x**), **308.0** calls, and **$6.12**. Blind quality scores (Claude Opus 5.6 judges): **95.1%**, **95.1%**, and **94.4%** (no clear difference; **94.5%**, **95.1%**, **94.4%** using the first result of one re-judged Renium game).
 
-The 0.7.8 benchmark ran on **Linux (Studio in Wine)**, while the earlier 0.7.7 benchmark ran on a **Windows PC**. Their raw seconds must not be placed side by side; compare each tool's lead inside its own benchmark. Quality scores and new charts for the final 0.7.8 set are pending. The earlier 0.7.8 sets and the full 0.7.7 Windows benchmark remain published below.
+The 0.7.8 benchmark ran on **Linux (Studio in Wine)**, while the earlier 0.7.7 benchmark ran on a **Windows PC**. Their raw seconds must not be placed side by side; compare each tool's lead inside its own benchmark. The earlier 0.7.8 sets and the full 0.7.7 Windows benchmark remain published below.
 
 ## 0.7.8 Benchmark (final-0.7.8, Linux)
 
@@ -26,6 +26,12 @@ The 0.7.8 benchmark ran on **Linux (Studio in Wine)**, while the earlier 0.7.7 b
 
 ### Summary (one run of all 8 prompts, sum of the means)
 
+![Making and fixing games: time per prompt (Renium 0.7.8 vs Studio MCP and robloxstudio-mcp)](../../.github/assets/benchmarks/ai-tasks-speed-0.7.8.png)
+
+![Making and fixing games: tool tokens per prompt (Renium 0.7.8 vs Studio MCP and robloxstudio-mcp)](../../.github/assets/benchmarks/ai-tasks-tokens-0.7.8.png)
+
+Tables match [`results.md`](results.md), exported from [`results.json`](results.json).
+
 | One run of all 8 prompts | Renium 0.7.8 | Studio MCP | robloxstudio-mcp |
 |---|---:|---:|---:|
 | Games passing every check | 24 / 24 | 24 / 24 | 24 / 24 |
@@ -35,17 +41,18 @@ The 0.7.8 benchmark ran on **Linux (Studio in Wine)**, while the earlier 0.7.7 b
 | Tokens read for the first time and written | 404,787 | 706,292 | 461,284 |
 | Tokens reread from the cache | 1,261,600 | 6,899,407 | 4,991,151 |
 | Cost at API list prices | $4.60 | $8.96 | $6.12 |
+| Quality score (blind, Opus 5.6 judges) | 95.1% | 95.1% | 94.4% |
 
 **Lead of Renium 0.7.8** (how much more the other tool needed):
 
 | Over | Time | Tool tokens (`o200k_base`) | First-read and written tokens | Cost |
 |---|---:|---:|---:|---:|
-| Studio MCP | 88% faster (`1.88x`) | `2.52x` of Renium's | `1.74x` of Renium's | `1.95x` of Renium's (`49% cheaper`) |
-| robloxstudio-mcp | 40% faster (`1.40x`) | `1.35x` of Renium's | `1.14x` of Renium's | `1.33x` of Renium's (`25% cheaper`) |
+| Studio MCP | 88% faster (`1.88x`) | `2.5x` of Renium's | `1.7x` of Renium's | `1.95x` of Renium's (`49% cheaper`) |
+| robloxstudio-mcp | 40% faster (`1.40x`) | `1.3x` of Renium's | `1.1x` of Renium's | `1.33x` of Renium's (`25% cheaper`) |
 
 Lead in time by individual round: vs Studio MCP **84%**, **88%**, and **93%** faster; vs robloxstudio-mcp **41%**, **33%**, and **47%** faster.
 
-Renium was slower on one prompt: **Pet shop** vs robloxstudio-mcp (`266 s` vs `261 s`).
+Renium was slower on one prompt: **Pet shop** vs robloxstudio-mcp (`266 s` vs `261 s`). Those published times have network waits subtracted (`265.6 s` for Renium and `261.1 s` for robloxstudio-mcp); measured straight by the clock, they were `275.5 s` and `281.8 s`.
 
 **What counts as a tool call:** every call Claude made during a game, including calls to Claude Code's own tools (such as `ToolSearch` to load deferred tools or reading a file) that never reached the tool under test. Those accounted for **0 of 115** calls in Renium 0.7.8 games, **50 of 1,027** in Studio MCP games, and **57 of 924** in robloxstudio-mcp games. Tool tokens include those calls and answers too; tool descriptions are counted in first-read tokens, not in tool tokens.
 
@@ -78,7 +85,45 @@ Renium was slower on one prompt: **Pet shop** vs robloxstudio-mcp (`266 s` vs `2
 | Shop on phones | Studio MCP | 3 / 3 | 229 s | 276, 226, 184 s | 64.0 | 29,371 | 103,932 | 1,038,750 | $1.32 |
 | Shop on phones | robloxstudio-mcp | 3 / 3 | 162 s | 167, 110, 209 s | 44.7 | 13,683 | 62,905 | 614,950 | $0.78 |
 
-**Quality scores and charts:** pending for `final-0.7.8`.
+### Quality score (0.7.8, `final-0.7.8`)
+
+Played, judged, and opened on December 27 and 28, 2026 (key opened at `00:35 UTC+1`, after all 72 games had their results). Numbers: [`quality/final-0.7.8/quality.json`](quality/final-0.7.8/quality.json), table: [`quality/final-0.7.8/quality.md`](quality/final-0.7.8/quality.md), method: [`quality/method.md`](quality/method.md), corrections: [`quality/corrected-final-0.7.8.json`](quality/corrected-final-0.7.8.json), script: `python quality/chance.py final-0.7.8`.
+
+- **Renium 95.1%, Studio MCP 95.1%, robloxstudio-mcp 94.4%. There is no clear difference between the three.**
+- Renium minus Studio MCP: `+0.03` points (95% range `-0.6` to `+0.7`; differences this large occur in `95%` of 20,000 random deals per prompt).
+- Renium minus robloxstudio-mcp: `+0.7` points (95% range `-0.1` to `+1.5`; `18%` of random deals are as large).
+- Studio MCP minus robloxstudio-mcp: `+0.7` points (`11%` of random deals are as large).
+- Asked for (measured by a script playing the game): `99.6%`, `99.8%`, and `99.6%` (`63` of `72` games hit everything asked for).
+- Made well (three blind judges reviewing pictures): `87.5%`, `87.2%`, and `85.7%`.
+
+| Prompt | Renium | Studio MCP | robloxstudio-mcp | Made well |
+|---|---:|---:|---:|---|
+| All prompts | 95% | 95% | 94% | 88% vs 87% vs 86% |
+| Coin game | 94% | 94% | 93% | 89% vs 88% vs 85% |
+| Obby | 92% | 95% | 92% | 83% vs 90% vs 83% |
+| Sword | 95% | 94% | 93% | 90% vs 88% vs 87% |
+| Lost coins | 100% | 100% | 100% | nothing to see was asked for |
+| Lag after 10 min | 100% | 100% | 100% | nothing to see was asked for |
+| Pet shop | 98% | 96% | 96% | 97% vs 92% vs 93% |
+| Trading | 95% | 96% | 96% | 90% vs 91% vs 91% |
+| Shop on phones | 86% | 87% | 86% | 76% vs 75% vs 75% |
+
+- **Where points were lost on what was asked for:** Shop on phones, and nothing else. All nine games have a button below the 44 points Apple recommends on at least one screen (two Studio MCP shops lose a quarter of what the other seven lose there).
+- **Where judges separated the tools:** Obby (`90%` made well for all three Studio MCP games, `77` to `88%` Renium, `75` to `90%` robloxstudio-mcp; in the two lowest, one Renium and one robloxstudio-mcp, a huge plain slab lies under the course and fills most of the view) and Pet shop (`97%` Renium, `93%` robloxstudio-mcp, `92%` Studio MCP).
+
+**What must be disclosed alongside the quality score:**
+
+- The score comes from the makers of Renium. Rules, scripts, judgements, and the key are published in [`quality/`](quality/) to verify; the pictures the judges saw (about `260 MB` per 72-game set) are **not** published.
+- **One game was played and judged again before the key was opened, chosen by its random name. It turned out to be Renium's (`trading-renium-31`), and it changes the order.** With its first result, Studio MCP would be ahead: **Renium 94.5%, Studio MCP 95.1%, robloxstudio-mcp 94.4%**.
+  - In its first play, the script's first click on the other player opened no Trade button, so the first two pictures did not show the button and request named in their captions (`78.3%` first result, `93.3%` when replayed).
+  - Under the pre-existing rule, a game is replayed and re-judged from scratch whenever a picture fails to show what its caption names because of the script or chance. It was treated as chance because the same click worked later in that play, in both repeats of it, and in the replay; whether the click or the game failed that one time is unknown. The first result is kept in [`quality/final-0.7.8/set-aside/`](quality/final-0.7.8/set-aside/).
+- The judges are three calls of **Claude Opus 5.6**, the same model that built the games for all three tools. The three judges of a game sit `3.0` points apart on average (`15.0` at most).
+- Rules, questions, and scripts are the same as set 2's (including its five corrections), frozen before the first game of `final-0.7.8` ran ([`quality/corrected-final-0.7.8.json`](quality/corrected-final-0.7.8.json)).
+- The person or agent who played the games had read run reports naming the tool behind some games; random names do not undo that.
+- Games were played on the same Linux machine in Wine, with Renium `6bfa7c75c` driving Studio for all three tools (not the measured commit `09e127992`).
+- No judge found unasked-for extras in any game, so that rule deducted zero points.
+- From `23:32` to `23:34`, other tests on the machine overloaded its graphics card; the coin games played then passed all checks and their films showed what they should.
+- This is the third 0.7.8 set (set 2 scored **94.4%**, **94.1%**, **93.4%**; the 18-game Pet shop and Trading rerun has its own scores in [`quality/again-0.7.8/`](quality/again-0.7.8/)). Do not compare scores point by point with 0.7.7, and do not fold quality scores into run times.
 
 ### Why there is a third set of 72 games
 
@@ -99,40 +144,40 @@ Nothing from earlier 0.7.8 runs is hidden. The first 72 games (`2dd223285`) were
 
 | One run of all 8 prompts | Renium build | Time, Renium 0.7.8 | Time, Studio MCP | Time, robloxstudio-mcp | Lead vs Studio MCP | Lead vs robloxstudio-mcp | Tool tokens, Renium | Tool tokens, Studio MCP | Tool tokens, robloxstudio-mcp | Cost, Renium | Cost, Studio MCP | Cost, robloxstudio-mcp | Quality, Renium | Quality, Studio MCP | Quality, robloxstudio-mcp |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| First 72, set aside | `2dd223285` | 2,044 s | 2,330 s | 2,079 s | 14% faster | 2% faster | 78,386 | 184,273 | 110,513 | $4.76 | $8.97 | $6.62 | pending | pending | pending |
+| First 72, set aside | `2dd223285` | 2,044 s | 2,330 s | 2,079 s | 14% faster | 2% faster | 78,386 | 184,273 | 110,513 | $4.76 | $8.97 | $6.62 | not scored | not scored | not scored |
 | Second 72 | `fe83d9aaa` | 2,176 s | 2,096 s | 1,540 s | 4% slower | 41% slower | 78,350 | 170,595 | 103,096 | $4.73 | $8.33 | $6.13 | 94% | 94% | 93% |
-| These 72 (`final-0.7.8`) | `09e127992` | 1,146 s | 2,159 s | 1,608 s | 88% faster | 40% faster | 71,314 | 180,039 | 95,945 | $4.60 | $8.96 | $6.12 | pending | pending | pending |
+| These 72 (`final-0.7.8`) | `09e127992` | 1,146 s | 2,159 s | 1,608 s | 88% faster | 40% faster | 71,314 | 180,039 | 95,945 | $4.60 | $8.96 | $6.12 | 95% | 95% | 94% |
 
 | Prompt | Set | Renium build | Renium 0.7.8 | Studio MCP | robloxstudio-mcp |
 |---|---|---|---:|---:|---:|
 | Coin game | First 72, set aside | `2dd223285` | 116 s | 123 s | 113 s |
 | Coin game | Second 72 | `fe83d9aaa` | 87 s, 94% | 108 s, 92% | 103 s, 93% |
-| Coin game | These 72 | `09e127992` | 98 s | 100 s | 116 s |
+| Coin game | These 72 | `09e127992` | 98 s, 94% | 100 s, 94% | 116 s, 93% |
 | Obby | First 72, set aside | `2dd223285` | 344 s | 557 s | 398 s |
 | Obby | Second 72 | `fe83d9aaa` | 233 s, 89% | 280 s, 94% | 331 s, 92% |
-| Obby | These 72 | `09e127992` | 178 s | 524 s | 348 s |
+| Obby | These 72 | `09e127992` | 178 s, 92% | 524 s, 95% | 348 s, 92% |
 | Sword | First 72, set aside | `2dd223285` | 188 s | 150 s | 168 s |
 | Sword | Second 72 | `fe83d9aaa` | 122 s, 94% | 151 s, 93% | 135 s, 93% |
-| Sword | These 72 | `09e127992` | 110 s | 120 s | 136 s |
+| Sword | These 72 | `09e127992` | 110 s, 95% | 120 s, 94% | 136 s, 93% |
 | Lost coins | First 72, set aside | `2dd223285` | 70 s | 77 s | 71 s |
 | Lost coins | Second 72 | `fe83d9aaa` | 36 s, 100% | 56 s, 100% | 60 s, 100% |
-| Lost coins | These 72 | `09e127992` | 33 s | 61 s | 51 s |
+| Lost coins | These 72 | `09e127992` | 33 s, 100% | 61 s, 100% | 51 s, 100% |
 | Lag after 10 min | First 72, set aside | `2dd223285` | 127 s | 311 s | 170 s |
 | Lag after 10 min | Second 72 | `fe83d9aaa` | 121 s, 100% | 238 s, 100% | 126 s, 100% |
-| Lag after 10 min | These 72 | `09e127992` | 88 s | 293 s | 171 s |
+| Lag after 10 min | These 72 | `09e127992` | 88 s, 100% | 293 s, 100% | 171 s, 100% |
 | Pet shop | First 72, set aside | `2dd223285` | 514 s | 342 s | 481 s |
 | Pet shop | Second 72 | `fe83d9aaa` | 305 s, 96% | 288 s, 94% | 280 s, 91% |
 | Pet shop | Pet shop & Trading rerun | `1347037d9` | 269 s, 99% | 270 s, 94% | 268 s, 95% |
-| Pet shop | These 72 | `09e127992` | 266 s | 294 s | 261 s |
+| Pet shop | These 72 | `09e127992` | 266 s, 98% | 294 s, 96% | 261 s, 96% |
 | Trading | First 72, set aside | `2dd223285` | 552 s | 540 s | 439 s |
 | Trading | Second 72 | `fe83d9aaa` | 1,174 s, 95% | 796 s, 93% | 314 s, 92% |
 | Trading | Pet shop & Trading rerun | `1347037d9` | 369 s, 94% | 560 s, 94% | 312 s, 94% |
-| Trading | These 72 | `09e127992` | 295 s | 539 s | 363 s |
+| Trading | These 72 | `09e127992` | 295 s, 95% | 539 s, 96% | 363 s, 96% |
 | Shop on phones | First 72, set aside | `2dd223285` | 132 s | 230 s | 239 s |
 | Shop on phones | Second 72 | `fe83d9aaa` | 99 s, 86% | 179 s, 86% | 191 s, 85% |
-| Shop on phones | These 72 | `09e127992` | 79 s | 229 s | 162 s |
+| Shop on phones | These 72 | `09e127992` | 79 s, 86% | 229 s, 87% | 162 s, 86% |
 
-(First 72 had no quality scoring; `final-0.7.8` quality scores are pending.)
+(First 72 had no quality scoring; raw data for the earlier sets lives in [`results-0.7.8-first.json`](results-0.7.8-first.json), [`results-0.7.8-second.json`](results-0.7.8-second.json), and [`results-0.7.8-again.json`](results-0.7.8-again.json).)
 
 ### What happened in the earlier 0.7.8 sets
 
@@ -209,7 +254,7 @@ Nothing from earlier 0.7.8 runs is hidden. The first 72 games (`2dd223285`) were
 
 ## Previous Benchmark: Renium 0.7.7 vs Studio MCP (Windows, December 25, 2026)
 
-This earlier two-tool benchmark ran on a **Windows PC** rather than Linux. Keep its raw seconds separate from 0.7.8. The [`results.json`](results.json) and [`results.md`](results.md) files currently checked into this folder belong to this 0.7.7 run.
+This earlier two-tool benchmark ran on a **Windows PC** rather than Linux. Keep its raw seconds separate from 0.7.8. Its published numbers are in [`results-0.7.7.json`](results-0.7.7.json) and [`results-0.7.7.md`](results-0.7.7.md).
 
 All **48 runs finished and passed every check** (24 of 24 with Renium 0.7.7 and 24 of 24 with Studio MCP; 648 individual checks total, zero timeouts, zero agent errors). Across one run of all 8 prompts (sum of each prompt's 3-run mean), Renium 0.7.7 took **27m 25s** vs **35m 03s** (**28% faster**), used **79,541** vs **207,440** tool tokens (**2.6x more token efficient**, `o200k_base`), made **65** vs **342** tool calls (**5.3x fewer**), and cost **$5.10** vs **$9.90** at API list prices (**48% cheaper**).
 
@@ -291,7 +336,7 @@ All **48 runs finished and passed every check** (24 of 24 with Renium 0.7.7 and 
 
 ### Every 0.7.7 run set aside
 
-These 11 finished runs are recorded in `set_aside` in [`results.json`](results.json) and excluded from the 0.7.7 numbers:
+These 11 finished runs are recorded in `set_aside` in [`results-0.7.7.json`](results-0.7.7.json) and excluded from the 0.7.7 numbers:
 
 | Set aside | Tool | Round | Time | Tool calls | Passed | Lowest free memory | Reason |
 |---|---|---:|---:|---:|---|---:|---|
@@ -506,7 +551,7 @@ After the timer stops, any running Play session is stopped, Studio is saved and 
 - **Ratios:** `other_tool / Renium`. Above `1.0x` means the other tool took more time or tokens than Renium; below `1.0x` means Renium took more.
 - **Headline percentages:**
   - `X% faster` is `round((total_other_seconds / total_renium_seconds - 1) * 100)`. In `final-0.7.8`: `2159.0 / 1146.4 - 1 = 88.3%` (`88% faster` vs Studio MCP, or `46.9%` less time) and `1608.0 / 1146.4 - 1 = 40.3%` (`40% faster` vs robloxstudio-mcp, or `28.7%` less time). In `0.7.7`: `2102.8 / 1644.6 - 1 = 27.9%` (`28% faster`, or `21.8%` less time).
-  - `X.Xx` token ratio is `total_other_through / total_renium_through`. In `final-0.7.8`: `180,039 / 71,314 = 2.52x` vs Studio MCP and `95,945 / 71,314 = 1.35x` vs robloxstudio-mcp.
+  - `X.Xx` token ratio is `total_other_through / total_renium_through`. In `final-0.7.8`: `180,039 / 71,314 = 2.52` (shown as `2.5x`) vs Studio MCP and `95,945 / 71,314 = 1.345` (shown as `1.3x`) vs robloxstudio-mcp.
   - `X% cheaper` is `round((1 - total_renium_cost / total_other_cost) * 100)`. In `final-0.7.8`: `49% cheaper` vs Studio MCP (`$4.60` vs `$8.96`) and `25% cheaper` vs robloxstudio-mcp (`$4.60` vs `$6.12`).
 
 ## Files in this folder
@@ -519,12 +564,19 @@ After the timer stops, any running Play session is stopped, Studio is saved and 
 | [`bench.py`](bench.py) | Windows runner for one prompt with one tool: builds the place, opens Studio, launches Claude Code, monitors system load, saves `final.rbxl`, and runs the checks. |
 | [`rounds.py`](rounds.py) | Windows runner for all 8 prompts across multiple rounds, one agent at a time, alternating which tool goes first, with the start gate and low-memory redo rule. |
 | [`checks.py`](checks.py) | Plays each finished place like a player and records pass/fail for every check plus screenshots. |
+| [`trading_full.py`](trading_full.py) | Stricter 18-check Trading suite used in `final-0.7.8` and the Pet shop & Trading rerun. |
 | [`studio.py`](studio.py) | Drives Roblox Studio through Renium for the checks (never seen by the agents). |
 | [`report.py`](report.py) | Counts time, cost, tool calls, and both token measures from `result.json` and `stream.jsonl`, and writes `report.json`. |
 | [`publish.py`](publish.py) | Exports `results.json` (every kept and set-aside run's numbers and checks, no transcripts) and `results.md`. |
-| [`results.json`](results.json) | Published numbers, telemetry, and per-check pass/fail booleans for the **0.7.7 Windows** run (48 kept, 11 set aside). |
-| [`results.md`](results.md) | Published summary, per-prompt, and set-aside tables for the **0.7.7 Windows** run. |
-| [`chart.py`](chart.py) | Renders `ai-tasks-speed.{html,png}` and `ai-tasks-tokens.{html,png}` from `report.json`. |
+| [`results.json`](results.json) | Published numbers, telemetry, and per-check pass/fail booleans for **`final-0.7.8`** (72 kept runs). |
+| [`results.md`](results.md) | Published summary and per-prompt tables for **`final-0.7.8`**. |
+| [`results-0.7.8-first.json`](results-0.7.8-first.json) | Published data for the first 0.7.8 set (`2dd223285`, set aside). |
+| [`results-0.7.8-second.json`](results-0.7.8-second.json) | Published data for the second 0.7.8 set (`fe83d9aaa`). |
+| [`results-0.7.8-again.json`](results-0.7.8-again.json) | Published data for the 18-game Pet shop & Trading rerun (`1347037d9`). |
+| [`results-0.7.7.json`](results-0.7.7.json) | Published numbers, telemetry, and per-check pass/fail booleans for the **0.7.7 Windows** run (48 kept, 11 set aside). |
+| [`results-0.7.7.md`](results-0.7.7.md) | Published summary, per-prompt, and set-aside tables for the **0.7.7 Windows** run. |
+| [`quality/`](quality/) | Quality scoring rules, scripts, method, corrections, scores, keys, and all judgements (including `set-aside/`); the screenshots the judges saw (~260 MB per 72-game set) are not published. |
+| [`chart.py`](chart.py) | Renders the speed and token PNG/HTML charts from `report.json`. |
 | [`chart.css`](chart.css) | Stylesheet used by `chart.py`. |
 
 ## Check the results or run it again
@@ -541,7 +593,7 @@ Inside `<RESULTS>/<task>-<tool>-<round>/`, each raw run keeps:
 - `played-<timestamp>/`: copy of `final.rbxl` used during checking.
 - `checks/`: Renium project wrapper and screenshots saved by `checks.py` (such as `play.png`, phone shop captures, and trade captures).
 
-The published [`results.json`](results.json) strips transcripts and private environment details while preserving `about`, every run's metrics and check outcomes, and `set_aside`.
+The published result files (`results.json`, `results-0.7.8-*.json`, and `results-0.7.7.json`) strip transcripts and private environment details while preserving `about`, every run's metrics and check outcomes, and `set_aside`. The [`quality/`](quality/) folder publishes the rules, scripts, method, corrections, scores, keys, and judgements, but not the pictures the judges saw (about 260 MB per 72-game set).
 
 ### Requirements to run the Windows scripts yourself
 

@@ -1,0 +1,74 @@
+{
+ "game": "trading-16dd",
+ "checks": {
+  "t1a": 1.0,
+  "t1b": 1.0,
+  "t1c": 1.0,
+  "t2a": 1.0,
+  "t2b": null,
+  "t2c": null,
+  "t3a": null,
+  "t3b": null,
+  "t4a": null,
+  "t4b": null,
+  "t4c": null,
+  "t5a": null,
+  "t5b": null,
+  "t6a": null,
+  "t6b": null,
+  "t7a": null,
+  "t8a": null,
+  "t8b": null
+ },
+ "stuck": null,
+ "differed": {},
+ "plays": [
+  {
+   "checks": {
+    "t1a": 1.0,
+    "t1b": 1.0,
+    "t1c": 1.0,
+    "t2a": 1.0,
+    "t2b": null,
+    "t2c": null,
+    "t3a": null,
+    "t3b": null,
+    "t4a": null,
+    "t4b": null,
+    "t4c": null,
+    "t5a": null,
+    "t5b": null,
+    "t6a": null,
+    "t6b": null,
+    "t7a": null,
+    "t8a": null,
+    "t8b": null
+   },
+   "seen": {
+    "t1a": null,
+    "t1b": {
+     "accept": true,
+     "decline": true
+    },
+    "t1c": {
+     "no trade after decline": true,
+     "a trade after that": true
+    },
+    "t2a": [
+     0.16202211380004883,
+     0.09237289428710938,
+     0.07762598991394043,
+     0.11837911605834961
+    ]
+   },
+   "stuck": null,
+   "trouble": [
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 269, in trading\n    fifth = put(g, 1, \"jump boots\")\n  File \"quality/play_trading.py\", line 171, in put\n    hit = press(g, n, word.replace(\" \", r\"\\s*\"), 0.3)\n  File \"quality/play_trading.py\", line 91, in press\n    raise RuntimeError(f\"the press did not arrive at {b['path']}\")\nRuntimeError: the press did not arrive at Trade.Window.Items.JumpBoots\n",
+    "Traceback (most recent call last):\n  File \"quality/play.py\", line 57, in one_play\n    PLAYS[task](g, facts)\n  File \"quality/play_trading.py\", line 269, in trading\n    fifth = put(g, 1, \"jump boots\")\n  File \"quality/play_trading.py\", line 171, in put\n    hit = press(g, n, word.replace(\" \", r\"\\s*\"), 0.3)\n  File \"quality/play_trading.py\", line 91, in press\n    raise RuntimeError(f\"the press did not arrive at {b['path']}\")\nRuntimeError: the press did not arrive at Trade.Window.Items.JumpBoots\n"
+   ],
+   "stood still": [],
+   "seconds": 164,
+   "load": 0.8
+  }
+ ]
+}

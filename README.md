@@ -12,7 +12,7 @@
 
 _Your AI agent can do everything in Studio, even what Studio MCP can’t: protected properties/functions, offline edits, Git._
 
-**88% faster** and **2.5× more token efficient** than the default Roblox Studio MCP, and **40% faster** and **1.35× more token efficient** than [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
+**88% faster** and **2.5× more token efficient** than the default Roblox Studio MCP, and **40% faster** and **1.3× more token efficient** than [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) in [real game tasks](#built-for-ai-agents-and-efficient-playtests).
 
 [![GitHub Release](https://github.com/Superwheat/renium/raw/badges/release.svg)](https://github.com/Superwheat/renium/releases/latest) [![Studio Canary](https://github.com/Superwheat/renium/raw/badges/canary.svg)](https://github.com/Superwheat/renium/actions/workflows/native-canary.yml) [![Discord](.github/assets/readme/badge-discord.svg)](https://discord.gg/wwTFHSSNn3)
 
@@ -75,13 +75,16 @@ A Renium build restores all 208,921 instances of the public place and every prop
 
 ### Built for AI agents and efficient playtests
 
+<img src=".github/assets/benchmarks/ai-tasks-speed-0.7.8.png" width="100%" alt="Making and fixing games with Renium 0.7.8 vs Studio MCP and robloxstudio-mcp across 8 prompts, 3 runs each per tool with Claude Opus 5.6 at high effort. All 72 runs passed every check. Renium took 19.1 min vs 36.0 min (88% faster) and 26.8 min (40% faster), used 71.3k vs 180k (2.5x) and 95.9k (1.3x) tool tokens, and scored 95% quality vs 95% and 94% (no clear difference).">
+
 | One run of all 8 prompts (sum of means, Dec 27, 2026, Linux) | Renium 0.7.8 | Studio MCP | [robloxstudio-mcp](https://github.com/Chrrxs/robloxstudio-mcp) |
 |---|---:|---:|---:|
 | Games passing every check | 24 / 24 | 24 / 24 | 24 / 24 |
 | Time | 1,146 s (19.1 min) | 2,159 s (36.0 min, 88% slower) | 1,608 s (26.8 min, 40% slower) |
-| Tool tokens (`o200k_base`) | 71,314 | 180,039 (2.5×) | 95,945 (1.35×) |
+| Tool tokens (`o200k_base`) | 71,314 | 180,039 (2.5×) | 95,945 (1.3×) |
 | Tool calls | 38 | 342 | 308 |
 | Cost at API list prices | $4.60 | $8.96 | $6.12 |
+| Quality score (blind, Opus 5.6 judges) | 95.1% | 95.1% | 94.4% |
 
 <div align="left">
 
@@ -115,7 +118,16 @@ Roblox’s Studio MCP (50 tools in Studio 0.751) works only inside an open Studi
 - **Stops runaway Luau.** Studio MCP’s `execute_luau` freezes Studio until the code yields.
 - **Searches without caps.** Studio MCP stops at 50 grep matches, 10 script results, and 200 tree rows.
 
-In December 2026, we ran Claude Opus 5.6 at high effort on the same 8 prompts three times per tool on Linux (Studio 0.751 in Wine); all 72 games passed every check. Renium 0.7.8 finished in **1,146 s** with **71,314 tool tokens**, ahead of Studio MCP (**2,159 s**, **180,039 tokens**) and robloxstudio-mcp 3.7.0 (**1,608 s**, **95,945 tokens**). Renium was slower than robloxstudio-mcp on one prompt (Pet shop: 266 s vs 261 s). This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning, and Renium starts with local script files and guides while the other two start with the place alone. New 0.7.8 charts and quality scores are pending. See [every prompt, earlier set, change, and full disclosure](benchmarks/ai-tasks/README.md).
+In December 2026, we ran Claude Opus 5.6 at high effort on the same 8 prompts three times per tool on Linux (Studio 0.751 in Wine); all 72 games passed every check. Renium 0.7.8 finished in **1,146 s** with **71,314 tool tokens**, ahead of Studio MCP (**2,159 s**, **180,039 tokens**) and robloxstudio-mcp 3.7.0 (**1,608 s**, **95,945 tokens**). Renium was slower than robloxstudio-mcp on one prompt (Pet shop: 266 s vs 261 s after subtracting network waits; 275.5 s vs 281.8 s by the clock). Blind quality scores from three Claude Opus 5.6 judges showed no clear difference (**95.1%**, **95.1%**, and **94.4%**), and with the first result of one re-judged Renium game they would be **94.5%**, **95.1%**, and **94.4%** (Studio MCP ahead). This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning, and Renium starts with local script files and guides while the other two start with the place alone. See [every prompt, earlier set, change, quality score, and full disclosure](benchmarks/ai-tasks/README.md).
+
+<details>
+<summary>Tool tokens, calls, cost, and quality per prompt (0.7.8)</summary>
+
+<br/>
+
+![Making and fixing games: tool tokens per prompt for Renium 0.7.8 vs Studio MCP and robloxstudio-mcp. Renium used 71.3k tokens vs 180k (2.5x) and 95.9k (1.3x), 38 tool calls vs 342 and 308, $4.60 vs $8.96 (49% cheaper) and $6.12 (25% cheaper), and scored 95% quality vs 95% and 94%.](.github/assets/benchmarks/ai-tasks-tokens-0.7.8.png)
+
+</details>
 
 <details>
 <summary>Previous benchmark: Renium 0.7.7 vs Studio MCP (Windows, December 25, 2026)</summary>
