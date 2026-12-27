@@ -145,7 +145,8 @@ pub(crate) fn standing_at<'a>(
             None => {}
         }
     }
-    let listing = Listing::of_all(&folders);
+    let held = |folder: &PathBuf| Listing::held(std::slice::from_ref(folder));
+    let listing = Listing::of_all(folders.iter().filter(|folder| held(folder).is_none()));
     let mut listed = Vec::<(PathBuf, Arc<Listing>)>::new();
     for folder in folders {
         let holds = |(above, listing): &(PathBuf, Arc<Listing>)| {
@@ -153,9 +154,10 @@ pub(crate) fn standing_at<'a>(
         };
         if !listed.iter().any(holds) {
             // One below a link is in no walk of the folder that holds the link.
-            let listing = match listing.lists(&folder) {
-                true => Arc::clone(&listing),
-                false => Listing::of(&folder),
+            let listing = match held(&folder) {
+                Some(held) => held,
+                None if listing.lists(&folder) => Arc::clone(&listing),
+                None => Listing::of(&folder),
             };
             listed.push((folder, listing));
         }
@@ -411,6 +413,14 @@ mod tests {
             assert!(Arc::ptr_eq(&held, &Listing::of(&root.join("a"))));
         }
         assert!(Arc::ptr_eq(&held, &Listing::of(&root)));
+        list_again();
+        Listing::of(&root.join("a"));
+        put("a/latest.luau");
+        put("c/latest.luau");
+        let folders = ["a", "c"].map(PathBuf::from);
+        let standing = standing_at(&root, &folders).unwrap();
+        let has = |file: &str| standing.iter().any(|(at, _)| at == Path::new(file));
+        assert!(has("a/later.luau") && !has("a/latest.luau") && has("c/latest.luau"));
         let copy = root.join(".renium/copy");
         fs::create_dir_all(&copy).unwrap();
         assert!(Listing::of(&copy).files.is_empty());
