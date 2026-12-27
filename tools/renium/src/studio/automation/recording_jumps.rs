@@ -292,8 +292,10 @@ impl Jumps {
                 || blocks.len() >= STRONG.0 && weight >= STRONG.1 * blocks.len() as f32
         };
 
+        // What goes back and forth between two places turns at both.
         let (blocks, weight) = marked(&turns);
-        if is_enough(&blocks, weight) {
+        let all = (0..BLOCKS).filter(|block| turns(*block)).count();
+        if all >= SMALLEST && blocks.len() >= STRONG.0 || is_enough(&blocks, weight) {
             return self.add(at, &blocks, weight, Kind::Flips(self.seen[at].frame));
         }
         let (blocks, weight) =
@@ -578,6 +580,18 @@ mod tests {
         assert!(
             matches!(fight[0], (20..24, Kind::Flips(36..41))),
             "{fight:?}"
+        );
+        // Something small and pale, which is at two places.
+        let small = film(30, 0, |picture| {
+            let left = match picture {
+                15..23 if picture % 2 == 0 => 460,
+                _ => 300,
+            };
+            vec![([left, 80, 20, 30], 100)]
+        });
+        assert!(
+            matches!(small[..], [(15..18, Kind::Flips(20..24))]),
+            "{small:?}"
         );
         let blinks = film(90, 0, |picture| {
             let on = [20, 40, 60].contains(&picture);
