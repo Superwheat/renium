@@ -794,7 +794,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         fs::write(root.join(&store), &now)?;
         let know = |held: &[u8]| {
             let synced = synced_files(context, bridge)?;
-            let digest = synced.keep(&store, held, None)?;
+            let digest = synced.keep(&store, held)?;
             let settled = BTreeMap::from([(store.clone(), Some(digest))]);
             synced.advance(&[], &[], std::iter::empty(), settled)
         };
@@ -909,7 +909,7 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
     ]);
     decal.attributes.insert("Kept".into(), json!(1));
     let held = encode_settings_bytecode(&settings_document(vec![service, decal]))?;
-    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held, None)?))]);
+    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held)?))]);
     let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
     let place = vec!["ReplicatedStorage".to_string(), "Decal".to_string()];
     let (pack, others) = (
@@ -1083,7 +1083,7 @@ fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
         ("ThrottleFloat".to_string(), json!(-1.0)),
     ]);
     let held = encode_settings_bytecode(&settings_document(vec![service, seat]))?;
-    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held, None)?))]);
+    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held)?))]);
     let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
     // What the files give, what Studio has, and what the push sends.
     for (given, told, sent) in [
@@ -6864,7 +6864,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         SnapshotEntry::File(store) => store.clone(),
         _ => unreachable!(),
     };
-    let digest = synced.keep(&paths[0], &store(&was), None)?;
+    let digest = synced.keep(&paths[0], &store(&was))?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
