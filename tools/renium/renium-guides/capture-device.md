@@ -76,7 +76,7 @@ rbx l 'Round.start()'
 rbx re
 ```
 
-The film begins at the moment the condition holds, which is its 0 ms, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
+The film begins at the moment the condition holds, at most 0.05 s before it, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
 
 ## A clip to show people
 

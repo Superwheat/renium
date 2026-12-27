@@ -27,7 +27,12 @@ const SHORT: u64 = 6;
 /// many what changes and stays: numbers and words on the screen change so too.
 const SMALLEST: usize = 8;
 const STRONG: (usize, f32) = (4, 25.0);
+/// How much changes beside something that moves, as a share of what it does.
+const PASSES: f32 = 0.2;
 const LARGE: usize = BLOCKS / 33;
+/// And at least so many of them high and wide: the edge of something that
+/// moves passes over a strip at once.
+const THICK: usize = 3;
 const MOST_TOLD: usize = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -128,6 +133,20 @@ fn around(block: usize) -> impl Iterator<Item = usize> {
         .flat_map(move |y| columns.clone().map(move |x| y * ACROSS + x))
 }
 
+/// The blocks near these which do not touch them.
+fn beside(blocks: &[usize]) -> Vec<usize> {
+    let mut near = vec![0u8; BLOCKS];
+    blocks.iter().for_each(|block| near[*block] = 3);
+    for step in [2, 1] {
+        for block in 0..BLOCKS {
+            if near[block] == 0 && around(block).any(|other| near[other] == step + 1) {
+                near[block] = step;
+            }
+        }
+    }
+    (0..BLOCKS).filter(|block| near[*block] == 1).collect()
+}
+
 /// The heaviest group of blocks that touch each other, and what it weighs.
 fn heaviest(marked: &[bool], weight: &[f32]) -> (Vec<usize>, f32) {
     let (mut left, mut best) = (marked.to_vec(), (Vec::new(), 0.0));
@@ -217,6 +236,10 @@ impl Jumps {
         let near = |other: &&Seen| other.step.abs_diff(this.step) <= NEAR;
         let before = (self.seen.range(..at).rev().filter(near)).collect::<Vec<_>>();
         let after = (self.seen.range(at + 1..).take_while(near)).collect::<Vec<_>>();
+        // Too few pictures around it to know what moves.
+        if before.len() < 2 || after.is_empty() {
+            return;
+        }
         // What moves goes further while pictures are missing.
         let late = match this.step - last.step {
             missing @ 1..=NEAR => missing.min(SHORT) as f32,
@@ -265,6 +288,10 @@ impl Jumps {
             return;
         }
         let strength = weight / blocks.len() as f32;
+        // A hand that swings past is quick and small, too.
+        if blocks.len() < SMALLEST && strength < 2.0 * STANDS_OUT * mean(&blocks, usual) {
+            return;
+        }
 
         // Something quick is at another place in the next picture.
         let goes_on = |other: Option<&&Seen>| {
@@ -274,7 +301,17 @@ impl Jumps {
             });
             moved.count() * 5 >= blocks.len() * 2
         };
-        if goes_on(before.first()) || goes_on(after.first()) {
+        // What moves changes what is beside it a picture earlier or later.
+        let beside = beside(&blocks);
+        let passes = |other: Option<&&Seen>| {
+            let change = other.map_or(0.0, |other| mean(&beside, |block| other.change[block]));
+            change >= PASSES * strength
+        };
+        let beside_it = [before.first(), after.first()];
+        if beside_it
+            .iter()
+            .any(|other| goes_on(*other) || passes(*other))
+        {
             return;
         }
 
@@ -292,7 +329,10 @@ impl Jumps {
         }
         let stays = after.iter().take(3).enumerate().next_back();
         let stood = before.iter().skip(1).take(3).enumerate().next_back();
+        let [_, _, width, height] = area(&blocks);
         if blocks.len() >= LARGE
+            && (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
+            && after.len() >= 2
             && stays.is_none_or(|(index, later)| alike(later, this, index + 1))
             && stood.is_none_or(|(index, earlier)| alike(earlier, last, index + 1))
         {

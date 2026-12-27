@@ -576,7 +576,9 @@ local flickers = "Workspace.Sign: its Back side lies in the same plane as Worksp
 expect("a sign whose back is flush with that of its board", flush, flickers)
 flush.Color = board.Color
 expect("one that looks like its board", flush, "")
-flush.Color, flush.CFrame = Color3.new(1, 0, 0), CFrame.new(-200, 5, -0.45)
+flush.Color, flush.CFrame, flush.Size = Color3.new(1, 0, 0), board.CFrame, Vector3.new(12, 4, 1)
+expect("one through its board, flush on two sides", flush, "Workspace.Sign: its Back side lies in the same plane as Workspace.Board over 10.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05")
+flush.CFrame, flush.Size = CFrame.new(-200, 5, -0.45), Vector3.new(4, 4, 2)
 expect("one that stands out by a little", flush, "")
 flush.CFrame = CFrame.new(-200, 5, -0.5)
 local cover = part(Workspace, "Cover", Vector3.new(-200, 5, 1), Vector3.new(10, 10, 1))
@@ -926,9 +928,6 @@ assert(shut.hidden == "Roof" and shut.seen == 2, "Hidden from everywhere: the cl
 local function camera()
 	return new("Camera", nil, {
 		CameraType = Enum.CameraType.Custom, CFrame = CFrame.new(1, 2, 3), Focus = CFrame.new(4, 5, 6), FieldOfView = 70, ViewportSize = Vector2.new(1920, 1080),
-		ViewportPointToRay = function(self)
-			return { Origin = self.CFrame.Position, Direction = self.CFrame.LookVector }
-		end,
 		WorldToViewportPoint = function(self, point)
 			return nil, self.CFrame:PointToObjectSpace(point).Z < 0
 		end,
@@ -1124,6 +1123,9 @@ assert(not watched, "Nothing is watched after its time")
 local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)
 assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5 and told.sounds[1] == 0.5, "What was seen is told after its time")
 assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
+local tight = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(string.find(tight.note, "the camera: Workspace.Board is right in front of it", 1, true), "The view counts, not the player's own camera")
+assert(view.release("lease") == 1)
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
 

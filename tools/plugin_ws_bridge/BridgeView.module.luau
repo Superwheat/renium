@@ -120,7 +120,7 @@ end
 -- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
 -- ground, `element(x, y)` what the interface draws at a point of the screen,
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
--- `inTheWay(camera)` says what fills most of the picture from too near,
+-- `inTheWay(camera, place, fov)` says what fills most of the picture from too near,
 -- `set` writes a property and `move` a parent without a Live Sync change,
 -- `enlarge(undo, size, level)` draws the view in that size, if any, at that
 -- graphics level or as well as Studio can and tells which device it showed,
@@ -592,7 +592,7 @@ function BridgeView.create(context)
 			return start + moved
 		end
 		local actual = show(view, camera, goal)
-		local near = context.inTheWay(camera)
+		local near = context.inTheWay(camera, actual, view.fov)
 		if near and shown == nil then
 			table.insert(notes, `the camera: {near}`)
 		end

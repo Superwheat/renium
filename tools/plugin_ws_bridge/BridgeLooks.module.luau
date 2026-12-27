@@ -1262,9 +1262,14 @@ function BridgeLooks.create(context)
 
 	-- Lines for what flickers among `parts` where `counts` says it matters.
 	local function flickerLines(parts, seconds: number, counts)
-		local seen, names = {}, {}
-		for _, place in flickering(parts, seconds) do
-			if not counts(place) then
+		local found, seen, names, known = flickering(parts, seconds), {}, {}, {}
+		table.sort(found, function(a, b)
+			return a.area > b.area
+		end)
+		for _, place in found do
+			-- Two blocks in one place share more than one side.
+			local met = known[place.one] or {}
+			if met[place.other] or not counts(place) then
 				continue
 			end
 			local covered = false
@@ -1272,12 +1277,11 @@ function BridgeLooks.create(context)
 				covered = covered or by.Transparency < 0.1
 			end
 			if not covered then
+				known[place.one], known[place.other] = met, known[place.other] or {}
+				met[place.other], known[place.other][place.one] = true, true
 				table.insert(seen, place)
 			end
 		end
-		table.sort(seen, function(a, b)
-			return a.area > b.area
-		end)
 		for index = 2, math.min(#seen, MOST_KINDS) do
 			table.insert(names, pathOf(seen[index].one))
 		end
@@ -1349,9 +1353,13 @@ function BridgeLooks.create(context)
 		end)
 	end
 
-	-- What is so near to the camera that it fills most of the picture.
-	function api.inTheWay(camera): string?
-		local eye, view, counts = camera.CFrame.Position, camera.ViewportSize, {}
+	-- What is so near to the camera, or to the view lent to it from `place` with
+	-- `fov`, that it fills most of the picture.
+	function api.inTheWay(camera, place: CFrame?, fov: number?): string?
+		local from = place or camera.CFrame
+		local eye, counts = from.Position, {}
+		local tall = math.tan(math.rad(fov or camera.FieldOfView) / 2)
+		local wide = tall * camera.ViewportSize.X / math.max(camera.ViewportSize.Y, 1)
 		for _, part in workspace:GetPartBoundsInRadius(eye, 0.05) do
 			if part:IsA("Part") and part.Shape == Enum.PartType.Block and part.Transparency < 0.5 and part.LocalTransparencyModifier < 0.5 then
 				return `it is inside {context.pathOf(part)}`
@@ -1359,10 +1367,10 @@ function BridgeLooks.create(context)
 		end
 		local params = RaycastParams.new()
 		params.IgnoreWater = true
-		for across = 1, 9, 2 do
-			for down = 1, 9, 2 do
-				local ray = camera:ViewportPointToRay(view.X * across / 10, view.Y * down / 10)
-				local hit = workspace:Raycast(ray.Origin, ray.Direction * NEAR_WALL, params)
+		for across = -4, 4, 2 do
+			for up = -4, 4, 2 do
+				local way = from:VectorToWorldSpace(Vector3.new(wide * across / 5, tall * up / 5, -1))
+				local hit = workspace:Raycast(eye, way.Unit * NEAR_WALL, params)
 				local part = hit and hit.Instance
 				if part and part.Transparency < 0.5 and part.LocalTransparencyModifier < 0.5 then
 					counts[part] = (counts[part] or 0) + 1
