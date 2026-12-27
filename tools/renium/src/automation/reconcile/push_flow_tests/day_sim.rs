@@ -2704,6 +2704,39 @@ fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -
 }
 
 #[test]
+fn a_script_studio_edited_stays_while_its_store_is_gone_and_the_files_renamed_it() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("far", "Far", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "far"),
+            ("level", "Level", "StringValue", "tool"),
+        ],
+    )?;
+    day.move_row("tool", ["ReplicatedStorage"; 2], "box")?;
+    day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    let folder = day.root.join("src/ServerStorage/Box");
+    fs::rename(folder.join("Tool"), folder.join("Hammer"))?;
+    day.run("pl")?;
+    fs::remove_file(folder.join("Hammer/init.luau"))?;
+    let edited = Some("return 1\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    let [store, scripts] = day.scopes["ServerStorage"].clone();
+    let told = day.run(&format!("ps {} {}", store.display(), scripts.display()))?;
+    assert!(
+        told.contains("Studio changed it and the files removed it"),
+        "{told}"
+    );
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    let told = day.run("ps")?;
+    let source = day.studio.borrow().nodes["tool"].source.clone();
+    assert_eq!(source, edited, "{told}");
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
