@@ -2744,6 +2744,49 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -> Result<()> {
+    for (edited, stays) in [
+        ("return 'grip'\nreturn 1\n", true),
+        ("local new = 1\n", false),
+    ] {
+        for command in ["ps", "lon"] {
+            let fixture = day_fixture()?;
+            let mut day = day_of(
+                &fixture,
+                &[
+                    ("box", "Box", "Folder", "root"),
+                    ("grip", "Grip", "ModuleScript", "box"),
+                    ("tool", "Tool", "ModuleScript", "box"),
+                    ("part", "Part", "ModuleScript", "tool"),
+                ],
+            )?;
+            let folder = day.root.join("src/ReplicatedStorage");
+            let old = fs::read_to_string(folder.join("Box/Grip.luau"))?;
+            fs::write(folder.join("Box/Tool/Copy.luau"), &old)?;
+            fs::write(folder.join("Box/Grip.luau"), edited)?;
+            fs::rename(folder.join("Box"), folder.join("Crate"))?;
+            let told = day.run(command).map_err(|error| format!("{error:#}"));
+            let texts = [("Grip.luau", edited), ("Tool/Copy.luau", &old)];
+            for (file, text) in texts {
+                let held = fs::read_to_string(folder.join("Crate").join(file)).ok();
+                assert_eq!(held.as_deref(), Some(text), "{command}, {file}: {told:?}");
+                let name = names_of(Path::new(file)).pop();
+                let studio = day.studio.borrow();
+                let nodes = studio
+                    .nodes
+                    .values()
+                    .filter(|node| Some(&node.name) == name.as_ref());
+                let sources = nodes.map(|node| node.source.as_deref()).collect::<Vec<_>>();
+                assert_eq!(sources, [Some(text)], "{command}, {file}: {told:?}");
+            }
+            let studio = day.studio.borrow();
+            assert_eq!(studio.nodes["grip"].name == "Grip", stays, "{command}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
