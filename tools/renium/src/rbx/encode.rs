@@ -236,6 +236,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                         property,
                         descriptor,
                         serialized_name: rbx_dom_weak::Ustr::from(serialized_name.unwrap_or(name)),
+                        logical: rbx_logical_property_name(
+                            self.database,
+                            &instance.class_name,
+                            name,
+                        )
+                        .filter(|logical| logical != name),
                         native_setter_property: class_metadata.triangle_mesh_part
                             && name == "CollisionFidelity",
                         skipped: model_property_value_is_skipped(&instance.class_name, name),
@@ -243,7 +249,10 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                     class_metadata.properties.insert(name.clone(), metadata);
                     metadata
                 });
-            if property_metadata.skipped {
+            let logical = property_metadata.logical;
+            if property_metadata.skipped
+                || logical.is_some_and(|logical| properties.contains_key(logical))
+            {
                 continue;
             }
             if synthesized_initial_size.is_some()
@@ -485,6 +494,12 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                             serialized_name: rbx_dom_weak::Ustr::from(
                                 serialized_name.unwrap_or(name),
                             ),
+                            logical: rbx_logical_property_name(
+                                self.database,
+                                &instance.class_name,
+                                name,
+                            )
+                            .filter(|logical| *logical != name),
                             native_setter_property: class_metadata.triangle_mesh_part
                                 && name == "CollisionFidelity",
                             skipped: model_property_value_is_skipped(&instance.class_name, name),
@@ -492,7 +507,10 @@ impl<'a, 'db> BytecodeRbxEncoder<'a, 'db> {
                         class_metadata.properties.insert(name.to_string(), metadata);
                         metadata
                     });
-            if property_metadata.skipped {
+            let logical = property_metadata.logical;
+            if property_metadata.skipped
+                || logical.is_some_and(|logical| raw_props.iter().any(|(held, _)| *held == logical))
+            {
                 continue;
             }
             if initial_size.is_some() && name.eq_ignore_ascii_case(MESH_INITIAL_SIZE_PROPERTY) {
@@ -5493,6 +5511,37 @@ mod tests {
             json_to_rbx_property_variant(&value, descriptor, database, &refs),
             Some(RbxVariant::Int64(7))
         );
+    }
+
+    #[test]
+    fn of_two_names_an_older_store_holds_the_logical_one_is_written() {
+        use crate::tests::support::{settings_document, settings_instance};
+
+        let database = rbx_reflection_database::get().unwrap();
+        let mut humanoid = settings_instance("row", "Row", "Humanoid", None);
+        (humanoid.properties).extend([
+            ("Health".to_string(), json!(40)),
+            ("Health_XML".to_string(), json!(60)),
+        ]);
+        let document = settings_document(vec![humanoid]);
+        let mut refs = BytecodeModelExportRefs::default();
+        refs.by_index.insert(0, RbxRef::new());
+        let mut metadata = AHashMap::new();
+        let mut encoder = BytecodeRbxEncoder::new(&document, database, &mut metadata, &refs);
+        let raw = [
+            ("Health", RawBlockValue::I64(40)),
+            ("Health_XML", RawBlockValue::I64(60)),
+        ];
+        let from_json = encoder.build(0, BytecodeRbxBuildOptions::default());
+        let options = BytecodeRbxBuildOptions::default();
+        let from_raw = encoder.build_with_raw(0, &raw, None, None, &mut AHashMap::new(), options);
+        for builder in [from_json, from_raw] {
+            let mut dom = rbx_dom_weak::WeakDom::new(RbxInstanceBuilder::new("DataModel"));
+            let row = dom.insert(dom.root_ref(), builder.unwrap());
+            let held = &dom.get_by_ref(row).unwrap().properties;
+            assert_eq!(held.get(&"Health".into()), Some(&RbxVariant::Float32(40.0)));
+            assert_eq!(held.get(&"Health_XML".into()), None);
+        }
     }
 
     #[test]
