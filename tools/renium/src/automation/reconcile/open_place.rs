@@ -162,7 +162,12 @@ impl PlaceState {
 
     /// What the last save held, read out of the place file where that was only
     /// assumed. Of a file saved again since, that stays unknown.
-    fn settled(&self, context: &BoundContext, open: &mut OpenPlace) -> Result<SyncedFiles> {
+    fn settled(
+        &self,
+        context: &BoundContext,
+        open: &mut OpenPlace,
+        last: Option<&SyncedFiles>,
+    ) -> Result<SyncedFiles> {
         let mut held = self.held()?;
         let assumed = std::mem::take(&mut open.assumed);
         if assumed.is_empty() {
@@ -171,7 +176,7 @@ impl PlaceState {
         open.scopes.clear();
         let started = Instant::now();
         let read = match open.file.digest == self.file.digest {
-            true => self.read(context, &held, &assumed),
+            true => self.read(context, (&held, last), &assumed),
             false => Ok(Default::default()),
         };
         let (read, renamed) = read.unwrap_or_else(|error| {
@@ -194,7 +199,7 @@ impl PlaceState {
     fn read(
         &self,
         context: &BoundContext,
-        held: &SyncedFiles,
+        (held, last): (&SyncedFiles, Option<&SyncedFiles>),
         assumed: &BTreeMap<PathBuf, Assumed>,
     ) -> Result<(BTreeMap<PathBuf, String>, HashSet<PathBuf>)> {
         let services = services_for_snapshot_paths(context, &assumed.keys().cloned().collect());
@@ -206,9 +211,14 @@ impl PlaceState {
             &self.place,
             &services,
         )?;
-        let file = |path: &Path| match place.entries.get(path) {
-            Some(SnapshotEntry::File(bytes)) => Some(bytes),
-            _ => None,
+        // A script with children there alone has the other form of its file.
+        let file = |path: &Path| {
+            let entry =
+                (place.entries.get(path)).or_else(|| place.entries.get(&other_file_form(path)?));
+            match entry {
+                Some(SnapshotEntry::File(bytes)) => Some(bytes),
+                _ => None,
+            }
         };
         let (mut read, mut renamed) = (BTreeMap::new(), HashSet::new());
         let (mut stores, mut named) = (BTreeMap::new(), HashSet::new());
@@ -243,11 +253,14 @@ impl PlaceState {
             named.extend(scripts.map(|(row, _)| row.settings_id.clone()));
             stores.insert(path.clone(), (known, opened));
         }
-        name_moved(&mut stores);
-        for (path, (_, opened)) in &mut stores {
-            if assumed[path] == Assumed::Some {
-                remove_others(opened, |id| !id.starts_with(OPENED_ID))?;
-            }
+        let others = changed_since(&stores, (held, last))?;
+        name_moved(&mut stores, &others);
+        let synced = |script: &Path| {
+            let had = |file: &Path| assumed.contains_key(file) || held.hashes.contains_key(file);
+            had(script) || other_file_form(script).is_some_and(|other| had(&other))
+        };
+        for (path, (known, opened)) in &mut stores {
+            leave_own((known, opened), (path, assumed[path]), &synced)?;
         }
         name_targets(Path::new(&context.root), &mut stores, held)?;
         for (path, (known, mut opened)) in stores {
@@ -260,7 +273,7 @@ impl PlaceState {
                 let digest = crate::system::files::sha256_hex(file(&script)?);
                 Some((script, digest))
             }));
-            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?, None)?;
+            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);
         }
         Ok((read, renamed))
@@ -274,7 +287,7 @@ impl PlaceState {
                 && let (Some(store), Some(now)) = (held.kept(path), last.kept(path))
                 && let Some(store) = with_ids_since(&store, &now)?
             {
-                named.push((path.clone(), held.keep(path, &store, None)?));
+                named.push((path.clone(), held.keep(path, &store)?));
             }
         }
         if !named.is_empty() {
@@ -454,18 +467,82 @@ fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, Stri
     }
 }
 
-/// Gives the instances that `as_opened` had to name the ids they were known by
-/// in another store that has them no more, as their UniqueIds tell.
-fn name_moved(stores: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>) {
-    fn unique_id(row: &SettingsBytecodeInstance) -> Option<&str> {
-        row.properties.get("UniqueId")?.get("value")?.as_str()
+/// Takes out of a store that a Studio `opened` what is Studio's own there. Of
+/// a sync that had `assumed` all, that is a script that was not `synced` and
+/// went to another store with the one above it.
+fn leave_own(
+    (known, opened): (&SettingsBytecode, &mut SettingsBytecode),
+    (path, assumed): (&Path, Assumed),
+    synced: &dyn Fn(&Path) -> bool,
+) -> Result<()> {
+    if assumed == Assumed::Some {
+        return remove_others(opened, |id| !id.starts_with(OPENED_ID));
     }
+    let ids = known.instances.iter().map(|row| row.settings_id.as_str());
+    let ids = ids.collect::<HashSet<_>>();
+    let rows = &opened.instances;
+    let is_new = |row: &SettingsBytecodeInstance| row.settings_id.starts_with(OPENED_ID);
+    let moved = |row: usize| !is_new(&rows[row]) && !ids.contains(rows[row].settings_id.as_str());
+    if !(0..rows.len()).any(moved) {
+        return Ok(());
+    }
+    let below_moved = |row: &SettingsBytecodeInstance| {
+        std::iter::successors(row.parent_index, |above| rows[*above].parent_index).any(moved)
+    };
+    let scripts = source_paths_by_settings_index(opened, path)?;
+    let own = (rows.iter().zip(scripts))
+        .filter(|(row, script)| {
+            is_new(row) && below_moved(row) && script.as_ref().is_some_and(|script| !synced(script))
+        })
+        .map(|(row, _)| row.settings_id.clone())
+        .collect::<HashSet<_>>();
+    remove_others(opened, |id| !own.contains(id))
+}
+
+fn unique_id(row: &SettingsBytecodeInstance) -> Option<&str> {
+    row.properties.get("UniqueId")?.get("value")?.as_str()
+}
+
+/// What the `last` sync and `held` have of the stores that differ there and
+/// are none of these, where one of these has instances without a known id.
+fn changed_since(
+    stores: &BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    (held, last): (&SyncedFiles, Option<&SyncedFiles>),
+) -> Result<Vec<(SettingsBytecode, SettingsBytecode)>> {
+    let mut opened = stores.values().flat_map(|(_, opened)| &opened.instances);
+    let unnamed =
+        opened.any(|row| row.settings_id.starts_with(OPENED_ID) && unique_id(row).is_some());
+    let last = last.filter(|_| unnamed);
+    let changed = last.into_iter().flat_map(|last| {
+        let stores = (last.hashes.iter())
+            .filter(|(path, _)| is_store_path(path) && !stores.contains_key(*path))
+            .filter(|(path, digest)| held.hashes.get(*path) != Some(digest));
+        stores
+            .map(move |(path, _)| [last, held].map(|side| side.kept(path).map(SnapshotEntry::File)))
+    });
+    changed
+        .map(|[last, held]| {
+            Ok((
+                settings_document(last.as_ref())?,
+                settings_document(held.as_ref())?,
+            ))
+        })
+        .collect()
+}
+
+/// Gives the instances that `as_opened` had to name the ids they were known by
+/// in another store, also one of the `others`, that has them no more, as their
+/// UniqueIds tell.
+fn name_moved(
+    stores: &mut BTreeMap<PathBuf, (SettingsBytecode, SettingsBytecode)>,
+    others: &[(SettingsBytecode, SettingsBytecode)],
+) {
     let ids = |store: &SettingsBytecode| {
         let ids = store.instances.iter().map(|row| row.settings_id.clone());
         ids.collect::<HashSet<_>>()
     };
     let mut gone = HashMap::<_, Vec<_>>::new();
-    for (known, opened) in stores.values() {
+    for (known, opened) in stores.values().chain(others) {
         let there = ids(opened);
         let left = (known.instances.iter()).filter(|row| !there.contains(&row.settings_id));
         for (unique, row) in left.filter_map(|row| Some((unique_id(row)?.to_string(), row))) {
@@ -676,7 +753,7 @@ pub(super) fn follow_studio(
     }
     if known.is_some() && opened.is_some_and(|studio| studio.opened(&open.file)) {
         let _selection = bound_context::select_for_thread(context);
-        let mut held = state.settled(context, &mut open)?;
+        let mut held = state.settled(context, &mut open, last.as_ref())?;
         if let Some(last) = &last {
             state.name_as(&mut held, last)?;
         }
@@ -772,6 +849,8 @@ pub(super) struct Learned {
     /// The digest of the place file then.
     file: u64,
     changed: Digests,
+    /// Those of `changed` that the files have no more.
+    gone: HashSet<PathBuf>,
     /// The stores that the files do not have so.
     stores: Vec<(PathBuf, WorkedOut)>,
     /// The stores among `changed`, of which the last sync may keep others.
@@ -793,7 +872,8 @@ impl Learned {
         }
         let last = synced_files(context, bridge)?;
         let synced = |path: &Path| last.hashes.contains_key(path);
-        (self.changed).retain(|path, digest| digest.is_none() || synced(path));
+        (self.changed)
+            .retain(|path, digest| digest.is_none() || self.gone.contains(path) || synced(path));
         self.stores.retain(|(path, _)| synced(path));
         self.keep(context, bridge)
     }
@@ -810,13 +890,13 @@ impl Learned {
         };
         for (path, store) in self.stores {
             if let Some(store) = store.join().expect("Learning a store panicked")? {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
                 (self.changed).insert(path, Some(crate::system::files::sha256_hex(&store)));
             }
         }
         for (path, store) in self.contents {
             if self.changed.contains_key(&path) {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
             }
         }
         state.learn(&files, self.changed, self.compared, || self.assumed)
@@ -865,6 +945,16 @@ pub(super) fn learn_studio(
     let with_lost = gone_with_stores(&lost, gone.iter().copied(), &has_file);
     let with_lost = with_lost.chain(&lost).collect::<HashSet<_>>();
     let gone = (gone.iter().copied()).filter(|path| !with_lost.contains(path));
+    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
+    // With its first child in Studio, or without its last, a script has the
+    // other form of its file there.
+    let forms = (gone.clone().filter_map(|path| other_file_form(path)))
+        .filter(|path| !has_file(path))
+        .filter_map(|path| match studio.entries.get(&path) {
+            Some(SnapshotEntry::File(bytes)) => Some((path, digest(bytes))),
+            _ => None,
+        });
+    let forms = forms.collect::<Digests>();
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -878,7 +968,6 @@ pub(super) fn learn_studio(
                 }
         })
         .collect::<Vec<_>>();
-    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
     let found = (paths.par_iter())
         .map(|path| {
             let file = match files.entries.get(*path) {
@@ -906,6 +995,7 @@ pub(super) fn learn_studio(
         .collect::<Vec<_>>();
     let mut learned = Learned {
         file: state.file.digest,
+        changed: forms,
         compared: compared.map_or(Vec::new(), |(paths, _)| paths.to_vec()),
         ..Default::default()
     };
@@ -927,6 +1017,8 @@ pub(super) fn learn_studio(
             }
         }
     }
+    let gone = learned.changed.keys().filter(|path| !has_file(path));
+    learned.gone = gone.cloned().collect();
     if !learned.changed.is_empty() || !learned.stores.is_empty() {
         let files = compared.map_or(Assumed::Some, |_| Assumed::All);
         learned.assumed = unless_saved(context, bridge, files);
@@ -988,7 +1080,12 @@ pub(super) fn learn_taken(
     };
     let assumed = std::cell::LazyCell::new(|| unless_saved(context, bridge, Assumed::All));
     if !conflicts.is_empty() && assumed.is_some() {
-        let conflicts = conflicts.iter().cloned().collect();
+        // Studio may have one in another service: no file is there.
+        let in_studio = (changed.iter())
+            .filter(|(path, digest)| digest.is_some() && is_source_path(path))
+            .map(|(path, _)| path)
+            .filter(|path| !Path::new(&context.root).join(path).exists());
+        let conflicts = conflicts.iter().chain(in_studio).cloned().collect();
         let stores = supporting_settings_scopes(context, &conflicts)?;
         let folders = script_folders(Path::new(&context.root), &stores).into_iter();
         let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();

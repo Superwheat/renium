@@ -1500,7 +1500,7 @@ fn existing_settings_is_block_store(service_dir: &Path) -> bool {
     let Ok(n) = file.read(&mut head) else {
         return false;
     };
-    crate::settings::bytecode::blocks::is_block_store(&head[..n])
+    crate::settings::bytecode::blocks::reads_in_blocks(&head[..n])
 }
 
 fn import_service_tree_owned_with_store_gate(

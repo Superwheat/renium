@@ -25,6 +25,7 @@ local MAX_WEAK_LINES = 4
 local MAX_BUTTONS = 6
 local MAX_SOUNDS = 4
 local MAX_SELECTED = 6
+local MAX_BETWEEN = 10
 local TEXT_CHARS = 40
 
 -- The settings a picture of an element depends on, by what a change in one
@@ -629,6 +630,30 @@ function BridgeScreen.create(gui, followSounds, followed)
 		return state, if answers then stats() else nil, if #names > 0 then listed(names, 4) else nil
 	end
 
+	-- What one press opened or closed and a later one put back: the screen looks
+	-- as before, and both did their work.
+	local function addReturned(after, add)
+		local told = {}
+		for _, state in watched.between do
+			local covered = {}
+			for _, change in changesBetween(watched.state, state) do
+				if change.kind ~= "shown" then
+					continue
+				end
+				local opens = change.entry ~= nil and change.entry.shown
+				local entry = if opens then change.entry else change.old
+				covered[entry] = true
+				local last = after.entries[entry.object]
+				local isBack = (last ~= nil and last.shown) ~= opens
+				if isBack and not (entry.parent and covered[entry.parent]) and not told[entry.object] and not isRestless(change.key) then
+					told[entry.object] = true
+					local path = pathOfEntry(entry)
+					add(1, entry, if opens then `opened {path} and closed it again` else `closed {path} and opened it again`)
+				end
+			end
+		end
+	end
+
 	local function describe(found, after): any
 		local steps, depth = {}, 0
 		local current = gui.lastPress.object
@@ -702,6 +727,7 @@ function BridgeScreen.create(gui, followSounds, followed)
 				add(1, entry, text)
 			end
 		end
+		addReturned(after, add)
 		for _, change in found.texts do
 			add(1, change.entry, `{pathOfEntry(change.entry)}.Text: {transition(change.old.text, change.entry.text)}`)
 		end
@@ -826,12 +852,18 @@ function BridgeScreen.create(gui, followSounds, followed)
 			selected = followSelection(),
 			pressed = gui.lastPress.object,
 			heard = listen(),
+			between = {},
 		}
 		gui.lastPress.object = nil
+		local presses = 0
 		-- What came while the first press waited for its target is no effect of it.
 		gui.lastPress.begins = function()
-			gui.lastPress.begins = nil
-			if watched and os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
+			presses += 1
+			if watched == nil or presses > MAX_BETWEEN then
+				gui.lastPress.begins = nil
+			elseif presses > 1 then
+				table.insert(watched.between, look())
+			elseif os.clock() - watched.state.at > LATE_SECONDS and (gui.lastPress.at or 0) < watched.state.at then
 				watched.state, watched.stats, watched.prompts = look(), stats(), gui.prompts()
 				watched.heard.forget()
 			end

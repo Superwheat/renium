@@ -1278,7 +1278,7 @@ fn plan_composed_services(
         }
     }
     if let Some(last) = last_sync {
-        keep_aside(last, &loaded.root, &services, &plan.unheld)?;
+        keep_aside(last, &loaded.root, &services, &mut plan.unheld)?;
     }
     Ok(project_parts)
 }

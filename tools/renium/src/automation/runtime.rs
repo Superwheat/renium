@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -31,7 +32,7 @@ use crate::daemon::transport::MAX_DAEMON_LINE_BYTES;
 use crate::editor::review::local_place_path_for_pid;
 use crate::editor::sync::resolve_editor_package_target;
 use crate::editor::sync::{
-    EditedAreMissing, StudioChangedScripts, apply_editor_delete_with_warm_bridge,
+    EditedAreMissing, ScriptLeft, StudioChangedScripts, apply_editor_delete_with_warm_bridge,
     apply_editor_property_with_warm_bridge, keeps_out_of_undo, load_unsized_meshes,
     push_editor_changes_with_warm_bridge,
 };
@@ -981,7 +982,7 @@ pub(crate) fn pull_into_files(
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
-        Reach, follow_moved_files, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped, told_aside,
         with_edited_beside_lost,
     };
     let mut args = automation_pull_args(context, parameters)?;
@@ -993,9 +994,10 @@ pub(crate) fn pull_into_files(
         args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
-        followed = follow_moved_files(context, bridge, &synced, Reach::Moves)?;
+        let apart;
+        (followed, apart) = follow_before_pull(context, bridge, &synced)?;
         let gone = gone_with_their_stores(context, &synced, &parsed_services, &followed);
-        args.guard = Some(synced.guard().writing_again(gone));
+        args.guard = Some(synced.guard().writing_again(gone).beside_moves(apart));
     }
     args.pair_state = Some(crate::automation::reconcile::LastSync::with(
         synced.path.clone(),
@@ -1016,6 +1018,9 @@ pub(crate) fn pull_into_files(
         published.both.clone(),
     )?;
     remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    if !live {
+        told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
+    }
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
@@ -1244,7 +1249,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
         .write(true)
         .open(file)
         .with_context(|| format!("{} cannot be written; nothing was saved", file.display()))?;
-    let before = file.metadata()?.modified()?;
+    let before = written_at(file)?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
     if let Err(error) =
@@ -1282,15 +1287,42 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 fn place_written_since(file: &Path, before: std::time::SystemTime) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut place = std::fs::File::open(file)?;
-    let written = place.metadata()?;
-    if written.modified()? == before {
+    if written_at(file)? == before {
         return Ok(false);
     }
-    place.seek(SeekFrom::Start(written.len().saturating_sub(16)))?;
+    let mut place = std::fs::File::open(file)?;
+    let length = place.metadata()?.len();
+    place.seek(SeekFrom::Start(length.saturating_sub(16)))?;
     let mut end = Vec::new();
     place.read_to_end(&mut end)?;
     Ok(end.trim_ascii_end().ends_with(b"</roblox>"))
+}
+
+/// When a file was written, as its folder tells it: Studio cannot replace a
+/// file on Windows while anybody has it open, be it only for its date.
+#[cfg(windows)]
+fn written_at(file: &Path) -> std::io::Result<std::time::SystemTime> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
+    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut found = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let search = unsafe { FindFirstFileW(name.as_ptr(), &mut found) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { FindClose(search) };
+    let time = found.ftLastWriteTime;
+    let time = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let since_1970 = Duration::from_nanos(time.saturating_sub(FROM_1601_TO_1970) * 100);
+    Ok(std::time::UNIX_EPOCH + since_1970)
+}
+
+#[cfg(not(windows))]
+fn written_at(file: &Path) -> std::io::Result<std::time::SystemTime> {
+    file.metadata()?.modified()
 }
 
 /// Takes the window a pid names once its pending import has settled. The
@@ -2626,8 +2658,9 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    let mut leased = match edit {
-        Some(_) => {
+    let mut leased = match &edit {
+        Some(edit) => {
+            edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
             let args = automation_push_args(context, &json!({}), false)?;
             reconcile::LeasedBaseline::take(context, bridge, &args)?
         }
@@ -2717,6 +2750,9 @@ fn luau_operation(
     Ok(answer)
 }
 
+/// The service whose edits a running Play shows.
+const INTERFACE: &str = "StarterGui";
+
 fn push_operation(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2733,9 +2769,20 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let edited = args.edited_values.clone();
+    let named = edited.iter().flat_map(|edit| &edit.ids);
+    let named = named.collect::<HashSet<_>>();
+    let added = args
+        .target_settings_ids
+        .iter()
+        .filter(|id| !named.contains(id));
+    let added = added.cloned().collect::<Vec<_>>();
+    let of_interface = !args.target_settings_ids.is_empty()
+        && automation::reconcile::services_named(context, &args)? == [INTERFACE];
     let root = Path::new(&context.root);
     let mut by_id = None;
     if let Some(edit) = &args.sent_edit {
+        edit.read_ahead(root, synced_files(context, bridge)?);
         by_id = edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)?;
     }
     let is_by_id = by_id.is_some();
@@ -2747,7 +2794,7 @@ fn push_operation(
     }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
-    crate::automation::reconcile::follow_before_push(context, bridge, &mut args)?;
+    crate::automation::reconcile::follow_before_push(context, bridge, &mut args, false)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
         return Ok(Value::Object(compact_push_summary(
@@ -2775,11 +2822,20 @@ fn push_operation(
             let has_entry = args.sent_edit.is_some();
             let is_compared = |error: &anyhow::Error| {
                 error.is::<StudioChangedScripts>()
+                    || error.is::<ScriptLeft>()
                     || !has_entry
                         && (error.is::<NamesakesNotPlaced>() || error.is::<EditedAreMissing>())
             };
             match crate::automation::reconcile::push_targeted(context, bridge, args) {
                 Err(error) if is_compared(&error) => {
+                    if error.is::<ScriptLeft>() {
+                        automation::reconcile::follow_before_push(
+                            context,
+                            bridge,
+                            &mut merged,
+                            true,
+                        )?;
+                    }
                     if let Ok(left) = error.downcast::<NamesakesNotPlaced>() {
                         merged.changed_paths.extend(left.files);
                         merged.target_settings_ids.extend(left.ids);
@@ -2817,9 +2873,16 @@ fn push_operation(
         );
     }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
-    Ok(Value::Object(compact_push_summary(
-        &summary, parameters, read_back,
-    )))
+    let mut result = compact_push_summary(&summary, parameters, read_back);
+    if of_interface
+        && result.get("ok") == Some(&Value::Bool(true))
+        && let Some(edit) = context.runtime_id.as_deref()
+        && let Some(shown) =
+            crate::studio::automation::play_edits::show(bridge, edit, &edited, &added)
+    {
+        result.insert("play".into(), json!(shown));
+    }
+    Ok(Value::Object(result))
 }
 
 fn automation_dispatch_operation(
@@ -6670,6 +6733,42 @@ mod tests {
         let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
         assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Studio writes a place beside its file, then moves it over the file.
+    #[test]
+    #[cfg(windows)]
+    fn a_place_file_can_be_replaced_while_its_save_is_waited_for() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+
+        let folder =
+            crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-save-")
+                .unwrap();
+        let [new, file] = ["New.rbxl", "Place.rbxl"].map(|name| folder.join(name));
+        let [from, to] = [&new, &file]
+            .map(|path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() });
+        std::fs::write(&file, "0").unwrap();
+        let saved = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !saved.load(Ordering::Relaxed) {
+                    let _ = written_at(&file);
+                }
+            });
+            let moved = |_: &i32| {
+                std::fs::write(&new, "1").unwrap();
+                unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0 }
+            };
+            let refused = 300 - (0..300).filter(moved).count();
+            saved.store(true, Ordering::Relaxed);
+            refused
+        });
+        let told = written_at(&file).unwrap();
+        assert_eq!(told, file.metadata().unwrap().modified().unwrap());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(refused, 0);
     }
 
     #[test]

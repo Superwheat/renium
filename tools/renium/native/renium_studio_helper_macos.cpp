@@ -27,7 +27,6 @@
 #include <mach/vm_region.h>
 #include <mach/vm_statistics.h>
 #include <mach/vm_param.h>
-#include <libkern/OSCacheControl.h>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -45,6 +44,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "renium_code_patch_macos.h"
+#include "renium_mesh_wait_macos.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_task_context_macos.h"
@@ -2257,34 +2258,6 @@ static bool ResolveImageText(
     return true;
 }
 
-// Studio is re-signed with executable page protection disabled, so a private
-// copy of the code page can take the new instruction and run again.
-static bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::string& error)
-{
-    const auto page = address & ~static_cast<std::uintptr_t>(vm_page_size - 1);
-    auto result = mach_vm_protect(
-        mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (result != KERN_SUCCESS)
-    {
-        error = "could not make Studio code writable: " + std::to_string(result);
-        return false;
-    }
-    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
-    result = mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    if (result != KERN_SUCCESS)
-    {
-        error = "could not restore Studio code protection: " + std::to_string(result);
-        return false;
-    }
-    sys_icache_invalidate(reinterpret_cast<void*>(address), sizeof(value));
-    if (*reinterpret_cast<volatile std::uint32_t*>(address) != value)
-    {
-        error = "Studio code patch was not retained";
-        return false;
-    }
-    return true;
-}
-
 // Studio leaves out frames of a window that lost focus. The method that decides
 // so starts a new round of frames, which it draws, for as long as `drawAllUntil`
 // lies ahead.
@@ -2362,7 +2335,7 @@ static bool HandleClient(int client)
     Request request{};
     Response response{Magic, 7, 0, 0, {}};
     if (!ReadExact(client, &request, sizeof(request)) || request.magic != Magic ||
-        request.command < 1 || request.command == 2 || request.command > 10 ||
+        request.command < 1 || request.command == 2 || request.command > 11 ||
         (request.command < 4 && request.pathLength == 0) ||
         request.pathLength >= (request.command == 3 ? renium_terrain::MostInput + sizeof(PropertyCallParams) + sizeof(renium_task_context::Queue) : PATH_MAX) || request.titleLength >= PATH_MAX)
     {
@@ -2431,7 +2404,7 @@ static bool HandleClient(int client)
             }
             else if (current != expected)
                 SetError(response, "Studio code changed before its patch");
-            else if (!PatchInstruction(address, nop, error))
+            else if (!renium_code_patch::PatchInstruction(address, nop, error))
                 SetError(response, error);
             else
             {
@@ -2521,6 +2494,31 @@ static bool HandleClient(int client)
             SetError(response, problem);
         else
             response.status = 0;
+        WriteExact(client, &response, sizeof(response));
+        return false;
+    }
+    if (request.command == 11)
+    {
+        // The path holds from where to where the function goes that does a test's tasks.
+        std::intptr_t slide = 0;
+        const auto header = MainStudioImage(slide);
+        std::uintptr_t call = 0;
+        std::string error;
+        std::uint64_t ends[2]{};
+        if (request.titleLength != 0 || request.reserved != 0 || path.size() != sizeof(ends) || !header)
+            SetError(response, "invalid mesh request");
+        else if (!ResolveImageText(header, slide, request, request.executeRva, call, error))
+            SetError(response, error);
+        else
+        {
+            std::memcpy(ends, path.data(), sizeof(ends));
+            const auto image = reinterpret_cast<const char*>(call - request.executeRva);
+            if (renium_mesh_wait::install(header, call, call - request.executeRva + request.factoryRva,
+                    {image + ends[0], image + ends[1]}, error))
+                response.status = 0;
+            else
+                SetError(response, error);
+        }
         WriteExact(client, &response, sizeof(response));
         return false;
     }

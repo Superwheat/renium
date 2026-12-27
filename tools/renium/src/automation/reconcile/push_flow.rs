@@ -391,7 +391,7 @@ pub(super) fn split_prepared_settings_for_push(
         let large_block_store = matches!(
             project.entries.get(&path),
             Some(SnapshotEntry::File(bytes))
-                if crate::settings::bytecode::blocks::is_block_store(bytes)
+                if crate::settings::bytecode::blocks::reads_in_blocks(bytes)
                     && desired.instances.len() >= super::verify::rows::MIN_ROWS
         );
         let both_sparse = crate::settings::equivalence::holds_unread_instances(&desired)
@@ -2442,7 +2442,7 @@ pub(crate) fn push_project(
     guard: Option<&StudioChangeGuard>,
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
-    let (mut unheld, mut learned) = (None, super::open_place::Learned::default());
+    let (mut unheld, mut learned) = (Vec::new(), super::open_place::Learned::default());
     let root = Path::new(&context.root);
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let state = pull_state_path(root, &key);
@@ -2466,8 +2466,10 @@ pub(crate) fn push_project(
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
     }
-    if let Some(unheld) = unheld {
-        super::open_place::add_note(&mut summary, unheld);
+    if let Some(note) = config::unheld_note(&unheld) {
+        super::open_place::add_note(&mut summary, note);
+        super::common_state::wait_until_settled(&state);
+        told_aside(&state, root, &unheld)?;
     }
     Ok(summary)
 }
@@ -2491,6 +2493,20 @@ fn still_left<'a>(
     })
 }
 
+/// Has the note of this sync tell again what Studio changes from now on in the
+/// `edited` files, or in all of them if this push keeps nothing of Studio.
+fn note_sent(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    edited: Option<&BTreeSet<PathBuf>>,
+) -> Result<()> {
+    if edited.is_some_and(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    sent_aside(&pair_state(context, bridge)?.state, |path| {
+        edited.is_none_or(|edited| edited.contains(path))
+    })
+}
+
 /// Pushes what differs, also where the files are as held if values of them
 /// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
 /// of the project can say it, and `learned` what Studio held before.
@@ -2500,7 +2516,7 @@ fn push_compared_project(
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
     (replace, lost, sent_again): (bool, &[PathBuf], bool),
-    (unheld, learned): (&mut Option<String>, &mut super::open_place::Learned),
+    (unheld, learned): (&mut Vec<config::Unheld>, &mut super::open_place::Learned),
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     let all_services = sync_services();
@@ -2720,19 +2736,19 @@ fn push_compared_project(
     let (mut moved, captured_whole) = moved.unzip();
     let before = (!requires_stage).then(|| studio.entries.keys());
     let before = before.into_iter().flatten();
-    let project = seen_whole(&root, &source_paths, before, project?)?;
+    let project = seen_whole(&root, &source_paths, before, project?)?.without(&push_args.gone);
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     let mut cache_input = cache_input;
     if keeps_studio_changes {
-        *unheld = stage.unheld_note();
+        *unheld = stage.unheld();
         // A later push would take an edit of these files for one to send.
-        cache_input = cache_input.filter(|_| stage.unheld().is_empty());
-    } else {
-        sent_aside(&pair_state(context, bridge)?.state, |_| true)?;
+        cache_input = cache_input.filter(|_| unheld.is_empty());
     }
+    let edited = keeps_studio_changes.then(|| stage.edited());
+    note_sent((context, bridge), edited.as_ref())?;
     let prior_differing_services = collect_prior_differing_services(
         context,
         scoped_moved,

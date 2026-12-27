@@ -16,7 +16,9 @@ use crate::automation::op;
 use crate::cli::PluginConsoleOutputArgs;
 use crate::daemon::{daemon_control_request, try_daemon_control_request};
 use crate::snapshot::export::is_transient_bridge_error;
-use crate::studio::bridge::{BridgeServer, BridgeTarget};
+use crate::studio::bridge::{
+    BridgeServer, BridgeTarget, PlayRuntime, for_request, request_edit_runtime,
+};
 
 /// How Studio's warning about a `WaitForChild` that may never return begins.
 pub(super) const INFINITE_YIELD: &str = "Infinite yield possible on ";
@@ -48,9 +50,7 @@ pub(crate) fn attach_step_errors(
             .ok()
     };
     let (server, client) = std::thread::scope(|scope| {
-        let server = scope.spawn(crate::studio::bridge::for_request(|| {
-            console(BridgeTarget::Server, None)
-        }));
+        let server = scope.spawn(for_request(|| console(BridgeTarget::Server, None)));
         let client = console(BridgeTarget::Client, player);
         (server.join().unwrap_or_default(), client)
     });
@@ -734,20 +734,28 @@ fn still_waits(
 }
 
 fn get_all_console_outputs(args: &PluginConsoleOutputArgs, bridge: &BridgeServer) -> Result<Value> {
-    let server = fetch_single_console(args, bridge, BridgeTarget::Server, None)?;
-    let owner = crate::studio::bridge::request_edit_runtime();
-    let clients = bridge.play_runtimes(BridgeTarget::Client, owner.as_deref());
-    let clients = clients
-        .iter()
-        .map(|client| {
-            let selector = client.number.to_string();
-            let console = fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector));
-            let mut entry =
-                console.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-            entry["player"] = json!(client.number);
-            entry
-        })
-        .collect::<Vec<_>>();
+    let console_of_client = |client: PlayRuntime| {
+        let selector = client.number.to_string();
+        let console = fetch_single_console(args, bridge, BridgeTarget::Client, Some(&selector));
+        let mut entry = console.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+        entry["player"] = json!(client.number);
+        entry
+    };
+    let find_clients =
+        || bridge.play_runtimes(BridgeTarget::Client, request_edit_runtime().as_deref());
+    let (server, clients) = std::thread::scope(|scope| {
+        let ask = |client| scope.spawn(for_request(move || console_of_client(client)));
+        let mut asked = find_clients().into_iter().map(ask).collect::<Vec<_>>();
+        let server = fetch_single_console(args, bridge, BridgeTarget::Server, None)?;
+        // A test that was still starting has its players only now.
+        if asked.is_empty() {
+            asked = find_clients().into_iter().map(ask).collect();
+        }
+        let clients = (asked.into_iter())
+            .map(|client| client.join().expect("a console read does not panic"))
+            .collect::<Vec<_>>();
+        anyhow::Ok((server, clients))
+    })?;
     Ok(json!({
         "ok": true,
         "server": server,

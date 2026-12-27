@@ -43,8 +43,18 @@ int main() {
     LONG coarse = 1;
     Parameters input{sizeof(Parameters), 0, 0, 0, reinterpret_cast<std::uint64_t>(&coarse), {}};
     swprintf_s(input.test, L"renium-pace-test-%lu", GetCurrentProcessId());
+    // The editor's window still holds the events of all processes of earlier tests.
+    HANDLE left[std::size(others)];
+    for (std::size_t at = 0; at < std::size(left); ++at) {
+        wchar_t name[96];
+        swprintf_s(name, L"%s-%zu", input.test, at);
+        CHECK(left[at] = CreateEventW(nullptr, FALSE, FALSE, name));
+    }
     ReniumPace(&input);
     CHECK(input.status == kRuns && coarse == 0);
+    for (const HANDLE event : left) SetEvent(event);
+    for (int tries = 0; tries < 500 && !wakes; ++tries) realSleep(10);
+    CHECK(wakes);
     TestThePace({
         &Clock, &GameTime, &ServerTime, &FirstServerTime, &PacketTime, &StudioTime,
         [](std::tm& date, std::int64_t time) { return _gmtime64_s(&date, &time) == 0; },

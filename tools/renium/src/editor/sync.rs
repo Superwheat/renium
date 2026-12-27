@@ -713,6 +713,24 @@ pub(super) mod transaction_recovery_tests {
         }
     }
 
+    #[test]
+    fn a_new_script_does_not_go_to_the_instance_of_one_that_moved_from_its_file() {
+        let (root, mut args) = edited_crate();
+        let file = PathBuf::from("src/Workspace/Honk.luau");
+        fs::create_dir_all(root.join("src/Workspace")).unwrap();
+        fs::write(root.join(&file), "return 1\n").unwrap();
+        args.edited_values.clear();
+        args.target_settings_ids.clear();
+        args.changed_paths = vec![root.join(&file)];
+        args.told = Some(std::sync::mpsc::channel().0);
+        args.last_sync = Some(Arc::new([(file, String::new())].into()));
+        let (bridge, peer) = scripted_bridge(Vec::new());
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(error.is::<ScriptLeft>(), "{error:#}");
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// No store tells of the scripts of a project that was never pulled.
     #[test]
     fn a_new_script_goes_below_the_script_that_holds_it() {
@@ -1025,6 +1043,65 @@ pub(super) mod transaction_recovery_tests {
             for target in targets.flatten() {
                 assert_eq!(target["lookUp"].as_bool(), looks_up.then_some(true));
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("new-model-looked-up");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let store = root.join("instances/Workspace.renium");
+        settings_document(vec![
+            settings_instance("root", "Workspace", "Workspace", None),
+            settings_instance("lamp", "Lamp", "Model", Some(0)),
+            settings_instance("left", "Bulb", "Folder", Some(1)),
+            settings_instance("right", "Bulb", "Folder", Some(1)),
+        ])
+        .write_file(&store)
+        .unwrap();
+        let found = |missing: &[usize], unsure: &[usize]| {
+            let found = json!({ "packages": [], "missing": missing, "unsure": unsure });
+            json!({ "ok": true, "result": found })
+        };
+        let refusal = json!({"ok": false, "error": "enough"});
+        for has_model in [false, true] {
+            let look_up = "getEditorMutationPackages";
+            let answers = match has_model {
+                true => vec![
+                    (look_up, found(&[], &[])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                ],
+                false => vec![
+                    (look_up, found(&[1], &[])),
+                    ("getEditorServiceChangeGenerations", refusal.clone()),
+                ],
+            };
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![store.clone()];
+            args.target_settings_ids = ["lamp", "left", "right"].map(String::from).to_vec();
+            args.exact_target_ids = true;
+            args.yes = true;
+            args.found = Some(found_reordered("Workspace", None));
+            let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+            assert_eq!(error.is::<NamesakesNotPlaced>(), has_model, "{error:#}");
+            let asked = peer.join().unwrap();
+            let bulbs = asked.iter().map(|asked| {
+                let targets = asked["targets"].as_array().into_iter().flatten();
+                let bulbs = targets.filter(|target| target["parentSettingsId"] == "lamp");
+                bulbs.count()
+            });
+            let expected = if has_model { vec![0, 2, 2] } else { vec![0, 0] };
+            assert_eq!(bulbs.collect::<Vec<_>>(), expected);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -1406,7 +1483,13 @@ fn look_up_edited_instances(
                 Ok(target)
             })
             .collect::<Result<Vec<_>>>()?;
-        let (missing, unsure) = tell_apart(rows, targets, &change.service, args, bridge)?;
+        let (missing, unsure) = tell_apart(
+            &rows.iter().collect::<Vec<_>>(),
+            targets,
+            &change.service,
+            args,
+            bridge,
+        )?;
         let unsure_anchors = (unsure.iter())
             .map(|at| &rows[*at])
             .filter(|row| row.anchor_only)
@@ -1517,21 +1600,20 @@ fn look_up_reordered(
         if parents.as_ref().is_some_and(Vec::is_empty) {
             continue;
         }
-        let find = |rows: &[EditorInstanceDescriptor]| -> Result<()> {
-            let is_apart = |row: &EditorInstanceDescriptor| {
-                row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
-            };
-            if !rows.iter().any(is_apart) {
-                return Ok(());
-            }
+        let is_apart = |row: &EditorInstanceDescriptor| {
+            row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
+        };
+        // Whether Studio has one of `rows` that is no anchor.
+        let find = |rows: &[&EditorInstanceDescriptor]| -> Result<bool> {
             let targets = rows.iter().map(|row| look_up_target(row, service));
             let targets = targets.collect::<Result<Vec<_>>>()?;
-            let (_, unsure) = tell_apart(rows, targets, service, args, bridge)?;
+            let (missing, unsure) = tell_apart(rows, targets, service, args, bridge)?;
             anyhow::ensure!(
                 unsure.iter().all(|at| rows[*at].anchor_only),
                 NamesakesNotPlaced::default()
             );
-            Ok(())
+            let mut rows = rows.iter().enumerate();
+            Ok(rows.any(|(at, row)| !row.anchor_only && !missing.contains(&at)))
         };
         let (made, by_place) = (changes.instance_changes.iter())
             .filter(|change| change.service == *service)
@@ -1549,10 +1631,23 @@ fn look_up_reordered(
             for row in &mut rows {
                 (changes.places).stand(&row.path_segments, &mut row.path_ordinals);
             }
-            find(&rows)?;
+            if rows.iter().any(is_apart) {
+                find(&rows.iter().collect::<Vec<_>>())?;
+            }
         }
-        for change in made.iter().filter(|_| args.edited_values.is_empty()) {
-            find(&change.instances)?;
+        let made = made.iter().filter(|_| args.edited_values.is_empty());
+        for change in made.filter(|change| change.instances.iter().any(is_apart)) {
+            // Studio has nothing below a new instance that it lacks.
+            let new = (change.instances.iter().filter(|row| !row.anchor_only))
+                .map(|row| row.settings_id.as_str())
+                .collect::<HashSet<_>>();
+            let is_below = |row: &&EditorInstanceDescriptor| {
+                (row.parent_settings_id.as_deref()).is_some_and(|parent| new.contains(parent))
+            };
+            let (below, top) = change.instances.iter().partition::<Vec<_>, _>(is_below);
+            if find(&top)? && !below.is_empty() {
+                find(&change.instances.iter().collect::<Vec<_>>())?;
+            }
         }
     }
     Ok(())
@@ -1576,7 +1671,7 @@ fn store_with(bytes: &[u8], ids: &HashSet<&str>) -> Result<SettingsBytecode> {
 /// Studio has not another. Returns the places of the rows that Studio lacks,
 /// and of those that several instances could be or that are new.
 fn tell_apart(
-    rows: &[EditorInstanceDescriptor],
+    rows: &[&EditorInstanceDescriptor],
     mut targets: Vec<Value>,
     service: &str,
     args: &PushEditorChangesArgs,
@@ -1639,7 +1734,7 @@ fn tell_apart(
                     };
                 }
             }
-            if may_stand_elsewhere(&rows[*at], reordered.as_ref()) {
+            if may_stand_elsewhere(rows[*at], reordered.as_ref()) {
                 target["unplaced"] = json!(true);
             }
             target["matchProperties"] = properties.into();
@@ -3290,6 +3385,18 @@ impl std::fmt::Display for EditedAreMissing {
 }
 impl std::error::Error for EditedAreMissing {}
 
+/// The store no longer has the script that a named file held at the last sync:
+/// what Studio has there can be another one's in the files now.
+#[derive(Debug)]
+pub(crate) struct ScriptLeft;
+
+impl std::fmt::Display for ScriptLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "A new script has the place of one that moved")
+    }
+}
+impl std::error::Error for ScriptLeft {}
+
 /// What Studio never had of what the push of a file needs, found before
 /// anything changed.
 #[derive(Debug, Default)]
@@ -3776,6 +3883,10 @@ const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 /// the import that brings them; fewer are read with the others.
 const LEFT_NEW_ROWS_MIN: usize = if cfg!(test) { 1 } else { 1024 };
 
+/// That import converts the whole store, so the new ones are at least one in
+/// this many of its instances.
+const LEFT_NEW_ROWS_SHARE: usize = if cfg!(test) { usize::MAX } else { 8 };
+
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
@@ -3908,9 +4019,9 @@ pub(crate) fn document_of_targets(
     exact: bool,
     synced: impl FnOnce() -> Option<SettingsBytecode>,
 ) -> Result<Option<(SettingsBytecode, HashSet<String>)>> {
-    use crate::settings::bytecode::blocks::{RowReader, is_block_store};
+    use crate::settings::bytecode::blocks::{RowReader, reads_in_blocks};
 
-    if !is_block_store(bytes) {
+    if !reads_in_blocks(bytes) {
         return Ok(None);
     }
     let (mut document, mut stored) = RowReader::decode(bytes)?;
@@ -3940,7 +4051,7 @@ pub(crate) fn document_of_targets(
     }
     let mut new = HashSet::new();
     let below = |index: &usize| read[*index] && !chosen(&document.instances[*index]);
-    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN
+    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN.max(count / LEFT_NEW_ROWS_SHARE)
         && let Some(synced) = synced()
     {
         let synced = (synced.instances.iter())
@@ -10016,6 +10127,14 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             && exists_as_file
             && let Some(spec) = inferred_spec.as_ref()
         {
+            if args.told.is_some()
+                && args.sent_edit.is_none()
+                && let Some(last_sync) = &args.last_sync
+                && (absolute_path.strip_prefix(&args.project.project_root))
+                    .is_ok_and(|path| last_sync.contains_key(path))
+            {
+                return Err(ScriptLeft.into());
+            }
             bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
             let index = source_children
                 .get_mut(&service)

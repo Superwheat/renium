@@ -95,6 +95,7 @@ pub(super) struct Frame {
     pub end: u64,
     gpu_begin: u64,
     gpu_end: u64,
+    /// Whether the recorder took all of it, by its own word.
     pub whole: bool,
     logs: Vec<Log>,
 }
@@ -219,7 +220,8 @@ impl<'a> Capture<'a> {
                 _ => {}
             }
         }
-        if segments.is_empty() {
+        // A recording that ended before its first frame has no table either.
+        if segments.is_empty() && blocks.iter().any(|block| block.kind == kind::STORE) {
             segments.push(0..blocks.len());
         }
         let capture = Self {
@@ -646,26 +648,26 @@ fn frame(id: u32, table: &Table) -> Result<Frame> {
 #[derive(Default)]
 pub(super) struct Walk {
     open: HashMap<u32, Vec<(u32, Vec<u64>)>>,
-    /// The last frame, if all of it was recorded.
     previous: Option<u32>,
-    /// Whether the scopes open when this frame began are known.
+    /// Whether the frame before this one was recorded.
     pub follows: bool,
-    /// Whether all of this frame was recorded.
-    pub whole: bool,
+    /// The share of what the threads logged in this frame that was kept.
+    pub kept: f64,
 }
 
 /// A thread can log something this long after the frame it still counts to.
 const LATE_MS: f64 = 1.0;
 
 impl Walk {
-    /// What each thread did in a frame. Scopes still open when it ends go on in
-    /// the next one.
+    /// What the threads did in a frame whose logs were kept. Scopes still open
+    /// when it ends go on in the next one.
     pub fn frame(&mut self, segment: &Segment, frame: &Frame) -> Vec<ThreadFrame> {
         self.follows = self.previous == Some(frame.absolute.wrapping_sub(1));
+        self.previous = Some(frame.absolute);
         if !self.follows {
             self.open.clear();
         }
-        self.whole = frame.whole;
+        let (mut logged, mut kept) = (0, 0);
         let mut threads = Vec::with_capacity(frame.logs.len());
         for log in &frame.logs {
             let gpu = segment
@@ -673,6 +675,7 @@ impl Walk {
                 .get(&log.thread)
                 .is_some_and(|thread| thread.gpu);
             let open = self.open.entry(log.thread).or_default();
+            logged += log.entries;
             // A capture of the rolling log can name what the log had dropped.
             let Some(entries) = segment.entries(log) else {
                 open.clear();
@@ -695,12 +698,15 @@ impl Walk {
             // What a thread did later was written over its part of this frame.
             if !gpu && last > length + (LATE_MS / segment.cpu_ms) as i64 {
                 open.clear();
-                self.whole = false;
                 continue;
             }
+            kept += log.entries;
             threads.push(state);
         }
-        self.previous = self.whole.then_some(frame.absolute);
+        self.kept = match kept == logged {
+            true => f64::from(u8::from(frame.whole)),
+            false => kept as f64 / logged as f64,
+        };
         threads
     }
 }
@@ -714,6 +720,7 @@ fn thread_frame(
     state: &mut ThreadFrame,
 ) -> i64 {
     let mut stack: Vec<u32> = Vec::new();
+    let mut left: Vec<Left> = Vec::new();
     let spans = &mut state.spans;
     let enter = |spans: &mut Vec<Span>, stack: &mut Vec<u32>, timer, at, labels| {
         let parent = stack.last().copied();
@@ -746,13 +753,12 @@ fn thread_frame(
                 if let Some(index) = stack.pop() {
                     spans[index as usize].end = at;
                 } else {
-                    // The scope was entered before the capture began.
-                    spans.push(Span {
+                    let (spans, events) = (spans.len(), state.events.len());
+                    left.push(Left {
                         timer,
-                        parent: None,
-                        begin: 0,
-                        end: at,
-                        labels: Vec::new(),
+                        at,
+                        spans,
+                        events,
                     });
                 }
             }
@@ -789,7 +795,45 @@ fn thread_frame(
         let span = &spans[index as usize];
         open.push((span.timer, span.labels.clone()));
     }
+    if !left.is_empty() {
+        enclose(&left, state);
+    }
     last
+}
+
+/// A scope that was left and had been entered where nothing is known of its
+/// thread, with how many spans and events there were by then.
+struct Left {
+    timer: u32,
+    at: i64,
+    spans: usize,
+    events: usize,
+}
+
+/// Puts such scopes, the innermost first, around what ran in them.
+fn enclose(left: &[Left], state: &mut ThreadFrame) {
+    let count = left.len() as u32;
+    let outer = |inner: Option<u32>, index: usize, before: fn(&Left) -> usize| match inner {
+        Some(inner) => Some(inner + count),
+        None => {
+            let gone = left.partition_point(|scope| before(scope) <= index) as u32;
+            count.checked_sub(gone + 1)
+        }
+    };
+    for (index, span) in state.spans.iter_mut().enumerate() {
+        span.parent = outer(span.parent, index, |scope| scope.spans);
+    }
+    for (index, event) in state.events.iter_mut().enumerate() {
+        event.span = outer(event.span, index, |scope| scope.events);
+    }
+    let scopes = left.iter().rev().enumerate().map(|(index, scope)| Span {
+        timer: scope.timer,
+        parent: (index as u32).checked_sub(1),
+        begin: 0,
+        end: scope.at,
+        labels: Vec::new(),
+    });
+    state.spans.splice(..0, scopes);
 }
 
 /// One thing a thread did: when, in ticks since the frame began, and what.
@@ -930,5 +974,38 @@ mod tests {
             let told = Capture::open(bytes).err().unwrap().to_string();
             assert!(told.contains(problem), "{told}");
         }
+    }
+
+    #[test]
+    fn a_scope_entered_before_what_was_kept_holds_what_ran_in_it() {
+        use Did::{Enter, Leave, Took};
+        let timers = ["job", "script", "call"].map(|name| ("Script", name));
+        let did = vec![
+            Took(1),
+            Enter(10, 2),
+            Leave(20, 2),
+            Leave(30, 1),
+            Enter(40, 2),
+            Took(1),
+            Leave(50, 2),
+            Leave(60, 0),
+            Enter(70, 0),
+            Leave(80, 0),
+        ];
+        let segment = sample(&timers, &["RBX Worker 1"], &[(100, vec![did])]);
+        let threads = Walk::default().frame(&segment, &segment.frames[0]);
+        let spans = threads[0].spans.iter();
+        assert_eq!(
+            Vec::from_iter(spans.map(|span| (span.timer, span.parent, span.begin, span.end))),
+            [
+                (0, None, 0, 60),
+                (1, Some(0), 0, 30),
+                (2, Some(1), 10, 20),
+                (2, Some(0), 40, 50),
+                (0, None, 70, 80),
+            ]
+        );
+        let events = threads[0].events.iter().map(|event| event.span);
+        assert_eq!(Vec::from_iter(events), [Some(1), Some(3)]);
     }
 }

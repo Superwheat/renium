@@ -4,11 +4,13 @@ local QUIET_SECONDS = 0.3
 local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local JOIN_SECONDS = 60
+local LONGEST_FRAME = 0.15
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
+local NO_CHARACTER = "has no character"
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,
@@ -59,13 +61,16 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+-- and goes does not keep a start waiting. `played` counts LONGEST_FRAME for a
+-- frame at most: on a computer with too much to do, 5 s are only a few frames of
+-- the game, and the character comes later. `coveredBy` names a loading screen.
 -- `now` tells the time outside of the test, in Unix milliseconds.
 function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
-	local latest, latestAt = "", os.clock()
+	local played = 0
+	local latest, latestAt = "", played
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
@@ -92,10 +97,14 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end)
 
+	game:GetService("RunService").Heartbeat:Connect(function(passed)
+		played += math.min(passed, LONGEST_FRAME)
+	end)
+
 	local function arrived(name)
 		if not seen[name] then
 			seen[name] = true
-			latest, latestAt = name, os.clock()
+			latest, latestAt = name, played
 		end
 	end
 
@@ -186,27 +195,27 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end
 
-	function api.playerState(params)
+	local function stateNow(params)
 		if hasLeft() then
 			return { ok = true, waiting = "has left the game", hasLeft = true }
 		end
 		if params.spawns ~= nil then
 			spawns = params.spawns
 		end
-		local quiet = os.clock() - latestAt
+		local quiet = played - latestAt
 		local character = present()
 		local waiting
 		if character then
 			waiting = unready(character)
 			local position = character:GetPivot().Position
 			if (position - restsAt).Magnitude > 0.05 then
-				restsAt, restsSince = position, os.clock()
-			elseif os.clock() - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
+				restsAt, restsSince = position, played
+			elseif played - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
 				-- A game with its own movement, or one that holds him up there.
 				waiting = nil
 			end
 		elseif quiet < (if spawns then SPAWN_SECONDS else QUIET_SECONDS) then
-			waiting = "has no character"
+			waiting = NO_CHARACTER
 		end
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
@@ -232,6 +241,21 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				state.waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
 				state.isCovered = true
 			end
+		end
+		return state
+	end
+
+	-- Answers in the frame that ends the wait, or after `within` seconds, and at
+	-- once when only the server can say whether a character comes at all.
+	local function goesOn(params, state)
+		local asksBack = params.spawns == nil and state.waiting == NO_CHARACTER and played - latestAt >= QUIET_SECONDS
+		return state.waiting and not state.hasLeft and not asksBack
+	end
+	function api.playerState(params)
+		local asked, state = os.clock(), stateNow(params)
+		while goesOn(params, state) and os.clock() - asked < (params.within or 0) do
+			task.wait()
+			state = stateNow(params)
 		end
 		return state
 	end

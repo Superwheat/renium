@@ -175,8 +175,9 @@ fn compute_single_store_topology(rows: &[SettingsBytecodeInstance]) -> Option<Si
 /// merges a few copies of a store, each more than once.
 static HELD_TREES: Mutex<Vec<Arc<HeldTree>>> = Mutex::new(Vec::new());
 
-/// Lets go of the trees read before the last ones that have `rows` together.
-fn hold_trees_of(rows: usize) {
+/// The trees read before the last ones that have `rows` together, no longer
+/// held.
+fn older_trees_than(rows: usize) -> Vec<Arc<HeldTree>> {
     let mut held = HELD_TREES.lock_recover();
     let mut left = rows;
     let kept = (held.iter().rev().take(MAX_HELD_TREES))
@@ -187,14 +188,12 @@ fn hold_trees_of(rows: usize) {
         })
         .count();
     let older = held.len() - kept;
-    let older = held.drain(..older).collect::<Vec<_>>();
-    drop(held);
-    drop(older);
+    held.drain(..older).collect()
 }
 
 /// Keeps of the trees only what a command needs first.
 pub(crate) fn rest_held_trees() {
-    hold_trees_of(IDLE_HELD_ROWS);
+    drop(older_trees_than(IDLE_HELD_ROWS));
     for tree in &mut *HELD_TREES.lock_recover() {
         *tree = Arc::new(HeldTree::new(tree.key, Arc::clone(&tree.structure)));
     }
@@ -245,7 +244,9 @@ impl HeldTree {
         };
         let read = Arc::new(Self::new(key, structure));
         HELD_TREES.lock_recover().push(Arc::clone(&read));
-        hold_trees_of(MAX_HELD_ROWS);
+        // A command would wait for a large one to be freed.
+        let older = older_trees_than(MAX_HELD_ROWS);
+        rayon::spawn(move || drop(older));
         Ok(read)
     }
 
@@ -353,7 +354,7 @@ pub(crate) fn diff_v12_bulk_paired(
     paired: Option<&SettingsBytecode>,
     edited: &[EditedValues],
 ) -> Result<BulkDiffOutcome> {
-    if !is_block_store(desired_bytes) || !is_block_store(observed_bytes) {
+    if !reads_in_blocks(desired_bytes) || !reads_in_blocks(observed_bytes) {
         return Ok(BulkDiffOutcome::Fallback);
     }
     let (Ok(desired), Ok(observed)) = (
@@ -2590,7 +2591,7 @@ pub(crate) struct ExtractedTerrainVoxels {
 pub(crate) fn extract_v12_workspace_terrain_voxels(
     desired_bytes: &[u8],
 ) -> Result<Option<ExtractedTerrainVoxels>> {
-    if !is_block_store(desired_bytes) {
+    if !reads_in_blocks(desired_bytes) {
         return Ok(None);
     }
     let Ok(store) = BlockStore::open(desired_bytes) else {
@@ -2953,10 +2954,10 @@ pub(crate) fn extract_v12_bulk_properties_for_classes(
     service: &str,
     class_props: &[(String, String)],
 ) -> Result<BulkExtractOutcome> {
-    let Some(store) = (is_block_store(desired_bytes).then(|| BlockStore::open(desired_bytes).ok()))
-        .flatten()
-        .filter(|store| store.rows > 0)
-    else {
+    let Some(store) = (reads_in_blocks(desired_bytes)
+        .then(|| BlockStore::open(desired_bytes).ok()))
+    .flatten()
+    .filter(|store| store.rows > 0) else {
         return Ok(BulkExtractOutcome::Fallback);
     };
     let tree = HeldTree::of(&store)?;

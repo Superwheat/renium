@@ -19,6 +19,8 @@ pub(super) fn from_report(
             | NativeOperation::Recording
             | NativeOperation::MemoryAreas
             | NativeOperation::Pace
+            | NativeOperation::TestPanels
+            | NativeOperation::MeshWait
     ) {
         return Ok(None);
     }

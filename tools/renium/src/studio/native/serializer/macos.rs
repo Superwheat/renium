@@ -80,6 +80,7 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
+        NativeOperation::MeshWait => mesh_wait::probe(pid),
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
@@ -111,6 +112,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
             Ok(serde_json::json!({"runningOnly": "whether it shares its sign-in at once"}))
         }
         NativeOperation::InstanceLimit => instance_limit(path),
+        NativeOperation::MeshWait => mesh_wait::readings(path),
         NativeOperation::StudioActions => studio_symbols(path),
         NativeOperation::TaskQueue
         | NativeOperation::Snapshot
@@ -219,6 +221,7 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
         }
+        NativeOperation::TestPanels => "Studio's own panels load at once in every test on macOS",
         _ => "This operation has no macOS probe",
     })
 }
@@ -231,6 +234,8 @@ mod fps;
 mod image;
 #[path = "macos_lookup.rs"]
 mod lookup;
+#[path = "macos_mesh_wait.rs"]
+mod mesh_wait;
 #[path = "macos_pace.rs"]
 mod pace;
 #[path = "macos_properties.rs"]
@@ -239,6 +244,7 @@ mod properties;
 mod undo_selection;
 pub(crate) use film::FilmHook;
 pub(crate) use fps::FpsControl;
+pub(crate) use mesh_wait::end_mesh_waits;
 pub(crate) use pace::skip_waits;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use properties::capture_identities;

@@ -86,7 +86,6 @@ local SESSION_TTL_SECONDS = 120
 local NATIVE_WRITE_SECONDS = 35
 local TRANSACTION_OUTCOME_TTL_SECONDS = 300
 local MAX_TRANSACTION_OUTCOMES = 64
-local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
 local MAX_RECONCILE_SESSIONS = 16
 local MAX_BINARY_IMPORT_SESSIONS = 4
 local BINARY_IMPORT_CHUNK_BYTES = 2097152
@@ -679,6 +678,7 @@ local function rememberMatchedSettingsInstance(
 			ctx.matchedSettingsIdByInstance = setmetatable({}, { __mode = "k" })
 		end
 		if ctx.matchedSettingsIdByInstance[instance] ~= settingsId then
+			BridgeEditorSync._giveUpId(session, serviceName, instance, ctx)
 			ctx.matchedSettingsIdByInstance[instance] = settingsId
 			ctx.matchedSettingsIdVersion = (tonumber(ctx.matchedSettingsIdVersion) or 0) + 1
 		end
@@ -714,6 +714,24 @@ function BridgeEditorSync._keepIdentity(session: { [string]: any }, serviceName:
 		if former.byInstance[bound] == nil then
 			former.byInstance[bound] = ids[bound] or false
 		end
+	end
+end
+
+-- An instance that a push gives another id no longer goes by the one it had: a
+-- row with that id is another instance's now.
+function BridgeEditorSync._giveUpId(session: { [string]: any }?, serviceName: string, instance: Instance, ctx: { [string]: any })
+	local former = ctx.matchedSettingsIdByInstance[instance]
+	local serviceMatches = ctx.matchedSettingsInstancesByService[serviceName]
+	if former == nil or serviceMatches[former] ~= instance then
+		return
+	end
+	if session ~= nil then
+		BridgeEditorSync._keepIdentity(session, serviceName, former, instance, ctx)
+	end
+	serviceMatches[former] = nil
+	local cached = if type(ctx.settingsIdLookupByService) == "table" then ctx.settingsIdLookupByService[serviceName] else nil
+	if type(cached) == "table" and type(cached.lookup) == "table" and cached.lookup[former] == instance then
+		cached.lookup[former] = nil
 	end
 end
 
@@ -1003,6 +1021,9 @@ local function rememberImportedIdentities(prepared: { any }, ctx: { [string]: an
 			end
 			serviceMatches[settingsId] = target
 			if settingsId ~= "1" and (first ~= 100 or strSub(settingsId, 1, 6) ~= "debug:") and byInstance[target] ~= settingsId then
+				if byInstance[target] ~= nil then
+					BridgeEditorSync._giveUpId(session, group.serviceName, target, ctx)
+				end
 				byInstance[target] = settingsId
 				versionBumps += 1
 			end
@@ -1829,7 +1850,6 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 end
 
 BridgeEditorSync.decodeValue = decodeValue
-BridgeEditorSync.valuesEqual = valuesEqual
 
 local function readProperty(instance: Instance, propertyName: string): (boolean, any)
 	if instance == Workspace and propertyName == "CollisionGroupData" then
@@ -6345,6 +6365,10 @@ function NativeSerialization.captureGenerations(
 	session: { [string]: any },
 	services: { string }
 ): { [string]: number }?
+	-- A payload of chosen instances would pass for that of their whole service.
+	if session.chosen then
+		return nil
+	end
 	local generations = {}
 	for _, serviceName in ipairs(services) do
 		-- Voxel edits do not emit the property events behind this generation.
@@ -6802,10 +6826,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 	local api = {}
 	local cancellationGeneration = 0
 	local activeOperation = nil
-	local currentRequestLeaseByThread = {}
-	local cancelledLeaseAllowedByThread = {}
-	local activeRequestLeaseCounts = {}
-	local cancelledRequestLeases = {}
+	local currentRequestLeaseId, assertRequestLeaseActive = ctx.leases.current, ctx.leases.assertActive
 	local transactionOutcomes = BridgeConnection.createTransactionOutcomeStore(
 		TRANSACTION_OUTCOME_TTL_SECONDS,
 		MAX_TRANSACTION_OUTCOMES
@@ -6879,68 +6900,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			elapsedMs = (now - operation.startedAt) * 1000,
 			phaseMs = (now - operation.phaseStartedAt) * 1000,
 		}
-	end
-
-	local function pruneCancelledRequestLeases()
-		local now = os.clock()
-		for leaseId, expiresAt in pairs(cancelledRequestLeases) do
-			if expiresAt <= now then
-				cancelledRequestLeases[leaseId] = nil
-			end
-		end
-	end
-
-	local function currentRequestLeaseId(requestThread: thread?): string?
-		return currentRequestLeaseByThread[requestThread or coroutine.running()]
-	end
-
-	local function assertRequestLeaseActive(leaseId: string?)
-		pruneCancelledRequestLeases()
-		local thread = coroutine.running()
-		if
-			leaseId ~= nil
-			and cancelledRequestLeases[leaseId] ~= nil
-			and cancelledLeaseAllowedByThread[thread] ~= leaseId
-		then
-			error("Renium request lease was cancelled")
-		end
-	end
-
-	function api.assertCurrentRequestLeaseActive(requestThread: thread?)
-		assertRequestLeaseActive(currentRequestLeaseId(requestThread))
-	end
-
-	function api.withRequestLease(leaseId: string?, allowCancelled: boolean, operation, ...)
-		if leaseId ~= nil and (type(leaseId) ~= "string" or leaseId == "" or #leaseId > 128) then
-			error("Invalid request lease id")
-		end
-		local thread = coroutine.running()
-		local previousLeaseId = currentRequestLeaseByThread[thread]
-		local previousCancelledLease = cancelledLeaseAllowedByThread[thread]
-		local arguments = table.pack(...)
-		currentRequestLeaseByThread[thread] = leaseId
-		cancelledLeaseAllowedByThread[thread] = if allowCancelled and leaseId ~= nil then leaseId else nil
-		if leaseId ~= nil then
-			activeRequestLeaseCounts[leaseId] = (activeRequestLeaseCounts[leaseId] or 0) + 1
-		end
-		local results = table.pack(xpcall(function()
-			assertRequestLeaseActive(leaseId)
-			local operationResults = table.pack(operation(table.unpack(arguments, 1, arguments.n)))
-			if not allowCancelled then
-				assertRequestLeaseActive(leaseId)
-			end
-			return table.unpack(operationResults, 1, operationResults.n)
-		end, debug.traceback))
-		if leaseId ~= nil then
-			local remaining = activeRequestLeaseCounts[leaseId] - 1
-			activeRequestLeaseCounts[leaseId] = if remaining > 0 then remaining else nil
-		end
-		currentRequestLeaseByThread[thread] = previousLeaseId
-		cancelledLeaseAllowedByThread[thread] = previousCancelledLease
-		if not results[1] then
-			error(results[2], 0)
-		end
-		return table.unpack(results, 2, results.n)
 	end
 
 	local function transactionOutcomeOrNotFound(transactionId: string): { [string]: any }
@@ -7697,12 +7656,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 		return transactionOutcomeOrNotFound(transactionId)
 	end
 
-	function api.cancelRequestLease(leaseId: string): { [string]: any }
-		if leaseId == "" or #leaseId > 128 then
-			error("Invalid request lease id")
-		end
-		pruneCancelledRequestLeases()
-		cancelledRequestLeases[leaseId] = os.clock() + REQUEST_LEASE_CANCELLATION_TTL_SECONDS
+	function api.cancelRequestLease(leaseId: string)
 		for _, session in pairs(binaryExports) do
 			if type(session) == "table" and session.leaseId == leaseId then
 				session.cancelled = true
@@ -7724,10 +7678,6 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 				session.cancelRequested = true
 			end
 		end
-		return {
-			ok = true,
-			active = (activeRequestLeaseCounts[leaseId] or 0) > 0,
-		}
 	end
 
 	function api.finishRequestLeaseCancellation(leaseId: string): { [string]: any }

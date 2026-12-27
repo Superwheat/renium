@@ -110,8 +110,7 @@ mod unlike_rows;
 pub(crate) use types::NativeRelay;
 pub(crate) mod verify;
 
-use aside::sent_aside;
-pub(crate) use aside::{Aside, edited_aside, keep_aside, settle_aside};
+pub(crate) use aside::{Aside, edited_aside, keep_aside, sent_aside, settle_aside, told_aside};
 pub(crate) use common_state::*;
 pub(crate) use conflict::*;
 pub(crate) use coordinator::*;
@@ -122,9 +121,9 @@ pub(crate) use lost_stores::*;
 pub(crate) use mapped::{refuse_unmapped, remember_mapped};
 pub(crate) use merge::*;
 pub(crate) use moved_files::{
-    Chosen, Followed, InLine, Reach, files_that_cannot_go, follow_before_push, follow_moved_files,
-    follow_moves_offline, list_where_moved, other_file_form, place_script_files, script_file_form,
-    with_moved,
+    Chosen, Followed, InLine, Reach, files_that_cannot_go, follow_before_pull, follow_before_push,
+    follow_moved_files, follow_moves_offline, list_where_moved, other_file_form,
+    place_script_files, script_file_form, with_moved,
 };
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,

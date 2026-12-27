@@ -60,6 +60,8 @@ mod observation;
 mod pace;
 #[path = "windows_package_notice.rs"]
 mod package_notice;
+#[path = "windows_panels.rs"]
+mod panels;
 #[path = "windows_properties.rs"]
 mod properties;
 #[path = "windows_publish_as.rs"]
@@ -84,6 +86,7 @@ pub(crate) use layout::{keep_layout, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use pace::skip_waits;
 pub(crate) use package_notice::suppress_package_notices;
+pub(crate) use panels::find_panels;
 pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
@@ -1318,6 +1321,8 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     let path = &studio_module(&modules)?.path;
     package_layout(path)?;
     undo_selection::layout(path)?;
+    let _ = panels::layout(path);
+    let _ = panels::mesh_wait(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;
@@ -2504,8 +2509,12 @@ pub(super) fn platform_trigger_studio_action(
 
 /// The window of the 3D view, for Wine, whose UI Automation names no widget.
 pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    view_in(pid, &crate::studio::input::studio_window_title(pid)?)
+}
+
+/// The window of the 3D view that the window with this `title` shows.
+pub(crate) fn view_in(pid: u32, title: &str) -> Result<Option<i64>> {
+    let (_, found, window) = named_in_window(pid, title, "QEngineWidget", true)?;
     anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
     Ok((found == 1).then_some(window as i64))
 }

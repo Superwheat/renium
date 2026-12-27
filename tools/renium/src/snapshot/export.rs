@@ -20,9 +20,10 @@ use crate::app::timing::{
     elapsed_ms, log_timing_ms, quiet_timings, set_quiet_timings, verbose_timing_logs,
 };
 use crate::automation::reconcile::{
-    KeptOrder, KnownUnkept, LastSync, ProjectSnapshot, PulledEdits, ScopeSet, SnapshotEntry,
-    Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot, entry_publish_state, keep_order,
-    kept_order, last_synced_store, places_in_files, pulled_edits, script_folders,
+    KeptOrder, KnownUnkept, LastSync, PlacesTaken, ProjectSnapshot, PulledEdits, ScopeSet,
+    SnapshotEntry, StoresApart, Unkept, UnkeptValues, apply_snapshot_paths, capture_snapshot,
+    entry_publish_state, keep_order, kept_order, last_synced_store, places_in_files, pulled_edits,
+    script_folders,
 };
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::acquire_settings_file_locks;
@@ -805,8 +806,9 @@ impl ExportProjectStage {
 
     /// What Studio changed that no file of the project can say.
     pub(crate) fn unheld(&self) -> Vec<config::Unheld> {
+        use config::UnheldKind::{Changed, Gone};
         let mut told = self.unheld.lock_recover().clone();
-        told.retain(|unheld| unheld.kind != config::UnheldKind::Unsent);
+        told.retain(|unheld| matches!(unheld.kind, Changed | Gone));
         told
     }
 
@@ -819,6 +821,13 @@ impl ExportProjectStage {
         config::unheld_note(&self.unheld.lock_recover())
     }
 
+    /// The files edited since a sync told of what Studio changed there.
+    pub(crate) fn edited(&self) -> BTreeSet<PathBuf> {
+        let unheld = self.unheld.lock_recover();
+        let edited = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Edited);
+        edited.map(|unheld| unheld.path.clone()).collect()
+    }
+
     /// The files that the project maps only since the last sync.
     pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
         let unheld = self.unheld.lock_recover();
@@ -828,8 +837,9 @@ impl ExportProjectStage {
 
     /// Gives a capture of this stage those of `files` for the files that
     /// cannot say what Studio holds, so that a comparison leaves them alone,
-    /// or takes them out of it, so that it finds them different. What only the
-    /// files can hold is no difference either.
+    /// or takes them out of it, so that it finds them different. One edited
+    /// since that was told stays as the last sync left it. What only the files
+    /// can hold is no difference either.
     pub(crate) fn settle_unheld(
         &self,
         captured: &mut ProjectSnapshot,
@@ -837,7 +847,8 @@ impl ExportProjectStage {
     ) -> Result<()> {
         for unheld in self.unheld.lock_recover().iter() {
             let path = &unheld.path;
-            if path.as_os_str().is_empty() {
+            let edited = files.is_some() && unheld.kind == config::UnheldKind::Edited;
+            if edited || path.as_os_str().is_empty() {
                 continue;
             }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
@@ -1083,8 +1094,10 @@ impl ExportProjectStage {
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let instance_changed =
-                        rewrite_moved_references(&mut instance.properties, &moved)
-                            | rewrite_moved_references(&mut instance.attributes, &moved);
+                        rewrite_moved_references(&mut instance.properties, &moved, |_, _| true)
+                            | rewrite_moved_references(&mut instance.attributes, &moved, |_, _| {
+                                true
+                            });
                     if instance_changed && instance.class_name == "PackageLink" {
                         bail!(
                             "A PackageLink refers to a moved instance and cannot be edited directly"
@@ -1592,6 +1605,7 @@ impl ExportProjectStage {
             merges = !moved.is_empty();
         }
         let known = kept.len();
+        let mut apart = StoresApart::new();
         if let Some(files) = guard.last_sync.as_ref().filter(|_| merges) {
             let forms = scripts_in_another_form(&kept, current, staged, &naming);
             let studio = forms.iter().map(|(_, studio)| studio);
@@ -1602,7 +1616,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some((pulled, held)) = self.merge_edits(
+            if let Some((pulled, held, merged_apart)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1614,7 +1628,7 @@ impl ExportProjectStage {
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 found.back = pulled.back;
-                merged = scope;
+                (merged, apart) = (scope, merged_apart);
             }
         }
         let synced = guard.last_sync.iter().flat_map(|files| files.hashes.keys());
@@ -1657,7 +1671,72 @@ impl ExportProjectStage {
         found.gone.sort_unstable();
         found.gone.dedup();
         (found.kept, found.conflicts) = (kept, conflicts);
+        self.name_as_the_files(guard, project_root, (current, staged), (&mut found, apart))?;
         Ok(found)
+    }
+
+    /// Has the stores that the pull writes name what the files have elsewhere
+    /// than Studio, and keep there, by its place in the files. Both sides hold
+    /// them as Studio does.
+    fn name_as_the_files(
+        &self,
+        guard: &PullGuard,
+        project_root: &Path,
+        (current, staged): (
+            &BTreeMap<PathBuf, PublishEntryState>,
+            &mut BTreeMap<PathBuf, PublishEntryState>,
+        ),
+        (found, mut apart): (&mut Unsynced, StoresApart),
+    ) -> Result<()> {
+        let Some(files) = &guard.last_sync else {
+            return Ok(());
+        };
+        let is_written = |(path, state): &(&PathBuf, &PublishEntryState)| {
+            is_store_path(path) && !found.kept.contains(path) && current.get(*path) != Some(*state)
+        };
+        let written = staged.iter().filter(is_written);
+        let written = written.map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        if written.is_empty() {
+            return Ok(());
+        }
+        for path in files.hashes.keys().filter(|path| is_store_path(path)) {
+            let here = project_root.join(path);
+            let read = || read_file_if_present(&here);
+            let sides = if found.kept.contains(path) {
+                [
+                    read_file_if_present(&self.project_root.join(path))?,
+                    read()?,
+                ]
+            } else if guard.beside_moves && !self.publish_baseline.contains_key(path) {
+                let is = read()?;
+                let same = is.as_deref().map(sha256_hex).as_deref() == files.digest(path);
+                [files.kept(path).filter(|_| !same), is]
+            } else {
+                continue;
+            };
+            if let [Some(was), Some(is)] = sides
+                && !same_structure_frame(&was, &is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(&store));
+                apart.push((here, [was?, is?]));
+            }
+        }
+        let places = PlacesTaken::between(apart)?;
+        for path in written.into_iter().filter(|_| !places.is_empty()) {
+            let file = self.project_root.join(&path);
+            let was = fs::read(&file)?;
+            let mut now = was.clone();
+            if !places.name_in_store(&mut now)? {
+                continue;
+            }
+            write_bytes_if_changed(&file, &now)?;
+            staged.insert(path.clone(), file_publish_state(&now));
+            let digest = files.keep(&path, &was)?;
+            found.both.entry(path.clone()).or_insert(Some(digest));
+            let held = found.held.entry(path);
+            held.or_insert(Some(SnapshotEntry::File(was)));
+        }
+        Ok(())
     }
 
     /// The stores and scripts to keep with those `kept` where a script of these
@@ -1736,7 +1815,8 @@ impl ExportProjectStage {
     /// Merges the files under `scope` into what the stage holds of them: what
     /// Studio changed since the last sync beside what the files did. A script
     /// that Studio has in another form, as one of `forms` or since it moved in
-    /// the files, stays in the files' one.
+    /// the files, stays in the files' one. Also answers the stores that have
+    /// instances elsewhere than Studio's then.
     fn merge_edits(
         &self,
         guard: &PullGuard,
@@ -1744,7 +1824,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides, StoresApart)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1801,7 +1881,7 @@ impl ExportProjectStage {
             if let Some(SnapshotEntry::File(bytes)) = studio.entries.get(path)
                 && !crate::automation::reconcile::is_source_path(path)
             {
-                files.keep(path, bytes, None)?;
+                files.keep(path, bytes)?;
             }
             // A store without work of its own says what Studio does, and the
             // next pull takes how Studio says it.
@@ -1811,7 +1891,7 @@ impl ExportProjectStage {
                 && !pulled.own.contains(path)
                 && !pulled.conflicts.contains(path)
             {
-                let digest = files.keep(path, bytes, None)?;
+                let digest = files.keep(path, bytes)?;
                 pulled.settled.insert(path.clone(), Some(digest));
             }
         }
@@ -1832,6 +1912,18 @@ impl ExportProjectStage {
                 (path.clone(), held)
             })
             .collect();
+        let mut apart = StoresApart::new();
+        for path in unlike.iter().filter(|path| is_store_path(path)) {
+            if let [
+                Some(SnapshotEntry::File(was)),
+                Some(SnapshotEntry::File(is)),
+            ] = [&studio.entries, merged].map(|side| side.get(path))
+                && !same_structure_frame(was, is)
+            {
+                let [was, is] = [was, is].map(|store| SettingsBytecode::decode_structure(store));
+                apart.push((project_root.join(path), [was?, is?]));
+            }
+        }
         apply_snapshot_paths(&self.project_root, &unlike, &pulled.files)?;
         for path in &unlike {
             match merged.get(path) {
@@ -1839,7 +1931,7 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some((pulled, held)))
+        Ok(Some((pulled, held, apart)))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -2421,6 +2513,8 @@ pub(crate) struct PullGuard {
     last_sync: Option<SyncedFiles>,
     leaves_missing_stores: bool,
     gone_with_stores: Arc<HashSet<PathBuf>>,
+    /// Whether the files have instances elsewhere than at the last sync.
+    beside_moves: bool,
     unkept: Option<PathBuf>,
 }
 
@@ -2488,6 +2582,7 @@ impl PullGuard {
             last_sync: None,
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
+            beside_moves: false,
             unkept: None,
         }
     }
@@ -2507,6 +2602,13 @@ impl PullGuard {
     pub(crate) fn writing_again(self, gone: HashSet<PathBuf>) -> Self {
         Self {
             gone_with_stores: Arc::new(gone),
+            ..self
+        }
+    }
+
+    pub(crate) fn beside_moves(self, beside_moves: bool) -> Self {
+        Self {
+            beside_moves,
             ..self
         }
     }
@@ -2681,6 +2783,7 @@ impl SyncedFiles {
             last_sync: Some(self.clone()),
             leaves_missing_stores: false,
             gone_with_stores: Arc::default(),
+            beside_moves: false,
             unkept: Some(self.unkept_path()),
         }
     }
@@ -2801,16 +2904,12 @@ impl SyncedFiles {
     }
 
     /// Keeps what a store or a file that describes instances held for the
-    /// next save, of `file` where that still holds it, and says its digest.
-    pub(crate) fn keep(&self, path: &Path, bytes: &[u8], file: Option<&Path>) -> Result<String> {
+    /// next save, and says its digest.
+    pub(crate) fn keep(&self, path: &Path, bytes: &[u8]) -> Result<String> {
         let digest = sha256_hex(bytes);
         let copy = self.copies(path).join(&digest);
         if !copy.exists() {
-            fs::create_dir_all(self.copies(path))?;
-            let link = |file| fs::hard_link(file, &copy).and_then(|()| fs::read(&copy));
-            if !file.is_some_and(|file| link(file).is_ok_and(|held| held == bytes)) {
-                crate::system::files::atomic_write_note(&copy, bytes)?;
-            }
+            crate::system::files::atomic_write_note(&copy, bytes)?;
         }
         Ok(digest)
     }
@@ -2853,7 +2952,7 @@ impl SyncedFiles {
             if let SnapshotEntry::File(bytes) = entry
                 && self.hashes.get(&path) == Some(&sha256_hex(&bytes))
             {
-                self.keep(&path, &bytes, None)?;
+                self.keep(&path, &bytes)?;
             }
         }
         Ok(Self {
@@ -2868,7 +2967,8 @@ fn synced_stores(state: &Path) -> PathBuf {
 }
 
 /// Keeps a copy of each of `stores`, and with `stale` drops those that no state
-/// names any more.
+/// names any more. No link to the store: what overwrites that in place would
+/// overwrite both.
 fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -> Result<()> {
     let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
         return Ok(());
@@ -2879,8 +2979,9 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -
         if copy.exists() || !store.is_file() {
             continue;
         }
-        fs::create_dir_all(&directory)?;
-        let _ = fs::hard_link(&store, &copy).or_else(|_| fs::copy(&store, &copy).map(drop));
+        if let Ok(bytes) = fs::read(&store) {
+            crate::system::files::atomic_write_note(&copy, &bytes)?;
+        }
     }
     if stale {
         drop_unnamed_copies(states, &directory)?;
@@ -3056,7 +3157,7 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     write(b"third")?;
     sync("two.pull.rmp", b"third")?;
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
-    let settled = files("two.pull.rmp")?.keep(&store, b"settled", None)?;
+    let settled = files("two.pull.rmp")?.keep(&store, b"settled")?;
     let settled = SettledFiles::from([(store.clone(), Some(settled))]);
     files("two.pull.rmp")?.advance(&[], &[], std::iter::empty(), settled)?;
     assert_eq!(
@@ -6891,6 +6992,52 @@ mod publication_tests {
         }
     }
 
+    /// An edit of the file that makes the script is left aside with what Studio
+    /// changed in it until a sync told of that, and is one to send from then on.
+    /// Once it is sent, what Studio changes there after that is told again.
+    fn edited_once_told(
+        root: &Path,
+        files: &SyncedFiles,
+        capture: &dyn Fn(&SyncedFiles) -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        use crate::automation::reconcile::{
+            SnapshotEntry, capture_snapshot, sent_aside, told_aside,
+        };
+        let data = PathBuf::from("src/kit/Data.json");
+        let both = |stage: &ExportProjectStage| -> Result<[Option<SnapshotEntry>; 2]> {
+            let own = capture_snapshot(root, stage.publish_paths())?;
+            let mut studio = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+            stage.settle_unheld(&mut studio, Some(&own))?;
+            Ok([&own, &studio].map(|side| side.entries.get(&data).cloned()))
+        };
+        let holds = |text: &str| Some(SnapshotEntry::File(text.into()));
+        assert!(both(&capture(files)?)? == [holds("[1]"), holds("[1]")]);
+        fs::write(root.join(&data), "[2]")?;
+        let untold = capture(files)?;
+        assert!(both(&untold)? == [holds("[2]"), holds("[2]")]);
+        for text in ["[2]", "[3]"] {
+            told_aside(&files.path, root, &untold.unheld())?;
+            fs::write(root.join(&data), text)?;
+            let stage = capture(files)?;
+            let sent = text == "[3]";
+            assert_eq!(stage.unheld().is_empty(), sent, "{text}");
+            assert_eq!(stage.unheld_note().is_none(), sent, "{text}");
+            let studio = if sent { "[1]" } else { text };
+            assert!(both(&stage)? == [holds(text), holds(studio)], "{text}");
+            let edited = stage.edited();
+            assert_eq!(edited.contains(&data), sent, "{text}");
+            sent_aside(&files.path, |path| edited.contains(path))?;
+        }
+        let scopes = [data.clone()];
+        let hashes = collect_publish_hashes(root, &scopes)?;
+        let files = (files.clone()).remember(&scopes, &[], &hashes, SettledFiles::new())?;
+        fs::write(root.join(&data), "[4]")?;
+        let stage = capture(&files)?;
+        assert!(!stage.unheld().is_empty());
+        assert!(both(&stage)? == [holds("[4]"), holds("[4]")]);
+        Ok(())
+    }
+
     /// What a sync went past in the kit, which Studio lacks, is still to be sent
     /// once Studio has it as it was `before`.
     fn edits_wait_for_the_kit(
@@ -7378,10 +7525,14 @@ mod publication_tests {
             assert!(again.changed_roots.is_empty(), "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
-            if removed {
-                let capture = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
-                let files = (&scopes[..], &files);
-                edits_wait_for_the_kit(root, services, files, [&before, &captured], &capture)?;
+            let since = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
+            match *case {
+                "a generated script" => edited_once_told(root, &files, &since)?,
+                "the mapped folder removed in Studio" => {
+                    let files = (&scopes[..], &files);
+                    edits_wait_for_the_kit(root, services, files, [&before, &captured], &since)?;
+                }
+                _ => {}
             }
             if *case == "nothing" {
                 // A place mapped once counts as given up where nothing makes it.

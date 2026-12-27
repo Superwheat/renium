@@ -30,6 +30,13 @@ impl ProjectSnapshot {
             };
         }
     }
+
+    pub(super) fn without(mut self, paths: &[PathBuf]) -> Self {
+        for path in paths {
+            self.entries.remove(path);
+        }
+        self
+    }
 }
 
 /// Paths inside any of a set of scopes, each scope as its names with an end
@@ -976,7 +983,7 @@ pub(super) fn remember_sent(
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
     let mut both = (settled.iter())
-        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
+        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store)?))))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
     let left = |path: &Path| !named.contains(path) || unnamed.contains(path);

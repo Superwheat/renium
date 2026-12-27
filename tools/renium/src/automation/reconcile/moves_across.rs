@@ -527,7 +527,8 @@ impl MovedAcross {
                 }
             }
         }
-        for away in &self.away {
+        // The last first here too: it may have taken from what an earlier one holds.
+        for away in self.away.iter().rev() {
             let stays = |path: &PathBuf| !holds(path, &away.folder);
             merged.entries.retain(|path, _| stays(path));
             changes.editor.retain(stays);

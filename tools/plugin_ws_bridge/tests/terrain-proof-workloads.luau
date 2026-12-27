@@ -50,6 +50,14 @@ local function node()
 		water = 0, attribute = 0, tags = {} }
 end
 
+-- What counts as large, so that a history does not move gigabytes of text.
+local source, lowered = string.gsub(
+	fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"),
+	"LARGE_BYTES = 8 %* 1024 %* 1024",
+	"LARGE_BYTES = 1024"
+)
+assert(lowered == 1, "the module names its limit once")
+
 for seed = 1, 60 do
 	local random = Random and Random.new(seed) or nil
 	local state = seed * 7919
@@ -102,10 +110,10 @@ for seed = 1, 60 do
 				during = nil
 			end
 			flush()
-			return buffer.fromstring(payload .. string.rep(" ", 8 * 1024 * 1024))
+			return buffer.fromstring(payload .. string.rep(" ", 1024))
 		end },
 	}
-	local proof = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"), { environment = {
+	local proof = luau.load(source, { environment = {
 		game = { GetService = function(_, name)
 			return services[name]
 		end },

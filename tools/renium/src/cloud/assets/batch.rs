@@ -227,6 +227,9 @@ fn media(file: &Item, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
     Ok(match (file.asset_type.as_str(), ext.as_str()) {
         ("Model", "rbxm") => ("application/octet-stream", "rbxm"),
         ("Model", "rbxmx") => ("application/xml", "rbxmx"),
+        ("Model", "glb") => ("model/gltf-binary", "glb"),
+        ("Model", "gltf") => ("model/gltf+json", "gltf"),
+        ("Model", "fbx") => ("model/fbx", "fbx"),
         ("Audio", "ogg") => ("audio/ogg", "ogg"),
         ("Audio", "mp3") => ("audio/mpeg", "mp3"),
         ("Audio", "wav") => ("audio/wav", "wav"),
@@ -669,6 +672,24 @@ fn resume_does_not_resubmit_an_operation_or_an_uncertain_upload() {
         .submit(Path::new(""), &route, &file, &mut records)
         .unwrap_err();
     assert!(error.to_string().contains("got no answer"));
+}
+
+#[test]
+fn model_files_of_other_programs_go_up_as_models() {
+    for (source, expected) in [
+        ("Chair.glb", Some("model/gltf-binary")),
+        ("Chair.GLTF", Some("model/gltf+json")),
+        ("chair.fbx", Some("model/fbx")),
+        ("chair.obj", None),
+    ] {
+        let file = Item {
+            source: source.into(),
+            asset_type: "Model".into(),
+            ..Default::default()
+        };
+        let kind = media(&file, b"glTF").ok().map(|(kind, _)| kind);
+        assert_eq!(kind, expected, "{source}");
+    }
 }
 
 #[test]

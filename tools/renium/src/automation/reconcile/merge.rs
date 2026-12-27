@@ -435,7 +435,8 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     }
     given.retain(|path| files.entries.contains_key(path));
     let of = |store: &PathBuf| lost.contains(store);
-    given.extend(with_what_may_have_moved(&mut files, &baseline, &lost, &of)?.paths);
+    let known = [&*baseline, sides.studio];
+    given.extend(with_what_may_have_moved(&mut files, known, &lost, &of)?.paths);
     let known = [sides.studio, &*baseline];
     for [from, to] in scripts_in_other_form(&files, &lost, &known, true) {
         let text = files.entries.remove(&from);
@@ -619,12 +620,12 @@ pub(super) fn paths_as_held(
 /// their paths are read from, where it is a store in blocks.
 pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
     use crate::settings::bytecode::blocks::{
-        BlockStore, decode_rows_with_structure, is_block_store,
+        BlockStore, decode_rows_with_structure, reads_in_blocks,
     };
     let Some(SnapshotEntry::File(bytes)) = entry else {
         return settings_document(entry);
     };
-    if !is_block_store(bytes) {
+    if !reads_in_blocks(bytes) {
         return settings_document(entry);
     }
     let structure = BlockStore::open(bytes.as_slice())?.held_structure()?;
@@ -665,10 +666,10 @@ pub(crate) fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
-    use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
+    use crate::settings::bytecode::blocks::{BlockStore, reads_in_blocks};
     const CLASS: &str = "PackageLink";
     let document = match entry {
-        Some(SnapshotEntry::File(bytes)) if is_block_store(bytes) => {
+        Some(SnapshotEntry::File(bytes)) if reads_in_blocks(bytes) => {
             let store = BlockStore::open(bytes.as_slice())?;
             if !store.structure_holds(CLASS)? {
                 return Ok(false);
@@ -1046,11 +1047,13 @@ pub(crate) fn settle_script_paths(
             first.map(|at| paths[at].clone());
         // A script whose form did not change stays in the file both sides have,
         // but not one that held instances at the last sync or on both sides.
+        // Files that lost the store have it in Studio's form only.
+        let lost = sides.lost.contains(&settings_path);
         let [had, files_name, studio_names] = [&baseline_paths, &editor_paths, &studio_paths]
             .map(|paths| paths.values().map(PathBuf::as_path).collect::<HashSet<_>>());
         let merged_paths = paths_as_held(merged_paths, |path| {
             let on_both = [editor, studio].map(|side| side.entries.contains_key(path));
-            let named = files_name.contains(path) && studio_names.contains(path);
+            let named = (lost || files_name.contains(path)) && studio_names.contains(path);
             on_both == [true; 2] && !had.contains(path) && !named
         });
         let merged_store =
@@ -1088,6 +1091,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
+        let no_text = SnapshotEntry::File(Vec::new());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
@@ -1100,7 +1104,9 @@ pub(crate) fn settle_script_paths(
             let (editor_path, studio_path) = match (editor_path, studio_by_merged_id.get(id)) {
                 (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
                 (Some(path), None) => {
-                    one_sided.push((desired, editor.entries.get(path)));
+                    // Where its text went with the store, Studio gets it empty.
+                    let text = editor.entries.get(path).or(lost.then_some(&no_text));
+                    one_sided.push((desired, text));
                     continue;
                 }
                 (None, Some(path)) => {

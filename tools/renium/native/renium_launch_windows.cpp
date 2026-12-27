@@ -5,6 +5,8 @@
 #include <cwchar>
 
 #include "renium_layout_windows.h"
+#include "renium_mesh_wait_windows.h"
+#include "renium_panels_windows.h"
 #include "renium_players_windows.h"
 #include "renium_shader_cache_windows.h"
 #include "renium_sign_in_windows.h"
@@ -834,6 +836,19 @@ static BOOL CALLBACK subclassThreadWindow(HWND window, LPARAM)
     return TRUE;
 }
 
+static void startTest()
+{
+    static bool started = false;
+    if (std::exchange(started, true))
+        return;
+#if defined(_M_X64)
+    const auto own = renium_players::parse(GetCommandLineW());
+    renium_panels::start(renium_players::value(own, "-task"), renium_players::value(own, "-parentPid"));
+    renium_mesh_wait::install();
+#endif
+    renium_players::start();
+}
+
 static void armCurrentThread()
 {
     if (localHookInstalled)
@@ -846,7 +861,7 @@ static void armCurrentThread()
         renium_shader_cache::start();
         keepLockUsable();
         renium_sign_in::install();
-        renium_players::start();
+        startTest();
         guardOwnCalls();
         SetWindowsHookExW(WH_CBT, ReniumLaunchHook, nullptr, GetCurrentThreadId());
         SetWinEventHook(
@@ -952,6 +967,22 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepSignIn(
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
+// For a Studio that began before the calls in it were known.
+extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumFindPanels(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam)
+{
+#if defined(_M_X64)
+    if (code >= 0 && pinModule())
+    {
+        renium_panels::install();
+        renium_mesh_wait::install();
+    }
+#endif
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
 // On Linux the window manager gives a window the focus, where Studio asks for
 // it or the user goes there, and Wine tells only then. So there Studio just
 // never asks from the background.
@@ -963,7 +994,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK ReniumKeepBehind(
     if (code >= 0 && (rootPid || pinModule()))
     {
         ReniumConfigureLaunch(GetCurrentProcessId());
-        renium_players::start();
+        startTest();
         guardOwnCalls();
         // Studio makes its first windows before it loads what shows them.
         if (OwnCalls<1>::guarded)

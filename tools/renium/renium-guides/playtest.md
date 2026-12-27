@@ -59,7 +59,9 @@ rbx play -r --push Main Shop
 rbx play -x
 ```
 
-- Play keeps the scripts it started with, and Live Sync may hold edits back until it ends. `play -r` applies them and starts again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
+- Every start costs its seconds again, 20 with two players. Collect what is wrong, put it right in one message and start once, with only the players the fix needs (`play -r -p 1`). A different device needs none: `dev set`.
+- Values that `bs` and `ba` give elements of StarterGui with `--push`, and elements they add there, show in the running Play too when you started it, in every client, and in what its scripts cloned from those elements. `play` in the reply says what shows them. A value a script has changed since the start stays as the script left it, and is named there. Removed and renamed elements, and new ones with scripts in them, need `play -r`.
+- Play keeps the scripts it started with. `ps` and Live Sync bring edits into the Edit place meanwhile, so nothing has to be stopped for them; `play -r` starts the new code again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, `--plain` drops all but players and mode, and with fewer players a condition or setup that names one of the others is left out.
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
 - A reply holds only the errors no earlier reply has had. `earlierErrors` counts the older ones, and `rbx co --all --level error` lists them while Play runs.
@@ -73,7 +75,7 @@ rbx play --leave -p 2            # the server kicks client 2, PlayerRemoving fir
 rbx play -s -p 1 --mode play     # a server of its own with one client
 ```
 
-Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. When a test with windows of its own ends in one Studio, Studio shows those of all other open places as ended too; their windows and every `rbx` command go on, and `rbx play -x` there ends them. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
+Every client costs memory and GPU, so start the fewest that answer the question (8 at most) and stop them when it is answered. A player keeps the number for the whole session, and one who joins later gets a new one. The others see that one has left a moment after the reply: `wait -p 1 CONDITION` before you read their screen. When a window crashes, the server keeps its player until the connection times out; `--leave -p N` removes them at once. When a test with windows of its own ends in one Studio, Studio shows those of all other open places as ended too; their windows and every `rbx` command go on, and `rbx play -x` there ends them. Ordinary Play has one player and takes neither `--add-players` nor `--leave`: `rbx play -r -p 2` restarts it with two.
 
 ## Tests that save
 
@@ -89,8 +91,8 @@ rbx play -s --saves fresh                           # start over from the real d
 - `--rejoin LUAU` ends the session after the checks, so the game saves, starts it again with the same waits and returns the chunk's value as `rejoined`.
 - `--seed STORE/KEY=JSON` (repeatable) puts a save into the copy before the start, such as an old or a broken one. `{id}` is your user id, `null` removes the key. It brings `--saves copy` with it.
 - The copy lasts while the place stays open in that Studio. Later starts go on with it, `--saves real` returns to the live data, and `startedFrom` says what a session began with.
-- With several players the user ids are -1, -2 and so on. Player1 has your saves where the id is a part of its own in the key (`Player_-1`), the others start as new players.
-- `return saved(me)` on the server returns all that the stores hold for that player. For a real player's saves see `saved` in [live Luau](runtime.md).
+- With several players the user ids are -1, -2 and so on. Player1 has your saves where the id is a part of its own in the key (`Player_-1`), the others start as new players. In the copy it is the same: `play -r -p 1` after a test with two loads what Player1 saved, in ordinary Play and so in 5 s, and `play -r -p 2` after a test alone gives Player1 what you saved.
+- `return saved(me)` on the server returns all that the stores hold for that player, `saved("Player2")` also after that one has left. It waits for a save that is under way. For a real player's saves see `saved` in [live Luau](runtime.md).
 - `saves` in the reply lists `changedKeys`, and `refused` requests that were not sent: a result that needed one proves nothing. `saves.notRead` names a player for whom the game has asked nothing yet.
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.

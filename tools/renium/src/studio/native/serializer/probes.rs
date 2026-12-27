@@ -49,6 +49,8 @@ pub(crate) enum NativeOperation {
     ShaderCache,
     MemoryAreas,
     Pace,
+    TestPanels,
+    MeshWait,
 }
 
 /// What Studio calls the parts of its sign-in, in both of its builds.
@@ -61,8 +63,15 @@ pub(super) const SIGN_IN_NAMES: [&str; 5] = [
     "RefreshingAccessTokenMutex",
 ];
 
+/// The texts of Studio's functions that fetch content and that do a data
+/// model's tasks one by one, in both of its builds.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const FETCHES_CONTENT: &str = "[FLog::ContentProviderRequests] CacheableContentProvider fetch cached assetId {} of type {} took {} ms";
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) const DOES_TASKS: &str = "[FLog::DataModelJobs] Process tasks start";
+
 impl NativeOperation {
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::TaskQueue,
         Self::Snapshot,
         Self::Capture,
@@ -93,6 +102,8 @@ impl NativeOperation {
         Self::ShaderCache,
         Self::MemoryAreas,
         Self::Pace,
+        Self::TestPanels,
+        Self::MeshWait,
     ];
 
     fn fallback(self) -> &'static str {
@@ -144,6 +155,10 @@ impl NativeOperation {
                 "where Linux allows a process 65,530 memory areas, Studio can crash after long work on a large place"
             }
             Self::Pace => "commands wait in a test as long as the game takes",
+            Self::TestPanels => "a test loads all of Studio's own panels before it runs",
+            Self::MeshWait => {
+                "Studio can stand still for good when a test ends while its game makes a mesh"
+            }
         }
     }
 }

@@ -23,7 +23,8 @@
 //!    boundary, written over the file. An edit of no rows gives the file back,
 //!    and an edit that moves an instance to another row is refused. A block
 //!    that the files before and after a step hold alike has the same
-//!    instances in both, with the same values.
+//!    instances in both, with the same values, and `rows_apart` finds those
+//!    that differ.
 //! 5. Each read of a truncated or damaged file refuses it or gives what the
 //!    intact file gives.
 //!
@@ -34,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::property_edit::{decode_for_property_edit, decode_for_row_chunks};
 use super::*;
+use crate::project::version_control::rows_apart;
 use crate::settings::codec_sim::captured_input;
 pub(crate) use crate::settings::codec_sim::same_document;
 use crate::tests::support::{SimRng, run_seeds, run_seeds_and};
@@ -633,6 +635,9 @@ fn step(
     held_alike((file, whole), (&fresh, &got)).map_err(|row| {
         format!("law 4: step {kind} of rows {rows:?} left row {row} another in a block held alike")
     })?;
+    told_apart((file, whole), (&fresh, &got)).map_err(|row| {
+        format!("law 4: step {kind} of rows {rows:?}: row {row} is told wrong by `rows_apart`")
+    })?;
     if over(&changed).ok().as_ref() != Some(&fresh) {
         return Err(format!(
             "law 4: step {kind} of rows {rows:?} written whole over the file is another file"
@@ -670,8 +675,10 @@ fn held_alike(
         .map(|row| (document.instances.get(row)).map(|named| named.settings_id.clone()))
         .collect::<Vec<_>>()
     };
-    let rows = (held.iter().enumerate())
-        .filter(|(_, held)| **held)
+    let as_written = stores[0].blocks_beside(&stores[1], false).unwrap();
+    let in_place = stand_alike(was, now);
+    let rows = (held.iter().zip(as_written).enumerate())
+        .filter(|(_, (held, as_written))| **held || *as_written && !in_place)
         .flat_map(|(block, _)| stores[0].rows_of_block(block));
     for row in rows {
         if ids(was, row) != ids(now, row)
@@ -681,6 +688,35 @@ fn held_alike(
         }
     }
     Ok(())
+}
+
+/// Whether each instance stands at the same row in both.
+fn stand_alike(was: &SettingsBytecode, now: &SettingsBytecode) -> bool {
+    let [was, now] = [was, now].map(|document| {
+        let ids = document.instances.iter();
+        ids.map(|instance| instance.settings_id.as_str())
+    });
+    was.eq(now)
+}
+
+/// The first row that `rows_apart` tells wrong of two stores whose instances
+/// stand at the same rows.
+fn told_apart(
+    (before, was): (&[u8], &SettingsBytecode),
+    (after, now): (&[u8], &SettingsBytecode),
+) -> std::result::Result<(), usize> {
+    if !stand_alike(was, now) {
+        return Ok(());
+    }
+    let count = was.instances.len();
+    let Some([(_, apart), (_, others)]) = rows_apart(before, after).unwrap() else {
+        return Ok(());
+    };
+    assert_eq!(apart, others);
+    let differs = |row: &usize| !same_document(&rows_of(was, &[*row]), &rows_of(now, &[*row]));
+    let differing = (0..count).filter(differs).collect::<Vec<_>>();
+    let wrong = |row: &usize| apart.contains(row) != differing.contains(row);
+    (0..count).find(wrong).map_or(Ok(()), Err)
 }
 
 /// How often two stores of other instances held a block alike.
@@ -1050,7 +1086,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     };
-    if decode_settings_bytecode_container(&bytes).is_ok() || BlockStore::open(&v11).is_ok() {
+    if decode_settings_bytecode_container(&bytes).is_ok() || is_block_store(&v11) {
         return Err("law 1: a reader of one version took the other's file".into());
     }
     let mut oracle = decode_settings_bytecode(&v11).map_err(failed("law 2"))?;
