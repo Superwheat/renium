@@ -1017,6 +1017,83 @@ fn same_named_siblings_take_the_order_studio_tells() {
     }
 }
 
+/// A pull of one instance that came or took another name copies nearly every
+/// block of the store, also those that hold scripts.
+#[test]
+fn a_new_or_renamed_instance_copies_the_other_blocks() {
+    use crate::automation::reconcile::structure_pull::{CapturedRows, StructurePull};
+    use crate::settings::bytecode::blocks::sim::{blocks_of_both, in_blocks};
+    const BLOCK: usize = 32;
+    const PARTS: usize = 40 * BLOCK;
+    let instance = |number: usize, name: &str, class: &str, parent| {
+        let id = unique_id(&format!("u{number}"));
+        row(
+            &number.to_string(),
+            name,
+            class,
+            parent,
+            json!({"UniqueId": id}),
+        )
+    };
+    let mut rows = vec![
+        instance(1, "Workspace", "Workspace", None),
+        instance(2, "A", "Folder", Some(0)),
+        instance(3, "B", "Folder", Some(0)),
+    ];
+    rows.extend((4..PARTS).map(|number| {
+        let folder = 1 + (number / 100) % 2;
+        match number % 5 {
+            0 => instance(number, &format!("Part{number}"), "Part", Some(folder)),
+            1 => instance(number, &format!("Code{number}"), "Script", Some(folder)),
+            _ => instance(number, "Part", "Part", Some(folder)),
+        }
+    }));
+    rows[700].properties.insert(
+        "Value".into(),
+        json!({"_type": "Ref", "instanceIndex": 720}),
+    );
+    let held = in_blocks(&settings_document(rows), BLOCK).unwrap();
+    let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let told = |kind: &str, number: usize| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        debug_ids: vec![format!("0_{number}")],
+        ..touched("", &["Workspace"], &[])
+    };
+    let stands = |name: &str, number: usize, folder: usize, arrived| TouchedInstance {
+        kind: "subtree".into(),
+        fields: None,
+        place: Some(TouchedPlace {
+            debug_id: format!("0_{number}"),
+            parent_debug_id: format!("0_{folder}"),
+            arrived,
+        }),
+        ..touched("", &["Workspace", ["A", "B"][folder - 2], name], &[])
+    };
+    let copied = |entries: &[TouchedInstance], (number, name): (usize, &str)| {
+        let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
+        let references = plan.references().unwrap();
+        let captured = CapturedRows {
+            rows: vec![(number as u64, None, instance(number, name, "Part", None))],
+            outside: Vec::new(),
+            texts: Vec::new(),
+            alone: Vec::new(),
+        };
+        let sent = Sent::default();
+        let taken = plan.apply(captured, &known, (&references, &sent, true), None);
+        blocks_of_both(&held, &taken.unwrap().store.unwrap().0)
+    };
+    let came = [told("came", 5000), stands("New", 5000, 2, Some(1))];
+    let named = stands("Other", 410, 2, None);
+    assert_eq!(
+        [
+            copied(&came, (5000, "New")),
+            copied(&[named], (410, "Other")),
+        ],
+        [39, 39]
+    );
+}
+
 /// Studio says of a script that took a new place only where it stands, also
 /// where that is the place it had.
 #[test]

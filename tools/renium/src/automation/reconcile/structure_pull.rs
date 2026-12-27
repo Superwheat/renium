@@ -506,10 +506,10 @@ impl<'t> StructurePull<'t> {
     /// The store with `captured`, all the plugin holds of the roots, in place
     /// of what it held of them, nearly every row where it stood (`in_place`).
     /// `references` are the held ones; the capture holds every row pushes
-    /// `sent`. With `for_files` the scripts are read too, whose values name
-    /// their files. Those that `pushed` other instances have the files take the
-    /// values of the captured ones alone, unless a pull counts them as no
-    /// change, and take scripts to other files.
+    /// `sent`. With `for_files` the run context of each script beside them is
+    /// read too, which names its file. Those that `pushed` other instances
+    /// have the files take the values of the captured ones alone, unless a
+    /// pull counts them as no change, and take scripts to other files.
     pub(crate) fn apply(
         &mut self,
         captured: CapturedRows,
@@ -647,20 +647,17 @@ impl<'t> StructurePull<'t> {
         let renamed = (number.iter().zip(&rows)).any(|(row, (.., now))| {
             (self.document.instances.get(*row)).is_none_or(|held| held.name != now.name)
         });
-        // The file of a script goes by its values.
         let scripts_beside = (self.document.instances.iter().enumerate())
-            .filter(|(row, held)| {
-                for_files
-                    && crate::editor::sync::is_lua_source_class(&held.class_name)
-                    && !left_of(*row)
-            })
-            .map(|(row, _)| row);
+            .filter(|(row, held)| for_files && held.class_name == "Script" && !left_of(*row))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
         let mut kept_rows = (number.iter().copied().filter(|row| *row < count))
-            .chain(scripts_beside)
             .chain(self.alone.iter().map(|(_, row)| *row))
             .collect::<Vec<_>>();
         kept_rows.sort_unstable();
+        let context = crate::editor::paths::SOURCE_PATH_CONTEXT_PROPERTY;
         (self.retained.materialize(&mut self.document, &kept_rows))
+            .and_then(|()| (self.retained).give(&mut self.document, &scripts_beside, context))
             .map_err(|_| "the store's instances do not read")?;
         for &(row, target) in references {
             let model = || is_a(&self.document.instances[row].class_name, &["Model"]);
@@ -716,7 +713,9 @@ impl<'t> StructurePull<'t> {
         let order = in_place(&self.children, held, name, (&order, &reordered));
         let mut stands = vec![None; count + new];
         for (at, row) in order.iter().enumerate() {
-            stands[*row] = Some(at);
+            if stands[*row].replace(at).is_some() {
+                return Err("an instance stands in two places".into());
+            }
         }
 
         drop(ordering);
@@ -785,30 +784,28 @@ impl<'t> StructurePull<'t> {
         }
 
         let placing = crate::app::profile::span("instances placed");
-        let mut parents = vec![None; count + new];
-        for &row in &order {
-            for child in &self.children[row] {
-                parents[*child] = stands[row];
+        let instances = &mut self.document.instances;
+        (instances.iter_mut()).for_each(|kept| remap_references(kept, &stands));
+        instances.resize_with(count + new, SettingsBytecodeInstance::default);
+        for (row, taken) in taken {
+            instances[row] = taken;
+        }
+        let moved = (order.iter().enumerate())
+            .filter(|(at, row)| at != *row)
+            .map(|(at, row)| (at, std::mem::take(&mut instances[*row])))
+            .collect::<Vec<_>>();
+        for (at, instance) in moved {
+            instances[at] = instance;
+        }
+        instances.truncate(order.len());
+        for (at, row) in order.iter().enumerate() {
+            for child in self.children[*row]
+                .iter()
+                .filter_map(|child| stands[*child])
+            {
+                instances[child].parent_index = Some(at);
             }
         }
-        let mut held = (std::mem::take(&mut self.document.instances).into_iter())
-            .map(Some)
-            .collect::<Vec<_>>();
-        self.document.instances = (order.iter())
-            .map(|row| {
-                let mut instance = match taken.remove(row) {
-                    Some(taken) => taken,
-                    None => {
-                        let mut kept = held[*row].take()?;
-                        remap_references(&mut kept, &stands);
-                        kept
-                    }
-                };
-                instance.parent_index = parents[*row];
-                Some(instance)
-            })
-            .collect::<Option<_>>()
-            .ok_or("an instance stands in two places")?;
         let paths = self.script_paths();
         let now = |row: usize| stands[row].and_then(|at| paths[at].as_ref());
         let left = (scripts.iter().enumerate())
