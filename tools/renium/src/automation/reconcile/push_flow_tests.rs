@@ -772,7 +772,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         fs::write(root.join(&store), &now)?;
         let know = |held: &[u8]| {
             let synced = synced_files(context, bridge)?;
-            let digest = synced.keep(&store, held, None)?;
+            let digest = synced.keep(&store, held)?;
             let settled = BTreeMap::from([(store.clone(), Some(digest))]);
             synced.advance(&[], &[], std::iter::empty(), settled)
         };
@@ -6603,7 +6603,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         SnapshotEntry::File(store) => store.clone(),
         _ => unreachable!(),
     };
-    let digest = synced.keep(&paths[0], &store(&was), None)?;
+    let digest = synced.keep(&paths[0], &store(&was))?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
