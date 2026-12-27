@@ -354,7 +354,7 @@ pub(super) fn leave_what_a_push_moved(
                 .collect::<Vec<_>>();
             if !rows.is_empty() {
                 remove_instances_at_indices(&mut document, &rows, true)?;
-                let held = SnapshotEntry::File(encode_settings_bytecode(&document)?);
+                let held = SnapshotEntry::file(encode_settings_bytecode(&document)?);
                 side.entries.insert(store.clone(), held);
             }
         }
