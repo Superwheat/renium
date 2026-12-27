@@ -127,37 +127,44 @@ pub(crate) fn uses_files(args: &[String]) -> bool {
         })
 }
 
-/// What a step has to do with the state that a wait or a walk brings a Play
-/// into.
+/// What a step has to do with the state that a wait, a walk or a click brings
+/// a Play into.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Ground {
     /// Brings it about, so the steps after one that failed test nothing.
     Lays,
-    /// Acts on it or measures it.
+    /// Measures it.
     Needs,
+    /// Asks a Play that runs, whatever state it is in.
+    Asks,
     /// Shows it as it is, or has nothing to do with it.
     Leaves,
 }
 
 pub(crate) fn ground(args: &[String]) -> Ground {
     match read(args) {
-        Ok(Commands::WaitUntil(_) | Commands::Goto(_)) => Ground::Lays,
-        Ok(Commands::Input(input)) if commands::input_only_waits(&input) => Ground::Lays,
+        Ok(
+            Commands::WaitUntil(_)
+            | Commands::Goto(_)
+            | Commands::Input(_)
+            | Commands::Press(_)
+            | Commands::Type(_),
+        ) => Ground::Lays,
         Ok(Commands::StartStopPlay(_) | Commands::Test(_))
             if step_kind(args) == StepKind::Start =>
         {
             Ground::Lays
         }
-        Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Needs,
+        Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Asks,
+        Ok(Commands::ExecuteClientLuau(_)) => Ground::Asks,
         Ok(Commands::Shot(shot)) if shot.run.is_some() && !shot.studio => Ground::Needs,
-        Ok(
-            Commands::ExecuteClientLuau(_)
-            | Commands::Input(_)
-            | Commands::Press(_)
-            | Commands::Type(_)
-            | Commands::RecordStart(_)
-            | Commands::PerformanceMonitor(_),
-        ) => Ground::Needs,
+        Ok(Commands::RecordStart(_) | Commands::PerformanceMonitor(_)) => Ground::Needs,
+        Err(error) if !asks_for_help(&error) => {
+            match crate::app::mcp::step_subcommand(args).map(|(_, name)| name) {
+                Some("wait" | "go" | "inp" | "pr" | "ty") => Ground::Lays,
+                _ => Ground::Leaves,
+            }
+        }
         _ => Ground::Leaves,
     }
 }

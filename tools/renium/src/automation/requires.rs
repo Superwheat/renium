@@ -1,20 +1,20 @@
 //! Who requires which module, read from the `require` calls in the project's
 //! script files.
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use full_moon::tokenizer::{Lexer, LexerResult, TokenType};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::Failure;
 use super::block_move::word_at;
 use super::luau_names::{Globals, undefined, undefined_among};
+use super::luau_words::{Word, words};
 use super::tools::{
-    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
-    path_names, read_script, relative, script_files,
+    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, is_filed_as,
+    named_places, path_names, read_script, relative, script_files,
 };
 use crate::cli::ScriptGrepArgs;
 use crate::project::config;
@@ -85,39 +85,10 @@ fn followed(placed: &[&Placed], path: &[String], back: bool) -> Option<Vec<Strin
     Some([other, &path[side.len()..]].concat())
 }
 
-pub(super) enum Word {
-    Name(String),
-    Text(String),
-    Sign(String),
-}
-
-/// The words of a script with their lines and bytes, without its comments.
-pub(super) fn words(source: &str) -> Vec<(Word, usize, Range<usize>)> {
-    let tokens = match Lexer::new(source, full_moon::LuaVersion::luau()).collect() {
-        LexerResult::Ok(tokens) | LexerResult::Recovered(tokens, _) => tokens,
-        LexerResult::Fatal(_) => return Vec::new(),
-    };
-    tokens
-        .iter()
-        .filter_map(|token| {
-            let word = match token.token_type() {
-                TokenType::Identifier { identifier } => Word::Name(identifier.to_string()),
-                TokenType::StringLiteral { literal, .. } => Word::Text(literal.to_string()),
-                TokenType::Whitespace { .. }
-                | TokenType::SingleLineComment { .. }
-                | TokenType::MultiLineComment { .. } => return None,
-                _ => Word::Sign(token.to_string()),
-            };
-            let bytes = token.start_position().bytes()..token.end_position().bytes();
-            Some((word, token.start_position().line(), bytes))
-        })
-        .collect()
-}
-
 /// A script read for the instances its expressions name.
 struct Reader<'a> {
     source: &'a str,
-    words: Vec<(Word, usize, Range<usize>)>,
+    words: Vec<(Word<'a>, usize, Range<usize>)>,
     script: &'a [String],
     locals: HashMap<String, Target>,
     /// The word the value of each local begins with, and whether it is one of
@@ -137,7 +108,7 @@ impl<'a> Reader<'a> {
     }
 
     fn sign(&self, at: usize, sign: &str) -> bool {
-        matches!(self.words.get(at), Some((Word::Sign(word), ..)) if word == sign)
+        matches!(self.words.get(at), Some((Word::Sign(word), ..)) if *word == sign)
     }
 
     fn name(&self, at: usize) -> Option<&str> {
@@ -687,9 +658,7 @@ pub(super) struct Linked {
 
 /// The project's scripts that have a file.
 pub(super) fn linked(root: &Path, map: &SourcemapNode) -> Vec<Linked> {
-    let mut scripts = Vec::new();
-    add_scripts(map, &mut Vec::new(), &mut scripts);
-    scripts.retain(|script| script.file.is_some());
+    let scripts = Scripts::of(map, |script| script.file.is_some());
     let read = scripts.par_iter().map(|script| {
         let file = script.file.clone().unwrap_or_default();
         let text = read_script(&root.join(&file), "script-grep").unwrap_or_default();
@@ -704,10 +673,7 @@ pub(super) fn linked(root: &Path, map: &SourcemapNode) -> Vec<Linked> {
         };
         let required = requires.iter().filter_map(|found| {
             let module = *found.target.found(&scripts).first()?;
-            let place = scripts
-                .iter()
-                .position(|known| std::ptr::eq(known, module))?;
-            Some((words[found.path].2.start, place))
+            Some((words[found.path].2.start, scripts.place(module)?))
         });
         Linked {
             path: script.path.clone(),
@@ -904,25 +870,31 @@ impl Target {
     }
 
     /// The scripts that are exactly what this names.
-    fn found<'a>(&self, scripts: &'a [Script]) -> Vec<&'a Script> {
+    fn found<'a>(&self, scripts: &'a Scripts) -> Vec<&'a Script> {
         let is_named = |script: &&Script| self.names_path(&script.path, |name, part| name == part);
-        scripts.iter().filter(is_named).collect()
+        match self {
+            Self::At(names) | Self::Ending(names) => match names.last() {
+                Some(last) if last != ANY => scripts.named(last).filter(is_named).collect(),
+                Some(_) => scripts.iter().filter(is_named).collect(),
+                None => Vec::new(),
+            },
+            Self::Called(names) => {
+                let named = names.iter().filter_map(|name| scripts.named.get(name));
+                let named = named.flatten().copied().collect::<BTreeSet<_>>();
+                named.into_iter().map(|at| &scripts.all[at]).collect()
+            }
+            Self::Below(_) => scripts.iter().filter(is_named).collect(),
+        }
     }
 
     /// The scripts this names; where none is there, those of that name, which
     /// a running game may have put there.
-    fn meant<'a>(&self, scripts: &'a [Script]) -> Vec<&'a Script> {
+    fn meant<'a>(&self, scripts: &'a Scripts) -> Vec<&'a Script> {
         let found = self.found(scripts);
         match self {
             Self::At(names) | Self::Ending(names) if found.is_empty() && !self.is_computed() => {
-                scripts
-                    .iter()
-                    .filter(|script| {
-                        names
-                            .last()
-                            .is_some_and(|name| script.path.last() == Some(name))
-                    })
-                    .collect()
+                let last = names.last().into_iter();
+                last.flat_map(|last| scripts.named(last)).collect()
             }
             _ => found,
         }
@@ -946,6 +918,49 @@ fn requires(source: &str, script: &[String]) -> (Vec<Require>, Vec<Require>) {
         }
     }
     (found, folders)
+}
+
+/// Scripts of the project in the order of its tree.
+struct Scripts {
+    all: Vec<Script>,
+    /// Where those of each name are.
+    named: HashMap<String, Vec<usize>>,
+}
+
+impl std::ops::Deref for Scripts {
+    type Target = [Script];
+
+    fn deref(&self) -> &[Script] {
+        &self.all
+    }
+}
+
+impl Scripts {
+    fn of(map: &SourcemapNode, takes: impl Fn(&Script) -> bool) -> Self {
+        let mut all = Vec::new();
+        add_scripts(map, &mut Vec::new(), &mut all);
+        all.retain(takes);
+        let mut named = HashMap::<String, Vec<usize>>::new();
+        for (at, script) in all.iter().enumerate() {
+            let name = script.path.last().cloned().unwrap_or_default();
+            named.entry(name).or_default().push(at);
+        }
+        Self { all, named }
+    }
+
+    fn named(&self, name: &str) -> impl Iterator<Item = &Script> {
+        self.named
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|at| &self.all[*at])
+    }
+
+    fn place(&self, script: &Script) -> Option<usize> {
+        let named = self.named.get(script.path.last()?)?;
+        let mut named = named.iter().copied();
+        named.find(|at| std::ptr::eq(&raw const self.all[*at], script))
+    }
 }
 
 fn add_scripts(node: &SourcemapNode, path: &mut Vec<String>, scripts: &mut Vec<Script>) {
@@ -979,7 +994,7 @@ struct Reading {
 /// The project's scripts, those that require something, and the services the
 /// files hold.
 struct Requires {
-    scripts: Vec<Script>,
+    scripts: Scripts,
     read: Vec<Reading>,
     services: Vec<String>,
 }
@@ -999,8 +1014,7 @@ impl Reading {
 
 impl Requires {
     fn read(root: &Path, map: &SourcemapNode) -> Self {
-        let mut scripts = Vec::new();
-        add_scripts(map, &mut Vec::new(), &mut scripts);
+        let scripts = Scripts::of(map, |_| true);
         let read = scripts
             .par_iter()
             .enumerate()
@@ -1024,10 +1038,7 @@ impl Requires {
             let read = self.read.iter().find(|read| read.script == at);
             let requires = read.into_iter().flat_map(|read| &read.requires);
             for script in requires.flat_map(|require| require.target.found(&self.scripts)) {
-                let next = self
-                    .scripts
-                    .iter()
-                    .position(|known| std::ptr::eq(known, script))?;
+                let next = self.scripts.place(script)?;
                 if next == start {
                     let mut way = vec![start, at];
                     while way.last() != Some(&start) {
@@ -1048,10 +1059,7 @@ impl Requires {
         None
     }
 
-    fn of_scripts(map: &SourcemapNode, mut scripts: Vec<Script>) -> Self {
-        if scripts.is_empty() {
-            add_scripts(map, &mut Vec::new(), &mut scripts);
-        }
+    fn of_scripts(map: &SourcemapNode, scripts: Scripts) -> Self {
         let services = map.children.iter().map(|service| service.name.clone());
         let services = services.collect();
         Self {
@@ -1510,7 +1518,7 @@ pub(crate) fn astray(
             }
             let map = map.get_or_insert_with(|| {
                 let built = mapping.built().ok();
-                built.map(|map| Requires::of_scripts(map, Vec::new()))
+                built.map(|map| Requires::of_scripts(map, Scripts::of(map, |_| true)))
             });
             if map.as_ref().is_some_and(|map| map.leads_nowhere(&target)) {
                 let text = script.now.lines().nth(line - 1).unwrap_or_default();
@@ -1597,17 +1605,6 @@ fn first_lines(mut lines: Vec<String>, left: &[Vec<String>]) -> Vec<String> {
         _ => format!("{more} more"),
     });
     lines
-}
-
-/// Whether a name of an instance path is the name of a file or a folder,
-/// which leaves out what a file name cannot hold and numbers one of several.
-fn is_filed_as(name: &str, file: &str) -> bool {
-    let rest = file.strip_prefix(&crate::system::files::sanitize_name(name));
-    let numbers = |rest: &str| {
-        let number = rest.strip_prefix('_');
-        number.is_some_and(|number| number.parse::<usize>().is_ok())
-    };
-    rest.is_some_and(|rest| rest.is_empty() || numbers(rest))
 }
 
 /// Whether the files hold an instance at `path`.

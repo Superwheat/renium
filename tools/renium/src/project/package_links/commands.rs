@@ -1505,6 +1505,11 @@ fn load_link_settings_documents(
     })
 }
 
+fn drop_documents(documents: HashMap<PathBuf, SettingsBytecode>) {
+    let documents = documents.into_values();
+    documents.for_each(crate::settings::equivalence::drop_settings_document);
+}
+
 pub(super) fn apply_project_links_inner(
     args: &LinkApplyArgs,
     project_root: &Path,
@@ -1746,11 +1751,15 @@ pub(super) fn apply_project_links_inner(
     }
 
     let mut studio_overrides = BTreeMap::new();
-    if !args.check {
-        documents.retain(|path, _| {
+    if args.check {
+        drop_documents(documents);
+    } else {
+        let (written, read) = documents.into_iter().partition(|(path, _)| {
             exact_path_key(&settings_outputs[path]) != exact_path_key(path)
                 || dirty_settings.contains(&exact_path_key(path))
         });
+        documents = written;
+        drop_documents(read);
         stage_settings_document_writes(
             &documents,
             &settings_outputs,
@@ -1805,6 +1814,7 @@ pub(super) fn apply_project_links_inner(
             exact_path_key(&left.0) == exact_path_key(&right.0)
                 && exact_path_key(&left.1) == exact_path_key(&right.1)
         });
+        drop_documents(documents);
         for (root, directory) in changes.transaction_prune_dirs.drain(..) {
             let _ = prune_empty_source_dirs(&root, &directory);
         }
@@ -1834,10 +1844,10 @@ pub(super) fn apply_project_links_inner(
     );
     if crate::app::output::compact_text_output() {
         // The per-link id list repeats `changedSettingsIds`; `-I` takes that one.
-        for link in result["links"].as_array_mut().into_iter().flatten() {
-            if let Some(map) = link.as_object_mut() {
-                map.remove("settingsIds");
-            }
+        let links = result["links"].as_array_mut().into_iter().flatten();
+        for map in links.filter_map(Value::as_object_mut) {
+            map.remove("settingsIds");
+            map.retain(|_, value| !value.is_null() && *value != json!(false));
         }
     }
     Ok((result, warning_count, studio_overrides))
@@ -2077,12 +2087,67 @@ pub(crate) fn link_status(mut args: LinkStatusArgs) -> Result<()> {
     };
     let mut result =
         project_link_status(&args, &project_root, &src_root, &manifest_path, &manifest);
+    crate::app::output::strip_empty(&mut result);
+    if crate::app::output::compact_text_output() && result["ok"] == json!(true) {
+        result = json!({ "ok": true, "links": link_lines(&result) });
+    }
     if let Some(shared) = shared::shared_link_status(&project_root)? {
         result["shared"] = shared;
+        crate::app::output::strip_empty(&mut result);
     }
-    crate::app::output::strip_empty(&mut result);
     compact_link_status_text(&mut result);
     print_json_output(&result, args.pretty)
+}
+
+/// A line for each link: its source and its targets, with what is not as it
+/// should be about each.
+pub(super) fn link_lines(status: &Value) -> Vec<String> {
+    let rows = |key: &str| status[key].as_array().into_iter().flatten();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let lines = rows("links").map(|link| {
+        let targets = rows("targets").filter(|target| target["linkId"] == link["id"]);
+        let targets = targets.map(|target| {
+            let names = target["path"].as_array().into_iter().flatten();
+            let path = names.enumerate().map(|(at, name)| {
+                let name = text(name);
+                match target["ords"][at].as_u64().filter(|ordinal| *ordinal > 1) {
+                    Some(ordinal) => format!("{name}[{ordinal}]"),
+                    None => name,
+                }
+            });
+            let path = std::iter::once(text(&target["service"])).chain(path);
+            let path = path.collect::<Vec<_>>().join(".");
+            let is = |key: &str| target[key] == json!(true);
+            let files = target["mirrors"].as_array().into_iter().flatten();
+            let files = files.filter(|file| file["drift"] == json!(true));
+            let files = files.map(|file| text(&file["path"])).collect::<Vec<_>>();
+            let state = match () {
+                () if target["reason"].is_string() => text(&target["reason"]),
+                () if is("missing") => "missing".to_string(),
+                () if !files.is_empty() => format!("differs in {}", files.join(", ")),
+                () if target["difference"].is_string() => {
+                    let difference = text(&target["difference"]);
+                    let difference = difference.chars().take(160).collect::<String>();
+                    format!("differs: {difference}")
+                }
+                () if is("drift") => "differs".to_string(),
+                () => return path,
+            };
+            format!("{path} ({state})")
+        });
+        let targets = targets.collect::<Vec<_>>();
+        let targets = match targets.is_empty() {
+            true => "no targets".to_string(),
+            false => targets.join(", "),
+        };
+        let access = match link["readOnly"] == json!(true) {
+            true => "read-only",
+            false => "writable",
+        };
+        let (id, source) = (text(&link["id"]), text(&link["source"]));
+        format!("{id} from {source} ({access}): {targets}")
+    });
+    lines.collect()
 }
 
 /// Text mode prints each shared link as one line: target, source place and the
@@ -2264,7 +2329,7 @@ fn project_link_status(
     let mut broken = 0usize;
     let mut active_target_count_by_link: HashMap<String, usize> = HashMap::new();
     for target in &resolved {
-        let mut drift = false;
+        let (mut drift, mut difference) = (false, None);
         let mut missing = false;
         let mut mirrors: Vec<Value> = Vec::new();
         if let Some(package_path) = &target.package_source
@@ -2312,7 +2377,7 @@ fn project_link_status(
                         }));
                     }
                 }
-                let current = package.is_some_and(|(package, fingerprint)| {
+                let compared = package.map(|(package, fingerprint)| {
                     compare_package_target(
                         doc,
                         &(
@@ -2329,10 +2394,11 @@ fn project_link_status(
                             )
                             .is_some(),
                     )
-                    .is_ok_and(|(_, matches, _)| matches)
                 });
-                if !current {
-                    drift = true;
+                match compared {
+                    Some(Ok((_, true, _))) => {}
+                    Some(Ok((.., found))) => (drift, difference) = (true, found),
+                    _ => drift = true,
                 }
             }
             if !target.broken && !package_root_found {
@@ -2396,6 +2462,7 @@ fn project_link_status(
             "resolved": target.resolved,
             "resolvedRef": target.resolved_ref,
             "drift": drift,
+            "difference": difference,
             "missing": missing,
             "files": target.files.len(),
             "mirrors": mirrors,
@@ -2443,6 +2510,7 @@ fn project_link_status(
         })
         .collect();
 
+    drop_documents(settings_documents);
     json!({
         "ok": true,
         "manifest": manifest_path,
@@ -3232,6 +3300,10 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
         &mirror_permissions,
     )?;
 
+    let embedded = match crate::app::output::compact_text_output() {
+        true => json!(embedded_source_paths.len()),
+        false => json!(embedded_source_paths),
+    };
     print_json_output(
         &json!({
             "ok": true,
@@ -3242,8 +3314,7 @@ pub(crate) fn link_pack(mut args: LinkPackArgs) -> Result<()> {
             "instances": package.instances.len(),
             "service": service,
             "path": segments_after_service,
-            "embeddedSourceFiles": embedded_source_paths,
-            "deletedSourceFiles": Vec::<String>::new(),
+            "embeddedSourceFiles": embedded,
         }),
         args.pretty,
     )

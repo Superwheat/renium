@@ -236,6 +236,20 @@ fn code_of_a_page_runs_all_along_while_an_instruction_of_it_changes() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn panels_for_people_wait_until_somebody_uses_the_window() {
+    for name in ["renium-panels-test", "renium-panels-studio-test"] {
+        assert!(
+            crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+                .status()
+                .expect("run panels regression")
+                .success(),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn players_that_started_with_their_server_are_handed_to_it() {
     assert!(
         crate::system::tools::hidden_command(
@@ -585,8 +599,20 @@ pub(crate) fn register_history_if_available(
     finish_register_history(pid, token, terrain, result)
 }
 
-pub(crate) fn ensure_history_suppression(pid: u32, title: &str) -> bool {
-    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or_else(|error| {
+/// The `title` of the Studio's window, which takes a while to read, is asked
+/// for the first time alone.
+pub(crate) fn ensure_history_suppression(
+    pid: u32,
+    title: impl FnOnce() -> anyhow::Result<String>,
+) -> bool {
+    const TOKEN: &str = "__ReniumInit";
+    if history_token_registered(pid, TOKEN) {
+        return true;
+    }
+    let Ok(title) = title() else {
+        return false;
+    };
+    register_history_if_available(pid, &title, TOKEN, false).unwrap_or_else(|error| {
         crate::app::output::log_global(
             2,
             format_args!("[renium] Studio's undo history (pid {pid}) did not answer: {error:#}"),

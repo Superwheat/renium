@@ -6275,7 +6275,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					params.skipTerrainIfWorkspaceOverflow == true
 				)
 			end
-			if params.start ~= true and params.retainPushProof == nil then
+			-- Where it does not hold, the answer goes on to tell what changed.
+			if params.start ~= true and params.retainPushProof == nil
+				and (pushProofMatches or params.capturePushProof ~= true) then
 				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
 				if pushProofMatches and retainSeconds ~= nil then
@@ -6302,12 +6304,16 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			localPushProofRequested = params.captureLocalPushProof == true
 		end
 		local retainedProof, retainedProofLocal, proofContinues = nil, false, false
-		local retainMatches = false
-		if params.retainPushProof ~= nil then
-			if params.retainPushProof == params.verifyPushProof then
+		-- `true` keeps the proof of the place as it is now.
+		local retain, retainMatches = params.retainPushProof, false
+		if retain == true then
+			retain, pushProofMismatch = api.capturePushProof()
+			retainMatches = retain ~= nil
+		elseif retain ~= nil then
+			if retain == params.verifyPushProof then
 				retainMatches = pushProofMatches == true
 			else
-				retainMatches, pushProofMismatch = api.verifyPushProof(params.retainPushProof)
+				retainMatches, pushProofMismatch = api.verifyPushProof(retain)
 			end
 		end
 		if retainMatches then
@@ -6325,7 +6331,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.notify:SetAttribute("CachedPushProof", true)
 				-- Keep listeners armed while the proof lives so the next push
 				-- continues this lease instead of reconnecting every instance.
-				local guardId = "push-proof-" .. tostring(params.retainPushProof)
+				local guardId = "push-proof-" .. tostring(retain)
 				local previousGuardId = nativeAttributeRelay.retainedGuardId
 				if previousGuardId ~= nil and previousGuardId ~= guardId then
 					state.trackingGuards[previousGuardId] = nil
@@ -6333,7 +6339,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				nativeAttributeRelay.retainedGuardId = guardId
 				acquireTrackingGuard(guardId, retainSeconds)
 			end
-			retainedProof = params.retainPushProof
+			retainedProof = retain
 		end
 		if params.retainPushProof ~= nil then
 			continuedPushProof = nil

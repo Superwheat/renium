@@ -10,6 +10,7 @@
 #include <spawn.h>
 #include <unistd.h>
 
+#include "renium_panels_macos.h"
 #include "renium_players_macos.h"
 
 // Studio's calls of Qt, which this library is not linked with.
@@ -60,6 +61,23 @@ void startPlayers()
             server.emplace_back(argument.UTF8String);
     }
     renium_players::start(server, enginePath, launcherPath);
+}
+
+void startPanels()
+{
+#if defined(__arm64__)
+    @autoreleasepool {
+        std::string task;
+        NSString* before = nil;
+        for (NSString* argument in NSProcessInfo.processInfo.arguments)
+        {
+            if ([before isEqualToString:@"-task"] || [before isEqualToString:@"--task"])
+                task = argument.UTF8String;
+            before = argument;
+        }
+        renium_panels::start(task);
+    }
+#endif
 }
 
 const char* childExecutable(const char* path)
@@ -254,9 +272,37 @@ extern "C" bool ReniumLaunchGuardInstalled()
     return originalActivate && originalRunningActivate && originalOrder && originalKeyFront && originalFrontRegardless;
 }
 
+// For a Studio that began before it was known where its panels are loaded.
+extern "C" bool ReniumFindPanels()
+{
+#if defined(__arm64__)
+    return renium_panels::install();
+#else
+    return false;
+#endif
+}
+
+// Renium starts a test here from now on, until it closes this connection.
+extern "C" void ReniumHoldPanels()
+{
+#if defined(__arm64__)
+    renium_panels::hold();
+#endif
+}
+
+extern "C" void ReniumReleasePanelsAfter(int connection)
+{
+#if defined(__arm64__)
+    renium_panels::releaseAfter(connection);
+#else
+    close(connection);
+#endif
+}
+
 extern "C" void ReniumInitializeLaunchGuard()
 {
     configurePlayArguments();
+    startPanels();
     uint32_t size = sizeof(enginePath);
     if (_NSGetExecutablePath(enginePath, &size) == 0)
     {

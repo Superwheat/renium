@@ -14,6 +14,7 @@ use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::probes::{NativeOperation, Unjudged};
 use super::image::{Image, Member, View, one, template};
+use super::panels;
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -30,6 +31,7 @@ pub(super) struct Build {
     terrain_listener: Found<Listener>,
     stream_writer: Found<u64>,
     observation: Found<Observation>,
+    panels: Found<Vec<panels::Call>>,
     text: Found<Text>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
@@ -121,6 +123,7 @@ impl Build {
             terrain_listener: OnceLock::new(),
             stream_writer: OnceLock::new(),
             observation: OnceLock::new(),
+            panels: OnceLock::new(),
             text: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
@@ -184,6 +187,9 @@ impl Build {
     }
     pub fn observation(&self) -> Result<Observation> {
         kept(&self.observation, || observation(self))
+    }
+    pub fn panels(&self) -> Result<Vec<panels::Call>> {
+        kept(&self.panels, || panels::calls(&self.image))
     }
 
     /// What an operation finds in this build, and the functions among it that a
@@ -296,6 +302,13 @@ impl Build {
             }
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
+            }
+            NativeOperation::TestPanels => {
+                let calls = self.panels()?;
+                let calls = calls.iter().map(|call| {
+                    json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
+                });
+                (json!({"calls": calls.collect::<Vec<_>>()}), Vec::new())
             }
             NativeOperation::TextureMemory => {
                 let functions = self.texture_functions()?;

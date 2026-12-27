@@ -2149,11 +2149,9 @@ pub(crate) fn encode_settings_bytecode_owned_over(
 fn settle_settings_document_in_place(document: &mut SettingsBytecode) -> Result<()> {
     validate_settings_hierarchy(&document.instances)?;
     validate_settings_record_properties(&document.instances)?;
-    if document
-        .instances
-        .iter()
-        .any(|instance| crate::settings::held::stands_unchanged(&instance.properties))
-    {
+    if any_instance(document, |instance| {
+        crate::settings::held::stands_unchanged(&instance.properties)
+    }) {
         bail!("A document whose instances stand for unchanged counterparts is not written");
     }
     let settle_one = |instance: &mut SettingsBytecodeInstance| {
@@ -2187,16 +2185,22 @@ pub(crate) fn encode_settings_bytecode_v11(document: &SettingsBytecode) -> Resul
 fn settled_settings_document(document: &SettingsBytecode) -> Result<Cow<'_, SettingsBytecode>> {
     validate_settings_hierarchy(&document.instances)?;
     validate_settings_record_properties(&document.instances)?;
-    if document
-        .instances
-        .iter()
-        .any(|instance| crate::settings::held::stands_unchanged(&instance.properties))
-    {
+    if any_instance(document, |instance| {
+        crate::settings::held::stands_unchanged(&instance.properties)
+    }) {
         bail!("A document whose instances stand for unchanged counterparts is not written");
     }
     let document =
         canonical_attribute_document(document).map_or(Cow::Borrowed(document), Cow::Owned);
     Ok(forced_properties_settled_document(&document).map_or(document, Cow::Owned))
+}
+
+fn any_instance(
+    document: &SettingsBytecode,
+    is: impl Fn(&SettingsBytecodeInstance) -> bool + Send + Sync,
+) -> bool {
+    let instances = document.instances.par_iter();
+    instances.with_min_len(1024).any(is)
 }
 
 /// Refuses a property a store cannot give back: one named for a field of the
@@ -2244,16 +2248,26 @@ fn validate_settings_record_properties(instances: &[SettingsBytecodeInstance]) -
 
 fn validate_settings_hierarchy(instances: &[SettingsBytecodeInstance]) -> Result<()> {
     let check_ids = || -> Result<()> {
-        let mut settings_ids = AHashSet::with_capacity(instances.len());
+        // Ids that differ seldom share a hash, so few are compared.
+        let hasher = ahash::RandomState::new();
+        let hash = |instance: &SettingsBytecodeInstance| hasher.hash_one(&instance.settings_id);
+        let hashes = instances.par_iter().with_min_len(1024).map(hash);
+        let mut hashes = hashes.collect::<Vec<_>>();
+        hashes.par_sort_unstable();
+        let shared = hashes.array_windows().filter(|[hash, next]| hash == next);
+        let shared = shared.map(|[hash, _]| *hash).collect::<AHashSet<_>>();
+        let empty = hasher.hash_one("");
+        if hashes.binary_search(&empty).is_err() && shared.is_empty() {
+            return Ok(());
+        }
+        let mut settings_ids = AHashSet::new();
         for (index, instance) in instances.iter().enumerate() {
-            if instance.settings_id.is_empty() {
+            let id = instance.settings_id.as_str();
+            if id.is_empty() {
                 bail!("Settings bytecode instance {index} has an empty settings id");
             }
-            if !settings_ids.insert(instance.settings_id.as_str()) {
-                bail!(
-                    "Settings bytecode contains duplicate settings id {}",
-                    instance.settings_id
-                );
+            if shared.contains(&hasher.hash_one(id)) && !settings_ids.insert(id) {
+                bail!("Settings bytecode contains duplicate settings id {id}");
             }
         }
         Ok(())
@@ -2532,6 +2546,9 @@ const STORE_WINDOW_LOG: u32 = 27;
 /// over threads. What a store's bytes are depends on its size alone, never on
 /// the machine: zstd cuts the work by size, not by how many threads take it.
 const LARGE_STORE_PAYLOAD_BYTES: usize = 1 << 20;
+/// What one thread takes of such a payload at a time. Left to itself zstd
+/// gives a payload of up to four of these to one thread, and saves nothing.
+const STORE_JOB_BYTES: u32 = 1 << 20;
 
 fn compression_workers() -> u32 {
     thread::available_parallelism().map_or(1, |cores| cores.get().min(8) as u32)
@@ -2625,6 +2642,7 @@ fn compress_store_frame(payload: &[u8], workers: u32, checksum: bool) -> Result<
         CParameter::EnableLongDistanceMatching(true),
         CParameter::WindowLog(STORE_WINDOW_LOG),
         CParameter::NbWorkers(workers.max(1)),
+        CParameter::JobSize(STORE_JOB_BYTES),
         CParameter::ChecksumFlag(checksum),
     ] {
         context.set_parameter(parameter).map_err(failed)?;
@@ -2657,6 +2675,7 @@ fn compress_store_payload_at_once(payload: &[u8], workers: u32) -> Result<Vec<u8
         compressor.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
         compressor.set_parameter(CParameter::WindowLog(STORE_WINDOW_LOG))?;
         compressor.set_parameter(CParameter::NbWorkers(workers.max(1)))?;
+        compressor.set_parameter(CParameter::JobSize(STORE_JOB_BYTES))?;
     }
     Ok(compressor.compress(payload)?)
 }
@@ -5801,11 +5820,9 @@ fn settled_number_sequence(object: &Map<String, Value>) -> Value {
 /// when every instance already does.
 fn forced_properties_settled_document(document: &SettingsBytecode) -> Option<SettingsBytecode> {
     use crate::settings::equivalence::{forced_property_differs, settle_forced_properties};
-    if !document
-        .instances
-        .iter()
-        .any(|instance| forced_property_differs(&instance.properties))
-    {
+    if !any_instance(document, |instance| {
+        forced_property_differs(&instance.properties)
+    }) {
         return None;
     }
     let mut settled = document.clone();
@@ -5816,11 +5833,9 @@ fn forced_properties_settled_document(document: &SettingsBytecode) -> Option<Set
 }
 
 fn canonical_attribute_document(document: &SettingsBytecode) -> Option<SettingsBytecode> {
-    let needs_copy = document.instances.iter().any(|instance| {
-        instance
-            .attributes
-            .values()
-            .any(|value| canonical_attribute_value(value).is_some())
+    let needs_copy = any_instance(document, |instance| {
+        let mut values = instance.attributes.values();
+        values.any(|value| canonical_attribute_value(value).is_some())
     });
     if !needs_copy {
         return None;

@@ -775,6 +775,8 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_film_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_players.h");
     println!("cargo:rerun-if-changed=native/renium_players_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_panels.h");
+    println!("cargo:rerun-if-changed=native/renium_panels_macos.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");
@@ -1070,6 +1072,7 @@ fn build_native_test(out_dir: &Path, name: &str, source: &Path, native_digest: &
                 if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                     command.args(macos_arch_flags());
                     command.args(["-framework", "AppKit", "-framework", "QuartzCore"]);
+                    command.arg("-Wl,-headerpad,0x200");
                 }
                 command.arg(source).arg("-o").arg(&output);
             }
@@ -1149,6 +1152,8 @@ fn main() {
             tests.push(("players", Path::new("native/tests/players.cpp")));
             tests.push(("pace", Path::new("native/tests/pace_macos.mm")));
             tests.push(("code-patch", Path::new("native/tests/code_patch_macos.cpp")));
+            tests.push(("panels", Path::new("native/tests/panels.cpp")));
+            tests.push(("panels-studio", Path::new("native/tests/panels_macos.mm")));
         }
         if matches!(target_os.as_str(), "windows" | "macos") {
             tests.push((

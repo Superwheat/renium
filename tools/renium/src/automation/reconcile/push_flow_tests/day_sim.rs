@@ -1608,7 +1608,7 @@ impl<'a> Day<'a> {
     /// nothing that moved on disk before.
     fn edit_by_command(&mut self, service: &str, store: &Path, fresh: u64) -> Result<String> {
         let before = self.file_marks(None)?;
-        crate::automation::reconcile::follow_moves_offline(store)?;
+        crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
         self.moved.clear();
         if !store.is_file() {
             return Ok("files: the moves left no store".into());
@@ -3201,6 +3201,74 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
         let told = day.run(command);
         let source = day.studio.borrow().nodes["rest"].source.clone();
         assert_eq!(source, edited, "{command}: {answer}, {told:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_both_sides_deleted_stays_away_when_the_store_it_came_from_goes() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("grip", "Grip", "Folder", "tool"),
+            ("crate", "Crate", "Folder", "root2"),
+        ],
+    )?;
+    day.save()?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "crate")?;
+    day.run("ps")?;
+    fs::remove_file(day.root.join("src/ServerStorage/Crate/Tool/init.luau"))?;
+    day.reopen()?;
+    let kept = |id: &str| id != "tool" && id != "grip";
+    day.studio.borrow_mut().nodes.retain(|id, _| kept(id));
+    let asked = day.run("lon").unwrap_err();
+    assert_eq!(asked.to_string(), "a choice");
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    let told = day.run("pl")?;
+    assert_eq!(day.scripts()?, [] as [PathBuf; 0], "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens_again()
+-> Result<()> {
+    for (command, below) in [
+        ("lon", true),
+        ("ps --replace-studio", true),
+        ("ps --replace-studio", false),
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("grip", "Grip", "ModuleScript", "root"),
+            ],
+        )?;
+        fs::remove_file(day.root.join("src/ReplicatedStorage/Tool.luau"))?;
+        let edit = |id: &str, change: fn(&mut Node)| {
+            change(day.studio.borrow_mut().nodes.get_mut(id).unwrap());
+        };
+        match below {
+            true => edit("grip", |grip| grip.parent = Some("tool".into())),
+            false => edit("tool", |tool| tool.source = Some("return 2\n".into())),
+        }
+        day.save()?;
+        day.run("pl")?;
+        day.run(command)?;
+        let grip = [
+            "src/ReplicatedStorage/Grip.luau",
+            "src/ReplicatedStorage/Tool/Grip.luau",
+        ];
+        let grip = [PathBuf::from(grip[usize::from(below)])];
+        assert_eq!(day.scripts()?, grip, "{command}, {below}");
+        day.reopen()?;
+        day.run("lon")?;
+        assert_eq!(day.scripts()?, grip, "{command}, {below}, opened again");
+        let class = (day.studio.borrow().nodes.get("tool")).map(|tool| tool.class.clone());
+        assert_eq!(class.as_deref(), below.then_some("Folder"));
     }
     Ok(())
 }

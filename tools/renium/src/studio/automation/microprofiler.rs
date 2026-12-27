@@ -381,6 +381,42 @@ fn limit_by_hold(result: &mut Value, measured: &Value) {
     }
 }
 
+/// What sets the rate where no frame tells it: what the script profile counted
+/// in the heartbeats of the same time.
+fn limit_by_scripts(result: &Value, measured: &Value) -> String {
+    let why = match (Whose::of(measured), &result["leftOut"], &result["note"]) {
+        (Whose::SharedServer, ..) => format!(
+            "{SHARED}. `rbx play -r -p 1 --mode play` gives the server a process of its own"
+        ),
+        (_, Value::Null, Value::Null) => {
+            "Studio saved no frame of this recording; measure again to see it".into()
+        }
+        (_, Value::Null, _) => "see note".into(),
+        _ => "every frame did more than Studio's recorder keeps, see leftOut".into(),
+    };
+    let scripts = measured["scripts"].as_array().into_iter().flatten();
+    let work: f64 = scripts.filter_map(|script| script["ms"].as_f64()).sum();
+    let (Some(fps), Some(side), true) = (
+        measured["heartbeat"]["fps"].as_f64(),
+        measured["side"].as_str(),
+        work > 0.0,
+    ) else {
+        return format!("Unknown: {why}");
+    };
+    let live = match side {
+        "server" => format!(
+            ". A live one has {} ms, 60 times a second",
+            study::rounded(study::LIVE_HEARTBEAT_MS)
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "The {side}'s scripts work {} ms of a heartbeat, {:.0}% of the time{live}. What else it does is not known: {why}",
+        study::rounded(work),
+        work * fps / 10.0
+    )
+}
+
 pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>) -> Result<Value> {
     if !(1..=50).contains(&question.top) {
         bail!("--top takes 1–50");
@@ -402,11 +438,14 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
     if question.asks_all() || whose != Whose::SharedServer {
         question.whose = whose;
     }
-    let (mut result, platform) = study::study(&bytes, &question, measured["scripts"].as_array())?;
+    let (mut result, platform) = study::study(&bytes, &question, &measured)?;
     if question.whose == Whose::Process {
         add_platform(&mut measured, &platform);
     }
     result["capture"] = json!(std::path::absolute(path)?);
+    if question.asks_all() && result["limit"].is_null() {
+        result["limit"] = json!(limit_by_scripts(&result, &measured));
+    }
     limit_by_hold(&mut result, &measured);
     if question.asks_all()
         && let Value::Object(measured) = measured
@@ -414,6 +453,7 @@ pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>
         let seconds = |part: &Value| part["seconds"].as_f64().unwrap_or(0.0);
         let covered = seconds(&result) + seconds(&result["leftOut"]);
         if let Some(seconds) = measured.get("seconds").and_then(Value::as_f64)
+            && covered > 0.0
             && covered < seconds * 0.8
         {
             result["note"] = json!(format!(
@@ -462,6 +502,85 @@ mod tests {
             assert!(read_metadata(&path, b"other capture").is_err());
             fs::remove_file(metadata_path(&path))?;
             assert!(read_metadata(&path, b"fixture")?.is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        checks
+    }
+
+    /// What Studio saves of a recording that ended before its first frame.
+    fn without_frames(version: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (kind, payload) in [(version, 56), (2070, 0), (2071, 0), (1033, 88)] {
+            bytes.extend(b"\0\0\0\0A0BF\0\0\0\0\0\0\0\0");
+            bytes.extend([kind, 0].map(u16::to_le_bytes).concat());
+            bytes.extend([0, payload, payload].map(u32::to_le_bytes).concat());
+            bytes.resize(bytes.len() + payload as usize, 0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_recording_without_frames_answers_with_what_was_measured_beside_it() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "renium-profiler-empty-{}",
+            crate::automation::authorization::random_id()?
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("capture.gprx");
+        let measured = json!({
+            "side": "server", "seconds": 5.04, "luauMb": 42.64, "earlierFrames": 0,
+            "heartbeat": {"fps": 10.7, "p50Ms": 95.1},
+            "scripts": [{"script": "ServerScriptService.Coins", "ms": 67.315, "functions": ["spawn:25 67.173"]}],
+        });
+        let answer = |bytes: &[u8], measured: &Value, question| -> Result<Value> {
+            save_capture(&path, bytes, &json!({"metadata": {}, "measured": measured}))?;
+            analyze(&path, question, None)
+        };
+        let all = Question {
+            top: 10,
+            ..Question::default()
+        };
+        let checks = (|| -> Result<()> {
+            let empty = answer(&without_frames(1), &measured, all)?;
+            assert_eq!(empty["frames"], 0);
+            assert_eq!(empty["heartbeat"], measured["heartbeat"]);
+            assert_eq!(
+                empty["limit"],
+                "The server's scripts work 67.32 ms of a heartbeat, 72% of the time. A live one has 16.67 ms, 60 times a second. What else it does is not known: Studio saved no frame of this recording; measure again to see it"
+            );
+            assert_eq!(
+                empty["scripts"],
+                json!([
+                    "67.32 ServerScriptService.Coins (sampled)",
+                    "  functions: spawn:25 67.173"
+                ])
+            );
+            assert!(empty["note"].is_null() && empty["luauMb"] == 42.64);
+
+            let unread = answer(&without_frames(2), &measured, all)?;
+            let note = unread["note"].as_str().unwrap();
+            assert!(note.contains("version 2 now") && note.contains("update Renium"));
+            assert!(unread["limit"].as_str().unwrap().ends_with("see note"));
+
+            let mut shared = measured.clone();
+            shared["shared"] = json!(true);
+            let shared = answer(&without_frames(1), &shared, all)?;
+            let limit = shared["limit"].as_str().unwrap();
+            assert!(
+                limit.starts_with("The server's scripts work 67.32 ms"),
+                "{limit}"
+            );
+            assert!(limit.contains("`rbx play -r -p 1 --mode play`"), "{limit}");
+
+            let scope = Question {
+                scope: Some("coins"),
+                ..all
+            };
+            let told = answer(&without_frames(1), &measured, scope).unwrap_err();
+            assert!(told.to_string().contains("without a filter"), "{told}");
+            let told = answer(&without_frames(1), &Value::Null, all).unwrap_err();
+            assert!(told.to_string().contains("--seconds 5"), "{told}");
             Ok(())
         })();
         fs::remove_dir_all(dir)?;

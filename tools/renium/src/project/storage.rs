@@ -2,7 +2,7 @@
 //!
 //! Loaded projects register their exact source root. Temporary projections keep
 //! the self-contained legacy layout; they must never resolve into a real project.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use anyhow::{Context, Result, bail};
 
 use crate::bytecode::acquire_settings_file_locks;
+use crate::rbx::model::is_service_class;
 use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
     exact_path_key as path_slash, path_key,
@@ -104,6 +105,15 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
     layouts.retain(|_, previous| previous.project != layout.project);
     layouts.insert(path_key(&layout.source), layout);
     Ok(())
+}
+
+/// Whether `prepare` last took in this project file for the folder it is in.
+pub(crate) fn is_prepared(loaded: &LoadedProject) -> bool {
+    LAYOUTS.get().is_some_and(|layouts| {
+        let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+        let mut layouts = layouts.values();
+        layouts.any(|layout| layout.loaded.path == loaded.path)
+    })
 }
 
 fn layout_for_source(source: &Path) -> Option<StoreLayout> {
@@ -441,34 +451,36 @@ pub(crate) fn service_store(folder: &Path) -> PathBuf {
 pub(crate) fn holds_service(folder: &Path) -> bool {
     let name = folder.file_name();
     service_store(folder).is_file()
-        || (name.and_then(|name| name.to_str())).is_some_and(crate::rbx::model::is_service_class)
+        || (name.and_then(|name| name.to_str())).is_some_and(is_service_class)
 }
 
 /// Include services with instance data but no script directory (also after clone).
 pub(crate) fn service_directories(source: &Path) -> Result<Vec<PathBuf>> {
-    let mut services = BTreeMap::new();
-    if source.is_dir() {
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && holds_service(&entry.path()) {
-                services.insert(entry.file_name(), entry.path());
-            }
-        }
-    }
-    if let Some(instances) = instances_root(source).filter(|path| path.is_dir()) {
+    let mut services = BTreeSet::new();
+    let instances = instances_root(source);
+    if let Some(instances) = instances.as_ref().filter(|path| path.is_dir()) {
         for entry in fs::read_dir(instances)? {
             let entry = entry?;
             let path = entry.path();
             if entry.file_type()?.is_file() && is_store_file(&path) {
-                let name = path
-                    .file_stem()
-                    .context("Store has no service name")?
-                    .to_os_string();
-                services.insert(name.clone(), source.join(name));
+                services.extend(path.file_stem().map(OsStr::to_os_string));
             }
         }
     }
-    Ok(services.into_values().collect())
+    if source.is_dir() {
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let holds_service = || match instances {
+                Some(_) => name.to_str().is_some_and(is_service_class),
+                None => holds_service(&entry.path()),
+            };
+            if !services.contains(&name) && entry.file_type()?.is_dir() && holds_service() {
+                services.insert(name);
+            }
+        }
+    }
+    Ok(services.iter().map(|name| source.join(name)).collect())
 }
 
 fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
@@ -506,7 +518,7 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
         // at the place of a service of that name.
         if source.parent() == Some(layout.source.as_path())
             && let Some(name) = source.file_name()
-            && !(name.to_str()).is_some_and(crate::rbx::model::is_service_class)
+            && !(name.to_str()).is_some_and(is_service_class)
         {
             olds.push(store_file(&layout.project.join("instances"), name));
         }
@@ -585,10 +597,7 @@ mod tests {
     use serde_json::json;
 
     fn fixture() -> Result<PathBuf> {
-        let root = create_unique_directory(
-            &absolutize_for_daemon(Path::new("target/storage-tests")),
-            "project-",
-        )?;
+        let root = crate::tests::support::temp_dir("storage");
         fs::write(
             root.join("renium.project.jsonc"),
             br#"{"schemaVersion":1,"sourceRoot":"code/scripts"}"#,

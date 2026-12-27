@@ -143,13 +143,27 @@ impl Drop for EditorHistoryTransaction {
     }
 }
 
-/// The text Studio holds of the script of each entry, by the entry's index.
+/// The text Studio holds of the script of each history entry of `changes`, by
+/// the entry's index.
 fn fetch_editor_history_sources(
     bridge: &BridgeServer,
-    entries: &[EditorHistoryEntry],
+    changes: &EditorChangeSet,
 ) -> Result<HashMap<usize, String>> {
-    let scripts = (entries.iter().enumerate()).filter(|(_, entry)| entry.source_key.is_some());
-    let (indexes, scripts) = scripts
+    let mut known = HashMap::new();
+    let mut scripts = Vec::new();
+    for (index, entry) in changes.history_entries.iter().enumerate() {
+        let Some(key) = &entry.source_key else {
+            continue;
+        };
+        match changes
+            .live_sources
+            .get(&(entry.service.clone(), key.clone()))
+        {
+            Some(live) => known.extend(live.clone().map(|live| (index, live))),
+            None => scripts.push((index, entry)),
+        }
+    }
+    let (indexes, scripts) = (scripts.into_iter())
         .map(|(index, entry)| {
             let path = EditorInstancePath {
                 path_segments: entry.path_segments.clone(),
@@ -161,9 +175,8 @@ fn fetch_editor_history_sources(
         .unzip::<_, _, Vec<_>, Vec<_>>();
     let texts = live_source_texts(bridge, scripts)?;
     let texts = indexes.into_iter().zip(texts);
-    Ok(texts
-        .filter_map(|(index, text)| Some((index, text?)))
-        .collect())
+    known.extend(texts.filter_map(|(index, text)| Some((index, text?))));
+    Ok(known)
 }
 
 pub(crate) fn save_editor_history_entries(
@@ -175,7 +188,7 @@ pub(crate) fn save_editor_history_entries(
         return Ok(None);
     }
     let project_root = resolve_project_root_if_present(project_root_arg)?;
-    let sources = fetch_editor_history_sources(bridge, &changes.history_entries)?;
+    let sources = fetch_editor_history_sources(bridge, changes)?;
     write_editor_history_entries(&project_root, &changes.history_entries, &sources)
 }
 

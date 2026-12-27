@@ -52,6 +52,9 @@
 
 extern "C" bool ReniumArmLaunchGuard();
 extern "C" bool ReniumLaunchGuardInstalled();
+extern "C" bool ReniumFindPanels();
+extern "C" void ReniumHoldPanels();
+extern "C" void ReniumReleasePanelsAfter(int connection);
 void ReniumFilm(const std::string& name, double fps, int host);
 extern "C" bool ReniumStudioIsActive();
 void ReniumStudioWindow(const std::string&, std::vector<unsigned char>&);
@@ -2376,8 +2379,21 @@ static bool HandleClient(int client)
     {
         // No Studio engine calls or global application changes: arm this
         // process's AppKit guard before it starts its own test processes.
-        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 2)
+        if (request.pathLength != 0 || request.titleLength != 0 || request.reserved > 4)
             SetError(response, "invalid background launch request");
+        else if (request.reserved == 4)
+        {
+            ReniumHoldPanels();
+            response.status = 0;
+            WriteExact(client, &response, sizeof(response));
+            ReniumReleasePanelsAfter(client);
+            return true;
+        }
+        else if (request.reserved == 3)
+        {
+            if (ReniumFindPanels()) response.status = 0;
+            else SetError(response, "Studio's panels are not where its lookup found them");
+        }
         else if (request.reserved == 2 ? ReniumSignInKept() : request.reserved == 1 ? ReniumLaunchGuardInstalled() : ReniumArmLaunchGuard())
             response.status = 0;
         else

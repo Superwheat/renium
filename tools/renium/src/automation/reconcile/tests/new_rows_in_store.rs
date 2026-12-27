@@ -196,8 +196,12 @@ fn answer(stream: std::net::TcpStream, stands: impl Fn(&str) -> bool) {
     let mut socket = WebSocket::from_raw_socket(stream, Role::Client, None);
     while let Ok(Message::Text(text)) = socket.read() {
         let asked: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(asked["method"], "getEditorServiceChangeGenerations");
-        let absent = asked["params"]["roots"].as_array().unwrap().iter();
+        let roots = asked["params"]["roots"].as_array();
+        assert_eq!(
+            asked["method"] == "getEditorServiceChangeGenerations",
+            roots.is_some()
+        );
+        let absent = roots.into_iter().flatten();
         let absent = absent
             .map(|above| {
                 let names = above["roots"].as_object().unwrap().keys();
@@ -208,6 +212,7 @@ fn answer(stream: std::net::TcpStream, stands: impl Fn(&str) -> bool) {
             "generations": {"Workspace": 7},
             "hasPackageLinks": {"Workspace": false},
             "absentRoots": absent,
+            "packages": [],
         });
         let reply = json!({"id": asked["id"], "ok": true, "result": result});
         socket

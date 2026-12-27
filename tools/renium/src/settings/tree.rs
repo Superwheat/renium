@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ahash::{AHashMap, AHashSet};
 
 use crate::editor::types::EditorInstancePath;
@@ -24,11 +22,11 @@ pub(crate) fn assign_editor_instance_paths(
             ..Default::default()
         });
     }
-    let mut seen_names: HashMap<String, usize> = HashMap::new();
+    let mut seen_names = AHashMap::<&str, usize>::new();
     for child_index in children_by_parent.get(index).map_or(&[][..], Vec::as_slice) {
         let child = &document.instances[*child_index];
         let child_ordinal = seen_names
-            .entry(child.name.clone())
+            .entry(&child.name)
             .and_modify(|count| *count += 1)
             .or_insert(1);
         path_segments.push(child.name.clone());

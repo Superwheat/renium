@@ -122,7 +122,8 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// come out otherwise, or as many as there are threads.
 const RESTRUCTURED_BATCH: usize = 8;
 /// The blocks an edit reads at once to learn whether they stand as they are,
-/// each read to its table and references alone.
+/// each read to its table and references alone, and those a read of one
+/// property opens at once.
 const STANDING_BATCH: usize = 48;
 
 /// Whether the values of a property group may hold a reference by position:
@@ -1694,6 +1695,11 @@ impl<'a> BlockStore<'a> {
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 
+    /// The digest of `structure_frame`, as the file holds it.
+    pub(super) fn structure_digest(&self) -> [u8; 16] {
+        self.structure.digest
+    }
+
     /// The payload the instances are read from.
     pub(super) fn structure_frame(&self) -> Result<Vec<u8>> {
         self.content(self.structure)
@@ -2673,7 +2679,7 @@ impl<'a> BlockStore<'a> {
     pub(crate) fn property_of(&self, rows: &[usize], name: &str) -> Result<Vec<Option<Value>>> {
         let mut given = Vec::with_capacity(rows.len());
         let named = |held: &str| held == name;
-        self.read(rows, READ_AHEAD_BLOCKS, named, |_, mut values| {
+        self.read(rows, STANDING_BATCH, named, |_, mut values| {
             given.push(values.properties.remove(name));
             Ok(true)
         })?;
@@ -5403,7 +5409,7 @@ impl EditedStore {
             .collect::<Vec<_>>();
         let named = |held: &str| held == name;
         self.store
-            .read(&rows, READ_AHEAD_BLOCKS, named, |row, values| {
+            .read(&rows, STANDING_BATCH, named, |row, values| {
                 let held = &mut document.instances[row].properties;
                 held.extend(values.properties.clone());
                 given.entry(row).or_default().extend(values.properties);
@@ -5852,11 +5858,10 @@ impl RowBlocks {
         name: &str,
     ) -> Result<()> {
         let named = |held: &str| held == name;
-        self.store
-            .read(rows, READ_AHEAD_BLOCKS, named, |row, values| {
-                document.instances[row].properties.extend(values.properties);
-                Ok(true)
-            })
+        self.store.read(rows, STANDING_BATCH, named, |row, values| {
+            document.instances[row].properties.extend(values.properties);
+            Ok(true)
+        })
     }
 
     /// `RetainedRowColumns::project_properties` of this store, read on a
@@ -6021,13 +6026,12 @@ impl RowReader {
         rows: &[usize],
         names: impl Fn(&str) -> bool + Sync,
     ) -> Result<()> {
-        self.store
-            .read(rows, READ_AHEAD_BLOCKS, names, |row, values| {
-                let instance = &mut document.instances[row];
-                instance.properties.extend(values.properties);
-                instance.attributes.extend(values.attributes);
-                Ok(true)
-            })
+        self.store.read(rows, KEPT_BLOCKS, names, |row, values| {
+            let instance = &mut document.instances[row];
+            instance.properties.extend(values.properties);
+            instance.attributes.extend(values.attributes);
+            Ok(true)
+        })
     }
 
     /// Calls `visit` on the rows at `rows` in rising order until it gives

@@ -23,13 +23,14 @@ use crate::cli::{
     ScriptGrepArgs, ScriptReadArgs, ScriptSearchArgs,
 };
 use crate::cloud::assets::named;
+use crate::editor::paths::infer_source_script;
 use crate::project::config;
 use crate::project::experience::{find_experience_root, project_path};
 use crate::project::sourcemap::{
-    SourcemapNode, build_project_sourcemap_with_loaded, load_existing_sourcemap_root,
+    SourcemapNode, build_project_sourcemap_with_loaded, path_to_sourcemap_relative,
 };
-use crate::system::files::{canonical_path, service_settings_path};
-use crate::system::listing::{ListedOnce, Listing};
+use crate::system::files::{canonical_path, sanitized_name, service_settings_path};
+use crate::system::listing::Listing;
 
 use super::commands::daemon_result;
 use super::script_query::{self, Query, Ranking};
@@ -1156,12 +1157,12 @@ pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
     source_tree(source).0
 }
 
-/// `script_files` of each folder in turn.
+/// The script files below each folder in turn.
 pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let _once = ListedOnce::begin();
-    Listing::of_all(folders.iter().filter(|folder| folder.is_dir()));
-    let files = folders.iter().map(|folder| script_files(folder));
-    files.collect::<Vec<_>>().concat()
+    let listing = Listing::of_all(folders);
+    let files = folders.iter().flat_map(|folder| listing.under(folder));
+    let scripts = files.filter(|file| has_script_extension(file));
+    scripts.cloned().collect()
 }
 
 /// The name a script file goes by without its folder: its file name without
@@ -1169,7 +1170,7 @@ pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
 /// an `init` file the name of its folder.
 fn script_name(path: &Path, naming: &config::ProjectScriptNaming) -> Option<String> {
     let file_name = path.file_name()?.to_str()?;
-    match crate::editor::paths::infer_source_script(file_name, naming) {
+    match infer_source_script(file_name, naming) {
         Some((_, Some(name), _)) => Some(name),
         Some((_, None, _)) => Some(path.parent()?.file_name()?.to_str()?.to_string()),
         None => Some(path.file_stem()?.to_str()?.to_string()),
@@ -1233,7 +1234,11 @@ impl ScriptMapping<'_> {
     fn tree(&self) -> &(Vec<PathBuf>, Vec<PathBuf>) {
         self.tree.get_or_init(|| {
             let (mut scripts, mut folders) = source_tree(self.source);
-            for source in self.mapped_sources().unwrap_or_default() {
+            let mut mapped = self.mapped_sources().unwrap_or_default();
+            mapped.retain(|source| {
+                !source.starts_with(self.source) && !self.source.starts_with(source)
+            });
+            for source in mapped {
                 let (more_scripts, more_folders) = source_tree(&source);
                 scripts.extend(more_scripts);
                 folders.extend(more_folders);
@@ -1243,8 +1248,7 @@ impl ScriptMapping<'_> {
         })
     }
 
-    /// The files and folders outside the source folder that the project's tree
-    /// maps.
+    /// The files and folders that the project's tree maps.
     fn mapped_sources(&self) -> anyhow::Result<Vec<PathBuf>> {
         let Some(loaded) = config::try_load_project(None, Some(self.root))? else {
             return Ok(Vec::new());
@@ -1255,7 +1259,6 @@ impl ScriptMapping<'_> {
                 Ok(source) => self.root.join(source),
                 Err(_) => mapping.source,
             })
-            .filter(|source| !source.starts_with(self.source) && !self.source.starts_with(source))
             .collect::<Vec<_>>();
         sources.sort();
         sources.dedup();
@@ -1637,6 +1640,19 @@ fn mapped_name<'a>(node: &'a SourcemapNode, file: &str) -> Option<&'a str> {
     (node.children.iter()).find_map(|child| mapped_name(child, file))
 }
 
+/// The instance path the sourcemap gives a file to, whose path is in small
+/// letters.
+fn mapped_path(node: &SourcemapNode, file: &str) -> Option<String> {
+    (node.children.iter()).find_map(|child| {
+        let mut paths = child.file_paths.iter();
+        if paths.any(|path| path.replace('\\', "/").to_lowercase() == file) {
+            return Some(child.name.clone());
+        }
+        let below = mapped_path(child, file)?;
+        Some(format!("{}.{below}", child.name))
+    })
+}
+
 /// Adds the files of an instance and of every instance below it to `files`.
 fn tree_files<'a>(node: &'a SourcemapNode, files: &mut Vec<&'a str>) {
     files.extend(node.file_paths.iter().map(String::as_str));
@@ -1671,17 +1687,64 @@ fn mapped_script<'a>(sourcemap: &'a SourcemapNode, requested: &str) -> Result<&'
     Err(failure(message, "script-read"))
 }
 
-/// The project's scripts for one command: its files and folders, the
-/// sourcemap on disk, and the one built from the stores and source files,
-/// which answers when the one on disk is missing or does not lead to a script
-/// file.
-pub(super) struct ScriptMapping<'a> {
+/// Whether the name `sanitized_name` gives an instance is that of a file or a
+/// folder, which numbers one of several.
+fn is_numbered(sanitized: &str, file: &str) -> bool {
+    file.strip_prefix(sanitized).is_some_and(|rest| {
+        let number = rest.strip_prefix('_');
+        rest.is_empty() || number.is_some_and(|number| number.parse::<usize>().is_ok())
+    })
+}
+
+/// Whether a name of an instance path is the name of a file or a folder,
+/// which leaves out what a file name cannot hold and numbers one of several.
+pub(super) fn is_filed_as(name: &str, file: &str) -> bool {
+    is_numbered(&sanitized_name(name), file)
+}
+
+/// Whether the names of `place` could be those of an instance path, and if so,
+/// whether they are.
+fn names_place(requested: &str, place: &[String]) -> Option<bool> {
+    let (file, below) = place.split_first()?;
+    let ends = requested.match_indices(PATH_SEPARATORS).map(|(at, _)| at);
+    let ends = ends.chain([requested.len()]);
+    let named = ends.filter(|end| is_filed_as(&requested[..*end], file));
+    let named = named.filter_map(|end| {
+        let same = &requested[..end] == file;
+        match requested.get(end + 1..) {
+            None => below.is_empty().then_some(same),
+            Some(rest) => names_place(rest, below).map(|below| below && same),
+        }
+    });
+    named.max()
+}
+
+const PATH_SEPARATORS: [char; 3] = ['.', '/', '\\'];
+
+/// A script file whose names could be those of the instance path asked for.
+struct Filed {
+    file: String,
+    /// The names are the same, and the project has no rule for the file.
+    same: bool,
+}
+
+/// The project's scripts for one command: its files and folders, and the
+/// sourcemap built from the stores and source files.
+pub(crate) struct ScriptMapping<'a> {
     pub(super) root: &'a Path,
     source: &'a Path,
-    saved: OnceCell<Option<SourcemapNode>>,
     built: OnceCell<SourcemapNode>,
     tree: OnceCell<(Vec<PathBuf>, Vec<PathBuf>)>,
     naming: OnceCell<config::ProjectScriptNaming>,
+}
+
+/// Nobody waits until the tree of a big place is freed.
+impl Drop for ScriptMapping<'_> {
+    fn drop(&mut self) {
+        if let Some(built) = self.built.take() {
+            rayon::spawn(move || drop(built));
+        }
+    }
 }
 
 fn loaded_once<T>(
@@ -1701,43 +1764,124 @@ fn loaded_once<T>(
 }
 
 impl<'a> ScriptMapping<'a> {
-    pub(super) fn new(root: &'a Path, source: &'a Path) -> Self {
+    pub(crate) fn new(root: &'a Path, source: &'a Path) -> Self {
         Self {
             root,
             source,
-            saved: OnceCell::new(),
             built: OnceCell::new(),
             tree: OnceCell::new(),
             naming: OnceCell::new(),
         }
     }
 
-    /// Whether the project places files in the tree itself (tree nodes with
-    /// a path, or mounts), which can put a script at the top of the place
-    /// under a name its file does not have.
-    fn maps_its_own_tree(&self) -> bool {
+    /// Whether the project itself maps a file to the service `requested`, the
+    /// only way for a script to stand at the top of the place.
+    fn maps_service(&self, requested: &str) -> bool {
+        let service = requested.split('[').next().unwrap_or(requested);
         config::try_load_project(None, Some(self.root))
             .ok()
             .flatten()
             .filter(|loaded| loaded.root == self.root)
             .is_some_and(|loaded| {
-                !loaded.project.mounts.is_empty()
-                    || config::project_tree_nodes(&loaded.project.tree)
-                        .iter()
-                        .any(|(_, node)| node.path.is_some())
+                let node = loaded.project.tree.get(service);
+                node.is_some_and(|node| node.path.is_some())
+                    || (loaded.project.mounts.iter())
+                        .any(|mount| mount.target.segments() == [service])
             })
     }
 
-    /// The file of the script at an instance path.
-    fn file(&self, requested: &str) -> Result<&str, Failure> {
-        let saved = loaded_once(&self.saved, || load_existing_sourcemap_root(self.root))?;
-        if let Some(saved) = saved
-            && let Ok(file) = mapped_script(saved, requested)
-            && self.root.join(file).is_file()
-        {
-            return Ok(file);
+    /// The file of the script at an instance path. Where one file alone lies
+    /// there by its names, no sourcemap is built to find it.
+    fn file(&self, requested: &str) -> Result<String, Failure> {
+        let filed = self.filed_at(requested);
+        let mut filed = filed.map_err(|error| failure(format!("{error:#}"), "script-read"))?;
+        match filed.as_slice() {
+            [Filed { same: true, .. }] => Ok(filed.remove(0).file),
+            _ => mapped_script(self.built()?, requested).map(str::to_string),
         }
-        mapped_script(self.built()?, requested)
+    }
+
+    /// The file of the script that Studio names by its instance path, the first
+    /// of several.
+    pub(crate) fn first_file(&self, named: &str) -> Option<String> {
+        let mut filed = self.filed_at(named).ok()?;
+        if filed.len() == 1 && filed[0].same {
+            return Some(filed.remove(0).file);
+        }
+        let first = filed.iter().position(|filed| filed.same);
+        let mut instances = Vec::new();
+        if !filed.is_empty() {
+            mapped_instances(self.built().ok()?, named, &mut instances);
+        }
+        let mut files = instances.iter().flat_map(|instance| &instance.file_paths);
+        let file = files.find(|file| has_script_extension(Path::new(file)));
+        file.cloned()
+            .or_else(|| first.map(|at| filed.swap_remove(at).file))
+    }
+
+    /// The script files whose names could be those of an instance path.
+    fn filed_at(&self, requested: &str) -> anyhow::Result<Vec<Filed>> {
+        let requested = requested.strip_prefix("game.").unwrap_or(requested);
+        let ends = requested.match_indices(PATH_SEPARATORS);
+        let ends = ends.map(|(at, _)| &requested[at + 1..]).chain([requested]);
+        let ends = ends.map(sanitized_name).collect::<Vec<_>>();
+        let mapped = self.mapped_sources()?;
+        let above = |file: &Path| {
+            let above = mapped.iter().filter(|source| file.starts_with(source));
+            above.max_by_key(|source| source.components().count())
+        };
+        let loaded = config::try_load_project(None, Some(self.root))?;
+        let loaded = loaded.filter(|loaded| loaded.root == self.root);
+        let mut filed = Vec::new();
+        for file in &self.tree().0 {
+            let source = above(file).map_or(self.source, PathBuf::as_path);
+            let name = script_name(file, self.naming()).unwrap_or_default();
+            // The tree names what it maps itself, whatever its file is called.
+            let named_there = file == source || file.parent() == Some(source);
+            if !named_there && !ends.iter().any(|end| is_numbered(end, &name)) {
+                continue;
+            }
+            let places = match &loaded {
+                Some(loaded) => config::project_source_to_staged_relatives(loaded, file)?,
+                None => (file.strip_prefix(self.source).iter())
+                    .map(|place| place.to_path_buf())
+                    .collect(),
+            };
+            let places = places.iter().filter_map(|place| self.names_of(place));
+            let Some(same) = places
+                .filter_map(|place| names_place(requested, &place))
+                .max()
+            else {
+                continue;
+            };
+            let by_name = match &loaded {
+                Some(loaded) => config::goes_by_its_name(loaded, source, file)?,
+                None => true,
+            };
+            filed.push(Filed {
+                file: relative(self.root, file),
+                same: same && by_name,
+            });
+        }
+        Ok(filed)
+    }
+
+    /// The names of the instances that lead to the script at a `place` of the
+    /// project's tree.
+    fn names_of(&self, place: &Path) -> Option<Vec<String>> {
+        let names = place.iter().map(|name| name.to_str().map(str::to_string));
+        let mut names = names.collect::<Option<Vec<_>>>()?;
+        if has_script_extension(place) {
+            let (_, name, _) = infer_source_script(&names.pop()?, self.naming())?;
+            names.extend(name);
+        }
+        Some(names)
+    }
+
+    /// The instance path of the script at a file.
+    pub(super) fn instance_path(&self, file: &Path) -> Result<Option<String>, Failure> {
+        let file = path_to_sourcemap_relative(self.root, file).to_lowercase();
+        Ok(mapped_path(self.built()?, &file))
     }
 
     /// The scripts whose path `is_asked` for, with their texts.
@@ -1784,7 +1928,7 @@ impl<'a> ScriptMapping<'a> {
 /// mapping leads to a file, and what one script alone goes by (`Main`,
 /// `Ui/Main`, `Main.server.luau`). A request without a dot could only be an
 /// instance at the top of the place. No script is there unless the project
-/// maps its tree itself, so without such a mapping the name is looked up first
+/// maps a whole service, so without such a mapping the name is looked up first
 /// and the script mapping is not loaded for it.
 pub(super) fn resolve_read_target(
     mapping: &ScriptMapping,
@@ -1802,7 +1946,7 @@ pub(super) fn resolve_read_target(
     };
     let is_script = has_script_extension(Path::new(requested));
     let is_path = is_script || requested.contains(['/', '\\']);
-    let name_first = is_path || !requested.contains('.') && !mapping.maps_its_own_tree();
+    let name_first = is_path || !requested.contains('.') && !mapping.maps_service(requested);
     if name_first && let Some(path) = named()? {
         return Ok(path);
     }
@@ -1823,7 +1967,7 @@ pub(super) fn resolve_read_target(
         return Err(failure(message, "script-read"));
     }
     let unmapped = match mapping.file(requested) {
-        Ok(file) => return resolve_script(root, file),
+        Ok(file) => return resolve_script(root, &file),
         Err(unmapped) => unmapped,
     };
     if !name_first && let Some(path) = named()? {
@@ -3421,6 +3565,69 @@ mod tests {
             );
             assert!(!error.contains("rbx sr"));
         }
+    }
+
+    #[test]
+    fn an_instance_path_leads_to_its_file_by_the_names_of_the_files() {
+        let root = crate::tests::support::temp_dir("script-by-place");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let tree = json!({"ReplicatedStorage": {
+            "Lib": {"$path": "lib"},
+            "One": {"$path": "single.luau"},
+        }});
+        for (file, text) in [
+            ("src/ReplicatedStorage/Shop/init.luau", "return 1"),
+            ("src/ReplicatedStorage/Shop/Prices.v2.luau", "return 1"),
+            ("src/ReplicatedStorage/Twin.luau", "return 1"),
+            ("src/ReplicatedStorage/Twin_1.luau", "return 1"),
+            ("src/ServerScriptService/Main.server.luau", "print(1)"),
+            ("lib/init.luau", "return 1"),
+            ("lib/Util.luau", "return 1"),
+            ("single.luau", "return 1"),
+            (
+                "renium.project.jsonc",
+                &json!({"schemaVersion": 1, "tree": tree}).to_string(),
+            ),
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let source = root.join("src");
+        let mapping = super::ScriptMapping::new(&root, &source);
+        for (named, file) in [
+            (
+                "game.ReplicatedStorage.Shop",
+                "src/ReplicatedStorage/Shop/init.luau",
+            ),
+            (
+                "ReplicatedStorage.Shop.Prices.v2",
+                "src/ReplicatedStorage/Shop/Prices.v2.luau",
+            ),
+            (
+                "ServerScriptService.Main",
+                "src/ServerScriptService/Main.server.luau",
+            ),
+            ("ReplicatedStorage.Lib", "lib/init.luau"),
+            ("ReplicatedStorage.Lib.Util", "lib/Util.luau"),
+            ("ReplicatedStorage.One", "single.luau"),
+        ] {
+            let found = mapping.file(named).map_err(|error| error.0.m);
+            assert_eq!(found.unwrap(), file);
+            assert_eq!(mapping.first_file(named).unwrap(), file);
+        }
+        assert_eq!(mapping.first_file("ReplicatedStorage.Lib.Main"), None);
+        assert_eq!(mapping.first_file("CorePackages.Shop"), None);
+        assert!(mapping.built.get().is_none(), "The names were enough");
+        let path = mapping.instance_path(&root.join("lib/Util.luau"));
+        let path = path.map_err(|error| error.0.m).unwrap();
+        assert_eq!(path.as_deref(), Some("ReplicatedStorage.Lib.Util"));
+        let twin = mapping.file("ReplicatedStorage.Twin");
+        let twin = twin.map_err(|error| error.0.m).unwrap();
+        assert_eq!(twin, "src/ReplicatedStorage/Twin.luau");
+        assert!(mapping.file("ReplicatedStorage.Shop.Prices").is_err());
     }
 
     #[test]

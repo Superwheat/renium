@@ -66,6 +66,26 @@ function BridgePluginRuntime.withSuppression(studioChanges, callback, params, sc
 	return result
 end
 
+-- Runs an edit of Renium's own under a tracking lease, which it takes first
+-- unless an earlier run left it open, and gives back once Studio has the edit:
+-- each request takes a frame of Studio. Without the lease, where Studio changed
+-- something itself, nothing runs.
+function BridgePluginRuntime.runEdit(studioChanges, run, params)
+	local tracking = params.tracking
+	local lease = if tracking.lease then studioChanges.getState(tracking.lease) else nil
+	if lease ~= nil and lease.pushProofMatches ~= true then
+		return { ok = true, lease = lease }
+	end
+	local result = BridgePluginRuntime.withSuppression(studioChanges, run, params)
+	result.lease = lease
+	local outcome = if result.ok and result.results then result.results[1] else nil
+	if type(outcome) == "table" and outcome.lost == nil and outcome.refused == nil and #(outcome.missing or {}) == 0 then
+		local released, state = pcall(studioChanges.getState, tracking.release)
+		result.releaseResult = if released then state else nil
+	end
+	return result
+end
+
 function BridgePluginRuntime.start(context)
 	local RunService = game:GetService("RunService")
 	-- Published places can still be streaming when plugins start. Local files
@@ -1060,12 +1080,16 @@ function BridgePluginRuntime.start(context)
 		nativeContentGenerationByService.Workspace += 1
 		nativeLastChangeByService.Workspace = "SmoothGrid"
 	end
-	local scopedTerrainProof: string? = nil
+	-- The Terrain of a push that ends, whose proof is taken and then kept.
+	local endingTerrain: { digest: string? }? = nil
 	Config.captureTerrainProof = function(): string
-		if scopedTerrainProof ~= nil then
-			return scopedTerrainProof
+		local ending = endingTerrain
+		if ending == nil then
+			return Config.terrainProof.capture()
 		end
-		return Config.terrainProof.capture()
+		local digest = ending.digest or Config.terrainProof.capture()
+		ending.digest = digest
+		return digest
 	end
 	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
 		local editor = game:GetService("ScriptEditorService")
@@ -4617,14 +4641,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExport = editorSync.readBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExportBatch = editorSync.readBinaryExportBatch
-	Config.bridgeMethodHandlers.finishEditorBinaryExport = function(p)
-		local result = editorSync.finishBinaryExport(p)
-		if p.recordSyncCompletion == true then
-			Config.recordSyncCompletion()
-			result.syncCompletionRecorded = true
-		end
-		return result
-	end
+	Config.bridgeMethodHandlers.finishEditorBinaryExport = editorSync.finishBinaryExport
 	Config.bridgeMethodHandlers.beginEditorBinaryImport = editorSync.beginBinaryImport
 	Config.bridgeMethodHandlers.appendEditorBinaryImport = editorSync.appendBinaryImport
 	Config.bridgeMethodHandlers.cancelEditorBinaryImport = editorSync.cancelBinaryImport
@@ -4658,11 +4675,52 @@ function BridgePluginRuntime.start(context)
 		end
 		return result
 	end
-	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
-		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
-			return editorSync.commitTransaction(p)
+	-- Commits a push whose values Studio holds and gives its tracking lease
+	-- back: each request takes a frame of Studio.
+	local function commitPush(p: any, terrain: string?): any
+		local checked, released = nil, nil
+		if type(p.check) == "table" then
+			-- The push stays open where Studio holds other values than it wrote.
+			checked = editorSync.applyChanges(p.check)
+			if checked.ok ~= true or checked.errors > 0 or #checked.verifyMismatches > 0 then
+				return { ok = true, transactionId = p.transactionId, state = "open", checked = checked }
+			end
 		end
-		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
+		local ok, committed = nil, nil
+		local tracked = transactionExpectations[tostring(p.transactionId or "")] ~= nil
+		if tracked then
+			endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
+			ok, committed = pcall(editorSync.commitTransaction, p)
+		else
+			ok, committed = pcall(BridgePluginRuntime.withSuppression, Config.studioChanges, editorSync.commitTransaction, p)
+		end
+		if
+			ok
+			and tracked
+			and type(p.releaseTracking) == "table"
+			and type(committed) == "table"
+			and committed.state == "committed"
+		then
+			local release = table.clone(p.releaseTracking)
+			release.retainPushProof = committed.verifiedPushProof
+			local okRelease, state = pcall(Config.studioChanges.getState, release)
+			if okRelease and type(state) == "table" and state.ok == true then
+				released = state
+			end
+		end
+		endingTerrain = nil
+		if not ok then
+			error(committed, 0)
+		end
+		if checked ~= nil or released ~= nil then
+			committed = table.clone(committed)
+			committed.checked, committed.releaseResult = checked, released
+		end
+		return committed
+	end
+
+	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
+		return commitPush(p)
 	end
 	Config.bridgeMethodHandlers.rollbackEditorTransaction = function(p)
 		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
@@ -4678,38 +4736,47 @@ function BridgePluginRuntime.start(context)
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.finishBinaryImport, p)
 	end
 
-	-- Commits the push whose last request left nothing for Renium to do first,
-	-- and gives its tracking lease back: each request takes a frame of Studio.
+	-- What Renium still writes itself, or takes into the files, before the commit.
+	local LEFT_TO_RENIUM = { "followers", "nativeRootWrites", "nativeGeometryWrites", "protectedWrites" }
+
+	function Config.failed(result: any): boolean
+		return type(result) == "table" and (result.ok == false or (tonumber(result.errors) or 0) > 0)
+	end
+
+	-- Whether Renium has something to do about a change before its push is kept.
+	function Config.leavesWork(result: any): boolean
+		if type(result) ~= "table" or Config.failed(result) or result.fallbackFullCapture == true then
+			return true
+		end
+		for _, name in LEFT_TO_RENIUM do
+			local left = result[name]
+			if left ~= nil and (type(left) ~= "table" or next(left) ~= nil) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Commits the push whose last request left nothing for Renium to do first.
 	function Config.endPush(p: any, result: any, terrain: string?)
 		if
-			p.commit ~= true
-			or type(result) ~= "table"
-			or result.ok ~= true
-			or result.fallbackFullCapture == true
-			-- The files take in what moved along before the commit.
-			or result.followers ~= nil
-			or (tonumber(result.errors) or 0) > 0
-			or (type(result.protectedWrites) == "table" and #result.protectedWrites > 0)
+			type(p.commit) ~= "table"
+			or Config.leavesWork(result)
 			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
 		then
 			return
 		end
-		scopedTerrainProof = terrain
-		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
-			transactionId = p.transactionId,
-		})
-		if okCommit and type(commitRes) == "table" then
-			result.commitResult = commitRes
-			if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
-				local releaseParams = table.clone(p.releaseTracking)
-				releaseParams.retainPushProof = commitRes.verifiedPushProof
-				local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
-				if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
-					result.releaseResult = releaseRes
-				end
-			end
+		if terrain == nil then
+			-- What the changes made others in Studio do comes first.
+			task.defer(coroutine.running())
+			coroutine.yield()
 		end
-		scopedTerrainProof = nil
+		local ending = table.clone(p.commit)
+		ending.transactionId = p.transactionId
+		local ok, committed = pcall(commitPush, ending, terrain)
+		if ok and type(committed) == "table" and committed.state ~= "open" then
+			result.commitResult = committed
+		end
 	end
 
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
@@ -4932,8 +4999,8 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
-		if p.expected then
-			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
+		if p.tracking then
+			return BridgePluginRuntime.runEdit(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
 		local moved = if Config.startedInPlayMode then nil
 			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
@@ -5113,8 +5180,19 @@ function BridgePluginRuntime.start(context)
 		end
 		local aheadBefore = if pace then BridgePace.aheadMs() else 0
 		local answer = if pace then pace.during(run) else run()
+		local first = if method == "beginEditorTransaction" then params.first else nil
+		if first ~= nil and answer.ok == true and answer.packageMutation ~= true then
+			-- The push stays open where this fails, so that Renium takes it back.
+			local ok, result =
+				pcall(Config.handleMethod, first.method, first.params, sessionGeneration, leaseId)
+			answer = table.clone(answer)
+			answer.first = if ok then { answer = result } else { error = tostring(result) }
+		end
 		local following = params.next
-		if following ~= nil then
+		if following ~= nil and not Config.failed(answer) then
+			if following.params.commit ~= nil and Config.leavesWork(answer) then
+				following.params.commit = nil
+			end
 			answer = table.clone(answer)
 			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
 			answer.next.skippedMs = nil

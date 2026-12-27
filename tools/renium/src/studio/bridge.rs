@@ -1,4 +1,4 @@
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -285,14 +285,71 @@ fn reports_native_end(method: &str, params: &Value) -> bool {
     }
 }
 
+/// `steps` as one request, which has the plugin run them one after the other.
+pub(crate) fn in_one(steps: &[(&str, Value)]) -> Value {
+    let mut together = Value::Null;
+    for (method, params) in steps.iter().rev() {
+        let mut params = params.clone();
+        if !together.is_null() {
+            params["next"] = together;
+        }
+        together = json!({ "method": method, "params": params });
+    }
+    together
+}
+
+/// Whether there are `steps`, and one request takes them beside `more` bytes.
+pub(crate) fn fit_in_one(steps: &[(&str, Value)], more: usize) -> Result<bool> {
+    let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
+    let size = sizes.sum::<serde_json::Result<usize>>()?;
+    Ok(!steps.is_empty() && size + more + 65536 <= MAX_BRIDGE_REQUEST_BYTES)
+}
+
+/// What only asks Studio something, with which another step may go.
+const QUESTIONS: [&str; 5] = [
+    "getEditorNamesakes",
+    "getLiveSourceBatch",
+    "getEditorMutationPackages",
+    "getEditorServiceChangeGenerations",
+    "getStudioChangeState",
+];
+
+/// A step for the Edit window with what takes its answer, whose error ends
+/// the request that waits for it.
+struct Beside {
+    method: &'static str,
+    params: Value,
+    told: Box<dyn FnOnce(Result<Value>) -> Result<()>>,
+}
+
+thread_local! {
+    static BESIDE: RefCell<Option<Beside>> = const { RefCell::new(None) };
+}
+
+/// A step that this thread's next request to the Edit window takes along, as
+/// long as this lives.
+pub(crate) struct WaitingStep(std::marker::PhantomData<*const ()>);
+
+impl Drop for WaitingStep {
+    fn drop(&mut self) {
+        BESIDE.take();
+    }
+}
+
 /// Whether Studio keeps the changes of a push after this. The rest of the
 /// push then notes it for the next sync, also when nobody waits any more.
 fn commits_a_push(method: &str, params: &Value) -> bool {
-    match method {
+    let step = |step: &Value| {
+        let method = step["method"].as_str();
+        method.is_some_and(|method| commits_a_push(method, &step["params"]))
+    };
+    let commits = match method {
         "commitEditorTransaction" => params["prepareOnly"] != true,
-        "applyEditorBulkProperties" => params["commit"] == true,
+        "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"].is_object(),
+        "beginEditorTransaction" => step(&params["first"]),
         _ => false,
-    }
+    };
+    commits || step(&params["next"])
 }
 
 fn bridge_request_allowed_after_cancel(method: &str, params: &Value) -> bool {
@@ -872,7 +929,6 @@ impl NativeConnectionPreparation {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
-        #[cfg(not(target_os = "macos"))]
         if crate::studio::headless::of(pid).is_none() {
             thread::spawn(move || {
                 if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
@@ -3962,40 +4018,102 @@ impl BridgeServer {
     /// request, for each is a frame of Studio, where they fit in one and the
     /// plugin takes them so.
     pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+        self.finish_in_turn(steps, None, None)
+    }
+
+    /// The same for `steps` that Studio may have run already: then `first` is
+    /// its answer to `in_one`. None follows one that failed.
+    pub(crate) fn finish_in_turn(
+        &self,
+        steps: Vec<(&str, Value)>,
+        first: Option<Value>,
+        runtime_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let timeout = (steps
             .iter()
             .map(|(method, _)| bridge_response_timeout(method)))
         .max();
-        let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
-        let size = sizes.sum::<serde_json::Result<usize>>()?;
         let mut together = Value::Null;
-        if size + 65536 <= MAX_BRIDGE_REQUEST_BYTES {
-            for (method, params) in steps.iter().skip(1).rev() {
-                let mut params = params.clone();
-                if !together.is_null() {
-                    params["next"] = together;
-                }
-                together = json!({ "method": method, "params": params });
-            }
+        if first.is_none() && fit_in_one(&steps, 0)? {
+            together = in_one(&steps[1..]);
         }
+        let mut taken = first;
         let mut answers = Vec::<Value>::with_capacity(steps.len());
         for (method, mut params) in steps {
-            let taken = answers
-                .last_mut()
-                .and_then(|answer| answer.as_object_mut()?.remove("next"));
-            let answer = match taken {
+            let mut answer = match taken {
                 Some(answer) => answer,
                 None => {
                     if !together.is_null() {
                         params["next"] = std::mem::take(&mut together);
                     }
                     let target = default_method_target(method);
-                    self.call_for_selector_with_timeout(method, params, target, None, timeout)?
+                    self.call_for_selector_runtime_with_timeout(
+                        method, params, target, None, runtime_id, timeout,
+                    )?
                 }
             };
+            taken = (answer.as_object_mut()).and_then(|answer| answer.remove("next"));
+            let failed = answer["ok"] == false || answer["errors"].as_f64() > Some(0.0);
             answers.push(answer);
+            if failed {
+                break;
+            }
         }
         Ok(answers)
+    }
+
+    /// Has a step go with the next question of this thread to the Edit window,
+    /// for each request is a frame of Studio, or before anything else the
+    /// thread asks of it. `told` takes its answer and says whether what waits
+    /// for it goes on.
+    pub(crate) fn ask_beside(
+        method: &'static str,
+        params: Value,
+        told: impl FnOnce(Result<Value>) -> Result<()> + 'static,
+    ) -> WaitingStep {
+        let told = Box::new(told);
+        BESIDE.set(Some(Beside {
+            method,
+            params,
+            told,
+        }));
+        WaitingStep(std::marker::PhantomData)
+    }
+
+    /// Has the step that waits for this thread's next request go now.
+    pub(crate) fn send_waiting(&self) -> Result<()> {
+        let Some(first) = BESIDE.take() else {
+            return Ok(());
+        };
+        let edit = BridgeTarget::Edit;
+        (first.told)(self.call_for_selector(first.method, first.params, edit, None))
+    }
+
+    fn call_after(
+        &self,
+        first: Beside,
+        (method, params): (&str, Value),
+        (player, runtime_id): (Option<&str>, Option<&str>),
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let call = |method: &str, params: Value, timeout: Option<Duration>| {
+            let edit = BridgeTarget::Edit;
+            self.call_for_selector_runtime_with_timeout(
+                method, params, edit, player, runtime_id, timeout,
+            )
+        };
+        let steps = [(first.method, first.params), (method, params)];
+        let together = QUESTIONS.contains(&method) && fit_in_one(&steps, 0)?;
+        let [(first_method, mut asked), (method, params)] = steps;
+        let mut limit = bridge_response_timeout(first_method);
+        if together {
+            asked["next"] = json!({ "method": method, "params": params });
+            limit = limit.max(timeout.unwrap_or_else(|| bridge_response_timeout(method)));
+        }
+        let mut answer = call(first_method, asked, Some(limit));
+        let next = (answer.as_mut().ok()).and_then(|answer| answer.as_object_mut()?.remove("next"));
+        (first.told)(answer)?;
+        next.map_or_else(|| call(method, params, timeout), Ok)
     }
 
     /// Tells the Edit window that works under `lease` to cancel it: the
@@ -4094,6 +4212,12 @@ impl BridgeServer {
         runtime_id: Option<&str>,
         response_timeout: Option<Duration>,
     ) -> Result<Value> {
+        if target == BridgeTarget::Edit
+            && let Some(first) = BESIDE.take()
+        {
+            let window = (player, runtime_id);
+            return self.call_after(first, (method, params), window, response_timeout);
+        }
         let response_timeout = response_timeout.unwrap_or_else(|| bridge_response_timeout(method));
         let lease = self.active_request_lease();
         let allowed_after_cancel = bridge_request_allowed_after_cancel(method, &params);

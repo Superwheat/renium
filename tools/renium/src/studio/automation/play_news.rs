@@ -285,7 +285,7 @@ fn untold(
             let mut agents = runtime.agents.iter();
             item.kind == Kind::Error && agents.any(|agent| item.told(agent) == 0)
         };
-        runs(&runtime.id) || runtime.items.iter().any(unheard)
+        runtime.window != window || runs(&runtime.id) || runtime.items.iter().any(unheard)
     });
     drop(heard);
     if !fresh.is_empty() {

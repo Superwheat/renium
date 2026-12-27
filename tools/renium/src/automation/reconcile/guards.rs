@@ -232,7 +232,7 @@ pub(crate) fn release_tracking_lease(
 }
 
 /// What Studio answers to `request` about its changes since a proof or a
-/// lease. Where its Terrain is large, the native observer is attached to the
+/// lease. Where its Terrain has voxels, the native observer is attached to the
 /// relay the answer offers: with it Studio does not hash an unchanged Terrain
 /// again for every proof.
 pub(crate) fn studio_change_state(
@@ -253,20 +253,42 @@ pub(crate) fn studio_change_state(
     Ok(state)
 }
 
+/// The same after `steps`, with what Studio answers to these: in one request
+/// where they fit in one.
+pub(crate) fn studio_change_state_after(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    mut steps: Vec<(&'static str, Value)>,
+    mut request: Value,
+) -> Result<(Vec<Value>, Value)> {
+    request["attachTerrainRelay"] = json!(true);
+    steps.push(("getStudioChangeState", request));
+    let count = steps.len();
+    let mut answers = bridge.finish_in_turn(steps, None, Some(runtime_id))?;
+    anyhow::ensure!(answers.len() == count, "Studio left a request unanswered");
+    let state = answers.pop().unwrap_or_default();
+    ensure_plugin_api_ok(&state)?;
+    observe_offered_terrain(bridge, runtime_id, &state);
+    Ok((answers, state))
+}
+
 /// Attaches the native observer to the relay that Studio's answer `state`
-/// offers, if it does.
+/// offers, if it does, once the command is answered.
 pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
     let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) else {
         return;
     };
-    let started = Instant::now();
-    if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
-        log_global(
-            5,
-            format_args!("[renium] Terrain observation unavailable: {error:#}"),
-        );
-    }
-    log_reconcile_timing("terrain observation", started);
+    let runtime_id = runtime_id.to_string();
+    crate::daemon::after_answer(bridge, move |bridge| {
+        let started = Instant::now();
+        if let Err(error) = observe_terrain(bridge, &runtime_id, &path, false) {
+            log_global(
+                5,
+                format_args!("[renium] Terrain observation unavailable: {error:#}"),
+            );
+        }
+        log_reconcile_timing("terrain observation", started);
+    });
 }
 
 /// Has the native observer tell the relay at `path` of every change of
@@ -302,13 +324,12 @@ pub(crate) fn apply_release_tracking_result(
         .filter(|value| !value.is_null())
         .cloned();
     release.retained_proof_local = result["retainedPushProofLocal"] == true;
-    if release.proof.is_some() && release.retained_proof.is_none() {
+    if release.retained_proof.is_none()
+        && let Some(reason) = result["pushProofMismatch"].as_str()
+    {
         log_global(
             5,
-            format_args!(
-                "[renium] tracking lease: its proof is not kept: {}",
-                result["pushProofMismatch"]
-            ),
+            format_args!("[renium] tracking lease: its proof is not kept: {reason}"),
         );
     }
     release.proof_continues = result["pushProofContinues"] == true;

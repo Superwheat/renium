@@ -3584,6 +3584,88 @@ pub(crate) fn push_targeted(
     }
 }
 
+/// The files a push of chosen paths or instances sends, and the last sync of
+/// the project.
+struct ChosenPush<'a> {
+    root: &'a Path,
+    paths: &'a [PathBuf],
+    sent: &'a BTreeMap<PathBuf, PublishEntryState>,
+    /// The stores of which it sends a part.
+    partly_sent: &'a [PathBuf],
+    synced: &'a SyncedFiles,
+    services: &'a [String],
+}
+
+impl ChosenPush<'_> {
+    /// Sends it, and gives beside its summary what both sides hold after it.
+    /// Where the baseline was not `leased` yet its lease goes with the first
+    /// question, on the assumption that Studio changed nothing itself: a push
+    /// that this does not hold for ends before it changes anything.
+    fn send<'a>(
+        &self,
+        context: &BoundContext,
+        bridge: &'a BridgeServer,
+        mut args: PushEditorChangesArgs,
+        leased: &mut Option<LeasedBaseline<'a>>,
+    ) -> Result<(Map<String, Value>, Option<common_state::Settled>)> {
+        let Self {
+            root,
+            partly_sent,
+            synced,
+            ..
+        } = *self;
+        let (tell, told) = std::sync::mpsc::channel();
+        args.told = Some(tell);
+        let push = SentPush::of((self.paths, self.sent), partly_sent, told);
+        let edit = args.sent_edit.clone();
+        let is_patch = instances_in(&args.edited_values) >= EDITED_IN_ONE_PATCH;
+        let is_unchanged = leased.as_ref().is_some_and(LeasedBaseline::is_unchanged);
+        let sends_parts =
+            edit.is_none() && args.edited_values.is_empty() && !partly_sent.is_empty();
+        let (mut is_known, mut found) = (false, crate::editor::types::FoundValues::default());
+        if let Some(leased) = leased
+            && (sends_parts || is_unchanged && is_patch)
+        {
+            leased.wait_for_files();
+            if sends_parts {
+                found.own_places = leased.own_places(root, synced, partly_sent);
+                is_known = is_unchanged && leased.hold_last_sync(synced, partly_sent);
+            }
+        }
+        let stores = synced.hashes.keys();
+        for path in stores.filter(|path| crate::snapshot::export::is_store_path(path)) {
+            let target = crate::project::storage::store_target(path).unwrap_or_default();
+            let service = (target.first()).filter(|service| self.services.contains(service));
+            if let Some(service) = service {
+                let parents = leased.as_ref().and_then(|leased| leased.reordered(path));
+                let held = found.reordered.entry(service.clone());
+                let held = held.or_insert_with(|| Some(Vec::new()));
+                *held = (held.take().zip(parents)).map(|(held, parents)| [held, parents].concat());
+            }
+        }
+        let unplaced = match &edit {
+            Some(edit) => edit
+                .names_untold(root, synced, |path| leased.as_ref()?.reordered(path))?
+                .then(NamesakesNotPlaced::default),
+            None if args.replace_studio || found.own_places.is_some() => None,
+            None => chose_unplaced(root, &args, (partly_sent, synced), is_known)?,
+        };
+        if let Some(unplaced) = unplaced {
+            return Err(unplaced.into());
+        }
+        if let Some(held) = &args.found {
+            *held.lock_recover() = found;
+        }
+        args.inline_release_tracking = match leased {
+            Some(leased) => leased.release_request(context, bridge)?,
+            None => None,
+        };
+        let unchanged = leased.as_ref().filter(|_| is_unchanged);
+        let send = || push_chosen(context, bridge, args, unchanged);
+        settled_while(context, synced, (edit.as_ref(), Some(push)), send)
+    }
+}
+
 /// One push of chosen paths or instances. With a held baseline it runs under
 /// a lease that continues the baseline's observation, and keeps a baseline of
 /// the files where it can say Studio holds them after the push.
@@ -3633,53 +3715,41 @@ fn push_named(
     let found = Arc::default();
     args.found = Some(Arc::clone(&found));
     let replaces = args.replace_studio;
-    let (tell, told) = std::sync::mpsc::channel();
-    args.told = Some(tell);
-    let push = SentPush::of((&paths, &sent), &partly_sent, told);
     let taking = crate::app::profile::span("held state taken");
-    let mut leased = LeasedBaseline::take(context, bridge, &args)?;
-    drop(taking);
-    let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
-    let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
-    let mut is_known = false;
-    if let Some(leased) = &mut leased
-        && (sends_parts || is_unchanged && instances_in(&edited) >= EDITED_IN_ONE_PATCH)
+    // Many values are sent as what differs from what Studio holds.
+    let is_patch = instances_in(&edited) >= EDITED_IN_ONE_PATCH;
+    let mut leased = LeasedBaseline::unasked(context, bridge, &args)?;
+    if is_patch
+        && leased
+            .as_mut()
+            .is_some_and(|leased| !leased.ask(context, bridge))
     {
-        leased.wait_for_files();
-        if sends_parts {
-            found.lock_recover().own_places = leased.own_places(root, &synced, &partly_sent);
-            is_known = is_unchanged && leased.hold_last_sync(&synced, &partly_sent);
-        }
+        leased = None;
     }
-    let stores = synced.hashes.keys();
-    for path in stores.filter(|path| crate::snapshot::export::is_store_path(path)) {
-        let target = crate::project::storage::store_target(path).unwrap_or_default();
-        if let Some(service) = target.first().filter(|service| services.contains(service)) {
-            let parents = leased.as_ref().and_then(|leased| leased.reordered(path));
-            let mut found = found.lock_recover();
-            let held = found.reordered.entry(service.clone());
-            let held = held.or_insert_with(|| Some(Vec::new()));
-            *held = (held.take().zip(parents)).map(|(held, parents)| [held, parents].concat());
-        }
-    }
-    let unplaced = match &edit {
-        Some(edit) => edit
-            .names_untold(root, &synced, |path| leased.as_ref()?.reordered(path))?
-            .then(NamesakesNotPlaced::default),
-        None if args.replace_studio || found.lock_recover().own_places.is_some() => None,
-        None => chose_unplaced(root, &args, (&partly_sent, &synced), is_known)?,
+    drop(taking);
+    let chosen = ChosenPush {
+        root,
+        paths: &paths,
+        sent: &sent,
+        partly_sent: &partly_sent,
+        synced: &synced,
+        services: &services,
     };
-    if let Some(unplaced) = unplaced {
-        if let Some(leased) = leased {
-            leased.follow(context, bridge, (None, &Map::new()), None);
-        }
-        return Err(unplaced.into());
-    }
-    let unchanged = leased.as_ref().filter(|_| is_unchanged);
-    args.inline_release_tracking = leased.as_ref().and_then(LeasedBaseline::release_request);
-    let send = || push_chosen(context, bridge, args, unchanged);
     let sending = crate::app::profile::span("push sent");
-    let pushed = settled_while(context, &synced, (edit.as_ref(), Some(push)), send);
+    let mut pushed = chosen.send(context, bridge, args.clone(), &mut leased);
+    let asked = (leased.as_mut()).map(|leased| leased.settle_beside(context, bridge));
+    let has_ended = match asked {
+        None | Some(Ok(true)) => false,
+        Some(Ok(false)) => true,
+        Some(Err(error)) => {
+            baseline_not_kept(&error);
+            leased = None;
+            true
+        }
+    };
+    if has_ended && pushed.is_err() {
+        pushed = chosen.send(context, bridge, args, &mut leased);
+    }
     if let Err(error) = &pushed
         && error.is::<NamesakesNotPlaced>()
         && let Some(leased) = leased.take()
@@ -4266,7 +4336,17 @@ impl TakenFiles {
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
+    /// Until Studio was asked for it, that it changed nothing itself.
     pub(super) lease: Lease<'a>,
+    is_asked: bool,
+    beside: Option<LeaseBeside<'a>>,
+}
+
+/// A lease that goes with the next question of a push.
+struct LeaseBeside<'a> {
+    release: StudioTrackingGuardRelease<'a>,
+    answer: Arc<Mutex<Option<Result<Value>>>>,
+    _step: crate::studio::bridge::WaitingStep,
 }
 
 /// The tracking lease, by which Studio tells what Renium changes meanwhile
@@ -4279,21 +4359,129 @@ impl<'a> LeasedBaseline<'a> {
     /// The one that a whole push of the project `args` reads would use. The
     /// request needs neither it nor the lease: without them it runs as it does
     /// with no baseline held.
+    #[cfg(test)]
     pub(crate) fn take(
         context: &BoundContext,
         bridge: &'a BridgeServer,
         args: &PushEditorChangesArgs,
     ) -> Result<Option<Self>> {
-        let input = plain_push_input(args)?;
-        let Some(followed) = take_followed_baseline(context, bridge, &input) else {
-            return Ok(None);
-        };
+        let leased = Self::unasked(context, bridge, args)?;
+        Ok(leased.and_then(|mut leased| leased.ask(context, bridge).then_some(leased)))
+    }
+
+    /// Asks Studio for the lease alone. False where it cannot tell: nothing is
+    /// known of the place then.
+    fn ask(&mut self, context: &BoundContext, bridge: &'a BridgeServer) -> bool {
         let _span = crate::app::profile::span("held state: lease");
-        match baseline_lease(context, bridge, &followed.held) {
-            Ok(lease) => return Ok(Some(Self { followed, lease })),
-            Err(error) => baseline_not_kept(&error),
+        let lease = baseline_lease(context, bridge, &self.followed.held);
+        self.is_asked = true;
+        match lease {
+            Ok(lease) => self.lease = lease,
+            Err(error) => {
+                baseline_not_kept(&error);
+                return false;
+            }
         }
-        Ok(None)
+        true
+    }
+
+    /// As far as is known, Studio changed nothing itself.
+    fn is_unchanged(&self) -> bool {
+        !self.is_asked || self.guard().is_some()
+    }
+
+    /// Takes the answer to the lease that `release_request` had go with a
+    /// question. False where that ended the push, since Studio changed
+    /// something itself.
+    fn settle_beside(&mut self, context: &BoundContext, bridge: &BridgeServer) -> Result<bool> {
+        let Some(LeaseBeside {
+            mut release,
+            answer,
+            ..
+        }) = self.beside.take()
+        else {
+            return Ok(true);
+        };
+        let guard_id = release.guard_id.take();
+        // The push had nothing to ask or to send.
+        let Some(state) = answer.lock_recover().take() else {
+            return Ok(true);
+        };
+        let state = state?;
+        observe_offered_terrain(bridge, edit_runtime(context)?, &state);
+        release.guard_id = guard_id;
+        (self.lease, self.is_asked) = (lease_granted(context, &state, release)?, true);
+        Ok(self.guard().is_some())
+    }
+
+    /// The one that a whole push of the project `args` reads would use, for a
+    /// request that has the lease go with what it asks Studio anyway. The
+    /// request needs neither: without them it runs as it does with no baseline
+    /// held.
+    pub(crate) fn unasked(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        args: &PushEditorChangesArgs,
+    ) -> Result<Option<Self>> {
+        let input = plain_push_input(args)?;
+        let followed = take_followed_baseline(context, bridge, &input);
+        Ok(followed.map(|followed| Self {
+            followed,
+            lease: Err(ProofScope::nowhere()),
+            is_asked: false,
+            beside: None,
+        }))
+    }
+
+    /// Has `run` make an edit in Studio, which takes the lease in the same
+    /// request and gives it back once Studio has the edit: each request takes a
+    /// frame of Studio. `run` gets what `executeLuau` needs for that. `None`
+    /// where Studio changed something itself since the baseline: nothing ran.
+    pub(crate) fn run(
+        &mut self,
+        context: &BoundContext,
+        bridge: &'a BridgeServer,
+        run: &dyn Fn(Option<Value>) -> Result<Value>,
+    ) -> Result<Option<Value>> {
+        let runtime_id = edit_runtime(context)?;
+        let was = std::mem::replace(&mut self.lease, Err(ProofScope::nowhere()));
+        let (guard, release, request) = match was {
+            Ok((guard, release)) => (Some(guard), release, Value::Null),
+            Err(_) if !self.is_asked => {
+                pin_edit_runtime(context, bridge)?;
+                let (release, request) = lease_request(bridge, runtime_id, &self.followed.held);
+                (None, release, request)
+            }
+            moved => {
+                self.lease = moved;
+                return Ok(None);
+            }
+        };
+        self.is_asked = true;
+        let end = release.request(json!({"retainPushProof": true, "attachTerrainRelay": true}));
+        let mut answer = run(Some(json!({"lease": request, "release": end})))?;
+        let mut take = |key: &str| answer.as_object_mut()?.remove(key);
+        let (granted, ended) = (take("lease").unwrap_or_default(), take("releaseResult"));
+        let lease = match guard {
+            Some(guard) => Ok((guard, release)),
+            None => lease_granted(context, &granted, release)?,
+        };
+        self.lease = lease;
+        let Ok((guard, release)) = &mut self.lease else {
+            // The plugin of an older Renium runs it without a lease.
+            return Ok(answer["results"].is_array().then_some(answer));
+        };
+        if let Some(ended) = ended {
+            apply_release_tracking_result(guard, release, &ended);
+            observe_offered_terrain(bridge, runtime_id, &ended);
+        }
+        Ok(Some(answer))
+    }
+
+    /// The proof that `run` left of the place with the edit.
+    pub(crate) fn proof_left(&self) -> Option<Value> {
+        let (_, release) = self.lease.as_ref().ok()?;
+        release.retained_proof.clone()
     }
 
     pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
@@ -4436,10 +4624,41 @@ impl<'a> LeasedBaseline<'a> {
         }
     }
 
-    /// What ends the lease with the commit of a push.
-    fn release_request(&self) -> Option<Value> {
-        let (_, release) = self.lease.as_ref().ok()?;
-        Some(release.request(json!({})))
+    /// What ends the lease with the commit of a push. One that Studio was not
+    /// asked for goes with the first question of the push, which ends there if
+    /// it is refused.
+    fn release_request(
+        &mut self,
+        context: &BoundContext,
+        bridge: &'a BridgeServer,
+    ) -> Result<Option<Value>> {
+        if self.is_asked {
+            let lease = self.lease.as_ref().ok();
+            return Ok(lease.map(|(_, release)| release.request(json!({}))));
+        }
+        let runtime_id = edit_runtime(context)?;
+        pin_edit_runtime(context, bridge)?;
+        let (release, mut request) = lease_request(bridge, runtime_id, &self.followed.held);
+        request["attachTerrainRelay"] = json!(true);
+        let end = release.request(json!({}));
+        let answer = Arc::<Mutex<_>>::default();
+        let told = Arc::clone(&answer);
+        let step = BridgeServer::ask_beside("getStudioChangeState", request, move |state| {
+            let state = state.and_then(|state| {
+                ensure_plugin_api_ok(&state)?;
+                Ok(state)
+            });
+            let is_granted = (state.as_ref()).is_ok_and(|state| state["pushProofMatches"] == true);
+            *told.lock_recover() = Some(state);
+            anyhow::ensure!(is_granted, "Studio changed something itself");
+            Ok(())
+        });
+        self.beside = Some(LeaseBeside {
+            release,
+            answer,
+            _step: step,
+        });
+        Ok(Some(end))
     }
 
     /// Ends the lease and holds the baseline as the request left the place:
@@ -4458,6 +4677,7 @@ impl<'a> LeasedBaseline<'a> {
         let Self {
             mut followed,
             lease,
+            ..
         } = self;
         let Some(runtime) = context.runtime_id.as_deref() else {
             return;
@@ -4564,41 +4784,64 @@ pub(super) fn baseline_not_kept(reason: &dyn std::fmt::Display) {
     );
 }
 
-/// A tracking lease that continues the held baseline's observation, which
-/// Studio grants only while the baseline's proof holds and tracking runs.
+fn edit_runtime(context: &BoundContext) -> Result<&str> {
+    (context.runtime_id.as_deref()).context("Studio context has no edit-mode runtime")
+}
+
+/// A tracking lease that continues the held baseline's observation.
 fn baseline_lease<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
     held: &VerifiedFullPush,
 ) -> Result<Lease<'a>> {
-    let runtime_id = context
-        .runtime_id
-        .as_deref()
-        .context("Studio context has no edit-mode runtime")?;
+    let runtime_id = edit_runtime(context)?;
     pin_edit_runtime(context, bridge)?;
+    let (mut release, request) = lease_request(bridge, runtime_id, held);
+    let guard_id = release.guard_id.take();
+    let state = studio_change_state(bridge, runtime_id, request)?;
+    release.guard_id = guard_id;
+    lease_granted(context, &state, release)
+}
+
+/// What asks Studio for a lease that continues the observation of the `held`
+/// baseline, which it grants only while the baseline's proof holds and
+/// tracking runs, with what gives the lease back.
+fn lease_request<'a>(
+    bridge: &'a BridgeServer,
+    runtime_id: &str,
+    held: &VerifiedFullPush,
+) -> (StudioTrackingGuardRelease<'a>, Value) {
     let guard_id = format!(
         "push-{}-{}-{}",
         std::process::id(),
         runtime_id,
         crate::app::timing::current_millis()
     );
-    let state = studio_change_state(
-        bridge,
-        runtime_id,
-        json!({
-            "start": true,
-            "trackingGuardId": guard_id,
-            "includeGenerations": true,
-            "services": sync_services(),
-            "lazyTracking": true,
-            "captureLocalPushProof": true,
-            "verifyPushProof": held.proof,
-            "pulledPushProof": held.pulled_proof(),
-            "requirePushProof": true,
-            "scopePushProof": true,
-        }),
-    )?;
+    let request = json!({
+        "start": true,
+        "trackingGuardId": guard_id,
+        "includeGenerations": true,
+        "services": sync_services(),
+        "lazyTracking": true,
+        "captureLocalPushProof": true,
+        "verifyPushProof": held.proof,
+        "pulledPushProof": held.pulled_proof(),
+        "requirePushProof": true,
+        "scopePushProof": true,
+    });
+    let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id));
+    release.continues = Some(held.proof.clone());
+    (release, request)
+}
+
+/// The lease that Studio's answer `state` grants, which `release` gives back.
+fn lease_granted<'a>(
+    context: &BoundContext,
+    state: &Value,
+    mut release: StudioTrackingGuardRelease<'a>,
+) -> Result<Lease<'a>> {
     if state["pushProofMatches"] != true {
+        release.guard_id = None;
         log_global(
             5,
             format_args!(
@@ -4610,10 +4853,8 @@ fn baseline_lease<'a>(
         );
         return Ok(Err(ProofScope::parse(&state["pushProofScope"])));
     }
-    let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
-    let mut guard = studio_change_guard_from_state(context, &state)?;
-    guard.tracking_guard_id = Some(guard_id);
-    release.continues = Some(held.proof.clone());
+    let mut guard = studio_change_guard_from_state(context, state)?;
+    guard.tracking_guard_id.clone_from(&release.guard_id);
     Ok(Ok((guard, release)))
 }
 
@@ -4895,15 +5136,11 @@ fn publish_native_import_readback(
     ProjectSnapshot,
     crate::snapshot::export::PublishedProjectChanges,
 )> {
-    let (published, _) = crate::snapshot::export::finish_export_publication(
-        Some(stage),
-        root,
-        false,
-        None,
-        || Ok(()),
-        || Ok(()),
-    )
-    .context("the import's state was not written")?;
+    let published =
+        crate::snapshot::export::finish_export_publication(Some(stage), root, false, None, || {
+            Ok(())
+        })
+        .context("the import's state was not written")?;
     let current = capture_snapshot(root, paths)?;
     history::ensure_published_state(&published, &current)?;
     let written = ScopeSet::new(&published.changed_roots);
