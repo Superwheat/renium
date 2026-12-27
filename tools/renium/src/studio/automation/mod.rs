@@ -1914,12 +1914,20 @@ fn check_play_start(
         }
     }
     read_consoles(&args, has_client, &mut result);
-    if has_client
-        && !args.stop
-        && !args.no_ready
-        && (unmet.is_some() || !args.stop_after)
-        && let Some(ended) = describe_players(&mut result, &args)
-    {
+    let describes =
+        has_client && !args.stop && !args.no_ready && (unmet.is_some() || !args.stop_after);
+    let ends_later = args.rejoin.is_some() || args.stop_after || args.stop_on_failure;
+    let started = result.clone();
+    // Each question takes a frame of the game, so both go out together.
+    let (ended, errors) = thread::scope(|scope| {
+        let errors = (describes && !ends_later && reports_errors(&args, &started))
+            .then(|| scope.spawn(for_request(|| collect_play_console_errors(&args, &started))));
+        let ended = describes.then(|| describe_players(&mut result, &args));
+        let errors = errors.map(|errors| errors.join().expect("a question does not panic"));
+        (ended.flatten(), errors)
+    });
+    let errors = errors.filter(|_| ended.is_none());
+    if let Some(ended) = ended {
         if result["alreadyRunning"] == true {
             return start_stop_play_command(args);
         }
@@ -1970,7 +1978,7 @@ fn check_play_start(
         );
     }
     let failed = result["ok"] == false;
-    print_play_result(result, &args)?;
+    print_play_result(result, &args, errors)?;
     if failed {
         return Err(ReportedFailure.into());
     }
@@ -2159,7 +2167,15 @@ fn capture_play_shot(
 /// They also tell which scripts wait for a child that can never come, or in a
 /// start that failed for any that is missing.
 fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
-    let mut errors = collect_play_console_errors(args, result);
+    let errors = collect_play_console_errors(args, result);
+    errors_to_report(args, result, errors)
+}
+
+fn errors_to_report(
+    args: &StartStopPlayArgs,
+    result: &mut Value,
+    mut errors: Value,
+) -> Option<Value> {
     let take = |side: &mut Value| {
         let earlier = side.as_object_mut()?.remove("earlierErrors")?;
         earlier.as_u64()
@@ -2466,14 +2482,24 @@ fn await_console_text(
     })
 }
 
-/// Prints a Play result. Text mode keeps the decision fields on one JSON line
-/// and prints the consoles the result carries as text after it.
-fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> {
-    if !args.stop
+fn reports_errors(args: &StartStopPlayArgs, result: &Value) -> bool {
+    !args.stop
         && result["stopped"] != true
         && result.get("console").is_none()
         && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
-        && let Some(errors) = play_errors_to_report(args, &mut result)
+}
+
+/// Prints a Play result with its console `errors`, which it asks for unless they
+/// are known. Text mode keeps the decision fields on one JSON line and prints
+/// the consoles the result carries as text after it.
+fn print_play_result(
+    mut result: Value,
+    args: &StartStopPlayArgs,
+    errors: Option<Value>,
+) -> Result<()> {
+    if reports_errors(args, &result)
+        && let errors = errors.unwrap_or_else(|| collect_play_console_errors(args, &result))
+        && let Some(errors) = errors_to_report(args, &mut result, errors)
     {
         result["consoleErrors"] = errors;
     }
@@ -3926,19 +3952,21 @@ const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// for: he has no character, does not stand, still gets stats, tools,
 /// attributes or UI, or for `cover_seconds` sees nothing but a loading screen.
 /// `spawns` says whether the game gives him a character, once that is known.
+/// From then on he answers as soon as he can be used.
 fn unusable_player(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
     spawns: Option<bool>,
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
+    let within = spawns.map(|_| PLAY_POLL.as_secs_f64() * 10.0);
     studio_play_clients(bridge, edit_runtime_id)
         .iter()
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .find_map(|client| {
             let answer = bridge.call_for_runtime_with_timeout(
                 "playerState",
-                json!({ "spawns": spawns, "cover": cover_seconds > 0 }),
+                json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
                 BridgeTarget::Client,
                 client["runtimeId"].as_str()?,
                 Some(PLAYERS_USABLE_TIMEOUT),

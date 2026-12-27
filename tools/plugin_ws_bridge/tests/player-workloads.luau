@@ -185,6 +185,21 @@ do
 		end,
 	})
 	assert(after - landed < 2 / 60, `a small place waits for nothing but the landing, took {after - landed} s more`)
+	for within, waited in { [5] = 0.3, [0.1] = 0.1 } do
+		local asked = client()
+		asked.spawn(0)
+		local told
+		local answer = coroutine.wrap(function()
+			told = asked.watcher.playerState({ within = within })
+		end)
+		answer()
+		while not told do
+			clock += 1 / 60
+			heartbeat.fire(1 / 60)
+			answer()
+		end
+		assert(clock >= waited and clock < waited + 2 / 60 and (told.waiting == nil) == (within == 5), `answered after {clock} s`)
+	end
 end
 
 do
