@@ -1048,6 +1048,65 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn what_a_new_model_holds_is_looked_up_only_where_studio_has_the_model() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("new-model-looked-up");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        let store = root.join("instances/Workspace.renium");
+        settings_document(vec![
+            settings_instance("root", "Workspace", "Workspace", None),
+            settings_instance("lamp", "Lamp", "Model", Some(0)),
+            settings_instance("left", "Bulb", "Folder", Some(1)),
+            settings_instance("right", "Bulb", "Folder", Some(1)),
+        ])
+        .write_file(&store)
+        .unwrap();
+        let found = |missing: &[usize], unsure: &[usize]| {
+            let found = json!({ "packages": [], "missing": missing, "unsure": unsure });
+            json!({ "ok": true, "result": found })
+        };
+        let refusal = json!({"ok": false, "error": "enough"});
+        for has_model in [false, true] {
+            let look_up = "getEditorMutationPackages";
+            let answers = match has_model {
+                true => vec![
+                    (look_up, found(&[], &[])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                    (look_up, found(&[], &[1, 2, 3])),
+                ],
+                false => vec![
+                    (look_up, found(&[1], &[])),
+                    ("getEditorServiceChangeGenerations", refusal.clone()),
+                ],
+            };
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![store.clone()];
+            args.target_settings_ids = ["lamp", "left", "right"].map(String::from).to_vec();
+            args.exact_target_ids = true;
+            args.yes = true;
+            args.found = Some(found_reordered("Workspace", None));
+            let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+            assert_eq!(error.is::<NamesakesNotPlaced>(), has_model, "{error:#}");
+            let asked = peer.join().unwrap();
+            let bulbs = asked.iter().map(|asked| {
+                let targets = asked["targets"].as_array().into_iter().flatten();
+                let bulbs = targets.filter(|target| target["parentSettingsId"] == "lamp");
+                bulbs.count()
+            });
+            let expected = if has_model { vec![0, 2, 2] } else { vec![0, 0] };
+            assert_eq!(bulbs.collect::<Vec<_>>(), expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unconfirmed_rollback_never_restores_package_state() {
         for state in [
             "notFound",
@@ -1424,7 +1483,13 @@ fn look_up_edited_instances(
                 Ok(target)
             })
             .collect::<Result<Vec<_>>>()?;
-        let (missing, unsure) = tell_apart(rows, targets, &change.service, args, bridge)?;
+        let (missing, unsure) = tell_apart(
+            &rows.iter().collect::<Vec<_>>(),
+            targets,
+            &change.service,
+            args,
+            bridge,
+        )?;
         let unsure_anchors = (unsure.iter())
             .map(|at| &rows[*at])
             .filter(|row| row.anchor_only)
@@ -1535,21 +1600,20 @@ fn look_up_reordered(
         if parents.as_ref().is_some_and(Vec::is_empty) {
             continue;
         }
-        let find = |rows: &[EditorInstanceDescriptor]| -> Result<()> {
-            let is_apart = |row: &EditorInstanceDescriptor| {
-                row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
-            };
-            if !rows.iter().any(is_apart) {
-                return Ok(());
-            }
+        let is_apart = |row: &EditorInstanceDescriptor| {
+            row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
+        };
+        // Whether Studio has one of `rows` that is no anchor.
+        let find = |rows: &[&EditorInstanceDescriptor]| -> Result<bool> {
             let targets = rows.iter().map(|row| look_up_target(row, service));
             let targets = targets.collect::<Result<Vec<_>>>()?;
-            let (_, unsure) = tell_apart(rows, targets, service, args, bridge)?;
+            let (missing, unsure) = tell_apart(rows, targets, service, args, bridge)?;
             anyhow::ensure!(
                 unsure.iter().all(|at| rows[*at].anchor_only),
                 NamesakesNotPlaced::default()
             );
-            Ok(())
+            let mut rows = rows.iter().enumerate();
+            Ok(rows.any(|(at, row)| !row.anchor_only && !missing.contains(&at)))
         };
         let (made, by_place) = (changes.instance_changes.iter())
             .filter(|change| change.service == *service)
@@ -1567,10 +1631,23 @@ fn look_up_reordered(
             for row in &mut rows {
                 (changes.places).stand(&row.path_segments, &mut row.path_ordinals);
             }
-            find(&rows)?;
+            if rows.iter().any(is_apart) {
+                find(&rows.iter().collect::<Vec<_>>())?;
+            }
         }
-        for change in made.iter().filter(|_| args.edited_values.is_empty()) {
-            find(&change.instances)?;
+        let made = made.iter().filter(|_| args.edited_values.is_empty());
+        for change in made.filter(|change| change.instances.iter().any(is_apart)) {
+            // Studio has nothing below a new instance that it lacks.
+            let new = (change.instances.iter().filter(|row| !row.anchor_only))
+                .map(|row| row.settings_id.as_str())
+                .collect::<HashSet<_>>();
+            let is_below = |row: &&EditorInstanceDescriptor| {
+                (row.parent_settings_id.as_deref()).is_some_and(|parent| new.contains(parent))
+            };
+            let (below, top) = change.instances.iter().partition::<Vec<_>, _>(is_below);
+            if find(&top)? && !below.is_empty() {
+                find(&change.instances.iter().collect::<Vec<_>>())?;
+            }
         }
     }
     Ok(())
@@ -1594,7 +1671,7 @@ fn store_with(bytes: &[u8], ids: &HashSet<&str>) -> Result<SettingsBytecode> {
 /// Studio has not another. Returns the places of the rows that Studio lacks,
 /// and of those that several instances could be or that are new.
 fn tell_apart(
-    rows: &[EditorInstanceDescriptor],
+    rows: &[&EditorInstanceDescriptor],
     mut targets: Vec<Value>,
     service: &str,
     args: &PushEditorChangesArgs,
@@ -1657,7 +1734,7 @@ fn tell_apart(
                     };
                 }
             }
-            if may_stand_elsewhere(&rows[*at], reordered.as_ref()) {
+            if may_stand_elsewhere(rows[*at], reordered.as_ref()) {
                 target["unplaced"] = json!(true);
             }
             target["matchProperties"] = properties.into();
