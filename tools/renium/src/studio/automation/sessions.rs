@@ -57,6 +57,8 @@ struct Session {
     plan: PlayLaunchPlan,
     saves: Saves,
     began: Event,
+    /// The play servers it was seen to run in.
+    servers: Vec<String>,
     ended: Option<End>,
     /// The connection the session was started with.
     net: Option<Preset>,
@@ -104,6 +106,7 @@ pub(super) fn began(
             saves,
             agents: HashMap::from([(began.by.agent.clone(), 0)]),
             began,
+            servers: Vec::new(),
             ended: None,
             net,
             network: BTreeMap::new(),
@@ -112,6 +115,23 @@ pub(super) fn began(
             lost,
         },
     );
+}
+
+/// Notes the play servers of the session that began last.
+pub(super) fn runs_in(edit_runtime_id: &str, servers: Vec<String>) {
+    if let Some(session) = SESSIONS.lock_recover().get_mut(edit_runtime_id) {
+        session.servers = servers;
+    }
+}
+
+/// Whether the agent of this request started the Play that `server` runs. The
+/// user may have started it in Studio since, or another agent.
+pub(super) fn is_own(edit_runtime_id: &str, server: &str) -> bool {
+    let agent = request_caller().unwrap_or_default().agent;
+    let sessions = SESSIONS.lock_recover();
+    sessions.get(edit_runtime_id).is_some_and(|session| {
+        session.began.by.agent == agent && session.servers.iter().any(|own| own == server)
+    })
 }
 
 /// Notes a stop, `restarts` when a start follows it. Who ends a session for
@@ -408,6 +428,10 @@ mod tests {
 
         by("ann", 1, "play -s", begin);
         assert_eq!(hears("bob", 2), nothing);
+        runs_in(window, vec!["server-1".to_string()]);
+        let owns = |agent: &str, server: &str| by(agent, 2, "bs", || is_own(window, server));
+        assert!(owns("ann", "server-1") && !owns("bob", "server-1"));
+        assert!(!owns("ann", "server-of-the-user"));
         let files = ["src/Shop.luau", "src/Pets/init.luau", "src/Map.renium"];
         outdate(window, scripts(files));
         assert_eq!(hears("ann", 3), [old_code]);

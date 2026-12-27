@@ -226,11 +226,11 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         assert_eq!(intact.synced_checkpoint().is_none(), studio_differs);
     }
     // A listed record may be gone when it is read: a sync settles beside this.
-    // It is the later of the two, also where both take one tick of the clock.
-    let written = fs::File::options()
+    // The one of the pair is older, also for a clock that stands for some ms.
+    fs::File::options()
         .write(true)
-        .open(record_path(&context, "pair"))?;
-    written.set_modified(std::time::SystemTime::now() - Duration::from_secs(9))?;
+        .open(record_path(&context, "pair"))?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(1))?;
     #[cfg(unix)]
     for name in ["pair.pull.rmp", "gone.rmp"] {
         let gone = root.join(".renium/reconcile").join(name);

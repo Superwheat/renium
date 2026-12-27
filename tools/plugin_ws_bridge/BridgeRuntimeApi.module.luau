@@ -1750,11 +1750,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return false
 	end
 
-	-- The windows and controls called `name` at any depth of the GUI that have
+	-- The windows and controls called `name` at any depth of `root` that have
 	-- `property`: those the player sees, or all when none shows.
-	local function namedInside(playerGui, name: string, property: string?): { any }
+	local function namedInside(root, name: string, property: string?): { any }
 		local named, shown = {}, {}
-		for _, object in if playerGui:FindFirstChild(name, true) then playerGui:GetDescendants() else {} do
+		for _, object in if root:FindFirstChild(name, true) then root:GetDescendants() else {} do
 			if
 				object.Name == name
 				and (object:IsA("GuiObject") or object:IsA("LayerCollector"))
@@ -1771,8 +1771,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- What `pathText` names, from PlayerGui unless it starts at another root
 	-- (StarterGui holds what the player's copy was made of):
 	-- the instances its segments lead to, and the index of the first segment
-	-- that named nothing under them, past the last when all did. A name alone,
-	-- or with one of its properties, is found at any depth of the GUI.
+	-- that named nothing under them, past the last when all did. The last name,
+	-- or the one before a property, is found at any depth of what stands before
+	-- it, alone at any depth of the GUI.
 	local function locate(pathText: string)
 		local localPlayer = game:GetService("Players").LocalPlayer
 		local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1807,8 +1808,16 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				end
 				table.move(named, 1, #named, #matches + 1, matches)
 			end
-			if #matches == 0 and found.index == 1 and ordinal == nil and #segments <= 2 then
-				matches = namedInside(playerGui, name, segments[2])
+			if #matches == 0 and ordinal == nil and #segments - found.index <= 1 then
+				for _, node in found.nodes do
+					local isProperty = pcall(function()
+						return node[name]
+					end)
+					if found.index == 1 or not isProperty and (node:IsA("GuiObject") or node:IsA("LayerCollector")) then
+						local inside = namedInside(node, name, segments[found.index + 1])
+						table.move(inside, 1, #inside, #matches + 1, matches)
+					end
+				end
 			end
 			if #matches == 0 then
 				break
@@ -6498,6 +6507,11 @@ updateMouse()
 		local action = "status"
 		if shouldStart then
 			action = "start"
+			-- A switch of the device during the test needs Studio's own, which Studio
+			-- tells only before.
+			if not deviceSession and not api.isPlayModeRunning() then
+				api.deviceSimulator({ action = "capture-status" })
+			end
 			local requestedLaunchNonce = tostring(params.launchNonce or "")
 			if
 				requestedLaunchNonce ~= ""

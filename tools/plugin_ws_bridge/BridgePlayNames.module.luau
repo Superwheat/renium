@@ -255,9 +255,13 @@ function steps.stand(who, where)
 
 	local started, seconds = os.clock(), 0
 	local last, stillFor, awaySince = point, 0, nil
+	local goneAfter = nil
 	repeat
 		local frame = RunService.Heartbeat:Wait()
 		seconds = os.clock() - started
+		if target and goneAfter == nil and not target:IsDescendantOf(workspace) then
+			goneAfter = seconds
+		end
 		if humanoid.Health <= 0 then
 			report.died = `after {rounded(seconds)} s`
 			break
@@ -287,13 +291,31 @@ function steps.stand(who, where)
 			then `{target.Name} has CanCollide off and there is no floor under it`
 			else "there is no floor under this place"
 	end
-	if target and not target:IsDescendantOf(workspace) then
-		report.gone = `{target.Name} was removed`
+	if goneAfter then
+		report.gone = `{target.Name} was removed after {rounded(goneAfter)} s`
 	end
 	if root.Anchored then
 		report.anchored = true
 	end
-	return report
+	return report, seconds
+end
+
+-- `stand` for a chunk that may not return what it reports: `tell` gets what
+-- happened to the character or to the thing meanwhile.
+local function standAndTell(tell)
+	return function(who, where)
+		local report, seconds = steps.stand(who, where)
+		local happened = if report.died then { "the character died ", report.died }
+			elseif report.gone then { "", report.gone }
+			elseif report.moved then { "the character was moved ", report.moved }
+			elseif report.falling then { "the character falls: ", report.falling }
+			else nil
+		if happened then
+			local place = if typeof(where) == "Instance" then where.Name else tostring(where)
+			tell(`on {place}: {happened[1]}{happened[2]}; it took {rounded(seconds)} s`, happened[2])
+		end
+		return report
+	end
 end
 
 -- Takes the own character so far away that the client lets go of a thing, and
@@ -1612,7 +1634,8 @@ local function owner(who)
 	if typeof(who) == "Instance" then
 		return string.format("%d", who.UserId), who.Name
 	end
-	local id = tonumber(who)
+	-- A test names its players by their ids, and Player2 may have left it.
+	local id = tonumber(who) or inPlay and tonumber((string.gsub(who, "^Player(%d+)$", "-%1")))
 	if id then
 		local named, name = pcall(Players.GetNameFromUserIdAsync, Players, id)
 		return string.format("%d", id), if named then name else tostring(who)
@@ -1735,12 +1758,13 @@ end
 
 -- Gives the names in `wanted` that have no value yet, and first the ones that
 -- nothing here has, with `why` when that is known and whether that is `lasting`.
+-- What `stand` met joins them while the chunk runs, with what it `returned`.
 -- `load` is the chunk's `require`, `wanted.me` names the player `me` is, and in
 -- Edit `wanted.apart` makes a `load` with globals and modules of its own.
 return function(load, wanted, ...)
 	local values, unnamed, met = table.pack(...), {}, {}
 	local modules, inWorld = nil, nil
-	local servers = nil
+	local servers, stood = nil, nil
 	local function missing(name, why, lasting)
 		table.insert(unnamed, { name = name, why = why, lasting = lasting })
 	end
@@ -1791,7 +1815,8 @@ return function(load, wanted, ...)
 				present[place] = `{player.Name} (p{numbers[player]})`
 			end
 			if values[index] == nil then
-				missing(name, `is nil: this Play has {if #present > 0 then table.concat(present, ", ") else "no player"} now`)
+				local stores = if onServer and script:GetAttribute("Stores") then `; saved("Player{number}") has the saves of one who left` else ""
+				missing(name, `is nil: this Play has {if #present > 0 then table.concat(present, ", ") else "no player"} now{stores}`)
 			end
 			continue
 		elseif ofClient then
@@ -1810,6 +1835,13 @@ return function(load, wanted, ...)
 					local who, change = ...
 					return steps.saved(if type(who) == "string" then who else person(wanted.me, ...), change)
 				end
+				elseif name == "stand" then standAndTell(function(why, returned)
+					if stood == nil then
+						stood = { name = name }
+						table.insert(unnamed, stood)
+					end
+					stood.why, stood.returned = why, returned
+				end)
 				elseif name == "dummy" or name == "crowd" then function(...)
 					return steps[name](mePlayer(wanted.me), ...)
 				end

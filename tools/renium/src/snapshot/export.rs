@@ -830,8 +830,9 @@ impl ExportProjectStage {
 
     /// What Studio changed that no file of the project can say.
     pub(crate) fn unheld(&self) -> Vec<config::Unheld> {
+        use config::UnheldKind::{Changed, Gone};
         let mut told = self.unheld.lock_recover().clone();
-        told.retain(|unheld| unheld.kind != config::UnheldKind::Unsent);
+        told.retain(|unheld| matches!(unheld.kind, Changed | Gone));
         told
     }
 
@@ -844,6 +845,13 @@ impl ExportProjectStage {
         config::unheld_note(&self.unheld.lock_recover())
     }
 
+    /// The files edited since a sync told of what Studio changed there.
+    pub(crate) fn edited(&self) -> BTreeSet<PathBuf> {
+        let unheld = self.unheld.lock_recover();
+        let edited = (unheld.iter()).filter(|it| it.kind == config::UnheldKind::Edited);
+        edited.map(|unheld| unheld.path.clone()).collect()
+    }
+
     /// The files that the project maps only since the last sync.
     pub(crate) fn not_sent_yet(&self) -> Vec<PathBuf> {
         let unheld = self.unheld.lock_recover();
@@ -853,8 +861,9 @@ impl ExportProjectStage {
 
     /// Gives a capture of this stage those of `files` for the files that
     /// cannot say what Studio holds, so that a comparison leaves them alone,
-    /// or takes them out of it, so that it finds them different. What only the
-    /// files can hold is no difference either.
+    /// or takes them out of it, so that it finds them different. One edited
+    /// since that was told stays as the last sync left it. What only the files
+    /// can hold is no difference either.
     pub(crate) fn settle_unheld(
         &self,
         captured: &mut ProjectSnapshot,
@@ -862,7 +871,8 @@ impl ExportProjectStage {
     ) -> Result<()> {
         for unheld in self.unheld.lock_recover().iter() {
             let path = &unheld.path;
-            if path.as_os_str().is_empty() {
+            let edited = files.is_some() && unheld.kind == config::UnheldKind::Edited;
+            if edited || path.as_os_str().is_empty() {
                 continue;
             }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
@@ -7107,6 +7117,52 @@ mod publication_tests {
         }
     }
 
+    /// An edit of the file that makes the script is left aside with what Studio
+    /// changed in it until a sync told of that, and is one to send from then on.
+    /// Once it is sent, what Studio changes there after that is told again.
+    fn edited_once_told(
+        root: &Path,
+        files: &SyncedFiles,
+        capture: &dyn Fn(&SyncedFiles) -> Result<ExportProjectStage>,
+    ) -> Result<()> {
+        use crate::automation::reconcile::{
+            SnapshotEntry, capture_snapshot, sent_aside, told_aside,
+        };
+        let data = PathBuf::from("src/kit/Data.json");
+        let both = |stage: &ExportProjectStage| -> Result<[Option<SnapshotEntry>; 2]> {
+            let own = capture_snapshot(root, stage.publish_paths())?;
+            let mut studio = capture_snapshot(&stage.project_root, stage.publish_paths())?;
+            stage.settle_unheld(&mut studio, Some(&own))?;
+            Ok([&own, &studio].map(|side| side.entries.get(&data).cloned()))
+        };
+        let holds = |text: &str| Some(SnapshotEntry::File(text.into()));
+        assert!(both(&capture(files)?)? == [holds("[1]"), holds("[1]")]);
+        fs::write(root.join(&data), "[2]")?;
+        let untold = capture(files)?;
+        assert!(both(&untold)? == [holds("[2]"), holds("[2]")]);
+        for text in ["[2]", "[3]"] {
+            told_aside(&files.path, root, &untold.unheld())?;
+            fs::write(root.join(&data), text)?;
+            let stage = capture(files)?;
+            let sent = text == "[3]";
+            assert_eq!(stage.unheld().is_empty(), sent, "{text}");
+            assert_eq!(stage.unheld_note().is_none(), sent, "{text}");
+            let studio = if sent { "[1]" } else { text };
+            assert!(both(&stage)? == [holds(text), holds(studio)], "{text}");
+            let edited = stage.edited();
+            assert_eq!(edited.contains(&data), sent, "{text}");
+            sent_aside(&files.path, |path| edited.contains(path))?;
+        }
+        let scopes = [data.clone()];
+        let hashes = collect_publish_hashes(root, &scopes)?;
+        let files = (files.clone()).remember(&scopes, &[], &hashes, SettledFiles::new())?;
+        fs::write(root.join(&data), "[4]")?;
+        let stage = capture(&files)?;
+        assert!(!stage.unheld().is_empty());
+        assert!(both(&stage)? == [holds("[4]"), holds("[4]")]);
+        Ok(())
+    }
+
     /// What a sync went past in the kit, which Studio lacks, is still to be sent
     /// once Studio has it as it was `before`.
     fn edits_wait_for_the_kit(
@@ -7594,10 +7650,14 @@ mod publication_tests {
             assert!(again.changed_roots.is_empty(), "{case} again");
             assert_eq!(again.preserved, published.preserved, "{case} again");
             assert_eq!(again.conflicts, published.conflicts, "{case} again");
-            if removed {
-                let capture = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
-                let files = (&scopes[..], &files);
-                edits_wait_for_the_kit(root, services, files, [&before, &captured], &capture)?;
+            let since = |files: &_| capture(Mutex::new(UnkeptValues::Changed), Some(files));
+            match *case {
+                "a generated script" => edited_once_told(root, &files, &since)?,
+                "the mapped folder removed in Studio" => {
+                    let files = (&scopes[..], &files);
+                    edits_wait_for_the_kit(root, services, files, [&before, &captured], &since)?;
+                }
+                _ => {}
             }
             if *case == "nothing" {
                 // A place mapped once counts as given up where nothing makes it.

@@ -1347,6 +1347,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     package_layout(path)?;
     undo_selection::layout(path)?;
     let _ = panels::layout(path);
+    let _ = panels::mesh_wait(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;
@@ -2607,8 +2608,12 @@ pub(super) fn platform_studio_plugins(
 
 /// The window of the 3D view, for Wine, whose UI Automation names no widget.
 pub(crate) fn find_view(pid: u32) -> Result<Option<i64>> {
-    let title = crate::studio::input::studio_window_title(pid)?;
-    let (_, found, window) = named_in_window(pid, &title, "QEngineWidget", true)?;
+    view_in(pid, &crate::studio::input::studio_window_title(pid)?)
+}
+
+/// The window of the 3D view that the window with this `title` shows.
+pub(crate) fn view_in(pid: u32, title: &str) -> Result<Option<i64>> {
+    let (_, found, window) = named_in_window(pid, title, "QEngineWidget", true)?;
     anyhow::ensure!(found <= 1, "Studio shows {found} 3D views");
     Ok((found == 1).then_some(window as i64))
 }
@@ -2677,11 +2682,8 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
             &mut search as *mut _ as LPARAM,
         )
     };
-    anyhow::ensure!(
-        ok != 0,
-        "Could not enumerate Studio windows: {}",
-        std::io::Error::last_os_error()
-    );
+    let failed = (ok == 0).then(std::io::Error::last_os_error);
+    // A desktop without any window ends the search as a failure does.
     if search.matches.is_empty()
         && let Some(own) = crate::studio::input::headless_title(pid)
     {
@@ -2690,6 +2692,9 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
             "Studio process {pid} runs {own:?}, not {title:?}"
         );
         return Ok((NO_WINDOW, own));
+    }
+    if let Some(error) = failed {
+        bail!("Could not enumerate Studio windows: {error}");
     }
     anyhow::ensure!(
         search.matches.len() == 1,

@@ -520,7 +520,10 @@ local function editorSync(w: any, overrides: { [string]: any }): any
 	for name, value in overrides do
 		ctx[name] = value
 	end
-	return w.require("BridgeEditorSync").create(ctx)
+	ctx.leases = w.require("BridgeConnection").createRequestLeases()
+	local api = w.require("BridgeEditorSync").create(ctx)
+	api.withRequestLease = ctx.leases.with
+	return api
 end
 
 local function sync(review: { [string]: any }?): any

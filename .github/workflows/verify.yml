@@ -76,14 +76,14 @@ jobs:
     # own Mac, which pull requests never reach: hosted macOS machines were often
     # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
     # requests, manual runs and the nightly schedule.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
+    runs-on: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
     timeout-minutes: 60
     steps:
       # The Mac keeps its target directory between runs; the checkout must not
       # clean it away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ !((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') }}
+          clean: ${{ !(github.event_name != 'pull_request' && matrix.os == 'macos-latest') }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
@@ -103,13 +103,13 @@ jobs:
       # Self-hosted workspaces keep target directories between runs; prune old
       # hashed artifacts past 14 GB and only reset the whole cache past 24 GB.
       - name: Bound the build cache
-        if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest' }}
+        if: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' }}
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ ((github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'macos-latest') && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ (github.event_name != 'pull_request' && matrix.os == 'macos-latest') && '1' || '0' }}
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -184,6 +184,7 @@ jobs:
           RENIUM_NO_AUDIO_HELPERS: "1"
           CARGO_INCREMENTAL: "0"
         run: |
+          set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
           out=tools/renium/target/${{ matrix.target }}/fast
           sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics |

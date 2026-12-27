@@ -19,7 +19,7 @@ use crate::system::files::atomic_write_file;
 pub(crate) mod global;
 
 const LIFT_LOCK: &str = "lift.lock";
-const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
+pub(crate) const NEVER_HELD: &str = "Studio without a window always runs at its full rate";
 
 #[cfg(windows)]
 #[path = "fps_windows.rs"]

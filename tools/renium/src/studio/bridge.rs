@@ -913,6 +913,15 @@ impl NativeConnectionPreparation {
         });
         #[cfg(windows)]
         crate::studio::shader_cache_windows::keep_small(pid);
+        #[cfg(target_os = "macos")]
+        thread::spawn(move || {
+            if let Err(error) = crate::studio::native::serializer::end_mesh_waits(pid) {
+                crate::app::output::log_global(
+                    4,
+                    format_args!("[renium] Studio's wait for a mesh: {error:#}"),
+                );
+            }
+        });
         let runtime = &connection.bridge_info.runtime_id;
         if connection.role != BRIDGE_ROLE_EDIT && !connection.bridge_info.launch_nonce.is_empty() {
             crate::studio::automation::test_processes::end_with_its_edit(pid);
@@ -1153,6 +1162,8 @@ pub(crate) struct RequestBinding {
     selected: Option<crate::app::context::SelectedContext>,
     edit: Option<String>,
     play: Option<(RuntimePinKey, String)>,
+    #[cfg(test)]
+    daemon: Option<crate::daemon::TestAnswer>,
 }
 
 impl RequestBinding {
@@ -1161,11 +1172,15 @@ impl RequestBinding {
             selected: crate::app::context::thread_selection(),
             edit: request_edit_runtime(),
             play: REQUEST_PLAY_RUNTIME.with(|bound| bound.borrow().clone()),
+            #[cfg(test)]
+            daemon: crate::daemon::TEST_DAEMON.get(),
         }
     }
 
     /// Has the calling thread work for the request until the guard drops.
     pub(crate) fn enter(&self) -> OnDrop<impl FnOnce() + use<>> {
+        #[cfg(test)]
+        let daemon = crate::daemon::TEST_DAEMON.replace(self.daemon);
         let selection = crate::app::context::select_as(self.selected.clone());
         let edit = REQUEST_EDIT_RUNTIME.with(|bound| bound.replace(self.edit.clone()));
         let play = REQUEST_PLAY_RUNTIME.with(|bound| bound.replace(self.play.clone()));
@@ -1173,6 +1188,8 @@ impl RequestBinding {
             drop(selection);
             REQUEST_EDIT_RUNTIME.with(|bound| bound.replace(edit));
             REQUEST_PLAY_RUNTIME.with(|bound| bound.replace(play));
+            #[cfg(test)]
+            crate::daemon::TEST_DAEMON.set(daemon);
         })
     }
 }

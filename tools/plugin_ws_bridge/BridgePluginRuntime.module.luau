@@ -300,11 +300,42 @@ function BridgePluginRuntime.start(context)
 	local UiModule = requireChildModule("BridgeUi")
 	local PropertySchemaModule = requireChildModule("BridgePropertySchema")
 	local StudioApiSchemaModule = requireChildModule("BridgeStudioApiSchema")
-	local EditorSyncModule = requireChildModule("BridgeEditorSync")
 	local TransactionUploadModule = requireChildModule("BridgeTransactionUpload")
 	local initialRuntimeSettings = SettingsModule.loadRuntimeSettings(plugin, SETTINGS_PREFIX)
 	local activeExclusiveSessionGeneration = nil
+	-- Nothing syncs or edits a test, so its server and client leave out what does,
+	-- and every call of it does nothing there.
+	local function forEditing(name: string, ...): any
+		if Config.startedInPlayMode then
+			return setmetatable({}, { __index = function()
+				return function() end
+			end })
+		end
+		return requireChildModule(name).create(...)
+	end
+	-- What only some requests need is loaded for the first of them. Before that
+	-- it holds nothing it could let go.
+	local function whenNeeded(name: string, ...): any
+		local given = table.pack(...)
+		local made
+		return setmetatable({}, { __index = function(_, called)
+			if made then
+				return made[called]
+			end
+			return function(...)
+				if table.find({ "release", "unwatch", "cleanup", "cancelRequestLease" }, called) and not made then
+					return 0
+				end
+				if not made then
+					local module = requireChildModule(name)
+					made = if given.n > 0 then module.create(table.unpack(given, 1, given.n)) else module
+				end
+				return made[called](...)
+			end
+		end })
+	end
 	local editorSync
+	local leases = ConnectionModule.createRequestLeases()
 	local sessionLock
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
@@ -455,7 +486,7 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.collisionGroups = CollisionGroupsModule
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
-	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
+	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -522,13 +553,11 @@ function BridgePluginRuntime.start(context)
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
 		studioChangeGeneration = Config.studioChanges.editGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
-		valuesEqual = EditorSyncModule.valuesEqual,
+		valuesEqual = ValueEqualityModule.valuesEqual,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value)
 		end,
-		assertRequestLeaseActive = function(requestThread)
-			editorSync.assertCurrentRequestLeaseActive(requestThread)
-		end,
+		assertRequestLeaseActive = leases.assertCurrentActive,
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
@@ -543,8 +572,8 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		BridgePace.watchRests(RuntimeApi.isPlayModeRunning)
 	end
-	Config.units = requireChildModule("BridgeUnits")
-	local motion = requireChildModule("BridgeMotion").create({
+	Config.units = whenNeeded("BridgeUnits")
+	local motion = whenNeeded("BridgeMotion", {
 		followed = Config.units.followed,
 		markersOf = Config.units.markersOf,
 		find = function(path)
@@ -555,12 +584,13 @@ function BridgePluginRuntime.start(context)
 			Config.moveQuietly(instance, parent)
 		end,
 	})
-	Config.looks = requireChildModule("BridgeLooks").create({
-		effects = requireChildModule("BridgeEffects"),
+	local effects = whenNeeded("BridgeEffects")
+	Config.looks = whenNeeded("BridgeLooks", {
+		effects = effects,
 		rigFaults = motion.rigFaults,
-		jointFaults = requireChildModule("BridgeMachines").faults,
+		jointFaults = whenNeeded("BridgeMachines").faults,
 		followed = Config.units.followed,
-		rules = requireChildModule("BridgeUiFaults"),
+		rules = whenNeeded("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
 		resolve = RuntimeApi.resolveWorldInstance,
@@ -586,7 +616,7 @@ function BridgePluginRuntime.start(context)
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
 	end
-	Config.view = requireChildModule("BridgeView").create({
+	Config.view = whenNeeded("BridgeView", {
 		find = Config.looks.find,
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
@@ -598,8 +628,8 @@ function BridgePluginRuntime.start(context)
 		end,
 		sounds = Config.followSounds,
 		load = Config.looks.load,
-		effects = requireChildModule("BridgeEffects"),
-		ground = requireChildModule("BridgeWalk").ground,
+		effects = effects,
+		ground = whenNeeded("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
 		enlarge = function(undo, size)
@@ -632,13 +662,10 @@ function BridgePluginRuntime.start(context)
 			end)
 		end,
 	})
-	Config.creatorApi = requireChildModule("BridgeCreatorApi").create({
-		assertRequestLeaseActive = function()
-			editorSync.assertCurrentRequestLeaseActive()
-		end,
+	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
+		assertRequestLeaseActive = leases.assertCurrentActive,
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
-	local Publish = requireChildModule("BridgePublish")
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()
@@ -1170,7 +1197,8 @@ function BridgePluginRuntime.start(context)
 		return nativeContentGenerationByService[serviceName] + Config.studioChanges.serviceGeneration(serviceName)
 			+ Config.studioChanges.tagGeneration()
 	end
-	editorSync = EditorSyncModule.create({
+	editorSync = forEditing("BridgeEditorSync", {
+		leases = leases,
 		stats = editorSyncStats,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value, nil)
@@ -4448,17 +4476,18 @@ function BridgePluginRuntime.start(context)
 	end
 	local function cancelRequestLeaseResources(leaseId: string)
 		Config.studioChanges.cancelWait(leaseId)
-		local editorResult = editorSync.cancelRequestLease(leaseId)
+		local active = leases.cancel(leaseId)
+		editorSync.cancelRequestLease(leaseId)
 		local cancelledUploads = Config.editorTransactionUploads.cancelLease(leaseId)
 		local cancelledJobs = Config.creatorApi.cancelRequestLease(leaseId)
 		local cameras = Config.view.release(leaseId)
 		Config.afterBridgeExclusiveIdle(function()
 			local result = editorSync.finishRequestLeaseCancellation(leaseId)
-			for _, transactionId in ipairs(result.transactionIds) do
+			for _, transactionId in ipairs(if result then result.transactionIds else {}) do
 				transactionExpectations[transactionId] = nil
 			end
 		end)
-		return editorResult, cancelledUploads, cancelledJobs, cameras
+		return active, cancelledUploads, cancelledJobs, cameras
 	end
 	Config.bridgeMethodHandlers.cancelRequestLease = function(p)
 		local leaseId = p.leaseId
@@ -4466,10 +4495,10 @@ function BridgePluginRuntime.start(context)
 			error("Invalid request lease id")
 		end
 		local bridgeResult = Config.cancelBridgeRequestLease(leaseId)
-		local editorResult, cancelledUploads, cancelledJobs, cameras = cancelRequestLeaseResources(leaseId)
+		local active, cancelledUploads, cancelledJobs, cameras = cancelRequestLeaseResources(leaseId)
 		return {
 			ok = true,
-			active = bridgeResult.active or editorResult.active,
+			active = bridgeResult.active or active,
 			queued = bridgeResult.queued,
 			uploads = cancelledUploads,
 			creatorJobs = cancelledJobs,
@@ -4593,7 +4622,7 @@ function BridgePluginRuntime.start(context)
 			{
 				decodeValue = editorSync.decodeReviewValue,
 				readProperty = editorSync.readReviewProperty,
-				valuesEqual = EditorSyncModule.valuesEqual,
+				valuesEqual = ValueEqualityModule.valuesEqual,
 				resolveInstance = editorSync.resolveReviewInstance,
 				yieldForBudget = ParallelModule.newWorkBudget(),
 			}
@@ -4611,7 +4640,7 @@ function BridgePluginRuntime.start(context)
 		return ui.requestEditorPushReview(p, Config.getBridgeSettings(), {
 			decodeValue = editorSync.decodeReviewValue,
 			readProperty = editorSync.readReviewProperty,
-			valuesEqual = EditorSyncModule.valuesEqual,
+			valuesEqual = ValueEqualityModule.valuesEqual,
 			resolveInstance = editorSync.resolveReviewInstance,
 			yieldForBudget = ParallelModule.newWorkBudget(),
 		})
@@ -4621,7 +4650,7 @@ function BridgePluginRuntime.start(context)
 		return ui.requestProtectedWriteReview(p, {
 			decodeValue = editorSync.decodeReviewValue,
 			readProperty = editorSync.readReviewProperty,
-			valuesEqual = EditorSyncModule.valuesEqual,
+			valuesEqual = ValueEqualityModule.valuesEqual,
 			resolveInstance = editorSync.resolveReviewInstance,
 			yieldForBudget = ParallelModule.newWorkBudget(),
 		})
@@ -4940,7 +4969,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
-	local walker = requireChildModule("BridgeWalk").create({
+	local walker = whenNeeded("BridgeWalk", {
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
 		pathOf = RuntimeApi.pathOf,
@@ -5066,12 +5095,36 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
-	local picture = requireChildModule("BridgePicture").create(ChunkingModule, {
+	local picture = whenNeeded("BridgePicture", ChunkingModule, {
 		preview = RuntimeApi.previewOf,
 		move = Config.moveQuietly,
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
+	local playEdits = whenNeeded("BridgePlayEdits", {
+		pathOf = IdentityModule.getRefPathParts,
+		childOf = IdentityModule.resolveOrdinalChild,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
+		serializeValue = function(value)
+			return Config.serializeEditorValue(value)
+		end,
+		decodeValue = function(raw, name)
+			return requireChildModule("BridgeEditorSync").decodeValue(raw, name)
+		end,
+		valuesEqual = ValueEqualityModule.valuesEqual,
+		pack = function(instance)
+			local model = game:GetService("SerializationService"):SerializeInstancesAsync({ instance })
+			return buffer.tostring(EncodingService:Base64Encode(model))
+		end,
+		unpack = function(model)
+			local bytes = EncodingService:Base64Decode(buffer.fromstring(model))
+			return game:GetService("SerializationService"):DeserializeInstancesAsync(bytes)[1]
+		end,
+	})
+	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
+	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
@@ -5080,10 +5133,10 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.multiEdit = Config.creatorApi.multiEdit
 	Config.bridgeMethodHandlers.uploadImages = Config.creatorApi.uploadImages
 	Config.bridgeMethodHandlers.publishPlace = function(p, sessionGeneration)
-		return Publish.run(p, {
+		return requireChildModule("BridgePublish").run(p, {
 			runtimeId = Config.bridgeRuntimeId,
 			isPlayModeRunning = RuntimeApi.isPlayModeRunning,
-			assertRequestLeaseActive = editorSync.assertCurrentRequestLeaseActive,
+			assertRequestLeaseActive = leases.assertCurrentActive,
 			assertSessionOwnership = function()
 				assert(sessionLock.validate(sessionGeneration), "Renium session ownership was lost")
 			end,
@@ -5164,7 +5217,7 @@ function BridgePluginRuntime.start(context)
 			or method == "finishEditorBinaryExport"
 		Config.studioChanges.noteCollisionGroups()
 		local function run()
-			return editorSync.withRequestLease(
+			return leases.with(
 				leaseId,
 				allowCancelled,
 				handler,
