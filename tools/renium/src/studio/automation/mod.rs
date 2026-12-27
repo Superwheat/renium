@@ -10568,6 +10568,21 @@ mod wait_condition_tests {
         play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
             .explain_run(code, &mut good);
         assert_eq!(good["note"], "`me` is nil: nobody is here");
+        let met = json!({
+            "name": "stand",
+            "why": "on Coin: Coin was removed after 0.1 s; it took 0.5 s",
+            "returned": "Coin was removed after 0.1 s",
+        });
+        for (result, noted) in [
+            (json!([{ "gone": "Coin was removed after 0.1 s" }]), false),
+            (json!([19]), true),
+        ] {
+            let mut stood = json!({ "ok": true, "results": result, "unnamed": [met] });
+            play_names::Explainer::new(&bridge, BridgeTarget::Server, None)
+                .explain_run("stand(me, workspace.Coin)", &mut stood);
+            let note = "`stand` on Coin: Coin was removed after 0.1 s; it took 0.5 s";
+            assert_eq!(stood["note"] == note, noted, "{stood}");
+        }
         let mut half = json!({ "ok": true, "results": [{
             "coins": "\u{1}error: __ReniumServerRunner_4:1: no coins", "log": "error: written by the game",
         }] });
@@ -10659,6 +10674,28 @@ mod wait_condition_tests {
         );
         let strict = client_wait(&bridge, "workspace.Lobby.Typo.Open", "-t 60 --strict");
         assert_eq!(strict["expressionError"], true);
+    }
+
+    #[test]
+    fn ordinary_play_ends_a_wait_for_a_second_player() {
+        use crate::studio::bridge::routing_tests::{edit_info, fixture};
+        let saves = Saves {
+            mode: SavesMode::Real,
+            block_http: false,
+        };
+        for (window, plan, ends) in [
+            ("alone", PlayLaunchPlan::Play, true),
+            ("together", PlayLaunchPlan::Multi(1), false),
+        ] {
+            let bridge = fixture();
+            play_state_tests::data_model(&bridge, edit_info(window, 20), |_| json!({ "ok": true }));
+            sessions::began(Instant::now(), 20, window, plan, saves, None);
+            let mut explainer = play_names::Explainer::new(&bridge, BridgeTarget::Server, None);
+            explainer.unnamed =
+                vec![json!({ "name": "p2", "why": "is nil: this Play has Ann (p1) now" })];
+            let never = explainer.never_holds("return p2.Name");
+            assert_eq!(never.is_some(), ends, "{window}: {never:?}");
+        }
     }
 
     #[test]
