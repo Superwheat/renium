@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -2749,6 +2750,9 @@ fn luau_operation(
     Ok(answer)
 }
 
+/// The service whose edits a running Play shows.
+const INTERFACE: &str = "StarterGui";
+
 fn push_operation(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2765,6 +2769,16 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let edited = args.edited_values.clone();
+    let named = edited.iter().flat_map(|edit| &edit.ids);
+    let named = named.collect::<HashSet<_>>();
+    let added = args
+        .target_settings_ids
+        .iter()
+        .filter(|id| !named.contains(id));
+    let added = added.cloned().collect::<Vec<_>>();
+    let of_interface = !args.target_settings_ids.is_empty()
+        && automation::reconcile::services_named(context, &args)? == [INTERFACE];
     let root = Path::new(&context.root);
     let mut by_id = None;
     if let Some(edit) = &args.sent_edit {
@@ -2859,9 +2873,16 @@ fn push_operation(
         );
     }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
-    Ok(Value::Object(compact_push_summary(
-        &summary, parameters, read_back,
-    )))
+    let mut result = compact_push_summary(&summary, parameters, read_back);
+    if of_interface
+        && result.get("ok") == Some(&Value::Bool(true))
+        && let Some(edit) = context.runtime_id.as_deref()
+        && let Some(shown) =
+            crate::studio::automation::play_edits::show(bridge, edit, &edited, &added)
+    {
+        result.insert("play".into(), json!(shown));
+    }
+    Ok(Value::Object(result))
 }
 
 fn automation_dispatch_operation(

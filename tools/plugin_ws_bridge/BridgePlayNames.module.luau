@@ -1612,7 +1612,8 @@ local function owner(who)
 	if typeof(who) == "Instance" then
 		return string.format("%d", who.UserId), who.Name
 	end
-	local id = tonumber(who)
+	-- A test names its players by their ids, and Player2 may have left it.
+	local id = tonumber(who) or inPlay and tonumber((string.gsub(who, "^Player(%d+)$", "-%1")))
 	if id then
 		local named, name = pcall(Players.GetNameFromUserIdAsync, Players, id)
 		return string.format("%d", id), if named then name else tostring(who)
@@ -1791,7 +1792,8 @@ return function(load, wanted, ...)
 				present[place] = `{player.Name} (p{numbers[player]})`
 			end
 			if values[index] == nil then
-				missing(name, `is nil: this Play has {if #present > 0 then table.concat(present, ", ") else "no player"} now`)
+				local stores = if onServer and script:GetAttribute("Stores") then `; saved("Player{number}") has the saves of one who left` else ""
+				missing(name, `is nil: this Play has {if #present > 0 then table.concat(present, ", ") else "no player"} now{stores}`)
 			end
 			continue
 		elseif ofClient then

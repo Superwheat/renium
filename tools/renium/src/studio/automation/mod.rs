@@ -49,6 +49,7 @@ pub(crate) mod monitor;
 mod movers;
 pub(crate) mod network;
 mod own_lines;
+pub(crate) mod play_edits;
 mod play_names;
 pub(crate) mod property_access;
 mod pushed;
@@ -4768,6 +4769,9 @@ fn start_attempt(
     match launched {
         Ok(LaunchOutcome::Started(mut result)) => {
             note();
+            let edit = &launch.edit_runtime_id;
+            let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
+            sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
             #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
