@@ -462,6 +462,8 @@ for _, defers in { false, true } do
 	write(mesh, "Color", "Color", roblox.Color3.new(0.5, 0.25, if defers then 0.75 else 0.125))
 	write(gui, nil, if defers then "ResetOnSpawn" else "DisplayOrder", 3) -- nobody had read it
 	flushDeferred()
+	write(mesh, "Color", "Color", roblox.Color3.new(0.75, 0.25, if defers then 0.75 else 0.125)) -- the only one of a push
+	flushDeferred()
 	assert(tracker.serviceGeneration("ReplicatedStorage") == edits, "What a setter changed along became an edit")
 	write(mesh, "Transparency", "Color", roblox.Color3.new(0.125, 0.25, if defers then 0.75 else 0.5))
 	flushDeferred()

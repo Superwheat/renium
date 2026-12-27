@@ -1809,13 +1809,12 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		local writings = 0
 		-- Once this thread is through and no setter ran since the last look, so that
 		-- all signals of the last one came, also in a place that defers them.
-		local function forgetWritten()
-			local count = writings
+		local function forgetWritten(count: number)
 			task.defer(function()
 				if count == writings then
 					writings, state.written = 0, {}
 				else
-					forgetWritten()
+					forgetWritten(writings)
 				end
 			end)
 		end
@@ -1832,7 +1831,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			state.written[instance] = names
 			writings += 1
 			if writings == 1 then
-				forgetWritten()
+				forgetWritten(0) -- the setter is yet to run, and its signals come after the first look
 			end
 		end
 	end
