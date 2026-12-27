@@ -3843,7 +3843,7 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
 }
 
 fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String>> {
-    Ok(server_players(bridge, server)?.names)
+    Ok(server_players(bridge, server, Duration::from_secs(2))?.names)
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
@@ -3857,13 +3857,13 @@ struct ServerPlayers {
     left: Vec<String>,
 }
 
-fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
+fn server_players(bridge: &BridgeServer, server: &str, limit: Duration) -> Result<ServerPlayers> {
     let listed = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         json!({ "listPlayers": true }),
         BridgeTarget::Server,
         server,
-        Some(Duration::from_secs(2)),
+        Some(limit),
     )?;
     ensure_plugin_api_ok(&listed)?;
     if listed["action"] != "players" {
@@ -3925,10 +3925,11 @@ const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first player a check cannot use yet, why, and how long that is waited
 /// for: he has no character, does not stand, still gets stats, tools,
 /// attributes or UI, or for `cover_seconds` sees nothing but a loading screen.
+/// `spawns` says whether the game gives him a character, once that is known.
 fn unusable_player(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
-    spawns: bool,
+    spawns: Option<bool>,
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
     studio_play_clients(bridge, edit_runtime_id)
@@ -3940,7 +3941,7 @@ fn unusable_player(
                 json!({ "spawns": spawns, "cover": cover_seconds > 0 }),
                 BridgeTarget::Client,
                 client["runtimeId"].as_str()?,
-                Some(Duration::from_secs(2)),
+                Some(PLAYERS_USABLE_TIMEOUT),
             );
             let (waiting, limit) = match &answer {
                 Ok(state) => (
@@ -3996,19 +3997,34 @@ fn attach_play_readiness(
         lease.is_some_and(|lease| lease.is_cancelled())
             || sessions::over(bridge, edit_runtime_id).is_some()
     };
-    let server = loop {
-        let server = studio_play_clients(bridge, edit_runtime_id)
-            .iter()
-            .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
-            .and_then(|server| server["runtimeId"].as_str())
-            .and_then(|server| server_players(bridge, server).ok())
-            .unwrap_or_default();
+    let unready = |spawns| {
+        #[cfg(not(target_os = "macos"))]
+        if saves::is_reading(bridge) {
+            let reading = "the game still reads its saves".to_string();
+            return Some((reading, PLAYERS_USABLE_TIMEOUT));
+        }
+        unusable_player(bridge, edit_runtime_id, spawns, args.cover_seconds)
+    };
+    let (server, mut unready_yet, joined_at) = loop {
+        let asked = Instant::now();
+        // Each question takes a frame of the game, so both go out together.
+        let (server, unready_yet) = thread::scope(|scope| {
+            let player = (needed > 0).then(|| scope.spawn(for_request(|| unready(None))));
+            let server = studio_play_clients(bridge, edit_runtime_id)
+                .iter()
+                .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
+                .and_then(|server| server["runtimeId"].as_str())
+                .and_then(|server| server_players(bridge, server, PLAYERS_USABLE_TIMEOUT).ok())
+                .unwrap_or_default();
+            let player = player.map(|player| player.join().expect("a question does not panic"));
+            (server, player.flatten())
+        });
         if (server.running && server.names.len() + server.left.len() >= needed)
             || server.paused.is_some()
             || started.elapsed() >= limit
             || given_up()
         {
-            break server;
+            break (server, unready_yet, asked);
         }
         wait(PLAY_POLL);
     };
@@ -4027,16 +4043,7 @@ fn attach_play_readiness(
         if args.shot.is_some() {
             load_view(bridge, None, args.until_timeout);
         }
-        let joined_at = Instant::now();
-        let unready = || {
-            #[cfg(not(target_os = "macos"))]
-            if saves::is_reading(bridge) {
-                let reading = "the game still reads its saves".to_string();
-                return Some((reading, PLAYERS_USABLE_TIMEOUT));
-            }
-            unusable_player(bridge, edit_runtime_id, server.spawns, args.cover_seconds)
-        };
-        while let Some((reason, limit)) = unready() {
+        while let Some((reason, limit)) = unready_yet {
             if given_up() {
                 break;
             }
@@ -4048,6 +4055,7 @@ fn attach_play_readiness(
                 break;
             }
             wait(PLAY_POLL);
+            unready_yet = unready(Some(server.spawns));
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
     } else if running && !server.left.is_empty() {
@@ -5191,6 +5199,7 @@ fn launch_play_session(
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = (false, 0usize);
+    let mut asked = None::<Instant>;
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server_ready = clients
@@ -5204,8 +5213,14 @@ fn launch_play_session(
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
+        // Studio is asked now and then, and its new windows are looked for always.
+        if asked.is_some_and(|asked| asked.elapsed() < PLAY_POLL) {
+            wait(PLAY_POLL / 10);
+            continue;
+        }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
+        asked = Some(Instant::now());
         let last_status = match &status {
             Ok(status) => {
                 let serves = watch.serves();
@@ -5247,7 +5262,6 @@ fn launch_play_session(
         if Instant::now() >= plan.start_deadline(started, last_progress) {
             return Err(start_timeout_error(plan, last_seen, &last_status));
         }
-        wait(PLAY_POLL);
     }
 }
 
@@ -9436,7 +9450,7 @@ mod play_state_tests {
             &bridge,
             play_info("client", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20),
             move |params| {
-                assert_eq!(params["spawns"], false);
+                assert_ne!(params["spawns"], true, "the server tells that");
                 let left = polls.load(Ordering::Relaxed);
                 polls.store(left.saturating_sub(1), Ordering::Relaxed);
                 json!({ "ok": true, "waiting": (left > 0).then_some("is in the air") })
