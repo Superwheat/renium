@@ -182,6 +182,18 @@ pub(crate) fn rows_by_id(
 ) -> Vec<Option<usize>> {
     /// As many are looked for one by one before all get a table.
     const LOOKED_FOR: usize = 8;
+    let is_other = |(row, held): (&SettingsBytecodeInstance, &SettingsBytecodeInstance)| {
+        row.settings_id != held.settings_id
+    };
+    // Most stand as they did up to the first change, and behind the last one.
+    let (count, held_count) = (instances.len(), held.len());
+    let start = (instances.par_iter().zip(held)).position_first(is_other);
+    let start = start.unwrap_or(count.min(held_count));
+    let (instances, held) = (&instances[start..], &held[start..]);
+    let behind = (instances.par_iter().rev().zip(held.par_iter().rev())).position_first(is_other);
+    let behind = behind.unwrap_or(instances.len().min(held.len()));
+    let instances = &instances[..instances.len() - behind];
+    let held = &held[..held.len() - behind];
     let rows = std::sync::LazyLock::new(|| {
         let rows = held.iter().enumerate();
         let rows = rows.map(|(row, held)| (held.settings_id.as_str(), row));
@@ -200,9 +212,13 @@ pub(crate) fn rows_by_id(
             rows.get(id).copied()
         };
         next = row.map_or(next, |row| row + 1);
-        row
+        row.map(|row| start + row)
     };
-    instances.iter().map(row_of).collect()
+    let between = instances.iter().map(row_of);
+    let mut rows = Vec::with_capacity(count);
+    rows.extend((0..start).map(Some).chain(between));
+    rows.extend((held_count - behind..held_count).map(Some));
+    rows
 }
 
 /// Studio puts an instance that gets a new parent after the children that

@@ -3440,8 +3440,8 @@ fn stores_beside<const N: usize>(
     );
     let (base, others) = (base?, others?);
     let intact = rayon::join(
-        || base.intact(),
-        || others.par_iter().all(BlockStore::intact),
+        || base.intact_beside(None),
+        || (others.par_iter()).all(|other| other.intact_beside(Some(&base))),
     );
     if intact != (true, true) {
         return Ok(None);
@@ -3509,12 +3509,8 @@ fn store_side(
         .into_par_iter()
         .map(|index| {
             let shared = shared.get(index) == Some(&true);
-            if shared && known.is_some() {
+            if shared && (known.is_some() || !with_unique_ids) {
                 return Ok(Vec::new());
-            }
-            if shared && !with_unique_ids {
-                let alike = ([0; 16], [0; 16], [0; 16], None);
-                return Ok(vec![alike; store.rows_of_block(index).len()]);
             }
             store.block_digests(index, &structure.instances, moved.as_ref(), shared)
         })
@@ -3523,10 +3519,18 @@ fn store_side(
     let (mut digests, mut unique_ids) = (Vec::with_capacity(count), Vec::with_capacity(count));
     let mut named = Vec::new();
     for (index, rows) in blocks.into_iter().enumerate() {
-        if let Some(known) = known.filter(|_| rows.is_empty()) {
-            let rows = store.rows_of_block(index);
-            digests.extend_from_slice(&known.digests[rows.clone()]);
-            unique_ids.extend_from_slice(&known.unique_ids[rows]);
+        if rows.is_empty() {
+            let end = store.rows_of_block(index).end;
+            match known {
+                Some(known) => {
+                    digests.extend_from_slice(&known.digests[digests.len()..end]);
+                    unique_ids.extend_from_slice(&known.unique_ids[unique_ids.len()..end]);
+                }
+                None => {
+                    digests.resize(end, [0; 16]);
+                    unique_ids.resize(end, [0; 16]);
+                }
+            }
         }
         for (digest, unique_id, _, names_another) in rows {
             digests.push(digest);

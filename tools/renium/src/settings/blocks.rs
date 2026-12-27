@@ -1690,8 +1690,23 @@ impl<'a> BlockStore<'a> {
 
     /// Whether every frame of the file is as its head says.
     pub(crate) fn intact(&self) -> bool {
+        self.intact_beside(None)
+    }
+
+    /// `intact` but for the frames that `other` holds too.
+    pub(crate) fn intact_beside(&self, other: Option<&BlockStore<'_>>) -> bool {
+        let held = other.into_iter().flat_map(|other| {
+            let frames = other
+                .frames()
+                .map(move |frame| (frame.digest, (other, frame)));
+            frames.collect::<Vec<_>>()
+        });
+        let held = held.collect::<ahash::AHashMap<_, _>>();
         let frames = self.frames().collect::<Vec<_>>();
-        (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
+        (frames.par_iter()).all(|frame| {
+            let is_held = |held: &(&BlockStore<'_>, Frame)| self.holds_frame(*frame, *held);
+            held.get(&frame.digest).is_some_and(is_held) || self.frame_bytes(*frame).is_ok()
+        })
     }
 
     /// The payload the instances are read from.
