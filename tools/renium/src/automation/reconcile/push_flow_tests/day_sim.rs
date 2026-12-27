@@ -2494,6 +2494,35 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
 }
 
 #[test]
+fn a_pull_brings_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("rest", "Rest", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "rest"),
+        ],
+    )?;
+    let [store, folder] = &day.scopes["ReplicatedStorage"];
+    let below = day.root.join(folder).join("Rest");
+    fs::remove_file(day.root.join(store))?;
+    fs::remove_dir_all(&below)?;
+    fs::write(below.with_extension("luau"), "return 1\n")?;
+    day.run("ps")?;
+    let edited = Some("return 2\n".to_string());
+    day.studio
+        .borrow_mut()
+        .nodes
+        .get_mut("rest")
+        .unwrap()
+        .source = edited;
+    let answer = day.run("pl")?;
+    let text = fs::read_to_string(below.join("init.luau"))?;
+    assert_eq!(text, "return 2\n", "{answer}");
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -2589,10 +2618,10 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
-        1001000539, 1002000305, 1002000701, 1003002896,
+        1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, false, log).map_err(|error| format!("{error:#}"))
