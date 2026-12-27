@@ -4993,6 +4993,25 @@ impl LaunchWatch {
         }))
     }
 
+    /// While the result lives, Studio leaves the panels out of a test that
+    /// only a person looks at, and loads them once one uses its window.
+    #[cfg(windows)]
+    fn hold_panels(&self) -> Option<impl Sized + use<>> {
+        self.edit_pid
+            .map(crate::project::workflows::windows_launch::without_panels)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hold_panels(&self) -> Option<impl Sized + use<>> {
+        use crate::studio::native::serializer::hold_panels;
+        let has_window = |edit: &u32| crate::studio::headless::of(*edit).is_none();
+        let edit = self.edit_pid.filter(has_window)?;
+        hold_panels(edit, true).ok()?;
+        Some(crate::system::files::OnDrop::new(move || {
+            let _ = hold_panels(edit, false);
+        }))
+    }
+
     fn observe(&mut self, status: Option<&Value>, clients: &[Value]) {
         self.begun = self.begun
             || !clients.is_empty()
@@ -5164,6 +5183,8 @@ fn launch_play_session(
     let mut watch = LaunchWatch::new(bridge, &launch.edit_runtime_id);
     #[cfg(any(windows, target_os = "linux"))]
     let _child_guard = own_windows.then(|| watch.protect_children(together));
+    #[cfg(any(windows, target_os = "linux"))]
+    let _panels = watch.hold_panels();
     if own_windows {
         watch.hold_last_test();
     }

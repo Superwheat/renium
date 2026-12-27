@@ -870,6 +870,17 @@ impl NativeConnectionPreparation {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
+        #[cfg(not(target_os = "macos"))]
+        if crate::studio::headless::of(pid).is_none() {
+            thread::spawn(move || {
+                if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
+                    crate::app::output::log_global(
+                        4,
+                        format_args!("[renium] Studio's panels: {error:#}"),
+                    );
+                }
+            });
+        }
         #[cfg(not(target_os = "linux"))]
         if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
             crate::studio::native::patches::set_studio_flags(&studio);
