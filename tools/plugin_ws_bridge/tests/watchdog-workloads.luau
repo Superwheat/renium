@@ -398,6 +398,7 @@ do
 			return { Disconnect = function() seen[callback] = nil end }
 		end,
 	}
+	local scriptLimit = 7
 	local services = {
 		ChangeHistoryService = {
 			GetCanRedo = function() return canRedo end,
@@ -414,6 +415,7 @@ do
 		InsertService = { FindFirstChild = function() return hash end },
 		LogService = { MessageOut = { Connect = function() end }, GetLogHistory = function() return {} end },
 		RunService = { IsRunning = function() return false end },
+		ScriptContext = { SetTimeout = function(_, seconds) scriptLimit = seconds end },
 		StudioTestService = {},
 		UserInputService = {},
 	}
@@ -431,6 +433,10 @@ do
 			Parent = {
 				BridgeValueCodec = codec,
 				BridgeWatchdog = load("BridgeWatchdog"),
+				BridgeParallel = load("BridgeParallel", {
+					game = game,
+					settings = function() return { Studio = { ScriptTimeoutLength = 7 } } end,
+				}),
 				BridgeRun = require("./bridge-run")(codec, {
 					game = game,
 					Enum = { FinishRecordingOperation = { Cancel = "Cancel", Commit = "Commit" } },
@@ -440,7 +446,10 @@ do
 		require = function(module) return module end,
 	}).create({
 		fetch = sleep,
-		hold = function(seconds) now += seconds end,
+		hold = function(seconds)
+			assert(scriptLimit == 90, "a chunk ran under Studio's short limit")
+			now += seconds
+		end,
 		change = function()
 			changed = true
 			for callback in seen do callback() end
@@ -456,6 +465,7 @@ do
 	local function warningOf(code: string): string?
 		local run = api.executeLuau({ code = `local fetch, hold = plugin.fetch, plugin.hold {code}`, timeoutSeconds = 30 })
 		assert(run.ok, run.error)
+		assert(scriptLimit == 7, "the user's script limit did not come back after a chunk")
 		return run.warning
 	end
 	for _, seconds in { 1 / 60, 0.3 } do

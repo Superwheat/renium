@@ -236,12 +236,14 @@ local function run(role, code, timeoutSeconds, names, file)
 		BridgeMachines = moduleNamed("BridgeMachines"),
 		BridgeUnits = moduleNamed("BridgeUnits"),
 		BridgeRun = moduleNamed("BridgeRun"),
+		BridgeParallel = moduleNamed("BridgeParallel"),
 	}
 	local values = {
 		[parent.BridgeValueCodec] = codec,
 		[parent.BridgeWatchdog] = watchdog,
 		[parent.BridgePlayNames] = modules.BridgePlayNames(),
 		[parent.BridgeRun] = bridgeRun(codec, { game = runGame }),
+		[parent.BridgeParallel] = { beginLongRun = function() return function() end end },
 	}
 	local environment = {
 		game = { GetService = function(_, name) return services[name] or anyService end, BindToClose = function() end },

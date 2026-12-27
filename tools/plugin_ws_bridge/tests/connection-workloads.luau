@@ -227,7 +227,7 @@ do
 		fail = function() error("refused", 0) end,
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
-	luau.load(`local Config, editorSync = ... {source}`)(methods, {
+	luau.load(`local Config, ParallelModule, editorSync = ... {source}`)(methods, { allowLongRun = function() end }, {
 		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end

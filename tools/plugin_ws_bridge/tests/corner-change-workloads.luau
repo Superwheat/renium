@@ -197,6 +197,8 @@ local trackerEnvironment = {
 			if deferred then table.insert(deferred, callback) else callback() end
 		end },
 }
+dependencies.BridgeParallel = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeParallel.module.luau"),
+	{ environment = trackerEnvironment })()
 local trackerModule = luau.load(trackerSource, { environment = trackerEnvironment })()
 local trackerConfig = {
 	bridgeRole = "edit", bridgeRuntimeId = "test", LUA_SOURCE_CLASS = {},

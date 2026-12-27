@@ -5,6 +5,7 @@ local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeContent = require(script.Parent.BridgeContent)
 local BridgeFollowers = require(script.Parent.BridgeFollowers)
 local BridgeIdentity = require(script.Parent.BridgeIdentity)
+local BridgeParallel = require(script.Parent.BridgeParallel)
 local RbxDomModule = require(script.Parent.RbxDom)
 local CHANGE_TRACKER_VERSION = 4
 local CollectionService = game:GetService("CollectionService")
@@ -15,8 +16,6 @@ local PAST_LOG_LIMIT = "\0fullSync\0retention-limit\0"
 local MAX_DIRECT_PROPERTY_CHANGES = 2048
 local MAX_DIRECT_PROPERTY_BYTES = 8 * 1024 * 1024
 local TRACKING_GUARD_TTL_SECONDS = 300
--- As long as Renium waits for Studio to answer.
-local LONG_CHANGE_SECONDS = 90
 -- Past this many touched instances a service's answer is the whole service.
 local PROOF_TOUCHED_LIMIT = 256
 -- Past this many names one instance's entry names none.
@@ -258,21 +257,6 @@ local function serviceAbove(instance: Instance): Instance?
 		current = current.Parent
 	end
 	return current
-end
-
--- Studio ends a script after 10 s, counting all that its changes set off in
--- other scripts. Moving a large tree takes longer: until Renium's script lets
--- others run, that limit is higher.
-local longChangeAllowed = false
-local function allowLongChange()
-	if longChangeAllowed then return end
-	longChangeAllowed = true
-	local ScriptContext = game:GetService("ScriptContext")
-	ScriptContext:SetTimeout(LONG_CHANGE_SECONDS)
-	task.defer(function()
-		longChangeAllowed = false
-		ScriptContext:SetTimeout(settings().Studio.ScriptTimeoutLength)
-	end)
 end
 
 local function taggedInstances(): { [Instance]: boolean }
@@ -1651,7 +1635,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.expectParentChange(instance: Instance, nextParent: Instance?, serializedInsertion: boolean?)
-		allowLongChange()
+		BridgeParallel.allowLongRun()
 		expectDescription(nextParent or instance.Parent)
 		local tokens = {}
 		local wasInDataModel = instance:IsDescendantOf(game)

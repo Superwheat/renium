@@ -2,6 +2,7 @@ local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
 local BridgePace = require(script.Parent.BridgePace)
+local BridgeParallel = require(script.Parent.BridgeParallel)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
 	else (if script.Parent and script.Parent:FindFirstChild("BridgeWatchdog")
@@ -6109,6 +6110,7 @@ updateMouse()
 		else
 			finishUndoStep = beginUndoStep(game:GetService("ChangeHistoryService"))
 		end
+		local endLongRun = BridgeParallel.beginLongRun(timeoutSeconds)
 		local executionThread = task.defer(function()
 			packed = table.pack(xpcall(function()
 				local names = params.names or {}
@@ -6217,6 +6219,7 @@ updateMouse()
 			pcall(task.cancel, executionThread)
 		end
 		stopEditWork(editWork)
+		endLongRun()
 		recordFinalWatchdog(sandboxSummary, if timedOut or sandboxKind then "sandbox_abort" else nil)
 		if problem == nil then
 			problem = if packed[1] then threadError else packed[2]
