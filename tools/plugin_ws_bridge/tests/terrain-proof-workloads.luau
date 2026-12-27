@@ -50,6 +50,8 @@ local function node()
 		water = 0, attribute = 0, tags = {} }
 end
 
+-- Only the hash of a large Terrain is kept.
+local large = buffer.create(8 * 1024 * 1024)
 for seed = 1, 60 do
 	local random = Random and Random.new(seed) or nil
 	local state = seed * 7919
@@ -88,7 +90,7 @@ for seed = 1, 60 do
 		end },
 		EncodingService = {
 			ComputeBufferHash = function(_, payload)
-				return payload
+				return buffer.fromstring((string.unpack("z", buffer.readstring(payload, 0, 65536))))
 			end,
 			Base64Encode = function(_, payload)
 				return payload
@@ -102,7 +104,8 @@ for seed = 1, 60 do
 				during = nil
 			end
 			flush()
-			return buffer.fromstring(payload .. string.rep(" ", 8 * 1024 * 1024))
+			buffer.writestring(large, 0, payload .. "\0")
+			return large
 		end },
 	}
 	local proof = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"), { environment = {
@@ -188,7 +191,7 @@ for seed = 1, 60 do
 	}
 	local function check()
 		flush()
-		assert(string.gsub(proof.capture(), " +$", "") == saved(), `seed {seed}: the hash is not that of Terrain`)
+		assert(proof.capture() == saved(), `seed {seed}: the hash is not that of Terrain`)
 	end
 	assert(not proof.wantsObserver(), "an empty Terrain needs no observer")
 	proof.capture()
