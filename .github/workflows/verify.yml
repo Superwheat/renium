@@ -48,6 +48,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
+          # A trial branch reads what main saved. What it saved itself nobody would use.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: tools/renium
 
       - name: Check formatting
@@ -88,6 +90,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             tools/renium
             tools/renium-plugin-sdk
@@ -159,6 +162,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: tools/renium
           key: ${{ matrix.target }}
 
