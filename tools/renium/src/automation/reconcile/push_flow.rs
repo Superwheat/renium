@@ -2561,6 +2561,20 @@ fn verified_or_scoped(
     (None, held)
 }
 
+/// Has the note of this sync tell again what Studio changes from now on in the
+/// `edited` files, or in all of them if this push keeps nothing of Studio.
+fn note_sent(
+    (context, bridge): (&BoundContext, &BridgeServer),
+    edited: Option<&BTreeSet<PathBuf>>,
+) -> Result<()> {
+    if edited.is_some_and(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    sent_aside(&pair_state(context, bridge)?.state, |path| {
+        edited.is_none_or(|edited| edited.contains(path))
+    })
+}
+
 /// Pushes what differs, also where the files are as held if values of them
 /// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
 /// of the project can say it, and `learned` what Studio held before.
@@ -2789,10 +2803,7 @@ fn push_compared_project(
         cache_input = cache_input.filter(|_| unheld.is_empty());
     }
     let edited = keeps_studio_changes.then(|| stage.edited());
-    if edited.as_ref().is_none_or(|edited| !edited.is_empty()) {
-        let is_sent = |path: &Path| edited.as_ref().is_none_or(|edited| edited.contains(path));
-        sent_aside(&pair_state(context, bridge)?.state, is_sent)?;
-    }
+    note_sent((context, bridge), edited.as_ref())?;
     let prior_differing_services = collect_prior_differing_services(
         context,
         scoped_moved,

@@ -20,6 +20,7 @@ pub(super) fn from_report(
             | NativeOperation::MemoryAreas
             | NativeOperation::Pace
             | NativeOperation::TestPanels
+            | NativeOperation::MeshWait
     ) {
         return Ok(None);
     }
