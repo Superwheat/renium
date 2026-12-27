@@ -192,6 +192,10 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
     }
     let mut alike: HashMap<(String, String), (usize, usize)> = HashMap::new();
     for ink in seen["inks"].as_array().into_iter().flatten() {
+        if ink["bare"] == true {
+            lines.extend(faint(ink, (across, down), (width, height, rgba)));
+            continue;
+        }
         let (Some(path), Some(frame), Some(expected)) = (
             ink["p"].as_str(),
             Area::read(&ink["box"], across, down),
@@ -253,6 +257,45 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
     for (index, more) in alike.into_values().filter(|(_, more)| *more > 0) {
         lines[index].1 += &format!(" (and {more} more like it)");
     }
+}
+
+/// Letters with nothing drawn behind them that hardly stand out from the world
+/// there.
+fn faint(
+    ink: &Value,
+    (across, down): (f64, f64),
+    (width, height, rgba): Pixels<'_>,
+) -> Option<Line> {
+    const LEAST: f64 = 1.7;
+    let light = |pixel: &[u8]| {
+        let part = |value: u8| (f64::from(value) / 255.).powf(2.2);
+        0.2126 * part(pixel[0]) + 0.7152 * part(pixel[1]) + 0.0722 * part(pixel[2]) + 0.05
+    };
+    let letters = Area::read(&ink["ink"], across, down)?;
+    let color = ink["color"].as_array()?;
+    let color = [0, 1, 2].map(|part| color.get(part).and_then(Value::as_u64).unwrap_or(0) as u8);
+    let own = light(&color);
+    let rim = (letters.height * 0.3).max(3.);
+    let side = |at: f64, most: u32| at.clamp(0., f64::from(most)) as usize;
+    let (left, right) = (letters.left, letters.left + letters.width);
+    let (top, bottom) = (letters.top, letters.top + letters.height);
+    let mut around = Vec::new();
+    for y in side(top - rim, height)..side(bottom + rim, height) {
+        let beside = (y as f64) < top - 1. || y as f64 > bottom + 1.;
+        for x in side(left - rim, width)..side(right + rim, width) {
+            if beside || (x as f64) < left - 1. || x as f64 > right + 1. {
+                let at = (y * width as usize + x) * 4;
+                let ground = light(&rgba[at..at + 3]);
+                around.push(own.max(ground) / own.min(ground));
+            }
+        }
+    }
+    let alike = around.iter().filter(|contrast| **contrast < LEAST).count();
+    (around.len() > 20 && alike * 10 >= around.len() * 6).then(|| {
+        let path = ink["p"].as_str().unwrap_or_default();
+        let line = "its text hardly stands out from the world behind it in this picture; a stroke or a background makes it readable";
+        (57., format!("{path}: {line}"))
+    })
 }
 
 /// How far right and low of the middle of `frame` its letters or its icon are
@@ -449,6 +492,16 @@ mod tests {
             told_of(&[square, bag(240, 230)], icon),
             ["Hud.Bag: its picture is drawn 5 px right of the middle"]
         );
+    }
+
+    #[test]
+    fn letters_over_a_world_of_their_own_brightness_are_named() {
+        let hud =
+            json!({ "p": "Hud.Coins", "ink": [100, 100, 60, 20], "color": WHITE, "bare": true });
+        let world = |color| [([0, 0, 800, 600], color), ([210, 206, 90, 28], WHITE)];
+        assert_eq!(told_of(&world([40, 90, 60]), hud.clone()), [""; 0]);
+        let told = told_of(&world([200, 215, 235]), hud);
+        assert!(told[0].starts_with("Hud.Coins: its text hardly stands out"));
     }
 
     #[test]

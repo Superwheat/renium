@@ -628,27 +628,30 @@ function BridgePluginRuntime.start(context)
 		end,
 		sounds = Config.followSounds,
 		load = Config.looks.load,
+		inTheWay = Config.looks.inTheWay,
 		effects = effects,
 		ground = whenNeeded("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
-		enlarge = function(undo, size)
+		enlarge = function(undo, size, level)
 			-- Studio drops a level that was written right before the size changes, so
 			-- the level is read before the size and set after it.
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
-			local best = nil
+			local set = nil
 			local function putBack()
-				if best then
-					renderQuality.putBack(best)
+				if set then
+					renderQuality.putBack(set)
 				end
 			end
 			table.insert(undo, putBack)
-			local device = RuntimeApi.enlarge(undo, size)
-			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
-			best.before[shown] = own
-			table.insert(undo, putBack)
-			device.quality = best
+			local device = if size then RuntimeApi.enlarge(undo, size) else nil
+			set = renderQuality.handle({ action = "set", values = { [shown] = level or renderQuality.maximum } })
+			set.before[shown] = own
+			if device then
+				table.insert(undo, putBack)
+				device.quality = set
+			end
 			return device
 		end,
 		set = function(instance, property, value)

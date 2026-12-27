@@ -8,7 +8,8 @@ local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
-		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis elseif side == Enum.NormalId.Top then roblox.Vector3.yAxis else error(side.Name)
+		local axis = roblox.Vector3[if side.Value % 3 == 0 then "xAxis" elseif side.Value % 3 == 1 then "yAxis" else "zAxis"]
+		return if side.Value < 3 then axis else -axis
 	end,
 }, { __index = roblox.Vector3 })
 local CFrame = setmetatable({
@@ -261,6 +262,13 @@ function Workspace.GetPartBoundsInBox(_, box, size, params)
 	return found
 end
 
+function Workspace.GetServerTimeNow()
+	return 1000.25
+end
+function Workspace.GetPartBoundsInRadius(_, center, radius, params)
+	return Workspace:GetPartBoundsInBox(CFrame.new(center), Vector3.one * 2 * radius, params or { list = {} })
+end
+
 local Players = new("Players", nil, { GetPlayerFromCharacter = function() end })
 local Run = { running = false, RenderStepped = signal(), PreAnimation = signal(), Heartbeat = signal() }
 function Run.IsRunning()
@@ -475,6 +483,7 @@ view = View.create({
 		end, function() end
 	end,
 	load = looks.load,
+	inTheWay = looks.inTheWay,
 	isPlace = looks.isPlace,
 	effects = Effects,
 	move = function(instance, parent)
@@ -492,7 +501,7 @@ view = View.create({
 local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
-		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, CanCollide = true, Anchored = true,
+		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, LocalTransparencyModifier = 0, CanCollide = true, Anchored = true,
 		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
 	}
 	for key, value in props or {} do
@@ -555,6 +564,19 @@ expect("a gem that hovers to be picked up", part(Workspace, "Gem", Vector3.new(1
 local ninja = dummy("Ninja", Vector3.new(-60, 0, 0), 180, Color3.new())
 new("Shirt", ninja)
 expect("a black skin under clothes", ninja, "")
+local board = part(Workspace, "Board", Vector3.new(-200, 5, 0), Vector3.new(10, 10, 1))
+local flush = part(Workspace, "Sign", Vector3.new(-200, 5, -0.5), Vector3.new(4, 4, 2), { Color = Color3.new(1, 0, 0) })
+local flickers = "Workspace.Sign: its Back side lies in the same plane as Workspace.Board over 4.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05"
+expect("a sign whose back is flush with that of its board", flush, flickers)
+flush.Color = board.Color
+expect("one that looks like its board", flush, "")
+flush.Color, flush.CFrame = Color3.new(1, 0, 0), CFrame.new(-200, 5, -0.45)
+expect("one that stands out by a little", flush, "")
+flush.CFrame = CFrame.new(-200, 5, -0.5)
+local cover = part(Workspace, "Cover", Vector3.new(-200, 5, 1), Vector3.new(10, 10, 1))
+expect("one behind another board", flush, "")
+cover.Parent = nil
+part(Workspace, "Pin", Vector3.new(-200, 5, -3), Vector3.new(1, 1, 1))
 voxel = { Enum.Material.Water, 1, math.huge }
 expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140), Vector3.new(1, 1, 3), { CanCollide = false }), "")
 voxel = { Enum.Material.Grass, 1, math.huge }
@@ -849,6 +871,12 @@ assert(shut.hidden == "Roof" and shut.seen == 2, "Hidden from everywhere: the cl
 local function camera()
 	return new("Camera", nil, {
 		CameraType = Enum.CameraType.Custom, CFrame = CFrame.new(1, 2, 3), Focus = CFrame.new(4, 5, 6), FieldOfView = 70, ViewportSize = Vector2.new(1920, 1080),
+		ViewportPointToRay = function(self)
+			return { Origin = self.CFrame.Position, Direction = self.CFrame.LookVector }
+		end,
+		WorldToViewportPoint = function(self, point)
+			return nil, self.CFrame:PointToObjectSpace(point).Z < 0
+		end,
 	})
 end
 local eye = camera()
@@ -879,6 +907,21 @@ for _, case in {
 	assert(haze.Density == 0.4, "and is put back")
 end
 ridge.Parent, haze.Parent = nil, nil
+
+for note, from in {
+	["Workspace.Board hides it from there"] = { -200, 5, 30 },
+	[""] = { -200, 5, -30 },
+} do
+	local seen = view.cameraCapture({ action = "prepare", path = "Workspace.Pin", position = from }, nil, "lease")
+	assert(seen.ok and (seen.note or "") == note, seen.error or seen.note)
+	view.release()
+end
+local close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, 10 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(close.note == nil, close.note)
+view.release()
+close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(close.note == "Workspace.Board hides that point from there; the camera: Workspace.Board is right in front of it and fills 100 % of the picture", close.note)
+view.release()
 
 local wrong = view.cameraCapture({ action = "prepare", path = "Nobody", hideUi = true }, nil, "lease")
 assert(not wrong.ok and string.find(wrong.error, "Nobody") and StarterGui.ShowDevelopmentGui, "A wrong path leaves nothing hidden")
@@ -980,6 +1023,10 @@ delayed[#delayed]()
 assert(not flash.Enabled, "and is as it was afterwards")
 
 Run.running = true
+eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, 20), Vector3.new(-200, 5, 0))
+expect("what flickers in view of a player", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1Sign")))
+eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, -20), Vector3.new(-200, 5, 0))
+expect("and what flickers on the far side", nil, "")
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
@@ -1002,6 +1049,7 @@ end)
 beats, beatsPerFrame = 0, 5
 local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true, sounds = true }, nil, "lease")
 assert(lent.ok and lent.held, lent.error or "The game's camera script does not win a frame")
+assert(lent.ahead, "A film knows the time of the server")
 beatsPerFrame = 1
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -1176,7 +1224,7 @@ end)
 local fading = "the light: Ambient, ClockTime, ColorCorrectionEffect.Brightness still changing, so take the picture again once it has settled"
 assert(saidOfView() == fading, saidOfView())
 passes(1)
-near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8, LocalTransparencyModifier = 0 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one, { LocalTransparencyModifier = 0 }) }
+near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one) }
 assert(string.find(saidOfView(), "^the camera: it is inside [%w%.]*Wall$"), saidOfView())
 near[1].Parent, near[2].Parent = nil, nil
 

@@ -59,8 +59,11 @@ pub(crate) mod recording;
 #[cfg(target_os = "macos")]
 mod recording_apple;
 mod recording_audio;
+mod recording_event;
+mod recording_jumps;
 #[cfg(windows)]
 mod recording_media;
+mod recording_notes;
 #[cfg(not(target_os = "macos"))]
 mod recording_nvidia;
 mod recording_picture;
@@ -7344,6 +7347,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         None => (None, None),
     };
     let mut wanted = taken_from.unwrap_or_else(|| args.view.clone());
+    wanted.level = args.view.level.or(wanted.level);
     let size = args.size.as_deref().map(device::resolution).transpose()?;
     wanted.aspect = size.map(|(width, height)| f64::from(width) / f64::from(height));
     let in_studio = || use_studio || client_is_in_studio();
@@ -7402,7 +7406,7 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         let look = json!({
             "ui": sees_ui,
             "boxes": args.like.is_some(),
-            "path": args.crop.as_ref().or(args.annotate.as_ref()),
+            "path": args.crop_kind().1.or(args.annotate.as_deref()),
             "token": token,
             "world": args.preview.is_none() && (args.view.look_at.is_none() || thing.is_some() && args.view.play.is_empty()),
             "target": thing,
@@ -7549,6 +7553,8 @@ pub(super) struct View {
     target: BridgeTarget,
     player: Option<String>,
     said: Value,
+    /// How many seconds the game's clock is ahead of this computer's.
+    ahead: f64,
     /// No device was simulated before it was drawn in a size of its own.
     undressed: bool,
 }
@@ -7568,7 +7574,8 @@ impl View {
             args.fov.is_none() || !nothing,
             "--fov goes with --look-at or --from"
         );
-        if nothing && !args.no_ui && !args.lit && watched.is_none() {
+        let plain = !args.no_ui && !args.lit && args.level.is_none();
+        if nothing && plain && watched.is_none() {
             return Ok(None);
         }
         let point = args
@@ -7619,6 +7626,7 @@ impl View {
                 "sounds": watched.map(|watched| watched.sounds),
                 "size": watched.and_then(|watched| watched.size),
                 "light": args.lit,
+                "level": args.level,
                 "clear": args.clear,
                 "aspect": args.aspect,
                 "seconds": watched.map(|watched| watched.seconds),
@@ -7659,7 +7667,8 @@ impl View {
             );
         }
         let device = said["device"].take();
-        for key in ["ok", "token", "held", "at", "clear"] {
+        let ahead = said["ahead"].as_f64().unwrap_or_default();
+        for key in ["ok", "token", "held", "at", "clear", "ahead"] {
             said[key].take();
         }
         if let Some(from) = said["from"].as_array_mut() {
@@ -7674,6 +7683,7 @@ impl View {
             target,
             player: player.map(str::to_string),
             said: compact_json(said),
+            ahead,
             undressed: device["action"] == "stop",
         };
         if device.is_object()
@@ -8080,26 +8090,59 @@ pub(crate) fn absolute_from_cwd(path: PathBuf) -> PathBuf {
     }
 }
 
-pub(crate) fn shot_command(args: ShotArgs) -> Result<()> {
+pub(crate) fn shot_command(mut args: ShotArgs) -> Result<()> {
     if let Some(times) = &args.frames_ms {
         return crate::automation::commands::shot_frames(&args, times);
     }
-    let output = args.path.or(args.output).map(absolute_from_cwd);
-    run_input_command(
-        op::SHOT,
-        json!({
-            "sameAs": args.same_as.map(absolute_from_cwd),
+    let output = args.path.take().or(args.output.take());
+    let output = output.map(absolute_from_cwd);
+    let ask = |args: &ShotArgs, output: Option<&Path>| {
+        let asked = json!({
+            "sameAs": args.same_as.clone().map(absolute_from_cwd),
             "output": output,
             "player": args.player,
             "studio": args.studio,
             "client": args.client,
             "view": args.view,
-            "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.map(absolute_from_cwd),
+            "preview":args.preview,"previewSet":args.preview_set,"languages":args.languages,"crop":args.crop,"size":args.size,"annotate":args.annotate,"waitAssets":args.wait_assets,"like":args.like.clone().map(absolute_from_cwd),
             "noSettle": args.no_settle,
-        }),
-        &args.bridge,
-        true,
-    )
+        });
+        input_command_result(op::SHOT, asked, &args.bridge, true)
+    };
+    let levels = std::mem::take(&mut args.levels);
+    if levels.is_empty() {
+        return print_json_result(&ask(&args, output.as_deref())?, false);
+    }
+    let mut result = Value::Null;
+    let mut sheet = None;
+    for (index, level) in levels.iter().enumerate() {
+        args.view.level = Some(*level);
+        let shot = ask(&args, None)?;
+        let path = shot["path"].as_str().context("There is no picture")?;
+        let (pixels, size) = crate::system::picture::rgba(&fs::read(path)?)?;
+        let _ = fs::remove_file(path);
+        let rgb = pixels.chunks_exact(4).flat_map(|pixel| &pixel[..3]);
+        let rgb = rgb.copied().collect::<Vec<_>>();
+        sheet
+            .get_or_insert_with(|| recording_review::Sheet::filled(size, levels.len(), None, 1.0))
+            .add_sized(index, &rgb, size, &level.to_string());
+        if index == 0 {
+            result = shot;
+        }
+    }
+    let output = match output {
+        Some(output) => output,
+        None => captures::new_file("shot", "png")?,
+    };
+    if let Some(sheet) = sheet {
+        sheet.save(&output)?;
+    }
+    result["path"] = json!(output.display().to_string());
+    result["levels"] = json!(levels);
+    for key in ["width", "height", "clickAs"] {
+        result[key].take();
+    }
+    print_json_result(&compact_json(result), false)
 }
 
 pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
@@ -8113,6 +8156,8 @@ pub(crate) fn record_start_command(args: RecordStartArgs) -> Result<()> {
             "client": args.client,
             "fps": args.fps,
             "maxSeconds": args.max_seconds,
+            "when": args.when,
+            "timeout": args.timeout,
             "quality": args.quality,
             "size": args.size,
             "audio": !args.no_audio,
@@ -8134,8 +8179,9 @@ pub(crate) fn record_end_command(args: RecordEndArgs) -> Result<()> {
         }),
     )?
     .context("No Renium recording is active")?;
-    if !args.no_review && result["video"] != false {
-        recording_review::attach_review(&mut result, &args.review);
+    if result["video"] != false {
+        let review = (!args.no_review).then_some(&args.review);
+        recording_review::attach_review(&mut result, review);
     }
     print_tables(&result)
 }

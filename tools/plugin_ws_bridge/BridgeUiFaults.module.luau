@@ -872,16 +872,21 @@ local function sameColor(a, b): boolean
 end
 
 -- Letters in the color of the one plain box that is drawn behind them, with
--- nothing between the two and nothing on top.
-local function lostText(element, seen, say)
+-- nothing between the two and nothing on top. What stands behind letters with
+-- nothing drawn there only the capture shows.
+local function lostText(element, seen, say, inks)
 	local ink = element.ink
 	if ink == nil or element.hidden or element.turned or element.color == nil or element.outlined or area(ink) == 0 then
 		return
 	end
 	local behind = if element.back > 0.05 then element else nil
-	local plain = behind ~= nil and sameColor(element.color, element.ground)
+	local plain, bare = behind ~= nil and sameColor(element.color, element.ground), behind == nil
 	for _, other in if plain or behind then {} else seen do
 		plain = plain or other.order < element.order and other.back >= 0.95 and sameColor(element.color, other.ground)
+		bare = bare and (other == element or not other.drawn or sharedArea(other, ink) == 0)
+	end
+	if bare then
+		table.insert(inks, { p = element, ink = ink, color = element.color, bare = true })
 	end
 	if not plain then
 		return
@@ -921,7 +926,7 @@ function BridgeUiFaults.find(elements, screen)
 			for _, rule in rules do
 				rule(element, say, screen, inks)
 			end
-			lostText(element, seen, say)
+			lostText(element, seen, say, inks)
 		end
 	end
 	local tops = {}

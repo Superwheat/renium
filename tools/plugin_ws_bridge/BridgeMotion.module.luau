@@ -14,6 +14,9 @@ local HELD = 4
 -- run is over by then.
 local PASSING = 0.3
 local MOST_MARKERS = 6
+-- Who walked could have come this far, in studs, and came no further than that.
+local WALKED = 8
+local STAYED = 2
 local FIGURES = 8
 local FIGURE_NAME = "ReniumMotion"
 local PART = "ReniumPart"
@@ -542,6 +545,35 @@ function BridgeMotion.create(context)
 		end
 	end
 
+	-- Follows this client's player, and gives where it walked on the spot.
+	local function strides()
+		local halts, last = {}, nil
+		return halts, function(t: number)
+			local character = Players.LocalPlayer and Players.LocalPlayer.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = humanoid and humanoid.RootPart
+			local way = if root and not humanoid.Sit then humanoid.MoveDirection else Vector3.zero
+			if way.Magnitude < 0.1 then
+				last = nil
+			elseif last == nil or ((root.Position - last.at) * LEVEL).Magnitude > STAYED then
+				last = { at = root.Position, from = t, to = t }
+			else
+				last.to = t
+				if not last.told and (t - last.from) * humanoid.WalkSpeed > WALKED then
+					last.told = true
+					local solid = RaycastParams.new()
+					solid.RespectCanCollide = true
+					solid:AddToFilter(character)
+					for _, height in { 0, -1.5 } do
+						local ahead = workspace:Raycast(root.Position + Vector3.yAxis * height, way.Unit * 5, solid)
+						last.by = last.by or ahead and ahead.Instance
+					end
+					table.insert(halts, last)
+				end
+			end
+		end
+	end
+
 	-- What keeps a rig from moving as it should.
 	function api.rigFaults(model)
 		local lines, say = linesOf(model)
@@ -875,6 +907,7 @@ function BridgeMotion.create(context)
 		end
 		local camera = workspace.CurrentCamera
 		local clock, frames, played = 0, {}, {}
+		local halts, stride = strides()
 		local params = RaycastParams.new()
 		params.IgnoreWater = true
 		params.RespectCanCollide = rig ~= nil
@@ -925,6 +958,7 @@ function BridgeMotion.create(context)
 					run.to, run.weight, run.length, run.speed = t, math.max(run.weight, track.WeightCurrent), track.Length, track.Speed
 				end
 			elseif target == nil then
+				stride(t)
 				local place, before = camera.CFrame, frames[#frames]
 				local scripted, through = camera.CameraType == Enum.CameraType.Scriptable, nil
 				local way = if before then place.Position - before.place.Position else Vector3.zero
@@ -955,6 +989,12 @@ function BridgeMotion.create(context)
 			if #kept >= 5 and rig == nil then
 				facts.shots, facts.shake = BridgeMotion.camera(kept, say)
 				facts.follows = followings(kept, say)
+				for _, halt in halts do
+					local began, ended = math.max(halt.from - start, 0), math.min(halt.to - start, seconds)
+					if ended - began > 0.5 then
+						say(84, `the player walked on the spot {during(began, ended)}{if halt.by then ", against %s" else ""}`, halt.by)
+					end
+				end
 			end
 			if #kept < 5 or rig == nil then
 				return lines, if next(facts) then facts else nil

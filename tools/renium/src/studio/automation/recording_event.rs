@@ -1,0 +1,155 @@
+//! What a recording waits for before it begins, as `rs --when` asks.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, ensure};
+use serde_json::{Value, json};
+
+use super::recording::{Timed, queue_depth};
+use super::{fixed_wait_seconds, screen_condition, wait_condition_body};
+use crate::automation::op;
+use crate::studio::performance::now_ms;
+use crate::system::LockRecover;
+
+/// Seconds between two looks at the condition.
+const INTERVAL: f64 = 0.05;
+/// How many pictures are kept until the news of the event is here.
+const KEPT: usize = 12;
+/// The news is never older than this.
+const LATEST_MS: f64 = 5000.0;
+
+pub(super) struct Event {
+    condition: String,
+    news: Mutex<Option<Result<Instant, String>>>,
+    began: AtomicU64,
+}
+
+impl Event {
+    pub(super) fn new(condition: String) -> Result<Arc<Self>> {
+        if fixed_wait_seconds(&condition).is_none() && !screen_condition(&condition) {
+            wait_condition_body(&condition)?;
+        }
+        Ok(Arc::new(Self {
+            condition,
+            news: Mutex::default(),
+            began: AtomicU64::new(0),
+        }))
+    }
+
+    /// Asks as `rbx wait` does, on the client `of` names.
+    pub(super) fn watch(self: &Arc<Self>, root: PathBuf, of: Value, timeout: f64) {
+        let mut wait = json!({
+            "condition": self.condition,
+            "timeout": timeout,
+            "interval": INTERVAL,
+            "noSettle": true,
+            "result": "DateTime.now().UnixTimestampMillis",
+        });
+        for key in ["player", "client"] {
+            wait[key] = of[key].clone();
+        }
+        let event = Arc::clone(self);
+        thread::spawn(move || {
+            let answer = crate::daemon::try_scoped_daemon_control_request(op::WAIT, &root, wait);
+            let news = match answer {
+                Ok(Some(answer)) if answer["ok"] != false => {
+                    let ago = answer["result"].as_f64().map(|at| now_ms() as f64 - at);
+                    let ago = ago.unwrap_or_default().clamp(0.0, LATEST_MS);
+                    let ago = Duration::from_secs_f64(ago / 1000.0);
+                    Ok(Instant::now().checked_sub(ago).unwrap_or_else(Instant::now))
+                }
+                Ok(answer) => Err(answer
+                    .and_then(|answer| Some(answer["error"].as_str()?.to_string()))
+                    .unwrap_or_else(|| "Renium stopped waiting".into())),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            *event.news.lock_recover() = Some(news);
+        });
+    }
+
+    /// Takes pictures until it happens, and leaves those from that moment on.
+    pub(super) fn come(
+        &self,
+        first: Timed,
+        stop: &AtomicBool,
+        mut next: impl FnMut() -> Result<Option<Timed>>,
+    ) -> Result<VecDeque<Timed>> {
+        let most = queue_depth(&first.0).min(KEPT);
+        let mut kept = VecDeque::from([first]);
+        let at = loop {
+            if let Some(news) = self.news.lock_recover().take() {
+                break news.map_err(|why| anyhow!("Nothing was recorded: {why}"))?;
+            }
+            ensure!(
+                !stop.load(Ordering::Relaxed),
+                "Nothing was recorded: the recording ended before `{}` held",
+                self.condition
+            );
+            if let Some(picture) = next()? {
+                if kept.len() >= most {
+                    kept.pop_front();
+                }
+                kept.push_back(picture);
+            }
+        };
+        while kept.get(1).is_some_and(|(_, shown)| *shown <= at) {
+            kept.pop_front();
+        }
+        if let Some((_, shown)) = kept.front_mut() {
+            *shown = at.max(*shown);
+        }
+        Ok(kept)
+    }
+
+    pub(super) fn begins(&self, unix_seconds: f64) {
+        (self.began).store((unix_seconds * 1000.0) as u64, Ordering::Relaxed);
+    }
+
+    /// When the recording began, once it has.
+    pub(super) fn began(&self) -> Option<u64> {
+        Some(self.began.load(Ordering::Relaxed)).filter(|began| *began > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::automation::recording_picture::Picture;
+
+    #[test]
+    fn a_film_begins_with_the_picture_on_view_when_it_happened() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let picture = |shade: u8| Picture::new((2, 2, vec![shade; 16]), false).unwrap();
+        let event = Event::new("Round.State == \"Playing\"".into()).unwrap();
+        assert!(event.began().is_none());
+        let mut shown = 0;
+        let stop = AtomicBool::new(false);
+        let film = event.come((picture(0), at(0)), &stop, || {
+            shown += 1;
+            if shown == 30 {
+                *event.news.lock_recover() = Some(Ok(at(410)));
+            }
+            Ok(Some((picture(shown as u8), at(shown * 16))))
+        });
+        let film = film.unwrap();
+        // The picture of 400 ms stands until that of 416 ms.
+        assert!(film[0] == (picture(25), at(410)));
+        assert!(film[1] == (picture(26), at(416)));
+        assert_eq!(film.len(), 6);
+
+        *event.news.lock_recover() = Some(Err("Timed out after 1s".into()));
+        let failed = event.come((picture(0), at(0)), &stop, || Ok(None));
+        let failed = failed.err().unwrap().to_string();
+        assert_eq!(failed, "Nothing was recorded: Timed out after 1s");
+        stop.store(true, Ordering::Relaxed);
+        let ended = event.come((picture(0), at(0)), &stop, || Ok(None));
+        assert!(ended.err().unwrap().to_string().contains("before `Round"));
+        assert!(Event::new("1 +".into()).is_err());
+    }
+}

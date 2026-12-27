@@ -281,6 +281,7 @@ pub(crate) fn check(command: Commands) -> Result<()> {
         Commands::Test(test) if test.offline.is_some() => Ok(()),
         Commands::Test(test) => check_play(&test.into_play_args()).map(drop),
         Commands::Input(input) => commands::check_input(input),
+        Commands::Shot(shot) => commands::check_shot(&shot),
         Commands::ScriptEdit(edit) => script_edit::check(edit),
         Commands::External(args) => crate::plugins::check(args),
         _ => Ok(()),
