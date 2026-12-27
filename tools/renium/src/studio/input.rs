@@ -1438,7 +1438,7 @@ mod platform {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     restored = true;
                 }
-                match native_viewport_candidate(hwnd, pid) {
+                match viewport_candidate((hwnd, &title), pid) {
                     Ok(Some(view)) => {
                         return Ok(Some((window_label(pid, &title, restored), view)));
                     }
@@ -1508,6 +1508,34 @@ mod platform {
     }
 
     const ENGINE_WIDGET: &str = "RBX::Studio::QEngineWidget";
+
+    /// The 3D view in this window of Studio. The helper inside Studio tells it in
+    /// one request. Only where that cannot be asked, Windows UI Automation asks
+    /// window after window, and Studio answers each between two of its frames.
+    fn viewport_candidate(
+        (top, title): (isize, &str),
+        pid: u32,
+    ) -> Result<Option<CaptureCandidate>> {
+        let view = match crate::studio::native::serializer::view_in(pid, title) {
+            Ok(view) => view,
+            Err(error) => {
+                crate::app::output::log_global(
+                    5,
+                    format_args!("[renium] the helper does not tell the view: {error:#}"),
+                );
+                return native_viewport_candidate(top, pid);
+            }
+        };
+        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        Ok(view.and_then(|view| {
+            let (width, height) = visible_client_size(view as HWND)?;
+            Some(CaptureCandidate {
+                hwnd: view as isize,
+                width,
+                height,
+            })
+        }))
+    }
 
     // Qt gives every native child the same Win32 class. Its accessibility provider
     // exposes the actual C++ widget class, including the engine's rendering widget.
