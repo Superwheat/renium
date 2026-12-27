@@ -31,6 +31,11 @@ local ALIKE = 4
 -- How many emitters a look follows through the walls around them.
 local MOST_FLOWN = 20
 local FLOWN_SECONDS = 0.01
+-- How far around the camera a client looks for what lets players through, how
+-- many parts it looks at, and how many it asks the server about.
+local WALKED = 60
+local MOST_WALKED = 600
+local MOST_SOFT = 100
 -- How far off particles are still looked at for a picture of a running game.
 local SEEN_EFFECT = 100
 local MOST_LOADED = 300
@@ -1805,6 +1810,37 @@ function BridgeLooks.create(context)
 		return withParticles(linesFor(things, onlySpawn()), emittersIn(things), 1)
 	end
 
+	-- What near the camera of a client looks solid and lets players through: the
+	-- middle of each part and its path.
+	local function softNear()
+		local params, soft = OverlapParams.new(), {}
+		params.MaxParts = MOST_WALKED
+		for _, part in workspace:GetPartBoundsInRadius(workspace.CurrentCamera.CFrame.Position, WALKED, params) do
+			if not part.CanCollide and part.Anchored and part.Transparency < 0.5 and #soft < MOST_SOFT then
+				local at, size, wide = part.Position, part.Size, STOPS.X
+				if (if size.X < wide then 1 else 0) + (if size.Y < wide then 1 else 0) + (if size.Z < wide then 1 else 0) < 2 then
+					table.insert(soft, { at.X, at.Y, at.Z, context.pathOf(part) })
+				end
+			end
+		end
+		return if #soft > 0 then soft else nil
+	end
+
+	-- Which of the parts that a client named are solid here.
+	local function solidOf(soft)
+		local solid = {}
+		for index, one in soft do
+			local at = Vector3.new(one[1], one[2], one[3])
+			for _, part in workspace:GetPartBoundsInRadius(at, 0.05) do
+				if part.CanCollide and (part.Position - at).Magnitude < 0.05 then
+					table.insert(solid, index)
+					break
+				end
+			end
+		end
+		return solid
+	end
+
 	-- What of the light changed last, each with the two last moments.
 	local fades = {}
 	function api.watchLight()
@@ -1858,8 +1894,12 @@ function BridgeLooks.create(context)
 	end
 
 	-- Both halves for a picture that was just taken, with the size of the screen
-	-- in the units a click takes. A fault in the looking never fails a picture.
+	-- in the units a click takes, or which of the `soft` parts of a client the
+	-- server has solid. A fault in the looking never fails a picture.
 	function api.looks(params)
+		if params.soft then
+			return { ok = true, solid = solidOf(params.soft) }
+		end
 		local _, _, screen = context.screenArea()
 		local size = screen:Max(workspace.CurrentCamera.ViewportSize)
 		local result = { ok = true, viewportWidth = size.X, viewportHeight = size.Y }
@@ -1883,6 +1923,7 @@ function BridgeLooks.create(context)
 			if ok then
 				if params.target == nil and RunService:IsRunning() and RunService:IsClient() then
 					sayView(lines)
+					result.soft = softNear()
 				end
 				result.world, result.looked = lines, rest
 			else

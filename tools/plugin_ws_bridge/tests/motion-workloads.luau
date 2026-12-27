@@ -213,6 +213,14 @@ do
 	holds("a camera moved every second frame", (filmed(function(_, number)
 		return CFrame.new(0.3 * (number // 2 + number % 2 * 0.02), 5, 0)
 	end)), "stands still in 5", "BindToRenderStep")
+	local function hit(stays)
+		return (filmed(function(t)
+			local by = if t > 0.5 and t < 0.9 then 0.9 - t else 0
+			return CFrame.Angles(0.15 * by * math.sin(60 * t) + (if t > 0.5 then stays * math.min(t - 0.5, 0.2) else 0), 0, 0)
+		end))
+	end
+	clean("a hit after which the view comes back", hit(0))
+	holds("a hit that leaves the view turned", hit(0.6), "the view stays turned by 7 degrees after the shake that ends at 0.")
 	holds("a wall and a tilt", (filmed(function(t, number)
 		return CFrame.new(20 * eased(t / 2), 5, 0) * CFrame.Angles(0, 0, math.rad(20 * t)), if number == 60 then "Workspace.Wall" else nil
 	end)), "the camera goes through Workspace.Wall at 1.00 s", "tilted 40 degrees at 2.00 s")

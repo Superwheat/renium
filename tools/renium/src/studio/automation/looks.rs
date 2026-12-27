@@ -32,6 +32,41 @@ pub(super) fn ask(
         .unwrap_or_else(|error| json!({ "problem": error.to_string() }))
 }
 
+/// Asks the server which of the parts that look solid to a player and let them
+/// through are solid there. Around the same parts as a moment ago it is not
+/// asked again.
+pub(super) fn let_through(bridge: &BridgeServer, soft: Value) -> Option<Line> {
+    static LAST: Mutex<Option<(Instant, Value, Option<Line>)>> = Mutex::new(None);
+    let parts = soft.as_array()?;
+    if let Some((at, asked, line)) = &*LAST.lock_recover()
+        && at.elapsed() < Duration::from_secs(30)
+        && *asked == soft
+    {
+        return line.clone();
+    }
+    let solid = ask(bridge, BridgeTarget::Server, None, json!({ "soft": soft }));
+    let line = through_line(parts, &solid["solid"]);
+    if solid["ok"] == true {
+        *LAST.lock_recover() = Some((Instant::now(), soft, line.clone()));
+    }
+    line
+}
+
+fn through_line(parts: &[Value], solid: &Value) -> Option<Line> {
+    let solid = solid.as_array()?;
+    let first = parts.get(solid.first()?.as_u64()? as usize - 1)?[3].as_str()?;
+    let more = match solid.len() - 1 {
+        0 => String::new(),
+        more => format!(" and through {more} more parts around it"),
+    };
+    Some((
+        77.,
+        format!(
+            "{first}: players walk through it{more}: CanCollide is on on the server and off on the client"
+        ),
+    ))
+}
+
 /// The faults in what a runtime saw, and Edit under `edit` with it.
 pub(super) fn lines(seen: &Value, picture: Option<Pixels<'_>>) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -428,6 +463,24 @@ mod tests {
             .into_iter()
             .map(|(_, line)| line)
             .collect()
+    }
+
+    #[test]
+    fn what_only_the_server_holds_solid_is_named_once() {
+        let part = |name: &str| json!([1.5, 2, 3, name]);
+        let parts = [
+            part("Workspace.Bed"),
+            part("Workspace.Fern"),
+            part("Workspace.Sofa"),
+        ];
+        assert!(through_line(&parts, &json!([])).is_none());
+        assert!(through_line(&parts, &Value::Null).is_none());
+        let line = |solid: Value| through_line(&parts, &solid).unwrap().1;
+        assert!(line(json!([3])).starts_with("Workspace.Sofa: players walk through it: "));
+        assert!(
+            line(json!([1, 3]))
+                .starts_with("Workspace.Bed: players walk through it and through 1 more parts")
+        );
     }
 
     /// The picture is drawn at twice the size the boxes are given in.

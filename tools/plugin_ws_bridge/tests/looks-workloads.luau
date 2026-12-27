@@ -499,7 +499,7 @@ local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
 		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, CanCollide = true, Anchored = true,
-		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
+		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block, LocalTransparencyModifier = 0,
 	}
 	for key, value in props or {} do
 		fields[key] = value
@@ -1235,6 +1235,22 @@ passes(1)
 near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8, LocalTransparencyModifier = 0 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one, { LocalTransparencyModifier = 0 }) }
 assert(string.find(saidOfView(), "^the camera: it is inside [%w%.]*Wall$"), saidOfView())
 near[1].Parent, near[2].Parent = nil, nil
+-- What stops players on the server and not on their screens.
+near = {
+	part(Workspace, "Bed", Vector3.new(4, 2, 0), Vector3.new(6, 3, 8), { CanCollide = false }),
+	part(Workspace, "Sofa", Vector3.new(9, 2, 0), Vector3.new(6, 3, 2)),
+	part(Workspace, "Cable", Vector3.new(2, 2, 0), Vector3.new(0.2, 0.2, 8), { CanCollide = false }),
+	part(Workspace, "Steam", Vector3.new(1, 2, 0), Vector3.new(4, 4, 4), { CanCollide = false, Transparency = 0.8 }),
+}
+local soft = looks.looks({ world = true }).soft
+assert(#soft == 1 and soft[1][1] == 4 and soft[1][4] == "Workspace.Bed", "One can be walked through")
+assert(#looks.looks({ soft = soft }).solid == 0, "It is the same here")
+near[1].CanCollide = true
+assert(looks.looks({ soft = { { 4, 2, 9, "Elsewhere" }, soft[1] } }).solid[1] == 2, "The server has it solid")
+for _, one in near do
+	one.Parent = nil
+end
+near = {}
 
 services.StudioService = {}
 services.EncodingService = {

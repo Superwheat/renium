@@ -7415,6 +7415,10 @@ pub(crate) fn shot_result(args: &ShotArgs, bridge: &BridgeServer) -> Result<Valu
         if play_running && args.preview.is_none() && args.view.look_at.is_none() {
             seen["edit"] = looks::ask(bridge, BridgeTarget::Edit, None, json!({ "world": true }));
         }
+        let through = looks::let_through(bridge, seen["soft"].take());
+        if let (Some((weight, line)), Some(world)) = (through, seen["world"].as_array_mut()) {
+            world.push(json!({ "w": weight, "t": line }));
+        }
         seen
     };
     let look = || {
