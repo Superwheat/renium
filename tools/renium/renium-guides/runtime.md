@@ -44,7 +44,7 @@ In Edit there are only the modules, the services, `change`, `till`, `saved`, `se
 rbx l --server "return stand(me, workspace.Lobby.Coin), change(function() return DataService.get(me).Coins end, function() Shop.Buy(me, 'Sword') end)"
 ```
 
-- `stand(who, where)` puts a character on a part, model, position or CFrame, or beside a player or NPC, and turns the player's camera to where it faces. It returns `on`, `at`, `touched`, and only when it happened `died`, `moved` (the game took it elsewhere), `falling` or `gone` (the part was removed, such as a pickup).
+- `stand(who, where)` puts a character on a part, model, position or CFrame, or beside a player or NPC, and turns the player's camera to where it faces. It returns `on`, `at`, `touched`, and only when it happened `died`, `moved` (the game took it elsewhere), `falling` or `gone` (the part was removed, such as a pickup). When the chunk does not return that, a `note` tells it.
 - `change(what, act, seconds)` reads `what` (a function, a value object or a table of them), runs `act`, and returns `before`, `after` and `seconds` once the value has changed and rests. Without a change it ends after 5 s.
 - `till(condition, seconds)` returns the condition's value and the seconds it took, or `false` and the last value (10 s).
 - `dummy(where)` puts a copy of your character there to hit, without shield, scripts and tool. Server only.
