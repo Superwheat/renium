@@ -9270,9 +9270,11 @@ mod play_state_tests {
         let runs = Arc::new(AtomicBool::new(true));
         let bridge = fixture();
         let running = Arc::clone(&runs);
-        data_model(&bridge, edit_info("edit", 20), move |_| {
-            json!({ "ok": true, "running": running.load(Ordering::Relaxed), "mode": "play" })
-        });
+        data_model(
+            &bridge,
+            edit_info("edit", 20),
+            move |_| json!({ "ok": true, "running": running.load(Ordering::Relaxed), "mode": "play" }),
+        );
         runs_in(&bridge, 0, "edit", studio.id());
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
