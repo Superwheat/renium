@@ -1344,7 +1344,7 @@ end
 do
 	local schema = require("../BridgePropertySchema.module")
 	local database = require("@lune/serde").decode("json", fs.readFile("tools/vendor/rbx-dom/rbx_dom_lua/src/database.json"))
-	local candidates = schema.buildCandidatesFromSchemas(schema.buildSchemasFromRbxDom(database, { Vector3 = 1, String = 2 }))
+	local candidates = schema.buildCandidatesFromSchemas(schema.buildSchemasFromRbxDom(database, { Vector3 = 1, String = 2 }, {}))
 	assert(table.find(candidates.LocalizationTable, "Contents"), "a table's translations are synced")
 	local relevant = schema.makeExportPropertyFilter(database, candidates)
 	for _ = 1, 2 do

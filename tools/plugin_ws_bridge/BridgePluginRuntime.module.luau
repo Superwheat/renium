@@ -255,6 +255,9 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
+	-- Studio offers to end a plugin that works for 10 s without a break, and on
+	-- a very busy computer the start alone takes as long.
+	local pause = ParallelModule.newWorkBudget(1)
 	local WatchdogModule = requireChildModule("BridgeWatchdog")
 	Config.watchdog = WatchdogModule.new()
 	local stopWatchdogHeartbeat = Config.watchdog.startHeartbeatMonitor(RunService)
@@ -283,6 +286,7 @@ function BridgePluginRuntime.start(context)
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
 	local RbxDomDatabase = RbxDomModule.database
+	pause()
 	local reportLiveSyncMoved
 	sessionLock = SessionLockModule.create(
 		Config.bridgeRuntimeId,
@@ -429,6 +433,7 @@ function BridgePluginRuntime.start(context)
 	Config.collisionGroups = CollisionGroupsModule
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
+	pause()
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
 		transactionExpectations[transactionId] = params
@@ -1964,15 +1969,7 @@ function BridgePluginRuntime.start(context)
 		end
 
 		Config.studioChanges.configurePropertyCandidates(EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
-		local classCount, propertyCount = PropertySchemaModule.countCandidates(EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS)
-
-		return {
-			ok = true,
-			classCount = classCount,
-			propertyCount = propertyCount,
-			configuredClassCount = configuredClassCount,
-			configuredPropertyCount = configuredPropertyCount,
-		}
+		return { ok = true, classCount = configuredClassCount, propertyCount = configuredPropertyCount }
 	end
 
 	local function configureExportOptions(payload: any): { [string]: any }
@@ -5196,6 +5193,7 @@ function BridgePluginRuntime.start(context)
 			end, { circuitBreaker = true })
 		)
 	end
+	pause()
 	ConnectionModule.create({
 		plugin = plugin,
 		config = Config,

@@ -198,6 +198,20 @@ fn build_worker_threads() {
     BUILDING_WORKER_THREADS.get_or_init(|| ());
 }
 
+/// What the caller has open besides the three streams, such as a lock of its
+/// shell, is not for the programs that start from here: a background process or
+/// a Studio would keep it for as long as it runs.
+#[cfg(unix)]
+fn keep_open_files_from_programs() {
+    let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    for file in open.filter_map(|file| file.file_name().to_str()?.parse().ok()) {
+        if file > libc::STDERR_FILENO {
+            // SAFETY: this sets a flag of the descriptor.
+            unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+}
+
 /// An empty or relative folder variable counts as unset, as the XDG
 /// specification has it, and without HOME the account's own folder stands.
 #[cfg(unix)]
@@ -216,7 +230,10 @@ fn settle_folder_variables() {
 fn main() -> ExitCode {
     settle_allocator();
     #[cfg(unix)]
-    settle_folder_variables();
+    {
+        keep_open_files_from_programs();
+        settle_folder_variables();
+    }
     #[cfg(target_os = "linux")]
     system::desktop::join();
     let started = std::time::Instant::now();
@@ -1512,5 +1529,18 @@ mod startup_policy_tests {
             .map(|value| value.to_string_lossy().into_owned())
             .collect();
         assert_eq!(rendered, ["rbx", "--daemon=test", "--place=123", "status"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_caller_has_open_stays_out_of_the_programs_started_here() {
+        use std::os::fd::AsRawFd;
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let file = null.as_raw_fd();
+        unsafe { libc::fcntl(file, libc::F_SETFD, 0) };
+        super::keep_open_files_from_programs();
+        let flags = unsafe { libc::fcntl(file, libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
     }
 }

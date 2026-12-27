@@ -994,6 +994,11 @@ impl Session {
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
     }
 
+    /// Ends the test as a person's Stop does, and answers once that is over.
+    pub(crate) fn stop_test(&self) -> Result<()> {
+        self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
+    }
+
     /// Ends the engine with the test it runs. The place is not saved.
     pub(crate) fn close(&self) -> Result<()> {
         self.call("close", json!({}), CLOSE_LIMIT)?;

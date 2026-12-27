@@ -4953,7 +4953,16 @@ impl LaunchWatch {
                 test_processes::end_with_its_edit(test.pid);
             }
         }
-        lost_window(&self.windows, &table, edit)
+        lost_window(&self.windows, &table, edit)?;
+        // All windows of a test use one sign-in, so any of them tells. The Edit
+        // window works on with the one it began with.
+        let window = self.windows.keys().next();
+        if window.is_some_and(|pid| crate::studio::diagnosis::studio_process_signed_out(*pid)) {
+            bail!(
+                "Studio is signed out: the windows of the test showed the Roblox sign-in instead of the place. Save and reopen Studio with `rbx ro`, sign in there, then run the command again."
+            );
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -8380,6 +8389,26 @@ fn play_stop_runtimes<'a>(clients: &'a [Value], edit: Option<&Value>) -> Vec<&'a
         .collect()
 }
 
+/// Has Studio itself end a test, as a person's Stop does. The server of one that
+/// still comes up has no plugin to ask, nor has one that stands at a breakpoint
+/// in its first lines or where Studio ended the plugin.
+fn stop_in_studio(bridge: &BridgeServer, edit_runtime_id: &str, own_processes: bool) -> Result<()> {
+    use crate::studio::native::serializer;
+
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    if let Some(session) = crate::studio::headless::of(pid) {
+        return session.stop_test();
+    }
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    let title = serializer::target_name(pid, &info.place_name)?;
+    let action = if own_processes {
+        "cleanupServersAndPlayersAction"
+    } else {
+        "simulationResetAction"
+    };
+    serializer::trigger_studio_action(pid, &title, action).map(drop)
+}
+
 /// Returns whether the server was among them, which ends the test for all.
 fn request_play_runtimes_to_stop(
     bridge: &BridgeServer,
@@ -8517,7 +8546,14 @@ pub(crate) fn stop_play_session(
                     edit_runtime_id,
                     &state.running,
                     &request,
-                );
+                ) && stop_in_studio(bridge, edit_runtime_id, own_processes)
+                    .inspect_err(|error| {
+                        log_global(
+                            5,
+                            format_args!("[renium] Studio's own Stop did not run: {error:#}"),
+                        );
+                    })
+                    .is_err();
             }
             if ask_edit
                 && let Ok(answer) = bridge.call_for_runtime_with_timeout(
@@ -9204,6 +9240,44 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_test_without_a_plugin_to_ask_is_ended_by_studio_itself() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let file = std::env::temp_dir().join(format!("renium-stop-{}", std::process::id()));
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        fs::write(&file, ready.to_string()).unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .env(crate::studio::headless::SESSION_VARIABLE, &file)
+            .spawn()
+            .unwrap();
+        let runs = Arc::new(AtomicBool::new(true));
+        let bridge = fixture();
+        let running = Arc::clone(&runs);
+        data_model(&bridge, edit_info("edit", 20), move |_| {
+            json!({ "ok": true, "running": running.load(Ordering::Relaxed), "mode": "play" })
+        });
+        runs_in(&bridge, 0, "edit", studio.id());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
+                if request.contains(r#""method":"stop""#) {
+                    runs.store(false, Ordering::Relaxed);
+                }
+                writeln!(stream, r#"{{"result":{{"play":"Stopped"}}}}"#).unwrap();
+            }
+        });
+        let result = stop_play_session(&bridge, "edit", None, &thread::sleep);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(result.unwrap()["action"], "stop");
     }
 
     #[test]
