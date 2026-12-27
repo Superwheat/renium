@@ -1199,7 +1199,6 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
                 true,
             )?,
         };
-        let already_open = result.get("alreadyOpen").and_then(Value::as_bool) == Some(true);
         if remember {
             remember_launched_place(project, &result);
         }
@@ -1211,25 +1210,7 @@ pub fn run_studio(args: StudioArgs, global_project: Option<&Path>) -> Result<()>
             )?;
             crate::automation::commands::send_lost_work(project, &mut result);
         }
-        let file = match result["file"].as_str() {
-            Some(file) => file.to_string(),
-            None => {
-                crate::automation::commands::target_name(result.get("target").unwrap_or(&result))
-            }
-        };
-        let mut text = if already_open {
-            format!("Studio already has {file} open")
-        } else {
-            let studio = match Kind::named(&result) {
-                Some(Kind::Headless) => "Studio without a window",
-                Some(Kind::Renium) => "Renium Studio",
-                _ => "Studio",
-            };
-            format!("Opened {file} in {studio}")
-        };
-        if let Some(note) = result["note"].as_str() {
-            text = format!("{text}\n{note}");
-        }
+        let text = crate::automation::commands::opened_text(&result);
         return crate::emit_global_output(&result, &text);
     }
     let (executable, _) = renium::opener(Kind::asked().unwrap_or_default())?;
@@ -1789,7 +1770,6 @@ pub(crate) fn expect_launched_studio(pid: u32) {
         }
         return;
     };
-    #[cfg(not(target_os = "macos"))]
     thread::spawn(move || crate::studio::native::serializer::search_ahead(pid));
     if ports == DEFAULT_BRIDGE_PORTS {
         return;
@@ -2378,7 +2358,7 @@ pub(crate) fn spawn_studio(
     }
     let _turn = launch_turn()?;
     #[cfg(not(target_os = "linux"))]
-    crate::studio::native::patches::lift_instance_limit(executable);
+    crate::studio::native::patches::set_studio_flags(executable);
     #[cfg(windows)]
     {
         let pid = windows_launch::spawn(executable, arguments)?;

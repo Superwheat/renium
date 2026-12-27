@@ -681,9 +681,18 @@ impl Drop for ChildLaunchGuard {
 pub(crate) fn watch_and_protect_children(
     parent_pid: u32,
     baseline: HashSet<u32>,
+    early_players: bool,
 ) -> ChildLaunchGuard {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
+        let _early = early_players.then(|| {
+            let name = format!("Local\\renium-early-players-{parent_pid}\0");
+            let name: Vec<u16> = name.encode_utf16().collect();
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+            crate::system::files::OnDrop::new(move || unsafe {
+                CloseHandle(event);
+            })
+        });
         let guard = LaunchModule::load(None).map(std::sync::Arc::new).ok();
         let mut known = baseline;
         known.insert(parent_pid);
@@ -707,12 +716,12 @@ pub(crate) fn watch_and_protect_children(
 }
 
 /// Does so while a test starts, for Renium on Linux.
-pub(crate) fn protect_children(pid: u32, starts: bool) -> Result<()> {
+pub(crate) fn protect_children(pid: u32, starts: bool, early_players: bool) -> Result<()> {
     static GUARD: Mutex<Option<ChildLaunchGuard>> = Mutex::new(None);
     *GUARD.lock_recover() = starts.then(|| {
         let mut known = HashSet::from([pid]);
         new_child_studio_pids(&snapshot_process_entries(), &mut known);
-        watch_and_protect_children(pid, known)
+        watch_and_protect_children(pid, known, early_players)
     });
     Ok(())
 }
@@ -823,6 +832,11 @@ mod tests {
     }
 
     #[test]
+    fn players_that_started_with_their_server_are_handed_to_it() {
+        native_test_passes("renium-players-test.exe");
+    }
+
+    #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
         native_test_passes("renium-shader-cache-test.exe");
     }
@@ -852,7 +866,6 @@ mod tests {
             b"WriteProcessMemory",
             b"CreateToolhelp32Snapshot",
             b"OpenProcess",
-            b"CreateProcessW",
             b"ResumeThread",
         ] {
             assert!(

@@ -85,7 +85,7 @@ rbx rp                         # retry failed/pending edits after fixing the cau
 rbx dp                         # discard pending edits
 ```
 
-Live Sync mirrors the whole place both ways. In a new folder it pulls every service; in an existing project it reconciles against the last common sync baseline. Unsaved editor buffers do not sync, and file edits made during Play wait for Edit mode.
+Live Sync mirrors the whole place both ways. In a new folder it pulls every service; in an existing project it reconciles against the last common sync baseline. Unsaved editor buffers do not sync. File edits made during Play reach the Edit place at once; the running test keeps its scripts until `rbx play -r`.
 
 - **First-connection conflicts**: independent edits merge automatically. If both sides changed the same value differently, Live Sync pauses without overwriting either side and lists each conflict on one line with its ID and what Studio, the files and the last sync hold. Decide individually with `rbx lon --resolve ID=studio|editor` (repeatable) or resolve all at once with `rbx lon --prefer studio|editor`.
 - **Verify before applying**: start with `rbx lon --initial-sync-priority verify --wait 120` (or `rbx cfg set liveSync.initialSyncPriority verify`) to list differences in `rbx lst --details` without writing to either side until you choose.
@@ -306,7 +306,7 @@ rbx publish --open-cloud --file build.rbxl --universe 123 --place-id 456
 ```
 
 - **Default (`rbx publish`)**: publishes the open Edit session to its existing place with your Studio login once Live Sync settles; refuses during Play or while file changes/conflicts are pending (`--allow-pending` overrides).
-- **Publish As (`--as PLACE_ID`)**: uses Studio's native Publish As on Windows (`--universe` for another experience, `--saved` to save without publishing, `--allow-play` during Play). Combine `--as PLACE_ID --open-cloud` to snapshot the open Edit place and upload via Open Cloud.
+- **Publish As (`--as PLACE_ID`)**: uses Studio's native Publish As on Windows and Linux (`--saved` to save without publishing, `--allow-play` during Play). `--as new` makes a private experience first. A place opened from a file needs `--as` once; after that `rbx publish` alone takes that file to the same place. Combine `--as PLACE_ID --open-cloud` to snapshot the open Edit place and upload via Open Cloud.
 - **Open Cloud (`--open-cloud`)**: builds the project (or uploads `--file`) with an API key. Before using Open Cloud, read [publishing-validation.md](renium-guides/publishing-validation.md): Roblox's Open Cloud place API cannot update `EditableImage`, `EditableMesh`, `PartOperation`/`UnionOperation`, `SurfaceAppearance`, or `BaseWrap`. Sync and Git pushes never publish; if a publish is unconfirmed, check Version History before retrying.
 
 ### Open Cloud, image uploads, and Creator Store

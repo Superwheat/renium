@@ -16,7 +16,7 @@ use crate::app::output::{
     global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
 };
 use crate::app::timing::{current_millis, elapsed_ms, log_timing};
-use crate::automation::reconcile::{holds_digest, note_not_taken};
+use crate::automation::reconcile::{NamesakesNotPlaced, holds_digest, note_not_taken};
 use crate::automation::requires::{astray_files, note_astray};
 use crate::automation::{op, presence::OPENS_STUDIO};
 use crate::bytecode::{
@@ -129,6 +129,8 @@ impl std::error::Error for StudioChangedBeforePush {}
 #[derive(Default)]
 struct EditorCommitStatus {
     verified_push_proof: Option<Value>,
+    /// What the push had Studio put before others of its name.
+    jumped: Option<Value>,
     package_mutation: bool,
     package_dialog_accepted: bool,
     auto_desynced_packages: Vec<String>,
@@ -863,7 +865,12 @@ pub(super) mod transaction_recovery_tests {
     fn an_edited_instance_of_unknown_identity_is_told_by_its_values_before_the_edit() {
         use crate::settings::bytecode::SettingsBytecodeInstance;
 
-        for (held, kept) in [(true, true), (true, false), (false, false)] {
+        let below = |name: &str| Some(vec![vec![name.to_string()]]);
+        for (held, kept, reordered) in [
+            (true, true, None),
+            (true, false, below("Workspace")),
+            (false, false, below("Other")),
+        ] {
             let (bridge, peer) = scripted_bridge(vec![
                 (
                     "getEditorMutationPackages",
@@ -920,6 +927,8 @@ pub(super) mod transaction_recovery_tests {
             let mut args =
                 crate::bytecode::edit::stored_instances_push(store, None, Vec::new(), vec![edited]);
             args.project.project_root = root.clone();
+            let unplaced = (reordered != below("Other")).then_some(true);
+            args.found = Some(found_reordered("Workspace", reordered));
             assert_eq!(args.sent_edit.is_some(), held);
             if held && !kept {
                 let entries = fs::read_dir(root.join(".renium/editor-history/sync")).unwrap();
@@ -928,9 +937,11 @@ pub(super) mod transaction_recovery_tests {
                 }
             }
             let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
-            let error = format!("{error:#}");
-            assert!(error.contains("several Workspace.Twin"), "{error}");
+            assert!(error.is::<NamesakesNotPlaced>(), "{error:#}");
             let asked = peer.join().unwrap();
+            for target in asked[1]["targets"].as_array().unwrap() {
+                assert_eq!(target["unplaced"].as_bool(), unplaced);
+            }
             let told = asked.iter().map(|asked| {
                 let targets = asked["targets"].as_array().unwrap().iter();
                 targets
@@ -950,6 +961,72 @@ pub(super) mod transaction_recovery_tests {
             );
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    /// What a push knows of Studio's order of same-named siblings.
+    fn found_reordered(
+        service: &str,
+        parents: Option<Vec<Vec<String>>>,
+    ) -> Arc<std::sync::Mutex<crate::editor::types::FoundValues>> {
+        Arc::new(std::sync::Mutex::new(crate::editor::types::FoundValues {
+            reordered: [(service.to_string(), parents)].into(),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn a_script_below_a_reordered_namesake_is_not_sent_by_its_place() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("below-a-namesake");
+        let source = root.join("src/ReplicatedStorage");
+        for twin in ["Twin", "Twin_2"] {
+            fs::create_dir_all(source.join(twin)).unwrap();
+            fs::write(source.join(twin).join("Main.luau"), "return 1\n").unwrap();
+        }
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("twin1", "Twin", "Folder", Some(0)),
+            settings_instance("main1", "Main", "ModuleScript", Some(1)),
+            settings_instance("twin2", "Twin", "Folder", Some(0)),
+            settings_instance("main2", "Main", "ModuleScript", Some(3)),
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))
+        .unwrap();
+        let below = |name: &str| Some(vec![vec![name.to_string()]]);
+        for reordered in [None, below("ReplicatedStorage"), below("Other")] {
+            let looks_up = reordered != below("Other");
+            let unsure = json!({"ok": true, "result": {"packages": [], "unsure": [1, 2, 3]}});
+            let refusal = json!({"ok": false, "error": "enough"});
+            let answers = match looks_up {
+                true => vec![("getEditorMutationPackages", unsure); 2],
+                false => vec![
+                    (
+                        "getLiveSourceBatch",
+                        json!({"ok": true, "result": {"rows": []}}),
+                    ),
+                    ("getEditorMutationPackages", refusal),
+                ],
+            };
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![source.join("Twin_2/Main.luau")];
+            args.yes = true;
+            args.found = Some(found_reordered("ReplicatedStorage", reordered));
+            let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+            assert_eq!(error.is::<NamesakesNotPlaced>(), looks_up, "{error:#}");
+            let asked = peer.join().unwrap();
+            let targets = asked.iter().flat_map(|asked| asked["targets"].as_array());
+            for target in targets.flatten() {
+                assert_eq!(target["lookUp"].as_bool(), looks_up.then_some(true));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1319,18 +1396,12 @@ fn look_up_edited_instances(
             .iter()
             .map(|row| {
                 let id = row.settings_id.as_str();
-                let mut target = serde_json::to_value(row)?;
-                let fields = target.as_object_mut().expect("a row is an object");
-                fields.retain(|name, _| {
-                    !matches!(name.as_str(), "matchProperties" | "matchAttributes")
-                });
-                fields.insert("service".into(), json!(change.service));
-                fields.insert("lookUp".into(), json!(true));
+                let mut target = look_up_target(row, &change.service)?;
                 if edited.contains_key(id) || !row.anchor_only {
-                    fields.insert("includeSelf".into(), json!(own_packages.contains(id)));
+                    target["includeSelf"] = json!(own_packages.contains(id));
                 }
                 if let Some(names) = asked(id, &row.class_name) {
-                    fields.insert("held".into(), names);
+                    target["held"] = names;
                 }
                 Ok(target)
             })
@@ -1350,10 +1421,7 @@ fn look_up_edited_instances(
             let below_unsure =
                 (row.parent_settings_id.as_ref()).is_some_and(|id| unsure_anchors.contains(id));
             if edited.contains_key(row.settings_id.as_str()) || is_new && below_unsure {
-                bail!(
-                    "Studio has several {} with other values than the files had, so nothing tells which of them this edit means. The files have the edit, Studio was not changed; \"rbx ps\" compares both and sends it",
-                    row.path_segments.join(".")
-                );
+                return Err(NamesakesNotPlaced::default().into());
             }
             if is_new {
                 row.recreate = true;
@@ -1388,11 +1456,125 @@ fn look_up_edited_instances(
     Ok(created)
 }
 
+/// The Luau `read` for a Studio that knows by their ids the instances that got
+/// the values of `changes`: the files may have them at other places.
+fn read_by_ids(read: &str, changes: &[EditorPropertyChange]) -> String {
+    use crate::bytecode::edit::{LUAU_AT, luau_target};
+    let targets = (changes.iter())
+        .filter(|row| row.settings_id.is_some() && row.path_segments.first() == Some(&row.service))
+        .map(|row| {
+            luau_target(&EditorInstancePath {
+                path_segments: row.path_segments.clone(),
+                path_ordinals: row.path_ordinals.clone(),
+                settings_id: row.settings_id.clone(),
+            })
+        });
+    let targets = targets.take(100).collect::<Vec<_>>().join(", ");
+    if targets.is_empty() {
+        return read.into();
+    }
+    format!(
+        "if storedInstance then local placed {LUAU_AT}for _, target in {{{targets}}} do local service, id = target[1][1], target[3] local inst = not storedInstance(service, id) and at({{ target[1], target[2] }}) if inst then storedInstance(service, id, inst) end end end {read}"
+    )
+}
+
+/// What has Studio look the instance of `row` up.
+fn look_up_target(row: &EditorInstanceDescriptor, service: &str) -> Result<Value> {
+    let mut target = serde_json::to_value(row)?;
+    let fields = target.as_object_mut().expect("a row is an object");
+    fields.retain(|name, _| !matches!(name.as_str(), "matchProperties" | "matchAttributes"));
+    fields.insert("service".into(), json!(service));
+    fields.insert("lookUp".into(), json!(true));
+    Ok(target)
+}
+
+/// Whether Studio may have `row` at another place among its namesakes than the
+/// files name, given what it `reordered`.
+fn may_stand_elsewhere(
+    row: &EditorInstanceDescriptor,
+    reordered: Option<&Option<Vec<Vec<String>>>>,
+) -> bool {
+    let parent = row.path_segments.split_last().map(|(_, parent)| parent);
+    reordered.is_some_and(|parents| {
+        (parents.as_ref()).is_none_or(|parents| parents.iter().any(|at| parent == Some(at)))
+    })
+}
+
+/// Lets Studio find what a push sends as files, or removes, among same-named
+/// siblings that it may have in another order, as `look_up_edited_instances`
+/// does for what an edit changes. An error where only their places tell them.
+fn look_up_reordered(
+    changes: &EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    bridge: &BridgeServer,
+) -> Result<()> {
+    let Some(found) = &args.found else {
+        return Ok(());
+    };
+    let reordered = found.lock_recover().reordered.clone();
+    let (_, src_root) = editor_project_roots(args)?;
+    for (service, parents) in &reordered {
+        if parents.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        let find = |rows: &[EditorInstanceDescriptor]| -> Result<()> {
+            let is_apart = |row: &EditorInstanceDescriptor| {
+                row.ambiguous_siblings && may_stand_elsewhere(row, Some(parents))
+            };
+            if !rows.iter().any(is_apart) {
+                return Ok(());
+            }
+            let targets = rows.iter().map(|row| look_up_target(row, service));
+            let targets = targets.collect::<Result<Vec<_>>>()?;
+            let (_, unsure) = tell_apart(rows, targets, service, args, bridge)?;
+            anyhow::ensure!(
+                unsure.iter().all(|at| rows[*at].anchor_only),
+                NamesakesNotPlaced::default()
+            );
+            Ok(())
+        };
+        let (made, by_place) = (changes.instance_changes.iter())
+            .filter(|change| change.service == *service)
+            .partition::<Vec<_>, _>(|change| change.mode == "upsertInstances");
+        let scripts = (changes.source_changes.iter())
+            .filter(|change| change.service == *service)
+            .filter_map(|change| change.settings_id.as_deref());
+        let by_place = (by_place.iter().flat_map(|change| &change.instances))
+            .map(|row| row.settings_id.as_str());
+        let ids = scripts.chain(by_place).collect::<HashSet<_>>();
+        if !ids.is_empty() {
+            let store = service_settings_path(&src_root.join(service));
+            let store = store_with(&fs::read(store)?, &ids)?;
+            let mut rows = crate::editor::diff::editor_rows_to_find(&store, service, &ids);
+            for row in &mut rows {
+                (changes.places).stand(&row.path_segments, &mut row.path_ordinals);
+            }
+            find(&rows)?;
+        }
+        for change in made.iter().filter(|_| args.edited_values.is_empty()) {
+            find(&change.instances)?;
+        }
+    }
+    Ok(())
+}
+
+/// A store with the values of the instances `ids` and of what tells them apart.
+fn store_with(bytes: &[u8], ids: &HashSet<&str>) -> Result<SettingsBytecode> {
+    let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
+        ids.contains(row.settings_id.as_str())
+    };
+    match document_of_targets(bytes, chosen, true, || None)? {
+        Some((document, _)) => Ok(document),
+        None => crate::settings::bytecode::decode_settings_bytecode(bytes),
+    }
+}
+
 /// Asks Studio for the instances of `rows` by their `targets`, then for those
 /// whose identity it does not know once more, with all their namesakes and
 /// what tells these apart: the values from before the edit, or else those the
-/// edit did not change. Returns the places of the rows that Studio lacks, and
-/// of those that several instances could be or that are new.
+/// edit did not change. The order tells those that are the same in these, where
+/// Studio has not another. Returns the places of the rows that Studio lacks,
+/// and of those that several instances could be or that are new.
 fn tell_apart(
     rows: &[EditorInstanceDescriptor],
     mut targets: Vec<Value>,
@@ -1434,14 +1616,11 @@ fn tell_apart(
     };
     let is_before = before.is_some();
     let bytes = before.flatten().map_or_else(|| fs::read(&store), Ok)?;
-    let chosen = |row: &crate::settings::bytecode::SettingsBytecodeInstance| {
-        ids.contains(row.settings_id.as_str())
-    };
-    let document = match document_of_targets(&bytes, chosen, true, || None)? {
-        Some((document, _)) => document,
-        None => crate::settings::bytecode::decode_settings_bytecode(&bytes)?,
-    };
+    let document = store_with(&bytes, &ids)?;
     let mut values = editor_match_values(&document, &ids);
+    let reordered = args.found.as_ref();
+    let reordered =
+        reordered.and_then(|found| found.lock_recover().reordered.get(service).cloned());
     let edited = EditedValues::names_by_id(&args.edited_values);
     let (asked, new) = (asked.into_iter()).partition::<Vec<_>, _>(|at| {
         rows[*at].anchor_only || values.contains_key(rows[*at].settings_id.as_str())
@@ -1459,6 +1638,9 @@ fn tell_apart(
                         None => properties.remove(name),
                     };
                 }
+            }
+            if may_stand_elsewhere(&rows[*at], reordered.as_ref()) {
+                target["unplaced"] = json!(true);
             }
             target["matchProperties"] = properties.into();
             target["matchAttributes"] = attributes.into();
@@ -2485,11 +2667,10 @@ impl<'a> EditorTransaction<'a> {
                 format_args!("[renium] commit push proof unavailable: {reason}"),
             );
         }
+        let told = |name| result.get(name).filter(|value| !value.is_null()).cloned();
         Ok(EditorCommitStatus {
-            verified_push_proof: result
-                .get("verifiedPushProof")
-                .filter(|value| !value.is_null())
-                .cloned(),
+            verified_push_proof: told("verifiedPushProof"),
+            jumped: told("jumped"),
             package_mutation: self.package_mutation,
             package_dialog_accepted,
             auto_desynced_packages: std::mem::take(&mut self.auto_desynced_packages),
@@ -2673,6 +2854,9 @@ pub(crate) fn store_writes(changes: &EditorChangeSet) -> Result<Vec<StoreWrite>>
 fn add_editor_commit_status(summary: &mut Map<String, Value>, status: EditorCommitStatus) {
     if let Some(proof) = status.verified_push_proof {
         summary.insert("verifiedPushProof".into(), proof);
+    }
+    if let Some(jumped) = status.jumped {
+        summary.insert("jumped".into(), jumped);
     }
     if let Some(read) = status.read_back {
         summary.insert("readBack".into(), read);
@@ -5774,6 +5958,12 @@ fn push_with_reader_platform(
     log_timing("native editor push filters", phase_started);
     let sent_scripts =
         (args.told.as_ref()).map(|_| SentParts::scripts_of(&changes, &args.project.project_root));
+    // The plugin of an older Renium finds the instances itself as it applies
+    // the push, and tells only of new ones right below a service.
+    let looks_up = bridge.takes_many_at_once();
+    if looks_up && prepared_binary_import.is_none() {
+        look_up_reordered(&changes, &args, bridge)?;
+    }
     let phase_started = Instant::now();
     let unchanged_sources = if prepared_binary_import.is_none() {
         drop_unchanged_source_changes(bridge, &mut changes, &args)?
@@ -5790,9 +5980,6 @@ fn push_with_reader_platform(
         Some(projection) => projection.root().to_path_buf(),
         None => absolutize_under(&args.project.project_root, &args.project.src_root),
     };
-    // The plugin of an older Renium finds the instances itself as it applies
-    // the push, and tells only of new ones right below a service.
-    let looks_up = bridge.takes_many_at_once();
     if !looks_up && let Some(last) = &args.pair_state {
         make_new_instances(&mut changes, |service| {
             crate::automation::reconcile::last_synced_store(&last.state, service)
@@ -6192,8 +6379,9 @@ fn push_with_reader_platform(
                     .is_some_and(EditorBinaryImport::is_native_replacement);
                 // What is still written after the commit is read after that.
                 let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
-                let read_back = args.read_back.as_deref().filter(|_| done);
-                transaction.commit_with_options(defer_terrain_proof, read_back)
+                let read_back = (args.read_back.as_deref().filter(|_| done))
+                    .map(|read| read_by_ids(read, &changes.property_changes));
+                transaction.commit_with_options(defer_terrain_proof, read_back.as_deref())
             };
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
@@ -7460,7 +7648,8 @@ fn fetch_live_source_batch(
 // preflight and history recording scoped to real edits. A final line break
 // the file has and Studio lacks is an edit: a sync compares the two texts as
 // they are, so leaving it out would make the next one see Studio differ.
-// Returns how many it dropped.
+// Where the push takes an instance away or puts one, what Studio holds now is
+// another script's text. Returns how many it dropped.
 fn drop_unchanged_source_changes(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
@@ -7481,12 +7670,16 @@ fn drop_unchanged_source_changes(
         return Ok(0);
     }
     let sources = fetch_live_editor_sources(bridge, changes, &indexes, None)?;
+    let placed = placed_by(changes);
     let unchanged = indexes
         .iter()
         .copied()
         .filter(|index| {
             let change = &changes.source_changes[*index];
+            let (names, ordinals) = (&change.path_segments, &change.path_ordinals);
+            let mut ends = (1..=names.len().min(ordinals.len())).rev();
             *index < own
+                && !ends.any(|end| placed.contains(&(&names[..end], &ordinals[..end])))
                 && matches!(
                     sources.get(index),
                     Some(Ok(live))
@@ -7543,6 +7736,24 @@ fn drop_unchanged_source_changes(
         keep
     });
     Ok(unchanged.len())
+}
+
+/// Where the push makes an instance, and from where to where it moves one.
+fn placed_by(changes: &EditorChangeSet) -> HashSet<(&[String], &[usize])> {
+    let sent = changes.instance_changes.iter().flat_map(|c| &c.instances);
+    let places = sent.flat_map(|instance| {
+        let now = (&*instance.path_segments, &*instance.path_ordinals);
+        let was = (
+            &*instance.previous_path_segments,
+            &*instance.previous_path_ordinals,
+        );
+        let moves = !was.0.is_empty() && was != now;
+        [
+            (moves || instance.recreate).then_some(now),
+            moves.then_some(was),
+        ]
+    });
+    places.flatten().collect()
 }
 
 /// The scripts a push removes because their files are gone.
@@ -11856,11 +12067,14 @@ pub(crate) mod sync_tests {
     }
 
     /// A push counts the scripts Studio holds without the file's final line
-    /// break; other line breaks are the same script, sent or not.
+    /// break; other line breaks are the same script, sent or not. What stands
+    /// where the push makes a script or moves one from is another script.
     #[test]
     fn a_push_counts_the_scripts_studio_holds_without_the_final_line_break() -> anyhow::Result<()> {
         use super::{EditorChangeSet, drop_unchanged_source_changes, verify_editor_source_changes};
-        use crate::editor::types::EditorSourceChange;
+        use crate::editor::types::{
+            EditorInstanceChange, EditorInstanceDescriptor, EditorSourceChange,
+        };
         use crate::studio::bridge::routing_tests;
         use serde_json::{Value, json};
         use tungstenite::{Message, WebSocket, protocol::Role};
@@ -11870,6 +12084,8 @@ pub(crate) mod sync_tests {
             ("return 2\n", "return 2"),
             ("a\r\nb", "a\nb"),
             ("return 3", "return 4"),
+            ("return 5", "return 5"),
+            ("return 6", "return 6"),
         ];
         let bridge = routing_tests::fixture();
         let stream = routing_tests::connect(&bridge, 0, routing_tests::edit_info("sources", 20));
@@ -11910,10 +12126,31 @@ pub(crate) mod sync_tests {
                     deleted: false,
                 })
                 .collect(),
+            instance_changes: vec![EditorInstanceChange {
+                mode: "upsertInstances".into(),
+                service: "ServerStorage".into(),
+                allow_deletes: false,
+                preserve_instances: Vec::new(),
+                instances: vec![
+                    EditorInstanceDescriptor {
+                        path_segments: vec!["ServerStorage".into(), "Script4".into()],
+                        path_ordinals: vec![1, 1],
+                        recreate: true,
+                        ..Default::default()
+                    },
+                    EditorInstanceDescriptor {
+                        path_segments: vec!["ServerStorage".into(), "Moved".into()],
+                        path_ordinals: vec![1, 1],
+                        previous_path_segments: vec!["ServerStorage".into(), "Script5".into()],
+                        previous_path_ordinals: vec![1, 1],
+                        ..Default::default()
+                    },
+                ],
+            }],
             ..EditorChangeSet::default()
         };
         let verification = verify_editor_source_changes(&bridge, &changes, None)?;
-        assert_eq!((verification.verified, verification.inexact), (3, 1));
+        assert_eq!((verification.verified, verification.inexact), (5, 1));
         let args = crate::cli::PushEditorChangesArgs::new(
             crate::cli::ProjectSourceArgs {
                 project_root: ".".into(),
@@ -11924,6 +12161,12 @@ pub(crate) mod sync_tests {
         assert_eq!(
             drop_unchanged_source_changes(&bridge, &mut changes, &args)?,
             2
+        );
+        let sent = changes.source_changes.iter();
+        let sent = sent.map(|sent| sent.path_segments[1].as_str());
+        assert_eq!(
+            sent.collect::<Vec<_>>(),
+            ["Script1", "Script3", "Script4", "Script5"]
         );
         drop(bridge);
         let _ = plugin.join();

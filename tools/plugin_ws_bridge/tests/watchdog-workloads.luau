@@ -448,6 +448,7 @@ do
 	}, {
 		runtimeId = "watchdog-test",
 		changedAt = function() end,
+		ownEdit = function() end,
 		bridgeRole = "edit",
 		assertRequestLeaseActive = function() end,
 		assertSessionOwnership = function() end,

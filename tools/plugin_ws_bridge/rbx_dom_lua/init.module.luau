@@ -1,4 +1,5 @@
-local database = require(script.database)
+-- As a module of its own it would take Studio several times as long to load.
+local database = game:GetService("HttpService"):JSONDecode(script.database.Value)
 local Error = require(script.Error)
 local PropertyDescriptor = require(script.PropertyDescriptor)
 
@@ -183,6 +184,7 @@ return {
 	getObjectContentPropertyNames = getObjectContentPropertyNames,
 	getContentPropertyAliases = getContentPropertyAliases,
 	getWritablePropertyNames = getWritablePropertyNames,
+	database = database,
 	Error = Error,
 	EncodedValue = require(script.EncodedValue),
 }

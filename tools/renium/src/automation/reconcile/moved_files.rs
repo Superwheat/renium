@@ -3,7 +3,7 @@ use super::moves_across::names_to;
 use super::*;
 use crate::bytecode::add_batch::{apply_store_batch, new_store_document, parse_batch_ops};
 use crate::bytecode::target::MappedStores;
-use crate::bytecode::{ScriptFiles, write_store};
+use crate::bytecode::{FileIsBack, ScriptFiles, write_store};
 use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
@@ -19,7 +19,7 @@ use crate::settings::tree::{
 };
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
-    absolutize_for_daemon, normalized_child_stem_key, path_key, sha256_hex,
+    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key, sha256_hex,
 };
 
 /// Where an instance stands: the name `Folders` has for the folder of its
@@ -218,13 +218,15 @@ struct Stores<'a> {
     /// The project is built before it goes to Studio: its stores hold only
     /// what no file says, so a script may have no instance there.
     staged: bool,
+    /// The script files found, and those this wrote since.
+    on_disk: Vec<PathBuf>,
     /// The folders whose store the files lost: what it held is not known
     /// then, and its scripts stay as they are.
     away: HashSet<String>,
     links: Option<LinkEnforcement>,
     read: HashMap<String, Store>,
     last: HashMap<String, Store>,
-    followed: Vec<Followed>,
+    followed: &'a mut Vec<Followed>,
     /// The places of the script files, and of those whose instance stood there
     /// before this moved any.
     files: HashSet<String>,
@@ -272,7 +274,8 @@ pub(crate) enum Reach<'a> {
     Moves,
     /// Those and what is gone of the places a push of some files names and
     /// takes more than its own file along: folders that went with their
-    /// scripts, and scripts beside which others of their name take new numbers.
+    /// scripts, scripts beside which others of their name take new numbers, and
+    /// those that went along with a moved one they were in.
     Some(&'a Chosen),
     /// Each script file, for a merge with Studio.
     Whole,
@@ -291,6 +294,17 @@ pub(crate) fn follow_moved_files(
 ) -> Result<Vec<Followed>> {
     let folders = (Path::new(&context.root), Path::new(&context.source));
     follow_moves(folders, synced, Some(bridge), reach)
+}
+
+/// `follow_moved_files` before a pull. Also answers whether the stores have an
+/// instance elsewhere than at the last sync.
+pub(crate) fn follow_before_pull(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    synced: &SyncedFiles,
+) -> Result<(Vec<Followed>, bool)> {
+    let folders = (Path::new(&context.root), Path::new(&context.source));
+    follow_all_moves(folders, synced, Some(bridge), Reach::Moves)
 }
 
 /// `follow_moved_files` before the files are compared with Studio as a whole.
@@ -409,12 +423,45 @@ fn stamp(path: &Path) -> Option<LocalFileStamp> {
     local_file_stamp(path.to_str()).ok().flatten()
 }
 
+/// The files are looked at again where one that was gone is back by the time
+/// its instance would go: what copies a folder anew takes it away first.
 fn follow_moves(
-    (root, source): (&Path, &Path),
+    folders: (&Path, &Path),
     synced: &SyncedFiles,
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
 ) -> Result<Vec<Followed>> {
+    follow_all_moves(folders, synced, bridge, reach).map(|(followed, _)| followed)
+}
+
+fn follow_all_moves(
+    folders: (&Path, &Path),
+    synced: &SyncedFiles,
+    bridge: Option<&BridgeServer>,
+    reach: Reach<'_>,
+) -> Result<(Vec<Followed>, bool)> {
+    let mut followed = Vec::new();
+    let mut looks = 0;
+    loop {
+        looks += 1;
+        match follow_as_found(folders, synced, bridge, reach, &mut followed) {
+            Err(error) if looks < 20 && error.is::<FileIsBack>() => {}
+            Err(error) => return Err(error),
+            Ok(apart) => {
+                let apart = apart || !followed.is_empty();
+                return Ok((followed, apart));
+            }
+        }
+    }
+}
+
+fn follow_as_found(
+    (root, source): (&Path, &Path),
+    synced: &SyncedFiles,
+    bridge: Option<&BridgeServer>,
+    reach: Reach<'_>,
+    followed: &mut Vec<Followed>,
+) -> Result<bool> {
     let new = |path: &PathBuf| {
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
@@ -463,15 +510,17 @@ fn follow_moves(
             .cloned()
             .collect();
     }
+    let apart = !edited.is_empty();
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
     let gone_folders = folders.gone_since(synced, &files, reach != Reach::Moves);
     let numbered = reach != Reach::Moves && numbered_beside(root, &gone);
     let mut whole = matches!(reach, Reach::Whole | Reach::Replacing);
     let any = moved || numbered || !gone_folders.is_empty() || whole && (some_gone || some_new);
-    if synced.hashes.is_empty() || !any && edited.is_empty() {
-        return Ok(Vec::new());
+    if synced.hashes.is_empty() || !any && !apart {
+        return Ok(apart);
     }
+    let on_disk = files.clone();
     let mut links = None;
     let loaded = config::try_load_project(None, Some(root))?;
     let loaded = match loaded {
@@ -480,7 +529,7 @@ fn follow_moves(
     };
     if let Some(loaded) = &loaded {
         if !moved && !numbered && gone_folders.is_empty() {
-            return Ok(Vec::new());
+            return Ok(apart);
         }
         // The build takes on what other tools added and removed.
         whole = false;
@@ -502,11 +551,12 @@ fn follow_moves(
         folders,
         synced,
         staged: loaded.is_some(),
+        on_disk,
         away,
         links,
         read: HashMap::new(),
         last: HashMap::new(),
-        followed: Vec::new(),
+        followed,
         files: HashSet::new(),
         stood: HashSet::new(),
         went: Vec::new(),
@@ -534,20 +584,26 @@ fn follow_moves(
         let files = stores.folders.script_files();
         let settles = |path: &&PathBuf| reach == Reach::Replacing || new(path);
         stores.settle_forms(files.iter().filter(settles))?;
+    } else if matches!(reach, Reach::Some(_)) {
+        let along =
+            |script: &Script| place_key(&stores.gone_to(&script.at)) != place_key(&script.from);
+        let along = gone.into_iter().filter(along).collect::<Vec<_>>();
+        stores.add_and_remove(&[], &along)?;
     }
     // Only a push asks which stores go together.
     changed.extend(stores.away.iter().cloned());
     if bridge.is_some() && changed.len() > 1 {
         stores.follow_across(&changed)?;
     }
-    Ok(stores.followed)
+    Ok(apart)
 }
 
 /// What a push of `chosen` sends too: the stores and the file of each script
 /// that moved from or to one of those, and of each other that moved in such a
 /// store, the files that took another name along, and the files gone from there,
 /// each with the other form its script's file has now, but for those gone with a
-/// store. One that moved to such a service is refused.
+/// store. A file that is back where a script moved from is a new one's. One that
+/// moved to such a service is refused.
 pub(crate) fn with_moved(
     context: &BoundContext,
     synced: &SyncedFiles,
@@ -561,7 +617,7 @@ pub(crate) fn with_moved(
         (store.strip_prefix(root)).is_ok_and(|store| lost.contains(&store.to_path_buf()))
     };
     let mut paths = BTreeSet::new();
-    let mut left = HashSet::new();
+    let (mut left, mut now) = (HashSet::new(), HashSet::new());
     let (along, mut scripts) =
         (followed.into_iter()).partition::<Vec<_>, _>(|script| script.from.is_empty());
     loop {
@@ -580,6 +636,7 @@ pub(crate) fn with_moved(
                 return Err(script.refused(root));
             }
             paths.extend(script.stores);
+            now.insert(case_folded_path_key(&script.file));
             paths.insert(script.file);
             left.insert(place_key(&script.from));
         }
@@ -594,10 +651,16 @@ pub(crate) fn with_moved(
         .filter(|path| !away.iter().any(|(_, folder)| path.starts_with(folder)))
         .map(|path| root.join(path))
         .filter(|path| {
-            script_place(root, path)
-                .is_some_and(|place| chosen.has(&place) || left.contains(&place_key(&place)))
+            script_place(root, path).is_some_and(|place| {
+                let left = left.contains(&place_key(&place));
+                if path.exists() {
+                    // Windows and the Mac find a file by its old spelling too.
+                    left && !now.contains(&case_folded_path_key(path))
+                } else {
+                    left || chosen.has(&place)
+                }
+            })
         })
-        .filter(|path| !path.exists())
         .flat_map(|path| {
             let now = other_file_form(&path).filter(|now| now.exists());
             std::iter::once(path).chain(now)
@@ -638,7 +701,8 @@ pub(crate) fn list_where_moved(
 /// `follow_moved_files` before a push of the files, with all their scripts in
 /// place where it sends a store. A push of chosen files follows where one of
 /// them moved, and sends the moved instances too, and the scripts that are
-/// gone from a chosen folder. A merged edit leaves the other scripts as they are.
+/// gone from a chosen folder, but no other edit of the stores those are in. A
+/// merged edit leaves the other scripts as they are.
 pub(crate) fn follow_before_push(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -684,6 +748,7 @@ pub(crate) fn follow_before_push(
     let folders = (root, Path::new(&context.source));
     let followed = follow_moves(folders, &synced, Some(bridge), reach)?;
     let too = with_moved(context, &synced, followed, &some)?;
+    args.only_named |= !sends_store && !too.is_empty();
     args.changed_paths.extend(too);
     Ok(())
 }
@@ -707,7 +772,8 @@ pub(crate) fn other_file_form(path: &Path) -> Option<PathBuf> {
 }
 
 /// Puts each of the new `files` that an editor saved where the file of its
-/// script stood before into the one the script has now. Whether any did.
+/// script stood before into the one the script has now. Whether any did. Two
+/// new ones of one script are refused where they differ.
 pub(super) fn join_forms<'a>(
     root: &Path,
     synced: &SyncedFiles,
@@ -719,7 +785,17 @@ pub(super) fn join_forms<'a>(
             continue;
         };
         let place = form.strip_prefix(root)?;
-        if !synced.hashes.contains_key(place) || !path.is_file() {
+        if !path.is_file() {
+            continue;
+        }
+        if !synced.hashes.contains_key(place) {
+            if fs::read(path)? != fs::read(&form)? {
+                bail!(
+                    "{} and {} are files of the same script; bring them together in one and remove the other",
+                    path.strip_prefix(root)?.display(),
+                    place.display()
+                );
+            }
             continue;
         }
         let unedited = |file: &Path| -> Result<bool> {
@@ -743,14 +819,42 @@ pub(super) fn join_forms<'a>(
 }
 
 /// Refuses a script of `files`, new ones, that stands beside another whose
-/// name differs in upper and lower case alone, or whose folder does: only
-/// Linux keeps the two apart.
+/// name differs in upper and lower case alone, or whose folder does.
 pub(super) fn refuse_twins<'a>(
     root: &Path,
     files: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<()> {
+    if let Some([twin, entry]) = twins(root, files)?.first() {
+        bail!(
+            "{} and {} differ only in upper and lower case, which Windows and the Mac take for one name; rename or remove one of them",
+            twin.strip_prefix(root)?.display(),
+            entry.strip_prefix(root)?.display()
+        );
+    }
+    Ok(())
+}
+
+/// Those of the script files `paths` that no push can send as they stand: one
+/// that is no text, and one beside another of the same script or name.
+pub(crate) fn files_that_cannot_go(root: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let files = (paths.iter()).filter(|path| is_source_path(path) && path.is_file());
+    let files = files.collect::<Vec<_>>();
+    let twins = twins(root, files.iter().copied()).unwrap_or_default();
+    let twins = twins.into_iter().flatten().collect::<Vec<_>>();
+    let cannot = files.into_iter().filter(|file| {
+        twins.iter().any(|twin| file.starts_with(twin))
+            || other_file_form(file).is_some_and(|form| form.is_file())
+            || fs::read(file).is_ok_and(|held| std::str::from_utf8(&held).is_err())
+    });
+    cannot.cloned().collect()
+}
+
+/// The entries that `files` are or are in, each after another beside it whose
+/// name is the same but for upper and lower case: only Linux keeps them apart.
+fn twins<'a>(root: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Result<Vec<[PathBuf; 2]>> {
+    let mut twins = Vec::new();
     if !cfg!(target_os = "linux") {
-        return Ok(());
+        return Ok(twins);
     }
     let lower = |path: &Path| path_key(path).to_lowercase();
     let mut folders = HashMap::new();
@@ -772,14 +876,10 @@ pub(super) fn refuse_twins<'a>(
         }
         let mut alike = folders[folder].get(&lower(entry)).into_iter().flatten();
         if let Some(twin) = alike.find(|path| *path != entry) {
-            bail!(
-                "{} and {} differ only in upper and lower case, which Windows and the Mac take for one name; rename or remove one of them",
-                twin.strip_prefix(root)?.display(),
-                entry.strip_prefix(root)?.display()
-            );
+            twins.push([twin.clone(), entry.to_path_buf()]);
         }
     }
-    Ok(())
+    Ok(twins)
 }
 
 /// Whether files stay that are numbered (`Name_2.luau`) beside one of the
@@ -1659,8 +1759,8 @@ impl Stores<'_> {
         Ok(())
     }
 
-    /// Removes the scripts that hold nothing as `rbx rm` does: what refers to
-    /// one refers to nothing then.
+    /// Removes the scripts that hold nothing but such as `rbx rm` does: what
+    /// refers to one refers to nothing then.
     fn remove_with_references(
         &mut self,
         gone: &BTreeMap<String, (Vec<&NewFile>, Vec<String>)>,
@@ -1668,9 +1768,13 @@ impl Stores<'_> {
         let mut ops = Vec::new();
         for (service, (_, gone)) in gone {
             let store = self.store(service)?;
-            let empty = |id: &&String| store.children[store.rows[*id]].is_empty();
-            let empty = gone.iter().filter(empty);
-            ops.extend(empty.map(|id| json!({ "op": "remove", "service": service, "path": id })));
+            let rows = gone.iter().map(|id| store.rows[id]).collect::<HashSet<_>>();
+            let goes = |row: usize| rows.contains(&row) && store.holds_only(row, &rows, false);
+            let tops = gone.iter().filter(|id| {
+                let row = store.rows[*id];
+                goes(row) && !store.above(row, 1).is_some_and(goes)
+            });
+            ops.extend(tops.map(|id| json!({ "op": "remove", "service": service, "path": id })));
         }
         if ops.is_empty() {
             return Ok(());
@@ -1739,8 +1843,8 @@ impl Stores<'_> {
             let store = &self.read[name];
             let file = self.folders.store(name);
             for (row, folder) in rows {
-                let above = store.above(*row, 1);
-                if above.is_some_and(|above| rows.contains_key(&above)) {
+                let above = |row: &usize| store.above(*row, 1);
+                if std::iter::successors(above(row), above).any(|row| rows.contains_key(&row)) {
                     continue;
                 }
                 ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
@@ -1814,14 +1918,19 @@ impl Stores<'_> {
         };
         let ops = parse_batch_ops(&ops.to_string())?;
         let mapped = MappedStores::default();
-        let done = apply_store_batch(ops, &resolve, ScriptFiles::Moved, &mapped, false, true)?;
+        let files = ScriptFiles::Moved(&self.on_disk);
+        let done = apply_store_batch(ops, &resolve, files, &mapped, false, true)?;
         // Where the disk takes no notice of upper and lower case, a file that
         // only that differs in is written to where it stands.
         let spelled = |file: &Path| path_key(file).to_lowercase();
         let known = self.followed.iter().map(|script| spelled(&script.file));
         let known = known.collect::<HashSet<_>>();
         for file in serde_json::from_value::<Vec<PathBuf>>(done.result["changedPaths"].clone())? {
-            let is_sent = is_source_path(&file) || config::is_described_json(&file);
+            let is_script = is_source_path(&file);
+            if is_script {
+                self.on_disk.push(file.clone());
+            }
+            let is_sent = is_script || config::is_described_json(&file);
             let folder =
                 (is_sent && !known.contains(&spelled(&file))).then(|| self.folders.above(&file));
             if let Some((_, name)) = folder.flatten() {
@@ -2391,6 +2500,133 @@ mod tests {
     }
 
     #[test]
+    fn only_a_file_that_no_push_can_send_is_told_apart() -> Result<()> {
+        let root = project_dir("files-that-cannot-go");
+        let folder = root.join("src/ReplicatedStorage");
+        let files = [
+            ("Good.luau", &b"return 1"[..]),
+            ("Box/Good.luau", b"return 2"),
+            ("Bad.luau", b"return '\xff'"),
+            ("Two.luau", b"return 3"),
+            ("Two/init.luau", b"return 4"),
+        ];
+        let paths = files.map(|(name, _)| folder.join(name));
+        for (path, (_, text)) in paths.iter().zip(files) {
+            crate::system::files::atomic_write_file(path, text)?;
+        }
+        let cannot = files_that_cannot_go(&root, &paths);
+        assert_eq!(cannot, BTreeSet::from_iter(paths[2..].iter().cloned()));
+        let refused = join_forms(&root, &SyncedFiles::default(), paths[3..4].iter()).unwrap_err();
+        assert!(refused.to_string().contains("files of the same script"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// `cp -r` brings back what `rm -r` took a moment before.
+    #[test]
+    fn a_script_file_that_is_back_keeps_its_instance() -> Result<()> {
+        let root = project_dir("files-that-are-back");
+        let folder = root.join("src/ReplicatedStorage");
+        let store = service_settings_path(&folder);
+        let mut document = new_store_document(&store, "ReplicatedStorage")?;
+        for (name, class, parent) in [("Kit", "Folder", 0), ("A", "ModuleScript", 1)] {
+            (document.instances).push(settings_instance(name, name, class, Some(parent)));
+        }
+        write_store(&store, &document)?;
+        let held = fs::read(&store)?;
+        let [file, moved] = ["Kit/A.luau", "Kit/B.luau"].map(|name| folder.join(name));
+        crate::system::files::atomic_write_file(&file, b"return 1")?;
+        crate::system::files::atomic_write_file(&moved, b"return 2")?;
+        let resolve = |_: &str| Ok((store.clone(), "ReplicatedStorage".into()));
+        for op in [
+            json!({ "op": "remove", "service": "ReplicatedStorage", "path": "Kit" }),
+            json!({ "op": "rename", "service": "ReplicatedStorage", "path": "A", "name": "B" }),
+        ] {
+            let ops = parse_batch_ops(&json!([op]).to_string())?;
+            let mapped = MappedStores::default();
+            let files = ScriptFiles::Moved(std::slice::from_ref(&moved));
+            let done = apply_store_batch(ops, &resolve, files, &mapped, false, true);
+            assert!(
+                done.err().is_some_and(|error| error.is::<FileIsBack>()),
+                "{op}"
+            );
+            assert_eq!(fs::read(&store)?, held);
+            assert_eq!(
+                [&file, &moved].map(|file| fs::read(file).unwrap()),
+                [b"return 1", b"return 2"]
+            );
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// What was in a script goes with it, and what is gone leaves no folder.
+    #[test]
+    fn a_script_gone_from_one_that_moved_or_went_goes_unless_it_holds_more() -> Result<()> {
+        let rows = [
+            ("Shop", "ModuleScript", 0),
+            ("Sub", "ModuleScript", 1),
+            ("Low", "ModuleScript", 2),
+            ("Held", "ModuleScript", 1),
+            ("Value", "StringValue", 4),
+            ("Gone", "ModuleScript", 0),
+            ("Under", "ModuleScript", 6),
+        ];
+        let files = ["Shop", "Shop/Sub", "Shop/Held", "Gone"].map(|path| format!("{path}/init"));
+        let files = (files.iter().map(String::as_str)).chain(["Shop/Sub/Low", "Gone/Under"]);
+        let files = files.collect::<Vec<_>>();
+        let moved = [
+            "Held Folder",
+            "New Folder",
+            "Shop ModuleScript",
+            "Value StringValue",
+        ];
+        let named = ["Gone ModuleScript", "Under ModuleScript"];
+        for (whole, mut left) in [
+            (true, moved.to_vec()),
+            (false, [&moved[..], &named].concat()),
+        ] {
+            let root = project_dir("scripts-in-a-moved-one");
+            let folder = root.join("src/ReplicatedStorage");
+            let store = service_settings_path(&folder);
+            let mut document = new_store_document(&store, "ReplicatedStorage")?;
+            (document.instances).extend(
+                rows.map(|(name, class, parent)| {
+                    settings_instance(name, name, class, Some(parent))
+                }),
+            );
+            write_store(&store, &document)?;
+            let now = folder.join("New/Shop.luau");
+            crate::system::files::atomic_write_file(&now, b"return 'Shop/init'")?;
+            let hashes = files.iter().map(|file| {
+                let path = format!("src/ReplicatedStorage/{file}.luau").into();
+                (path, sha256_hex(format!("return '{file}'").as_bytes()))
+            });
+            let synced = SyncedFiles {
+                hashes: Arc::new(hashes.collect()),
+                ..Default::default()
+            };
+            let chosen = Chosen::new(&root, &[now]);
+            let reach = if whole {
+                Reach::Whole
+            } else {
+                Reach::Some(&chosen)
+            };
+            follow_moves((&root, &root.join("src")), &synced, None, reach)?;
+            let document = SettingsBytecode::read_file(&store)?;
+            let held = document.instances[1..].iter();
+            let mut held = held
+                .map(|row| format!("{} {}", row.name, row.class_name))
+                .collect::<Vec<_>>();
+            held.sort();
+            left.sort_unstable();
+            assert_eq!(held, left);
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_folder_that_went_with_its_scripts_goes_unless_it_holds_more() -> Result<()> {
         let left = [
             "Holder", "Value", "D", "Tagged", "C", "Open", "E", "Emptied",
@@ -2421,6 +2657,10 @@ mod tests {
                 ("Open", "Folder", 0),
                 ("E", "ModuleScript", 10),
                 ("Emptied", "Folder", 0),
+                ("Outer", "Folder", 0),
+                ("Middle", "ModuleScript", 13),
+                ("Inner", "Folder", 14),
+                ("Low", "ModuleScript", 15),
             ] {
                 (document.instances).push(settings_instance(name, name, class, Some(parent)));
             }
@@ -2440,6 +2680,8 @@ mod tests {
                 "Tagged/C",
                 "Open/E",
                 "Emptied/F",
+                "Outer/Middle/init",
+                "Outer/Middle/Inner/Low",
             ];
             let gone = gone.map(|script| format!("src/ReplicatedStorage/{script}.luau").into());
             let synced = SyncedFiles {
