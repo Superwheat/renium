@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -103,19 +104,24 @@ struct Runtime {
     items: Vec<Item>,
     /// The agents that worked in it.
     agents: HashSet<String>,
+    noted: Instant,
 }
 
 static HEARD: Mutex<Vec<Runtime>> = Mutex::new(Vec::new());
 
 /// Notes what a runtime of the Edit window `window` told.
 pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
-    let mut runtimes = HEARD.lock_recover();
+    note_in(&mut HEARD.lock_recover(), window, info, news);
+}
+
+fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, news: &Value) {
     let known = runtimes
         .iter()
         .position(|runtime| runtime.id == info.runtime_id);
     let index = known.unwrap_or_else(|| {
         if runtimes.len() >= RUNTIMES {
-            runtimes.remove(0);
+            let silent = (0..runtimes.len()).min_by_key(|index| runtimes[*index].noted);
+            runtimes.remove(silent.unwrap_or_default());
         }
         runtimes.push(Runtime {
             id: info.runtime_id.clone(),
@@ -125,10 +131,12 @@ pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
             player: String::new(),
             items: Vec::new(),
             agents: HashSet::new(),
+            noted: Instant::now(),
         });
         runtimes.len() - 1
     });
     let runtime = &mut runtimes[index];
+    runtime.noted = Instant::now();
     runtime.player.clone_from(&info.player_name);
     for told in news.as_array().into_iter().flatten() {
         let text = |field: &str| told[field].as_str().map(str::to_string);
@@ -448,6 +456,22 @@ mod tests {
             json!([error(1, "ServerScriptService.Main:3: broken", 1)]),
         );
         assert!(hears(window, "a").is_empty(), "The other side logs it too");
+    }
+
+    #[test]
+    fn a_play_that_still_tells_something_is_not_forgotten() {
+        let mut runtimes = Vec::new();
+        for other in 0..RUNTIMES * 2 {
+            for runtime_id in ["long".to_string(), format!("other-{other}")] {
+                let info = BridgeInfoPayload {
+                    runtime_id,
+                    ..BridgeInfoPayload::default()
+                };
+                note_in(&mut runtimes, "window", &info, &json!([]));
+            }
+        }
+        assert_eq!(runtimes.len(), RUNTIMES);
+        assert_eq!(runtimes[0].id, "long");
     }
 
     #[test]
