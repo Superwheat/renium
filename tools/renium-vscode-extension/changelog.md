@@ -15,6 +15,8 @@
 - **Pushes by name.** After `rbx ps` of a new script, of a folder in which only some scripts changed, or of a file without changes, the next `rbx ps` or `rbx pl` no longer reads the whole place.
 - **Mapped folders in big places.** With a folder from `mounts` or `$path` inside the changed service, `rbx pl` takes 0.3 s with nothing new (was 7.3 s) and 0.4 s after a script changed in Studio (was 2.7–3.5 s), and `rbx ps` of one mapped script takes 3–4 s (was 9–16 s).
 - **Read-only linked files.** After a change in one, `rbx ps` no longer reads the whole place.
+- **Looking around in projects with mapped folders.** A command puts together only the services it needs, and an agent's session keeps them for the next command. With 70 scripts in folders from `mounts` or `$path`, `rbx tr`, `rbx bg`, `rbx in`, and `rbx sr` take about 0.02 s (was 0.1 s) and `rbx f` 0.07 s (was 1.1 s). In a place with 100,000 parts beside such folders, `rbx tr`, `rbx bg`, and `rbx in` take 0.05 s (was 0.4 s), `rbx f` 0.35 s (was 5.7 s), and `rbx cp`, `rbx mv`, and `rbx mep` 0.1–0.3 s (was 0.5–0.7 s).
+- **Commands without Studio in big places.** In a place with 100,000 parts, `rbx bs` and `rbx ba` take 0.1–0.2 s (was 0.2–0.35 s), `rbx f` 0.09 s (was 0.22 s), `rbx vct` 0.45 s (was 1 s), and `rbx pi` 5.7 s (was 6.7 s).
 - **Memory of Renium's background process.** On Linux it gives back what the graphics driver and the system's libraries leave behind after a recording: it holds about 40 MB after a row of them (was 120 to 200 MB). Should the process ever hold more than 2 GB while nothing runs, whatever the reason, a new one takes its place. Commands wait for it, and Studio and Live Sync go on with it.
 
 ### Bug fixes
