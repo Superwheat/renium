@@ -76,7 +76,7 @@ rbx l 'Round.start()'
 rbx re
 ```
 
-The film begins at the moment the condition holds, at most 0.05 s before it, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
+The film begins right before the condition holds, 0.05 to 0.1 s at 60 pictures a second, so nothing is too late or cut off. It takes what `rbx wait` takes, a path on the screen too (`--when Shop.Window`), and watches from `rs` on, for up to 120 s (`--timeout`). `re` waits for it and for `--max-seconds` after it (10 unless given), and says so when it never came. What sets it off runs between the two.
 
 ## A clip to show people
 
@@ -115,7 +115,7 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 
 ## What `looksWrong` tells
 
-Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text over the world is measured in the picture itself, against what is behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
+Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
 - In Play a picture of the world also says when the light was still changing or the camera stood inside a part or right before one: such a picture proves nothing about light or place, so take it again.
