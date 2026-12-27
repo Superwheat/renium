@@ -31,6 +31,16 @@ local function signal()
 end
 
 local timers = {}
+local waiting = {}
+local function framesOf(seconds, count)
+	for _ = 1, count do
+		local threads = waiting
+		waiting = {}
+		for _, thread in threads do
+			scheduler.spawn(thread, seconds)
+		end
+	end
+end
 local destroyedSignals = 0
 local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnection.module.luau"), {
 	environment = {
@@ -38,6 +48,10 @@ local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnectio
 			spawn = scheduler.spawn,
 			delay = function(seconds, callback)
 				timers[#timers + 1] = { seconds = seconds, callback = callback }
+			end,
+			wait = function()
+				table.insert(waiting, coroutine.running())
+				return coroutine.yield()
 			end,
 		},
 		Instance = { new = function(className)
@@ -188,6 +202,21 @@ assert(liveSyncReleases == 1, "a daemon that stays away gives up its Live Sync c
 reconnect.callback()
 sockets[#sockets].Opened:Fire()
 assert(config.hasOpenChannel())
+for _, seconds in { 1, 0.05 } do
+	table.clear(timers)
+	sockets[#sockets].Closed:Fire()
+	reconnectTimer().callback()
+	local slow = sockets[#sockets]
+	table.clear(timers)
+	framesOf(seconds, if seconds < 0.1 then 159 else 79)
+	assert(slow.closes == 0, "few frames went by, however long they took")
+	framesOf(seconds, 3)
+	assert(slow.closes == 1, "a connection that never opens is given up")
+	reconnectTimer().callback()
+	sockets[#sockets].Opened:Fire()
+	framesOf(seconds, 200)
+	assert(config.hasOpenChannel(), "one that opened stays")
+end
 failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
