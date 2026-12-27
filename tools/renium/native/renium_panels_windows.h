@@ -23,6 +23,11 @@ struct Name
     std::size_t size = 10, capacity = 15;
 };
 
+static std::string_view view(const Name& name)
+{
+    return {name.capacity > 15 ? *reinterpret_cast<const char* const*>(name.text) : name.text, name.size};
+}
+
 struct Panel
 {
     std::uint64_t kind;
@@ -34,9 +39,7 @@ static bool (*allows)(const Panel*, int) = nullptr;
 static bool onAllows(const Panel* panel, int kind)
 {
     constexpr std::uint32_t kLastOwn = 1;
-    const Name& file = panel->file;
-    const std::string_view name{file.capacity > 15 ? *reinterpret_cast<const char* const*>(file.text) : file.text, file.size};
-    return mayRun(name, static_cast<std::uint32_t>(panel->kind) <= kLastOwn, allows(panel, kind));
+    return mayRun(view(panel->file), static_cast<std::uint32_t>(panel->kind) <= kLastOwn, allows(panel, kind));
 }
 
 static const IMAGE_NT_HEADERS* headerOf(const BYTE* image)
@@ -65,19 +68,19 @@ struct Call
 static std::vector<Call> read(const BYTE* image)
 {
     std::vector<Call> calls;
-    const auto size = headerOf(image)->OptionalHeader.SizeOfImage;
     std::ifstream text(placesFile(image));
     for (Call call; text >> call.name >> std::hex >> call.at >> call.function;)
-    {
-        std::int32_t distance = 0;
-        if (call.at + 5ull > size || image[call.at] != 0xe8)
-            return {};
-        std::memcpy(&distance, image + call.at + 1, sizeof(distance));
-        if (call.at + 5 + distance != call.function)
-            return {};
         calls.push_back(call);
-    }
     return calls;
+}
+
+static bool isAsKnown(const BYTE* image, const Call& call)
+{
+    std::int32_t distance = 0;
+    if (call.at + 5ull > headerOf(image)->OptionalHeader.SizeOfImage || image[call.at] != 0xe8)
+        return false;
+    std::memcpy(&distance, image + call.at + 1, sizeof(distance));
+    return call.at + 5 + distance == call.function;
 }
 
 // Free memory that a call from anywhere in the program reaches.
@@ -91,35 +94,31 @@ static BYTE* placeNear(BYTE* image, std::size_t size)
     return nullptr;
 }
 
-static bool install()
+// A function of Studio, and what its calls lead to instead.
+struct Part
 {
-    static bool installed = false;
-    if (installed)
-        return true;
-    struct Part
-    {
-        const char* name;
-        void** original;
-        void* replacement;
-    };
-    const Part parts[] = {
-        {"track", reinterpret_cast<void**>(&track), nullptr},
-        {"end", reinterpret_cast<void**>(&end), reinterpret_cast<void*>(onEnd)},
-        {"make", reinterpret_cast<void**>(&make), reinterpret_cast<void*>(onMake)},
-        {"load", reinterpret_cast<void**>(&load), reinterpret_cast<void*>(onLoad)},
-        {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<void*>(onBatch)},
-        {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<void*>(onAllows)},
-    };
+    const char* name;
+    void** original;
+    void* replacement;
+};
+
+// Changes the calls of these functions if every one of them is known.
+template<std::size_t kCount>
+static bool redirect(const std::vector<Call>& calls, const Part (&parts)[kCount])
+{
     auto* image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    const auto calls = read(image);
+    bool known = true;
     for (const auto& part : parts)
+    {
         for (const auto& call : calls)
-            if (call.name == part.name)
+            if (call.name == part.name && (known = known && isAsKnown(image, call)))
                 *part.original = image + call.function;
+        known = known && *part.original;
+    }
     constexpr BYTE kJump[] = {0xff, 0x25, 0, 0, 0, 0};
     constexpr std::size_t kSize = 16;
-    constexpr std::size_t kSizes = std::size(parts) * kSize;
-    BYTE* const jumps = track && end && make && load && batch && allows ? placeNear(image, kSizes) : nullptr;
+    constexpr std::size_t kSizes = kCount * kSize;
+    BYTE* const jumps = known ? placeNear(image, kSizes) : nullptr;
     if (!jumps)
         return false;
     BYTE* jump = jumps;
@@ -142,7 +141,21 @@ static bool install()
     }
     DWORD access = 0;
     VirtualProtect(jumps, kSizes, PAGE_EXECUTE_READ, &access);
-    return installed = true;
+    return true;
+}
+
+static bool install()
+{
+    static bool installed = false;
+    const Part parts[] = {
+        {"track", reinterpret_cast<void**>(&track), nullptr},
+        {"end", reinterpret_cast<void**>(&end), reinterpret_cast<void*>(onEnd)},
+        {"make", reinterpret_cast<void**>(&make), reinterpret_cast<void*>(onMake)},
+        {"load", reinterpret_cast<void**>(&load), reinterpret_cast<void*>(onLoad)},
+        {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<void*>(onBatch)},
+        {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<void*>(onAllows)},
+    };
+    return installed = installed || redirect(read(reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr))), parts);
 }
 
 struct Look
