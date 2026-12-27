@@ -452,14 +452,6 @@ fn handshake(
     Some(peer)
 }
 
-/// Takes a window for one that has answered nothing for that long.
-#[cfg(target_os = "linux")]
-pub(crate) fn note_silent(bridge: &BridgeServer, runtime_id: &str, silent: Duration) {
-    let since = Instant::now().checked_sub(silent).unwrap();
-    let mut all = bridge.silent_since.lock_recover();
-    all.insert(runtime_id.to_owned(), since);
-}
-
 /// The window of `runtime` belongs to the process `pid` from now on.
 pub(crate) fn runs_in(bridge: &BridgeServer, channel: usize, runtime: &str, pid: u32) {
     let channel = &bridge.channels[channel];
