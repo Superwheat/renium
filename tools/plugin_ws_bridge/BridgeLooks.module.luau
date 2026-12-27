@@ -415,24 +415,34 @@ function BridgeLooks.create(context)
 			local corner, size = jump.AbsolutePosition + inset, jump.AbsoluteSize
 			table.insert(taken, { x = corner.X, y = corner.Y, w = size.X, h = size.Y, name = "Roblox's jump button", order = touch.DisplayOrder })
 		end
-		local list = game:GetService("CoreGui"):FindFirstChild("PlayerList")
-		if list and list.Enabled then
+		-- The box around each `class` that shows below `root`.
+		local function take(root, class: string, name: string)
 			local low, high = Vector2.one * math.huge, Vector2.one * -math.huge
 			local function visit(parent)
 				for _, child in parent:GetChildren() do
 					if not child:IsA("GuiObject") or not child.Visible then
 						continue
-					elseif child:IsA("Frame") and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
+					elseif child:IsA(class) and child.BackgroundTransparency < 0.95 and child.AbsoluteSize.X > 1 then
 						low, high = low:Min(child.AbsolutePosition), high:Max(child.AbsolutePosition + child.AbsoluteSize)
 					else
 						visit(child)
 					end
 				end
 			end
-			visit(list)
+			visit(root)
 			if low.X < high.X then
-				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = "Roblox's player list" })
+				table.insert(taken, { x = low.X + inset.X, y = low.Y + inset.Y, w = high.X - low.X, h = high.Y - low.Y, name = name })
 			end
+		end
+		local core = game:GetService("CoreGui")
+		local list, own = core:FindFirstChild("PlayerList"), core:FindFirstChild("RobloxGui")
+		if list and list.Enabled then
+			take(list, "Frame", "Roblox's player list")
+		end
+		local bag = own and own:FindFirstChild("Backpack")
+		local slots = bag and bag.Visible and bag:FindFirstChild("Hotbar")
+		if slots and slots.Visible then
+			take(slots, "GuiButton", "Roblox's tool slots")
 		end
 		return taken
 	end

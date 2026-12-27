@@ -1211,6 +1211,17 @@ object("Frame", players, "Body", 1600, 80, 300, 40, { BackgroundTransparency = 0
 object("TextButton", hud, "Map", 1700, 60, 60, 30)
 object("TextButton", hud, "Bag", 1700, 90, 60, 30)
 assert(screenTold("Hud.Map") == "Hud.Map: under Roblox's player list", screenTold("Hud.Map"))
+local bag = object("Frame", new("ScreenGui", CoreGui, { Name = "RobloxGui", Enabled = true }), "Backpack", 0, 0, 1920, 1080, { BackgroundTransparency = 1 })
+local slots = object("Frame", bag, "Hotbar", 660, 1010, 600, 60, { BackgroundTransparency = 1 })
+for index = 1, 3 do
+	object("TextButton", slots, tostring(index), 590 + 70 * index, 1010, 60, 60, { BackgroundTransparency = 0.5, Visible = index < 3 })
+end
+object("TextButton", hud, "Sprint", 700, 1000, 90, 40)
+object("TextButton", hud, "Crouch", 850, 1000, 90, 40)
+assert(screenTold("Hud.Sprint") == "Hud.Sprint: under Roblox's tool slots", screenTold("Hud.Sprint"))
+assert(screenTold("Hud.Crouch") == "", screenTold("Hud.Crouch"))
+bag.Visible = false
+assert(screenTold("Hud.Sprint") == "", screenTold("Hud.Sprint"))
 
 -- A picture the plugin takes shows a preview, crosses the bridge in pieces and
 -- is let go of.
