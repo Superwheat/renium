@@ -418,14 +418,24 @@ pub(super) fn stage_services(
     services: BTreeSet<String>,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     cache_script_naming(stage, &loaded.project);
-    services
-        .into_iter()
-        .map(|service| {
-            let record = stage_service(loaded, stage, &service)
-                .with_context(|| format!("Failed to stage {service}"))?;
-            Ok((service, Arc::new(record)))
-        })
-        .collect()
+    let staged = |service: String| {
+        let record = stage_service(loaded, stage, &service)
+            .with_context(|| format!("Failed to stage {service}"))?;
+        Ok((service, Arc::new(record)))
+    };
+    // Each on a thread of its own: one of the shared threads would begin with
+    // another service while it waits for the files of this one.
+    std::thread::scope(|scope| {
+        let staging = (services.into_iter())
+            .map(|service| scope.spawn(move || staged(service)))
+            .collect::<Vec<_>>();
+        (staging.into_iter())
+            .map(|staging| match staging.join() {
+                Ok(staged) => staged,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
 }
 
 /// Stages one service. Each store of the project is read once, and the staged
