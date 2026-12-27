@@ -479,10 +479,9 @@ impl Memory {
         };
         let remaining = macos_deadline::remaining(self.deadline, started)
             .context("Protected property discovery exceeded its deadline")?;
-        let mut stream = UnixStream::connect(format!("/tmp/renium-studio-{}.sock", self.pid))
-            .context(
-                "Studio needs the matching Renium helper; restart the selected Studio window",
-            )?;
+        let mut stream = connect_helper(self.pid).context(
+            "Studio needs the matching Renium helper; restart the selected Studio window",
+        )?;
         // Establish the timeout while connected, before the helper can answer
         // and close. Later refreshes may fail while response bytes remain.
         stream.set_read_timeout(Some(remaining))?;

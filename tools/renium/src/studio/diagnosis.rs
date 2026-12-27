@@ -126,7 +126,8 @@ pub(crate) fn running_processes() -> Vec<(u32, bool)> {
         .map(|pid| {
             let program = crate::studio::native::serializer::process_executable_path(pid);
             let studio = program.is_ok_and(|program| {
-                program.ends_with("RobloxStudio") || program.ends_with("RobloxStudio.bin")
+                crate::studio::is_studio(&program)
+                    && !headless::is_foreign(&program.to_string_lossy(), pid)
             });
             (pid, studio && runs_a_program_of_its_own(pid))
         })

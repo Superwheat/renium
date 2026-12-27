@@ -193,15 +193,7 @@ fn start_in_background(command: &mut Command) -> Result<()> {
 
 fn validate_studio(pid: u32) -> Result<String> {
     #[cfg(not(target_os = "linux"))]
-    let executable = crate::studio::input::process_executable_path(pid)?;
-    #[cfg(not(target_os = "linux"))]
-    let studio = executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            crate::studio::is_studio_program(name)
-                || matches!(name, "RobloxStudio" | "RobloxStudio.bin")
-        });
+    let studio = crate::studio::is_studio(&crate::studio::input::process_executable_path(pid)?);
     #[cfg(target_os = "linux")]
     let studio = crate::studio::diagnosis::studio_process_ids().contains(&pid);
     anyhow::ensure!(studio, "PID {pid} is not Roblox Studio");

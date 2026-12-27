@@ -4077,12 +4077,13 @@ fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
     #[cfg(windows)]
     crate::project::workflows::windows_launch::protect_process(edit)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     if crate::studio::headless::of(edit).is_none() {
+        #[cfg(target_os = "linux")]
         let _ = crate::studio::native::serializer::protect_process(edit);
+        #[cfg(target_os = "macos")]
+        crate::studio::native::serializer::protect_studio_launch(edit)?;
     }
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(edit)?;
     Ok(())
 }
 
@@ -5506,8 +5507,12 @@ fn play_virtual_input(
     #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-        let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
-        input_inject::input_shield(&window)?
+        input_inject::has_studio_window(pid)
+            .then(|| {
+                let viewport = client_viewport_size(bridge, player);
+                input_inject::input_shield(&input_inject::window_for_pid(pid, viewport)?)
+            })
+            .transpose()?
     };
     let mut batches = VecDeque::from(
         if actions

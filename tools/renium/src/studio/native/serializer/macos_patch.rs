@@ -1,12 +1,5 @@
 //! Signing changes the launcher's signature and __LINKEDIT sizes. Compare all
 //! remaining Mach-O bytes, including code, constants, UUID and load commands.
-pub(super) fn is_studio_engine(path: &std::path::Path) -> bool {
-    // The installed launcher execs the renamed engine in the same bundle.
-    matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("RobloxStudio" | "RobloxStudio.bin")
-    )
-}
 
 /// Whether an older release installed the helper that `state` describes, which
 /// names its release last; Renium 0.7.6 names none.
@@ -65,8 +58,8 @@ mod tests {
     use super::*;
     #[test]
     fn studio_identity_accepts_the_engine_behind_the_launcher() {
-        for name in ["RobloxStudio", "RobloxStudio.bin"] {
-            assert!(is_studio_engine(
+        for name in ["RobloxStudio", "RobloxStudio.bin", "ReniumEngine"] {
+            assert!(crate::studio::is_studio(
                 &std::path::Path::new("/Users/test/Applications/RobloxStudio.app/Contents/MacOS")
                     .join(name)
             ));
@@ -76,7 +69,7 @@ mod tests {
             "RobloxStudio.bin.backup",
             "RobloxPlayer",
         ] {
-            assert!(!is_studio_engine(std::path::Path::new(name)));
+            assert!(!crate::studio::is_studio(std::path::Path::new(name)));
         }
     }
 
