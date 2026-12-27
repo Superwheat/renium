@@ -4997,7 +4997,7 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
-	local playEdits = requireChildModule("BridgePlayEdits").create({
+	local playEdits = whenNeeded("BridgePlayEdits", {
 		pathOf = IdentityModule.getRefPathParts,
 		childOf = IdentityModule.resolveOrdinalChild,
 		storedInstance = function(serviceName, settingsId)
@@ -5006,8 +5006,10 @@ function BridgePluginRuntime.start(context)
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value)
 		end,
-		decodeValue = EditorSyncModule.decodeValue,
-		valuesEqual = EditorSyncModule.valuesEqual,
+		decodeValue = function(raw, name)
+			return requireChildModule("BridgeEditorSync").decodeValue(raw, name)
+		end,
+		valuesEqual = ValueEqualityModule.valuesEqual,
 		pack = function(instance)
 			local model = game:GetService("SerializationService"):SerializeInstancesAsync({ instance })
 			return buffer.tostring(EncodingService:Base64Encode(model))
