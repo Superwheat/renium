@@ -415,6 +415,7 @@ pub(super) mod transaction_recovery_tests {
             bridge,
             id: "retained".into(),
             unsent: None,
+            joins: false,
             plugin_session_id: Some("original-plugin-session".into()),
             active: true,
             package_mutation: true,
@@ -6256,7 +6257,7 @@ fn check_now(
 
 /// What Studio has to tell the packages of before the push. Of a push of
 /// scripts alone, all of which it `has`, it tells them as the push begins.
-fn targets_to_look_up(changes: &EditorChangeSet, has_scripts: bool) -> Vec<EditorPackageTarget> {
+fn targets_to_look_up(changes: &EditorChangeSet, has_scripts: bool) -> Vec<Value> {
     let is_scripts_alone = changes.instance_changes.is_empty()
         && changes.property_changes.is_empty()
         && changes.bulk_property_patches.is_empty();
@@ -13937,6 +13938,7 @@ mod named_script_tests {
             bridge: &bridge,
             id: "tx-fail-rb".into(),
             unsent: None,
+            joins: false,
             plugin_session_id: None,
             active: true,
             package_mutation: false,
