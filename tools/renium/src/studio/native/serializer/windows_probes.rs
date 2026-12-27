@@ -119,7 +119,7 @@ fn check_locators(
                 )
                 .into());
             }
-            let (window, _) = capture_window(pid, title)?;
+            let (window, _) = memory.window(title)?;
             return Ok(match window {
                 NO_WINDOW => json!({"contract": "requests to headless Studio"}),
                 _ => {
@@ -343,7 +343,7 @@ fn action_probe(
         return Ok(report);
     }
     anyhow::ensure!(complete, "Studio has not loaded its Qt libraries");
-    let (window, _) = capture_window(memory.pid, title)?;
+    let (window, _) = memory.window(title)?;
     if window == NO_WINDOW {
         return Err(Unjudged::Unsupported(NEEDS_WINDOW).into());
     }

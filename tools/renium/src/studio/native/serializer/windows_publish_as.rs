@@ -284,7 +284,7 @@ pub(crate) fn prepare_publish_as(
     let model = active_data_model(pid, &memory, studio, &layout, studio_title)?;
     let binding = verify_publish_as_binding(&memory, studio, &layout, &model)?;
     let task_context = data_model_task_context(&memory, studio, &layout, &model)?;
-    let (_, window_title) = capture_window(pid, studio_title)?;
+    let (_, window_title) = memory.window(studio_title)?;
 
     let mut parameters = identity_request(
         &memory,
