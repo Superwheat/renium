@@ -2569,12 +2569,18 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
 
 #[test]
 fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
-    for both_edit_then in [None, Some("lon"), Some("ps")] {
+    let folder_or_script = [
+        ("Folder", None),
+        ("ModuleScript", None),
+        ("Folder", Some("lon")),
+        ("Folder", Some("ps")),
+    ];
+    for (class, both_edit_then) in folder_or_script {
         let fixture = day_fixture()?;
         let mut day = day_of(
             &fixture,
             &[
-                ("rest", "Rest", "Folder", "root"),
+                ("rest", "Rest", class, "root"),
                 ("tool", "Tool", "ModuleScript", "rest"),
             ],
         )?;
@@ -2593,7 +2599,7 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
         let answer = day.run("pl")?;
         let Some(command) = both_edit_then else {
             let text = fs::read_to_string(below.join("init.luau"))?;
-            assert_eq!(Some(text), edited, "{answer}");
+            assert_eq!(Some(text), edited, "{class}: {answer}");
             continue;
         };
         let told = day.run(command);

@@ -683,10 +683,6 @@ pub(super) fn edits_over_studio(
     if changes.editor.is_empty() && settled.is_empty() {
         return Ok(None);
     }
-    let removed_here = changes
-        .editor
-        .iter()
-        .filter(|path| !both.entries.contains_key(*path) && !held_at_last_sync(&files, path, None));
     // The same script in the other form of its file is no change of Studio's.
     let as_here = |path: &PathBuf| {
         let Some(other) = other_file_form(path) else {
@@ -699,6 +695,11 @@ pub(super) fn edits_over_studio(
                 here.is_some() && here == merged.entries.get(*there)
             })
     };
+    let removed_here = (changes.editor.iter()).filter(|path| {
+        !both.entries.contains_key(*path)
+            && !held_at_last_sync(&files, path, None)
+            && !as_here(path)
+    });
     let own = (changes
         .editor
         .difference(&removed_here.clone().cloned().collect()))
