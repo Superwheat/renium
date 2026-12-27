@@ -104,27 +104,31 @@ static bool onCommit(void* self)
     return whole;
 }
 
+// Its job ends it.
+static void stop(const Player& player)
+{
+    CloseHandle(player.job);
+    CloseHandle(player.process.hThread);
+    CloseHandle(player.process.hProcess);
+}
+
 static int WINAPI onBind(SOCKET socket, const sockaddr* address, int size) { return bindTo(socket, address, size); }
 
 static BOOL WINAPI onCreate(LPCWSTR image, LPWSTR text, LPSECURITY_ATTRIBUTES processSecurity,
     LPSECURITY_ATTRIBUTES threadSecurity, BOOL inherit, DWORD flags, LPVOID environment, LPCWSTR directory,
     LPSTARTUPINFOW startup, LPPROCESS_INFORMATION process)
 {
-    const Arguments asked = text ? parse(text) : Arguments();
-    if (Player player; take(players, asked, player))
+    if (Player player; take(players, text ? parse(text) : Arguments(), player))
     {
-        const bool stands = same(player.arguments, asked);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION free{};
-        if (stands)
-            SetInformationJobObject(player.job, JobObjectExtendedLimitInformation, &free, sizeof(free));
-        CloseHandle(player.job);
-        if (stands && WaitForSingleObject(player.process.hProcess, 0) == WAIT_TIMEOUT)
+        SetInformationJobObject(player.job, JobObjectExtendedLimitInformation, &free, sizeof(free));
+        if (WaitForSingleObject(player.process.hProcess, 0) == WAIT_TIMEOUT)
         {
+            CloseHandle(player.job);
             *process = player.process;
             return TRUE;
         }
-        CloseHandle(player.process.hThread);
-        CloseHandle(player.process.hProcess);
+        stop(player);
     }
     return create(image, text, processSecurity, threadSecurity, inherit, flags, environment, directory, startup, process);
 }
@@ -175,7 +179,7 @@ static void serve(const Arguments& server)
     WSADATA sockets{};
     if (!allowed(server) || !recall() || WSAStartup(MAKEWORD(2, 2), &sockets) || !hook("bind", realBind, onBind) || !hook("CreateProcessW", create, onCreate))
         return;
-    for (const Stage stage : {kArguments, kListens})
+    for (const Stage stage : {kListens, kLaunches})
         stages[stage] = CreateEventA(nullptr, TRUE, FALSE, stageName(stage, std::to_string(self())).c_str());
     for (auto& player : early(server))
         begin(std::move(player));
