@@ -1721,7 +1721,7 @@ impl ExportProjectStage {
             }
             write_bytes_if_changed(&file, &now)?;
             staged.insert(path.clone(), file_publish_state(&now));
-            let digest = files.keep(&path, &was, None)?;
+            let digest = files.keep(&path, &was)?;
             found.both.entry(path.clone()).or_insert(Some(digest));
             let held = found.held.entry(path);
             held.or_insert(Some(SnapshotEntry::File(was)));
@@ -1871,7 +1871,7 @@ impl ExportProjectStage {
             if let Some(SnapshotEntry::File(bytes)) = studio.entries.get(path)
                 && !crate::automation::reconcile::is_source_path(path)
             {
-                files.keep(path, bytes, None)?;
+                files.keep(path, bytes)?;
             }
             // A store without work of its own says what Studio does, and the
             // next pull takes how Studio says it.
@@ -1881,7 +1881,7 @@ impl ExportProjectStage {
                 && !pulled.own.contains(path)
                 && !pulled.conflicts.contains(path)
             {
-                let digest = files.keep(path, bytes, None)?;
+                let digest = files.keep(path, bytes)?;
                 pulled.settled.insert(path.clone(), Some(digest));
             }
         }
@@ -2894,16 +2894,12 @@ impl SyncedFiles {
     }
 
     /// Keeps what a store or a file that describes instances held for the
-    /// next save, of `file` where that still holds it, and says its digest.
-    pub(crate) fn keep(&self, path: &Path, bytes: &[u8], file: Option<&Path>) -> Result<String> {
+    /// next save, and says its digest.
+    pub(crate) fn keep(&self, path: &Path, bytes: &[u8]) -> Result<String> {
         let digest = sha256_hex(bytes);
         let copy = self.copies(path).join(&digest);
         if !copy.exists() {
-            fs::create_dir_all(self.copies(path))?;
-            let link = |file| fs::hard_link(file, &copy).and_then(|()| fs::read(&copy));
-            if !file.is_some_and(|file| link(file).is_ok_and(|held| held == bytes)) {
-                crate::system::files::atomic_write_note(&copy, bytes)?;
-            }
+            crate::system::files::atomic_write_note(&copy, bytes)?;
         }
         Ok(digest)
     }
@@ -2946,7 +2942,7 @@ impl SyncedFiles {
             if let SnapshotEntry::File(bytes) = entry
                 && self.hashes.get(&path) == Some(&sha256_hex(&bytes))
             {
-                self.keep(&path, &bytes, None)?;
+                self.keep(&path, &bytes)?;
             }
         }
         Ok(Self {
@@ -2961,7 +2957,8 @@ fn synced_stores(state: &Path) -> PathBuf {
 }
 
 /// Keeps a copy of each of `stores`, and with `stale` drops those that no state
-/// names any more.
+/// names any more. No link to the store: what overwrites that in place would
+/// overwrite both.
 fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -> Result<()> {
     let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
         return Ok(());
@@ -2972,8 +2969,9 @@ fn keep_synced_stores(state: &Path, stores: &[(PathBuf, String)], stale: bool) -
         if copy.exists() || !store.is_file() {
             continue;
         }
-        fs::create_dir_all(&directory)?;
-        let _ = fs::hard_link(&store, &copy).or_else(|_| fs::copy(&store, &copy).map(drop));
+        if let Ok(bytes) = fs::read(&store) {
+            crate::system::files::atomic_write_note(&copy, &bytes)?;
+        }
     }
     if stale {
         drop_unnamed_copies(states, &directory)?;
@@ -3149,7 +3147,7 @@ fn the_last_synced_stores_stay_readable_until_no_state_names_them() -> Result<()
     write(b"third")?;
     sync("two.pull.rmp", b"third")?;
     assert_eq!(fs::read_dir(states.join("stores"))?.count(), 2);
-    let settled = files("two.pull.rmp")?.keep(&store, b"settled", None)?;
+    let settled = files("two.pull.rmp")?.keep(&store, b"settled")?;
     let settled = SettledFiles::from([(store.clone(), Some(settled))]);
     files("two.pull.rmp")?.advance(&[], &[], std::iter::empty(), settled)?;
     assert_eq!(

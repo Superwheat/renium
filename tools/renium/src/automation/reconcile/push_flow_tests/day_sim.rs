@@ -2225,6 +2225,37 @@ impl Day<'_> {
 }
 
 #[test]
+fn a_store_overwritten_in_place_is_merged_with_what_the_last_sync_left() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("price", "Price", "StringValue", "root"),
+                ("level", "Level", "StringValue", "root"),
+            ],
+        )?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let mut document = decode_settings_bytecode(&fs::read(&store)?)?;
+        let price = (document.instances.iter_mut()).find(|row| row.settings_id == "price");
+        (price.unwrap().properties).insert("Value".into(), json!("files"));
+        // As a copy of the file over it does, which keeps the file itself.
+        fs::write(&store, encode_settings_bytecode(&document)?)?;
+        let edited = Some("studio".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("level").unwrap()).value = edited.clone();
+        let told = day.run(command).map_err(|error| format!("{error:#}"));
+        let studio = day.studio.borrow();
+        let values = ["price", "level"].map(|id| studio.nodes[id].value.clone());
+        assert_eq!(
+            values,
+            [Some("files".into()), edited],
+            "{command}: {told:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn what_moved_out_of_a_lost_store_stays_where_it_is() -> Result<()> {
     for commands in [&["pl", "ps"][..], &["ps"], &["lon"]] {
         let fixture = day_fixture()?;
@@ -2481,7 +2512,11 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
         day.write_older_stores()?;
         match known {
             true => _ = day.pull(&[])?,
-            false => fs::remove_dir_all(day.root.join(".renium"))?,
+            false => {
+                // A pull deletes its stage in there in the background.
+                crate::system::files::wait_for_discards();
+                fs::remove_dir_all(day.root.join(".renium"))?;
+            }
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
         added.name = "Added".into();
@@ -2590,6 +2625,37 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
         let told = day.run(command);
         let source = day.studio.borrow().nodes["rest"].source.clone();
         assert_eq!(source, edited, "{command}: {answer}, {told:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("part", "Part", "ModuleScript", "box"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+            ],
+        )?;
+        day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        day.move_row("tool", ["ServerStorage"; 2], "box")?;
+        let file = "src/ServerStorage/Box/Tool.luau";
+        fs::write(day.root.join(file), "return 1\n")?;
+        let edited = Some("return 2\n".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+        let answer = day.run("pl")?;
+        assert!(
+            answer.contains(&format!("\"conflicts\":[\"{file}\"]")),
+            "{answer}"
+        );
+        let told = day.run(command);
+        let source = day.studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(source, edited, "{command}: {told:?}");
+        assert_eq!(fs::read_to_string(day.root.join(file))?, "return 1\n");
     }
     Ok(())
 }
@@ -2722,7 +2788,11 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
 
 #[test]
 fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
-    run_seeds_and(6, &[], |seed, log| {
+    const FAILED: [u64; 8] = [
+        1054000134, 1054000268, 1054000480, 1054000936, 1054000938, 1054000976, 1054000995,
+        1054001033,
+    ];
+    run_seeds_and(6, &FAILED, |seed, log| {
         run_day(seed, [false, true], log).map_err(|error| format!("{error:#}"))
     });
 }
