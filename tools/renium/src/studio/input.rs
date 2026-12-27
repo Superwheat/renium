@@ -1609,9 +1609,13 @@ mod platform {
             && native_pid == pid
     }
 
-    /// The window's own rendering of the view.
+    /// The window's own rendering of the view, without the rows at its top
+    /// that Studio's buttons reach into: a window does not draw them.
     pub(super) fn rendered(place: &Place) -> Result<Pixels> {
-        print_hwnd_pixels(place.view as isize)
+        let (width, height, mut pixels) = print_hwnd_pixels(place.view as isize)?;
+        let shown = height.min(place.shown.3 as u32);
+        pixels.drain(..((height - shown) * width * 4) as usize);
+        Ok((width, shown, pixels))
     }
 
     fn print_hwnd_pixels(hwnd: isize) -> Result<Pixels> {

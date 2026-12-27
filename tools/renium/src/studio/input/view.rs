@@ -504,6 +504,8 @@ mod tests {
         let below = platform::place_of(pid, id).unwrap().unwrap();
         assert_eq!(below.size, (400, 300));
         assert_eq!(below.shown, (shown.0, shown.1 + 3, 400, 297));
+        let (_, rows, pixels) = platform::rendered(&below).unwrap();
+        assert_eq!((rows, pixels.len()), (297, 400 * 297 * 4));
         unsafe { ShowWindow(buttons, SW_HIDE) };
 
         let mut settled = View {
