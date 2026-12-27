@@ -859,8 +859,6 @@ struct Versions {
     /// The files before the command where they held more than that.
     before: Option<Arc<Store>>,
     after: Option<Arc<Store>>,
-    /// Whether the file holds what both do.
-    on_disk: bool,
     /// Whether a script may have its file at another path since.
     moves_scripts: bool,
 }
@@ -1094,7 +1092,6 @@ pub(crate) fn settled_by_edit(
         for (_, store) in &mut versions {
             if store.before.is_none() && push.parts()?.filtered {
                 store.before.clone_from(&store.base);
-                store.on_disk = false;
             }
             if holds_what_came(store)? {
                 store.before.clone_from(&store.after);
@@ -1129,7 +1126,6 @@ pub(crate) fn settled_by_edit(
     for (path, mut store) in versions {
         let taken_in = taken_in_alone(files, (root, path), &mut store, &taken_in)?;
         let may_move_scripts = moves_scripts || store.moves_scripts || !taken_in.is_empty();
-        let file = store.on_disk.then(|| root.join(path));
         let base = store.base.clone();
         let both = settled_store(path, store, (push, &taken_in))?;
         if let (Some(held), Some(base), Some(both)) = (&left_by_command[path], &base, &both) {
@@ -1144,7 +1140,7 @@ pub(crate) fn settled_by_edit(
         }
         let base = base.filter(|_| may_move_scripts);
         let digest = both.as_deref();
-        let digest = digest.map(|both| files.keep(path, &both.bytes, file.as_deref()));
+        let digest = digest.map(|both| files.keep(path, &both.bytes));
         settled.insert(path.clone(), digest.transpose()?);
         if moves_scripts || may_move_scripts && !hold_scripts_alike([&base, &both])? {
             moving.insert(path, [base, both, left_by_command[path].clone()]);
@@ -1254,7 +1250,7 @@ pub(super) fn settle_beside_work(
         let base = with_change(&base, [&was, &now], (None, &AHashSet::new()))?;
         let sent = sent_rows(parts, &path, &now)?;
         let both = with_change(&base, [&now, &now], (Some(&sent), &AHashSet::new()))?;
-        settled.insert(path.clone(), Some(files.keep(&path, &both.bytes, None)?));
+        settled.insert(path.clone(), Some(files.keep(&path, &both.bytes)?));
     }
     Ok(())
 }
@@ -1309,7 +1305,7 @@ pub(super) fn refer_to_moved(
     for key in follow_edited_references(&edited.collect(), &mut documents, &placed) {
         if let Some((path, stored)) = stores.get(&key) {
             let store = stored.encode(&documents[&key])?;
-            settled.insert((*path).clone(), Some(files.keep(path, &store, None)?));
+            settled.insert((*path).clone(), Some(files.keep(path, &store)?));
         }
     }
     Ok(())
@@ -1666,7 +1662,6 @@ fn versions_of(
             base: base.map(Store::of),
             before: None,
             after: None,
-            on_disk: false,
             moves_scripts: true,
         }));
     };
@@ -1683,7 +1678,6 @@ fn versions_of(
             base: None,
             before: None,
             after: Some(Store::of(now)),
-            on_disk: true,
             moves_scripts: true,
         }));
     };
@@ -1692,8 +1686,7 @@ fn versions_of(
         return Ok(Taken::Nothing(Store::of(base)));
     }
     let worked_on = before != Some(&base_held);
-    let on_disk = *after == now_held && !worked_on;
-    let entries = if *after == now_held && (on_disk || before == Some(&now_held)) {
+    let entries = if *after == now_held && (!worked_on || before == Some(&now_held)) {
         Vec::new()
     } else {
         committed_entries(root)?
@@ -1713,7 +1706,6 @@ fn versions_of(
                 before: before.flatten().map(beside),
                 after: Some(beside(after)),
                 base: Some(base.clone()),
-                on_disk,
                 moves_scripts: worked_on,
             })
         }))
@@ -2581,7 +2573,6 @@ fn as_moved_alone(stores: &mut Vec<(&PathBuf, Versions)>, later: &[PathBuf]) -> 
             });
             let rows = rows.map(|(row, _)| row).collect::<Vec<_>>();
             if !rows.is_empty() || !unmade.is_empty() {
-                store.on_disk = false;
                 // One that holds the new ones alone is held without any.
                 store.moves_scripts |= !unmade.is_empty();
                 store.after = Some(after.changed(&rows, |store| {
@@ -2660,7 +2651,6 @@ fn as_studio_moved(
             let files = store.before.take().map(|files| files.without(&went));
             store.before = files.transpose()?;
             store.after = Some(after);
-            store.on_disk = false;
             store.moves_scripts = true;
             stores[from].1.moves_scripts = true;
             taken_in.retain(|id| !went.contains(id));
@@ -2777,7 +2767,6 @@ fn taken_in_alone(
         alone.retain(|id| !scripts.get(id).is_some_and(held));
     }
     if !alone.is_empty() {
-        store.on_disk = false;
         match stood {
             Some(stood) => store.before = Some(stood),
             None => store.after = Some(after.without(&alone)?),
@@ -3371,7 +3360,7 @@ fn settled_beside(
                 _,
             ] if contested => {
                 let held = without_own_changes([base, theirs, files])?;
-                let digest = last_sync.keep(store, &held.bytes, None)?;
+                let digest = last_sync.keep(store, &held.bytes)?;
                 settled.insert(store.clone(), Some(digest));
                 Some(SnapshotEntry::File(held.bytes.clone()))
             }

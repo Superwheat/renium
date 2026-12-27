@@ -260,7 +260,7 @@ impl PlaceState {
                 let digest = crate::system::files::sha256_hex(file(&script)?);
                 Some((script, digest))
             }));
-            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?, None)?;
+            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);
         }
         Ok((read, renamed))
@@ -274,7 +274,7 @@ impl PlaceState {
                 && let (Some(store), Some(now)) = (held.kept(path), last.kept(path))
                 && let Some(store) = with_ids_since(&store, &now)?
             {
-                named.push((path.clone(), held.keep(path, &store, None)?));
+                named.push((path.clone(), held.keep(path, &store)?));
             }
         }
         if !named.is_empty() {
@@ -861,13 +861,13 @@ impl Learned {
         };
         for (path, store) in self.stores {
             if let Some(store) = store.join().expect("Learning a store panicked")? {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
                 (self.changed).insert(path, Some(crate::system::files::sha256_hex(&store)));
             }
         }
         for (path, store) in self.contents {
             if self.changed.contains_key(&path) {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
             }
         }
         state.learn(&files, self.changed, self.compared, || self.assumed)

@@ -983,7 +983,7 @@ pub(super) fn remember_sent(
     let digests = file_digests(project).into_iter();
     let files = synced_files(context, bridge)?;
     let mut both = (settled.iter())
-        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store, None)?))))
+        .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store)?))))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
     let left = |path: &Path| !named.contains(path) || unnamed.contains(path);

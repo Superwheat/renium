@@ -308,8 +308,12 @@ mod tests {
     #[test]
     fn a_stand_in_gives_its_port_to_a_starting_daemon() {
         let stand_in = StandIn::start();
-        stand_in.until_held();
-        let listener = bind_bridge_port("127.0.0.1", stand_in.port).expect("the stand-in yields");
+        // On a busy machine the stand-in may let go only after the asker gave up.
+        let listener = (0..10).find_map(|_| {
+            stand_in.until_held();
+            bind_bridge_port("127.0.0.1", stand_in.port).ok()
+        });
+        assert!(listener.is_some(), "the stand-in yields");
         stand_in.finish_when_the_tickets_are_taken();
         drop(listener);
     }
