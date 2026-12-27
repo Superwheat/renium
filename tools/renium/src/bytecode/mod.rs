@@ -1859,6 +1859,7 @@ fn prints_match_lines(args: &FindArgs, mode: OutputMode) -> bool {
 
 /// The services the project holds: in a store, as a folder, or in what its
 /// project file maps.
+/// The names of all services, for a command that reads each of them next.
 fn project_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
     let (root, src) = configured_project_layout(&project.project_root, &project.src_root)?;
     let mut services =
@@ -1873,7 +1874,10 @@ fn project_services(project: &ProjectSourceArgs) -> Result<Vec<String>> {
         Some(loaded) => {
             let mounts = loaded.project.mounts.iter();
             services.extend(mounts.filter_map(|mount| mount.target.segments().into_iter().next()));
-            services.extend(loaded.project.tree.into_keys());
+            services.extend(loaded.project.tree.keys().cloned());
+            // Those that the project composes are composed at once here, and
+            // stay for the reads, which tell what is wrong with one.
+            let _ = config::stage_to_read(&loaded, None);
         }
         None if services.is_empty() => return Err(config::no_project(Some(&root))),
         None => {}
