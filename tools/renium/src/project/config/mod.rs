@@ -916,6 +916,9 @@ pub struct ProjectionStage {
     /// The copy the project is staged in; none where its source root serves.
     copy: Option<Arc<StageRoot>>,
     services: BTreeMap<String, Arc<StageRecord>>,
+    /// How many files each service had as `dated` found them; none of a stage
+    /// that is not written back.
+    dated: BTreeMap<String, usize>,
 }
 
 /// What staging a service found, beside what it wrote into the copy.
@@ -985,6 +988,7 @@ impl ProjectionStage {
             root: copy.0.clone(),
             copy: Some(Arc::new(copy)),
             services,
+            dated: BTreeMap::new(),
         }
     }
 
@@ -4657,6 +4661,58 @@ mod tests {
             assert_eq!(found.join(" "), more, "{project} {file}");
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
+    }
+
+    /// A service nobody wrote into since it was staged is left alone, and with
+    /// it what its files hold by now; a write of as many bytes right after the
+    /// staging goes back into them.
+    #[test]
+    fn a_staged_service_goes_back_into_the_files_once_it_is_written_into() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("dated-stage");
+        let project = r#"{"schemaVersion":1,"sourceRoot":"src","mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"}]}"#;
+        let scripts = ["lib/Kit.luau", "src/ServerStorage/F.luau"].map(|file| root.join(file));
+        for folder in ["lib", "src/ServerStorage", "instances"] {
+            fs::create_dir_all(root.join(folder))?;
+        }
+        fs::write(root.join(PROJECT_FILE_NAME), project)?;
+        settings_document(vec![
+            settings_instance("ss", "ServerStorage", "ServerStorage", None),
+            settings_instance("f", "F", "ModuleScript", Some(0)),
+        ])
+        .write_file(&root.join("instances/ServerStorage.renium"))?;
+        let write = |text: &str| scripts.iter().try_for_each(|file| fs::write(file, text));
+        let hold = |text: &str| {
+            let held = scripts.iter().map(|file| fs::read_to_string(file).unwrap());
+            assert_eq!(held.collect::<Vec<_>>(), [text, text]);
+        };
+        write("return 0")?;
+        let loaded = load_project(None, Some(&root))?;
+        let back = |stage: &ProjectionStage| {
+            syncback_project_projection(&loaded, stage, None, &mut Default::default())
+        };
+        // No store holds the instances of the mapped files yet.
+        let stage = stage_project(&loaded)?.dated();
+        assert!(!stage.adopted().is_empty() && stage.stands("ReplicatedStorage")?);
+        back(&stage)?;
+
+        let stage = stage_project(&loaded)?.dated();
+        assert!(stage.adopted().is_empty());
+        write("return 1")?;
+        back(&stage)?;
+        hold("return 1");
+
+        let stage = stage_project(&loaded)?.dated();
+        for script in ["ReplicatedStorage/Lib/Kit.luau", "ServerStorage/F.luau"] {
+            let service = script.split_once('/').context("a script has a service")?.0;
+            assert!(stage.stands(service)?, "{service}");
+            fs::write(stage.root().join(script), "return 2")?;
+            assert!(!stage.stands(service)?, "{service}");
+        }
+        back(&stage)?;
+        hold("return 2");
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

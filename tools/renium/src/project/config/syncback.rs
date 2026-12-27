@@ -6,11 +6,12 @@ use std::fs;
 use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::automation::reconcile::{UnkeptValues, keep_aside};
@@ -880,6 +881,65 @@ impl Found {
     }
 }
 
+/// The date of a staged file that nobody wrote since: long before any write,
+/// at an even second, which every file system keeps.
+fn staged_date() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+}
+
+fn date_staged(file: &Path) -> std::io::Result<()> {
+    let mut opening = fs::OpenOptions::new();
+    opening.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        opening.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    opening.open(file)?.set_modified(staged_date())
+}
+
+fn is_as_dated(file: &Path) -> bool {
+    let modified = fs::symlink_metadata(file).and_then(|file| file.modified());
+    modified.is_ok_and(|modified| modified == staged_date())
+}
+
+impl ProjectionStage {
+    /// Dates the staged files, which tells the services that nobody writes
+    /// into from here on: `syncback_project_projection` leaves them out.
+    pub(crate) fn dated(mut self) -> Self {
+        if self.is_temporary() {
+            let date = |service: &String| {
+                let files = self.staged_files(service).ok()?;
+                let dated =
+                    (files.par_iter()).all(|file| !file.is_symlink() && date_staged(file).is_ok());
+                dated.then(|| (service.clone(), files.len()))
+            };
+            self.dated = self.services.keys().filter_map(date).collect();
+        }
+        self
+    }
+
+    /// Whether nobody wrote into the files of `service` since they were dated.
+    pub(super) fn stands(&self, service: &str) -> Result<bool> {
+        let Some(count) = self.dated.get(service) else {
+            return Ok(false);
+        };
+        let files = self.staged_files(service)?;
+        Ok(files.len() == *count && files.par_iter().all(|file| is_as_dated(file)))
+    }
+
+    fn staged_files(&self, service: &str) -> Result<Vec<PathBuf>> {
+        let folder = self.root.join(service);
+        let mut files = Found::in_folder(&folder)?.files;
+        let store = service_settings_path(&folder);
+        if !store.starts_with(&folder) {
+            files.push(store);
+        }
+        Ok(files)
+    }
+}
+
 /// The place of a staged service that is the copy of one folder and one
 /// store, or nothing where the project composes the service.
 fn mirrored_place(
@@ -907,9 +967,12 @@ pub(crate) fn mirrored_store(
 }
 
 /// Brings a changed staged copy back into the files of the project. Only the
-/// services the project composes are taken apart. A file that describes
-/// instances and changed since the `last_sync` is as that sync left it where
-/// Studio is. Gives what the files cannot hold, which stays as they have it.
+/// services the project composes are taken apart, and one that nobody wrote
+/// into since it was `dated` is what the files hold, unless its stores lack
+/// instances the staging made or it has values known as not kept. A file that
+/// describes instances and changed since the `last_sync` is as that sync left
+/// it where Studio is. Gives what the files cannot hold, which stays as they
+/// have it.
 pub(crate) fn syncback_project_projection(
     loaded: &LoadedProject,
     stage: &ProjectionStage,
@@ -924,6 +987,7 @@ pub(crate) fn syncback_project_projection(
     let mirrors = loaded.project.filters.is_empty() && !keeps_unknown;
     let mut plan = ReversePlan::default();
     let mut documents = HashMap::new();
+    let mut composed = BTreeSet::new();
     for folder in crate::project::storage::service_directories(stage.root())? {
         let settings = service_settings_path(&folder);
         let Some(service) = folder.file_name().and_then(OsStr::to_str) else {
@@ -932,7 +996,16 @@ pub(crate) fn syncback_project_projection(
         if !settings.is_file() {
             continue;
         }
-        let Some(place) = mirrored_place(loaded, stage, service).filter(|_| mirrors) else {
+        let place = mirrored_place(loaded, stage, service).filter(|_| mirrors);
+        if place.is_none() {
+            composed.insert(service.to_string());
+        }
+        let lacks = (stage.services.get(service)).is_none_or(|made| !made.adopted.is_empty());
+        let known = matches!(&*unkept, UnkeptValues::Known(known) if known.has_any_in(service));
+        if !lacks && !known && stage.stands(service)? {
+            continue;
+        }
+        let Some(place) = place else {
             documents.insert(service.to_string(), SettingsBytecode::read_file(&settings)?);
             continue;
         };
@@ -947,6 +1020,9 @@ pub(crate) fn syncback_project_projection(
     let mut parts = BTreeMap::new();
     if !documents.is_empty() {
         parts = plan_composed_services((loaded, stage), documents, (last_sync, unkept), &mut plan)?;
+    }
+    if let Some(last) = last_sync.filter(|_| !composed.is_empty()) {
+        keep_aside(last, &loaded.root, &composed, &plan.unheld)?;
     }
     let unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;
@@ -1277,9 +1353,6 @@ fn plan_composed_services(
         } else {
             plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
         }
-    }
-    if let Some(last) = last_sync {
-        keep_aside(last, &loaded.root, &services, &plan.unheld)?;
     }
     Ok(project_parts)
 }

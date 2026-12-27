@@ -228,6 +228,10 @@ impl Known {
         })
     }
 
+    pub(crate) fn has_any_in(&self, service: &str) -> bool {
+        (self.rows.iter()).any(|row| row.is_of(std::slice::from_ref(&service.to_string())))
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
         if self.changed {
             atomic_write_file(&self.path, &serde_json::to_vec(&self.rows)?)?;

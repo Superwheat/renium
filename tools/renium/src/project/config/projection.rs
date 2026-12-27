@@ -343,6 +343,7 @@ fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
         root,
         copy: None,
         services: BTreeMap::new(),
+        dated: BTreeMap::new(),
     }
 }
 
@@ -609,6 +610,7 @@ pub fn stage_project_cached(
         root: kept.copy.0.clone(),
         copy: Some(kept.copy.clone()),
         services: kept.services.clone(),
+        dated: BTreeMap::new(),
     };
     *cache = Some(kept);
     Ok(stage)

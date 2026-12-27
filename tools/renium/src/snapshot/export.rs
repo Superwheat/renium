@@ -591,7 +591,8 @@ impl ExportProjectStage {
         };
         let projection = (staged_loaded.as_ref().filter(|_| composes))
             .map(config::stage_project)
-            .transpose()?;
+            .transpose()?
+            .map(config::ProjectionStage::dated);
         let (import_project_root, import_src_dir) = match projection.as_ref() {
             Some(projection) if projection.is_temporary() => {
                 (projection.root().to_path_buf(), PathBuf::from("."))
