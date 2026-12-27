@@ -69,6 +69,9 @@ pub(super) struct Jump {
 struct Seen {
     frame: u32,
     step: u64,
+    /// How often it came again after that, and the step of the last time.
+    again: u32,
+    until: u64,
     points: Vec<u8>,
     /// How much each block differs from the picture before.
     change: Vec<f32>,
@@ -198,9 +201,13 @@ impl Jumps {
     pub(super) fn see(&mut self, luma: &[u8], size: (usize, usize), step: u64) {
         self.frames += 1;
         let points = shrunk(luma, size);
-        let change = match self.seen.back() {
+        let change = match self.seen.back_mut() {
             // The same picture again is none of its own.
-            Some(last) if last.points == points => return,
+            Some(last) if last.points == points => {
+                last.again += 1;
+                last.until = step;
+                return;
+            }
             Some(last) => (0..BLOCKS)
                 .map(|block| differs(&last.points, &points, block))
                 .collect(),
@@ -209,6 +216,8 @@ impl Jumps {
         self.seen.push_back(Seen {
             frame: self.frames,
             step,
+            again: 0,
+            until: step,
             points,
             change,
         });
@@ -233,15 +242,20 @@ impl Jumps {
             return;
         };
         let this = &self.seen[at];
-        let near = |other: &&Seen| other.step.abs_diff(this.step) <= NEAR;
-        let before = (self.seen.range(..at).rev().filter(near)).collect::<Vec<_>>();
-        let after = (self.seen.range(at + 1..).take_while(near)).collect::<Vec<_>>();
+        let before = (self.seen.range(..at).rev())
+            .take_while(|other| this.step - other.until <= NEAR)
+            .collect::<Vec<_>>();
+        let after = (self.seen.range(at + 1..))
+            .take_while(|other| other.step - this.step <= NEAR)
+            .collect::<Vec<_>>();
+        let pictures = |of: &[&Seen]| of.iter().map(|other| 1 + other.again).sum::<u32>();
+        let later = this.again + pictures(&after);
         // Too few pictures around it to know what moves.
-        if before.len() < 2 || after.is_empty() {
+        if pictures(&before) < 2 || later == 0 {
             return;
         }
         // What moves goes further while pictures are missing.
-        let late = match this.step - last.step {
+        let late = match this.step - last.until {
             missing @ 1..=NEAR => missing.min(SHORT) as f32,
             _ => 1.0,
         };
@@ -332,7 +346,7 @@ impl Jumps {
         let [_, _, width, height] = area(&blocks);
         if blocks.len() >= LARGE
             && (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
-            && after.len() >= 2
+            && later >= 2
             && stays.is_none_or(|(index, later)| alike(later, this, index + 1))
             && stood.is_none_or(|(index, earlier)| alike(earlier, last, index + 1))
         {
