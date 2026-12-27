@@ -1738,6 +1738,15 @@ pub(crate) struct ScriptMapping<'a> {
     naming: OnceCell<config::ProjectScriptNaming>,
 }
 
+/// Nobody waits until the tree of a big place is freed.
+impl Drop for ScriptMapping<'_> {
+    fn drop(&mut self) {
+        if let Some(built) = self.built.take() {
+            rayon::spawn(move || drop(built));
+        }
+    }
+}
+
 fn loaded_once<T>(
     cell: &OnceCell<T>,
     load: impl FnOnce() -> anyhow::Result<T>,
