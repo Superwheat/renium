@@ -130,7 +130,7 @@ pub(crate) use moved_files::{
 };
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
-    waits_alone,
+    stores_before, waits_alone,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;

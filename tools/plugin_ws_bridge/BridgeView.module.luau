@@ -11,6 +11,9 @@ local NO_FOG = 100000
 local FARTHEST = 5000
 local LOADING_SECONDS = 5
 local DRAWING_SECONDS = 5
+-- Until shadows and light are those of another graphics level.
+local LEVEL_FRAMES = 20
+local POINT_STUDS = 6
 -- Where a copy of a stored thing stands: beside every map, over the ground.
 local SHELF = CFrame.new(20000, 500, 20000)
 local MOST_STORED = 36
@@ -117,9 +120,10 @@ end
 -- `isPlace(folder)` whether it is one place, `ground(x, z)` a place on the
 -- ground, `element(x, y)` what the interface draws at a point of the screen,
 -- `load(target, seconds)` waits for its meshes and says how many are missing,
+-- `inTheWay(camera, place, fov)` says what fills most of the picture from too near,
 -- `set` writes a property and `move` a parent without a Live Sync change,
--- `enlarge(undo, size)` draws the view in that size as well as Studio can and
--- tells which device it showed,
+-- `enlarge(undo, size, level)` draws the view in that size, if any, at that
+-- graphics level or as well as Studio can and tells which device it showed,
 -- `effects` is BridgeEffects, `motion` BridgeMotion, and `sounds` follows what
 -- plays as BridgeSounds does.
 function BridgeView.create(context)
@@ -148,6 +152,22 @@ function BridgeView.create(context)
 			end
 			return nil
 		end
+	end
+
+	-- What stands before all of a box, seen from `from` in its own space. What is
+	-- near a point is what the point is on.
+	local function hiddenFrom(target, box: CFrame, size: Vector3, from: Vector3)
+		local blocker, first = blockerFor(target, box), nil
+		for _, corner in { Vector3.zero, Vector3.new(0.4, 0.4, 0.4), Vector3.new(-0.4, 0.4, -0.4), Vector3.new(0.4, 0, -0.4), Vector3.new(-0.4, 0, 0.4) } do
+			local to = corner * size
+			local short = if target then 0 else math.min(POINT_STUDS / math.max((to - from).Magnitude, 0.01), 1)
+			local by = blocker(from, to:Lerp(from, short))
+			if by == nil then
+				return nil
+			end
+			first = first or by
+		end
+		return first
 	end
 
 	local function put(undo, object, property: string, value)
@@ -466,14 +486,15 @@ function BridgeView.create(context)
 		else
 			hold(view, camera, goal)
 		end
-		drawn(3)
+		drawn(view.frames)
 		return view.actual or camera.CFrame
 	end
 
 	local function prepare(params, view)
-		if params.size then
-			view.device = context.enlarge(view.undo, params.size)
+		if params.size or params.level then
+			view.device = context.enlarge(view.undo, params.size, params.level)
 		end
+		view.frames = if params.level then LEVEL_FRAMES else 3
 		local camera = assert(workspace.CurrentCamera, "No CurrentCamera is available")
 		-- In Edit nobody plays with the interface over what is looked at.
 		if params.hideUi or params.play or not RunService:IsRunning() and (params.path or params.lookAt or params.stand) then
@@ -486,10 +507,11 @@ function BridgeView.create(context)
 			if params.watch then
 				watch(view, params, nil)
 			end
-			if params.hideUi or params.light then
-				drawn(2)
+			if params.hideUi or params.light or params.level then
+				drawn(view.frames)
 			end
-			return { ok = true }
+			local near = if params.watch and RunService:IsRunning() then context.inTheWay(camera) else nil
+			return { ok = true, note = if near then `the camera: {near}` else nil }
 		end
 		local target, shown, box, size, inner, solid
 		local origin, notes = Vector3.zero, {}
@@ -538,6 +560,10 @@ function BridgeView.create(context)
 		if from then
 			view.fov = params.fov or camera.FieldOfView
 			offset = box:PointToObjectSpace(from)
+			local hidden = hiddenFrom(shown, box, if shown then size else Vector3.zero, offset)
+			if hidden then
+				table.insert(notes, `{context.pathOf(hidden)} hides {if shown then "it" else "that point"} from there`)
+			end
 		else
 			local aspect, kept = shapeOf(camera, params.aspect)
 			local chosen = BridgeView.choose(size, params.fov, aspect, blockerFor(shown, box), inner, solid, kept)
@@ -566,6 +592,10 @@ function BridgeView.create(context)
 			return start + moved
 		end
 		local actual = show(view, camera, goal)
+		local near = context.inTheWay(camera, actual, view.fov)
+		if near and shown == nil then
+			table.insert(notes, `the camera: {near}`)
+		end
 		local look, place = actual.LookVector, actual.Position - origin
 		if params.watch then
 			watch(view, params, target)
@@ -664,6 +694,9 @@ function BridgeView.create(context)
 			end
 		end)
 		result.token, result.device = token, view.device
+		if params.watch and RunService:IsRunning() then
+			result.ahead = workspace:GetServerTimeNow() - context.unixMs() / 1000
+		end
 		return result
 	end
 

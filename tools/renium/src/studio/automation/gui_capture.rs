@@ -1,7 +1,17 @@
 use super::*;
 use crate::snapshot::export::fetch_text_chunks;
+use crate::system::picture;
 
 const PICTURE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+impl ShotArgs {
+    /// The part of the picture that `--crop` names, or the element on the screen.
+    pub(super) fn crop_kind(&self) -> (Option<&str>, Option<&str>) {
+        let crop = self.crop.as_deref();
+        let is_part = |crop: &&str| picture::is_part(crop);
+        (crop.filter(is_part), crop.filter(|crop| !is_part(crop)))
+    }
+}
 
 /// What a picture is taken from: Studio's window, or the 3D view the plugin
 /// reads where the system lets no process copy a window.
@@ -130,6 +140,7 @@ pub(super) fn capture(
         });
     }
     let size = args.size.as_deref().map(device::resolution).transpose()?;
+    let (part, on_screen) = args.crop_kind();
     let wait = args.wait_assets.unwrap_or_default();
     anyhow::ensure!(
         (0.0..=60.).contains(&wait),
@@ -147,7 +158,7 @@ pub(super) fn capture(
         )
     };
     let mut info = call(
-        json!({"preview":args.preview,"overrides":args.preview_set,"crop":args.crop,"annotate":args.annotate,"waitAssets":args.wait_assets}),
+        json!({"preview":args.preview,"overrides":args.preview_set,"crop":on_screen,"annotate":args.annotate,"waitAssets":args.wait_assets}),
     )?;
     ensure_plugin_api_ok(&info)?;
     let languages = in_languages(&args.languages, &info["token"], &call, &see)?;
@@ -172,9 +183,19 @@ pub(super) fn capture(
     let screen = (width, height, &pixels[..]);
     let likeness =
         (drawn.as_ref()).map(|design| likeness::off(&seen, screen, (width, height, design)));
-    let (mut w, mut h) = crop(&info, width, height, &mut pixels)?;
+    let cropped = |pixels: &mut Vec<u8>| {
+        let cropped = crop(&info, width, height, pixels)?;
+        let Some(part) = part else {
+            return anyhow::Ok(cropped);
+        };
+        let size = (width as usize, height as usize);
+        let part = picture::region(picture::shares(part, size)?, size);
+        *pixels = picture::cut(pixels, (size.0, 4), part).into_owned();
+        Ok((part[2] as u32, part[3] as u32))
+    };
+    let (mut w, mut h) = cropped(&mut pixels)?;
     if let Some(mut design) = drawn {
-        crop(&info, width, height, &mut design)?;
+        cropped(&mut design)?;
         (pixels, (w, h)) = likeness::together((w, h, &pixels), &design);
     }
     let shows_the_screen = args.crop.is_none()
@@ -185,7 +206,7 @@ pub(super) fn capture(
     said.retain(|key, _| matches!(key.as_str(), "opened" | "assets" | "crop" | "annotate"));
     if let Some(size) = size {
         let to = (size.0 as usize, size.1 as usize);
-        let (cut, times) = crate::system::picture::cut_to(&pixels, (w as usize, h as usize), to);
+        let (cut, times) = picture::cut_to(&pixels, (w as usize, h as usize), to);
         if times > 1.01 {
             let enlarged = format!(
                 "{times:.2} times, the view has {w}x{h} pixels: a larger Studio window gives a sharper picture"

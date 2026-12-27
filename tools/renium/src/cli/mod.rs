@@ -3660,7 +3660,11 @@ pub(super) struct ShotArgs {
         help = "Compare the screen with its design, an HTML file or a picture: names what is more than 2 px off and puts the design under the screen in the PNG"
     )]
     pub(super) like: Option<PathBuf>,
-    #[arg(long, help = "Crop the PNG to a GUI path")]
+    #[arg(
+        long,
+        value_name = "GUI PATH|X,Y,WIDTH,HEIGHT",
+        help = "Crop the picture to a GUI path, or to this part in its pixels or as shares of it (0.25,0,0.5,1)"
+    )]
     pub(super) crop: Option<String>,
     #[arg(
         long,
@@ -3715,7 +3719,7 @@ pub(super) struct ShotArgs {
         help = "Show these moments side by side, in ms from when the effect --look-at names is played or --run starts",
         long,
         value_name = "0,100,250,600",
-        conflicts_with_all = ["preview", "like", "crop", "size", "annotate", "wait_assets"]
+        conflicts_with_all = ["preview", "like", "size", "annotate", "wait_assets"]
     )]
     pub(super) frames_ms: Option<String>,
     #[arg(
@@ -3726,6 +3730,15 @@ pub(super) struct ShotArgs {
         allow_hyphen_values = true
     )]
     pub(super) run: Option<String>,
+    #[arg(
+        help = "Show the picture at each of these graphics levels, 1 (weak device) to 21, side by side",
+        long,
+        value_name = "1,8,21",
+        value_delimiter = ',',
+        value_parser = clap::value_parser!(u8).range(1..=21),
+        conflicts_with_all = ["frames_ms", "same_as", "like", "level"]
+    )]
+    pub(super) levels: Vec<u8>,
     #[command(flatten)]
     pub(super) view: CameraArgs,
 }
@@ -3773,6 +3786,13 @@ pub(super) struct CameraArgs {
         long
     )]
     pub(super) lit: bool,
+    #[arg(
+        help = "Draw it at this graphics level, 1 (weak device) to 21, and put the own one back",
+        long,
+        value_name = "1-21",
+        value_parser = clap::value_parser!(u8).range(1..=21)
+    )]
+    pub(super) level: Option<u8>,
     /// The view leaves out the haze and fog of the place.
     #[arg(skip)]
     pub(super) clear: bool,
@@ -3803,7 +3823,7 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Record a play client", long, conflicts_with = "studio")]
     pub(super) client: bool,
     #[arg(
-        help = "Draw and record the view at this size, whatever its window has, at the best graphics level: 4k, 1440p, 1080p, 1080x1920",
+        help = "Draw and record the view at this size, whatever its window has, at the best graphics level unless --level names one: 4k, 1440p, 1080p, 1080x1920",
         long,
         value_name = "WxH"
     )]
@@ -3811,11 +3831,26 @@ pub(super) struct RecordStartArgs {
     #[arg(help = "Frames per second (1-60)", long, default_value_t = 60.0)]
     pub(super) fps: f64,
     #[arg(
-        help = "Stop after this many seconds (1-300)",
+        help = "Stop after this many seconds (1-300): 60, or with --when 10 after it begins",
         long,
-        default_value_t = 60.0
+        value_name = "SECONDS"
     )]
-    pub(super) max_seconds: f64,
+    pub(super) max_seconds: Option<f64>,
+    #[arg(
+        help = "Begin when this holds, as for `rbx wait`: a path on the screen or Luau. `rbx re` then waits for it and for --max-seconds",
+        long,
+        value_name = "LUAU_CONDITION",
+        allow_hyphen_values = true,
+        value_parser = condition_argument
+    )]
+    pub(super) when: Option<String>,
+    #[arg(
+        help = "How long --when may take, up to 240 seconds, 120 unless given",
+        long,
+        value_name = "SECONDS",
+        requires = "when"
+    )]
+    pub(super) timeout: Option<f64>,
     #[arg(help = "Video quality (0-100)", long, default_value_t = 80.0)]
     pub(super) quality: f32,
     #[arg(help = "Record video without audio", long)]
@@ -3849,7 +3884,7 @@ pub(super) struct RecordEndArgs {
 #[derive(Parser)]
 pub(super) struct RecordReviewArgs {
     #[arg(
-        help = "The MP4 to review, or sounds: files, asset IDs, saved Sounds or what holds them (SoundService.SFX)",
+        help = "The MP4 to review, up to four to compare them side by side, or sounds: files, asset IDs, saved Sounds or what holds them (SoundService.SFX)",
         value_name = "FILE",
         required = true
     )]
@@ -3866,10 +3901,18 @@ pub(super) struct ReviewSelection {
     /// Extract one full-resolution frame (frames start at 1).
     #[arg(help = "Render one frame at full size", long, value_parser = clap::value_parser!(u32).range(1..))]
     pub(super) frame: Option<u32>,
-    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame","at_ms"],help="Contact sheet of up to 12 numbered frames")]
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame","at_ms"],help="Contact sheet of these numbered frames, 12 on a sheet, up to 48")]
     pub(super) frames: Vec<u32>,
-    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds")]
+    #[arg(long,value_delimiter=',',conflicts_with_all=["page","frame"],help="Contact sheet at these elapsed milliseconds, 12 on a sheet, up to 48")]
     pub(super) at_ms: Vec<u64>,
+    #[arg(long,value_delimiter=',',value_name="SECONDS",conflicts_with_all=["page","frame"],help="Contact sheet at these times of the game, as workspace:GetServerTimeNow() told them")]
+    pub(super) at_game: Vec<f64>,
+    #[arg(
+        long,
+        value_name = "X,Y,WIDTH,HEIGHT",
+        help = "Show only this part, as large as fits: in pixels of the film, or as shares of it (0.25,0,0.5,1)"
+    )]
+    pub(super) crop: Option<String>,
     #[arg(help = "PNG path to write; only to keep the image", short, long)]
     pub(super) output: Option<PathBuf>,
 }

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::common_state::{ChosenPart, part_of_change, studio_store_after};
+use super::common_state::{ChosenPart, part_of_change, scripts_placed_by, studio_store_after};
 use super::kept_scripts::with_kept_scripts;
 use super::lost_stores::with_stores_never_had;
 use super::merge::{hold_same_scripts, paths_as_held, script_paths_of, scripts_document};
@@ -29,6 +29,8 @@ pub(super) struct MergedEdits {
     unsent: Vec<PathBuf>,
     own: PathMap<String>,
     undecided: Vec<PathBuf>,
+    /// The scripts left out with the stores of these (`scripts_placed_by`).
+    placed: Vec<PathBuf>,
     /// Edits of files that an `only_named` push does not name, and removals
     /// of scripts that are no part of the push.
     unnamed: Vec<PathBuf>,
@@ -650,15 +652,20 @@ pub(super) fn edits_over_studio(
         .filter(|path| only_named && !names(path) && !is_given(path))
         .cloned()
         .collect::<Vec<_>>();
+    let mut placed = Vec::new();
+    for store in undecided.iter().filter(|path| is_store_path(path)) {
+        placed.extend(scripts_placed_by(store, [&baseline, &both])?);
+    }
+    placed.retain(|path| !undecided.contains(path));
     if !undecided.is_empty() || !unnamed.is_empty() {
-        for path in undecided.iter().chain(&unnamed) {
+        for path in undecided.iter().chain(&placed).chain(&unnamed) {
             match both.entries.get(path) {
                 Some(entry) => baseline.entries.insert(path.clone(), entry.clone()),
                 None => baseline.entries.remove(path),
             };
         }
         (merged, conflicts, changes) = merge(&baseline)?;
-        kept.extend(undecided.iter().chain(&unnamed).cloned());
+        kept.extend(undecided.iter().chain(&placed).chain(&unnamed).cloned());
     }
     unnamed.extend(stayed);
     if let Some(moved) = moved {
@@ -707,7 +714,11 @@ pub(super) fn edits_over_studio(
         .editor
         .difference(&removed_here.clone().cloned().collect()))
     .filter(|path| !as_here(path) && (!left.changed.contains(*path) || left.new.contains(*path)))
-    .filter(|path| !undecided.contains(path) && !unnamed.contains(path))
+    .filter(|path| {
+        ![&undecided, &placed, &unnamed]
+            .iter()
+            .any(|left| left.contains(path))
+    })
     .cloned()
     .collect();
     let own = own_changes([files_alone, &both], &merged, (&own, left))?;
@@ -724,6 +735,7 @@ pub(super) fn edits_over_studio(
         unsent,
         own,
         undecided,
+        placed,
         unnamed,
         settled,
         scripts,
@@ -781,8 +793,14 @@ impl MergedEdits {
             .map(PathBuf::as_path);
         let links = super::push_plan::link_message(Path::new(&context.root), links);
         let undecided = (!self.undecided.is_empty()).then(|| {
+            let is_there = |path: &&PathBuf| push.project.entries.contains_key(*path);
+            let placed = (self.placed.iter().filter(is_there).cloned()).collect::<Vec<_>>();
+            let placed = match placed.is_empty() {
+                true => String::new(),
+                false => format!(", nor {}", super::conflict::named_paths(&placed)),
+            };
             format!(
-                "Both sides changed {} since the last sync, and nothing of that was sent; `rbx ps` lists what to decide.",
+                "Both sides changed {} since the last sync, and nothing of that was sent{placed}; `rbx ps` lists what to decide.",
                 super::conflict::named_paths(&self.undecided)
             )
         });

@@ -233,32 +233,34 @@ int __cdecl OnDate(std::tm* date, const std::int64_t* time) {
     return AnswersQuestion(date, time) ? 0 : realDate(date, time);
 }
 
-// Each process of a test wakes its own waits, called by an event of its own.
+// Each process of a test wakes its own waits, called by an event of its own. The
+// editor's window outlives its tests and keeps the events of their processes, so
+// what tells whether one is free is a mutex, which ends with its process.
 void ListenToOthers() {
-    wchar_t name[96];
-    HANDLE own = nullptr;
-    std::size_t place = 0;
-    for (; place < std::size(others) && !own; ++place) {
-        swprintf_s(name, L"%s-%zu", test, place);
-        own = CreateEventW(nullptr, FALSE, FALSE, name);
-        if (own && GetLastError() == ERROR_ALREADY_EXISTS) {
-            CloseHandle(own);
-            own = nullptr;
+    std::thread([] {
+        wchar_t name[96];
+        HANDLE own = nullptr;
+        std::size_t place = 0;
+        for (; place < std::size(others); ++place) {
+            swprintf_s(name, L"%s-%zu-taken", test, place);
+            const HANDLE taken = CreateMutexW(nullptr, FALSE, name);
+            const auto got = taken ? WaitForSingleObject(taken, 0) : WAIT_FAILED;
+            if (got == WAIT_OBJECT_0 || got == WAIT_ABANDONED) break;
+            if (taken) CloseHandle(taken);
         }
-    }
-    if (!own) return;
-    std::thread([own, place = place - 1] {
+        swprintf_s(name, L"%s-%zu", test, place);
+        if (place < std::size(others)) own = CreateEventW(nullptr, FALSE, FALSE, name);
+        if (!own) return;
         for (;;) {
             if (WaitForSingleObject(own, 200) == WAIT_OBJECT_0) {
                 Wake();
                 continue;
             }
             if (shared->processes < 2) continue;
-            wchar_t other[96];
             for (std::size_t at = 0; at < std::size(others); ++at) {
                 if (at == place || others[at]) continue;
-                swprintf_s(other, L"%s-%zu", test, at);
-                others[at] = OpenEventW(EVENT_MODIFY_STATE, FALSE, other);
+                swprintf_s(name, L"%s-%zu", test, at);
+                others[at] = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
             }
         }
     }).detach();
