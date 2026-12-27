@@ -981,7 +981,7 @@ pub(crate) fn pull_into_files(
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
-        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped, told_aside,
         with_edited_beside_lost,
     };
     let mut args = automation_pull_args(context, parameters)?;
@@ -1017,6 +1017,9 @@ pub(crate) fn pull_into_files(
         published.both.clone(),
     )?;
     remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    if !live {
+        told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
+    }
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
     let mut result = pull_summary(&parsed_services, &published);
