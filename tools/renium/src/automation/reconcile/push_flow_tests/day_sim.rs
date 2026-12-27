@@ -2844,6 +2844,40 @@ fn a_script_with_a_child_brought_back_is_written_where_its_store_was_gone() -> R
 }
 
 #[test]
+fn a_script_that_a_push_moved_out_of_a_lost_store_does_not_come_back_with_it() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("other", "Other", "ModuleScript", "box"),
+            ("part", "Part", "ModuleScript", "root"),
+            ("level", "Level", "ModuleScript", "part"),
+            ("crate", "Crate", "Folder", "root2"),
+        ],
+    )?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "crate")?;
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    let scripts = day.root.join("src/ReplicatedStorage");
+    fs::remove_dir_all(&scripts)?;
+    day.run("ps")?;
+    fs::create_dir_all(&scripts)?;
+    fs::write(scripts.join("Part.luau"), "return 'files'\n")?;
+    day.run("pl")?;
+    fs::rename(
+        scripts.join("Box"),
+        day.root.join("src/ServerStorage/Crate/Box"),
+    )?;
+    day.run("ps")?;
+    day.run("lon")?;
+    let tool = day.root.join("src/ServerStorage/Crate/Tool.luau");
+    assert_eq!(fs::read_to_string(tool)?, "return 'tool'\n");
+    assert!(day.studio.borrow().nodes.contains_key("tool"));
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
