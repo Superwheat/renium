@@ -1150,14 +1150,18 @@ pub(crate) fn settle_script_paths(
                 moved().or_else(|| editor.entries.get(editor_path)),
                 studio.entries.get(studio_path),
             );
-            let source = source_merged_by_identity(
-                (desired, editor_path),
-                (id, merged_store, &names),
-                base,
-                sources,
-                conflicts,
-                &mut identity_conflicts,
-            );
+            let source = match (base, sources) {
+                // The last sync tells no text of it, so none removed it.
+                (None, (Some(text), None) | (None, Some(text))) => Some(text.clone()),
+                _ => source_merged_by_identity(
+                    (desired, editor_path),
+                    (id, merged_store, &names),
+                    base,
+                    sources,
+                    conflicts,
+                    &mut identity_conflicts,
+                ),
+            };
             // One side removed the file, the other moved the script.
             let gone =
                 source.is_none() && base.is_some() && sources.0.is_none() != sources.1.is_none();
