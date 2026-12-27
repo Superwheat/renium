@@ -260,7 +260,9 @@ static void save(const Arguments& server, const std::filesystem::path& home)
     kept("PROP", 1, "Token", value(server, "-token"));
     kept("PROP", 2, "EmulatedCountryCode", emulated.substr(0, 1));
     part("PROP", "packed" + emulated.substr(1), 900);
+    kept("PROP", 2, "HistoryId", "\x1f" + value(server, "-token"));
     kept("PROP", 2, "Tags", "");
+    kept("PROP", 2, "UniqueId", "\x1f" + value(server, "-token"));
     kept("PROP", 3, "Token", value(server, "-token"));
 }
 

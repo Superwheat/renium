@@ -105,10 +105,11 @@ static void set(Arguments& arguments, std::string_view name, std::string value)
 
 // What the players of this test emulate, or nothing if that cannot be told.
 // Studio saves the values of that service one after another, each in a part of
-// its own, and packing leaves the short ones as they are.
+// its own, and packing leaves the short ones as they are. Its ids are others in
+// every place, and nobody tells the players.
 static std::string emulated()
 {
-    constexpr std::string_view service = "PlayerEmulatorService";
+    constexpr std::string_view service = "PlayerEmulatorService", id = "Id\x1f";
     constexpr uint32_t head = 32, longest = 4096, name = 8;
     std::error_code error;
     std::filesystem::path place;
@@ -149,7 +150,7 @@ static std::string emulated()
         if (kind == "INST" && text.size() > name && std::string_view(text).substr(name).starts_with(service))
             own = text.substr(0, sizeof(uint32_t));
         else if (kind == "PROP" && !own.empty() && text.starts_with(own))
-            values += std::exchange(between, "") + text.substr(own.size());
+            values += std::exchange(between, "") + (text.find(id) == text.npos ? text.substr(own.size()) : "");
         else if (!values.empty())
             between += text;
     }
