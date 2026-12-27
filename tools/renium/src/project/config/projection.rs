@@ -59,7 +59,7 @@ use super::{
     project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
     project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
     recording_stage, remove_cached_script_naming, resolve_project_write_path,
-    rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path,
+    rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path, staged_apart,
     take_stage_document, validate_instance_target, with_project_target, with_target_parts,
 };
 use crate::system::LockRecover;
@@ -423,19 +423,10 @@ pub(super) fn stage_services(
             .with_context(|| format!("Failed to stage {service}"))?;
         Ok((service, Arc::new(record)))
     };
-    // Each on a thread of its own: one of the shared threads would begin with
-    // another service while it waits for the files of this one.
-    std::thread::scope(|scope| {
-        let staging = (services.into_iter())
-            .map(|service| scope.spawn(move || staged(service)))
-            .collect::<Vec<_>>();
-        (staging.into_iter())
-            .map(|staging| match staging.join() {
-                Ok(staged) => staged,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    })
+    let services = services.into_iter().collect::<Vec<_>>();
+    (services.into_par_iter().with_max_len(1))
+        .map(|service| staged_apart(|| staged(service)))
+        .collect()
 }
 
 /// Stages one service. Each store of the project is read once, and the staged

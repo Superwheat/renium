@@ -251,6 +251,16 @@ fn with_target_parts<T>(
     result
 }
 
+/// Stages without what this thread is staging already: one that waits for the
+/// files of one service may begin with another.
+fn staged_apart<T>(work: impl FnOnce() -> T) -> T {
+    let (nested, targets) = (NESTED_STAGE_STACK.take(), PROJECT_TARGET_STACK.take());
+    let staged = work();
+    NESTED_STAGE_STACK.set(nested);
+    PROJECT_TARGET_STACK.set(targets);
+    staged
+}
+
 fn active_target_ordinals(target: &[String]) -> Vec<usize> {
     PROJECT_TARGET_STACK.with(|stack| {
         stack
@@ -4711,6 +4721,36 @@ mod tests {
         }
         back(&stage)?;
         hold("return 2");
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    /// Each shared thread waits for files that only another one can copy.
+    #[test]
+    fn a_project_is_composed_on_all_shared_threads_at_once() -> Result<()> {
+        let root = crate::tests::support::temp_dir("shared-threads");
+        fs::write(
+            root.join(PROJECT_FILE_NAME),
+            r#"{"schemaVersion":1,"sourceRoot":"src","mounts":[{"source":"lib","target":"ReplicatedStorage.Lib"},{"source":"lib","target":"ServerStorage.Lib","ownership":"read-only"}]}"#,
+        )?;
+        let scripts = ["src/ServerStorage/Own", "lib/One", "lib/Two", "lib/Three"];
+        for script in scripts.map(|script| root.join(script).with_extension("luau")) {
+            fs::create_dir_all(script.parent().unwrap())?;
+            fs::write(script, "return 1")?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let all = [
+            "ReplicatedStorage/Lib/Three.luau",
+            "ServerStorage/Lib/Three.luau",
+            "ServerStorage/Own.luau",
+        ];
+        let composed = rayon::broadcast(|_| -> Result<_> {
+            let stage = stage_project(&loaded)?;
+            Ok(all.map(|script| stage.root().join(script).is_file()))
+        });
+        for held in composed {
+            assert_eq!(held?, [true; 3]);
+        }
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }
