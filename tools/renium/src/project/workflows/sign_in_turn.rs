@@ -13,6 +13,8 @@ use super::{launch_ticket_dir, take_turn, vinegar};
 use crate::automation::presence::WaitNote;
 use crate::studio::automation::PollWait;
 use crate::studio::diagnosis::is_logging_in;
+use crate::studio::headless;
+use crate::studio::native::serializer::probes::{self, NativeOperation};
 
 const LASTS: i64 = 15 * 60;
 const RENEWED_AT: i64 = 60;
@@ -20,12 +22,17 @@ const RENEWED_AT: i64 = 60;
 const START: i64 = 60;
 const LOOK: Duration = Duration::from_millis(200);
 
+/// Whether a Studio that starts now may renew the sign-in.
+fn is_due() -> bool {
+    (seconds_left().iter()).any(|left| *left <= RENEWED_AT + START)
+}
+
 /// A turn to start one Studio, held until that runs, or None once the sign-in
 /// outlasts its start.
 pub(crate) fn take(wait: PollWait<'_>) -> Result<Option<File>> {
     let mut turn = None;
     let mut note = WaitNote::new();
-    while (seconds_left().iter()).any(|left| *left <= RENEWED_AT + START) {
+    while is_due() {
         if turn.is_none() {
             turn = take_turn(&launch_ticket_dir()?, "sign-in.lock")?;
         }
@@ -42,8 +49,16 @@ pub(crate) fn take(wait: PollWait<'_>) -> Result<Option<File>> {
 }
 
 /// Whether the Studios of a test that `edit` starts take these turns on their
-/// own: Renium Studio's do, in the library it has in the place of this one.
+/// own, in Renium's library: they do where `edit` reads its sign-in through it.
 fn take_their_own(edit: u32) -> bool {
+    match headless::of(edit) {
+        Some(_) => has_test_turns(edit),
+        None => probes::run(edit, "", NativeOperation::SignIn).is_ok(),
+    }
+}
+
+/// Renium Studio has a library of its own for this.
+fn has_test_turns(edit: u32) -> bool {
     let maps = std::fs::read_to_string(format!("/proc/{edit}/maps")).unwrap_or_default();
     let library = (maps.lines())
         .filter_map(|line| line.get(line.find('/')?..))
@@ -56,7 +71,7 @@ fn take_their_own(edit: u32) -> bool {
 /// A turn for `edit` to start a test, whose players all log in at once. Its
 /// server does so before them, so the sign-in must not run out between the two.
 pub(crate) fn take_for_test(edit: u32, wait: PollWait<'_>) -> Result<Option<File>> {
-    if take_their_own(edit) {
+    if !is_due() || take_their_own(edit) {
         return Ok(None);
     }
     let mut note = WaitNote::new();
@@ -82,7 +97,7 @@ pub(crate) fn start_players(
 ) -> Result<()> {
     const WINDOW: Duration = Duration::from_secs(10);
     let running = || vinegar::studios().into_iter().map(|(pid, _)| pid);
-    if take_their_own(edit) {
+    if !is_due() || take_their_own(edit) {
         return start(count);
     }
     let mut missing = count;
@@ -147,7 +162,7 @@ mod tests {
             unsafe {
                 let at = libc::mmap(std::ptr::null_mut(), 1, read, private, file.as_raw_fd(), 0);
                 assert_ne!(at, libc::MAP_FAILED);
-                let takes = super::take_their_own(std::process::id());
+                let takes = super::has_test_turns(std::process::id());
                 libc::munmap(at, 1);
                 takes
             }
