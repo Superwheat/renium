@@ -50,8 +50,14 @@ local function node()
 		water = 0, attribute = 0, tags = {} }
 end
 
--- Only the hash of a large Terrain is kept.
-local large = buffer.create(8 * 1024 * 1024)
+-- What counts as large, so that a history does not move gigabytes of text.
+local source, lowered = string.gsub(
+	fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"),
+	"LARGE_BYTES = 8 %* 1024 %* 1024",
+	"LARGE_BYTES = 1024"
+)
+assert(lowered == 1, "the module names its limit once")
+
 for seed = 1, 60 do
 	local random = Random and Random.new(seed) or nil
 	local state = seed * 7919
@@ -90,7 +96,7 @@ for seed = 1, 60 do
 		end },
 		EncodingService = {
 			ComputeBufferHash = function(_, payload)
-				return buffer.fromstring((string.unpack("z", buffer.readstring(payload, 0, 65536))))
+				return payload
 			end,
 			Base64Encode = function(_, payload)
 				return payload
@@ -104,11 +110,10 @@ for seed = 1, 60 do
 				during = nil
 			end
 			flush()
-			buffer.writestring(large, 0, payload .. "\0")
-			return large
+			return buffer.fromstring(payload .. string.rep(" ", 1024))
 		end },
 	}
-	local proof = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeTerrainProof.module.luau"), { environment = {
+	local proof = luau.load(source, { environment = {
 		game = { GetService = function(_, name)
 			return services[name]
 		end },
@@ -191,7 +196,7 @@ for seed = 1, 60 do
 	}
 	local function check()
 		flush()
-		assert(proof.capture() == saved(), `seed {seed}: the hash is not that of Terrain`)
+		assert(string.gsub(proof.capture(), " +$", "") == saved(), `seed {seed}: the hash is not that of Terrain`)
 	end
 	assert(not proof.wantsObserver(), "an empty Terrain needs no observer")
 	proof.capture()

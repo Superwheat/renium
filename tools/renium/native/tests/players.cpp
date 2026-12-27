@@ -130,11 +130,11 @@ static void asks(const std::string& process)
 
 static std::filesystem::path mark(const Arguments& own, const char* stage) { return file().parent_path() / (value(own, "-token") + stage); }
 
-static bool allPassed(const Arguments& server)
+static bool allPassed(const Arguments& server, const std::string& stage)
 {
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(kSeconds / 2);
     for (int number = 0; number < kPlayers; ++number)
-        while (!std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number)).c_str())))
+        while (!std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number) + stage).c_str())))
         {
             if (std::chrono::steady_clock::now() > until)
                 return false;
@@ -173,12 +173,14 @@ static int plays(const Arguments& server)
     const auto before = players.size();
     if (value(server, "-ends") == "early")
         return static_cast<int>(before);
+    if (before && !allPassed(server, "opened"))
+        return kFailed;
     asks(parent);
     onRead(false);
-    takesTo(server, "arguments");
     onRead(value(server, "-answers") != "unseen");
     takesTo(server, "listens");
     const std::string port = opens(), transport = opens();
+    takesTo(server, "launches");
     int early = 0;
     for (int number = 0; number < kPlayers; ++number)
     {
@@ -195,8 +197,12 @@ static int plays(const Arguments& server)
             return started.process == player;
 #endif
         });
+        // One that started early with other arguments never joins.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!early && !number && std::filesystem::exists(mark(server, "StudioPlayer_1joined")))
+            return kFailed;
     }
-    return allPassed(server) ? early : kFailed;
+    return allPassed(server, "joined") ? early : kFailed;
 }
 
 struct Case
@@ -227,13 +233,18 @@ int main(int count, char** texts)
     const Arguments own(texts, texts + count);
     if (value(own, "-task") == "StartClient")
     {
+        const auto passes = [&](const char* stage) { std::ofstream(mark(own, (value(own, kInstance) + stage).c_str())) << stage; };
         begins(own);
-        asks(parent);
-        const bool answers = std::filesystem::exists(mark(own, "arguments"));
+        std::filesystem::create_directories(file().parent_path());
         onSocket(AF_INET, SOCK_DGRAM);
-        if (!answers || !std::filesystem::exists(mark(own, "listens")))
+        passes("opened");
+        asks(parent);
+        const bool listened = std::filesystem::exists(mark(own, "listens"));
+        onRead(true);
+        onSocket(AF_INET, SOCK_DGRAM);
+        if (!listened || !std::filesystem::exists(mark(own, "launches")))
             return 1;
-        std::ofstream(mark(own, value(own, kInstance).c_str())) << "passed";
+        passes("joined");
         while (serverRuns(std::atoi(value(own, "-parentPid").c_str()))) {}
         return 0;
     }

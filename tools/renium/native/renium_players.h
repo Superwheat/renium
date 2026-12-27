@@ -24,10 +24,13 @@
 // fully open, and each of them takes about as long to start as the server did.
 // While Renium starts a test they start together with the server, on ports it
 // is given beforehand, and it gets each of them when it comes to launch it.
-// Studio gives up after a few seconds on the answer to a message and on a
-// connection, while the server may take longer to open its place. So a player
-// asks it nothing before it has the arguments of the test, and does not
-// connect before it listens.
+// Studio gives up after a few seconds on the answer to a message, while the
+// server may take longer to open its place. So a player asks it for the
+// arguments of the test only once it listens. It does that before its game runs
+// and has the scripts Roblox gives every player, and one that joins until then
+// never gets them. So a player joins once the server launches the first one,
+// before which no player of Studio's own can come either. Until that launch it
+// has time for all of its own start.
 // Their arguments are those of the last player a Studio launched by itself. One
 // that would have got others now, as after a change in the Player Emulator, is
 // not handed over but ended, and Studio launches its own.
@@ -48,7 +51,7 @@ static int self() { return getpid(); }
 
 constexpr const char *kInstance = "-instanceId", *kSession = "-parentSessionGuid";
 
-enum Stage : char { kStarted, kArguments, kListens, kLaunched };
+enum Stage : char { kStarted, kListens, kLaunches, kLaunched };
 // Tells the early players of this server how far it is.
 static void reach(Stage stage);
 // Waits in an early player until its server is that far.
@@ -65,17 +68,10 @@ static Port ports[2]{};
 static std::atomic<unsigned> opened = 0;
 static decltype(&::bind) realBind = ::bind;
 
-// How far this server is itself. One that misses a stage, as in a Studio that
-// asks or listens in another way, remembers no arguments, so that no player
-// ever starts early with it.
-static std::atomic<char> arrived = kStarted;
-
-static void arrive(Stage stage)
-{
-    if (arrived == stage - 1)
-        arrived = stage;
-    reach(stage);
-}
+// Whether this server was seen to get its arguments, and then to listen. One
+// that was not, as in a Studio that does either in another way, remembers no
+// arguments, so that no player ever starts early with it.
+static std::atomic<bool> answered = false, listens = false;
 
 // The file with the arguments of that player, a line each, and what it held.
 // They begin with the Studio they are from: its program, and when that was
@@ -153,7 +149,7 @@ static void onMessage(const void* name)
     const auto* letters = reinterpret_cast<const char16_t*>(reinterpret_cast<const char*>(text) + text->offset);
     if (!std::string(letters, letters + text->size).ends_with("-" + parent))
         return;
-    await(kArguments);
+    await(kListens);
     asked = true;
 }
 
@@ -162,13 +158,15 @@ static void onMessage(const void* name)
 static void onRead(bool whole)
 {
     if (whole && std::exchange(asked, false))
-        arrive(kArguments);
+        answered = true;
 }
 
+// A player opens such a socket to join once it has its arguments, and others
+// long before.
 static void onSocket(int family, int kind)
 {
-    if (family == AF_INET && kind == SOCK_DGRAM)
-        await(kListens);
+    if (answered && family == AF_INET && kind == SOCK_DGRAM)
+        await(kLaunches);
 }
 
 static bool hold(Port& port)
@@ -199,7 +197,10 @@ static int bindTo(Socket socket, const sockaddr* address, Length size)
             chosen.sin_port = htons(ports[at].number);
             const int failed = realBind(socket, reinterpret_cast<sockaddr*>(&chosen), size) && realBind(socket, address, size);
             if (at + 1 == std::size(ports))
-                arrive(kListens);
+            {
+                listens = answered.load();
+                reach(kListens);
+            }
             return failed;
         }
     return realBind(socket, address, size);
@@ -229,28 +230,6 @@ static std::vector<Arguments> early(const Arguments& server)
     return players;
 }
 
-// The early player that Studio launches with `asked`, taken out of `players`.
-template <class Player>
-static bool take(std::vector<Player>& players, const Arguments& asked, Player& found)
-{
-    if (value(asked, "-task") != "StartClient")
-        return false;
-    // A server that launches a player is as far as that needs it, also when it
-    // was not seen to get there.
-    reach(kArguments);
-    reach(kListens);
-    if (last.empty() && arrived == kListens)
-        remember(asked);
-    const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
-        return value(player.arguments, kInstance) == value(asked, kInstance);
-    });
-    if (at == players.end())
-        return false;
-    found = std::move(*at);
-    players.erase(at);
-    return true;
-}
-
 // Whether that player runs just as the one Studio launches would. Studio only
 // reports the session id of its server, which that learns late.
 static bool same(const Arguments& player, Arguments asked)
@@ -262,5 +241,36 @@ static bool same(const Arguments& player, Arguments asked)
     else if (changed)
         remember(last);
     return same;
+}
+
+// The early player that Studio launches with `asked`, taken out of `players`.
+// Where Studio would launch another one now, all of them end before any joins.
+template <class Player>
+static bool take(std::vector<Player>& players, const Arguments& asked, Player& found)
+{
+    if (value(asked, "-task") != "StartClient")
+        return false;
+    if (last.empty() && listens)
+        remember(asked);
+    const auto at = std::find_if(players.begin(), players.end(), [&](const Player& player) {
+        return value(player.arguments, kInstance) == value(asked, kInstance);
+    });
+    const bool stands = at != players.end() && same(at->arguments, asked);
+    if (stands)
+    {
+        found = std::move(*at);
+        players.erase(at);
+    }
+    else if (at != players.end())
+    {
+        for (const auto& player : players)
+            stop(player);
+        players.clear();
+    }
+    // Players that Studio launches by itself wait too, also for a server that
+    // was not seen to listen.
+    reach(kListens);
+    reach(kLaunches);
+    return stands;
 }
 }
