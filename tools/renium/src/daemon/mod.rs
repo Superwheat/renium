@@ -1967,7 +1967,7 @@ mod notice_tests {
         );
         drop(bridge);
         plugin.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 }
 
