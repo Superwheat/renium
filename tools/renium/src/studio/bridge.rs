@@ -604,6 +604,8 @@ pub(crate) struct BridgeSocket {
     pending_player_identity: Option<(u64, Instant)>,
     active_request_lease: Option<Arc<BridgeRequestLease>>,
     cancel_request_id: Option<u64>,
+    /// What a Play runtime told on its own and nobody took yet.
+    news: Vec<Value>,
     pub(crate) socket: WebSocket<SharedTcpStream>,
 }
 
@@ -2937,6 +2939,7 @@ impl BridgeServer {
             bridge_info: BridgeInfoPayload::default(),
             request_session_id: request_session_id.to_string(),
             pending_player_identity: None,
+            news: Vec::new(),
             active_request_lease: None,
             cancel_request_id: None,
             socket,
@@ -4202,6 +4205,10 @@ impl BridgeServer {
     }
 
     fn capture_socket_notification(socket: &mut BridgeSocket, value: &Value) -> bool {
+        if value["event"] == "news" {
+            socket.news.push(value["result"].clone());
+            return true;
+        }
         if value["event"] == "watchdogIncident" {
             let info = &socket.bridge_info;
             let recorded_at = std::time::SystemTime::now()
@@ -4259,7 +4266,21 @@ impl BridgeServer {
         false
     }
 
+    /// Takes what a socket sent on its own; says whether it closed.
     pub(crate) fn drain_socket_notifications(&self, socket: &mut BridgeSocket) -> bool {
+        let closed = self.read_socket_notifications(socket);
+        let info = &socket.bridge_info;
+        if !socket.news.is_empty()
+            && let Some(window) = self.play_owner_runtime(info, socket.studio_pid)
+        {
+            for news in socket.news.drain(..) {
+                crate::studio::automation::play_news::note(&window, info, &news);
+            }
+        }
+        closed
+    }
+
+    fn read_socket_notifications(&self, socket: &mut BridgeSocket) -> bool {
         let mut closed = false;
         if socket.socket.get_mut().set_nonblocking(true).is_ok() {
             socket

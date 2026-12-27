@@ -1694,10 +1694,9 @@ pub(crate) struct InspectArgs {
 
 #[derive(Parser)]
 pub(super) struct PluginConsoleOutputArgs {
+    /// Without the errors the caller has heard of, which it names in short.
     #[arg(skip)]
-    pub(super) mark_step: bool,
-    #[arg(skip)]
-    pub(super) since_step: bool,
+    pub(super) untold: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Maximum entries", short = 'n', long, default_value_t = 50)]

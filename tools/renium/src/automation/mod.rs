@@ -278,6 +278,17 @@ impl Response {
         }
     }
 
+    /// A notice that is told after the answer.
+    pub fn last_notice(id: u64, text: &str) -> Self {
+        let mut notice = Self::notice(id, text);
+        notice.r = Some(json!({ "notice": text, "last": true }));
+        notice
+    }
+
+    pub fn is_last_notice(&self) -> bool {
+        self.r.as_ref().is_some_and(|notice| notice["last"] == true)
+    }
+
     pub fn is_notice(&self) -> bool {
         self.ok == 2
     }

@@ -72,7 +72,7 @@ rbx l --server "return rec()"
 ## Many players, a cheating client, streaming
 
 - `crowd(count, act, perSecond)` gives the server the work of up to 100 more players until `crowd(0)`. On the server `rbx l --server "return crowd(39)"` adds 39 walking characters, `Crowd1` and on. On a client `rbx lc "return crowd(39, function() ReplicatedStorage.Shoot:FireServer(Vector3.zAxis) end, 5)"` sends what they would send, 5 times a second each. `Players:GetPlayers()` does not grow, and a limit per player counts all of it as one. To see what loops over players cost, compare `perf --server` in a Play with one and with three players: half of the difference is one player's.
-- `fuzz(remote, ...)` on a client takes the arguments an honest client sends. It sends none, each kind of wrong one in turn, then 50 good calls at once. Errors of the handlers are under `stepErrors`. Read on the server whether something was granted.
+- `fuzz(remote, ...)` on a client takes the arguments an honest client sends. It sends none, each kind of wrong one in turn, then 50 good calls at once. Errors of the handlers follow the answer. Read on the server whether something was granted.
 - `restream(thing)` on a client walks so far away that a part or model streams out, and comes back. Before that Play run `rbx l --edit "workspace.StreamOutBehavior = Enum.StreamOutBehavior.Opportunistic"`, and set `Default` again after it. `rbx perf -p 1 --repeat 4 'restream(workspace.Chest)'` names handlers that are connected once more every time.
 
 ## Read or repair a player's saves: `saved`
@@ -125,11 +125,11 @@ rbx co -p 1 --grep "round|tag"
 rbx co --all --level error
 ```
 
-Filters search the whole kept console before `-n` (50) cuts it. `--grep` is a regex, `-F` makes it plain text, and `--since-seq N` goes on from the `nextSeq` of an earlier reply. New errors also come with every `l`, `lc` and `inp` (`stepErrors`). A stack that names `cloud_ID` or `user_NAME` comes from a Studio plugin, not from the game.
+Filters search the whole kept console before `-n` (50) cuts it. `--grep` is a regex, `-F` makes it plain text, and `--since-seq N` goes on from the `nextSeq` of an earlier reply. You need it seldom: new errors of both sides follow the answer of every command that touches the Play, once with stack and line of source, and in short when they have come ten times as often. Each agent in a shared Play hears all of them, and `your FILE` or `of another agent` tells whose chunk raised one. A stack that names `cloud_ID` or `user_NAME` comes from a Studio plugin, not from the game.
 
 ## Listeners and long samples
 
-What a chunk connects or schedules in Play goes on for 120 s after it returns, so one call can count into `_G` and a later one read it. What it prints after the return is lost. In Edit, and after an error, it ends with the chunk. For longer:
+What a chunk connects or schedules in Play goes on for 120 s after it returns, so one call can count into `_G` and a later one read it. An `[ended]` line after your next command says when that time is over. What it prints after the return is lost. In Edit, and after an error, it ends with the chunk. For longer:
 
 ```powershell
 rbx lc --detach probe "state.n = 0 while true do state.n += 1 task.wait(1) end" 1    # --lifetime SECONDS, 600 by default
@@ -146,4 +146,4 @@ Take `os.clock` around it in `lc` or `l --server`. A loop runs as in a game scri
 
 ## When a step of a batch fails
 
-A failed `ck` also holds later pushes, saves and publishes; a failed lookup or picture does not. The answer has the `resume` token and says which step to send again; the token alone runs the skipped ones. The last eight pages of a long reply can be read again with their `more` token. `timing:true` reports the time per step.
+A failed `ck` also holds later pushes, saves and publishes; a failed lookup or picture does not. After a `wait`, `go` or start that failed, the steps that act in that Play or measure it are held until a new start, because they would test another state than you meant. Pictures, `ui`, `co` and `play -x` still run. The answer has the `resume` token and says which step to send again; the token alone runs the skipped ones. The last eight pages of a long reply can be read again with their `more` token. `timing:true` reports the time per step.

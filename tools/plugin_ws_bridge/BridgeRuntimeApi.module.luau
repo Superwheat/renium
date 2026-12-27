@@ -1,6 +1,7 @@
 local BridgeRuntimeApi = {}
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local BridgeRun = require(script.Parent.BridgeRun)
+local BridgeNews = require(script.Parent.BridgeNews)
 local BridgePace = require(script.Parent.BridgePace)
 local BridgeWatchdog = if type(script.Parent) == "table"
 	then (if script.Parent.BridgeWatchdog ~= nil then require(script.Parent.BridgeWatchdog) else nil)
@@ -538,6 +539,11 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return true
 	end
 
+	local inPlay = runtimeContext.bridgeRole == "play-server" or runtimeContext.bridgeRole == "play-client"
+	local news = BridgeNews.create()
+	local function isError(entry): boolean
+		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
+	end
 	local function appendConsoleEntry(message, messageType)
 		local text = truncateText(tostring(message), CONSOLE_MESSAGE_BYTE_LIMIT)
 		if takesStackLine(text, consoleTypeName(messageType)) then
@@ -559,6 +565,9 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			consoleBuffer[consoleStart] = entry
 			consoleStart = (consoleStart % CONSOLE_BUFFER_LIMIT) + 1
 			consoleDropped = true
+		end
+		if inPlay and isError(entry) then
+			news.add("error", entry)
 		end
 	end
 
@@ -612,7 +621,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	end
 	historyLoading = false
 
-	local api = {}
+	local api = { news = news }
 
 	local function dropDetachedRunner(name)
 		local entry = detachedRunners[name]
@@ -636,21 +645,6 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return folder
 	end
 
-	local lastStepSeq = 0
-	local function isError(entry): boolean
-		return string.find(string.lower(entry.type), "error", 1, true) ~= nil
-	end
-	local function unreportedErrors()
-		local errors = {}
-		for position = consoleCount, 1, -1 do
-			local entry = consoleEntryAt(position)
-			if entry.seq <= lastStepSeq then break end
-			if isError(entry) then
-				table.insert(errors, 1, entry)
-			end
-		end
-		return errors
-	end
 	local leftNames = {}
 	local closing = false
 	if runtimeContext.bridgeRole == "play-server" then
@@ -691,8 +685,8 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		if runContext ~= nil then
 			runner.RunContext = runContext
 		end
+		news.sent(runnerSequence + 1, params.by)
 		local logError = nil
-		local earlierErrors = #unreportedErrors()
 		local runErrors = {}
 		local logConnection = LogService.MessageOut:Connect(function(message, messageType)
 			if not string.find(string.lower(consoleTypeName(messageType)), "error", 1, true) then
@@ -776,14 +770,13 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			task.delay(keepAliveSeconds, function()
 				retainedRunners[runner] = nil
 				runner:Destroy()
+				if params.goesOn then
+					news.add("ended", { key = tostring(params.by), message = params.file or "a chunk" }, params.by)
+				end
 			end)
 		else
 			runner.Enabled = false
 			runner:Destroy()
-		end
-		-- A failed run tells these itself, so the next step does not.
-		if problem ~= nil and earlierErrors == 0 and #unreportedErrors() == #runErrors then
-			lastStepSeq = consoleSeq
 		end
 		return {
 			ok = problem == nil,
@@ -5220,24 +5213,7 @@ updateMouse()
 	end
 
 	function api.getConsoleOutput(params)
-		if params.stepErrors then
-			local errors = unreportedErrors()
-			lastStepSeq = consoleSeq
-			return { ok = true, errors = errors }
-		end
 		local sinceSeq = tonumber(params.sinceSeq) or tonumber(params.since) or tonumber(params.cursorSeq) or 0
-		local earlierErrors
-		if params.sinceStep then
-			sinceSeq, earlierErrors = lastStepSeq, 0
-			for position = 1, consoleCount do
-				local entry = consoleEntryAt(position)
-				if entry.seq > sinceSeq then break end
-				earlierErrors += if isError(entry) then 1 else 0
-			end
-		end
-		if params.markStep then
-			lastStepSeq = consoleSeq
-		end
 		local limit = if params.clear == true
 			then CONSOLE_BUFFER_LIMIT
 			else math.clamp(tonumber(params.limit) or 200, 1, CONSOLE_BUFFER_LIMIT)
@@ -5292,7 +5268,6 @@ updateMouse()
 			truncated = truncated,
 			hasMore = hasMore,
 			epoch = consoleEpoch,
-			earlierErrors = earlierErrors,
 		}
 	end
 

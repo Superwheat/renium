@@ -127,6 +127,41 @@ pub(crate) fn uses_files(args: &[String]) -> bool {
         })
 }
 
+/// What a step has to do with the state that a wait or a walk brings a Play
+/// into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Ground {
+    /// Brings it about, so the steps after one that failed test nothing.
+    Lays,
+    /// Acts on it or measures it.
+    Needs,
+    /// Shows it as it is, or has nothing to do with it.
+    Leaves,
+}
+
+pub(crate) fn ground(args: &[String]) -> Ground {
+    match read(args) {
+        Ok(Commands::WaitUntil(_) | Commands::Goto(_)) => Ground::Lays,
+        Ok(Commands::Input(input)) if commands::input_only_waits(&input) => Ground::Lays,
+        Ok(Commands::StartStopPlay(_) | Commands::Test(_))
+            if step_kind(args) == StepKind::Start =>
+        {
+            Ground::Lays
+        }
+        Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Needs,
+        Ok(Commands::Shot(shot)) if shot.run.is_some() && !shot.studio => Ground::Needs,
+        Ok(
+            Commands::ExecuteClientLuau(_)
+            | Commands::Input(_)
+            | Commands::Press(_)
+            | Commands::Type(_)
+            | Commands::RecordStart(_)
+            | Commands::PerformanceMonitor(_),
+        ) => Ground::Needs,
+        _ => Ground::Leaves,
+    }
+}
+
 /// What a command leaves behind when nothing on its line says otherwise.
 pub(crate) fn usual_kind(command: &str) -> StepKind {
     use StepKind::{Check, Edit, Look, Push, Read, Session, Start};

@@ -95,6 +95,8 @@ struct ActiveRecording {
     /// is watched.
     worker: Option<JoinHandle<Result<FinishedRecording>>>,
     view: Option<View>,
+    /// The client whose screen it shows, by runtime and selector.
+    client: Option<(String, Option<String>)>,
     /// What its view told when Play ended before the recording did.
     said: Option<Result<Value>>,
 }
@@ -1780,6 +1782,7 @@ pub(crate) fn start(
             stop: Arc::default(),
             worker: None,
             view: View::take(bridge, view_target, player, &request.view, watched(None))?,
+            client: None,
             said: None,
         };
         ACTIVE.lock_recover().push(recording);
@@ -1921,6 +1924,10 @@ pub(crate) fn start(
         stop,
         worker: Some(worker),
         view,
+        client: (view_target == BridgeTarget::Client && !request.view.no_ui)
+            .then(|| bridge.play_runtime_for_selector(view_target, player))
+            .flatten()
+            .map(|runtime| (runtime, player.map(str::to_string))),
         said: None,
     });
     let mut result = json!({
@@ -1999,6 +2006,13 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         slot.remove(index)
     };
     active.stop.store(true, Ordering::Relaxed);
+    let screen = (active.client.as_ref())
+        .filter(|(runtime, _)| bridge.is_connected(runtime))
+        .map(|(_, player)| {
+            let look = json!({ "ui": true });
+            let seen = looks::ask(bridge, BridgeTarget::Client, player.as_deref(), look);
+            looks::lines(&seen, None)
+        });
     let said = (active.said.take())
         .or_else(|| active.judge(bridge, request.action_ms.unwrap_or_default()));
     let mut result = match active.worker.take() {
@@ -2028,6 +2042,13 @@ pub(crate) fn end(parameters: &Value, bridge: &BridgeServer, root: &Path) -> Res
         }
         if let Some(wrong) = looks::told(bridge, wrong, true) {
             result["looksWrong"] = json!(wrong);
+        }
+    }
+    let screen = screen.and_then(|screen| looks::told(bridge, screen, false));
+    for line in screen.into_iter().flatten() {
+        match result["looksWrong"].as_array_mut() {
+            Some(lines) => lines.push(json!(line)),
+            None => result["looksWrong"] = json!([line]),
         }
     }
     Ok(result)
@@ -2273,6 +2294,7 @@ mod tests {
             stop: AtomicBool::new(false).into(),
             worker: None,
             view: None,
+            client: None,
             said: None,
         };
         let finished = FinishedRecording {
@@ -2479,6 +2501,7 @@ mod tests {
                 stop,
                 worker: Some(worker),
                 view: None,
+                client: None,
                 said: None,
             });
             let other = Path::new("another project");
