@@ -566,7 +566,6 @@ struct Tile {
 /// What to say of the pictures that do not fit their neighbors.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tell {
-    Nothing,
     /// A line for each, which counts the time from here.
     Lines(u64),
     /// And, with an overview, a picture of them too.
@@ -602,6 +601,24 @@ impl ReviewSelection {
             "Use `rbx rf FILE --frames 1,2` with up to {MOST} frames from 1 to {count}"
         );
         Ok(frames)
+    }
+
+    fn output_for(&self, mode: &str, films: &[PathBuf]) -> Result<PathBuf> {
+        let output = match &self.output {
+            Some(output) => std::path::absolute(output)?,
+            None => captures::new_file(mode, "png")?,
+        };
+        ensure!(
+            output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "Recording review output must be a .png file"
+        );
+        ensure!(
+            !canonical_path(&output).is_ok_and(|output| films.contains(&output)),
+            "Review output cannot replace the recording"
+        );
+        Ok(output)
     }
 }
 
@@ -652,20 +669,7 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
         frames.sort_unstable();
         frames.dedup();
     }
-    let output = match &selection.output {
-        Some(output) => std::path::absolute(output)?,
-        None => captures::new_file(mode, "png")?,
-    };
-    ensure!(
-        output
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
-        "Recording review output must be a .png file"
-    );
-    ensure!(
-        !canonical_path(&output).is_ok_and(|output| files.contains(&output)),
-        "Review output cannot replace the recording"
-    );
+    let output = selection.output_for(mode, &files)?;
 
     let crop = selection.crop.as_deref();
     let part = crop.map(|crop| shares(crop, size)).transpose()?;
@@ -767,11 +771,10 @@ pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -
     }
     let video = &videos[0];
     let from = match tell {
-        Tell::Lines(from) => Some(from),
-        Tell::Pictures => Some(0),
-        Tell::Nothing => None,
+        Tell::Lines(from) => from,
+        Tell::Pictures => 0,
     };
-    if let Some(lines) = from.and_then(|from| lines(video, jumps, from)) {
+    if let Some(lines) = lines(video, jumps, from) {
         result["jumps"] = json!(lines);
     }
     if several {
