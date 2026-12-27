@@ -1052,12 +1052,12 @@ fn canonicalize_settings_reference_documents_scoped(
     for (service, document) in documents.iter_mut() {
         let instances = document.instances.par_iter_mut().enumerate();
         let changed = instances.map(|(index, instance)| {
+            let mut changed = false;
             let values = instance.properties.values_mut();
-            values
-                .chain(instance.attributes.values_mut())
-                .fold(false, |changed, value| {
-                    visit(value, service, index, &context) || changed
-                })
+            for value in values.chain(instance.attributes.values_mut()) {
+                changed |= visit(value, service, index, &context);
+            }
+            changed
         });
         if changed.reduce(|| false, |one, other| one || other) {
             changed_services.insert(service.clone());
@@ -4021,7 +4021,7 @@ pub(crate) fn bytecode_repack(mut args: BytecodeRepackArgs) -> Result<()> {
     apply_configured_project_layout(&mut args.project.project_root, &mut args.project.src_root)?;
     let settings_files = bytecode_repack_settings_files(&args)?;
     let mut rewritten = Vec::with_capacity(settings_files.len());
-    let mut changed_paths = Vec::new();
+    let mut count = 0;
     let mut total_before = 0_u64;
     let mut total_after = 0_u64;
 
@@ -4044,32 +4044,29 @@ pub(crate) fn bytecode_repack(mut args: BytecodeRepackArgs) -> Result<()> {
         let changed = fs::read(&settings_file)? != encoded;
         if changed {
             write_bytes_if_changed(&settings_file, &encoded)?;
-            changed_paths.push(settings_file.clone());
         }
         let after = fs::metadata(&settings_file)
             .with_context(|| format!("Failed to stat {}", settings_file.display()))?
             .len();
         total_before += before;
         total_after += after;
-        rewritten.push(json!({
-            "path": settings_file,
-            "changed": changed,
-            "bytesBefore": before,
-            "bytesAfter": after,
-            "bytesSaved": before.saturating_sub(after),
-        }));
+        count += 1;
+        if changed {
+            rewritten.push(json!({
+                "path": settings_file,
+                "bytesBefore": before,
+                "bytesAfter": after,
+            }));
+        }
     }
 
     print_json_output(
         &json!({
             "ok": true,
-            "files": rewritten,
-            "fileCount": rewritten.len(),
-            "changedFiles": changed_paths.len(),
-            "changedPaths": changed_paths,
+            "stores": count,
+            "changed": rewritten,
             "bytesBefore": total_before,
             "bytesAfter": total_after,
-            "bytesSaved": total_before.saturating_sub(total_after),
         }),
         args.pretty,
     )
