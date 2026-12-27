@@ -11,6 +11,12 @@ pub(crate) fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
         .any(|key| summary.get(*key) == Some(&Value::Bool(true)))
 }
 
+/// Whether a push found nothing to send: Studio held all of it.
+pub(crate) fn queued_nothing(summary: &Map<String, Value>) -> bool {
+    (["instanceQueued", "sourceQueued", "propertyQueued"].iter())
+        .all(|key| summary.get(*key).and_then(Value::as_f64) == Some(0.0))
+}
+
 /// Hands the previous push's native attribute observer over to the fresh
 /// lease: the old one stops only once the proof check inside the lease has
 /// passed, and the new relay starts from the path the state names.
@@ -3719,15 +3725,8 @@ fn push_named(
     }
     let took_it = took_the_push(&summary);
     let took = Took::told(edit.is_some(), Some(&mut summary));
-    let verified = services_verified_by(&summary).map(str::to_lowercase);
-    let count = |name| summary.get(name).and_then(Value::as_u64);
-    let scripts = sent.keys().filter(|path| is_source_path(path)).count() as u64;
-    let sources = ["sourceVerifyFailed", "sourceQueued", "sourceSent"].map(count);
-    let verified = Some(VerifiedPush {
-        services: verified.collect(),
-        scripts: sources[..2] == [Some(0), Some(scripts)] && count("sourceVerified") == sources[2],
-        imported_scripts: sources[1] != sources[2],
-    });
+    let scripts = sent.keys().filter(|path| is_source_path(path)).count();
+    let verified = Some(VerifiedPush::told(&summary, scripts));
     let mut taken = None;
     if let Some(mut settled) = settled
         && !push_applied_nothing(&summary)
@@ -4223,9 +4222,20 @@ pub(crate) struct TakenFiles {
 /// What a push read back in Studio.
 struct VerifiedPush {
     services: HashSet<String>,
-    /// Every script, but for those that came in with their instance.
+    /// Every script, also those that Studio held already.
     scripts: bool,
-    imported_scripts: bool,
+}
+
+impl VerifiedPush {
+    /// What the `summary` of a push of so many `scripts` says of it.
+    fn told(summary: &Map<String, Value>, scripts: usize) -> Self {
+        let count = |name| summary.get(name).and_then(Value::as_u64);
+        Self {
+            services: (services_verified_by(summary).map(str::to_lowercase)).collect(),
+            scripts: count("sourceVerifyFailed") == Some(0)
+                && count("sourceVerified") == Some(scripts as u64),
+        }
+    }
 }
 
 impl TakenFiles {
@@ -4418,8 +4428,9 @@ impl<'a> LeasedBaseline<'a> {
     }
 
     /// Ends the lease and holds the baseline as the request left the place:
-    /// Studio gave `proof` of it, and `taken` tells what it is; without that
-    /// the request changed nothing. A push has its `summary`. With no lease
+    /// Studio gave `proof` of it, and `taken` tells what it is; without that,
+    /// and where a push sent nothing as its `summary` says, the request changed
+    /// nothing. With no lease
     /// it stays the baseline of its own proof, which has what the request did
     /// there too, so that this is not taken for a change of Studio's own.
     pub(crate) fn follow(
@@ -4439,7 +4450,8 @@ impl<'a> LeasedBaseline<'a> {
         let held = &mut followed.held;
         let before = held.proof.clone();
         if let Ok((guard, mut release)) = lease {
-            release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
+            let changed_nothing = taken.is_none() || queued_nothing(summary);
+            release.proof = proof.or_else(|| changed_nothing.then(|| before.clone()));
             if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
                 return baseline_not_kept(&error);
             }
@@ -4492,7 +4504,7 @@ impl<'a> LeasedBaseline<'a> {
                     return true;
                 };
                 let is_store = crate::snapshot::export::is_store_path(path);
-                if !is_store && (!verified.scripts || !verified.imported_scripts) {
+                if !is_store {
                     return verified.scripts;
                 }
                 let service = crate::editor::paths::service_from_changed_path(
@@ -6181,11 +6193,48 @@ mod stores_read_tests {
 
 #[cfg(test)]
 mod review_hold_tests {
-    use super::push_applied_nothing;
+    use super::{VerifiedPush, push_applied_nothing};
     use serde_json::{Map, Value, json};
 
     fn summary(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_push_read_every_script_back_that_studio_holds_after_it() {
+        for (summary, scripts, all) in [
+            // One came in with its new instance.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 0, "sourceVerified": 1}),
+                1,
+                true,
+            ),
+            // Studio held seven of them.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 1, "sourceUnchanged": 7, "sourceVerified": 8}),
+                8,
+                true,
+            ),
+            (
+                json!({"sourceQueued": 0, "sourceUnchanged": 1, "sourceVerified": 1}),
+                1,
+                true,
+            ),
+            // A filter kept one from Studio.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 1, "sourceVerified": 1}),
+                2,
+                false,
+            ),
+            (json!({"sourceQueued": 1, "sourceSent": 1}), 1, false),
+        ] {
+            let mut summary = summary.as_object().unwrap().clone();
+            summary.insert("sourceVerifyFailed".into(), json!(0));
+            let told = |summary: &Map<_, _>| VerifiedPush::told(summary, scripts).scripts;
+            assert_eq!(told(&summary), all, "{summary:?}");
+            summary.insert("sourceVerifyFailed".into(), json!(1));
+            assert!(!told(&summary));
+        }
     }
 
     #[test]

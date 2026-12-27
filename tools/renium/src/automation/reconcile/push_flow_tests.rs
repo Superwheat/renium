@@ -5069,6 +5069,56 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     takes_an_edit_beside_studios_own_back(&fixture, args, (&store, &first), &bytes)
 }
 
+/// A push of files that Studio held already changes nothing, so the place is as
+/// known after it as before.
+#[test]
+fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let (context, services) = (&fixture.context, sync_services());
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let unmoved = services
+        .iter()
+        .map(|service| (service.to_string(), json!(0)));
+    fixture.tracker.lock().unwrap().edits = unmoved.collect();
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let project = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &project)?;
+    let mut args = fixture.push_args();
+    (args.yes, args.replace_studio) = (true, false);
+    let nothing = ["instanceQueued", "sourceQueued", "propertyQueued"];
+    let nothing = Map::from_iter(nothing.map(|key| (key.into(), json!(0))));
+    for (summary, is_known) in [(&nothing, true), (&nothing, true), (&Map::new(), false)] {
+        let known = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project: project.clone(),
+            paths: scopes.to_vec(),
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        };
+        (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+        let leased = LeasedBaseline::take(context, bridge, &args)?.context("nothing is held")?;
+        assert!(leased.guard().is_some());
+        let paths = [store.clone()].into();
+        let mut edit = history::SyncHistory::begin(root, Path::new("src"), &project, &paths)?;
+        let edit = edit.commit(&project, &ProjectSnapshot::default())?;
+        let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
+        let synced = synced_files(context, bridge)?;
+        let taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
+        leased.follow(context, bridge, (None, summary), Some(taken));
+        let next = LeasedBaseline::take(context, bridge, &args)?;
+        let is_held = next.is_some_and(|next| next.guard().is_some());
+        assert_eq!(is_held, is_known, "{summary:?}");
+    }
+    Ok(())
+}
+
 /// What a command had Studio take beside a change of Studio's own is no such
 /// change: a push takes it back where the files do. What Studio changed itself
 /// is not removed with the instance that a command removes.

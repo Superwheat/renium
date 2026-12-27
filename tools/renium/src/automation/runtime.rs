@@ -868,9 +868,7 @@ fn compact_push_summary(
     let changed = changed_studio(summary);
     let nothing_sent = summary.get("unchanged") == Some(&Value::Bool(true))
         || summary.keys().all(|key| key == "ok")
-        || ["instanceQueued", "sourceQueued", "propertyQueued"]
-            .iter()
-            .all(|key| summary.get(*key).and_then(Value::as_f64) == Some(0.0));
+        || crate::automation::reconcile::queued_nothing(summary);
     // What was sent and changed nothing was in Studio already, when the
     // read-back agreed with the files or Studio counted the values as held.
     let already_held = read_back
