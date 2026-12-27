@@ -8,8 +8,8 @@
 
 use super::*;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
-use crate::settings::bytecode::blocks::{SoughtStrings, is_block_store, rows_led_out};
-use crate::settings::bytecode::{for_each_reference, may_name_any};
+use crate::settings::bytecode::blocks::{SoughtStrings, rows_led_out};
+use crate::settings::bytecode::for_each_reference;
 use crate::settings::equivalence::unread_ids;
 use ahash::AHashMap;
 use std::borrow::Cow;
@@ -317,10 +317,6 @@ pub(crate) fn append_recreated_reference_pushes(
     let sought = created.sought();
     let creates_in = |path: &Path| created.stores.iter().any(|store| store.path == path);
     let creates_beside = |path: &Path| created.stores.iter().any(|store| store.path != path);
-    let is_read_whole = |path: &Path, bytes: &[u8]| match is_block_store(bytes) {
-        true => creates_in(path),
-        false => may_name_any(bytes, &sought.leading()),
-    };
     // The files are looked through together and decoded one at a time.
     let found = (stores_of(desired).collect::<Vec<_>>().into_par_iter())
         .map(|(path, entry)| {
@@ -328,10 +324,9 @@ pub(crate) fn append_recreated_reference_pushes(
                 return Ok(Vec::new());
             };
             let Some(change) = prepared.get(path) else {
-                let whole = is_read_whole(path, bytes);
-                let named = match !whole && is_block_store(bytes) {
-                    true => created.named_out_of((path, bytes), &sought)?,
-                    false => None,
+                let named = match creates_in(path) {
+                    true => None,
+                    false => created.named_out_of((path, bytes), &sought)?,
                 };
                 return Ok(Vec::from_iter(named));
             };
@@ -341,7 +336,6 @@ pub(crate) fn append_recreated_reference_pushes(
             let unread = unread_ids(&change.current).collect::<HashSet<_>>();
             if !unread.is_empty()
                 && creates_beside(path)
-                && is_block_store(bytes)
                 && let Some(mut named) = created.named_out_of((path, bytes), &sought)?
             {
                 let new = |id: &str| plan.recreates(&named.service, id);
@@ -353,12 +347,11 @@ pub(crate) fn append_recreated_reference_pushes(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut found = found.into_iter().flatten().collect::<Vec<_>>();
-    for (path, entry) in stores_of(desired).filter(|(path, _)| !prepared.contains_key(*path)) {
-        if matches!(entry, SnapshotEntry::File(bytes) if is_read_whole(path, bytes)) {
-            let document = settings_document(Some(entry))?;
-            found.push(created.named_in_document(path, &document)?);
-            drop_settings_document(document);
-        }
+    let whole = stores_of(desired).filter(|(path, _)| !prepared.contains_key(*path));
+    for (path, entry) in whole.filter(|(path, _)| creates_in(path)) {
+        let document = settings_document(Some(entry))?;
+        found.push(created.named_in_document(path, &document)?);
+        drop_settings_document(document);
     }
     drop(created);
     found.retain(|named| !plan.initial_native_services.contains(&named.service));

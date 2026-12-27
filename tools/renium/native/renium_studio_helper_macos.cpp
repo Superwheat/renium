@@ -27,7 +27,6 @@
 #include <mach/vm_region.h>
 #include <mach/vm_statistics.h>
 #include <mach/vm_param.h>
-#include <libkern/OSCacheControl.h>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -45,6 +44,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "renium_code_patch_macos.h"
 #include "renium_studio_history.h"
 #include "renium_studio_terrain.h"
 #include "renium_task_context_macos.h"
@@ -2257,34 +2257,6 @@ static bool ResolveImageText(
     return true;
 }
 
-// Studio is re-signed with executable page protection disabled, so a private
-// copy of the code page can take the new instruction and run again.
-static bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::string& error)
-{
-    const auto page = address & ~static_cast<std::uintptr_t>(vm_page_size - 1);
-    auto result = mach_vm_protect(
-        mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (result != KERN_SUCCESS)
-    {
-        error = "could not make Studio code writable: " + std::to_string(result);
-        return false;
-    }
-    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
-    result = mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    if (result != KERN_SUCCESS)
-    {
-        error = "could not restore Studio code protection: " + std::to_string(result);
-        return false;
-    }
-    sys_icache_invalidate(reinterpret_cast<void*>(address), sizeof(value));
-    if (*reinterpret_cast<volatile std::uint32_t*>(address) != value)
-    {
-        error = "Studio code patch was not retained";
-        return false;
-    }
-    return true;
-}
-
 // Studio leaves out frames of a window that lost focus. The method that decides
 // so starts a new round of frames, which it draws, for as long as `drawAllUntil`
 // lies ahead.
@@ -2431,7 +2403,7 @@ static bool HandleClient(int client)
             }
             else if (current != expected)
                 SetError(response, "Studio code changed before its patch");
-            else if (!PatchInstruction(address, nop, error))
+            else if (!renium_code_patch::PatchInstruction(address, nop, error))
                 SetError(response, error);
             else
             {

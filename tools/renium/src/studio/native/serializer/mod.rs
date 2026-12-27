@@ -223,6 +223,19 @@ fn studios_that_start_together_share_one_renewal() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn code_of_a_page_runs_all_along_while_an_instruction_of_it_changes() {
+    assert!(
+        crate::system::tools::hidden_command(
+            std::path::Path::new(env!("OUT_DIR")).join("renium-code-patch-test")
+        )
+        .status()
+        .expect("run code patch regression")
+        .success()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn players_that_started_with_their_server_are_handed_to_it() {
     assert!(
         crate::system::tools::hidden_command(

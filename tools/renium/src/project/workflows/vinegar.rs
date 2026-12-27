@@ -492,9 +492,12 @@ fn end_dead_window(pid: u32) {
         .into_iter()
         .flatten())
     .flatten();
-    if threads.any(|thread| {
+    let is_studio = threads.any(|thread| {
         arguments_in(&thread.path()).is_some_and(|line| studio_command_line(&line).is_some())
-    }) {
+    });
+    // One that has only just begun had none for an instant.
+    let main = Path::new("/proc").join(pid.to_string());
+    if is_studio && arguments_in(&main).is_some_and(|line| line.is_empty()) {
         let _ = crate::studio::input::terminate_studio_process(pid);
     }
 }
@@ -965,6 +968,33 @@ pub(crate) mod tests {
             let _ = studio.kill();
             studio.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn a_studio_that_only_starts_is_left_alone() {
+        let home = StandIn::new("starts", "vinegar", "");
+        let starts = r#"ended=0; for _ in $(seq 400); do
+"$0" -c 'while :; do sleep 0.2; done' & sleep 0.003; kill $!; wait $!
+[ $? = 137 ] && ended=$((ended + 1)); done; echo $ended"#;
+        let mut starter = Command::new("/bin/sh")
+            .args(["-c", starts])
+            .arg(home.0.join("RobloxStudioBeta.exe"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = format!("/proc/{0}/task/{0}/children", starter.id());
+        while starter.try_wait().unwrap().is_none() {
+            let started = fs::read_to_string(&started).unwrap_or_default();
+            for pid in started.split_whitespace() {
+                if arguments_in(&Path::new("/proc").join(pid)).as_deref() == Some("") {
+                    end_dead_window(pid.parse().unwrap());
+                }
+            }
+        }
+        let mut ended = String::new();
+        let mut said = starter.stdout.take().unwrap();
+        said.read_to_string(&mut ended).unwrap();
+        assert_eq!(ended.trim(), "0");
     }
 
     #[test]

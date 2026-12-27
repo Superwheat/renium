@@ -2171,10 +2171,10 @@ fn replaced_store_beside(
     // refuse. The files' instances give their UniqueIds as it reads them
     // where none is a held payload or stands for a pool entry.
     let as_read = |instances: &[SettingsBytecodeInstance]| {
-        use crate::settings::bytecode::blocks::{holds_marker, is_block_store};
+        use crate::settings::bytecode::blocks::{holds_marker, reads_in_blocks};
         use crate::settings::held::holds_a_handle;
         let plain = |value: &serde_json::Value| !holds_marker(value) && !holds_a_handle(value);
-        is_block_store(desired_bytes)
+        reads_in_blocks(desired_bytes)
             && (instances.iter()).all(|instance| instance.properties.values().all(plain))
     };
     let unique_ids = previous

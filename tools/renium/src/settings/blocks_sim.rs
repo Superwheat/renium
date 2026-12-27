@@ -670,8 +670,9 @@ fn held_alike(
         .map(|row| (document.instances.get(row)).map(|named| named.settings_id.clone()))
         .collect::<Vec<_>>()
     };
-    let rows = (held.iter().enumerate())
-        .filter(|(_, held)| **held)
+    let as_written = stores[0].blocks_beside(&stores[1], false).unwrap();
+    let rows = (held.iter().zip(as_written).enumerate())
+        .filter(|(_, (held, as_written))| **held || *as_written)
         .flat_map(|(block, _)| stores[0].rows_of_block(block));
     for row in rows {
         if ids(was, row) != ids(now, row)
@@ -928,18 +929,15 @@ fn damaged(
     Ok(())
 }
 
-/// Law 2 for the searches a push plan makes for the instances that name one
-/// of some ids, on `document` given a reference by `long`, a pool entry's
-/// length. The v11 file is found for every id its decode names by a reference
-/// or holds as an instance's, and not for an id that no string of it is. In
-/// the v12 file the rows are found that name an id or a path of no instance of
-/// it, and none that the decode does not have name it.
+/// Law 2 for the search a push plan makes for the instances that name one of
+/// some ids, on both versions of `document`, given a reference by `long`, a
+/// pool entry's length: the rows are found that name an id or a path of no
+/// instance of it, and none that the decode does not have name it.
 fn named_as_decoded(
     document: &SettingsBytecode,
     block_rows: usize,
     long: &str,
 ) -> Result<(), String> {
-    use crate::automation::reconcile::value_references_any;
     fn targets<'v>(value: &'v Value, found: &mut Vec<&'v str>) {
         match value {
             Value::Array(items) => items.iter().for_each(|item| targets(item, found)),
@@ -1003,29 +1001,15 @@ fn named_as_decoded(
     let unnamed = format!("{}~", &long[1..]);
     let absent = ["no-store-holds-this-id", unnamed.as_str()];
     for id in sampled.into_iter().chain(absent) {
-        let ids = HashSet::from([id]);
-        let names = seen.contains(id)
-            && (document.instances.iter()).any(|instance| {
-                let mut values = instance
-                    .properties
-                    .values()
-                    .chain(instance.attributes.values());
-                instance.settings_id == id || values.any(|value| value_references_any(value, &ids))
-            });
-        let found = may_name_any(&v11, &ids);
-        if names && !found || absent.contains(&id) && found {
-            return Err(format!(
-                "law 2: the v11 search for an id of {} bytes says {found}",
-                id.len()
-            ));
-        }
         let by_id = |reference: &Map<String, Value>| {
             (["settingsId", "instanceId", "debugId"].iter())
                 .any(|key| reference.get(*key).and_then(Value::as_str) == Some(id))
         };
         let own = (document.instances.iter()).any(|instance| instance.settings_id == id);
         let sought = SoughtStrings::of([id].into_iter(), [].into_iter(), [].into_iter());
-        led_out_as_written(&v12, (&written, &document), (&sought, own), by_id)?;
+        for file in [&v11, &v12] {
+            led_out_as_written(file, (&written, &document), (&sought, own), by_id)?;
+        }
     }
     let mut paths = Vec::new();
     for value in (written.instances.iter()).flat_map(|instance| instance.properties.values()) {
@@ -1050,7 +1034,9 @@ fn named_as_decoded(
         };
         let last = names[names.len() - 1];
         let sought = SoughtStrings::of([].into_iter(), [names[0]].into_iter(), [last].into_iter());
-        led_out_as_written(&v12, (&written, &document), (&sought, true), by_path)?;
+        for file in [&v11, &v12] {
+            led_out_as_written(file, (&written, &document), (&sought, true), by_path)?;
+        }
     }
     Ok(())
 }
@@ -1117,7 +1103,7 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
         }
     };
-    if decode_settings_bytecode_container(&bytes).is_ok() || BlockStore::open(&v11).is_ok() {
+    if decode_settings_bytecode_container(&bytes).is_ok() || is_block_store(&v11) {
         return Err("law 1: a reader of one version took the other's file".into());
     }
     let mut oracle = decode_settings_bytecode(&v11).map_err(failed("law 2"))?;

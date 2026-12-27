@@ -3,10 +3,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
@@ -3493,29 +3492,35 @@ fn stores_beside<const N: usize>(
     use crate::settings::bytecode::property_edit::Moved;
 
     let open = |file| BlockStore::open(file).map(BlockStore::holding);
-    let base = open(base)?;
-    let others = (others.into_iter().map(open)).collect::<Result<Vec<_>>>()?;
-    if !base.intact() || !others.iter().all(BlockStore::intact) {
+    let (base, others) = rayon::join(
+        || open(base),
+        || (others.into_par_iter().map(open)).collect::<Result<Vec<_>>>(),
+    );
+    let (base, others) = (base?, others?);
+    let intact = rayon::join(
+        || base.intact(),
+        || others.par_iter().all(BlockStore::intact),
+    );
+    if intact != (true, true) {
         return Ok(None);
     }
     let mut shared = vec![true; base.block_count()];
     for other in &others {
-        let held = base.blocks_held_by(other)?;
+        let held = base.blocks_beside(other, with_unique_ids)?;
         shared
             .iter_mut()
             .zip(held)
             .for_each(|(shared, held)| *shared &= held);
     }
     let structure = base.held_structure()?;
-    let base_rows = store_side(
-        &base,
-        Arc::clone(&structure),
-        None,
-        (&shared, None, with_unique_ids),
-    )?;
-    let base_by_id = LazyLock::new(|| rows_by_id(&structure.instances));
+    let read_base = || {
+        let known = (&*shared, None, with_unique_ids);
+        store_side(&base, Arc::clone(&structure), None, known)
+    };
+    // The others take the UniqueIds in the shared blocks from the base.
+    let first = with_unique_ids.then(read_base).transpose()?;
     let count = structure.instances.len();
-    let known = (&*shared, Some(&base_rows), with_unique_ids);
+    let known = (&*shared, first.as_ref(), with_unique_ids);
     let beside = |store: &BlockStore<'_>| {
         if store.holds_structure_of(&base) {
             let rows = store_side(store, Arc::clone(&structure), None, known)?;
@@ -3523,20 +3528,24 @@ fn stores_beside<const N: usize>(
             return Ok((rows, in_place.clone(), in_place));
         }
         let own = store.held_structure()?;
-        let in_base = (own.instances.iter())
-            .map(|row| base_by_id.get(row.settings_id.as_str()).copied())
-            .collect::<Vec<_>>();
+        let in_base = crate::settings::instance::rows_by_id(&own.instances, &structure.instances);
         let placed = !in_base.iter().copied().eq((0..count).map(Some));
         let moved = placed.then(|| Moved::paired(in_base.clone(), count));
-        let by_id = rows_by_id(&own.instances);
-        let of_base = (structure.instances.iter())
-            .map(|row| by_id.get(row.settings_id.as_str()).copied())
-            .collect();
-        drop(by_id);
+        let mut of_base = vec![None; count];
+        for (row, at) in in_base.iter().enumerate() {
+            if let Some(at) = at {
+                of_base[*at] = Some(row);
+            }
+        }
         let rows = store_side(store, own, moved, known)?;
         anyhow::Ok((rows, in_base, of_base))
     };
-    let sides = (others.par_iter().map(beside)).collect::<Result<Vec<_>>>()?;
+    let (base_rows, sides) = rayon::join(
+        || first.is_none().then(read_base).transpose(),
+        || (others.par_iter().map(beside)).collect::<Result<Vec<_>>>(),
+    );
+    let (base_rows, sides) = (base_rows?, sides?);
+    let base_rows = first.or(base_rows).context("The base was just read")?;
     let shared = (shared.into_iter().enumerate())
         .flat_map(|(index, shared)| base.rows_of_block(index).map(move |_| shared))
         .collect();
@@ -3590,13 +3599,6 @@ fn store_side(
         named,
         moved,
     })
-}
-
-/// Where each instance of a read store stands, by its id, which no other has.
-fn rows_by_id(instances: &[SettingsBytecodeInstance]) -> AHashMap<&str, usize> {
-    (instances.iter().enumerate())
-        .map(|(row, instance)| (instance.settings_id.as_str(), row))
-        .collect()
 }
 
 #[cfg(test)]

@@ -63,11 +63,27 @@ pub(super) fn next_word(text: &str) -> Result<(Option<String>, &str), String> {
             (None, '\n') => return Ok((word, &text[at..])),
             (None, ' ' | '\t') if word.is_some() => return Ok((word, &text[at..])),
             (None, ' ' | '\t') => {}
+            (None, '$') if text[at..].starts_with("$'") => {
+                quote = Some(ch);
+                chars.next();
+                word.get_or_insert_default();
+            }
+            (Some('$'), '\'') => quote = None,
+            (Some('$'), '\\') => {
+                let word = word.get_or_insert_default();
+                match chars.next() {
+                    Some((_, 'n')) => word.push('\n'),
+                    Some((_, 't')) => word.push('\t'),
+                    Some((_, 'r')) => word.push('\r'),
+                    Some((_, next @ ('\\' | '\'' | '"'))) => word.push(next),
+                    next => word.extend([ch].into_iter().chain(next.map(|(_, next)| next))),
+                }
+            }
             (None, '\'' | '"') => {
                 quote = Some(ch);
                 word.get_or_insert_default();
             }
-            (Some(open), _) if ch == open => quote = None,
+            (Some(open), _) if ch == open && open != '$' => quote = None,
             (None | Some('"'), '\\') => {
                 let escaped = chars.next_if(|(_, next)| {
                     matches!(next, '"' | '\\')

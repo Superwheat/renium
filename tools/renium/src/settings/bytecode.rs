@@ -459,19 +459,11 @@ impl SettingsBytecode {
 
     /// `decode_structure`, shared with whoever holds that of the same instances.
     pub(crate) fn held_structure(bytes: &[u8]) -> Result<Arc<Self>> {
-        match blocks::is_block_store(bytes) {
-            true => blocks::BlockStore::open(bytes)?.held_structure(),
-            false => Self::decode_structure(bytes).map(Arc::new),
-        }
+        blocks::BlockStore::open(bytes)?.held_structure()
     }
 
     pub(crate) fn held_rows(bytes: &[u8]) -> Result<HeldRows> {
-        if blocks::is_block_store(bytes) {
-            return blocks::BlockStore::open(bytes)?.held_rows();
-        }
-        let structure = Self::decode_structure(bytes)?;
-        let rows = structure.rows_of_ids();
-        Ok((Arc::new(structure), Arc::new(rows)))
+        blocks::BlockStore::open(bytes)?.held_rows()
     }
 
     pub(crate) fn rows_of_ids(&self) -> AHashMap<String, usize> {
@@ -839,26 +831,6 @@ pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsB
         &decoded,
         &DecodeBudget::for_store(bytes.len()).holding_payloads(),
     )
-}
-
-/// Whether a store of one stream may hold a value that names an instance by
-/// one of `ids`: one of its instances has one of them as its id, or its
-/// strings hold one of them whole. Every text a value holds is one of its
-/// strings, and a reference by position names the id of its instance. A store
-/// that cannot be read may.
-pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) -> bool {
-    let Ok((_, decoded)) = decode_settings_bytecode_container(bytes) else {
-        return true;
-    };
-    let mut reader = BytecodeReader::new(&decoded);
-    let Ok(header) =
-        decode_settings_payload_header(&mut reader, &DecodeBudget::for_store(bytes.len()))
-    else {
-        return true;
-    };
-    (header.instances.iter().map(|row| row.settings_id.as_str()))
-        .chain(header.strings)
-        .any(|text| ids.contains(text))
 }
 
 /// Whether a store holds every string of one of the `required` sets, as
@@ -1606,7 +1578,7 @@ fn skip_property_group_entry(
         _ if kind == 17 => {
             decode_resolved_ref_target(reader, scope.instance_count, previous_ref_target).map(drop)
         }
-        CFrameGroupDecoder::Inline => skip_raw_value(reader, kind, scope, 0),
+        CFrameGroupDecoder::Inline => skip_raw_value(reader, kind, scope, 0).map(drop),
         CFrameGroupDecoder::RotationTable(rotations) => {
             reader.read_bytes(12)?;
             let index = reader.read_len("CFrame rotation index")?;
@@ -1619,14 +1591,29 @@ fn skip_property_group_entry(
     }
 }
 
-/// `decode_raw_value_payload` without the value. The attributes of an
-/// instance are written as the fields of an object are.
+/// Whether a value of a property group holds a reference or a key that one may
+/// have.
+fn group_refers(body: &[u8], kind: u8, value_count: usize, scope: ValueScope<'_>) -> Result<bool> {
+    let mut reader = BytecodeReader::new(body);
+    for _ in 0..value_count {
+        reader.read_len("property instance index")?;
+        if skip_raw_value(&mut reader, kind, scope, 0)? {
+            return Ok(true);
+        }
+    }
+    reader.finish()?;
+    Ok(false)
+}
+
+/// `decode_raw_value_payload` without the value, and whether that holds a
+/// reference or a key that one may have. The attributes of an instance are
+/// written as the fields of an object are.
 fn skip_raw_value(
     reader: &mut BytecodeReader<'_>,
     kind: u8,
     scope: ValueScope<'_>,
     depth: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let string =
         |reader: &mut BytecodeReader<'_>, label| scope.read_str_with_id(reader, label).map(drop);
     match kind {
@@ -1638,24 +1625,30 @@ fn skip_raw_value(
                 depth <= MAX_SETTINGS_VALUE_DEPTH,
                 "Settings bytecode value nesting exceeds safe depth of {MAX_SETTINGS_VALUE_DEPTH}"
             );
+            let mut refers = false;
             for _ in 0..reader.read_len("value count")? {
                 if kind == 8 {
-                    string(reader, "object key string id")?;
+                    let (_, key) = scope.read_str_with_id(reader, "object key string id")?;
+                    refers |= key == "Ref" || SETTINGS_REFERENCE_SELECTOR_KEYS.contains(&key);
                 }
                 let kind = reader.read_u8().context("Missing value kind")?;
-                skip_raw_value(reader, kind, scope, depth + 1)?;
+                refers |= skip_raw_value(reader, kind, scope, depth + 1)?;
             }
-            Ok(())
+            return Ok(refers);
         }
         9 | 21 => {
             let item = if kind == 9 { 8 } else { 4 };
             let len = reader.read_len("numeric array length")?;
             reader.read_bytes(len.saturating_mul(item)).map(drop)
         }
-        10 => decode_ref_fallback_payload(reader, scope).map(drop),
+        10 => {
+            decode_ref_fallback_payload(reader, scope)?;
+            return Ok(true);
+        }
         17 => {
             let index = reader.read_len("resolved ref index")?;
-            check_resolved_ref_index(index, scope.instance_count)
+            check_resolved_ref_index(index, scope.instance_count)?;
+            return Ok(true);
         }
         19 => string(reader, "enum item string id"),
         NESTED_ENUM_ITEM_KIND => {
@@ -1669,6 +1662,7 @@ fn skip_raw_value(
         16 => reader.read_bytes(48).map(drop),
         _ => bail!("Unknown settings bytecode value kind {kind}"),
     }
+    .map(|()| false)
 }
 
 pub(crate) enum RawBlockValue<'s> {

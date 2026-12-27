@@ -193,8 +193,8 @@ pub(crate) fn instance_count(bytes: &[u8]) -> Option<usize> {
 /// The bytes of a store file that hold its instances and values: past the
 /// head of a v12 store, which grows with its blocks and pool entries.
 pub(crate) fn store_payload_len(bytes: &[u8]) -> usize {
-    match BlockStore::open(bytes) {
-        Ok(store) => bytes.len() - store.structure.at,
+    match is_block_store(bytes).then(|| BlockStore::open(bytes)) {
+        Some(Ok(store)) => bytes.len() - store.structure.at,
         _ => bytes.len(),
     }
 }
@@ -205,6 +205,56 @@ pub(crate) fn is_block_store(bytes: &[u8]) -> bool {
         .strip_prefix(SETTINGS_BINARY_MAGIC)
         .and_then(<[u8]>::first)
         .is_some_and(|version| (12..=SETTINGS_BINARY_VERSION).contains(version))
+}
+
+/// Whether a file is a store from before stores were cut in blocks, which a
+/// project keeps until something in it changes.
+fn is_older_store(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(SETTINGS_BINARY_MAGIC)
+        .and_then(<[u8]>::first)
+        .is_some_and(|version| {
+            (SETTINGS_BINARY_MIN_VERSION..=SETTINGS_COLUMN_VERSION).contains(version)
+        })
+}
+
+/// Whether a file is a store `BlockStore::open` gives the rows of.
+pub(crate) fn reads_in_blocks(bytes: &[u8]) -> bool {
+    is_block_store(bytes) || is_older_store(bytes)
+}
+
+/// How many bytes of older stores are held in blocks at once, but for one
+/// that is larger alone.
+const OLDER_STORES_HELD: usize = 32 << 20;
+
+/// An older store by its digest, in blocks.
+type OlderStore = ([u8; 16], Arc<[u8]>);
+
+/// The older stores read last: a command opens one several times.
+static OLDER_STORES: Mutex<VecDeque<OlderStore>> = Mutex::new(VecDeque::new());
+
+/// An older store as this writer writes the document it holds.
+fn older_in_blocks(bytes: &[u8]) -> Result<Vec<u8>> {
+    let id = digest(&[bytes]);
+    let find = |held: &VecDeque<OlderStore>| {
+        let held = held.iter().find(|(held, _)| *held == id);
+        held.map(|(_, store)| Arc::clone(store))
+    };
+    let held = find(&OLDER_STORES.lock_recover());
+    if let Some(store) = held {
+        return Ok(store.to_vec());
+    }
+    let store = encode_document(&super::decode_settings_bytecode(bytes)?, true, None)?;
+    let mut held = OLDER_STORES.lock_recover();
+    if find(&held).is_none() {
+        held.push_back((id, store.as_slice().into()));
+        while held.len() > 1
+            && held.iter().map(|(_, store)| store.len()).sum::<usize>() > OLDER_STORES_HELD
+        {
+            held.pop_front();
+        }
+    }
+    Ok(store)
 }
 
 /// The first half of the SHA-256 of `parts`, one after another.
@@ -837,7 +887,8 @@ fn over_previous(
 ) -> Result<Vec<u8>> {
     let read = match opened {
         Some(_) => None,
-        None => previous.and_then(|bytes| BlockStore::open(bytes).ok()),
+        None => (previous.filter(|bytes| is_block_store(bytes)))
+            .and_then(|bytes| BlockStore::open(bytes).ok()),
     };
     if let Some(store) = (opened.or(read.as_ref())).filter(|store| store.writer == writer())
         && let Ok(bytes) = write(Some(store))
@@ -1058,18 +1109,28 @@ impl<'a> CountedTexts<'a> {
                 spread(&mut counts.into_iter())
             })
             .collect::<Vec<_>>();
+        // The start of a text beside it orders most of them without a look at
+        // the text itself.
+        let start_of = |text: &str| {
+            let (mut start, text) = ([0; 16], text.as_bytes());
+            let len = text.len().min(start.len());
+            start[..len].copy_from_slice(&text[..len]);
+            u128::from_be_bytes(start)
+        };
         let mut counted = (0..Self::MAPS)
             .into_par_iter()
             .flat_map_iter(|map| {
-                let mut counts = AHashMap::<&str, u64>::new();
+                let texts = taken.iter().map(|taken| taken[map].len()).sum();
+                let mut counts = AHashMap::<&str, u64>::with_capacity(texts);
                 for (text, count) in taken.iter().flat_map(|taken| &taken[map]) {
                     *counts.entry(*text).or_default() += *count;
                 }
-                counts
+                (counts.into_iter())
+                    .map(|(text, count)| (std::cmp::Reverse(count), start_of(text), text))
             })
             .collect::<Vec<_>>();
-        counted.par_sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let sorted = (counted.par_iter().map(|(text, _)| *text)).collect::<Vec<_>>();
+        counted.par_sort_unstable();
+        let sorted = (counted.par_iter().map(|(.., text)| *text)).collect::<Vec<_>>();
         let placed = (sorted.par_chunks(BLOCK_ROWS).enumerate())
             .map(|(chunk, texts)| {
                 let first = (chunk * BLOCK_ROWS) as u64;
@@ -1079,8 +1140,10 @@ impl<'a> CountedTexts<'a> {
         let places = (0..Self::MAPS)
             .into_par_iter()
             .map(|map| {
-                let placed = placed.iter().flat_map(|placed| &placed[map]);
-                placed.copied().collect()
+                let texts = placed.iter().map(|placed| placed[map].len()).sum();
+                let mut places = AHashMap::with_capacity(texts);
+                places.extend(placed.iter().flat_map(|placed| &placed[map]).copied());
+                places
             })
             .collect();
         Self {
@@ -1459,7 +1522,12 @@ pub(crate) fn listed_frames(head: &[u8]) -> Result<Vec<[u8; 16]>> {
 }
 
 impl<'a> BlockStore<'a> {
+    /// The store a file holds, an older one in blocks.
     pub(crate) fn open(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
+        let mut bytes = bytes.into();
+        if is_older_store(&bytes) {
+            bytes = older_in_blocks(&bytes)?.into();
+        }
         let (store, end) = Self::open_head(bytes)?;
         let held = store.bytes.len();
         anyhow::ensure!(
@@ -2544,6 +2612,13 @@ impl<'a> BlockStore<'a> {
     /// included. The structures of the two say so where they are the same
     /// bytes too: an index and an id then name one instance in both.
     pub(crate) fn blocks_held_by(&self, other: &BlockStore<'_>) -> Result<Vec<bool>> {
+        self.blocks_beside(other, true)
+    }
+
+    /// `blocks_held_by`, or where not `by_name` whether the rows have the same
+    /// digests in both: those tell a reference by an id or a path as it is
+    /// written, whatever it names.
+    pub(crate) fn blocks_beside(&self, other: &BlockStore<'_>, by_name: bool) -> Result<Vec<bool>> {
         let framed = (self.blocks.iter().enumerate())
             .map(|(index, mine)| {
                 other.blocks.get(index).is_some_and(|theirs| {
@@ -2569,6 +2644,7 @@ impl<'a> BlockStore<'a> {
                 && mine.parent_index == theirs.parent_index
                 && mine.parent_index.is_none_or(same_id)
         };
+        let in_place = !by_name && (0..self.rows).into_par_iter().all(same_id);
         let root = mine.instances.iter().find(|row| row.parent_index.is_none());
         let root = root.map(|root| root.name.as_str());
         (framed.into_par_iter().enumerate())
@@ -2576,9 +2652,12 @@ impl<'a> BlockStore<'a> {
                 if !framed || !self.blocks[index].rows().all(same) {
                     return Ok(false);
                 }
+                if in_place {
+                    return Ok(true);
+                }
                 let open = self.open_block(index)?;
                 let (named, alike) = self.block_references((&open, index), root)?;
-                Ok(alike && named.iter().all(|(_, row)| same_id(*row)))
+                Ok((alike || !by_name) && named.iter().all(|(_, row)| same_id(*row)))
             })
             .collect()
     }
@@ -3943,7 +4022,7 @@ impl<'a> BlockStore<'a> {
         reader.finish()?;
         let (mut named, mut alike) = (Vec::new(), true);
         for (name, kind, count, body) in groups {
-            if !may_refer(name, kind) {
+            if !may_refer(name, kind) || kind != 17 && !group_refers(body, kind, count, scope)? {
                 continue;
             }
             let mut held = |named: &mut Vec<_>, row: usize, value: &Value| {
@@ -4634,14 +4713,6 @@ impl<'s> SoughtStrings<'s> {
         Self { kinds, pooled }
     }
 
-    /// The ids and the services.
-    pub(crate) fn leading(&self) -> std::collections::HashSet<&'s str> {
-        (self.kinds.iter())
-            .filter(|(_, kind)| **kind & (Self::ID | Self::SERVICE) != 0)
-            .map(|(text, _)| *text)
-            .collect()
-    }
-
     fn may_lead(&self, store: &BlockStore, open: &OpenBlock) -> bool {
         let mut held = 0;
         open.strings.iter().any(|string| {
@@ -4655,7 +4726,7 @@ impl<'s> SoughtStrings<'s> {
     }
 }
 
-/// The rows of a v12 file with a reference by an id or a path that `leads`
+/// The rows of a store with a reference by an id or a path that `leads`
 /// accepts. Only the strings are read of a block without those `sought`.
 pub(crate) fn rows_led_out(
     bytes: &[u8],
@@ -5560,11 +5631,10 @@ impl EditedStore {
         placed: Placed<'_>,
         in_place: bool,
     ) -> Result<Vec<&'d str>> {
-        let mut moved = Vec::new();
-        for (row, now) in document.instances.iter().enumerate() {
+        let texts_of = |(row, now): (usize, &'d SettingsBytecodeInstance)| {
+            let [id, name] = [&now.settings_id, &now.name].map(String::as_str);
             let Some(stored) = placed.from[row].map(|row| &self.records()[row]) else {
-                moved.extend([now.settings_id.as_str(), now.name.as_str()]);
-                continue;
+                return Ok([Some(id), Some(name), None]);
             };
             let parent = stored.parent_index.map(|parent| placed.to[parent]);
             let same_id = now.settings_id == stored.settings_id;
@@ -5573,14 +5643,17 @@ impl EditedStore {
                 !in_place || same_id || same_kind,
                 "An edit of values moved instance {row}; a store edited in place keeps every instance at its row"
             );
-            if !same_id {
-                moved.push(now.settings_id.as_str());
-            }
-            if !same_kind || now.parent_index.map(Some) != parent {
-                moved.extend([now.name.as_str(), stored.name.as_str()]);
-            }
-        }
-        Ok(moved)
+            let is_elsewhere = !same_kind || now.parent_index.map(Some) != parent;
+            Ok([
+                (!same_id).then_some(id),
+                is_elsewhere.then_some(name),
+                is_elsewhere.then_some(stored.name.as_str()),
+            ])
+        };
+        let texts = document.instances.par_iter().enumerate().map(texts_of);
+        let texts = texts.filter(|texts| !matches!(texts, Ok([None, None, None])));
+        let texts = texts.collect::<Result<Vec<_>>>()?;
+        Ok(texts.into_iter().flatten().flatten().collect())
     }
 
     /// The store of `document` written whole, each instance not made

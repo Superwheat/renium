@@ -190,6 +190,15 @@ do
 		assert(ctx.matchedSettingsIdVersion > version, name)
 	end
 
+	-- An instance goes by the last id it got alone.
+	ctx.editorTransaction = {}
+	bind("editor:5", first)
+	assert(known() == "editor:5 editor:2 -" and identity.matched("ReplicatedStorage", "editor:1", ctx) == nil,
+		"Another script's row finds the instance that had its id before")
+	identity.restore(ctx.editorTransaction, {}, ctx)
+	ctx.editorTransaction = nil
+	assert(known() == "editor:1 editor:2 -")
+
 	-- An import binds its rows the same way.
 	local session = {}
 	identity.rememberRoots({ { serviceName = "ReplicatedStorage", rootSettingsIds = { "editor:2" },

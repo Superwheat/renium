@@ -391,7 +391,7 @@ pub(super) fn split_prepared_settings_for_push(
         let large_block_store = matches!(
             project.entries.get(&path),
             Some(SnapshotEntry::File(bytes))
-                if crate::settings::bytecode::blocks::is_block_store(bytes)
+                if crate::settings::bytecode::blocks::reads_in_blocks(bytes)
                     && desired.instances.len() >= super::verify::rows::MIN_ROWS
         );
         let both_sparse = crate::settings::equivalence::holds_unread_instances(&desired)
@@ -2728,7 +2728,7 @@ fn push_compared_project(
     let (mut moved, captured_whole) = moved.unzip();
     let before = (!requires_stage).then(|| studio.entries.keys());
     let before = before.into_iter().flatten();
-    let project = seen_whole(&root, &source_paths, before, project?)?;
+    let project = seen_whole(&root, &source_paths, before, project?)?.without(&push_args.gone);
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
