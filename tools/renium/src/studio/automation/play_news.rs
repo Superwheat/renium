@@ -442,6 +442,10 @@ pub(super) fn split_told(
 mod tests {
     use super::*;
 
+    /// They share what was heard, and one that ends its runtimes takes those of
+    /// another that nobody has heard of yet.
+    static TURN: Mutex<()> = Mutex::new(());
+
     fn told_by(window: &str, id: &str, role: &str, news: Value) {
         let info = BridgeInfoPayload {
             runtime_id: id.to_string(),
@@ -470,6 +474,7 @@ mod tests {
 
     #[test]
     fn each_agent_that_works_in_a_play_hears_once() {
+        let _turn = TURN.lock_recover();
         let window = "news-once";
         server(
             window,
@@ -492,6 +497,7 @@ mod tests {
 
     #[test]
     fn what_comes_every_frame_is_told_again_at_ten_times() {
+        let _turn = TURN.lock_recover();
         let window = "news-often";
         let mut told = Vec::new();
         for count in [1, 5, 9, 12, 40, 90, 91, 899, 900] {
@@ -503,6 +509,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_holds_the_error_is_enough() {
+        let _turn = TURN.lock_recover();
         let window = "news-answer";
         let raw = "ServerScriptService.__ReniumServerRunner_7 cost.luau:85: broken";
         server(window, json!([error(1, raw, 1)]));
@@ -517,6 +524,7 @@ mod tests {
 
     #[test]
     fn an_agent_knows_its_own_chunk() {
+        let _turn = TURN.lock_recover();
         let window = "news-own";
         let mut mine = error(
             1,
@@ -539,6 +547,7 @@ mod tests {
 
     #[test]
     fn the_last_errors_of_a_play_are_told_after_it() {
+        let _turn = TURN.lock_recover();
         let window = "news-ended";
         let gone = |_: &str| false;
         server(window, json!([error(1, "Main:3: broken", 1)]));
@@ -563,6 +572,7 @@ mod tests {
 
     #[test]
     fn a_stop_names_the_errors_told_before_in_short() {
+        let _turn = TURN.lock_recover();
         let window = "news-stop";
         let named = |id: u64| error(id, &format!("Main:{id}: broken"), id);
         server(window, json!((1..=5).map(named).collect::<Vec<_>>()));
@@ -614,6 +624,7 @@ mod tests {
 
     #[test]
     fn an_error_that_comes_back_in_the_next_play_is_told_again() {
+        let _turn = TURN.lock_recover();
         let window = "news-again";
         let play = |launch: &str| {
             let info = BridgeInfoPayload {

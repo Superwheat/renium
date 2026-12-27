@@ -1020,8 +1020,8 @@ pub(crate) fn pull_into_files(
     live: bool,
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
-        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped, told_aside,
-        with_edited_beside_lost,
+        follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
+        stores_before, told_aside, with_edited_beside_lost,
     };
     let listed = ListedOnce::begin();
     let reading = crate::app::profile::span("pull arguments read");
@@ -1062,6 +1062,12 @@ pub(crate) fn pull_into_files(
     let _span = crate::app::profile::span("pull recorded");
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
     let remembering = crate::app::profile::span("last sync remembered");
+    let all = !live && (sync_services().iter()).all(|service| parsed_services.contains(service));
+    // Live Sync reads every service that Studio changes.
+    let before = match live || all && published.took_all() {
+        true => Vec::new(),
+        false => stores_before(&synced, &published),
+    };
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
@@ -1075,7 +1081,7 @@ pub(crate) fn pull_into_files(
     }
     let learning = crate::app::profile::span("place state learnt");
     forget_told_changes(&last.path, &published.publish_paths)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published, (all, before))?;
     drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
