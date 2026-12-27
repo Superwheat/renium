@@ -2904,6 +2904,45 @@ fn a_contested_edit_in_another_service_stays_when_its_place_opens_again() -> Res
 }
 
 #[test]
+fn a_script_the_files_never_had_stays_when_its_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("part", "Part", "StringValue", "root"),
+        ],
+    )?;
+    let level = Node {
+        name: "Level".into(),
+        class: "ModuleScript".into(),
+        parent: Some("tool".into()),
+        source: Some("return 'level'\n".into()),
+        value: None,
+        attributes: BTreeMap::new(),
+    };
+    day.studio.borrow_mut().nodes.insert("level".into(), level);
+    day.save()?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    day.run("ps")?;
+    (day.studio.borrow_mut().nodes.get_mut("part").unwrap()).value = Some("v2".into());
+    day.run("pl ReplicatedStorage")?;
+    day.reopen()?;
+    let lost = super::super::open_place::lost_work(day.context, day.bridge)?;
+    assert!(!lost.paths.is_empty());
+    let mut args = automation_push_args(day.context, &json!({}), false)?;
+    args.changed_paths = (lost.paths.iter())
+        .map(|path| day.root.join(path))
+        .collect();
+    day.push(args, None, true)?;
+    let studio = day.studio.borrow();
+    assert_eq!(studio.nodes["tool"].parent.as_deref(), Some("root2"));
+    assert!(studio.nodes.contains_key("level"), "{:?}", lost.paths);
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
