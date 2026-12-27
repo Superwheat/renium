@@ -395,6 +395,18 @@ fn as_opened(
         .map(|row| give(row, None))
         .collect();
     refer_by_new_ids(&mut opened, &new);
+    if assumed == Assumed::All {
+        let moved = moved_by_name(known, &opened);
+        let taken = moved.values().collect::<HashSet<_>>();
+        let renamed = (opened.instances.iter_mut())
+            .filter_map(|row| match moved.get(&row.settings_id) {
+                Some(id) => Some(give(row, Some(id.clone()))),
+                None if taken.contains(&row.settings_id) => Some(give(row, None)),
+                None => None,
+            })
+            .collect();
+        refer_by_new_ids(&mut opened, &renamed);
+    }
     let given = opened.instances.iter().map(|row| row.settings_id.clone());
     let given = given.collect::<Vec<_>>();
     if !align_settings_ids_to_reference(known, &mut opened) {
@@ -406,27 +418,10 @@ fn as_opened(
     for row in &opened.instances {
         left.remove(row.settings_id.as_str());
     }
-    let mut renamed = HashMap::new();
-    // One that alone has the name of one the files have elsewhere is that one,
-    // and not what stands in its place now.
-    if assumed == Assumed::All {
-        let is_known = |row: &&SettingsBytecodeInstance| ids.contains(row.settings_id.as_str());
-        let is_left = |row: &&SettingsBytecodeInstance| left.contains_key(&*row.settings_id);
-        let was = ids_by_name(known.instances.iter().filter(is_left));
-        let is = ids_by_name(opened.instances.iter().filter(|row| !is_known(row)));
-        let moved = (is.into_iter())
-            .filter_map(|(name, id)| Some((id?.to_string(), was.get(&name).copied()??)))
-            .collect::<HashMap<_, _>>();
-        for row in &mut opened.instances {
-            if let Some(id) = moved.get(&row.settings_id) {
-                left.remove(id);
-                renamed.extend([give(row, Some((*id).to_string()))]);
-            }
-        }
-    }
     // The import tells an instance that has another name now, where the
     // alignment leaves it alone. Studio may still have it where the files had
     // not all.
+    let mut renamed = HashMap::new();
     for (row, given) in opened.instances.iter_mut().zip(given) {
         if ids.contains(row.settings_id.as_str()) {
             continue;
@@ -457,6 +452,31 @@ fn as_opened(
         }
     }
     Ok(Some(opened))
+}
+
+/// The ids in `known` of the instances that a place file has elsewhere, by
+/// those in `opened`: one that alone has the name of one the files have is that
+/// one, and not what stands in its place, which the import takes for it.
+fn moved_by_name(known: &SettingsBytecode, opened: &SettingsBytecode) -> HashMap<String, String> {
+    let named = |store: &SettingsBytecode| {
+        let rows = store.instances.iter();
+        let named = rows.map(|row| {
+            let name = (row.name.clone(), row.class_name.clone());
+            (row.settings_id.clone(), name)
+        });
+        named.collect::<HashMap<_, _>>()
+    };
+    let (had, has) = (named(known), named(opened));
+    let elsewhere =
+        |row: &&SettingsBytecodeInstance| has.get(&row.settings_id) != had.get(&row.settings_id);
+    let was = ids_by_name(known.instances.iter().filter(elsewhere));
+    let new = |row: &&SettingsBytecodeInstance| !had.contains_key(&row.settings_id);
+    let is = ids_by_name(opened.instances.iter().filter(new));
+    let moved = is.into_iter().filter_map(|(name, id)| {
+        let known = was.get(&name).copied()??;
+        Some((id?.to_string(), known.to_string()))
+    });
+    moved.collect()
 }
 
 /// The ids of the `rows` by their names and classes, none for those that more
