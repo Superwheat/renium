@@ -2837,6 +2837,37 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_folder_keeps_its_place_when_its_script_leaves_and_the_one_above_takes_another_name()
+-> Result<()> {
+    for (command, emptied) in [("ps", false), ("ps", true), ("lon", false), ("lon", true)] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("value", "Value", "StringValue", "tool"),
+                ("box", "Box", "Folder", "value"),
+                ("part", "Part", "ModuleScript", "box"),
+            ],
+        )?;
+        let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+        let tool = scripts.join("Tool");
+        fs::rename(tool.join("Value/Box/Part.luau"), tool.join("Part.luau"))?;
+        if emptied {
+            fs::remove_dir_all(tool.join("Value"))?;
+        }
+        fs::rename(tool.join("init.luau"), scripts.join("Named.luau"))?;
+        let answer = day.run(command)?;
+        let studio = day.studio.borrow();
+        let held = studio.nodes.get("box");
+        let held = held.map(|node| (node.name.as_str(), node.parent.as_deref()));
+        let what = format!("{command}, emptied: {emptied}: {answer}");
+        assert_eq!(held, Some(("Box", Some("value"))), "{what}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_renamed_script_the_files_removed_stays_away_when_the_place_opens_again() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
