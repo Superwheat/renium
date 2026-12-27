@@ -226,7 +226,7 @@ pub(super) fn stands_for_script(
     now: &SettingsBytecodeInstance,
     was: &SettingsBytecodeInstance,
 ) -> bool {
-    now.class_name == "Folder" && is_lua_source_class(&was.class_name) && now.name == was.name
+    now.class_name == "Folder" && is_lua_source_class(&was.class_name)
 }
 
 /// Takes out of the `lost` stores, which `files` hold as the `last` sync left

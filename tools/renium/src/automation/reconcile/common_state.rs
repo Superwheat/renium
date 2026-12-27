@@ -3058,7 +3058,11 @@ pub(super) fn with_what_may_have_moved(
                 continue;
             };
             let folder = now[path].rows()?.get(id);
-            if folder.is_some_and(|folder| stands_for_script(folder, script)) {
+            let had =
+                (was.get(path).map(|was| was.rows()).transpose()?).and_then(|was| was.get(id));
+            if folder.is_some_and(|folder| stands_for_script(folder, script))
+                && had.is_none_or(|had| is_lua_source_class(&had.class_name))
+            {
                 (folders.entry(path.clone()).or_default()).insert(id.clone());
             }
         }
@@ -3298,12 +3302,33 @@ fn settled_beside(
         return Ok(settled);
     }
     let mut stores = Vec::new();
-    for store in differences.iter().filter(|path| is_store_path(path)) {
+    let changed = || differences.iter().filter(|path| is_store_path(path));
+    let classes = |document: &SettingsBytecode| {
+        let rows = document.instances.iter();
+        rows.filter(|row| is_lua_source_class(&row.class_name))
+            .map(|row| (row.settings_id.clone(), row.class_name.clone()))
+            .collect::<HashMap<_, _>>()
+    };
+    let own = changed().map(|store| scripts_document(sides[3].entries.get(store)));
+    let own = own
+        .map(|store| Ok(classes(&store?)))
+        .collect::<Result<Vec<_>>>()?;
+    for store in changed() {
         let entries = sides.map(|side| side.entries.get(store));
         let named = |entries: [Option<&SnapshotEntry>; 4]| {
-            let sides = entries.into_iter().zip(sides);
-            let files = sides.map(|(entry, side)| {
-                let names = script_paths_of(&scripts_document(entry)?, store)?;
+            let documents = entries.into_iter().map(scripts_document);
+            let mut documents = documents.collect::<Result<Vec<_>>>()?;
+            // One whose file is gone is a folder in the files as pulled.
+            let here = classes(&documents[3]);
+            for row in &mut documents[2].instances {
+                let mut stores = std::iter::once(&here).chain(&own);
+                let class = stores.find_map(|scripts| scripts.get(&row.settings_id));
+                if let Some(class) = class.filter(|_| row.class_name == "Folder") {
+                    row.class_name.clone_from(class);
+                }
+            }
+            let files = documents.iter().zip(sides).map(|(document, side)| {
+                let names = script_paths_of(document, store)?;
                 Ok(script_files(names, |path| side.entries.contains_key(path)))
             });
             files.collect::<Result<Vec<_>>>()
