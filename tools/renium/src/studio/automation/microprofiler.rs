@@ -9,7 +9,7 @@ mod compare;
 mod gprx;
 mod join;
 mod study;
-pub(super) use study::{SWITCH, VARIANTS};
+pub(super) use study::is_b;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
@@ -203,6 +203,11 @@ fn withhold_answer(result: &mut Value, captures: &[(String, Value)]) {
         .map(|(name, _)| name.as_str())
         .collect();
     let mut reasons = Vec::new();
+    for (name, measured) in captures {
+        if let Some(limit) = measured["unseen"].as_str() {
+            reasons.push(format!("{name} shows no frame. {limit}"));
+        }
+    }
     if let Some((_, measured)) = captures.iter().find(held) {
         result["held"] = measured["held"].clone();
         reasons.push(format!(
@@ -256,6 +261,10 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
         let frames = study::frames(&bytes, earlier(&measured), Whose::of(&measured))
             .with_context(|| path.display().to_string())?;
         add_platform(&mut measured, &frames.platform);
+        if frames.rows.is_empty() {
+            let seen = json!({"leftOut": frames.left_out()});
+            measured["unseen"] = json!(limit_by_scripts(&seen, &measured));
+        }
         captures.push(frames);
         conditions.push((path.display().to_string(), measured));
     }
@@ -280,6 +289,12 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     }
     let turns = frames.turns();
     if turns.len() < 2 {
+        if let Some(left_out) = frames.left_out() {
+            bail!(
+                "{} of the frames did more than Studio's recorder keeps, and the others show too few turns of A and B. Turn on one after the other and measure each with `rbx perf --seconds 5`: its limit and scripts do not need the recorder",
+                left_out["frames"]
+            );
+        }
         bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
     }
     let mut result = compare::answer(turns, budget);
@@ -300,7 +315,11 @@ pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> 
     let ((turns, left_out), measured) = match path {
         Some(path) => {
             let (bytes, measured) = read_capture(path)?;
-            (study::views(&bytes, earlier(&measured))?, measured)
+            let views = study::views(&bytes, earlier(&measured));
+            if let Err(error) = &views {
+                drawing["times"] = json!(format!("left out: {error:#}"));
+            }
+            (views.unwrap_or_default(), measured)
         }
         None => Default::default(),
     };

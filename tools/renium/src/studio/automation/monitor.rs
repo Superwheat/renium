@@ -393,32 +393,30 @@ const SETTLING_FRAMES: usize = 3;
 /// plugin itself.
 const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end";
 
-/// Switches between two variants while a capture runs and leaves the first. Two
-/// scopes mark each switch: where it begins, and where it has taken effect.
+/// Switches between two variants while a capture runs and leaves the first on. A
+/// scope in every frame of a turn numbers it, once the variant has taken effect.
 fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<()> {
     let pairs = (seconds / 2.0).clamp(2.0, 10.0) as usize;
-    let turn = Duration::from_secs_f64(seconds / (pairs * 2) as f64);
+    let length = seconds / (pairs * 2) as f64;
     let replace = match args.server || args.player.is_some() {
         true => REPLACE,
         false => "",
     };
-    let switch = |variant: usize| {
-        let mark = |scope| format!("debug.profilebegin(\"{scope}\") debug.profileend()");
+    let switch = |variant: usize, then: &str| {
         let code = format!(
-            "{} {replace}; (function() {}\nend)() for _ = 1, {SETTLING_FRAMES} do task.wait() end {}",
-            mark(super::microprofiler::SWITCH),
-            variants[variant],
-            mark(super::microprofiler::VARIANTS[variant])
+            "{replace}; (function() {}\nend)() {then}",
+            variants[variant]
         );
-        let parameters = json!({"code": code, "timeout": 10, "keepAlive": true});
+        let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAlive": true});
         run_with(args, args.server, parameters)
     };
-    for index in 0..pairs * 2 {
-        // A B, B A, A B: a trend over the whole capture evens out.
-        switch((index + index / 2) % 2)?;
-        thread::sleep(turn);
+    for turn in 0..pairs * 2 {
+        let mark = format!(
+            "for _ = 1, {SETTLING_FRAMES} do task.wait() end local over = os.clock() + {length} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
+        );
+        switch(usize::from(super::microprofiler::is_b(turn)), &mark)?;
     }
-    switch(0)?;
+    switch(0, "")?;
     Ok(())
 }
 
@@ -509,10 +507,13 @@ fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
     let seen = run(args, false, &code, SCENE_LONGEST_SECONDS);
     let recorded = ask("stop", None, Some(captures::file("scene.gprx")?))?;
     let mut drawing = returned_value(&seen?);
-    let recording = timed.then(|| recorded_path(&recorded)).transpose()?;
-    super::microprofiler::add_costs(recording, &mut drawing)?;
-    if !timed {
-        drawing["times"] = json!(format!("left out: {NO_CARD}"));
+    let recording = match timed {
+        true => recorded_path(&recorded),
+        false => Err(anyhow!(NO_CARD)),
+    };
+    super::microprofiler::add_costs(recording.as_deref().ok(), &mut drawing)?;
+    if let Err(why) = recording {
+        drawing["times"] = json!(format!("left out: {why:#}"));
     }
     Ok(drawing)
 }
