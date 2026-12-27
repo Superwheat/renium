@@ -92,7 +92,7 @@ rbx play -s --saves fresh                           # start over from the real d
 - `--seed STORE/KEY=JSON` (repeatable) puts a save into the copy before the start, such as an old or a broken one. `{id}` is your user id, `null` removes the key. It brings `--saves copy` with it.
 - The copy lasts while the place stays open in that Studio. Later starts go on with it, `--saves real` returns to the live data, and `startedFrom` says what a session began with.
 - With several players the user ids are -1, -2 and so on. Player1 has your saves where the id is a part of its own in the key (`Player_-1`), the others start as new players.
-- `return saved(me)` on the server returns all that the stores hold for that player, `saved("Player2")` also after that one has left. For a real player's saves see `saved` in [live Luau](runtime.md).
+- `return saved(me)` on the server returns all that the stores hold for that player, `saved("Player2")` also after that one has left. It waits for a save that is under way. For a real player's saves see `saved` in [live Luau](runtime.md).
 - `saves` in the reply lists `changedKeys`, and `refused` requests that were not sent: a result that needed one proves nothing. `saves.notRead` names a player for whom the game has asked nothing yet.
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.
