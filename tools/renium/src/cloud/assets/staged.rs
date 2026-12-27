@@ -310,7 +310,7 @@ fn a_studio_gets_the_staged_files_it_lacks_and_old_ones_are_named_once() {
     }
     write_json_file(&root.join(TRACKED), &entries, true).unwrap();
     assert!(played("old").is_empty());
-    let horn = old.join(format!("{}.ogg", hash("horn")));
+    let horn = spelled(&old.join(format!("{}.ogg", hash("horn"))));
     let known = tracked(&root).unwrap();
     assert!(known.contains_key(&horn.display().to_string()), "{known:?}");
     // Another installation, and one file that is only in the project.
