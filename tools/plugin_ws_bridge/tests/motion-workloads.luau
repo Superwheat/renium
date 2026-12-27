@@ -251,6 +251,32 @@ do
 	assert(said == "0.10 to 0.27 s, by up to 0.2 studs and 0.0 degrees", said)
 end
 do
+	local root = { Position = Vector3.zero }
+	local humanoid = { RootPart = root, MoveDirection = Vector3.xAxis, WalkSpeed = 16, Sit = false }
+	services.Players = { LocalPlayer = { Character = { FindFirstChildOfClass = function()
+		return humanoid
+	end } } }
+	local steps, wall = services.RunService.PreAnimation, { Instance = { Name = "Wall" } }
+	local before = services.Workspace.Raycast
+	services.Workspace.Raycast = function(_, from)
+		return if from.X > 9 then wall else nil
+	end
+	local report, stop = Motion.create({ followed = function()
+		return "Ann", false
+	end, pathOf = function(part)
+		return part
+	end }).watch(nil)
+	for number = 1, 240 do
+		-- Ten studs of way, two seconds before a wall, then on again.
+		root.Position = Vector3.new(if number <= 60 then number / 6 elseif number <= 180 then 10 else (number - 120) / 6, 0, 0)
+		steps.fire(1 / 60)
+	end
+	stop()
+	services.Workspace.Raycast, services.Players = before, nil
+	local lines = report(0, 5)
+	assert(#lines == 1 and string.find(lines[1].t, "^the player walked on the spot 0.%d+ to 3.%d+ s, against Wall$"), lines[1] and lines[1].t)
+end
+do
 	local KINDS = { Motor6D = "JointInstance", Part = "BasePart" }
 	local function add(class, parent, name, values)
 		local made = values or {}

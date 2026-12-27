@@ -1,23 +1,35 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use mp4::{MediaType, Mp4Reader, Mp4Track};
 use openh264::decoder::{DecodeOptions, Decoder, Flush};
 use openh264::formats::YUVSource;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
+use super::compact_json;
+use super::recording_jumps::{Jump, worst};
+use super::recording_notes::Notes;
 use crate::app::output::print_tables;
 use crate::cli::{RecordReviewArgs, ReviewSelection};
 use crate::studio::sound;
 use crate::system::files::{canonical_path, publish_temp, temp_path_for};
-use crate::system::picture::write_number;
+use crate::system::picture::{Region, cut, region, shares, write_number};
 use crate::system::{LockRecover, captures};
 
 const PAGE_SIZE: u32 = 12;
+/// The most moments of one call, on sheets of `PAGE_SIZE`.
+const MOST: usize = 48;
+const MOST_FILMS: usize = 4;
+/// The largest sheet, which is still shown as it is.
+const SHEET: (usize, usize) = (1440, 1176);
+/// How many jumps are shown, and how wide each picture of them is.
+const MOST_JUMPS: usize = 3;
+const JUMP_WIDTH: usize = 320;
 const TILE_WIDTH: usize = 480;
 const TILE_HEIGHT: usize = 270;
 const LABEL_HEIGHT: usize = 24;
@@ -258,7 +270,12 @@ impl Video {
         }
     }
 
-    fn render(&mut self, selected: &[u32], sheet: &mut Sheet) -> Result<()> {
+    /// Hands over these frames, whole, with a label for each.
+    fn render(
+        &mut self,
+        selected: &[u32],
+        paint: &(dyn Fn(u32, &[u8], &str) + Sync),
+    ) -> Result<()> {
         let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
         for &frame in selected {
             let key = self.seek_point(frame)?;
@@ -271,20 +288,19 @@ impl Video {
             .into_iter()
             .map(|(key, wanted)| self.needed(key, &wanted));
         let runs = Mutex::new(runs.collect::<Result<Vec<_>>>()?);
-        let sheet = Mutex::new(sheet);
         let video = &*self;
         let work = || {
             let mut rgb = vec![0; video.width * video.height * 3];
             while let Some(needed) = { runs.lock_recover().pop() } {
                 video.decode(&needed, |number, picture| {
-                    let Ok(tile) = selected.binary_search(&number) else {
+                    if selected.binary_search(&number).is_err() {
                         return Ok(());
-                    };
+                    }
                     write_rgb(picture, &mut rgb);
                     let at = video.times[number as usize - 1];
                     let (minutes, seconds) = (at / 60_000, at / 1000 % 60);
                     let label = format!("#{number} {minutes}:{seconds:02}.{:03}", at % 1000);
-                    sheet.lock_recover().add(tile, &rgb, &label);
+                    paint(number, &rgb, &label);
                     Ok(())
                 })?;
             }
@@ -406,20 +422,55 @@ pub(crate) struct Sheet {
     labels: bool,
 }
 
+/// A picture of this size as large as `room` lets it be, and at most `most`
+/// times as large as it is.
+fn scaled(size: (usize, usize), room: (usize, usize), most: f64) -> (usize, usize) {
+    let scale = (room.0 as f64 / size.0 as f64)
+        .min(room.1 as f64 / size.1 as f64)
+        .min(most);
+    let side = |side: usize| (side as f64 * scale).max(1.0) as usize;
+    (side(size.0), side(size.1))
+}
+
 impl Sheet {
     pub(crate) fn new(source: (usize, usize), count: usize, labels: bool) -> Self {
-        let scale = if labels {
-            (TILE_WIDTH as f64 / source.0 as f64)
-                .min(TILE_HEIGHT as f64 / source.1 as f64)
-                .min(1.0)
-        } else {
-            1.0
+        if !labels {
+            return Self::of(source, source, count, count, false);
+        }
+        let tile = scaled(source, (TILE_WIDTH, TILE_HEIGHT), 1.0);
+        let (tile, columns) = match (tile.0 <= TILE_HEIGHT, count) {
+            (true, _) => (tile, 4),
+            // They take no more room than in a row of three and one.
+            (false, 4) => (scaled(source, (600, 338), 1.0), 2),
+            _ => (tile, 3),
         };
-        let tile = (
-            (source.0 as f64 * scale).max(1.0) as usize,
-            (source.1 as f64 * scale).max(1.0) as usize,
-        );
-        let columns = count.min(if tile.0 <= TILE_HEIGHT { 4 } else { 3 });
+        Self::of(source, tile, count.min(columns), count, true)
+    }
+
+    /// One that is filled as well as `count` pictures of this shape can.
+    pub(crate) fn filled(
+        source: (usize, usize),
+        count: usize,
+        columns: Option<usize>,
+        most: f64,
+    ) -> Self {
+        let tile = |columns: usize| {
+            let rows = count.div_ceil(columns);
+            let room = (SHEET.0 / columns, SHEET.1 / rows - LABEL_HEIGHT);
+            scaled(source, room, most)
+        };
+        let columns = columns.or_else(|| (1..=count.min(6)).max_by_key(|columns| tile(*columns)));
+        let columns = columns.unwrap_or(1);
+        Self::of(source, tile(columns), columns, count, true)
+    }
+
+    fn of(
+        source: (usize, usize),
+        tile: (usize, usize),
+        columns: usize,
+        count: usize,
+        labels: bool,
+    ) -> Self {
         // Keep labels readable even for portrait or very small recordings.
         let width = columns * tile.0.max(if labels { 240 } else { 1 });
         let height = count.div_ceil(columns) * (tile.1 + if labels { LABEL_HEIGHT } else { 0 });
@@ -435,16 +486,30 @@ impl Sheet {
     }
 
     pub(crate) fn add(&mut self, index: usize, source: &[u8], label: &str) {
+        self.add_sized(index, source, self.source, label);
+    }
+
+    pub(crate) fn add_sized(
+        &mut self,
+        index: usize,
+        source: &[u8],
+        size: (usize, usize),
+        label: &str,
+    ) {
         let cell_width = self.width / self.columns;
         let left = (index % self.columns) * cell_width;
         let top =
             (index / self.columns) * (self.tile.1 + if self.labels { LABEL_HEIGHT } else { 0 });
-        let tile = if self.tile == self.source {
-            std::borrow::Cow::Borrowed(source)
-        } else {
-            crate::system::picture::area_average(source, self.source, self.tile, 3).into()
+        let tile = match size == self.source {
+            true => self.tile,
+            false => scaled(size, self.tile, f64::INFINITY),
         };
-        for (row, pixels) in tile.chunks_exact(self.tile.0 * 3).enumerate() {
+        let pixels = if tile == size {
+            Cow::Borrowed(source)
+        } else {
+            crate::system::picture::area_average(source, size, tile, 3).into()
+        };
+        for (row, pixels) in pixels.chunks_exact(tile.0 * 3).enumerate() {
             let offset = ((top + row) * self.width + left) * 3;
             self.pixels[offset..offset + pixels.len()].copy_from_slice(pixels);
         }
@@ -485,149 +550,343 @@ impl Sheet {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn review(
-    file: &Path,
-    page: Option<u32>,
-    frame: Option<u32>,
-    output: Option<&Path>,
-) -> Result<Value> {
-    review_selected(file, page, frame, output, &[], &[])
+fn moment(times: &[u64], at_ms: u64) -> u32 {
+    times.partition_point(|time| *time <= at_ms).max(1) as u32
 }
 
-fn sample_frames(times: &[u64], frames: &[u32], at_ms: &[u64]) -> Result<Vec<u32>> {
-    let mut selected = frames.to_vec();
-    selected.extend(
-        at_ms
-            .iter()
-            .map(|t| times.partition_point(|time| time <= t).max(1) as u32),
+/// One picture on a sheet.
+struct Tile {
+    film: usize,
+    frame: u32,
+    region: Region,
+    sheet: usize,
+    place: usize,
+}
+
+/// What to say of the pictures that do not fit their neighbors.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Tell {
+    Nothing,
+    /// A line for each, which counts the time from here.
+    Lines(u64),
+    /// And, with an overview, a picture of them too.
+    Pictures,
+}
+
+impl ReviewSelection {
+    fn picks(&self) -> bool {
+        !(self.frames.is_empty() && self.at_ms.is_empty() && self.at_game.is_empty())
+    }
+
+    /// The moments that were asked for one by one, in this order.
+    fn picked(&self, video: &Video, notes: Option<&Notes>) -> Result<Vec<u32>> {
+        let count = video.times.len() as u32;
+        let mut frames = self.frames.clone();
+        frames.extend(self.at_ms.iter().map(|at| moment(&video.times, *at)));
+        for at in &self.at_game {
+            let began = notes.map_or(0.0, |notes| notes.server_time);
+            ensure!(
+                began > 0.0,
+                "This film does not know the time of the game, which `rbx rs` of 0.7.9 and later keeps in it; take --at-ms"
+            );
+            let ms = (at - began) * 1000.0;
+            ensure!(
+                (-20.0..=video.duration_ms as f64).contains(&ms),
+                "--at-game {at} is not in this film, which shows {began:.3} to {:.3} by workspace:GetServerTimeNow()",
+                began + video.duration_ms as f64 / 1000.0
+            );
+            frames.push(moment(&video.times, ms.max(0.0).round() as u64));
+        }
+        ensure!(
+            frames.len() <= MOST && frames.iter().all(|frame| (1..=count).contains(frame)),
+            "Use `rbx rf FILE --frames 1,2` with up to {MOST} frames from 1 to {count}"
+        );
+        Ok(frames)
+    }
+}
+
+/// Up to four moments that films of different lengths have in common.
+fn common(videos: &[Video]) -> Vec<u64> {
+    let last = videos.iter().filter_map(|video| video.times.last());
+    let last = last.min().copied().unwrap_or_default();
+    (0..4).map(|index| last * index / 3).collect()
+}
+
+pub(crate) fn review(files: &[&Path], selection: &ReviewSelection, tell: Tell) -> Result<Value> {
+    let files = files.iter().map(|file| {
+        canonical_path(file).with_context(|| format!("Recording not found: {}. Pass the video path returned by re, or select frames directly with re --at-ms 0,500", file.display()))
+    });
+    let files = files.collect::<Result<Vec<_>>>()?;
+    let videos = files.iter().map(|file| Video::open(file));
+    let mut videos = videos.collect::<Result<Vec<_>>>()?;
+    let first = videos.first().context("Name a film")?;
+    let size = (first.width, first.height);
+    let several = videos.len() > 1;
+    let picks = selection.picks();
+    let mode = match selection {
+        _ if several => "compare",
+        _ if picks => "selection",
+        ReviewSelection { frame: Some(_), .. } => "frame",
+        ReviewSelection { page: Some(_), .. } => "page",
+        _ => "overview",
+    };
+    ensure!(
+        !several || videos.len() <= MOST_FILMS && selection.page.is_none(),
+        "Up to {MOST_FILMS} films stand side by side, at moments you name with --at-ms, --at-game or --frames, or at four of their own; --page takes one film"
     );
-    selected.sort_unstable();
-    selected.dedup();
-    anyhow::ensure!(
-        !selected.is_empty()
-            && selected.len() <= PAGE_SIZE as usize
-            && selected[0] > 0
-            && selected[selected.len() - 1] as usize <= times.len(),
-        "Use `rbx rf FILE --frames 1,2` with up to {PAGE_SIZE} frames from 1 to {}",
-        times.len()
+    let notes = files.iter().map(|file| Notes::of(file)).collect::<Vec<_>>();
+    let mut shown = Vec::new();
+    for (video, notes) in videos.iter().zip(&notes) {
+        shown.push(if picks {
+            selection.picked(video, notes.as_ref())?
+        } else if several && selection.frame.is_none() {
+            let moments = common(&videos).into_iter();
+            moments.map(|at| moment(&video.times, at)).collect()
+        } else {
+            self::selection(&video.times, &video.keys, selection.page, selection.frame)?
+        });
+    }
+    if let [frames] = &mut shown[..]
+        && picks
+    {
+        frames.sort_unstable();
+        frames.dedup();
+    }
+    let output = match &selection.output {
+        Some(output) => std::path::absolute(output)?,
+        None => captures::new_file(mode, "png")?,
+    };
+    ensure!(
+        output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+        "Recording review output must be a .png file"
     );
-    Ok(selected)
+    ensure!(
+        !canonical_path(&output).is_ok_and(|output| files.contains(&output)),
+        "Review output cannot replace the recording"
+    );
+
+    let crop = selection.crop.as_deref();
+    let part = crop.map(|crop| shares(crop, size)).transpose()?;
+    let region_of = |video: &Video| {
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        region(part.unwrap_or(whole), (video.width, video.height))
+    };
+    let regions = videos.iter().map(region_of).collect::<Vec<_>>();
+    let source = (regions[0][2], regions[0][3]);
+    let rows = shown[0].len();
+    let count = rows * shown.len();
+    let a_sheet = PAGE_SIZE as usize / shown.len() * shown.len();
+    let mut tiles = Vec::with_capacity(count);
+    for place in 0..count {
+        let (film, row) = (place % shown.len(), place / shown.len());
+        tiles.push(Tile {
+            film,
+            frame: shown[film][row],
+            region: regions[film],
+            sheet: place / a_sheet,
+            place: place % a_sheet,
+        });
+    }
+    let mut sheets = Vec::new();
+    for start in (0..count).step_by(a_sheet) {
+        let count = (count - start).min(a_sheet);
+        sheets.push(if several {
+            Sheet::filled(
+                source,
+                count,
+                Some(shown.len()),
+                if crop.is_some() { 2.0 } else { 1.0 },
+            )
+        } else if mode == "frame" {
+            Sheet::new(source, 1, false)
+        } else if crop.is_some() {
+            Sheet::filled(source, count, None, 2.0)
+        } else {
+            Sheet::new(source, count, true)
+        });
+    }
+    let jumps = notes[0].as_ref().map_or(&[][..], |notes| &notes.jumps);
+    let (told, _) = worst(jumps);
+    let mut jumps_at = None;
+    if tell == Tell::Pictures && mode == "overview" && !told.is_empty() {
+        jumps_at = Some(sheets.len());
+        let tile = (JUMP_WIDTH, JUMP_WIDTH * 9 / 16);
+        let count = 3 * told.len().min(MOST_JUMPS);
+        sheets.push(Sheet::of(tile, tile, 3, count, true));
+        for (row, jump) in told.iter().take(MOST_JUMPS).enumerate() {
+            for (column, frame) in jump.frames().into_iter().enumerate() {
+                tiles.push(Tile {
+                    film: 0,
+                    frame: frame.clamp(1, videos[0].times.len() as u32),
+                    region: around(jump.region(size), size),
+                    sheet: sheets.len() - 1,
+                    place: 3 * row + column,
+                });
+            }
+        }
+    }
+
+    let sheets = Mutex::new(sheets);
+    for (film, video) in videos.iter_mut().enumerate() {
+        let own = tiles.iter().filter(|tile| tile.film == film);
+        let mut wanted = own.clone().map(|tile| tile.frame).collect::<Vec<_>>();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let own = own.collect::<Vec<_>>();
+        let width = video.width;
+        video.render(&wanted, &|number, rgb, label| {
+            for tile in own.iter().filter(|tile| tile.frame == number) {
+                let pixels = cut(rgb, (width, 3), tile.region);
+                let size = (tile.region[2], tile.region[3]);
+                let sheet = &mut sheets.lock_recover()[tile.sheet];
+                sheet.add_sized(tile.place, &pixels, size, label);
+            }
+        })?;
+    }
+    let sheets = sheets
+        .into_inner()
+        .unwrap_or_else(|sheets| sheets.into_inner());
+    let mut paths = Vec::new();
+    for (index, sheet) in sheets.iter().enumerate() {
+        let path = match index {
+            0 => output.clone(),
+            _ => output.with_extension(format!("{}.png", index + 1)),
+        };
+        sheet.save(&path)?;
+        paths.push(json!(path));
+    }
+
+    let mut result = json!({ "path": paths[0], "mode": mode });
+    if let Some(index) = jumps_at {
+        result["jumpsPicture"] = paths.remove(index);
+    }
+    if paths.len() > 1 {
+        result["more"] = json!(paths[1..]);
+    }
+    let video = &videos[0];
+    let from = match tell {
+        Tell::Lines(from) => Some(from),
+        Tell::Pictures => Some(0),
+        Tell::Nothing => None,
+    };
+    if let Some(lines) = from.and_then(|from| lines(video, jumps, from)) {
+        result["jumps"] = json!(lines);
+    }
+    if several {
+        let at = |frame: &u32| video.times[*frame as usize - 1];
+        result["columns"] = json!(files);
+        result["rowsMs"] = json!(shown[0].iter().map(at).collect::<Vec<_>>());
+        return Ok(result);
+    }
+    let total = video.times.len() as u32;
+    let pages = total.div_ceil(PAGE_SIZE);
+    let frames = shown[0].iter().map(|&number| {
+        json!({
+            "frame": number, "timestampMs": video.times[(number - 1) as usize],
+        })
+    });
+    let (page, sheet) = (selection.page, &sheets[0]);
+    let more = json!({
+        "recording": files[0], "width": sheet.width, "height": sheet.height,
+        "sourceWidth": video.width, "sourceHeight": video.height,
+        "totalFrames": total, "durationMs": video.duration_ms,
+        "sampled": mode == "overview" && shown[0].len() < video.times.len(),
+        "frames": frames.collect::<Vec<_>>(), "page": page, "totalPages": pages,
+        "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
+    });
+    if let (Some(result), Value::Object(more)) = (result.as_object_mut(), more) {
+        result.extend(more);
+    }
+    Ok(result)
+}
+
+/// A line on each jump of a film, with its seconds counted from `from_ms`.
+fn lines(video: &Video, jumps: &[Jump], from_ms: u64) -> Option<Vec<String>> {
+    let at = |frame: u32| {
+        let at = video.times.get(frame as usize - 1).copied();
+        (at.unwrap_or(video.duration_ms) as f64 - from_ms as f64) / 1000.0
+    };
+    let size = (video.width, video.height);
+    let (told, more) = worst(jumps);
+    let mut lines = (told.iter().map(|jump| jump.said(size, at))).collect::<Vec<_>>();
+    if more > 0 {
+        lines.push(format!("and {more} more"));
+    }
+    Some(lines).filter(|lines| !lines.is_empty())
+}
+
+/// The part of a picture that shows an area with what is around it.
+fn around([left, top, wide, high]: Region, (width, height): (usize, usize)) -> Region {
+    let across = (wide * 3 / 2).max(high * 8 / 3).max(width / 4).min(width);
+    let down = (across * 9 / 16).clamp(1, height);
+    let start = |from: usize, length: usize, shown: usize, all: usize| {
+        (from + length / 2)
+            .saturating_sub(shown / 2)
+            .min(all - shown)
+    };
+    let (x, y) = (
+        start(left, wide, across, width),
+        start(top, high, down, height),
+    );
+    [x, y, across, down]
 }
 
 #[test]
 fn samples_follow_variable_frame_times() {
-    assert_eq!(
-        sample_frames(&[0, 25, 90], &[], &[0, 55, 75, 90]).unwrap(),
-        [1, 2, 3]
-    );
-    assert!(sample_frames(&[0], &[0], &[]).is_err());
+    let times = [0, 25, 90];
+    let at = [0, 55, 75, 90].map(|at| moment(&times, at));
+    assert_eq!(at, [1, 2, 2, 3]);
 }
 
-pub(crate) fn review_selected(
-    file: &Path,
-    page: Option<u32>,
-    frame: Option<u32>,
-    output: Option<&Path>,
-    frames: &[u32],
-    at_ms: &[u64],
-) -> Result<Value> {
-    let file =
-        canonical_path(file).with_context(|| format!("Recording not found: {}. Pass the video path returned by re, or select frames directly with re --at-ms 0,500", file.display()))?;
-    let mut video = Video::open(&file)?;
-    let custom = !frames.is_empty() || !at_ms.is_empty();
-    let selected = if custom {
-        sample_frames(&video.times, frames, at_ms)?
-    } else {
-        selection(&video.times, &video.keys, page, frame)?
-    };
-    let mode = if custom {
-        "selection"
-    } else if frame.is_some() {
-        "frame"
-    } else if page.is_some() {
-        "page"
-    } else {
-        "overview"
-    };
-    let output = match output {
-        Some(output) => std::path::absolute(output)?,
-        None => captures::new_file(mode, "png")?,
-    };
-    if !output
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-    {
-        bail!("Recording review output must be a .png file");
-    }
-    if canonical_path(&output).ok().as_ref() == Some(&file) {
-        bail!("Review output cannot replace the recording");
-    }
-    let mut sheet = Sheet::new((video.width, video.height), selected.len(), frame.is_none());
-    video.render(&selected, &mut sheet)?;
-    sheet.save(&output)?;
-    let total = video.times.len() as u32;
-    let pages = total.div_ceil(PAGE_SIZE);
-    let frames = selected
-        .iter()
-        .map(|&number| {
-            json!({
-                "frame": number, "timestampMs": video.times[(number - 1) as usize],
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "path": output, "recording": file, "mode": mode,
-        "width": sheet.width, "height": sheet.height,
-        "sourceWidth": video.width, "sourceHeight": video.height,
-        "totalFrames": total, "durationMs": video.duration_ms,
-        "sampled": mode == "overview" && selected.len() < video.times.len(),
-        "frames": frames, "page": page, "totalPages": pages,
-        "nextPage": page.filter(|page| *page < pages).map(|page| page + 1),
-    }))
-}
-
-impl ReviewSelection {
-    fn render(&self, file: &Path) -> Result<Value> {
-        review_selected(
-            file,
-            self.page,
-            self.frame,
-            self.output.as_deref(),
-            &self.frames,
-            &self.at_ms,
-        )
-    }
-}
-
-pub(super) fn attach_review(recording: &mut Value, selection: &ReviewSelection) {
+/// Tells of what was just recorded, with a picture of it unless there is none
+/// asked for.
+pub(super) fn attach_review(recording: &mut Value, selection: Option<&ReviewSelection>) {
     // Finalize first: review failures must leave a successful recording usable.
-    let result = recording
-        .get("path")
-        .and_then(Value::as_str)
-        .context("Recording response has no video path")
-        .and_then(|path| selection.render(Path::new(path)));
-    match result {
-        Ok(review) => recording["review"] = review,
+    let path = recording["path"].as_str().map(PathBuf::from);
+    let Some(path) = path else {
+        recording["reviewError"] = json!("Recording response has no video path");
+        return;
+    };
+    let Some(selection) = selection else {
+        let film = Video::open(&path).ok().zip(Notes::of(&path));
+        if let Some(lines) = film.and_then(|(video, notes)| lines(&video, &notes.jumps, 0)) {
+            recording["jumps"] = json!(lines);
+        }
+        return;
+    };
+    match review(&[&path], selection, Tell::Pictures) {
+        Ok(mut review) => {
+            for key in ["jumps", "jumpsPicture"] {
+                if !review[key].is_null() {
+                    recording[key] = review[key].take();
+                }
+            }
+            recording["review"] = compact_json(review);
+        }
         Err(error) => recording["reviewError"] = json!(format!("{error:#}")),
     }
 }
 
 pub(crate) fn command(args: RecordReviewArgs) -> Result<()> {
     let is_video = |file: &String| file.to_ascii_lowercase().ends_with(".mp4");
-    let video = match &args.files[..] {
-        [video] if is_video(video) => Path::new(video),
+    let videos = match &args.files[..] {
+        files if files.iter().all(is_video) => files.iter().map(Path::new).collect::<Vec<_>>(),
         files if files.iter().any(is_video) => {
-            bail!("rf takes one video at a time: `rbx rf A.mp4`, and again for the next")
+            bail!("rf takes films or sounds, not both at once: `rbx rf A.mp4 B.mp4`")
         }
         sounds if args.review == ReviewSelection::default() => {
             return crate::automation::sounds::command(sounds);
         }
         _ => bail!(
-            "--page, --frame, --frames, --at-ms and -o are for a video: `rbx rf A.mp4 --page 1`"
+            "--page, --frame, --frames, --at-ms, --at-game, --crop and -o are for a video: `rbx rf A.mp4 --page 1`"
         ),
     };
-    let mut result = args.review.render(video)?;
+    let mut result = compact_json(review(&videos, &args.review, Tell::Pictures)?);
+    let [video] = videos[..] else {
+        return print_tables(&result);
+    };
     match File::open(video)
         .map_err(Into::into)
         .and_then(sound::of_video)

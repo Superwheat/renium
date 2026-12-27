@@ -124,7 +124,7 @@ impl Replies {
                 if let Some(path) = image.own_path
                     && let Some(Value::String(text)) = content[image.beside].get_mut("text")
                 {
-                    for key in ["path", "shot", "framesReview"] {
+                    for key in ["path", "shot", "framesReview", "jumpsPicture"] {
                         let named = format!("\"{key}\":{path}");
                         *text = text.replacen(&format!("{named},"), "", 1);
                         *text = text.replacen(&format!(",{named}}}"), "}", 1);

@@ -1569,6 +1569,8 @@ fn collect_image_paths_from_json(value: &Value, out: &mut Vec<String>) {
                 "file",
                 "review",
                 "framesReview",
+                "more",
+                "jumpsPicture",
                 "devices",
                 "clients",
             ] {
@@ -1626,7 +1628,7 @@ fn extract_step_images(
     let detail = full
         || args
             .iter()
-            .any(|arg| arg.split('=').next() == Some("--crop"))
+            .any(|arg| matches!(arg.split('=').next(), Some("--crop" | "--levels")))
         || matches!(
             step_subcommand(args),
             Some((
