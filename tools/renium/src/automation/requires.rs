@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use full_moon::tokenizer::{Lexer, LexerResult, TokenType};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::Failure;
 use super::block_move::word_at;
 use super::luau_names::{Globals, undefined, undefined_among};
+use super::luau_words::{Word, words};
 use super::tools::{
-    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, named_places,
-    path_names, read_script, relative, script_files,
+    Scopes, ScriptMapping, failure, first_reading, has_script_extension, in_scope, is_filed_as,
+    named_places, path_names, read_script, relative, script_files,
 };
 use crate::cli::ScriptGrepArgs;
 use crate::project::config;
@@ -85,39 +85,10 @@ fn followed(placed: &[&Placed], path: &[String], back: bool) -> Option<Vec<Strin
     Some([other, &path[side.len()..]].concat())
 }
 
-pub(super) enum Word {
-    Name(String),
-    Text(String),
-    Sign(String),
-}
-
-/// The words of a script with their lines and bytes, without its comments.
-pub(super) fn words(source: &str) -> Vec<(Word, usize, Range<usize>)> {
-    let tokens = match Lexer::new(source, full_moon::LuaVersion::luau()).collect() {
-        LexerResult::Ok(tokens) | LexerResult::Recovered(tokens, _) => tokens,
-        LexerResult::Fatal(_) => return Vec::new(),
-    };
-    tokens
-        .iter()
-        .filter_map(|token| {
-            let word = match token.token_type() {
-                TokenType::Identifier { identifier } => Word::Name(identifier.to_string()),
-                TokenType::StringLiteral { literal, .. } => Word::Text(literal.to_string()),
-                TokenType::Whitespace { .. }
-                | TokenType::SingleLineComment { .. }
-                | TokenType::MultiLineComment { .. } => return None,
-                _ => Word::Sign(token.to_string()),
-            };
-            let bytes = token.start_position().bytes()..token.end_position().bytes();
-            Some((word, token.start_position().line(), bytes))
-        })
-        .collect()
-}
-
 /// A script read for the instances its expressions name.
 struct Reader<'a> {
     source: &'a str,
-    words: Vec<(Word, usize, Range<usize>)>,
+    words: Vec<(Word<'a>, usize, Range<usize>)>,
     script: &'a [String],
     locals: HashMap<String, Target>,
     /// The word the value of each local begins with, and whether it is one of
@@ -137,7 +108,7 @@ impl<'a> Reader<'a> {
     }
 
     fn sign(&self, at: usize, sign: &str) -> bool {
-        matches!(self.words.get(at), Some((Word::Sign(word), ..)) if word == sign)
+        matches!(self.words.get(at), Some((Word::Sign(word), ..)) if *word == sign)
     }
 
     fn name(&self, at: usize) -> Option<&str> {
@@ -1597,17 +1568,6 @@ fn first_lines(mut lines: Vec<String>, left: &[Vec<String>]) -> Vec<String> {
         _ => format!("{more} more"),
     });
     lines
-}
-
-/// Whether a name of an instance path is the name of a file or a folder,
-/// which leaves out what a file name cannot hold and numbers one of several.
-fn is_filed_as(name: &str, file: &str) -> bool {
-    let rest = file.strip_prefix(&crate::system::files::sanitize_name(name));
-    let numbers = |rest: &str| {
-        let number = rest.strip_prefix('_');
-        number.is_some_and(|number| number.parse::<usize>().is_ok())
-    };
-    rest.is_some_and(|rest| rest.is_empty() || numbers(rest))
 }
 
 /// Whether the files hold an instance at `path`.

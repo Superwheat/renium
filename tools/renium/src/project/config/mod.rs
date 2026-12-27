@@ -3101,6 +3101,13 @@ pub fn try_load_project(
     held_once(asked, stands, || read_project(explicit, start))
 }
 
+/// The folder of the scripts of the project at `root`.
+pub(crate) fn source_root(root: &Path) -> PathBuf {
+    let loaded = try_load_project(None, Some(root)).ok().flatten();
+    let source = loaded.map(|loaded| loaded.project.source_root);
+    root.join(source.as_deref().unwrap_or(Path::new("src")))
+}
+
 fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<LoadedProject>> {
     let _span = crate::app::profile::span("project configuration load");
     let Some(path) = try_resolve_project_path(explicit, start)? else {

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::presence::STUDIO_CONNECT_WAIT;
 use super::tools::{ScriptMapping, has_script_extension, resolve_read_target};
-use super::{client, op};
+use super::{Failure, client, op};
 use crate::app;
 use crate::cli::{BridgeConnectionArgs, CameraArgs, ScreenReadArgs, ShotArgs};
 use crate::cloud;
@@ -802,46 +802,14 @@ fn script_file_for_multi_edit(
         return Ok(None);
     }
     let loaded = config::load_project(project, None)?;
-    let root = loaded.root.clone();
+    let source = loaded.root.join(&loaded.project.source_root);
+    let mapping = ScriptMapping::new(&loaded.root, &source);
+    let told = |failure: Failure| anyhow!(failure.0.m);
     if !is_file {
-        let source = root.join(&loaded.project.source_root);
-        candidate = resolve_read_target(&ScriptMapping::new(&root, &source), argument)
-            .map_err(|failure| anyhow!(failure.0.m))?;
+        candidate = resolve_read_target(&mapping, argument).map_err(told)?;
     }
-    let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate.clone());
-    let relative =
-        crate::project::sourcemap::path_to_sourcemap_relative(&root, &absolute).to_lowercase();
-    let sourcemap = match crate::project::sourcemap::load_existing_sourcemap_root(&root)? {
-        Some(sourcemap) => sourcemap,
-        None => {
-            crate::project::sourcemap::generate_project_sourcemap(&root)?;
-            crate::project::sourcemap::load_existing_sourcemap_root(&root)?
-                .context("The sourcemap could not be generated")?
-        }
-    };
-    fn search(
-        node: &crate::project::sourcemap::SourcemapNode,
-        relative: &str,
-        trail: &mut Vec<String>,
-    ) -> Option<String> {
-        if node
-            .file_paths
-            .iter()
-            .any(|path| path.replace('\\', "/").to_lowercase() == relative)
-        {
-            return Some(trail.join("."));
-        }
-        for child in &node.children {
-            trail.push(child.name.clone());
-            if let Some(found) = search(child, relative, trail) {
-                return Some(found);
-            }
-            trail.pop();
-        }
-        None
-    }
-    let mut trail = Vec::new();
-    let Some(instance_path) = search(&sourcemap, &relative, &mut trail) else {
+    let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let Some(instance_path) = mapping.instance_path(&absolute).map_err(told)? else {
         bail!(
             "{argument} is not a script the project maps to an instance; pass the instance path (ServerScriptService.Main) or -c CLASS to create a new script"
         );
