@@ -1,4 +1,4 @@
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -303,6 +303,35 @@ pub(crate) fn fit_in_one(steps: &[(&str, Value)], more: usize) -> Result<bool> {
     let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
     let size = sizes.sum::<serde_json::Result<usize>>()?;
     Ok(!steps.is_empty() && size + more + 65536 <= MAX_BRIDGE_REQUEST_BYTES)
+}
+
+/// What only asks Studio something, with which another step may go.
+const QUESTIONS: [&str; 3] = [
+    "getLiveSourceBatch",
+    "getEditorMutationPackages",
+    "getEditorServiceChangeGenerations",
+];
+
+/// A step for the Edit window with what takes its answer, whose error ends
+/// the request that waits for it.
+struct Beside {
+    method: &'static str,
+    params: Value,
+    told: Box<dyn FnOnce(Result<Value>) -> Result<()>>,
+}
+
+thread_local! {
+    static BESIDE: RefCell<Option<Beside>> = const { RefCell::new(None) };
+}
+
+/// A step that this thread's next request to the Edit window takes along, as
+/// long as this lives.
+pub(crate) struct WaitingStep(std::marker::PhantomData<*const ()>);
+
+impl Drop for WaitingStep {
+    fn drop(&mut self) {
+        BESIDE.take();
+    }
 }
 
 /// Whether Studio keeps the changes of a push after this. The rest of the
@@ -4009,6 +4038,60 @@ impl BridgeServer {
         Ok(answers)
     }
 
+    /// Has a step go with the next question of this thread to the Edit window,
+    /// for each request is a frame of Studio, or before anything else the
+    /// thread asks of it. `told` takes its answer and says whether what waits
+    /// for it goes on.
+    pub(crate) fn ask_beside(
+        method: &'static str,
+        params: Value,
+        told: impl FnOnce(Result<Value>) -> Result<()> + 'static,
+    ) -> WaitingStep {
+        let told = Box::new(told);
+        BESIDE.set(Some(Beside {
+            method,
+            params,
+            told,
+        }));
+        WaitingStep(std::marker::PhantomData)
+    }
+
+    /// Has the step that waits for this thread's next request go now.
+    pub(crate) fn send_waiting(&self) -> Result<()> {
+        let Some(first) = BESIDE.take() else {
+            return Ok(());
+        };
+        let edit = BridgeTarget::Edit;
+        (first.told)(self.call_for_selector(first.method, first.params, edit, None))
+    }
+
+    fn call_after(
+        &self,
+        first: Beside,
+        (method, params): (&str, Value),
+        (player, runtime_id): (Option<&str>, Option<&str>),
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let call = |method: &str, params: Value, timeout: Option<Duration>| {
+            let edit = BridgeTarget::Edit;
+            self.call_for_selector_runtime_with_timeout(
+                method, params, edit, player, runtime_id, timeout,
+            )
+        };
+        let steps = [(first.method, first.params), (method, params)];
+        let together = QUESTIONS.contains(&method) && fit_in_one(&steps, 0)?;
+        let [(first_method, mut asked), (method, params)] = steps;
+        let mut limit = bridge_response_timeout(first_method);
+        if together {
+            asked["next"] = json!({ "method": method, "params": params });
+            limit = limit.max(timeout.unwrap_or_else(|| bridge_response_timeout(method)));
+        }
+        let mut answer = call(first_method, asked, Some(limit));
+        let next = (answer.as_mut().ok()).and_then(|answer| answer.as_object_mut()?.remove("next"));
+        (first.told)(answer)?;
+        next.map_or_else(|| call(method, params, timeout), Ok)
+    }
+
     /// Tells the Edit window that works under `lease` to cancel it: the
     /// window that last took a call under the lease, or the selected one
     /// when none did.
@@ -4105,6 +4188,12 @@ impl BridgeServer {
         runtime_id: Option<&str>,
         response_timeout: Option<Duration>,
     ) -> Result<Value> {
+        if target == BridgeTarget::Edit
+            && let Some(first) = BESIDE.take()
+        {
+            let window = (player, runtime_id);
+            return self.call_after(first, (method, params), window, response_timeout);
+        }
         let response_timeout = response_timeout.unwrap_or_else(|| bridge_response_timeout(method));
         let lease = self.active_request_lease();
         let allowed_after_cancel = bridge_request_allowed_after_cancel(method, &params);

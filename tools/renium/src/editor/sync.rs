@@ -440,6 +440,54 @@ pub(super) mod transaction_recovery_tests {
         json!({"ok": true, "result": {"state": state}})
     }
 
+    /// Each request takes a frame of Studio, so one goes with the question
+    /// that follows. Nothing that changes Studio goes before its answer.
+    #[test]
+    fn a_waiting_step_goes_with_the_next_question() {
+        const FIRST: &str = "getStudioChangeState";
+        const QUESTION: &str = "getLiveSourceBatch";
+        const CHANGE: &str = "commitEditorTransaction";
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let rows = json!({"rows": []});
+        let first = |held: bool, next: Option<&Value>| {
+            let mut result = json!({ "held": held });
+            if let Some(next) = next {
+                result["next"] = next.clone();
+            }
+            (FIRST, answer(result))
+        };
+        let asked = (QUESTION, answer(rows.clone()));
+        let changed = (CHANGE, answer(rows.clone()));
+        for (method, answers, goes_on) in [
+            (QUESTION, vec![first(true, Some(&rows))], true),
+            // An older plugin does the first step alone.
+            (QUESTION, vec![first(true, None), asked.clone()], true),
+            (QUESTION, vec![first(false, Some(&rows))], false),
+            (CHANGE, vec![first(true, None), changed], true),
+            (CHANGE, vec![first(false, None)], false),
+        ] {
+            let count = answers.len();
+            let (bridge, peer) = scripted_bridge(answers);
+            let _step = BridgeServer::ask_beside(FIRST, json!({"start": true}), |answer| {
+                anyhow::ensure!(answer?["held"] == true, "refused");
+                Ok(())
+            });
+            let given = bridge.call(method, json!({"selectors": []}));
+            assert_eq!(
+                given.ok(),
+                goes_on.then(|| rows.clone()),
+                "{method}, {count}"
+            );
+            let sent = peer.join().unwrap();
+            let next = &sent[0]["next"];
+            assert_eq!(next["method"] == QUESTION, method == QUESTION, "{next}");
+        }
+        let (bridge, peer) = scripted_bridge(vec![asked]);
+        drop(BridgeServer::ask_beside(FIRST, json!({}), |_| Ok(())));
+        assert_eq!(bridge.call(QUESTION, json!({})).unwrap(), rows);
+        peer.join().unwrap();
+    }
+
     #[test]
     fn small_changes_after_each_other_go_to_studio_in_one_request() {
         let modes = [
@@ -2433,6 +2481,8 @@ impl<'a> EditorTransaction<'a> {
         let Some(mut parameters) = self.unsent.take() else {
             return Ok(None);
         };
+        // The begin goes from another thread.
+        self.bridge.send_waiting()?;
         let (bridge, mutation_started) = (self.bridge, self.mutation_started);
         let native_properties_available = parameters["nativePropertiesAvailable"] == true;
         let native_history_suppress = parameters["nativeHistorySuppress"] == true;

@@ -223,6 +223,10 @@ struct Tracker {
     /// What Studio held each time it changed, for one whose proofs tell the
     /// last of these; empty for the proofs above.
     studio: Vec<sim::Tree>,
+    /// The text of the one script a push asks for and changes.
+    script: Option<&'static str>,
+    /// The requests of such a push, each with those that went in it.
+    asked: Vec<String>,
 }
 
 impl Default for Tracker {
@@ -247,8 +251,40 @@ impl Default for Tracker {
             fail_requests: None,
             changed_at: None,
             studio: Vec::new(),
+            script: None,
+            asked: Vec::new(),
         }
     }
+}
+
+/// What Studio answers to one step of a push, and to the one that goes with it.
+fn step_reply(tracker: &mut Tracker, (method, params): (&str, &Value), runtime: &str) -> Value {
+    let mut reply = match method {
+        "recordSyncCompletion" => json!({}),
+        "getLiveSourceBatch" => json!({"rows": [
+            {"index": 0, "source": tracker.script, "className": "ModuleScript"}
+        ]}),
+        "beginEditorTransaction" => {
+            let mut release = params["first"]["params"]["releaseTracking"].clone();
+            let released = release.is_object().then(|| {
+                release["retainPushProof"] = json!({"test": true});
+                tracker_reply(tracker, &release, runtime)
+            });
+            let committed = json!({
+                "ok": true, "state": "committed", "verifiedPushProof": {"test": true}
+            });
+            json!({"state": "open", "first": {"answer": {
+                "ok": true, "sourceUpdated": 1, "sourcesHeld": 1,
+                "commitResult": committed, "releaseResult": released,
+            }}})
+        }
+        _ => tracker_reply(tracker, params, runtime),
+    };
+    if let Some(next) = params.get("next") {
+        let step = (next["method"].as_str().unwrap(), &next["params"]);
+        reply["next"] = step_reply(tracker, step, runtime);
+    }
+    reply
 }
 
 /// Studio's reply to `params`: a proof holds unless it expired or Studio
@@ -345,19 +381,22 @@ fn fixture_runtime(
                 continue;
             };
             let request: Value = serde_json::from_str(&text).unwrap();
-            let method = request["method"].as_str();
+            let method = request["method"].as_str().unwrap();
             let answered = [
                 "getStudioChangeState",
                 "getStudioState",
                 "recordSyncCompletion",
             ];
-            assert!(
-                method.is_some_and(|method| answered.contains(&method)),
-                "{request}"
-            );
             let params = &request["params"];
             let (fail_error, result) = {
                 let mut state = tracker.lock().unwrap();
+                assert!(
+                    state.script.is_some() || answered.contains(&method),
+                    "{request}"
+                );
+                let beside = params["next"]["method"].as_str();
+                let steps = std::iter::once(method).chain(beside).collect::<Vec<_>>();
+                state.asked.push(steps.join("+"));
                 if let Some(error) = state.fail_requests {
                     (Some(error), Value::Null)
                 } else {
@@ -381,12 +420,7 @@ fn fixture_runtime(
                     {
                         fs::write(path, bytes).unwrap();
                     }
-                    let result = if method == Some("recordSyncCompletion") {
-                        json!({})
-                    } else {
-                        tracker_reply(&state, params, runtime)
-                    };
-                    (None, result)
+                    (None, step_reply(&mut state, (method, params), runtime))
                 }
             };
             let reply = if let Some(error) = fail_error {
@@ -5238,6 +5272,70 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     let answer = leased.run(context, bridge, &|_| Ok(done.clone()))?;
     assert_eq!(answer, Some(done.clone()));
     assert!(leased.guard().is_none());
+    Ok(())
+}
+
+/// The lease that keeps the place known goes with the first question of a push.
+/// One that Studio refuses, since it changed something itself, ends the push
+/// before it changes anything, which then goes on without a lease.
+#[test]
+fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    const TOGETHER: &str = "getStudioChangeState+getLiveSourceBatch";
+    for (changed, asked) in [
+        (false, &[TOGETHER, "beginEditorTransaction"][..]),
+        (
+            true,
+            &[TOGETHER, "getLiveSourceBatch", "beginEditorTransaction"],
+        ),
+    ] {
+        let fixture = Fixture::new()?;
+        let (context, services) = (&fixture.context, sync_services());
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let script = root.join("src/ReplicatedStorage/Main.luau");
+        settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("main", "Main", "ModuleScript", Some(0)),
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))?;
+        fs::write(&script, "return 1\n")?;
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let project = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &project)?;
+        let mut args = fixture.push_args();
+        (args.yes, args.replace_studio) = (true, false);
+        let known = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project,
+            paths: scopes.to_vec(),
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        };
+        (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+            tracker.edits = unmoved.collect();
+            (tracker.script, tracker.committed) = (Some("return 1\n"), changed);
+        }
+        fs::write(&script, "return 2\n")?;
+        let mut push = args.clone();
+        push.changed_paths = vec![script];
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_targeted(context, bridge, push);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        assert_eq!(summary?["sourceUpdated"], 1);
+        assert_eq!(fixture.tracker.lock().unwrap().asked[..asked.len()], *asked);
+        let next = LeasedBaseline::take(context, bridge, &args)?;
+        let is_held = next.is_some_and(|next| next.guard().is_some());
+        assert_eq!(is_held, !changed);
+    }
     Ok(())
 }
 
