@@ -66,7 +66,7 @@ pub(super) fn probe_operation(
         NativeOperation::ViewportCapture => {
             let executable = process_executable_path(pid)?;
             anyhow::ensure!(
-                super::macos_patch::is_studio_engine(&executable),
+                crate::studio::is_studio(&executable),
                 "Target is not Roblox Studio"
             );
             let view = studio_view(pid, true)?;
@@ -80,6 +80,11 @@ pub(super) fn probe_operation(
         }
         NativeOperation::Recording => film::probe(pid),
         NativeOperation::Pace => pace::probe(pid),
+        NativeOperation::BackgroundLaunch | NativeOperation::SignIn
+            if crate::studio::headless::of(pid).is_some() =>
+        {
+            Err(Unjudged::Unsupported("This is about Studio's own window").into())
+        }
         NativeOperation::BackgroundLaunch => {
             launch_guard(pid, LaunchGuard::Check)?;
             Ok(json!({"contract":"process-local AppKit activation methods"}))
@@ -294,7 +299,10 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 /// Searches the program file for what the first commands need of it, while its
 /// Studio still starts.
 pub(crate) fn search_ahead(pid: u32) -> Result<()> {
-    let engine = process_executable_path(pid)?.with_file_name("RobloxStudio.bin");
+    let mut engine = process_executable_path(pid)?;
+    if engine.ends_with("RobloxStudio") {
+        engine.set_extension("bin");
+    }
     let build = lookup::Build::of(&engine)?;
     build.package_flag()?;
     build.undo_selection()?;
@@ -320,6 +328,16 @@ fn set_byte(pid: u32, build: &lookup::Build, address: u64, change: u32) -> Resul
     ask_helper(pid, SET_BYTE_REQUEST, change, numbers, uuid, &[]).map(drop)
 }
 
+/// The only folder that a Studio without a window may write into.
+fn folder_of(pid: u32) -> Option<PathBuf> {
+    crate::studio::headless::of(pid)?.native_folder()
+}
+
+fn connect_helper(pid: u32) -> std::io::Result<UnixStream> {
+    let folder = folder_of(pid).unwrap_or_else(|| "/tmp".into());
+    UnixStream::connect(folder.join(format!("renium-studio-{pid}.sock")))
+}
+
 fn ask_helper(
     pid: u32,
     command: u32,
@@ -328,8 +346,7 @@ fn ask_helper(
     uuid: &[u8; 16],
     payload: &[u8],
 ) -> Result<[u64; 2]> {
-    let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
-    let mut socket = UnixStream::connect(&socket_path).with_context(|| {
+    let mut socket = connect_helper(pid).with_context(|| {
         format!(
             "Studio process {pid} was not launched with Renium's native helper; restart Roblox Studio"
         )
@@ -404,7 +421,7 @@ pub(crate) fn studio_audio(
     if action != Action::Status {
         super::probes::run(pid, "", NativeOperation::AudioGate)?;
     }
-    let mut socket = UnixStream::connect(format!("/tmp/renium-studio-{pid}.sock"))
+    let mut socket = connect_helper(pid)
         .context("Audio control needs the current Renium helper; restart Studio")?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -462,7 +479,7 @@ pub(crate) fn protect_studio_launch(pid: u32) -> Result<()> {
 }
 
 fn launch_guard(pid: u32, action: LaunchGuard) -> Result<()> {
-    let mut socket = UnixStream::connect(format!("/tmp/renium-studio-{pid}.sock")).context(
+    let mut socket = connect_helper(pid).context(
         "Studio needs the current Renium native helper; update Renium and restart Studio",
     )?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -510,8 +527,7 @@ fn invoke_helper(
     let title_bytes = studio_title.as_bytes();
     let title_length =
         u32::try_from(title_bytes.len()).context("Roblox Studio title is too long")?;
-    let socket_path = PathBuf::from(format!("/tmp/renium-studio-{pid}.sock"));
-    let mut socket = UnixStream::connect(&socket_path).with_context(|| {
+    let mut socket = connect_helper(pid).with_context(|| {
         format!(
             "Studio process {pid} was not launched with Renium's native helper; restart Roblox Studio"
         )
@@ -565,6 +581,14 @@ pub(super) fn platform_trigger_studio_action(
     action: &str,
 ) -> Result<super::StudioActionOutcome> {
     properties::studio_action::NativeMacStudioAction::trigger_action(pid, action)
+}
+
+pub(super) fn platform_studio_plugins(
+    pid: u32,
+    _studio_title: &str,
+    request: &str,
+) -> Result<String> {
+    properties::studio_action::studio_plugins(pid, request)
 }
 
 /// Roblox Studio's build number (742 for 0.742.x) from the running bundle.
@@ -625,8 +649,17 @@ fn write_live_snapshot(
     let temporary = temporary_output_path(output, pid)?;
     let result = (|| -> Result<NativeSnapshot> {
         let invoke_started = Instant::now();
-        let (reported_size, serialize_ms) =
-            invoke_helper(pid, &build, serializer, &temporary, studio_title)?;
+        let written = match (folder_of(pid), temporary.file_name()) {
+            (Some(folder), Some(name)) => folder.join(name),
+            _ => temporary.clone(),
+        };
+        let invoked = invoke_helper(pid, &build, serializer, &written, studio_title);
+        if written != temporary {
+            let copied = invoked.is_ok().then(|| fs::copy(&written, &temporary));
+            let _ = fs::remove_file(&written);
+            copied.transpose()?;
+        }
+        let (reported_size, serialize_ms) = invoked?;
         let invoke_ms = invoke_started.elapsed().as_secs_f64() * 1000.0;
         let expected_roots = NativeSnapshotRoots {
             exact_service: None,
@@ -866,6 +899,14 @@ fn expected_patch_signature(state: &StudioPatchState) -> String {
         state.original_sha256,
         sha256_hex(LAUNCHER_BYTES)
     )
+}
+
+/// The helper for a Studio that starts now.
+pub(crate) fn current_helper() -> Result<PathBuf> {
+    if !HELPER_OF_UPDATE.load(Ordering::Relaxed) {
+        install_external_helper()?;
+    }
+    studio_external_helper()
 }
 
 /// Set once an update has installed the helper of the release it brings: the
@@ -1544,9 +1585,7 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
         return Ok(studio);
     }
     recover_studio_patch_install()?;
-    if !HELPER_OF_UPDATE.load(Ordering::Relaxed) {
-        install_external_helper()?;
-    }
+    current_helper()?;
     let state = read_patch_state()?;
     if state
         .as_ref()

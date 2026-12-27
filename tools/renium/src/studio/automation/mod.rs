@@ -50,9 +50,11 @@ mod movers;
 pub(crate) mod network;
 mod own_lines;
 mod play_names;
+pub(crate) mod play_news;
+pub(crate) mod plugins;
 pub(crate) mod property_access;
 mod pushed;
-mod recording;
+pub(crate) mod recording;
 #[cfg(target_os = "macos")]
 mod recording_apple;
 mod recording_audio;
@@ -75,7 +77,7 @@ mod wait_parts;
 mod watched_value;
 
 pub(crate) use console::{
-    attach_step_errors, console_entry_line, get_console_output_command, get_console_output_result,
+    console_entry_line, get_console_output_command, get_console_output_result,
 };
 pub(crate) use input::input_result;
 pub(crate) use movers::attach_script_notes;
@@ -656,6 +658,7 @@ fn send_luau(
     limit: f64,
 ) -> Result<(Value, Option<Lift>)> {
     play_names::add_play_names(&mut request, bridge, target, player);
+    request["by"] = json!(crate::daemon::request_caller().unwrap_or_default().agent);
     let mut lift = None;
     let timed = written.is_some_and(frames::times_frames);
     if timed {
@@ -765,6 +768,7 @@ fn user_luau_request(
         request["lifetimeSeconds"] = json!(runner.lifetime.max(1.0));
     } else if runner.keep_alive && target != BridgeTarget::Edit {
         request["keepAliveSeconds"] = json!(LUAU_KEEP_ALIVE_SECONDS);
+        request["goesOn"] = json!(frames::goes_on(code));
     }
     Ok(request)
 }
@@ -1502,6 +1506,8 @@ fn probe(args: &StartStopPlayArgs) -> Result<Value> {
 }
 
 pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()> {
+    // The answer reports the errors itself, once all its requests are through.
+    let _unheard = crate::daemon::hears(false);
     let starts = !args.stop && !args.leave && args.add_players.is_none() && !args.kill_orphans;
     let place = start_memory::place_root().filter(|_| starts);
     let last = place
@@ -1603,7 +1609,10 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         if args.join {
             monitor::record_join(&args.bridge).context("--join")?;
         }
-        let answer = daemon_control_request(operation, None, parameters, false);
+        let answer = match args.stop {
+            true => stop_play(parameters),
+            false => daemon_control_request(operation, None, parameters, false),
+        };
         if args.join
             && answer
                 .as_ref()
@@ -1618,7 +1627,7 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         // Live Sync settle makes the restarted one run the edited ones.
         // A stop with nothing running answers with the Edit window's status;
         // only a session that was stopped counts as restarted.
-        let answer = daemon_control_request(op::PLAY_STOP, None, stop_parameters.clone(), false)?;
+        let answer = stop_play(stop_parameters.clone())?;
         let stopped = answer["ok"] == true && answer["action"] == "stop";
         if args.plain {
             parameters["saves"] = json!(args.saves.unwrap_or(SavesMode::Real));
@@ -1764,6 +1773,7 @@ fn read_consoles(args: &StartStopPlayArgs, has_client: bool, result: &mut Value)
     let Some(limit) = args.console else {
         return;
     };
+    let _heard = crate::daemon::hears(true);
     result["console"] = play_console_entries("server", limit, args);
     if has_client {
         result["clientConsole"] = play_console_entries("client", limit, args);
@@ -1829,7 +1839,7 @@ fn rejoin(
     let mut stop = stop_parameters.clone();
     stop["restart"] = json!(true);
     stop["ownedLaunch"] = result["launchNonce"].clone();
-    let stopped = daemon_control_request(op::PLAY_STOP, None, stop, false)?;
+    let stopped = stop_play(stop)?;
     let start = json!({
         "restart": true,
         "blockHttp": args.block_http,
@@ -2154,28 +2164,25 @@ fn capture_play_shot(
     )
 }
 
-/// The console errors of a session, or of one that ran before the call only
-/// those no reply has had yet, with how many came earlier under `earlierErrors`.
+/// The console errors of a session that the caller has not heard of yet, with
+/// the most frequent of the others under `earlierErrors`.
 /// They also tell which scripts wait for a child that can never come, or in a
 /// start that failed for any that is missing.
 fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
+    let _heard = crate::daemon::hears(true);
     let mut errors = collect_play_console_errors(args, result);
-    let take = |side: &mut Value| {
-        let earlier = side.as_object_mut()?.remove("earlierErrors")?;
-        earlier.as_u64()
-    };
-    let sides = errors.as_object_mut().into_iter();
-    let earlier = sides
-        .flat_map(|sides| sides.values_mut())
-        .map(|side| match side {
-            Value::Array(clients) => clients.iter_mut().filter_map(take).sum(),
-            side => take(side).unwrap_or_default(),
-        })
-        .sum::<u64>();
-    if earlier > 0 {
-        result["earlierErrors"] = json!(earlier);
+    let earlier = errors
+        .as_object_mut()
+        .and_then(|errors| errors.remove("earlier"));
+    if let Some(earlier) = earlier {
+        result["earlierErrors"] = earlier;
     }
     (args.errors || console_errors_has_entries(&errors)).then_some(errors)
+}
+
+fn stop_play(parameters: Value) -> Result<Value> {
+    let _heard = crate::daemon::hears(true);
+    daemon_control_request(op::PLAY_STOP, None, parameters, false)
 }
 
 /// Puts how the session of `stop` closed into the `result` of what stopped it.
@@ -2206,7 +2213,7 @@ fn stop_play_with_errors(result: &mut Value, args: &StartStopPlayArgs, mut stop_
         }
         result["consoleErrors"] = errors;
     }
-    result["stopped"] = match daemon_control_request(op::PLAY_STOP, None, stop_parameters, false) {
+    result["stopped"] = match stop_play(stop_parameters) {
         Ok(stop) => {
             for field in ["deviceError", "saves"] {
                 if let Some(value) = stop.get(field).filter(|value| !value.is_null()) {
@@ -2251,8 +2258,7 @@ fn collect_play_console_errors(args: &StartStopPlayArgs, result: &Value) -> Valu
             "client": false,
             "server": false,
             "all": true,
-            "markStep": true,
-            "sinceStep": args.stop || result["alreadyRunning"] == true,
+            "untold": true,
             "level": ["error", waits],
             "bridgeWaitSeconds": args.bridge.wait_seconds,
             "bridgePorts": args.bridge.ports,
@@ -2375,7 +2381,6 @@ fn play_console_entries(side: &str, limit: u64, args: &StartStopPlayArgs) -> Val
         None,
         json!({
             "limit": limit,
-            "markStep": args.console == Some(limit),
             "sinceSeq": 0,
             "fromOldest": false,
             "clear": false,
@@ -4077,12 +4082,13 @@ fn keep_behind(bridge: &BridgeServer, edit_runtime_id: &str) -> Result<()> {
     let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
     #[cfg(windows)]
     crate::project::workflows::windows_launch::protect_process(edit)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     if crate::studio::headless::of(edit).is_none() {
+        #[cfg(target_os = "linux")]
         let _ = crate::studio::native::serializer::protect_process(edit);
+        #[cfg(target_os = "macos")]
+        crate::studio::native::serializer::protect_studio_launch(edit)?;
     }
-    #[cfg(target_os = "macos")]
-    crate::studio::native::serializer::protect_studio_launch(edit)?;
     Ok(())
 }
 
@@ -4483,7 +4489,9 @@ impl PlayLaunchPlan {
             Self::Multi(_) => multiplayer_start_deadline(started, last_progress),
             // A large place can spend most of startup loading before either
             // bridge connects. start_was_ignored handles a missing engine.
-            Self::Play | Self::Run => started + Duration::from_secs(40),
+            Self::Play | Self::Run if last_progress == started => started + Duration::from_secs(60),
+            Self::Play | Self::Run => (last_progress + (last_progress - started) * 2)
+                .max(started + Duration::from_secs(40)),
         }
     }
 
@@ -4953,7 +4961,16 @@ impl LaunchWatch {
                 test_processes::end_with_its_edit(test.pid);
             }
         }
-        lost_window(&self.windows, &table, edit)
+        lost_window(&self.windows, &table, edit)?;
+        // All windows of a test use one sign-in, so any of them tells. The Edit
+        // window works on with the one it began with.
+        let window = self.windows.keys().next();
+        if window.is_some_and(|pid| crate::studio::diagnosis::studio_process_signed_out(*pid)) {
+            bail!(
+                "Studio is signed out: the windows of the test showed the Roblox sign-in instead of the place. Save and reopen Studio with `rbx ro`, sign in there, then run the command again."
+            );
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -5485,8 +5502,12 @@ fn play_virtual_input(
     #[cfg(target_os = "macos")]
     let _shield = {
         let pid = bridge.studio_pid_for_selector(BridgeTarget::Client, player)?;
-        let window = input_inject::window_for_pid(pid, client_viewport_size(bridge, player))?;
-        input_inject::input_shield(&window)?
+        input_inject::has_studio_window(pid)
+            .then(|| {
+                let viewport = client_viewport_size(bridge, player);
+                input_inject::input_shield(&input_inject::window_for_pid(pid, viewport)?)
+            })
+            .transpose()?
     };
     let mut batches = VecDeque::from(
         if actions
@@ -8380,6 +8401,26 @@ fn play_stop_runtimes<'a>(clients: &'a [Value], edit: Option<&Value>) -> Vec<&'a
         .collect()
 }
 
+/// Has Studio itself end a test, as a person's Stop does. The server of one that
+/// still comes up has no plugin to ask, nor has one that stands at a breakpoint
+/// in its first lines or where Studio ended the plugin.
+fn stop_in_studio(bridge: &BridgeServer, edit_runtime_id: &str, own_processes: bool) -> Result<()> {
+    use crate::studio::native::serializer;
+
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    if let Some(session) = crate::studio::headless::of(pid) {
+        return session.stop_test();
+    }
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, edit_runtime_id)?;
+    let title = serializer::target_name(pid, &info.place_name)?;
+    let action = if own_processes {
+        "cleanupServersAndPlayersAction"
+    } else {
+        "simulationResetAction"
+    };
+    serializer::trigger_studio_action(pid, &title, action).map(drop)
+}
+
 /// Returns whether the server was among them, which ends the test for all.
 fn request_play_runtimes_to_stop(
     bridge: &BridgeServer,
@@ -8517,7 +8558,14 @@ pub(crate) fn stop_play_session(
                     edit_runtime_id,
                     &state.running,
                     &request,
-                );
+                ) && stop_in_studio(bridge, edit_runtime_id, own_processes)
+                    .inspect_err(|error| {
+                        log_global(
+                            5,
+                            format_args!("[renium] Studio's own Stop did not run: {error:#}"),
+                        );
+                    })
+                    .is_err();
             }
             if ask_edit
                 && let Ok(answer) = bridge.call_for_runtime_with_timeout(
@@ -8564,7 +8612,9 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let launch = launch_nonce.unwrap_or_default();
+    play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
         result["waitedFor"] = json!(format!(
             "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",
@@ -8715,13 +8765,16 @@ mod play_state_tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn a_running_place_can_take_thirty_seconds_to_load_its_first_bridge() {
+    fn a_start_on_a_busy_computer_waits_as_long_as_its_server_needed() {
         let start = Instant::now();
         let load = Duration::from_secs(30);
         let plan = PlayLaunchPlan::Play;
         assert!(plan.start_was_ignored(load, false));
         assert!(!plan.start_was_ignored(load, true));
-        assert!(plan.start_deadline(start, start) > start + load);
+        for (server, gives_up) in [(0, 60), (5, 40), (39, 117)] {
+            let after = |seconds| start + Duration::from_secs(seconds);
+            assert_eq!(plan.start_deadline(start, after(server)), after(gives_up));
+        }
     }
 
     #[test]
@@ -9204,6 +9257,46 @@ mod play_state_tests {
         assert_eq!(result["action"], "stop");
         assert!(studio_play_clients(&bridge, "edit").is_empty());
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_test_without_a_plugin_to_ask_is_ended_by_studio_itself() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let file = std::env::temp_dir().join(format!("renium-stop-{}", std::process::id()));
+        let ready = json!({ "port": port, "token": "secret", "pid": 1 });
+        fs::write(&file, ready.to_string()).unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .env(crate::studio::headless::SESSION_VARIABLE, &file)
+            .spawn()
+            .unwrap();
+        let runs = Arc::new(AtomicBool::new(true));
+        let bridge = fixture();
+        let running = Arc::clone(&runs);
+        data_model(
+            &bridge,
+            edit_info("edit", 20),
+            move |_| json!({ "ok": true, "running": running.load(Ordering::Relaxed), "mode": "play" }),
+        );
+        runs_in(&bridge, 0, "edit", studio.id());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
+                if request.contains(r#""method":"stop""#) {
+                    runs.store(false, Ordering::Relaxed);
+                }
+                writeln!(stream, r#"{{"result":{{"play":"Stopped"}}}}"#).unwrap();
+            }
+        });
+        let result = stop_play_session(&bridge, "edit", None, &thread::sleep);
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(result.unwrap()["action"], "stop");
     }
 
     #[test]

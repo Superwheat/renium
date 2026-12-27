@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 mod control_reader;
 pub(crate) mod memory;
+pub(crate) mod renewal;
 pub(crate) mod transport;
 
 use crate::app::timing::current_millis;
@@ -143,7 +144,10 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         }
         return run_stdio_proxy(args.bridge.ports, args.bridge.wait_seconds);
     }
-    let lifecycle_lock = update::acquire_lifecycle_lock()?;
+    let lifecycle_lock = match args.after {
+        Some(before) => renewal::take_over_from(before)?,
+        None => update::acquire_lifecycle_lock()?,
+    };
     if shared_daemon_available() {
         drop(lifecycle_lock);
         return Ok(());
@@ -178,7 +182,8 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         Arc::clone(&automation_state),
         args.bridge.wait_seconds,
     )?;
-    write_daemon_discovery_file(&name, &bridge_host, args.control_port, &ports)?;
+    let record = |pid| write_daemon_record(pid, &name, &bridge_host, args.control_port, &ports);
+    record(std::process::id())?;
     drop(lifecycle_lock);
 
     println!(
@@ -194,6 +199,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let mut studio_control_check = Instant::now();
     let mut update_check = Instant::now();
     let mut update_install = Instant::now();
+    let mut renewal = renewal::Renewal::new();
     while bridge.alive.load(Ordering::Relaxed) {
         if is_default_daemon() && studio_control_check.elapsed() >= Duration::from_secs(2) {
             let _ = crate::studio::audio::global::resume();
@@ -220,6 +226,9 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
             update_install = Instant::now();
         }
         memory::release_when_idle();
+        if renewal.done(&bridge, &automation_state, &record) {
+            renewal::end();
+        }
         thread::sleep(Duration::from_millis(250));
     }
     bridge.alive.store(false, Ordering::Relaxed);
@@ -227,17 +236,17 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     Ok(())
 }
 
-/// Freed memory goes back to the system at once. A command frees gigabytes
-/// that the steps after it do not take again from the same thread, so holding
-/// them even for seconds stacked each command's memory on the one before it:
-/// on a place of 200,000 instances that was 6 to 8 GB against 3 to 5 GB, at no
-/// difference in time that could be measured. `memory::release_when_idle`
+/// Freed memory goes back to the system after a tenth of a second. The next
+/// step of a command takes up what the one before it freed, where pages taken
+/// anew cost a seventh of the time of an edit in a place of 200,000 instances.
+/// Held for seconds, each command's memory would stack on that of the one
+/// before it. `memory::release_when_idle`
 /// hands back what the thread caches still hold after a run of commands.
 /// `RENIUM_PURGE_DELAY_MS` sets another delay for measuring.
 pub(crate) fn release_freed_memory_when_idle() {
     const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-    const PURGE_DELAY_MS: std::ffi::c_long = 0;
+    const PURGE_DELAY_MS: std::ffi::c_long = 100;
     unsafe {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
         libmimalloc_sys::mi_option_set(
@@ -396,9 +405,39 @@ pub(crate) struct Caller {
     pub(crate) agent: String,
     pub(crate) process: u32,
     pub(crate) command: String,
+    /// Whether it passes on what is told beside the answer.
+    #[serde(default)]
+    pub(crate) hears: bool,
 }
 
 static COMMAND_LINE: Mutex<String> = Mutex::new(String::new());
+
+/// What the command tells after its answer.
+static LAST_WORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static HEARS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the requests of this thread are told what is new in a Play, for as
+/// long as the returned guard lives.
+pub(crate) fn hears(hears: bool) -> impl Drop {
+    let before = HEARS.replace(hears);
+    crate::system::files::OnDrop::new(move || HEARS.set(before))
+}
+
+pub(crate) fn say_last(text: &str) {
+    LAST_WORDS.lock_recover().push(text.to_string());
+}
+
+/// Tells what `say_last` kept, once the command has printed its answer.
+pub(crate) fn tell_last() {
+    let words = std::mem::take(&mut *LAST_WORDS.lock_recover());
+    if !words.is_empty() {
+        let _ = io::stdout().flush();
+        eprintln!("{}", words.join("\n"));
+    }
+}
 
 /// Keeps the command line this process runs, to name it to other callers.
 pub(crate) fn runs_command(arguments: &[std::ffi::OsString]) {
@@ -420,6 +459,7 @@ fn this_caller() -> Caller {
             .unwrap_or_default(),
         process: std::process::id(),
         command: COMMAND_LINE.lock_recover().clone(),
+        hears: HEARS.get() && !crate::system::is_stderr_discarded(),
     }
 }
 
@@ -523,11 +563,20 @@ pub(crate) fn respond_before_settle(result: Value) {
 /// serving, when that caller asked for notices (`p.notices`); a request
 /// served without one, or outside the daemon, gets nothing.
 pub(crate) fn emit_request_notice(text: &str) {
+    send_notice(|id| automation::Response::notice(id, text));
+}
+
+/// Sends a notice that the caller tells after the answer.
+pub(crate) fn emit_last_notice(text: &str) {
+    send_notice(|id| automation::Response::last_notice(id, text));
+}
+
+fn send_notice(notice: impl FnOnce(u64) -> automation::Response) {
     let sink = REQUEST_NOTICE_SINK.with(|sink| sink.borrow().clone());
     let Some(NoticeSink { mut stream, id, .. }) = sink else {
         return;
     };
-    let Ok(line) = serde_json::to_string(&automation::Response::notice(id, text)) else {
+    let Ok(line) = serde_json::to_string(&notice(id)) else {
         return;
     };
     let _ = writeln!(stream, "{line}").and_then(|()| stream.flush());
@@ -707,14 +756,15 @@ fn handle_daemon_control_connection(
     Ok(())
 }
 
-fn write_daemon_discovery_file(
+fn write_daemon_record(
+    pid: u32,
     name: &str,
     host: &str,
     control_port: u16,
     bridge_ports: &[u16],
 ) -> Result<()> {
     let bind_host = normalize_loopback_host(host)?;
-    let process_start_identity = update::process_start_identity(std::process::id())
+    let process_start_identity = update::process_start_identity(pid)
         .context("Could not read the daemon process start identity")?;
     let payload = json!({
         "schemaVersion": 2,
@@ -722,8 +772,9 @@ fn write_daemon_discovery_file(
         "host": bind_host,
         "controlPort": control_port,
         "bridgePorts": bridge_ports,
-        "pid": std::process::id(),
+        "pid": pid,
         "processStartIdentity": process_start_identity,
+        "starting": pid != std::process::id(),
         "updatedUnixMs": current_millis(),
     });
     let mut text = serde_json::to_vec_pretty(&payload)?;
@@ -734,7 +785,8 @@ fn write_daemon_discovery_file(
     }
     let mut errors = Vec::new();
     for path in paths {
-        if let Err(error) = update::install_bytes(&path, &text) {
+        // Commands read it at any moment: without one they start a daemon.
+        if let Err(error) = crate::system::files::atomic_write_file(&path, &text) {
             errors.push(format!("{}: {error:#}", path.display()));
         }
     }
@@ -828,10 +880,20 @@ pub(super) fn daemon_control_endpoints() -> Vec<std::net::SocketAddr> {
     out
 }
 
-/// The endpoints of recorded daemons whose processes still exist.
+/// The endpoints of recorded daemons whose processes still exist, once one
+/// that takes the place of another serves.
 fn recorded_daemon_endpoints() -> impl Iterator<Item = std::net::SocketAddr> {
     daemon_discovery_paths().into_iter().filter_map(|path| {
-        daemon_discovery_endpoint(&serde_json::from_slice(&fs::read(path).ok()?).ok()?)
+        let looked = Instant::now();
+        loop {
+            let record: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let endpoint = daemon_discovery_endpoint(&record)?;
+            let starts = record["starting"] == true && record["pid"] != std::process::id();
+            if !starts || looked.elapsed() > renewal::TAKES_TO_END {
+                return Some(endpoint);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     })
 }
 
@@ -914,7 +976,7 @@ pub(crate) fn is_recorded_process(pid: u32, start_identity: &str) -> bool {
     is_process_alive(pid) && update::process_start_identity(pid).as_deref() == Some(start_identity)
 }
 
-pub(super) fn is_process_alive(pid: u32) -> bool {
+pub(crate) fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -1172,7 +1234,7 @@ pub(crate) fn detach(command: &mut Command) {
 }
 
 #[cfg(unix)]
-fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u32> {
     let mut command = Command::new(executable);
     command
         .args(arguments)
@@ -1182,17 +1244,16 @@ fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     detach(&mut command);
-    command.spawn().map(|_| ())
+    command.spawn().map(|daemon| daemon.id())
 }
 
 #[cfg(windows)]
-fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<()> {
+fn spawn_shared_daemon(executable: &Path, arguments: &[&OsStr]) -> io::Result<u32> {
     crate::project::workflows::windows_launch::spawn_detached_on_visible_desktop(
         executable,
         arguments,
         &["RENIUM_RESOURCE_LEASE", "RENIUM_PLACE"],
     )
-    .map(drop)
 }
 
 pub(crate) fn ensure_shared_daemon(ports: &str, wait_seconds: f64) -> Result<()> {
@@ -1419,20 +1480,12 @@ fn ensure_shared_daemon_on(ports: &str, wait_seconds: f64, control_port: u16) ->
     ]
     .map(OsStr::new);
     spawn_shared_daemon(&executable, &arguments).context("Could not start the Renium daemon")?;
-    // Another daemon that won the block answers on it too, and the record of
-    // one that was killed names it still: only what commands will ask counts.
-    let ready = || {
-        daemon_control_endpoints().into_iter().any(|address| {
-            address.port() == control_port
-                && crate::automation::client::daemon_endpoint_available(
-                    address,
-                    Duration::from_millis(500),
-                )
-        })
-    };
     let mut deadline = Instant::now() + SHARED_DAEMON_START_TIMEOUT;
     let mut failure = format!("no answer within 15 s on control port {control_port}");
-    while !ready() {
+    // Another daemon may have the block or serve this name by now, and the
+    // record of one that was killed names its port still: what commands will
+    // ask counts.
+    while !shared_daemon_available() {
         if Instant::now() >= deadline {
             bail!("The Renium daemon did not start: {failure}");
         }

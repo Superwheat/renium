@@ -402,7 +402,7 @@ fn a_small_test_window_grows_to_a_desktop_view_on_its_monitor() {
 /// Whether Studio's own window shows the place. An engine of Renium Studio has
 /// neither its toolbars nor its dialogs.
 #[cfg(any(windows, target_os = "macos"))]
-fn has_studio_window(pid: u32) -> bool {
+pub(crate) fn has_studio_window(pid: u32) -> bool {
     crate::studio::headless::of(pid).is_none()
 }
 
@@ -1060,11 +1060,7 @@ mod platform {
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         process_executable_path(pid)
             .ok()
-            .is_some_and(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(crate::studio::is_studio_program)
-            })
+            .is_some_and(|path| crate::studio::is_studio(&path))
             .then_some(pid)
     }
 

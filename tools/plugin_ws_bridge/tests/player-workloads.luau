@@ -95,7 +95,7 @@ end
 
 local function client()
 	clock, ping = 0, 0.004
-	workspace = new("Workspace")
+	workspace = new("Workspace", nil, nil, { FallenPartsDestroyHeight = -500 })
 	function workspace:Raycast()
 		return if floor then { Instance = floor } else nil
 	end
@@ -133,9 +133,14 @@ local function client()
 	local watcher = module.create(function() return shown.cover end, function() return 5000 + clock * 1000 end)
 	local function spawn(height)
 		local character = new("Model", nil, "Player1", { position = Vector3.new(0, 3, 0) })
-		local root = new("Part", character, "HumanoidRootPart", { Position = Vector3.new(0, 3, 0), Anchored = false })
+		local root = new("Part", character, "HumanoidRootPart", {
+			Position = Vector3.new(0, 3, 0),
+			Anchored = false,
+			AssemblyLinearVelocity = Vector3.zero,
+		})
 		new("Humanoid", character, "Humanoid", {
 			Died = signal(),
+			HealthChanged = signal(),
 			Health = 100,
 			MaxHealth = 100,
 			RootPart = root,
@@ -264,6 +269,37 @@ do
 	assert(waiting == "has no character", "a character that Studio is about to spawn is waited for")
 	after = game.ready(10)
 	assert(after > 5 and after < 5.1, `a game that takes the character away is not waited for, took {after}`)
+end
+
+do
+	local game = client()
+	local told, look = {}, nil
+	game.watcher.tellTo({
+		add = function(_, entry) table.insert(told, entry.message) end,
+		beforeAnswers = function(act) look = act end,
+	})
+	local character, humanoid = game.spawn(5)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	for _, health in { 100, 60, 80, 0 } do
+		humanoid.HealthChanged.fire(health)
+	end
+	look()
+	root.AssemblyLinearVelocity = Vector3.new(0, -60, 0)
+	look()
+	floor = nil
+	look()
+	look()
+	root.Position = Vector3.new(0, -498, 0)
+	humanoid.Died.fire()
+	game.spawn(0)
+	look()
+	root = game.player.Character:FindFirstChild("HumanoidRootPart")
+	root.Position = Vector3.new(1, 2.504, 3)
+	game.player.Character:FindFirstChild("Humanoid").Died.fire()
+	assert(table.concat(told, "|") == "Player1 was hurt: health 60/100"
+		.. "|Player1 falls at 0,3,0, and nothing is below"
+		.. "|Player1 fell out of the map and died"
+		.. "|Player1 died at 1,2.5,3", table.concat(told, "|"))
 end
 
 do

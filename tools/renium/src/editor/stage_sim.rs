@@ -371,6 +371,11 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
         }
         let (changes, _) = project.push(&[])?;
         project.finish(changes)?;
+        let loaded = load_project(Some(&project_file), None).map_err(text)?;
+        let adopted = stage_project(&loaded).map_err(text)?.adopted();
+        if !adopted.is_empty() {
+            return Err(format!("the stores hold all, yet {adopted:?} count as new"));
+        }
         project.wrong_store()?.map_or(Ok(()), Err)
     })();
     forget_projection(&project_file);

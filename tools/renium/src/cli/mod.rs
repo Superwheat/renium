@@ -1105,6 +1105,12 @@ pub(super) enum Commands {
     )]
     Input(InputArgs),
     #[command(
+        name = "sp",
+        alias = "studio-plugins",
+        about = "List and use what Studio's plugins show: press their buttons and menu items, type and click in their panels, answer their questions and file dialogs"
+    )]
+    StudioPlugins(crate::studio::automation::plugins::StudioPluginsArgs),
+    #[command(
         name = "rs",
         alias = "record-start",
         about = "Start recording a window; without a path the video stays out of the project"
@@ -1431,6 +1437,8 @@ pub(super) struct BridgeDaemonArgs {
     pub(super) control_port: u16,
     #[arg(long, hide = true)]
     pub(super) report_port: Option<u16>,
+    #[arg(long, hide = true, value_name = "PID")]
+    pub(super) after: Option<u32>,
     #[arg(
         long,
         help = "Proxy editor requests to the shared daemon over JSON stdin"
@@ -1686,10 +1694,9 @@ pub(crate) struct InspectArgs {
 
 #[derive(Parser)]
 pub(super) struct PluginConsoleOutputArgs {
+    /// Without the errors the caller has heard of, which it names in short.
     #[arg(skip)]
-    pub(super) mark_step: bool,
-    #[arg(skip)]
-    pub(super) since_step: bool,
+    pub(super) untold: bool,
     #[command(flatten)]
     pub(super) bridge: BridgeConnectionArgs,
     #[arg(help = "Maximum entries", short = 'n', long, default_value_t = 50)]

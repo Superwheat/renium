@@ -2910,6 +2910,38 @@ impl StoreState {
             .collect()
     }
 
+    /// Takes out of a batch's mutations each move to a place where a file stands
+    /// that does not go itself: that is the instance's already, and the one it
+    /// left another script's.
+    fn leave_files_in_place(
+        &self,
+        before: &SourcePathsBefore,
+        after: &[Option<PathBuf>],
+        writes: &mut BTreeMap<PathBuf, Vec<u8>>,
+        removals: &mut Vec<PathBuf>,
+    ) {
+        let spelled = |path: &Path| path_key(path).to_lowercase();
+        let moves = (self.document.instances.iter().zip(after)).filter_map(|(instance, now)| {
+            let (was, now) = (before.files.get(&instance.settings_id)?, now.as_ref()?);
+            let goes = writes.contains_key(now) && spelled(was) != spelled(now);
+            goes.then(|| (spelled(now), (was, now)))
+        });
+        let mut moves = moves.collect::<HashMap<_, _>>();
+        let left = moves.values().map(|(was, _)| spelled(was));
+        let left = left.collect::<HashSet<_>>();
+        let stands = moves
+            .iter()
+            .filter(|(at, (_, now))| !left.contains(*at) && now.is_file());
+        let mut stands = stands.map(|(at, _)| at.clone()).collect::<Vec<_>>();
+        while let Some(at) = stands.pop() {
+            if let Some((was, now)) = moves.remove(&at) {
+                writes.remove(now);
+                removals.retain(|path| path != was);
+                stands.push(spelled(was));
+            }
+        }
+    }
+
     /// The writes and removals that bring the store's script files to the
     /// batch's result. Script files of removed instances go, created scripts
     /// adopt a file already at their path unless the batch moves or removes
@@ -2953,6 +2985,7 @@ impl StoreState {
             if let Some(back) = there.pop() {
                 return Err(FileIsBack(back).into());
             }
+            self.leave_files_in_place(&sources, &after, &mut writes, &mut removals);
         }
         removals.extend(removed);
         let mut came = BTreeMap::<usize, Vec<(&str, &Path)>>::new();

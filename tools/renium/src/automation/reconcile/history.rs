@@ -17,7 +17,7 @@ use crate::settings::bytecode::blocks::{
 };
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::export::is_store_path;
-use crate::system::files::{case_folded_path_key, read_file_if_present, sha256_hex};
+use crate::system::files::{case_folded_path_key, create_new_directory, read_file_if_present};
 use crate::system::project_access;
 
 #[path = "older_history.rs"]
@@ -318,7 +318,7 @@ pub(crate) fn ensure_published_state(
             (None, None) => true,
             (Some(PublishEntryState::Directory), Some(SnapshotEntry::Directory)) => true,
             (Some(PublishEntryState::File { sha256, .. }), Some(SnapshotEntry::File(bytes))) => {
-                *sha256 == sha256_hex(bytes)
+                sha256 == bytes.sha256()
             }
             (Some(PublishEntryState::Symlink(_)), Some(SnapshotEntry::Symlink { .. })) => true,
             _ => false,
@@ -400,8 +400,13 @@ impl SyncHistory {
         } else {
             crate::project::version_control::ensure_renium_local_state_ignored(root)?;
         }
+        let now = current_millis();
+        let directory = create_new_directory(&folder, |number| match number {
+            0 => now.to_string(),
+            _ => format!("{now}-{number}"),
+        })?;
         Ok(Self {
-            directory: create_unique_directory(&folder, &format!("{}-", current_millis()))?,
+            directory,
             record: SyncHistoryRecord {
                 version: VERSION,
                 committed_at: None,
@@ -719,7 +724,7 @@ pub(crate) fn drop_oldest_entries(folder: &Path, kept: usize, large: bool) {
     let mut entries = entries
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let millis = name.split_once('-')?.0.parse::<u64>().ok()?;
+            let millis = name.split('-').next()?.parse::<u64>().ok()?;
             Some((millis, name))
         })
         .collect::<Vec<_>>();
@@ -1327,6 +1332,53 @@ pub(crate) fn history_list(root: &Path, source: &Path, limit: usize) -> Result<V
     Ok(output)
 }
 
+/// The answer of `history_list` as lines: each entry after its day.
+pub(crate) fn history_lines(list: &Value) -> String {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let words = |value: &Value| {
+        let words = value.as_array().into_iter().flatten().map(text);
+        words.collect::<Vec<_>>()
+    };
+    let (mut lines, mut today) = (Vec::new(), String::new());
+    let entries = list["entries"].as_array().into_iter().flatten();
+    for entry in entries.clone() {
+        let time = text(&entry["time"]);
+        let (day, time) = time.split_once('T').unwrap_or_default();
+        if day != today {
+            today = day.to_string();
+            lines.push(format!("{day} UTC"));
+        }
+        let mut files = words(&entry["files"]);
+        if let Some(count) = entry["fileCount"].as_u64() {
+            files.push(format!("{} more", count - files.len() as u64));
+        }
+        let mut line = vec![
+            text(&entry["id"]),
+            time.trim_end_matches('Z').to_string(),
+            text(&entry["command"]),
+            files.join(", "),
+        ];
+        line.retain(|part| !part.is_empty());
+        let mut line = line.join(" ");
+        if entry["undone"] == json!(true) {
+            line += " (undone)";
+        }
+        let undid = words(&entry["undid"]);
+        if !undid.is_empty() {
+            line += &format!(" (undid {})", undid.join(", "));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("the history holds nothing yet".into());
+    }
+    if let Some(next) = list["next"].as_str() {
+        let older = list["total"].as_u64().unwrap_or(0) - entries.count() as u64;
+        lines.push(format!("{older} older: {next}"));
+    }
+    lines.join("\n")
+}
+
 /// Checks the undo of every entry from the newest through `id` and, with
 /// `apply`, carries it out as one change.
 pub(crate) fn undo_through(
@@ -1650,7 +1702,7 @@ impl<'a> Undo<'a> {
         let set = |snapshot: &mut ProjectSnapshot, path: &Path, bytes: Option<Vec<u8>>| {
             match bytes {
                 Some(bytes) => {
-                    let entry = SnapshotEntry::File(bytes);
+                    let entry = SnapshotEntry::file(bytes);
                     snapshot.entries.insert(path.to_path_buf(), entry)
                 }
                 None => snapshot.entries.remove(path),
@@ -1738,7 +1790,7 @@ impl<'a> Undo<'a> {
                     {
                         continue;
                     }
-                    back.insert(path.clone(), Some(bytes.clone()));
+                    back.insert(path.clone(), Some(bytes.to_vec()));
                 }
                 None if bytes_now(path).is_some() => {
                     back.insert(path.clone(), None);
@@ -1914,9 +1966,42 @@ mod tests {
         ProjectSnapshot {
             entries: files
                 .iter()
-                .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::File(bytes.to_vec())))
+                .map(|(path, bytes)| (PathBuf::from(path), SnapshotEntry::file(bytes.to_vec())))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_list_of_the_history_names_each_day_once() {
+        let entry = |id: &str, time: &str, files: Value| json!({"id": id, "time": time, "command": "ps", "files": files});
+        let mut many = entry(
+            "1766770000000",
+            "2026-12-26T18:00:01Z",
+            json!(["src/A.luau"]),
+        );
+        many["fileCount"] = json!(12);
+        many["undid"] = json!(["1766600000000"]);
+        let mut old = entry("1766600000000-2", "2026-12-24T18:13:20Z", json!([]));
+        old["undone"] = json!(true);
+        let same = entry("1766760000000", "2026-12-26T15:00:00Z", json!(["a", "b"]));
+        let list = json!({
+            "entries": [many, same, old],
+            "total": 40,
+            "next": "rbx rev --list --limit 40",
+        });
+        let lines = [
+            "2026-12-26 UTC",
+            "1766770000000 18:00:01 ps src/A.luau, 11 more (undid 1766600000000)",
+            "1766760000000 15:00:00 ps a, b",
+            "2026-12-24 UTC",
+            "1766600000000-2 18:13:20 ps (undone)",
+            "37 older: rbx rev --list --limit 40",
+        ];
+        assert_eq!(history_lines(&list), lines.join("\n"));
+        assert_eq!(
+            history_lines(&json!({"entries": []})),
+            "the history holds nothing yet"
+        );
     }
 
     #[test]
@@ -2432,7 +2517,7 @@ mod tests {
             .map(|(name, value)| (named(name), value));
         let command = |undid: &str, [before, after]: [f64; 2]| -> Result<String> {
             let [before, after] = [before, after].map(|value| {
-                let entries = [(store.clone(), SnapshotEntry::File(bytes(value)?))].into();
+                let entries = [(store.clone(), SnapshotEntry::file(bytes(value)?))].into();
                 Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
             });
             let paths = HashSet::from([store.clone()]);
@@ -2459,7 +2544,7 @@ mod tests {
                 path: root.join("last-sync.json"),
                 ..Default::default()
             };
-            let digest = last.keep(&store, &held(value, "synced")?, None)?;
+            let digest = last.keep(&store, &held(value, "synced")?)?;
             last.hashes = Arc::new([(store.clone(), digest)].into());
             Ok::<_, anyhow::Error>(last)
         };
@@ -2473,7 +2558,9 @@ mod tests {
             values: own.clone().into(),
             ..Default::default()
         };
-        let kept = own_values(&last_sync(0.0)?, &store, &bytes(0.25)?, (&edited, &found))?;
+        let last = last_sync(0.0)?.kept(&store);
+        let kept = StoreBefore::beside(last, bytes(0.25)?, true);
+        let kept = own_values(&kept, (&edited, &found))?;
         let own = OwnOfStore {
             values: own.into(),
             synced: [(named("Transparency"), Some(json!(0.0)))].into(),
@@ -2494,7 +2581,7 @@ mod tests {
             fs::write(root.join(&store), bytes(to)?)?;
             let held = edit.merged_from(&root)?.context("a merging edit")?;
             assert_eq!(part(held[&store].as_ref().unwrap())?, was, "{from}");
-            let entries = [(store.clone(), SnapshotEntry::File(bytes(to)?))].into();
+            let entries = [(store.clone(), SnapshotEntry::file(bytes(to)?))].into();
             let project = ProjectSnapshot { entries };
             let last = last_sync(if both == to { 0.0 } else { from })?;
             let settled = edit.settled_beside_work(&root, &last, &project)?;

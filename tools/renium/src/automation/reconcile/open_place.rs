@@ -220,7 +220,7 @@ impl PlaceState {
                 read.insert(path.clone(), crate::system::files::sha256_hex(bytes));
                 continue;
             }
-            let Some(known) = held.kept(path).map(SnapshotEntry::File) else {
+            let Some(known) = held.kept(path).map(SnapshotEntry::file) else {
                 continue;
             };
             let known = settings_document(Some(&known))?;
@@ -260,7 +260,7 @@ impl PlaceState {
                 let digest = crate::system::files::sha256_hex(file(&script)?);
                 Some((script, digest))
             }));
-            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?, None)?;
+            let digest = held.keep(&path, &encode_settings_bytecode(&opened)?)?;
             read.insert(path, digest);
         }
         Ok((read, renamed))
@@ -274,7 +274,7 @@ impl PlaceState {
                 && let (Some(store), Some(now)) = (held.kept(path), last.kept(path))
                 && let Some(store) = with_ids_since(&store, &now)?
             {
-                named.push((path.clone(), held.keep(path, &store, None)?));
+                named.push((path.clone(), held.keep(path, &store)?));
             }
         }
         if !named.is_empty() {
@@ -380,7 +380,7 @@ fn as_opened(
     (place, now): (&[u8], &HashSet<String>),
     assumed: Assumed,
 ) -> Result<Option<SettingsBytecode>> {
-    let mut opened = settings_document(Some(&SnapshotEntry::File(place.to_vec())))?;
+    let mut opened = settings_document(Some(&SnapshotEntry::file(place.to_vec())))?;
     let ids = known.instances.iter().map(|row| row.settings_id.as_str());
     let ids = ids.collect::<HashSet<_>>();
     let mut free = (0_usize..)
@@ -535,7 +535,7 @@ fn name_targets(
         let kept = match opened.get(path) {
             Some((_, store)) => Cow::Borrowed(store),
             None => {
-                let kept = held.kept(path).map(SnapshotEntry::File);
+                let kept = held.kept(path).map(SnapshotEntry::file);
                 Cow::Owned(settings_document(kept.as_ref())?)
             }
         };
@@ -583,7 +583,7 @@ pub(super) fn studio_store(
     studio: Vec<u8>,
     all: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let studio = SnapshotEntry::File(studio);
+    let studio = SnapshotEntry::file(studio);
     let unlike = super::unlike_rows::unlike_rows([None, files, Some(&studio)], None, None)?;
     let (files, mut held, rows) = match unlike {
         Some(([_, files, held], rows)) => (files, held, Some(rows)),
@@ -723,7 +723,7 @@ fn missing(
         differing.partition::<HashSet<_>, _>(|path: &PathBuf| is_store_path(path));
     let copies = |files: &SyncedFiles| ProjectSnapshot {
         entries: (stores.iter())
-            .filter_map(|path| Some((path.clone(), SnapshotEntry::File(files.kept(path)?))))
+            .filter_map(|path| Some((path.clone(), SnapshotEntry::file(files.kept(path)?))))
             .collect(),
     };
     missing.extend(snapshot_path_differences(
@@ -775,7 +775,7 @@ pub(super) struct Learned {
     /// The stores that the files do not have so.
     stores: Vec<(PathBuf, WorkedOut)>,
     /// The stores among `changed`, of which the last sync may keep others.
-    contents: Vec<(PathBuf, Vec<u8>)>,
+    contents: Vec<(PathBuf, FileBytes)>,
     compared: Vec<PathBuf>,
     assumed: Option<Assumed>,
 }
@@ -810,13 +810,13 @@ impl Learned {
         };
         for (path, store) in self.stores {
             if let Some(store) = store.join().expect("Learning a store panicked")? {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
                 (self.changed).insert(path, Some(crate::system::files::sha256_hex(&store)));
             }
         }
         for (path, store) in self.contents {
             if self.changed.contains_key(&path) {
-                files.keep(&path, &store, None)?;
+                files.keep(&path, &store)?;
             }
         }
         state.learn(&files, self.changed, self.compared, || self.assumed)
@@ -924,7 +924,8 @@ pub(super) fn learn_studio(
             }
             Err(held) => {
                 let (known, all) = (files.entries.get(&path).cloned(), compared.is_some());
-                let store = std::thread::spawn(move || studio_store(known.as_ref(), held, all));
+                let store =
+                    std::thread::spawn(move || studio_store(known.as_ref(), held.to_vec(), all));
                 learned.stores.push((path, store));
             }
         }
@@ -1044,7 +1045,7 @@ pub(super) fn is_as_made(context: &BoundContext, bridge: &BridgeServer) -> Resul
 pub(crate) fn built_stores(
     context: &BoundContext,
     bridge: &BridgeServer,
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<Vec<(String, FileBytes)>> {
     let Some(state) = state_as_made(context, bridge)? else {
         return Ok(Vec::new());
     };
@@ -1128,6 +1129,54 @@ pub(crate) fn lost_work(context: &BoundContext, bridge: &BridgeServer) -> Result
     let identity = PairIdentity::from_context(context, bridge)?;
     follow_place(context, bridge, &identity)?;
     lost_files(context, &identity)
+}
+
+/// Whether nothing but `lost` waits in the files and most of the place is in
+/// the services of these: a push of the whole project then sends the same and
+/// reads hardly more, and the next command finds all it read.
+pub(crate) fn waits_alone(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    lost: &LostWork,
+) -> Result<bool> {
+    is_all_that_waits(context, &PairIdentity::from_context(context, bridge)?, lost)
+}
+
+fn is_all_that_waits(
+    context: &BoundContext,
+    identity: &PairIdentity,
+    lost: &LostWork,
+) -> Result<bool> {
+    let root = Path::new(&context.root);
+    let last = last_synced(context, &identity.pair_key())?.unwrap_or_default();
+    let lost = lost.paths.iter().cloned().collect::<HashSet<_>>();
+    let source = bound_context::source_dir(context)?;
+    let roots = crate::snapshot::export::service_publish_paths(root, &source, &sync_services())?;
+    let files = crate::snapshot::export::collect_publish_hashes(root, &roots)?;
+    let mut sizes = BTreeMap::new();
+    for (path, state) in &files {
+        match state {
+            PublishEntryState::Directory => {}
+            PublishEntryState::File { sha256, length }
+                if lost.contains(path) || last.hashes.get(path) == Some(sha256) =>
+            {
+                if is_store_path(path) {
+                    sizes.insert(path.clone(), *length);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    let mut synced = last.hashes.keys();
+    if synced.any(|path| !files.contains_key(path) && !lost.contains(path)) {
+        return Ok(false);
+    }
+    let services = services_for_snapshot_paths(context, &lost);
+    let read = sizes.iter().filter(|(path, _)| {
+        let of = services_for_snapshot_paths(context, &HashSet::from([path.to_path_buf()]));
+        of.iter().any(|service| services.contains(service))
+    });
+    Ok(2 * read.map(|(_, length)| length).sum::<u64>() >= sizes.values().sum::<u64>())
 }
 
 fn lost_files(context: &BoundContext, identity: &PairIdentity) -> Result<LostWork> {
@@ -1233,6 +1282,16 @@ mod tests {
         }
     }
 
+    fn waits_until_another_file_does(root: &Path, alone: impl Fn() -> Result<bool>) -> Result<()> {
+        let other = root.join("src/ReplicatedStorage/Other.luau");
+        let before = alone()?;
+        fs::write(&other, "return 1")?;
+        let beside = alone()?;
+        fs::remove_file(&other)?;
+        assert_eq!([before, beside, alone()?], [true, false, true]);
+        Ok(())
+    }
+
     /// What a Studio is synced from, and what is then said to be sent again,
     /// after `syncs` of the texts named, saves (`*`) and Studios (their start).
     #[test]
@@ -1292,7 +1351,7 @@ mod tests {
         };
         let from = |studio: &OpenStudio| -> Result<Option<String>> {
             let last = look(studio)?.unwrap();
-            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::File);
+            let store = last.kept(Path::new(FILES[1])).map(SnapshotEntry::file);
             let document = settings_document(store.as_ref())?;
             let text = document.instances[0].attributes.get("Text");
             Ok(text.and_then(Value::as_str).map(str::to_string))
@@ -1326,6 +1385,9 @@ mod tests {
             let missing = lost()?;
             assert_eq!(missing.paths, FILES.map(PathBuf::from));
             assert!(missing.as_synced);
+            waits_until_another_file_does(&root, || {
+                is_all_that_waits(&context, &identity, &missing)
+            })?;
             let told = missing.told();
             assert!(
                 told.ends_with("instances/ReplicatedStorage.renium. `rbx ps` sends it again."),
@@ -1462,7 +1524,7 @@ mod tests {
                     .collect(),
             })
         };
-        let files = SnapshotEntry::File(store(&["Both", "New"])?);
+        let files = SnapshotEntry::file(store(&["Both", "New"])?);
         let both = studio_store(Some(&files), store(&["Own", "Both"])?, false)?;
         assert_eq!(both, Some(store(&["Both"])?));
         Ok(())

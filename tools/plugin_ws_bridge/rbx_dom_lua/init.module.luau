@@ -1,5 +1,14 @@
 -- As a module of its own it would take Studio several times as long to load.
-local database = game:GetService("HttpService"):JSONDecode(script.database.Value)
+-- It is read once something asks for a class: a test's windows mostly never do.
+local database = setmetatable({}, {
+	__index = function(self, key)
+		setmetatable(self, nil)
+		for name, value in game:GetService("HttpService"):JSONDecode(script.database.Value) do
+			self[name] = value
+		end
+		return self[key]
+	end,
+})
 local Error = require(script.Error)
 local PropertyDescriptor = require(script.PropertyDescriptor)
 

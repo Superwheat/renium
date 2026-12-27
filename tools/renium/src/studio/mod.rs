@@ -22,12 +22,22 @@ pub(crate) mod shader_cache_windows;
 pub(crate) mod sound;
 pub(crate) mod target;
 
-/// Whether a program of Windows is Studio, or the engine that Renium runs without its window.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn is_studio(program: &std::path::Path) -> bool {
+    let name = program.file_name().and_then(|name| name.to_str());
+    name.is_some_and(is_studio_program)
+}
+
+/// Whether a program is Studio, or the engine that Renium runs without its
+/// window. On the Mac the installed launcher becomes the `.bin` beside it.
 pub(crate) fn is_studio_program(name: &str) -> bool {
     [
         "RobloxStudioBeta.exe",
         "RobloxStudio.exe",
         "renium-engine.exe",
+        "RobloxStudio",
+        "RobloxStudio.bin",
+        "ReniumEngine",
     ]
     .iter()
     .any(|own| name.eq_ignore_ascii_case(own))

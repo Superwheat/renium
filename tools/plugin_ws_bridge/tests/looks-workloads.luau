@@ -368,6 +368,7 @@ local environment = {
 	},
 	workspace = Workspace,
 	os = { clock = clock },
+	time = clock,
 	Enum = Enum, Vector3 = Vector3, Vector2 = Vector2, CFrame = CFrame, Color3 = Color3, Region3 = roblox.Region3,
 	RaycastParams = { new = filterParams }, OverlapParams = { new = filterParams },
 	Content = { fromUri = function(uri)
@@ -1131,6 +1132,54 @@ services.AssetService = {
 		}
 	end,
 }
+-- A picture taken while the light fades, or from inside a wall, says so.
+local Lighting = services.Lighting
+Lighting.Changed, Lighting.ChildAdded = signal(), signal()
+local near = {}
+function Workspace:GetPartBoundsInRadius()
+	return near
+end
+looks.watchLight()
+local tint = new("ColorCorrectionEffect", nil, { Changed = signal() })
+Lighting.ChildAdded.fire(tint)
+local function saidOfView()
+	local told = {}
+	for _, line in looks.looks({ world = true }).world do
+		if string.find(line.t, "^the ") then
+			table.insert(told, line.t)
+		end
+	end
+	return table.concat(told, "|")
+end
+local function passes(seconds, change)
+	for _ = 1, seconds * 60 do
+		now += 1 / 60
+		if change then
+			change()
+		end
+	end
+end
+Lighting.Changed.fire("Brightness")
+assert(saidOfView() == "", "What is set once is settled")
+passes(1, function()
+	Lighting.ClockTime += 0.001
+	Lighting.Changed.fire("ClockTime")
+end)
+assert(saidOfView() == "", "A day goes by all the time")
+passes(1, function()
+	Lighting.ClockTime += 0.01
+	for _, name in { "ClockTime", "Ambient", "Name" } do
+		Lighting.Changed.fire(name)
+	end
+	tint.Changed.fire("Brightness")
+end)
+local fading = "the light: Ambient, ClockTime, ColorCorrectionEffect.Brightness still changing, so take the picture again once it has settled"
+assert(saidOfView() == fading, saidOfView())
+passes(1)
+near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8, LocalTransparencyModifier = 0 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one, { LocalTransparencyModifier = 0 }) }
+assert(string.find(saidOfView(), "^the camera: it is inside [%w%.]*Wall$"), saidOfView())
+near[1].Parent, near[2].Parent = nil, nil
+
 services.StudioService = {}
 services.EncodingService = {
 	CompressBuffer = function(_, pixels)

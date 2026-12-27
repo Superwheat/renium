@@ -684,7 +684,7 @@ local RuntimeApi = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeRuntimeAp
 		os = virtualOs,
 		task = virtualTask,
 		script = { Parent = { BridgePace = { unixMillis = function() return math.round(virtualClock * 1000) end },
-			BridgeValueCodec = codec, BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
+			BridgeValueCodec = codec, BridgeNews = require("./bridge-news")(), BridgeRun = require("./bridge-run")(codec, { game = runtimeGame }) } },
 		require = function(module) return module end,
 	},
 })()
@@ -856,15 +856,24 @@ do
 	assert(result.ok and result.matches[1].path == "Hud.Backdrop")
 	assert(result.skipped[1] == "Hud.Optional" and result.hits[1].path == "Hud.Backdrop")
 	assert(#result.hits == 2 and result.hits[2].x == 620 and result.hits[2].path == "Hud.Backdrop")
-	consoleMessage("during start", "MessageError")
-	local startup = api.getConsoleOutput({ markStep = true })
-	assert(startup.entries[#startup.entries].message == "during start")
+	local function told()
+		local news = {}
+		api.news.hand(function(items)
+			news = items
+			return true
+		end)
+		return news
+	end
+	told()
 	consoleMessage("ignored", "MessageWarning")
-	consoleMessage("bad input", "MessageError")
-	local sinceStart = api.getConsoleOutput({ sinceStep = true })
-	assert(#sinceStart.entries == 2 and sinceStart.entries[1].message == "ignored" and sinceStart.earlierErrors >= 1)
-	local errors = api.getConsoleOutput({ stepErrors = true }).errors
-	assert(#errors == 1 and errors[1].message == "bad input")
+	for _ = 1, 3 do
+		consoleMessage("bad input of 123456", "MessageError")
+	end
+	consoleMessage("bad input of 1234567", "MessageError")
+	api.news.hand(function() return false end)
+	local errors = told()
+	assert(#errors == 1 and errors[1].message == "bad input of 123456" and errors[1].count == 4, "alike errors are one, and a failed send loses nothing")
+	assert(#told() == 0, "nothing is told twice")
 	for _, line in {
 		{ "Script timeout: exhausted allowed execution time", "MessageError" },
 		{ "Stack Begin", "MessageInfo" },
@@ -882,8 +891,12 @@ do
 	local logged = api.getConsoleOutput({ limit = 3 }).entries
 	assert(logged[1].where == "Script 'Workspace.Spin', Line 3 - function turn\nScript 'Workspace.Spin', Line 9")
 	assert(logged[2].where == nil and logged[3].message == "Script 'by the game'")
-	api.getConsoleOutput({ markStep = true })
-	assert(#api.getConsoleOutput({ stepErrors = true }).errors == 0)
+	local stacks = {}
+	for _, item in told() do
+		stacks[item.message] = item.where or ""
+	end
+	assert(stacks["Script timeout: exhausted allowed execution time"] == logged[1].where)
+	assert(stacks["Workspace.Spin:4: attempt to index nil with 'X'"] == "")
 end
 
 do

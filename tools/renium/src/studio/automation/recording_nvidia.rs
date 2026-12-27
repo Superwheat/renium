@@ -132,7 +132,8 @@ impl Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
-        if let Some(destroy) = function(CUDA, c"cuCtxDestroy_v2") {
+        let destroy = (!self.0.is_null()).then(|| function(CUDA, c"cuCtxDestroy_v2"));
+        if let Some(destroy) = destroy.flatten() {
             // SAFETY: the type is that of cuda.h, and the encoder is gone.
             unsafe {
                 let destroy: unsafe extern "system" fn(Handle) -> i32 =
@@ -389,5 +390,161 @@ impl Drop for Session {
             // SAFETY: nothing uses it any more.
             unsafe { destroy(self.encoder) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const SIZE: (usize, usize) = (64, 36);
+
+    /// What a driver that only takes notes was asked for.
+    #[derive(Default)]
+    struct Notes {
+        open: Vec<(&'static str, usize)>,
+        made: usize,
+        /// It refuses the buffer after so many.
+        room: usize,
+        wrong: Vec<String>,
+        closed: bool,
+    }
+
+    thread_local! {
+        static NOTES: RefCell<Notes> = RefCell::default();
+    }
+
+    fn make(kind: &'static str, layout: Handle, at: usize) -> i32 {
+        NOTES.with_borrow_mut(|notes| {
+            if notes.made == notes.room {
+                return 10;
+            }
+            notes.made += 1;
+            notes.open.push((kind, notes.made));
+            // SAFETY: the caller's layout has a pointer there.
+            unsafe {
+                layout
+                    .byte_add(at)
+                    .cast::<usize>()
+                    .write_unaligned(notes.made)
+            };
+            0
+        })
+    }
+
+    fn give_back(kind: &'static str, buffer: Handle) -> i32 {
+        NOTES.with_borrow_mut(|notes| {
+            let known = (notes.open.iter()).position(|open| *open == (kind, buffer as usize));
+            match known {
+                Some(known) if !notes.closed => drop(notes.open.remove(known)),
+                _ => notes.wrong.push(format!("{kind} {buffer:?}")),
+            }
+            0
+        })
+    }
+
+    unsafe extern "system" fn make_input(_: Handle, layout: Handle) -> i32 {
+        make("input", layout, 24)
+    }
+
+    unsafe extern "system" fn make_output(_: Handle, layout: Handle) -> i32 {
+        make("output", layout, 16)
+    }
+
+    unsafe extern "system" fn give_input_back(_: Handle, buffer: Handle) -> i32 {
+        give_back("input", buffer)
+    }
+
+    unsafe extern "system" fn give_output_back(_: Handle, buffer: Handle) -> i32 {
+        give_back("output", buffer)
+    }
+
+    unsafe extern "system" fn done(_: Handle, _: Handle) -> i32 {
+        0
+    }
+
+    unsafe extern "system" fn preset(_: Handle, _: Guid, _: Guid, _: u32, _: Handle) -> i32 {
+        0
+    }
+
+    unsafe extern "system" fn close(_: Handle) -> i32 {
+        NOTES.with_borrow_mut(|notes| notes.closed = true);
+        0
+    }
+
+    /// Opens the encoder of that driver, which has `room` for so many buffers,
+    /// closes it again and tells what the driver noted.
+    fn opened_and_closed(room: usize) -> (bool, Notes) {
+        NOTES.set(Notes {
+            room,
+            ..Notes::default()
+        });
+        let mut functions = Layout::<2552>::new(0);
+        functions.put(INITIALIZE, done as With);
+        functions.put(CREATE_INPUT, make_input as With);
+        functions.put(CREATE_OUTPUT, make_output as With);
+        functions.put(DESTROY_INPUT, give_input_back as With);
+        functions.put(DESTROY_OUTPUT, give_output_back as With);
+        functions.put(
+            PRESET_OF,
+            preset as unsafe extern "system" fn(Handle, Guid, Guid, u32, Handle) -> i32,
+        );
+        functions.put(DESTROY, close as unsafe extern "system" fn(Handle) -> i32);
+        let session = Session {
+            functions,
+            encoder: std::ptr::dangling_mut(),
+            card: Card(null_mut()),
+        };
+        let opened = Nvidia::new(session, SIZE, 60.0, 20, 60).is_ok();
+        (opened, NOTES.take())
+    }
+
+    #[test]
+    fn every_buffer_of_the_encoder_is_given_back_before_it_closes() {
+        for room in [2 * AT_ONCE, 0, 1, AT_ONCE, 2 * AT_ONCE - 1] {
+            let (opened, notes) = opened_and_closed(room);
+            assert_eq!(opened, room == 2 * AT_ONCE);
+            assert_eq!(notes.made, room);
+            assert_eq!(notes.open, [], "still held of {room}");
+            assert_eq!(notes.wrong, [""; 0]);
+            assert!(notes.closed);
+        }
+    }
+
+    /// Needs an NVIDIA card: without one there is nothing to measure.
+    #[test]
+    fn recordings_on_a_card_leave_no_memory_behind() -> Result<()> {
+        use crate::daemon::memory;
+
+        fn record() -> Result<()> {
+            let size = (1920, 1080);
+            let planes = vec![128; size.0 * size.1 / 2 * 3];
+            let mut coder = Nvidia::new(Session::new()?, size, 60.0, 20, 60)?;
+            for _ in 0..AT_ONCE + 5 {
+                coder.code(&planes)?;
+            }
+            while coder.rest()?.is_some() {}
+            drop(coder);
+            memory::release_libraries();
+            Ok(())
+        }
+
+        if Session::new().is_err() {
+            return Ok(());
+        }
+        // Each on a thread of its own, as they come.
+        let recordings = |count| {
+            let mut threads = (0..count).map(|_| std::thread::spawn(record));
+            threads.try_for_each(|recording| recording.join().unwrap())
+        };
+        recordings(3)?;
+        let before = memory::held();
+        recordings(12)?;
+        let kept = memory::held().saturating_sub(before) >> 20;
+        // One set of its buffers is 47 MB.
+        assert!(kept < 60, "12 recordings left {kept} MB");
+        Ok(())
     }
 }

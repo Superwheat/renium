@@ -4401,19 +4401,23 @@ impl LinkEnforcement {
     }
 }
 
-pub(crate) fn link_cache_fingerprint(
+/// What the read-only links of a project say of a push, which is where their
+/// copies are, and what the packages among them hold, which a pull puts back
+/// into the files. The text of a linked script file reaches the project's own
+/// files with `lk` and is compared there.
+pub(crate) fn read_only_link_inputs(
     project_root: &Path,
     src_root: &Path,
     cache_override: Option<&Path>,
     override_packages: bool,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     let manifest_path = link_manifest_path(project_root, Path::new("renium-link.json"));
     let Ok(manifest_bytes) = fs::read(&manifest_path) else {
-        return Ok(Value::Null);
+        return Ok((Value::Null, Value::Null));
     };
-    let manifest_hash = crate::system::files::sha256_hex(&manifest_bytes);
+    let manifest_hash = Value::from(crate::system::files::sha256_hex(&manifest_bytes));
     if override_packages {
-        return Ok(json!({ "manifest": manifest_hash }));
+        return Ok((manifest_hash, Value::Null));
     }
     let manifest = read_link_manifest(&manifest_path)?;
     let broken: HashSet<String> = manifest.broken.iter().map(link_target_ref_key).collect();
@@ -4425,32 +4429,29 @@ pub(crate) fn link_cache_fingerprint(
                 .any(|target| !broken.contains(&link_target_ref_key(target)))
     });
     if !has_read_only {
-        return Ok(Value::Null);
+        return Ok((Value::Null, Value::Null));
     }
     let src_root = absolutize_under(project_root, src_root);
     let options = LinkResolveOptions {
         cache_dir: resolve_link_cache_dir(project_root, &manifest, cache_override),
         ..LinkResolveOptions::default()
     };
-    let mut inputs = BTreeMap::<String, Option<String>>::new();
+    let mut packages = BTreeMap::<String, Option<String>>::new();
     let lock = link_lock_path(project_root);
     for target in resolve_link_targets(project_root, &src_root, &manifest, &options) {
         if target.broken || !target.read_only {
             continue;
         }
         // The lock tells what a link has whose source cannot be reached.
-        for path in (target.package_source.iter())
-            .chain(target.files.iter().map(|pair| &pair.canonical))
-            .chain((!target.resolved).then_some(&lock))
-        {
-            inputs.entry(link_path_key(path)).or_insert_with(|| {
+        for path in (target.package_source.iter()).chain((!target.resolved).then_some(&lock)) {
+            packages.entry(link_path_key(path)).or_insert_with(|| {
                 fs::read(path)
                     .ok()
                     .map(|bytes| crate::system::files::sha256_hex(&bytes))
             });
         }
     }
-    Ok(json!({ "manifest": manifest_hash, "readOnlyInputs": inputs }))
+    Ok((manifest_hash, json!(packages)))
 }
 
 /// The enforcement of the read-only packages alone, which are all that a store

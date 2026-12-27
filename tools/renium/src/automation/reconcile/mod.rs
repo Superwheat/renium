@@ -60,11 +60,13 @@ use crate::snapshot::export::{
 };
 use crate::snapshot::refs::{InstanceNames, remap_record_reference_ids, store_service};
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
+use crate::system::contents::{self, FileBytes};
 use crate::system::files::{
     FILES_GO_FOR_A_MOMENT, OnDrop, absolutize_under, atomic_write_file, atomic_write_note,
     canonical_path, check_utf8_name, create_unique_directory, is_service_settings_file_name,
     retry_denied, service_settings_path, still_gone, unless_gone,
 };
+use crate::system::listing::{Kind, list_again, standing_at, stop_holding};
 
 mod aside;
 pub(crate) mod history;
@@ -128,6 +130,7 @@ pub(crate) use moved_files::{
 };
 pub(crate) use open_place::{
     add_note, built_stores, learn_pulled, lost_work, note_sent_again, remember_place, sent_again,
+    waits_alone,
 };
 pub(crate) use own_changes::*;
 pub(crate) use pairing::*;

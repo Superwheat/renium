@@ -3,12 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use walkdir::WalkDir;
 
 use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
@@ -26,8 +26,9 @@ use crate::settings::tree::{
 };
 use crate::system::files::{
     check_utf8_name, ends_with_ignore_ascii_case, normalized_child_stem_key, path_key,
-    sanitize_name, strip_extended_prefix, unless_gone,
+    sanitize_name, strip_extended_prefix,
 };
+use crate::system::listing::Listing;
 
 pub(crate) const SOURCE_PATH_CONTEXT_PROPERTY: &str = "RunContext";
 
@@ -83,11 +84,11 @@ impl ProjectScriptFileNames {
     }
 }
 
-fn project_script_suffix(
-    naming: config::ProjectScriptNaming,
+fn project_script_suffix<'a>(
+    naming: &'a config::ProjectScriptNaming,
     class_name: &str,
     properties: &Map<String, Value>,
-) -> Option<String> {
+) -> Option<&'a str> {
     if !is_lua_source_class(class_name) {
         return None;
     }
@@ -97,14 +98,14 @@ fn project_script_suffix(
             .and_then(run_context_name),
     );
     if class_name == "Script" && run_context == SourceContext::Client {
-        Some(naming.client_run_context_suffix)
+        Some(&naming.client_run_context_suffix)
     } else if class_name == "Script" && run_context == SourceContext::Plugin {
-        Some(naming.plugin_suffix)
+        Some(&naming.plugin_suffix)
     } else {
         match class_name {
-            "Script" => Some(naming.server_suffix),
-            "LocalScript" => Some(naming.client_suffix),
-            "ModuleScript" => Some(naming.module_suffix),
+            "Script" => Some(&naming.server_suffix),
+            "LocalScript" => Some(&naming.client_suffix),
+            "ModuleScript" => Some(&naming.module_suffix),
             _ => None,
         }
     }
@@ -117,35 +118,38 @@ fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static s
     }
 }
 
-/// The `init` file name and leaf suffix of a script whose form (`stem/init`
-/// with children, a leaf file without) follows the document.
-pub(crate) fn project_script_file_names(
+/// The file of a script whose form (`stem/init` with children, a leaf file
+/// without) follows the document.
+fn named_script_path(
+    naming: &config::ProjectScriptNaming,
     parent_dir: &Path,
     fs_stem: &str,
     has_children: bool,
     class_name: &str,
     properties: &Map<String, Value>,
     is_file: &dyn Fn(&Path) -> bool,
-) -> Option<(String, String)> {
-    let naming = config::cached_script_naming(parent_dir);
-    let policy = naming.extension;
+) -> Option<PathBuf> {
     let suffix = project_script_suffix(naming, class_name, properties)?;
-    if policy == config::ScriptExtensionPolicy::Preserve {
-        for extension in ["luau", "lua"] {
-            let names = ProjectScriptFileNames::new(&suffix, extension, has_children);
-            let path = if has_children {
-                parent_dir.join(fs_stem).join(&names.source_file_name)
-            } else {
-                parent_dir.join(format!("{fs_stem}{}", names.leaf_suffix))
-            };
-            if is_file(&path) {
-                return Some((names.source_file_name, names.leaf_suffix));
-            }
+    let path = |extension: &str| match has_children {
+        true => {
+            let mut path = parent_dir.join(fs_stem);
+            path.push(format!("init{suffix}.{extension}"));
+            path
         }
+        false => parent_dir.join(format!("{fs_stem}{suffix}.{extension}")),
+    };
+    if naming.extension != config::ScriptExtensionPolicy::Preserve {
+        return Some(path(default_script_extension(naming.extension)));
     }
-    let names =
-        ProjectScriptFileNames::new(&suffix, default_script_extension(policy), has_children);
-    Some((names.source_file_name, names.leaf_suffix))
+    let first = path("luau");
+    if is_file(&first) {
+        return Some(first);
+    }
+    Some(
+        Some(path("lua"))
+            .filter(|path| is_file(path))
+            .unwrap_or(first),
+    )
 }
 
 /// The names and form a captured script takes in the project: an existing
@@ -186,7 +190,7 @@ pub(crate) fn project_script_file_names_with_lookup(
 ) -> Option<ProjectScriptFileNames> {
     let naming = config::cached_script_naming(parent_dir);
     let policy = naming.extension;
-    let suffix = project_script_suffix(naming, class_name, properties)?;
+    let suffix = project_script_suffix(&naming, class_name, properties)?;
     let extensions: &[&str] = match policy {
         config::ScriptExtensionPolicy::Lua => &["lua"],
         config::ScriptExtensionPolicy::Luau => &["luau"],
@@ -195,7 +199,7 @@ pub(crate) fn project_script_file_names_with_lookup(
     if !has_children {
         for extension in extensions {
             if is_file(&layout_dir.join(format!("{fs_stem}{suffix}.{extension}"))) {
-                return Some(ProjectScriptFileNames::new(&suffix, extension, false));
+                return Some(ProjectScriptFileNames::new(suffix, extension, false));
             }
         }
     }
@@ -203,12 +207,12 @@ pub(crate) fn project_script_file_names_with_lookup(
     if is_dir(&script_dir) {
         for extension in extensions {
             if is_file(&script_dir.join(format!("init{suffix}.{extension}"))) {
-                return Some(ProjectScriptFileNames::new(&suffix, extension, true));
+                return Some(ProjectScriptFileNames::new(suffix, extension, true));
             }
         }
     }
     Some(ProjectScriptFileNames::new(
-        &suffix,
+        suffix,
         default_script_extension(policy),
         has_children,
     ))
@@ -226,7 +230,7 @@ pub(crate) fn existing_script_path(
 ) -> Option<PathBuf> {
     let naming = config::cached_script_naming(parent_dir);
     let policy = naming.extension;
-    let suffix = project_script_suffix(naming, class_name, properties)?;
+    let suffix = project_script_suffix(&naming, class_name, properties)?;
     let extensions: &[&str] = match policy {
         config::ScriptExtensionPolicy::Lua => &["lua"],
         config::ScriptExtensionPolicy::Luau => &["luau"],
@@ -263,19 +267,18 @@ pub(crate) fn project_script_path(
     properties: &Map<String, Value>,
     is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let (source_file_name, leaf_suffix) = project_script_file_names(
+    if !is_lua_source_class(class_name) {
+        return None;
+    }
+    named_script_path(
+        &config::cached_script_naming(parent_dir),
         parent_dir,
         fs_stem,
         has_children,
         class_name,
         properties,
         is_file,
-    )?;
-    Some(if has_children {
-        parent_dir.join(fs_stem).join(source_file_name)
-    } else {
-        parent_dir.join(format!("{fs_stem}{leaf_suffix}"))
-    })
+    )
 }
 
 /// The files of the folders asked about, each listed once a second file of it
@@ -488,12 +491,53 @@ pub(crate) struct ServiceScripts {
     files: Vec<SourceFile>,
 }
 
+/// The file of each instance that is a script, where the store of `service`
+/// places it in `folder`.
+pub(crate) struct ScriptPlaces {
+    service: String,
+    folder: PathBuf,
+    paths: Vec<Option<PathBuf>>,
+}
+
+impl ScriptPlaces {
+    /// The paths by instance where they are those of `service` in `folder`.
+    pub(crate) fn of(self, service: &str, folder: &Path) -> Option<Vec<Option<PathBuf>>> {
+        (self.service == service && self.folder == folder).then_some(self.paths)
+    }
+}
+
+/// What the script files of a store say about it.
+#[derive(Default)]
+pub(crate) struct StoreScripts {
+    /// The store whole with the scripts of its files, where it held others.
+    pub(crate) merged: Option<SettingsBytecode>,
+    /// Each file that does not stand where the store places it, with that
+    /// place.
+    pub(crate) moves: Vec<FileMove>,
+    pub(crate) places: Option<ScriptPlaces>,
+}
+
+enum Compared {
+    InStep(Option<ScriptPlaces>),
+    Ahead(Box<ServiceScripts>),
+}
+
 impl ServiceScripts {
     /// None where `document`, the store at `settings`, holds just the scripts
     /// that have files, or the store has no folder of script files.
     pub(crate) fn ahead_of(settings: &Path, document: &SettingsBytecode) -> Result<Option<Self>> {
+        Ok(match Self::compared(settings, document)? {
+            Compared::InStep(_) => None,
+            Compared::Ahead(scripts) => Some(*scripts),
+        })
+    }
+
+    /// The scripts of a store are the ones that have files, but for packed
+    /// link scripts, which need none, and the root, whose file is the `init`
+    /// of the folder itself.
+    fn compared(settings: &Path, document: &SettingsBytecode) -> Result<Compared> {
         let Some((service_dir, loaded)) = crate::project::storage::script_folder(settings) else {
-            return Ok(None);
+            return Ok(Compared::InStep(None));
         };
         let _span = crate::app::profile::span("script files compared");
         let service = crate::bytecode::edit::bytecode_service_name(document, settings, "");
@@ -501,22 +545,48 @@ impl ServiceScripts {
         if let Some(loaded) = loaded {
             files = config::scripts_of_folder(&loaded, &service_dir, files)?;
         }
-        let differ = |links: Option<&LinkEnforcement>| {
-            !scripts_match_source_files(document, &service, &service_dir, links, &files)
+        let scripts = (document.instances.iter().enumerate())
+            .filter(|(_, instance)| {
+                instance.parent_index.is_some() && is_lua_source_class(&instance.class_name)
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let found = (files.iter())
+            .map(|(path, _)| path.as_path())
+            .collect::<AHashSet<_>>();
+        let is_file = |path: &Path| found.contains(path) || path.is_file();
+        let places = source_paths_among(document, &service, &service_dir, &scripts, &is_file);
+        let mut missing = (files.iter())
+            .map(|(path, _)| path_key(path))
+            .collect::<AHashSet<_>>();
+        let mut fileless = Vec::new();
+        for (&script, place) in scripts.iter().zip(&places) {
+            if !(place.as_ref()).is_some_and(|place| missing.remove(&path_key(place))) {
+                fileless.push(script);
+            }
+        }
+        let links = match missing.is_empty() && fileless.is_empty() {
+            true => None,
+            false => packed_link_enforcement(service_dir.parent().unwrap_or(&service_dir))?,
         };
-        if !differ(None) {
-            return Ok(None);
+        let packed = packed_link_scripts(document, &service, links.as_ref(), &fileless);
+        if missing.is_empty() && packed.len() == fileless.len() {
+            let mut paths = vec![None; document.instances.len()];
+            for (script, place) in scripts.into_iter().zip(places) {
+                paths[script] = place;
+            }
+            return Ok(Compared::InStep(Some(ScriptPlaces {
+                service,
+                folder: service_dir,
+                paths,
+            })));
         }
-        let links = packed_link_enforcement(service_dir.parent().unwrap_or(&service_dir))?;
-        if links.is_some() && !differ(links.as_ref()) {
-            return Ok(None);
-        }
-        Ok(Some(Self {
+        Ok(Compared::Ahead(Box::new(Self {
             service,
             service_dir,
             links,
             files,
-        }))
+        })))
     }
 
     /// `merge_source_files` of these files.
@@ -530,28 +600,41 @@ impl ServiceScripts {
         )
     }
 
-    /// The store at `settings` whole with the scripts of its files, and each
-    /// file that does not stand where the store places it, with that place.
-    /// None where `document`, as the store was read, is in step.
-    pub(crate) fn merged(
-        settings: &Path,
-        document: &SettingsBytecode,
-    ) -> Result<Option<(SettingsBytecode, Vec<FileMove>)>> {
-        let Some(scripts) = Self::ahead_of(settings, document)? else {
-            return Ok(None);
+    /// What the files of the store at `settings` say about `document`, as the
+    /// store was read.
+    pub(crate) fn merged(settings: &Path, document: &SettingsBytecode) -> Result<StoreScripts> {
+        let mut scripts = match Self::compared(settings, document)? {
+            Compared::InStep(places) => {
+                return Ok(StoreScripts {
+                    places,
+                    ..Default::default()
+                });
+            }
+            Compared::Ahead(scripts) => scripts,
         };
         let mut whole = SettingsBytecode::read_file(settings)?;
         let mut files = scripts.merge_into(&mut whole)?.files;
-        let places =
+        let paths =
             build_editor_source_paths_by_index(&whole, &scripts.service, &scripts.service_dir);
-        let moves = (whole.instances.iter().zip(places))
+        let moves = (whole.instances.iter().zip(&paths))
             .filter_map(|(instance, place)| {
-                let (file, mut place) = (files.remove(&instance.settings_id)?, place?);
+                let (file, mut place) = (
+                    files.remove(&instance.settings_id)?,
+                    place.as_ref()?.clone(),
+                );
                 crate::bytecode::preserve_source_path_extension(&file, &mut place);
                 (path_key(&file) != path_key(&place)).then_some((file, place))
             })
             .collect();
-        Ok(Some((whole, moves)))
+        Ok(StoreScripts {
+            merged: Some(whole),
+            moves,
+            places: Some(ScriptPlaces {
+                service: std::mem::take(&mut scripts.service),
+                folder: std::mem::take(&mut scripts.service_dir),
+                paths,
+            }),
+        })
     }
 }
 
@@ -591,64 +674,18 @@ fn service_source_files(service: &str, service_dir: &Path) -> Result<Vec<SourceF
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    for entry in WalkDir::new(service_dir) {
-        let Some(entry) = unless_gone(entry.map_err(Into::into))
-            .with_context(|| format!("Failed to walk {}", service_dir.display()))?
-        else {
-            continue;
+    let naming = config::script_naming_throughout(service_dir);
+    for file in Listing::of(service_dir).all_under(service_dir)? {
+        let spec = match &naming {
+            Some(naming) => named_source_path_spec(naming, service_dir, service, file),
+            None => infer_editor_source_path_spec_in_service(service_dir, service, file),
         };
-        if entry.file_type().is_file()
-            && let Some(spec) =
-                infer_editor_source_path_spec_in_service(service_dir, service, entry.path())
-        {
-            check_utf8_name(entry.path())?;
-            files.push((entry.into_path(), spec));
+        if let Some(spec) = spec {
+            check_utf8_name(file)?;
+            files.push((file.clone(), spec));
         }
     }
-    files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
-}
-
-/// Whether the scripts of `document` are the ones that have `files`, but for
-/// packed link scripts, which need none, and the root, whose file is the
-/// `init` of the folder itself.
-fn scripts_match_source_files(
-    document: &SettingsBytecode,
-    service: &str,
-    service_dir: &Path,
-    links: Option<&LinkEnforcement>,
-    files: &[SourceFile],
-) -> bool {
-    let scripts = (document.instances.iter().enumerate())
-        .filter(|(_, instance)| {
-            instance.parent_index.is_some() && is_lua_source_class(&instance.class_name)
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let mut missing = (files.iter())
-        .map(|(path, _)| path_key(path))
-        .collect::<HashSet<_>>();
-    let found = (files.iter())
-        .map(|(path, _)| path.as_path())
-        .collect::<HashSet<_>>();
-    let is_file = |path: &Path| found.contains(path) || path.is_file();
-    let fileless = (scripts.iter().copied())
-        .zip(source_paths_among(
-            document,
-            service,
-            service_dir,
-            &scripts,
-            &is_file,
-        ))
-        .filter(|(_, path)| {
-            !path
-                .as_ref()
-                .is_some_and(|path| missing.remove(&path_key(path)))
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    missing.is_empty()
-        && packed_link_scripts(document, service, links, &fileless).len() == fileless.len()
 }
 
 /// Gives `document` the scripts that `files` hold, as a push does: a file it
@@ -894,6 +931,7 @@ fn source_paths_among(
     let mut paths = HashMap::new();
     let mut walk = EditorSourcePathWalk {
         document,
+        naming: config::script_naming_throughout(service_dir),
         children: &|index| children.get(&index).map_or(&[][..], Vec::as_slice),
         contains_source: &contains_source,
         is_file,
@@ -918,6 +956,7 @@ fn source_paths_for_rows(
     let listed = ListedFiles::default();
     let mut walk = EditorSourcePathWalk {
         document,
+        naming: config::script_naming_throughout(service_dir),
         children: &|index| {
             (children_by_parent.get(index)).map_or(&[][..], |children| children.as_slice())
         },
@@ -952,6 +991,8 @@ fn rows_with_sources(
 
 struct EditorSourcePathWalk<'a> {
     document: &'a SettingsBytecode,
+    /// The naming of every folder, where one holds for all.
+    naming: Option<Arc<config::ProjectScriptNaming>>,
     children: &'a dyn Fn(usize) -> &'a [usize],
     contains_source: &'a [bool],
     is_file: &'a dyn Fn(&Path) -> bool,
@@ -966,13 +1007,13 @@ impl EditorSourcePathWalk<'_> {
     }
 
     fn append_children(&mut self, child_indices: &[usize], parent_dir: &Path) {
+        let contains_source = self.contains_source;
+        let holds = |index: usize| contains_source.get(index) == Some(&true);
+        if !child_indices.iter().copied().any(holds) {
+            return;
+        }
         for (child_index, child_stem, _) in editor_child_stems(self.document, child_indices) {
-            if self
-                .contains_source
-                .get(child_index)
-                .copied()
-                .unwrap_or(false)
-            {
+            if holds(child_index) {
                 self.append_node(child_index, parent_dir, &child_stem);
             }
         }
@@ -982,15 +1023,26 @@ impl EditorSourcePathWalk<'_> {
         let instance = &self.document.instances[index];
         let child_indices = (self.children)(index);
         let has_children = !child_indices.is_empty();
-        let source_path = project_script_path(
-            parent_dir,
-            fs_stem,
-            has_children,
-            &instance.class_name,
-            &instance.properties,
-            self.is_file,
-        );
-        if let Some(source_path) = source_path {
+        let source_path = is_lua_source_class(&instance.class_name).then(|| {
+            let of_folder;
+            let naming = match &self.naming {
+                Some(naming) => naming,
+                None => {
+                    of_folder = config::cached_script_naming(parent_dir);
+                    &of_folder
+                }
+            };
+            named_script_path(
+                naming,
+                parent_dir,
+                fs_stem,
+                has_children,
+                &instance.class_name,
+                &instance.properties,
+                self.is_file,
+            )
+        });
+        if let Some(source_path) = source_path.flatten() {
             (self.out)(index, source_path);
             if !has_children {
                 return;
@@ -1166,6 +1218,50 @@ impl StorePaths {
     }
 }
 
+/// The paths of the instances under the service of a document, each worked
+/// out when it is asked for, on any thread.
+pub(crate) struct TreePaths {
+    service: Option<usize>,
+    /// Which of its siblings with one name each instance is.
+    numbers: Vec<usize>,
+}
+
+impl TreePaths {
+    pub(crate) fn of(
+        document: &SettingsBytecode,
+        service: &str,
+        children_by_parent: &[Vec<usize>],
+    ) -> Self {
+        let mut numbers = vec![1; document.instances.len()];
+        for siblings in children_by_parent.iter().filter(|kids| kids.len() > 1) {
+            let mut counts = AHashMap::<&str, usize>::new();
+            for sibling in siblings {
+                let count = counts.entry(&document.instances[*sibling].name);
+                numbers[*sibling] = *count.and_modify(|count| *count += 1).or_insert(1);
+            }
+        }
+        Self {
+            service: editor_service_root_index(document, service),
+            numbers,
+        }
+    }
+
+    pub(crate) fn path(
+        &self,
+        document: &SettingsBytecode,
+        index: usize,
+    ) -> Option<EditorInstancePath> {
+        let line = StorePaths::line(document, index);
+        (line.first() == self.service.as_ref()).then(|| EditorInstancePath {
+            path_segments: (line.iter())
+                .map(|index| document.instances[*index].name.clone())
+                .collect(),
+            path_ordinals: line.iter().map(|index| self.numbers[*index]).collect(),
+            ..Default::default()
+        })
+    }
+}
+
 pub(crate) fn build_editor_instance_path_parts(
     document: &SettingsBytecode,
     service: &str,
@@ -1183,20 +1279,6 @@ pub(crate) fn build_editor_instance_path_parts(
         }
     }
     (segments, ordinals)
-}
-
-/// The path at an index of what `build_editor_instance_path_parts` gives.
-pub(crate) fn path_of_parts(
-    segments: &[Option<Vec<String>>],
-    ordinals: &[Option<Vec<usize>>],
-) -> impl Fn(usize) -> Option<EditorInstancePath> {
-    |index| {
-        Some(EditorInstancePath {
-            path_segments: segments.get(index)?.clone()?,
-            path_ordinals: ordinals.get(index)?.clone()?,
-            ..Default::default()
-        })
-    }
 }
 
 pub(crate) fn build_editor_instance_paths(
@@ -1362,9 +1444,18 @@ pub(crate) fn infer_editor_source_path_spec_in_service(
     service: &str,
     source_path: &Path,
 ) -> Option<EditorSourcePathSpec> {
-    let file_name = source_path.file_name()?.to_string_lossy();
     let naming = config::cached_script_naming(source_path.parent().unwrap_or(service_dir));
-    let (class_name, leaf_name, run_context) = infer_source_script(&file_name, &naming)?;
+    named_source_path_spec(&naming, service_dir, service, source_path)
+}
+
+fn named_source_path_spec(
+    naming: &config::ProjectScriptNaming,
+    service_dir: &Path,
+    service: &str,
+    source_path: &Path,
+) -> Option<EditorSourcePathSpec> {
+    let file_name = source_path.file_name()?.to_string_lossy();
+    let (class_name, leaf_name, run_context) = infer_source_script(&file_name, naming)?;
     let is_init = leaf_name.is_none();
     let run_context = run_context.map(str::to_string);
     let relative = source_path.strip_prefix(service_dir).ok()?;

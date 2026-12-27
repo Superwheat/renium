@@ -99,7 +99,7 @@ pub(super) fn has_inline_read_only_link_scripts(
             continue;
         }
         if is_block {
-            let rows = crate::settings::bytecode::blocks::BlockStore::open(editor_bytes)
+            let rows = crate::settings::bytecode::blocks::BlockStore::open(&**editor_bytes)
                 .and_then(|store| store.rows(&candidates))
                 .with_context(|| format!("Could not read the store {}", path.display()))?;
             if rows.iter().any(|(_, row)| {
@@ -184,7 +184,7 @@ pub(crate) fn pack_read_only_link_scripts_with(
         let block_rows = if is_block {
             let row_indices: Vec<usize> = candidates.iter().map(|(i, _)| *i).collect();
             Some(
-                crate::settings::bytecode::blocks::BlockStore::open(editor_bytes)
+                crate::settings::bytecode::blocks::BlockStore::open(&**editor_bytes)
                     .and_then(|store| store.rows(&row_indices))
                     .with_context(|| format!("Could not read the store {}", path.display()))?
                     .into_iter()
@@ -251,7 +251,7 @@ pub(crate) fn pack_read_only_link_scripts_with(
         if folded {
             studio.entries.insert(
                 path,
-                SnapshotEntry::File(encode_settings_bytecode(&studio_doc)?),
+                SnapshotEntry::file(encode_settings_bytecode(&studio_doc)?),
             );
         }
     }
@@ -292,7 +292,7 @@ fn drop_stripped_package_links(
             continue;
         };
         if crate::settings::bytecode::blocks::reads_in_blocks(studio_bytes) {
-            let structure = crate::settings::bytecode::blocks::BlockStore::open(studio_bytes)
+            let structure = crate::settings::bytecode::blocks::BlockStore::open(&**studio_bytes)
                 .and_then(|store| store.structure())
                 .with_context(|| format!("Could not read Studio's copy of {}", path.display()))?;
             let service = settings_service_name(&path, &structure, &structure)?;
@@ -308,7 +308,7 @@ fn drop_stripped_package_links(
         let editor_link_parents = match editor.entries.get(&path) {
             Some(SnapshotEntry::File(bytes)) => {
                 let editor_doc = if crate::settings::bytecode::blocks::reads_in_blocks(bytes) {
-                    crate::settings::bytecode::blocks::BlockStore::open(bytes)
+                    crate::settings::bytecode::blocks::BlockStore::open(&**bytes)
                         .and_then(|store| store.structure())
                 } else {
                     decode_settings_bytecode(bytes)
@@ -353,7 +353,7 @@ fn drop_stripped_package_links(
         crate::settings::instance::remove_instances_at_indices(&mut studio_doc, &stripped, true)?;
         studio.entries.insert(
             path,
-            SnapshotEntry::File(encode_settings_bytecode(&studio_doc)?),
+            SnapshotEntry::file(encode_settings_bytecode(&studio_doc)?),
         );
     }
     Ok(())
@@ -715,7 +715,7 @@ pub(crate) fn align_snapshot_ids(
                 path.display()
             );
         }
-        *entry = SnapshotEntry::File(encode_settings_bytecode(&observed)?);
+        *entry = SnapshotEntry::file(encode_settings_bytecode(&observed)?);
     }
     Ok(aligned)
 }

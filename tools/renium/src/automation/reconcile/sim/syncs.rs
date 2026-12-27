@@ -365,7 +365,7 @@ impl Sides {
                 true => synced
                     .kept(path)
                     .context("a store of the last sync is lost")?,
-                false => self.sources[digest].clone().into_bytes(),
+                false => self.sources[digest].clone().into_bytes().into(),
             };
             (last_sync.entries).insert(path.clone(), SnapshotEntry::File(bytes));
         }
@@ -1344,7 +1344,7 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
             args.sent_edit = SentEdit::of(&root.join(store_of(SERVICE)), &later);
             sides.sent(&args)?;
             let held = link(sides.last_sync()?.entries.get(&beside))?;
-            let store = SnapshotEntry::File(fs::read(root.join(&beside))?);
+            let store = SnapshotEntry::file(fs::read(root.join(&beside))?);
             let file = link(Some(&store))?;
             assert_ne!(before, file, "{op:?}");
             assert_eq!(held, if sends_link { before } else { file }, "{op:?}");
@@ -1375,7 +1375,7 @@ fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Resu
             }
             let held = |sides: &Sides| {
                 let kept = sides.synced()?.kept(&store).context("no store")?;
-                let rows = settings_document(Some(&SnapshotEntry::File(kept)))?.instances;
+                let rows = settings_document(Some(&SnapshotEntry::file(kept)))?.instances;
                 let mut held = rows.into_iter().filter(|row| row.settings_id == link);
                 held.next().context("no link")
             };

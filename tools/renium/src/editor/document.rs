@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
@@ -109,8 +110,8 @@ pub(crate) struct EditorDocumentIndex {
 struct ChildNames {
     by_stem: HashMap<String, usize>,
     by_name: HashMap<String, Vec<usize>>,
-    used_stems: HashSet<String>,
-    next_suffixes: HashMap<String, usize>,
+    used_stems: AHashSet<String>,
+    next_suffixes: AHashMap<String, usize>,
 }
 
 impl ChildNames {
