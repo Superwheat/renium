@@ -216,7 +216,7 @@ fn settle_script_files(
     if !mode.writes() {
         return Ok(());
     }
-    place_script_files(context, bridge, &synced_files(context, bridge)?, false)
+    place_script_files(context, bridge, &synced_files(context, bridge)?, false).map(drop)
 }
 
 /// What both sides held at the last sync: at the last Live Sync, or at a push

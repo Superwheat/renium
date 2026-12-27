@@ -3434,28 +3434,35 @@ fn stores_beside<const N: usize>(
     use crate::settings::bytecode::property_edit::Moved;
 
     let open = |file| BlockStore::open(file).map(BlockStore::holding);
-    let base = open(base)?;
-    let others = (others.into_iter().map(open)).collect::<Result<Vec<_>>>()?;
-    if !base.intact() || !others.iter().all(BlockStore::intact) {
+    let (base, others) = rayon::join(
+        || open(base),
+        || (others.into_par_iter().map(open)).collect::<Result<Vec<_>>>(),
+    );
+    let (base, others) = (base?, others?);
+    let intact = rayon::join(
+        || base.intact(),
+        || others.par_iter().all(BlockStore::intact),
+    );
+    if intact != (true, true) {
         return Ok(None);
     }
     let mut shared = vec![true; base.block_count()];
     for other in &others {
-        let held = base.blocks_held_by(other)?;
+        let held = base.blocks_beside(other, with_unique_ids)?;
         shared
             .iter_mut()
             .zip(held)
             .for_each(|(shared, held)| *shared &= held);
     }
     let structure = base.held_structure()?;
-    let base_rows = store_side(
-        &base,
-        Arc::clone(&structure),
-        None,
-        (&shared, None, with_unique_ids),
-    )?;
+    let read_base = || {
+        let known = (&*shared, None, with_unique_ids);
+        store_side(&base, Arc::clone(&structure), None, known)
+    };
+    // The others take the UniqueIds in the shared blocks from the base.
+    let first = with_unique_ids.then(read_base).transpose()?;
     let count = structure.instances.len();
-    let known = (&*shared, Some(&base_rows), with_unique_ids);
+    let known = (&*shared, first.as_ref(), with_unique_ids);
     let beside = |store: &BlockStore<'_>| {
         if store.holds_structure_of(&base) {
             let rows = store_side(store, Arc::clone(&structure), None, known)?;
@@ -3475,7 +3482,12 @@ fn stores_beside<const N: usize>(
         let rows = store_side(store, own, moved, known)?;
         anyhow::Ok((rows, in_base, of_base))
     };
-    let sides = (others.par_iter().map(beside)).collect::<Result<Vec<_>>>()?;
+    let (base_rows, sides) = rayon::join(
+        || first.is_none().then(read_base).transpose(),
+        || (others.par_iter().map(beside)).collect::<Result<Vec<_>>>(),
+    );
+    let (base_rows, sides) = (base_rows?, sides?);
+    let base_rows = first.or(base_rows).context("The base was just read")?;
     let shared = (shared.into_iter().enumerate())
         .flat_map(|(index, shared)| base.rows_of_block(index).map(move |_| shared))
         .collect();
