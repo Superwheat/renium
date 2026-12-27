@@ -2784,6 +2784,13 @@ impl PullGuard {
             return Ok(());
         };
         let mut known = KnownUnkept::read(unkept.clone())?;
+        let store = |root: &Path, path: &Path| Ok(read_file_if_present(&root.join(path))?);
+        known.forget_followed(
+            project_root,
+            [&|path| store(project_root, path), &|path| {
+                store(stage_root, path)
+            }],
+        )?;
         let mut left = Vec::new();
         for path in staged.keys() {
             if !is_store_path(path) || !current.contains_key(path) {

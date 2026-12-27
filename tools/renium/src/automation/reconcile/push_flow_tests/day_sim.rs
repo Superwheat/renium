@@ -49,6 +49,8 @@ struct Day<'a> {
     dropped: [BTreeSet<String>; 2],
     /// The marks a move or removal on disk dropped that a row still holds.
     leaving: BTreeSet<String>,
+    /// The names of those whose references the last command's decisions empty.
+    cleared: HashSet<String>,
     /// The marks two instances held at once, so that no edit drops them.
     copied: BTreeSet<String>,
     /// The marks that may come back: such as the names a file put into a folder
@@ -541,6 +543,7 @@ impl<'a> Day<'a> {
             synced: BTreeSet::new(),
             dropped: Default::default(),
             leaving: BTreeSet::new(),
+            cleared: HashSet::new(),
             copied: BTreeSet::new(),
             revived: BTreeSet::new(),
             moved: Vec::new(),
@@ -991,6 +994,8 @@ impl<'a> Day<'a> {
             // it either once it is back.
             self.dropped[0].extend(left);
         } else if let Some(mark) = left.first()
+            // A pull of one service leaves what moved to another in Studio.
+            && answer.one.is_none()
             && !answer.text.contains("conflict")
         {
             bail!("{mark} is in Studio alone since its store was written again");
@@ -1485,6 +1490,10 @@ impl<'a> Day<'a> {
                 if !(agreed || alone) || !held(holder) || !held(target) {
                     continue;
                 }
+                let name = &self.studio.borrow().nodes[holder].name;
+                if self.cleared.contains(name) {
+                    continue;
+                }
                 for (there, after) in ["the files", "Studio"].iter().zip(&after) {
                     let now = after[holder].as_ref();
                     anyhow::ensure!(
@@ -1541,7 +1550,8 @@ impl<'a> Day<'a> {
         crate::bytecode::edit::collect_settings_subtree_preorder(&children, row, &mut subtree);
         let instance = &document.instances[row];
         let mut op = json!({"service": service, "path": instance.settings_id});
-        let mut drops = BTreeSet::new();
+        // A folder goes once its last script moved out of it.
+        let mut drops = self.fileless_marks()?;
         let script = |row: &usize| is_lua_source_class(&document.instances[*row].class_name);
         match self.rng.below(4) {
             0 => {
@@ -1653,6 +1663,7 @@ impl<'a> Day<'a> {
 
     fn command(&mut self, log: &mut Vec<String>) -> Result<Answer> {
         self.arm();
+        self.cleared.clear();
         self.note_rewritten()?;
         let _lease = self.bridge.activate_request_lease(Arc::new(
             crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
@@ -1815,9 +1826,20 @@ impl<'a> Day<'a> {
             for conflict in setup.conflicts.iter() {
                 log.push(format!("  {} {}", conflict.id, conflict.detail));
                 let removes = conflict.detail.contains("deciding studio removes it");
-                if removes && decisions[&conflict.id] == ConflictSide::Studio {
-                    let shown = conflict.detail.split(": ").next().unwrap_or_default();
+                let decided = decisions[&conflict.id];
+                let shown = conflict.detail.split(": ").next().unwrap_or_default();
+                if removes && decided == ConflictSide::Studio {
                     self.drop_texts_below(&names_of(Path::new(shown)))?;
+                }
+                let side = ["studio", "editor"][usize::from(decided == ConflictSide::Editor)];
+                let name = names_of(Path::new(shown)).pop();
+                if conflict.detail.contains(&format!("deciding {side} clears")) {
+                    self.cleared.extend(name);
+                } else if conflict
+                    .detail
+                    .ends_with(&format!("deciding {side} removes it"))
+                {
+                    self.dropped[0].extend(name);
                 }
             }
             log.push(format!("lon --resolve {decisions:?}"));
@@ -1958,6 +1980,8 @@ impl<'a> Day<'a> {
                     && dropped[side]
                     && !self.revived.contains(mark)
                     && !(side == 1 && (named || !self.away.is_empty()) && twins.contains(mark))
+                    // A push of the service the files moved it to alone.
+                    && !(side == 1 && was[0] && answer.one.is_some())
                     && answer.yields == [false; 2]
                     && !(!live && side == 0 && answer.text.contains("changedPaths"))
                 {
@@ -2331,7 +2355,10 @@ impl Day<'_> {
             "pl" => self.pull(&words.collect::<Vec<_>>()),
             "ps" => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
-                args.changed_paths = words.map(|path| self.root.join(path)).collect();
+                let (options, paths): (Vec<_>, Vec<_>) =
+                    words.partition(|word| word.starts_with("--"));
+                args.replace_studio = options == ["--replace-studio"];
+                args.changed_paths = paths.iter().map(|path| self.root.join(path)).collect();
                 Ok(self.push(args, None, false)?.text)
             }
             _ => {
@@ -2483,6 +2510,62 @@ fn a_store_that_came_back_from_studio_gives_references_its_places() -> Result<()
             "{command}"
         );
         assert_eq!(day.references()?[1]["early"].as_deref(), Some("tool"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_that_a_decision_keeps_keeps_its_references_in_other_services() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("early", "Early", "ObjectValue", "root2"),
+        ],
+    )?;
+    (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+    day.pull(&[])?;
+    fs::remove_file(day.root.join("src/ReplicatedStorage/Tool.luau"))?;
+    let edited = Some("return 2\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    let asked = day.start(writing_pair())?;
+    let mut configuration = writing_pair();
+    let ids = asked.conflicts.iter().map(|conflict| conflict.id.clone());
+    configuration.decisions = ids.map(|id| (id, ConflictSide::Studio)).collect();
+    assert!(!configuration.decisions.is_empty());
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    let kept = ["ReplicatedStorage", "Tool"];
+    assert_eq!(path_of_reference(&day, "Early")?, kept);
+    let studio = day.studio.borrow();
+    assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
+    assert_eq!(studio.nodes["tool"].source, edited);
+    Ok(())
+}
+
+#[test]
+fn a_reference_that_a_push_left_as_it_is_follows_what_studio_renamed() -> Result<()> {
+    for command in ["pl", "lon"] {
+        let own = "ReplicatedStorage";
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "Folder", "root"),
+                ("early", "Early", "ObjectValue", "root2"),
+            ],
+        )?;
+        (day.studio.borrow_mut().nodes.get_mut("early").unwrap()).value = Some("tool".into());
+        day.pull(&[])?;
+        assert_eq!(path_of_reference(&day, "Early")?, [own, "Tool"]);
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).name = "Kit".into();
+        fs::remove_file(day.root.join(&day.scopes[own][0]))?;
+        day.run("ps --replace-studio")?;
+        day.run(command)?;
+        assert_eq!(path_of_reference(&day, "Early")?, [own, "Kit"], "{command}");
+        let studio = day.studio.borrow();
+        assert_eq!(studio.nodes["early"].value.as_deref(), Some("tool"));
     }
     Ok(())
 }
@@ -3003,11 +3086,11 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 35] = [
+    const FAILED: [u64; 36] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
-        6000443, 6000589,
+        6000443, 6000589, 7200486,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
@@ -3024,7 +3107,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 6000094, 6000321, 6000384, 6000408,
-            6000581, 6000912,
+            6000581, 6000912, 7100113, 7200064, 7200509, 7200587,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );

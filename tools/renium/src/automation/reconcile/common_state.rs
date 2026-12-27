@@ -1490,6 +1490,11 @@ impl PlacesTaken {
         Ok(named)
     }
 
+    /// Has `values` name those that moved so, and answers whether they did not.
+    pub(super) fn name_in_values(&self, values: &mut Map<String, Value>) -> bool {
+        rewrite_moved_references(values, &self.moved, is_to_moved(&self.taken))
+    }
+
     /// Has `store` name those instances so, and answers whether it did not.
     pub(crate) fn name_in_store(&self, store: &mut Vec<u8>) -> Result<bool> {
         let any = self.services.iter().map(|service| vec![service.clone()]);
