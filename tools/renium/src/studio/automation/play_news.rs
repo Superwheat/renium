@@ -601,6 +601,7 @@ mod tests {
 
     #[test]
     fn what_is_wrong_with_a_sound_is_told_once_for_all_plays() {
+        let _turn = TURN.lock_recover();
         let play = |window: &str, volume: &str| {
             let text = format!("Workspace.Horn: cut off at volume {volume}; fade it out first");
             told_by(
