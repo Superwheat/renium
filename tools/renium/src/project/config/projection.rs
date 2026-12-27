@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
@@ -57,12 +58,13 @@ use super::{
     ProjectionInputStamp, ProjectionInputs, ProjectionStage, ProjectionTransform,
     ScriptExtensionPolicy, StageRecord, StageRoot, SyncRule, absolute_path, active_target_ordinals,
     cache_script_naming, compile_glob, default_project_in, filter_allows_scope,
-    filter_path_segments, folder_project, keep_stage_document, load_nested_project, mapped_sources,
-    maps_folder_projects, nested_project_name, note_stage, path_key, path_segments, path_slash,
-    project_script_naming, project_source_to_staged_relative, project_source_to_staged_relatives,
-    project_tree_nodes, projection_path_key, read_metadata_sidecar, record_projection_identity,
-    recording_stage, remove_cached_script_naming, resolve_project_write_path,
-    rojo_default_sync_rules, share_cached_script_naming, source_owner_relative_path, staged_apart,
+    filter_path_segments, folder_project, keep_stage_document, left_copy, load_nested_project,
+    mapped_sources, maps_folder_projects, nested_project_name, note_stage, path_key, path_segments,
+    path_slash, project_script_naming, project_source_to_staged_relative,
+    project_source_to_staged_relatives, project_tree_nodes, projection_path_key,
+    read_metadata_sidecar, record_projection_identity, recording_stage,
+    remove_cached_script_naming, resolve_project_write_path, rojo_default_sync_rules,
+    script_namings_below, source_owner_relative_path, staged_apart, take_script_namings,
     take_stage_document, validate_instance_target, with_project_target, with_target_parts,
 };
 use crate::system::LockRecover;
@@ -453,6 +455,7 @@ pub(crate) fn stage_some(
     );
     let kept = entry.try_lock().ok().and_then(|mut kept| kept.take());
     let kept = kept.filter(|kept| kept.is_of(&project));
+    let kept = kept.or_else(|| left_copy::take(loaded, &project));
     let (mut kept, _) = CachedProjection::now(loaded, project, kept, inputs, &[])?;
     kept.compose(loaded, &wanted, |named| own.hold(named), &own.source_root)?;
     let stage = kept.stage(|service| wanted.contains(service));
@@ -603,7 +606,7 @@ fn projection_cache_entry(key: &Path) -> super::ProjectionCacheEntry {
 }
 
 /// What a project's kept copy goes by.
-fn kept_under(loaded: &LoadedProject) -> PathBuf {
+pub(super) fn kept_under(loaded: &LoadedProject) -> PathBuf {
     fs::canonicalize(&loaded.path).unwrap_or_else(|_| absolute_path(&loaded.path))
 }
 
@@ -629,6 +632,7 @@ pub fn stage_project_cached(
         validate_project(loaded)?;
         return Ok(unstaged_project(loaded));
     }
+    let kept = kept.or_else(|| left_copy::take(loaded, &project));
     let inputs = Arc::new(projection_inputs(loaded)?);
     let (mut kept, other_files) =
         CachedProjection::now(loaded, project, kept, inputs, changed_sources)?;
@@ -864,7 +868,7 @@ impl CachedProjection {
                 copy_directory_tree(&staged, &copy.0.join(service))?;
             }
         }
-        share_cached_script_naming(&self.copy.0, &copy.0);
+        take_script_namings(&copy.0, script_namings_below(&self.copy.0));
         self.copy = Arc::new(copy);
         Ok(())
     }
@@ -915,7 +919,11 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
     let mut roots = BTreeSet::new();
     let mut store_roots = BTreeSet::new();
     projection_input_roots(loaded, &mut roots, &mut store_roots, &mut BTreeSet::new())?;
-    let mut inputs = ProjectionInputs::default();
+    let mut inputs = ProjectionInputs {
+        taken: SystemTime::now(),
+        roots: HashMap::new(),
+        stamps: HashMap::new(),
+    };
     for root in &roots {
         if roots
             .iter()
@@ -946,7 +954,7 @@ fn projection_inputs(loaded: &LoadedProject) -> Result<ProjectionInputs> {
 
 /// What stands at and below `root`, but for the private folders of git and
 /// Renium. An entry that cannot be read is left to the staging pass to report.
-fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> {
+pub(super) fn stamps_below(root: &Path) -> Vec<(PathBuf, ProjectionInputStamp)> {
     let stamp = |path: PathBuf, metadata: fs::Metadata| match metadata.is_dir() {
         true => (path, ProjectionInputStamp::Directory),
         false => {
@@ -3235,7 +3243,7 @@ fn stage_sync_rule(
         record.transforms.push(ProjectionTransform {
             target: target.clone(),
             source: source.to_path_buf(),
-            script_class_name,
+            script_class_name: script_class_name.map(Cow::Borrowed),
             format: AdapterFormat::parse(&middleware),
         });
         Ok(())
@@ -3245,7 +3253,7 @@ fn stage_sync_rule(
         "modulescript" | "serverscript" | "clientscript" | "pluginscript" => {
             let source_text = fs::read_to_string(source)
                 .with_context(|| format!("{} is not UTF-8", source.display()))?;
-            let class_name = script_class_name.expect("script middleware has a class");
+            let class_name = script_class_name.context("Script middleware has a class")?;
             let mut properties =
                 Map::from_iter([("Source".to_string(), Value::String(source_text))]);
             if middleware == "pluginscript" {

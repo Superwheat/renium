@@ -18,15 +18,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
+use crate::automation::tools::script_files;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
-    LoadedProject, forget_projection, load_project, stage_one_service, stage_project,
-    stage_project_cached, stage_to_read,
+    LoadedProject, forget_projection, leave_projection, load_project, stage_one_service,
+    stage_project, stage_project_cached, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -91,7 +93,7 @@ impl Project {
 
     /// Writes text no earlier write of this run had, of another length than
     /// the file holds now: the kept copy tells a changed file by its size
-    /// and time.
+    /// and time. Half of the files are old, as most of a project's are.
     fn write(&mut self, path: &Path) -> Result<(), String> {
         self.counter += 1;
         let mut text = format!("return {}\n", self.counter);
@@ -100,7 +102,13 @@ impl Project {
             text.push('\n');
         }
         fs::create_dir_all(path.parent().unwrap()).map_err(text_of)?;
-        fs::write(path, text).map_err(text_of)
+        fs::write(path, text).map_err(text_of)?;
+        if self.counter.is_multiple_of(2) {
+            let written = SystemTime::now() - Duration::from_secs(3600 - self.counter as u64);
+            let file = fs::File::options().write(true).open(path);
+            (file.and_then(|file| file.set_modified(written))).map_err(text_of)?;
+        }
+        Ok(())
     }
 
     /// One edit; returns what it did and the paths it touched.
@@ -395,11 +403,22 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             // of them, and older than the files of the next step.
             let reads_first = rng.below(2) == 0;
             if reads_first {
-                if rng.below(4) == 0 {
-                    forget_projection(&project_file);
+                match rng.below(6) {
+                    0 => forget_projection(&project_file),
+                    1 | 2 => drop(leave_projection(&project_file)),
+                    _ => {}
                 }
                 differences_read(&loaded, fresh.root(), &mut rng)
                     .map_err(|difference| format!("step {step}: {difference}"))?;
+            }
+            if rng.below(4) == 0 {
+                let left = leave_projection(&project_file);
+                // A system cleans old files out of the temporary folder.
+                if rng.below(3) == 0
+                    && let Some(script) = script_files(&left).first()
+                {
+                    fs::remove_file(script).map_err(text_of)?;
+                }
             }
             let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let difference =

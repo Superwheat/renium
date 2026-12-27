@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -7,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -32,6 +34,7 @@ use crate::system::files::{
 
 mod adapter_format;
 mod jsonc;
+mod left_copy;
 mod model_json;
 mod parts;
 mod projection;
@@ -90,27 +93,49 @@ type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
 /// Every file and folder a staged copy was built from, as it was on disk
 /// then. An entry is named by its source root and its path below that root,
 /// so two spellings of the project folder name the same entries.
-#[derive(Default)]
+#[derive(Serialize, Deserialize)]
 struct ProjectionInputs {
+    /// When the first of them was looked at.
+    taken: SystemTime,
     roots: HashMap<String, PathBuf>,
     stamps: HashMap<(String, PathBuf), ProjectionInputStamp>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ProjectionInputStamp {
     Directory,
-    File(u64, Option<std::time::SystemTime>),
+    File(u64, Option<SystemTime>),
 }
 static PROJECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, ProjectionCacheEntry>>> = OnceLock::new();
 
+/// Ends what this process keeps of staged copies, and leaves those that no
+/// command reads to the next process.
 pub(crate) fn drop_projection_cache() -> usize {
     let Some(cache) = PROJECTION_CACHE.get() else {
         return 0;
     };
-    let mut cache = cache.lock_recover();
-    let entries = cache.len();
-    cache.clear();
-    entries
+    let entries = std::mem::take(&mut *cache.lock_recover());
+    for (project, entry) in &entries {
+        let kept = entry.try_lock().ok().and_then(|mut kept| kept.take());
+        if let Some(kept) = kept {
+            // One that cannot be left is composed again when it is needed.
+            _ = left_copy::leave(project, kept);
+        }
+    }
+    entries.len()
+}
+
+/// Leaves one project's kept staged copy as a process does when it ends, and
+/// tells where.
+#[cfg(test)]
+pub(crate) fn leave_projection(project: &Path) -> PathBuf {
+    let key = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let cache = PROJECTION_CACHE.get();
+    let entry = cache.and_then(|cache| cache.lock_recover().remove(&key));
+    if let Some(kept) = entry.and_then(|entry| entry.lock_recover().take()) {
+        left_copy::leave(&key, kept).unwrap();
+    }
+    left_copy::place(&key)
 }
 
 /// Drops one project's kept staged copy, so its next staging starts from
@@ -122,6 +147,7 @@ pub(crate) fn forget_projection(project: &Path) {
         .get()
         .and_then(|cache| cache.lock_recover().remove(&key));
     drop(entry.and_then(|entry| entry.lock_recover().take()));
+    _ = fs::remove_dir_all(left_copy::place(&key));
 }
 
 thread_local! {
@@ -557,7 +583,7 @@ impl ExportNaming {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectScriptNaming {
     pub extension: ScriptExtensionPolicy,
     pub server_suffix: String,
@@ -938,7 +964,7 @@ pub struct ProjectionStage {
 }
 
 /// What staging a service found, beside what it wrote into the copy.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct StageRecord {
     transforms: Vec<ProjectionTransform>,
     /// What the metadata sidecars give of the instances they describe.
@@ -956,6 +982,7 @@ struct StageRecord {
     /// Whether the staged store is more than the bytes of one store.
     composed: bool,
     /// The staged stores, changed here until the service is complete.
+    #[serde(skip)]
     documents: BTreeMap<PathBuf, SettingsBytecode>,
 }
 
@@ -980,14 +1007,17 @@ impl Drop for StageRoot {
         let name = self.0.file_name().unwrap_or_default();
         STAGED_PROJECTS.lock_recover().remove(name);
         remove_cached_script_naming(&self.0);
-        discard_directory(&self.0);
+        if self.0.exists() {
+            discard_directory(&self.0);
+        }
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct ProjectionTransform {
     target: Vec<String>,
     source: PathBuf,
-    script_class_name: Option<&'static str>,
+    script_class_name: Option<Cow<'static, str>>,
     /// What the file is where it is no script.
     format: Option<AdapterFormat>,
 }
@@ -1000,6 +1030,7 @@ impl ProjectionTransform {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct ProjectionIdentity {
     source: PathBuf,
     settings_id: String,
@@ -1092,9 +1123,9 @@ impl ProjectionStage {
             .collect()
     }
 
-    pub fn transformed_scripts(&self) -> impl Iterator<Item = (&[String], &Path, &'static str)> {
+    pub fn transformed_scripts(&self) -> impl Iterator<Item = (&[String], &Path, &str)> {
         self.transforms().filter_map(|transform| {
-            transform.script_class_name.map(|class_name| {
+            transform.script_class_name.as_deref().map(|class_name| {
                 (
                     transform.target.as_slice(),
                     transform.source.as_path(),
@@ -1293,7 +1324,7 @@ impl ReverseOwner {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ProjectionFieldOwner {
     target: Vec<String>,
     /// The file that gives the fields, for a node of the project's own tree
@@ -3180,21 +3211,26 @@ pub(crate) fn remove_cached_script_naming(root: &Path) {
     }
 }
 
-/// Gives a copy of a staged folder the script names of the original.
-fn share_cached_script_naming(source: &Path, destination: &Path) {
-    let source = absolute_path(source);
-    let destination = absolute_path(destination);
+/// The script names of a staged folder and of those below it that have their
+/// own.
+fn script_namings_below(folder: &Path) -> Vec<(PathBuf, ProjectScriptNaming)> {
+    let folder = absolute_path(folder);
     let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache.lock_recover();
-    let shared = cache
-        .iter()
-        .filter_map(|(path, naming)| {
-            path.strip_prefix(&source)
-                .ok()
-                .map(|relative| (destination.join(relative), naming.clone()))
-        })
-        .collect::<Vec<_>>();
-    cache.extend(shared);
+    let cache = cache.lock_recover();
+    let below = cache.iter().filter_map(|(path, naming)| {
+        let below = path.strip_prefix(&folder).ok()?;
+        Some((below.to_path_buf(), naming.as_ref().clone()))
+    });
+    below.collect()
+}
+
+/// Gives a staged folder the script names of another copy of it.
+fn take_script_namings(folder: &Path, namings: Vec<(PathBuf, ProjectScriptNaming)>) {
+    let folder = absolute_path(folder);
+    let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let namings = namings.into_iter();
+    let namings = namings.map(|(below, naming)| (folder.join(below), Arc::new(naming)));
+    cache.lock_recover().extend(namings);
 }
 
 pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {

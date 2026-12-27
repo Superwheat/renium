@@ -148,13 +148,16 @@ pub(crate) fn path_word(path: &Path) -> String {
     crate::app::mcp::checks::quoted(&exact_path_key(path))
 }
 
-pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
+/// A name that says which process gave it, and that no other has.
+pub(crate) fn unique_name(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let (stamp, process) = (current_millis(), std::process::id());
-    create_new_directory(parent, |_| {
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}{process}-{stamp}-{count}")
-    })
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{process}-{stamp}-{count}")
+}
+
+pub(crate) fn create_unique_directory(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    create_new_directory(parent, |_| unique_name(prefix))
 }
 
 /// Makes the first folder of those `named` gives a number from 0 on that
@@ -233,13 +236,7 @@ pub(crate) fn clear_directory(path: &Path, parent: &Path) -> io::Result<()> {
 }
 
 fn moved_to_trash(path: &Path, parent: &Path) -> io::Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let trash = parent.join(format!(
-        "{TRASH_PREFIX}{}-{}-{}",
-        std::process::id(),
-        current_millis(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let trash = parent.join(unique_name(TRASH_PREFIX));
     fs::rename(path, &trash)?;
     Ok(trash)
 }
@@ -324,6 +321,12 @@ fn wait_for_discards_in(is_awaited: impl Fn(&Path) -> bool) {
 /// copies of projects in.
 pub(crate) const KEPT_STAGE_PREFIX: &str = "renium-projection-";
 
+/// Those of them that a process left when it ended (`left_copy`).
+pub(crate) const LEFT_STAGE_PREFIX: &str = "renium-composed-";
+
+/// How long one is there that nobody takes.
+const LEFT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// Whether a path is that of such a copy or in one.
 pub(crate) fn is_kept_stage(path: &Path) -> bool {
     path.iter()
@@ -345,6 +348,17 @@ fn sweep_abandoned_trash(parent: &Path) {
     let current_pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
+        if name.to_string_lossy().starts_with(LEFT_STAGE_PREFIX) {
+            let written = entry.metadata().and_then(|folder| folder.modified()).ok();
+            let age = written.and_then(|written| written.elapsed().ok());
+            // Under another name first: a process may want it just now.
+            if age.is_some_and(|age| age > LEFT_FOR)
+                && let Ok(trash) = moved_to_trash(&entry.path(), parent)
+            {
+                remove_folder(&trash);
+            }
+            continue;
+        }
         let Some(pid) = name
             .to_str()
             .and_then(|value| {
