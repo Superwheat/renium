@@ -1,0 +1,168 @@
+// Plays Studio, which looks for a mesh until it is there, in and outside of a
+// task of a test.
+#include <cstdio>
+#ifdef _WIN32
+#include "../renium_mesh_wait_windows.h"
+#define STUDIO __declspec(noinline)
+static bool holdsForeground() { return false; }
+#elif defined(__aarch64__)
+#include <mach-o/dyld.h>
+
+#include "../renium_mesh_wait_macos.h"
+#define STUDIO __attribute__((optnone, noinline))
+#endif
+
+#if defined(_WIN32) || defined(__aarch64__)
+using namespace renium_mesh_wait;
+
+static int failures = 0, looks = 0, comesAfter = 0;
+
+static void check(bool holds, const char* what)
+{
+    if (!holds)
+        std::printf("%s\n", what), ++failures;
+}
+
+static int look() { return ++looks == comesAfter ? 1 : kPending; }
+
+#ifdef _WIN32
+static STUDIO void* studioFetches(void* provider, void* found, const Content* content, double priority,
+    void* a, void* b, int* status, void* c, void* d, void* e, void* f, void* g)
+{
+    check(provider == &failures && content && priority == 0.5 && !a && b == &looks && c == found && !d && e == provider
+            && !f && g == &comesAfter,
+        "an argument is lost");
+    *status = look();
+    return found;
+}
+
+static bool fetches(const Content& content, int& status)
+{
+    void* found = nullptr;
+    return studioFetches(&failures, &found, &content, 0.5, nullptr, &looks, &status, &found, nullptr, &failures, nullptr,
+               &comesAfter)
+        == &found;
+}
+
+static void name(Content& content, const char* const& uri)
+{
+    content.uri.size = std::strlen(uri);
+    content.uri.capacity = std::max<std::size_t>(content.uri.size, 15);
+    std::memcpy(content.uri.text, content.uri.capacity > 15 ? static_cast<const void*>(&uri) : uri,
+        content.uri.capacity > 15 ? sizeof(uri) : content.uri.size);
+}
+#else
+static STUDIO Found studioFetches(void* provider, const Content* content, void* a, void* b, int* status, void* c, void* d,
+    void* e, double priority, void* f, void* g)
+{
+    check(provider == &failures && content && priority == 0.5 && !a && b == &looks && c == status && !d && e == provider
+            && !f && g == &comesAfter,
+        "an argument is lost");
+    *status = look();
+    return {provider, status};
+}
+
+static __attribute__((always_inline)) bool fetches(const Content& content, int& status)
+{
+    const Found found =
+        studioFetches(&failures, &content, nullptr, &looks, &status, &status, nullptr, &failures, 0.5, nullptr, &comesAfter);
+    return found.content == &failures && found.owner == &status;
+}
+
+static void name(Content& content, const char* uri) { content.uri = uri; }
+#endif
+
+// How often Studio looks until it knows how it went, which it leaves in `status`.
+static STUDIO int studioWaits(const char* uri, int& status)
+{
+    constexpr int kForGood = 50;
+    Content content{};
+    name(content, uri);
+    looks = 0;
+    do
+        check(fetches(content, status), "what the fetch returns is lost");
+    while (!status && looks < kForGood);
+    return looks;
+}
+
+static STUDIO int studioRunsTask(const char* uri, int& status)
+{
+    const int count = studioWaits(uri, status);
+    check(count > 0, "a task did not look");
+    return count;
+}
+
+#ifdef _WIN32
+static RUNTIME_FUNCTION rangeOf(const void* function)
+{
+    DWORD64 base = 0;
+    return *RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(function), &base, nullptr);
+}
+
+// Leaves what Renium finds in Studio's program where Studio looks for it.
+static void leavePlaces(const BYTE* image)
+{
+    wchar_t folder[MAX_PATH]{};
+    GetTempPathW(ARRAYSIZE(folder), folder);
+    const auto place = std::filesystem::path(folder) / (L"renium-mesh-wait-" + std::to_wstring(GetCurrentProcessId()));
+    SetEnvironmentVariableW(L"LOCALAPPDATA", place.c_str());
+    std::filesystem::create_directories(place / L"Renium");
+    const auto waits = rangeOf(reinterpret_cast<void*>(studioWaits)), runs = rangeOf(reinterpret_cast<void*>(studioRunsTask));
+    const auto fetches = static_cast<std::uint32_t>(reinterpret_cast<const BYTE*>(studioFetches) - image);
+    std::ofstream text(renium_panels::placesFile(image));
+    text << std::hex << "track 1 2\n";
+    for (std::uint32_t at = waits.BeginAddress; at + 5 <= waits.EndAddress; ++at)
+        if (renium_panels::isAsKnown(image, {"fetch", at, fetches}))
+            text << "fetch " << at << ' ' << fetches << '\n';
+    text << "tasks " << runs.BeginAddress << ' ' << runs.EndAddress << '\n';
+}
+
+static void change()
+{
+    const auto* image = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
+    install();
+    check(!fetch, "calls were changed without a file");
+    leavePlaces(image);
+    install();
+    check(fetch, "the calls of the file were not found");
+    std::filesystem::remove_all(renium_panels::placesFile(image).parent_path().parent_path());
+}
+#else
+static std::uintptr_t callIn(const void* function, const void* called)
+{
+    auto at = reinterpret_cast<std::uintptr_t>(function);
+    while (*reinterpret_cast<const std::uint32_t*>(at) != callOf(at, reinterpret_cast<std::uintptr_t>(called)))
+        at += 4;
+    return at;
+}
+
+static void change()
+{
+    const auto waits = reinterpret_cast<void*>(studioWaits), runs = reinterpret_cast<void*>(studioRunsTask);
+    const auto call = callIn(waits, reinterpret_cast<void*>(studioFetches));
+    const Range doesTasks{static_cast<const char*>(runs), reinterpret_cast<const char*>(callIn(runs, waits) + 4)};
+    const auto fetches = reinterpret_cast<std::uintptr_t>(studioFetches);
+    const auto* image = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
+    std::string error;
+    check(!install(image, call + 4, fetches, doesTasks, error) && !fetch, "another instruction was changed");
+    check(install(image, call, fetches, doesTasks, error) && install(image, call, fetches, doesTasks, error), error.c_str());
+}
+#endif
+
+int main()
+{
+    constexpr char kOwn[] = "rbxruntime://RBX0123456789ABCDEF", kPublished[] = "rbxassetid://1234567890";
+    int status = 0;
+    change();
+    check(studioWaits(kOwn, status) == 50 && !status, "a wait outside of a task ended");
+    check(studioRunsTask(kPublished, status) == 50 && !status, "a wait for a published mesh ended");
+    comesAfter = 4;
+    check(studioRunsTask(kOwn, status) == 4 && status == 1, "a mesh that came was lost");
+    comesAfter = 0;
+    check(studioRunsTask(kOwn, status) == 10 && status == kFailed, "a wait in a task went on");
+    check(studioRunsTask(kOwn, status) == 1 && status == kFailed, "the next wait began anew");
+    return failures;
+}
+#else
+int main() {}
+#endif
