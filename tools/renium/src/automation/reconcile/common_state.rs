@@ -72,9 +72,13 @@ pub(crate) struct SentEdit {
     stores: EditedStores,
 }
 
-/// The stores that a command changed, by their paths, once something read them.
+/// The stores that a command changed, by their paths, and what the last sync
+/// left of them, by its digest, once something read them.
 #[derive(Clone, Default)]
-struct EditedStores(Arc<Mutex<BTreeMap<PathBuf, Arc<EditedStore>>>>);
+struct EditedStores {
+    sides: Arc<Mutex<BTreeMap<PathBuf, Arc<EditedStore>>>>,
+    last: Arc<Mutex<BTreeMap<String, Arc<Vec<u8>>>>>,
+}
 
 impl std::fmt::Debug for EditedStores {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,10 +106,10 @@ impl EditedStore {
     fn edited_rows(&self) -> Result<[Rows; 2]> {
         let edited = self.edited()?;
         let [then, now] = self.sides.each_ref().map(|store| store.document());
-        let sides = [then?, now?].map(|document| Rows::named(document, edited));
-        let ids = sides.iter().flat_map(|side| side.at.keys());
-        let ids = ids.cloned().collect::<AHashSet<_>>();
-        Ok(sides.map(|side| Rows::named(side.document, &ids)))
+        let [mut then, mut now] = [then?, now?].map(|document| Rows::named(document, edited));
+        then.find(now.at.keys());
+        now.find(then.at.keys());
+        Ok([then, now])
     }
 }
 
@@ -133,7 +137,7 @@ impl SentEdit {
         kept: &KeptPieces<'_>,
         (path, sides): (&PathBuf, &Sides),
     ) -> Result<Option<Arc<EditedStore>>> {
-        let mut stores = self.stores.0.lock_recover();
+        let mut stores = self.stores.sides.lock_recover();
         if let Some(store) = stores.get(path) {
             return Ok(Some(Arc::clone(store)));
         }
@@ -150,6 +154,18 @@ impl SentEdit {
         Ok(Some(store))
     }
 
+    /// The store at `path` as the last sync of `files` left it.
+    fn last_store(&self, files: &SyncedFiles, path: &Path) -> Option<Arc<Vec<u8>>> {
+        let digest = files.digest(path)?;
+        let mut last = self.stores.last.lock_recover();
+        if let Some(store) = last.get(digest) {
+            return Some(Arc::clone(store));
+        }
+        let store = Arc::new(files.kept(path)?);
+        last.insert(digest.to_string(), Arc::clone(&store));
+        Some(store)
+    }
+
     /// Begins to read the stores whose instances the command changed, and those
     /// of the last sync of `files`: the request asks about them once it knows
     /// what Studio changed.
@@ -163,8 +179,9 @@ impl SentEdit {
                     && !same_structure_frame(&store.sides[0].bytes, &store.sides[1].bytes)
                 {
                     std::thread::scope(|threads| {
-                        let last = || files.kept(path).map(|last| Store::of(last).document());
-                        threads.spawn(last);
+                        let last = || edit.last_store(&files, path);
+                        threads
+                            .spawn(|| last().map(|last| SettingsBytecode::held_structure(&last)));
                         store.edited().map(drop)
                     })?;
                 }
@@ -226,7 +243,7 @@ impl SentEdit {
         let entry = [SyncHistory::of_id(root, &self.entry)?];
         let kept = KeptPieces::of(&entry);
         for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
-            let last = files.kept(path);
+            let last = self.last_store(files, path);
             let last = last.filter(|last| sides[0].as_ref() != Some(&held(last).0));
             let known = files.hashes.contains_key(path);
             let reordered = known.then(|| reordered(path)).flatten();
@@ -268,9 +285,13 @@ impl SentEdit {
                 }
             }
             let service = bytecode_service_name(&stands.document, path, "");
-            let was = before.values_at(&then.at_ids(edited))?;
+            let (was, values) = rayon::join(
+                || before.values_at(&then.at_ids(edited)),
+                || after.values_at(&stands.at_ids(edited)),
+            );
+            let (was, values) = (was?, values?);
             let mut leads_out = false;
-            for (id, now) in &after.values_at(&stands.at_ids(edited))? {
+            for (id, now) in &values {
                 let given = |(name, value): &(&String, &Value)| {
                     let was = was.get(id).and_then(|was| was.properties.get(*name));
                     was != Some(*value)
@@ -287,10 +308,8 @@ impl SentEdit {
                 }
             }
             leads_out &= !known;
-            let then = Rows::named(
-                Arc::clone(&then.document),
-                then.at.keys().chain(&named).collect::<Vec<_>>(),
-            );
+            let mut then = then.clone();
+            then.find(&named);
             let target = storage::store_target(path).unwrap_or_default();
             let may_be_apart = |parent: &String| {
                 reordered.as_ref().is_none_or(|parents| {
@@ -327,7 +346,7 @@ impl SentEdit {
         let kept = KeptPieces::of(&entry);
         let (mut chosen, mut left_any) = (NamesakesNotPlaced::default(), false);
         for (path, sides) in entry[0].changed().filter(|(path, _)| is_store_path(path)) {
-            let last = files.kept(path);
+            let last = self.last_store(files, path);
             if last.as_ref().map(|last| held(last).0) == sides[0] {
                 continue;
             }
@@ -2231,10 +2250,22 @@ impl Rows {
         document: Arc<SettingsBytecode>,
         ids: impl IntoIterator<Item = &'a String>,
     ) -> Self {
-        let ids = ids.into_iter().collect::<AHashSet<_>>();
-        let instances = &document.instances;
+        let at = Arc::default();
+        let mut rows = Self { document, at };
+        rows.find(ids);
+        rows
+    }
+
+    /// Takes in those that `ids` name too, and what holds them.
+    fn find<'a>(&mut self, ids: impl IntoIterator<Item = &'a String>) {
+        let ids = ids.into_iter().filter(|id| !self.at.contains_key(*id));
+        let ids = ids.collect::<AHashSet<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let instances = &self.document.instances;
         let rows = (instances.par_iter()).positions(|row| ids.contains(&row.settings_id));
-        let mut at = AHashMap::new();
+        let at = Arc::make_mut(&mut self.at);
         for row in rows.collect::<Vec<_>>() {
             let mut above = Some(row);
             while let Some(row) = above
@@ -2243,8 +2274,6 @@ impl Rows {
                 above = instances[row].parent_index;
             }
         }
-        let at = Arc::new(at);
-        Self { document, at }
     }
 
     fn document_mut(&mut self) -> &mut SettingsBytecode {
