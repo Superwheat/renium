@@ -3559,6 +3559,69 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_path_leads_to_its_file_by_the_names_of_the_files() {
+        let root = crate::tests::support::temp_dir("script-by-place");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let tree = json!({"ReplicatedStorage": {
+            "Lib": {"$path": "lib"},
+            "One": {"$path": "single.luau"},
+        }});
+        for (file, text) in [
+            ("src/ReplicatedStorage/Shop/init.luau", "return 1"),
+            ("src/ReplicatedStorage/Shop/Prices.v2.luau", "return 1"),
+            ("src/ReplicatedStorage/Twin.luau", "return 1"),
+            ("src/ReplicatedStorage/Twin_1.luau", "return 1"),
+            ("src/ServerScriptService/Main.server.luau", "print(1)"),
+            ("lib/init.luau", "return 1"),
+            ("lib/Util.luau", "return 1"),
+            ("single.luau", "return 1"),
+            (
+                "renium.project.jsonc",
+                &json!({"schemaVersion": 1, "tree": tree}).to_string(),
+            ),
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let source = root.join("src");
+        let mapping = super::ScriptMapping::new(&root, &source);
+        for (named, file) in [
+            (
+                "game.ReplicatedStorage.Shop",
+                "src/ReplicatedStorage/Shop/init.luau",
+            ),
+            (
+                "ReplicatedStorage.Shop.Prices.v2",
+                "src/ReplicatedStorage/Shop/Prices.v2.luau",
+            ),
+            (
+                "ServerScriptService.Main",
+                "src/ServerScriptService/Main.server.luau",
+            ),
+            ("ReplicatedStorage.Lib", "lib/init.luau"),
+            ("ReplicatedStorage.Lib.Util", "lib/Util.luau"),
+            ("ReplicatedStorage.One", "single.luau"),
+        ] {
+            let found = mapping.file(named).map_err(|error| error.0.m);
+            assert_eq!(found.unwrap(), file);
+            assert_eq!(mapping.first_file(named).unwrap(), file);
+        }
+        assert_eq!(mapping.first_file("ReplicatedStorage.Lib.Main"), None);
+        assert_eq!(mapping.first_file("CorePackages.Shop"), None);
+        assert!(mapping.built.get().is_none(), "The names were enough");
+        let path = mapping.instance_path(&root.join("lib/Util.luau"));
+        let path = path.map_err(|error| error.0.m).unwrap();
+        assert_eq!(path.as_deref(), Some("ReplicatedStorage.Lib.Util"));
+        let twin = mapping.file("ReplicatedStorage.Twin");
+        let twin = twin.map_err(|error| error.0.m).unwrap();
+        assert_eq!(twin, "src/ReplicatedStorage/Twin.luau");
+        assert!(mapping.file("ReplicatedStorage.Shop.Prices").is_err());
+    }
+
+    #[test]
     fn a_read_target_names_lines_or_functions_after_its_path() {
         let named = |target| {
             let (path, lines, functions) = super::split_target(target);
