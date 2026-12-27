@@ -2732,8 +2732,11 @@ fn push_compared_project(
         *unheld = stage.unheld();
         // A later push would take an edit of these files for one to send.
         cache_input = cache_input.filter(|_| unheld.is_empty());
-    } else {
-        sent_aside(&pair_state(context, bridge)?.state, |_| true)?;
+    }
+    let edited = keeps_studio_changes.then(|| stage.edited());
+    if edited.as_ref().is_none_or(|edited| !edited.is_empty()) {
+        let is_sent = |path: &Path| edited.as_ref().is_none_or(|edited| edited.contains(path));
+        sent_aside(&pair_state(context, bridge)?.state, is_sent)?;
     }
     let prior_differing_services = collect_prior_differing_services(
         context,
