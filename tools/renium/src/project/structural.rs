@@ -9,10 +9,11 @@ use crate::bytecode::edit::{
     instance_path_parts_key, path_ordinals_from_value, path_segments_from_value,
 };
 use crate::bytecode::references::{PlacedStores, set_reference_target};
+use crate::editor::sync::is_lua_source_class;
 use crate::editor::types::EditorInstancePath;
 use crate::settings::bytecode::{
-    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, for_each_reference,
-    visit_reference_objects_mut,
+    SETTINGS_REFERENCE_SELECTOR_KEYS, SettingsBytecode, SettingsBytecodeInstance,
+    for_each_reference, visit_reference_objects_mut,
 };
 use crate::settings::tree::editor_service_root_index;
 
@@ -281,6 +282,13 @@ fn index_document_locations<'a>(
     locations
 }
 
+/// Whether an instance can be the other later: a folder turns into a script,
+/// and a script into another kind of one, by the files in it.
+fn of_one_kind(was: &SettingsBytecodeInstance, is: &SettingsBytecodeInstance) -> bool {
+    let by_files = |class: &str| class == "Folder" || is_lua_source_class(class);
+    was.class_name == is.class_name || by_files(&was.class_name) && by_files(&is.class_name)
+}
+
 pub(crate) fn moved_references_between_documents(
     before: &BTreeMap<String, SettingsBytecode>,
     after: &BTreeMap<String, SettingsBytecode>,
@@ -332,8 +340,10 @@ pub(crate) fn moved_references_between_documents(
             (old_entry, new_entry)
         {
             if bp != ap
-                && before_docs[*bs].1.instances[*bi].class_name
-                    == after_docs[*as_].1.instances[*ai].class_name
+                && of_one_kind(
+                    &before_docs[*bs].1.instances[*bi],
+                    &after_docs[*as_].1.instances[*ai],
+                )
             {
                 moved_pairs.push((*bs, *bi, *as_, *ai));
             }
@@ -352,8 +362,10 @@ pub(crate) fn moved_references_between_documents(
             .filter(|(_, _, ap)| !old_slice.iter().any(|(_, _, bp)| bp == ap))
             .collect();
         if let ([(bs, bi, _)], [(as_, ai, _)]) = (removed.as_slice(), added.as_slice())
-            && before_docs[*bs].1.instances[*bi].class_name
-                == after_docs[*as_].1.instances[*ai].class_name
+            && of_one_kind(
+                &before_docs[*bs].1.instances[*bi],
+                &after_docs[*as_].1.instances[*ai],
+            )
         {
             moved_pairs.push((*bs, *bi, *as_, *ai));
         }

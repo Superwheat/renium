@@ -1994,6 +1994,9 @@ impl Coordinator {
         let places = PlacesTaken::of((root, &state), [&editor, &studio, &merged], &changes)?;
         let named = places.name_in(&mut merged)?;
         changes.editor.extend(named.iter().cloned());
+        let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
+            super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
+        };
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -2019,6 +2022,7 @@ impl Coordinator {
                 let mut studio = studio;
                 overlay_snapshot_paths(&mut studio, &merged, &named);
                 apply_snapshot_paths(&stage.project_root, &named, &merged)?;
+                stage.note_placed(named.iter().filter(|path| keeps_ids(path, &merged)));
                 publish_captured_studio(
                     context,
                     bridge,
@@ -2147,13 +2151,8 @@ impl Coordinator {
             }
             stage.note_placed(
                 (changes.editor.intersection(&changes.studio))
-                    .filter(|path| !captured_again.contains(*path))
-                    .filter(|path| {
-                        super::unlike_rows::keeps_ids(
-                            editor.entries.get(*path),
-                            merged.entries.get(*path),
-                        )
-                    }),
+                    .chain(&named)
+                    .filter(|path| !captured_again.contains(*path) && keeps_ids(path, &merged)),
             );
             log_reconcile_timing("readback capture", phase);
             let phase = Instant::now();

@@ -36,13 +36,14 @@ use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::generate_project_sourcemap;
 use crate::project::storage::store_key;
 use crate::project::structural::{
-    NamedById, moved_references_between_documents, rewrite_moved_references, store_paths,
+    MovedReference, NamedById, moved_references_between_documents, rewrite_moved_references,
+    store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_values;
-use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
+use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode, holds_any_string_set};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::import::{
     DirectImportDispatcher, DirectImportRoots, SourcemapWriter, build_service_state_from_instances,
@@ -990,23 +991,18 @@ impl ExportProjectStage {
         Ok(vec![project_root.join(&self.import_src_dir)])
     }
 
-    /// Has the stores beside the `published` ones name what moves there by its
-    /// new place, and what the `lost` ones that Studio gives back hold by its
-    /// place there. Of the pulled stores those do that the files `kept`, or
-    /// that hold work of their `own` beside Studio's. Answers the stores that
-    /// changes, and which of those beside have work that Studio does not.
+    /// Has the stores name what the pull moves by its new place: those of the
+    /// files where Studio moved it or gives back the store that has it, and
+    /// those `pulled` where it stands elsewhere in the files. Answers the
+    /// stores that changes, and which of those that are not pulled have work
+    /// that Studio does not.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
-        [published, lost]: [&[PathBuf]; 2],
-        [kept, own]: [&[PathBuf]; 2],
+        pulled: &PulledStores<'_>,
     ) -> Result<[Vec<PathBuf>; 2]> {
         let mut updated = BTreeSet::new();
         let mut unsynced = Vec::new();
-        let changed_stores = published
-            .iter()
-            .map(|relative| exact_path_key(relative))
-            .collect::<HashSet<_>>();
         let mut seen_store_sets = HashSet::new();
         for current_source_root in self.source_roots(project_root)? {
             // The stores of a source root are where its layout keeps them,
@@ -1019,86 +1015,46 @@ impl ExportProjectStage {
             if !seen_store_sets.insert(store_key) {
                 continue;
             }
-            let mut before = BTreeMap::new();
-            let mut after = BTreeMap::new();
-            let document_pairs = stores
-                .par_iter()
-                .map(|(service, current_path)| -> Result<Option<_>> {
-                    let Ok(relative) = current_path.strip_prefix(project_root) else {
-                        return Ok(None);
-                    };
-                    if !changed_stores.contains(&exact_path_key(relative)) {
-                        return Ok(None);
-                    }
-                    let (current, staged) = (
-                        fs::read(current_path)?,
-                        fs::read(self.project_root.join(relative))?,
-                    );
-                    if same_structure_frame(&current, &staged) {
-                        return Ok(None);
-                    }
-                    let (current, staged) = rayon::join(
-                        || SettingsBytecode::decode_structure(&current),
-                        || SettingsBytecode::decode_structure(&staged),
-                    );
-                    Ok(Some((service.clone(), current?, staged?)))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (service, current, staged) in document_pairs.into_iter().flatten() {
-                before.insert(service.clone(), current);
-                after.insert(service, staged);
-            }
-            let placed = stores.values().next();
-            let placed =
-                placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
-            let moved = moved_references_between_documents(&before, &after, &placed);
-            let given_back = self.stores_given_back(project_root, lost, &stores)?;
-            if moved.is_empty() && given_back.is_empty() {
-                continue;
-            }
-            let mut source_path_segments = moved
-                .keys()
-                .filter_map(|key| key.split_once('\u{1}').map(|(path, _)| path))
-                .map(|path| path.split('\0').map(ToString::to_string).collect())
-                .collect::<Vec<Vec<String>>>();
-            let services = given_back.keys().filter_map(|key| key.split('/').next());
-            source_path_segments.extend(services.map(|service| vec![service.to_string()]));
-            after.extend(given_back);
-            for current_path in stores.values() {
+            let lost = pulled.lost_beside(project_root, &stores);
+            let taken = pulled.places(project_root, &self.project_root, (&stores, &lost))?;
+            for current_path in stores.values().chain(lost.values()) {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
-                // Studio's references of now came with a pulled store.
-                let pulled =
-                    self.publish_baseline.contains_key(&relative) && !kept.contains(&relative);
-                if pulled && !own.contains(&relative) {
+                let from_studio = pulled.lost.contains(&relative)
+                    || (self.publish_baseline.contains_key(&relative)
+                        && !pulled.kept.contains(&relative));
+                let has_both = pulled.merged.contains_key(&relative);
+                if from_studio && !has_both && !pulled.brings(&relative) {
+                    continue;
+                }
+                let of_files = !from_studio || has_both;
+                let sought = taken.sought([of_files, from_studio]);
+                if sought.is_empty() {
                     continue;
                 }
                 let staged_path = self.project_root.join(&relative);
-                let baseline =
-                    collect_publish_hashes(project_root, std::slice::from_ref(&relative))?;
-                let held = baseline.get(&relative);
-                let synced = match (&self.last_sync, &self.pull_guard) {
-                    (Some(last), _) => {
-                        last.hashes.get(&relative).map(String::as_str) == publish_digest(held)
-                    }
-                    (None, Some(guard)) => guard.synced(&relative, held),
-                    (None, None) => true,
-                };
                 let Some(mut document) = SettingsBytecode::read_file_if_contains_any_string_set(
-                    if pulled { &staged_path } else { current_path },
-                    &source_path_segments,
+                    if from_studio {
+                        &staged_path
+                    } else {
+                        current_path
+                    },
+                    &sought,
                 )?
                 else {
                     continue;
                 };
-                let by_id = NamedById::of([&document], &after, &placed);
+                let by_id = NamedById::of([&document], &taken.stores, &taken.placed);
+                let moved = &taken.moved[usize::from(from_studio)];
                 let mut changed = false;
                 for instance in &mut document.instances {
                     let mut instance_changed = false;
                     let is_link = instance.class_name == "PackageLink";
+                    if is_link && from_studio {
+                        continue;
+                    }
                     for values in [&mut instance.properties, &mut instance.attributes] {
-                        instance_changed |= !is_link && by_id.refer(values);
-                        instance_changed |=
-                            !pulled && rewrite_moved_references(values, &moved, &after);
+                        instance_changed |= !is_link && of_files && by_id.refer(values);
+                        instance_changed |= rewrite_moved_references(values, moved, &taken.stores);
                     }
                     if instance_changed && is_link {
                         bail!(
@@ -1110,13 +1066,23 @@ impl ExportProjectStage {
                 if !changed {
                     continue;
                 }
+                let baseline =
+                    collect_publish_hashes(project_root, std::slice::from_ref(&relative))?;
+                let held = baseline.get(&relative);
+                let synced = match (&self.last_sync, &self.pull_guard) {
+                    (Some(last), _) => {
+                        last.hashes.get(&relative).map(String::as_str) == publish_digest(held)
+                    }
+                    (None, Some(guard)) => guard.synced(&relative, held),
+                    (None, None) => true,
+                };
                 self.publish_baseline.extend(baseline);
                 if let Some(parent) = staged_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
-                if !synced && !pulled && !kept.contains(&relative) {
+                if !synced && !from_studio && !pulled.kept.contains(&relative) {
                     unsynced.push(relative.clone());
                 }
                 self.publish_paths.push(relative);
@@ -1124,25 +1090,6 @@ impl ExportProjectStage {
         }
         normalize_owned_paths(&mut self.publish_paths);
         Ok([updated.into_iter().collect(), unsynced])
-    }
-
-    /// The `lost` stores as Studio has them, of those beside `stores`.
-    fn stores_given_back(
-        &self,
-        project_root: &Path,
-        lost: &[PathBuf],
-        stores: &BTreeMap<String, PathBuf>,
-    ) -> Result<BTreeMap<String, SettingsBytecode>> {
-        let mut given_back = BTreeMap::new();
-        for relative in lost {
-            let file = project_root.join(relative);
-            let beside = stores.values().any(|store| store.parent() == file.parent());
-            if beside && let Some(key) = store_key(&file) {
-                let store = fs::read(self.project_root.join(relative))?;
-                given_back.insert(key, SettingsBytecode::decode_structure(&store)?);
-            }
-        }
-        Ok(given_back)
     }
 
     /// Has the references of the pulled `stores` name the instances of the
@@ -1329,6 +1276,7 @@ impl ExportProjectStage {
             both,
             held,
             back,
+            merged,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
@@ -1336,7 +1284,8 @@ impl ExportProjectStage {
         log_phase("local work", phase);
         let phase = Instant::now();
         let mut left = kept.clone();
-        if repair_reference_paths {
+        let own_stores = !merged.is_empty() || kept.iter().any(|path| is_store_path(path));
+        if repair_reference_paths || own_stores {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
             let lost = (staged.iter())
@@ -1348,11 +1297,15 @@ impl ExportProjectStage {
                 })
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>();
-            let [repaired, mut unsynced] = self.stage_moved_reference_updates(
-                project_root,
-                [&settings_candidates, &lost],
-                [&kept, &own],
-            )?;
+            let stores = PulledStores {
+                changed: &settings_candidates,
+                lost: &lost,
+                kept: &kept,
+                merged: &merged,
+                beside: repair_reference_paths,
+            };
+            let [repaired, mut unsynced] =
+                self.stage_moved_reference_updates(project_root, &stores)?;
             refresh_publish_hashes(project_root, &mut current, &repaired)?;
             refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
             left.retain(|path| !repaired.contains(path));
@@ -1651,7 +1604,7 @@ impl ExportProjectStage {
                     && !current.contains_key(store)
             };
             let scope = edited_services(project_root, edited, (current, staged), left);
-            if let Some((pulled, held)) = self.merge_edits(
+            if let Some((pulled, held, stores)) = self.merge_edits(
                 guard,
                 files,
                 (&scope, &forms),
@@ -1662,7 +1615,7 @@ impl ExportProjectStage {
                 conflicts.retain(|path| !scope.contains(path));
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
-                found.back = pulled.back;
+                (found.back, found.merged) = (pulled.back, stores);
                 merged = scope;
             }
         }
@@ -1793,7 +1746,7 @@ impl ExportProjectStage {
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
         (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
         staged: &mut BTreeMap<PathBuf, PublishEntryState>,
-    ) -> Result<Option<(PulledEdits, StudioOverrides)>> {
+    ) -> Result<Option<(PulledEdits, StudioOverrides, BTreeMap<PathBuf, Vec<u8>>)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
         let studio = held_snapshot(staged, scope, [&self.project_root, project_root])?;
@@ -1888,7 +1841,13 @@ impl ExportProjectStage {
                 None => staged.remove(path),
             };
         }
-        Ok(Some((pulled, held)))
+        let stores = (studio.entries.into_iter())
+            .filter(|(path, _)| unlike.contains(path) && is_store_path(path))
+            .filter_map(|(path, entry)| match entry {
+                SnapshotEntry::File(store) => Some((path, store)),
+                _ => None,
+            });
+        Ok(Some((pulled, held, stores.collect())))
     }
 
     /// Undoes `swaps`, the latest first, and says what it could not undo.
@@ -1976,6 +1935,179 @@ impl ExportProjectStage {
     }
 }
 
+/// The stores of a pull.
+struct PulledStores<'a> {
+    /// Those both sides have, which it changes.
+    changed: &'a [PathBuf],
+    /// Those the files lack, which Studio gives back.
+    lost: &'a [PathBuf],
+    /// Those the files keep as they are.
+    kept: &'a [PathBuf],
+    /// Those with work of both sides, as Studio has them.
+    merged: &'a BTreeMap<PathBuf, Vec<u8>>,
+    /// Whether there are others beside them.
+    beside: bool,
+}
+
+/// The places instances have in the files after a pull.
+struct PulledPlaces {
+    /// Of those that stood elsewhere in the files, and of those that stand
+    /// elsewhere in Studio.
+    moved: [HashMap<String, MovedReference>; 2],
+    given_back: Vec<String>,
+    /// The stores that have them, by their `store_key`.
+    stores: BTreeMap<String, SettingsBytecode>,
+    placed: PlacedStores,
+}
+
+impl PulledPlaces {
+    /// Names of which a store that says one of the places as the files, as
+    /// Studio or as both did holds a set.
+    fn sought(&self, sides: [bool; 2]) -> Vec<Vec<String>> {
+        let moved = self.moved.iter().zip(sides).filter(|(_, side)| *side);
+        let paths = moved.flat_map(|(moved, _)| moved.keys());
+        let mut sought = paths
+            .filter_map(|key| key.split_once('\u{1}').map(|(path, _)| path))
+            .map(|path| path.split('\0').map(ToString::to_string).collect())
+            .collect::<Vec<Vec<String>>>();
+        if sides[0] {
+            sought.extend(self.given_back.iter().map(|service| vec![service.clone()]));
+        }
+        sought
+    }
+}
+
+impl PulledStores<'_> {
+    fn brings(&self, store: &PathBuf) -> bool {
+        self.changed.contains(store) || self.lost.contains(store)
+    }
+
+    /// The files of the lost ones beside `stores`, by their `store_key`.
+    fn lost_beside(
+        &self,
+        project_root: &Path,
+        stores: &BTreeMap<String, PathBuf>,
+    ) -> BTreeMap<String, PathBuf> {
+        let files = self.lost.iter().map(|store| project_root.join(store));
+        let beside = |file: &PathBuf| stores.values().any(|store| store.parent() == file.parent());
+        let keyed = |file: PathBuf| Some((store_key(&file)?, file));
+        files.filter(beside).filter_map(keyed).collect()
+    }
+
+    /// Where the `stores` and the `lost` ones have the instances after the
+    /// pull that `stage` holds.
+    fn places(
+        &self,
+        project_root: &Path,
+        stage: &Path,
+        (stores, lost): (&BTreeMap<String, PathBuf>, &BTreeMap<String, PathBuf>),
+    ) -> Result<PulledPlaces> {
+        let service = |key: &str| key.split('/').next().unwrap_or(key).to_string();
+        let refers = |store: &Path, key: &str| -> Result<bool> {
+            let store = read_file_if_present(store)?;
+            Ok(store.is_some_and(|store| holds_any_string_set(&store, &[vec![service(key)]])))
+        };
+        // What the pull brings can say Studio's places, and what it leaves
+        // those of the files.
+        let studio_says_place_in = |key: &str, store: &Path| -> Result<bool> {
+            for other in self.changed.iter().chain(self.lost) {
+                if other != store && refers(&stage.join(other), key)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let files_say_place_in = |key: &str, store: &Path| -> Result<bool> {
+            let kept = (self.kept.iter().filter(|path| is_store_path(path)))
+                .map(|kept| (kept, project_root));
+            for (other, root) in kept.chain(self.merged.keys().map(|merged| (merged, stage))) {
+                if other != store && refers(&root.join(other), key)? {
+                    return Ok(true);
+                }
+            }
+            Ok(self.beside)
+        };
+        let of_pull = |store: &Path| {
+            let same = exact_path_key(store);
+            self.kept.iter().any(|kept| kept == store)
+                || self.merged.contains_key(store)
+                || (self.changed.iter()).any(|changed| exact_path_key(changed) == same)
+        };
+        let mut said = Vec::new();
+        for (key, file) in stores {
+            if let Ok(store) = file.strip_prefix(project_root)
+                && of_pull(store)
+            {
+                let kept = self.kept.iter().any(|kept| kept == store);
+                let has_studios = kept || self.merged.contains_key(store);
+                let files = !kept && files_say_place_in(key, store)?;
+                let studio = has_studios && studio_says_place_in(key, store)?;
+                said.push((key, file, store, [files, studio]));
+            }
+        }
+        if !said.iter().any(|(.., said)| said.contains(&true)) {
+            said.clear();
+        }
+        let read = (said.par_iter())
+            .map(|&(key, file, store, said)| -> Result<Option<_>> {
+                let staged = read_file_if_present(&stage.join(store))?;
+                let (is, files, there) = match self.kept.iter().any(|kept| kept == store) {
+                    true => (Some(fs::read(file)?), None, staged),
+                    false => (staged, Some(fs::read(file)?), None),
+                };
+                let there = self.merged.get(store).cloned().or(there);
+                let Some(is) = is else {
+                    return Ok(None);
+                };
+                let was =
+                    [files, there].map(|was| was.filter(|was| !same_structure_frame(was, &is)));
+                if was.iter().all(Option::is_none) {
+                    return Ok(None);
+                }
+                let mut was = was.into_iter().zip(said).map(|(was, said)| {
+                    let was = was.filter(|_| said);
+                    was.map(|was| SettingsBytecode::decode_structure(&was))
+                        .transpose()
+                });
+                let was = [
+                    was.next().transpose()?.flatten(),
+                    was.next().transpose()?.flatten(),
+                ];
+                Ok(Some((key, was, SettingsBytecode::decode_structure(&is)?)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut before = [BTreeMap::new(), BTreeMap::new()];
+        let mut taken = BTreeMap::new();
+        for (key, was, is) in read.into_iter().flatten() {
+            for (before, was) in before.iter_mut().zip(was) {
+                if let Some(was) = was {
+                    before.insert(key.clone(), was);
+                }
+            }
+            taken.insert(key.clone(), is);
+        }
+        let placed = stores.values().next();
+        let placed = placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
+        let moved =
+            before.map(|before| moved_references_between_documents(&before, &taken, &placed));
+        let mut given_back = Vec::new();
+        for (key, file) in lost {
+            let store = file.strip_prefix(project_root)?;
+            if files_say_place_in(key, store)? {
+                let store = fs::read(stage.join(store))?;
+                taken.insert(key.clone(), SettingsBytecode::decode_structure(&store)?);
+                given_back.push(service(key));
+            }
+        }
+        Ok(PulledPlaces {
+            moved,
+            given_back,
+            stores: taken,
+            placed,
+        })
+    }
+}
+
 /// What of a pull is not as Studio has it.
 #[derive(Default)]
 struct Unsynced {
@@ -1994,6 +2126,8 @@ struct Unsynced {
     held: StudioOverrides,
     /// The instances that `with_what_may_have_moved` put back.
     back: Vec<String>,
+    /// The stores that were merged, as Studio has them.
+    merged: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 /// The files `edited` with all else of the services they belong to, without
