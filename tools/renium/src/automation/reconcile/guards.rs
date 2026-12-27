@@ -232,7 +232,7 @@ pub(crate) fn release_tracking_lease(
 }
 
 /// What Studio answers to `request` about its changes since a proof or a
-/// lease. Where its Terrain is large, the native observer is attached to the
+/// lease. Where its Terrain has voxels, the native observer is attached to the
 /// relay the answer offers: with it Studio does not hash an unchanged Terrain
 /// again for every proof.
 pub(crate) fn studio_change_state(
@@ -254,19 +254,22 @@ pub(crate) fn studio_change_state(
 }
 
 /// Attaches the native observer to the relay that Studio's answer `state`
-/// offers, if it does.
+/// offers, if it does, once the command is answered.
 pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
     let Ok(path) = serde_json::from_value::<Vec<String>>(state["terrainRelay"].clone()) else {
         return;
     };
-    let started = Instant::now();
-    if let Err(error) = observe_terrain(bridge, runtime_id, &path, false) {
-        log_global(
-            5,
-            format_args!("[renium] Terrain observation unavailable: {error:#}"),
-        );
-    }
-    log_reconcile_timing("terrain observation", started);
+    let runtime_id = runtime_id.to_string();
+    crate::daemon::after_answer(bridge, move |bridge| {
+        let started = Instant::now();
+        if let Err(error) = observe_terrain(bridge, &runtime_id, &path, false) {
+            log_global(
+                5,
+                format_args!("[renium] Terrain observation unavailable: {error:#}"),
+            );
+        }
+        log_reconcile_timing("terrain observation", started);
+    });
 }
 
 /// Has the native observer tell the relay at `path` of every change of

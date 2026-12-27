@@ -479,6 +479,18 @@ thread_local! {
     static REQUEST_NOTICE_SINK: std::cell::RefCell<Option<NoticeSink>> =
         const { std::cell::RefCell::new(None) };
     static EARLY_RESPONSE: std::cell::RefCell<Option<EarlyResponse>> = const { std::cell::RefCell::new(None) };
+    static AFTER_ANSWER: std::cell::RefCell<Vec<AfterAnswer>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type AfterAnswer = Box<dyn FnOnce(&BridgeServer)>;
+
+/// Does `work` once this thread's request is answered, or now without one.
+pub(crate) fn after_answer(bridge: &BridgeServer, work: impl FnOnce(&BridgeServer) + 'static) {
+    if EARLY_RESPONSE.with_borrow(Option::is_some) {
+        AFTER_ANSWER.with_borrow_mut(|later| later.push(Box::new(work)));
+    } else {
+        work(bridge);
+    }
 }
 
 struct EarlyResponse {
@@ -741,16 +753,15 @@ fn handle_daemon_control_connection(
         REQUEST_NOTICE_SINK.with(|sink| sink.borrow_mut().take());
         let sent =
             EARLY_RESPONSE.with(|slot| slot.borrow_mut().take().is_some_and(|reply| reply.sent));
-        if sent {
-            reader.finish();
-            continue;
+        let mut write_result = Ok(());
+        if !sent {
+            let response = serde_json::to_string(&response)?;
+            write_result = writeln!(writer, "{response}").and_then(|()| writer.flush());
         }
-        let response = serde_json::to_string(&response)?;
-        let write_result = (|| -> io::Result<()> {
-            writeln!(writer, "{response}")?;
-            writer.flush()
-        })();
         reader.finish();
+        for work in AFTER_ANSWER.take() {
+            work(bridge);
+        }
         write_result?;
     }
     Ok(())
