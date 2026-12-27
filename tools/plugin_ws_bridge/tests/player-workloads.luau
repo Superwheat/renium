@@ -6,7 +6,7 @@ local Vector3, CFrame, Enum = roblox.Vector3, roblox.CFrame, roblox.Enum
 local State = Enum.HumanoidStateType
 local source = fs.readFile("tools/plugin_ws_bridge/BridgePlayer.module.luau")
 local clock, ping, workspace, floor
-local isLoaded, loaded, sampled
+local isLoaded, loaded, sampled, heartbeat
 
 local function signal()
 	local handlers = {}
@@ -94,7 +94,7 @@ function Fake:GetPivot()
 end
 
 local function client()
-	clock, ping = 0, 0.004
+	clock, ping, heartbeat = 0, 0.004, signal()
 	workspace = new("Workspace")
 	function workspace:Raycast()
 		return if floor then { Instance = floor } else nil
@@ -112,6 +112,7 @@ local function client()
 						LocalPlayer = player,
 						RequestQueueSize = 7,
 						InstanceCount = 900,
+						Heartbeat = heartbeat,
 						FindFirstChildOfClass = function() return shown.replicator end,
 					}
 				end,
@@ -149,10 +150,11 @@ local function client()
 		player.CharacterAdded.fire(character)
 		return character, character:FindFirstChild("Humanoid")
 	end
-	local function ready(within, events, spawns)
+	local function ready(within, events, spawns, frame)
 		local waiting
 		while clock <= within do
-			clock += 1 / 60
+			clock += frame or 1 / 60
+			heartbeat.fire(frame or 1 / 60)
 			for at, event in events or {} do
 				if clock >= at then
 					events[at] = nil
@@ -221,6 +223,7 @@ do
 	assert(after > 0.89 and after < 0.94, `the last arrival decides, got {after}`)
 	for index = 1, 5 do
 		clock += 0.1
+		heartbeat.fire(0.1)
 		new("ScreenGui", game.player:FindFirstChild("PlayerGui"), "Notice")
 		game.player:SetAttribute("Loaded", index)
 		game.spawn(0)
@@ -264,12 +267,26 @@ do
 	assert(waiting == "has no character", "a character that Studio is about to spawn is waited for")
 	after = game.ready(10)
 	assert(after > 5 and after < 5.1, `a game that takes the character away is not waited for, took {after}`)
+	game = client()
+	after = game.ready(20, { [9] = function() game.spawn(0) end }, nil, 0.5)
+	assert(after > 9, `a slow computer's character is waited for, took {after}`)
+	game = client()
+	local character, humanoid = game.spawn(5)
+	character.position = Vector3.new(0, 50, 0)
+	after = game.ready(20, {
+		[2] = function() character.position = Vector3.new(0, 20, 0) end,
+		[3] = function() humanoid.FloorMaterial = Enum.Material.Plastic end,
+	}, nil, 0.8)
+	assert(after > 3, `a fall on a slow computer is waited for, took {after}`)
 end
 
 do
 	local game = client()
 	local character, humanoid = game.spawn(5)
 	clock = 1
+	for _ = 1, 60 do
+		heartbeat.fire(1 / 60)
+	end
 	local function waiting()
 		return game.watcher.playerState({}).waiting
 	end
