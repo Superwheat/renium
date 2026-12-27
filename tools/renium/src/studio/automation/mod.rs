@@ -9372,6 +9372,28 @@ mod play_state_tests {
     }
 
     #[test]
+    fn a_recording_makes_way_once_the_command_that_stops_it_has_ended() {
+        let bridge = fixture();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&asked);
+        data_model(&bridge, edit_info("edit", 20), move |params| {
+            let action = params["action"].as_str().unwrap_or_default();
+            told.lock().unwrap().push(action.to_string());
+            json!({ "ok": true, "runtimeId": "edit" })
+        });
+        let ended = json!(0);
+        for (stopped_by, expected) in [
+            (ended, &["start"][..]),
+            (json!(std::process::id()), &["stop", "start"]),
+            (Value::Null, &["start"]),
+        ] {
+            let start = json!({ "action": "start", "stoppedBy": stopped_by });
+            monitor::result(&start, &bridge, 1.0, Some("edit")).unwrap();
+            assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn a_test_that_is_already_ending_is_only_waited_for() {
         let (bridge, asked) = solo_session(true);
         let running = wait_for_studio_play_ready(&bridge, "edit", &thread::sleep).unwrap();
