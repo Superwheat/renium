@@ -638,6 +638,14 @@ function BridgePluginRuntime.start(context)
 			-- the level is read before the size and set after it.
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
+			if shown == "play" and own == 0 then
+				local device = if size then RuntimeApi.enlarge(undo, size) else nil
+				local lent = renderQuality.whileDrawn(undo, level or renderQuality.maximum, RunService.RenderStepped, RunService.PreAnimation)
+				if device then
+					device.quality = lent
+				end
+				return device
+			end
 			local set = nil
 			local function putBack()
 				if set then
