@@ -978,6 +978,64 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
 }
 
 #[test]
+fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
+    use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let synced = synced_files(&fixture.context, fixture.bridge.as_ref().unwrap())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+    let mut seat = settings_instance("Seat", "Seat", "VehicleSeat", Some(0));
+    seat.properties.extend([
+        ("Throttle".to_string(), json!(-1)),
+        ("ThrottleFloat".to_string(), json!(-1.0)),
+    ]);
+    let held = encode_settings_bytecode(&settings_document(vec![service, seat]))?;
+    let settled = BTreeMap::from([(store.clone(), Some(synced.keep(&store, &held, None)?))]);
+    let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+    // What the files give, what Studio has, and what the push sends.
+    for (given, told, sent) in [
+        ([Some(1), Some(-1)], [-1, -1], &["Throttle"][..]),
+        ([Some(-1), Some(0)], [-1, -1], &["ThrottleFloat"]),
+        ([Some(1), Some(1)], [-1, -1], &["Throttle", "ThrottleFloat"]),
+        ([Some(1), Some(-1)], [0, 0], &["Throttle", "ThrottleFloat"]),
+        ([Some(1), None], [-1, -1], &["Throttle"]),
+    ] {
+        let names = ["Throttle", "ThrottleFloat"];
+        let values = names.iter().zip(told);
+        let values = values.map(|(name, value)| {
+            let at = ("Seat".to_string(), name.to_string());
+            (at, Some(json!(value)))
+        });
+        let mut found = FoundValues {
+            values: values.collect(),
+            told: HashSet::from(["Seat".to_string()]),
+            ..FoundValues::default()
+        };
+        let mut changes = EditorChangeSet::default();
+        let given = names.iter().zip(given);
+        let given = given.filter_map(|(name, value)| Some((name.to_string(), json!(value?))));
+        changes.property_changes.push(EditorPropertyChange {
+            service: "ReplicatedStorage".into(),
+            settings_id: Some("Seat".into()),
+            path_segments: vec!["ReplicatedStorage".into(), "Seat".into()],
+            path_ordinals: vec![1, 1],
+            class_name: "VehicleSeat".into(),
+            properties: given.collect(),
+            reset_properties: Vec::new(),
+            attributes: Map::new(),
+            deleted_attributes: Vec::new(),
+            attributes_complete: true,
+        });
+        common_state::leave_held_values(&mut changes, &synced.path, &mut found, true)?;
+        let row = &changes.property_changes[0];
+        assert_eq!(row.properties.keys().collect::<Vec<_>>(), sent, "{told:?}");
+        assert!(row.reset_properties.is_empty(), "{told:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn committed_deferred_failures_survive_full_push_readback_without_masking_other_fields()
 -> Result<()> {
     use crate::editor::types::PendingImportFields;

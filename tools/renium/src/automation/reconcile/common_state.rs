@@ -32,6 +32,7 @@ use crate::project::version_control::rows_apart;
 use crate::rbx::encode::{
     other_content_uri_name, rbx_logical_property_name, states_other_content_uri,
 };
+use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use crate::settings::bytecode::blocks::{
     decode_rows_with_structure, is_block_store, same_structure_frame,
 };
@@ -2514,6 +2515,7 @@ fn gives_the_same(one: &SettingsBytecodeInstance, other: &SettingsBytecodeInstan
 /// Leaves out of `changes` the values that the last sync, whose state is at
 /// `state`, holds as the files do: those that Studio has too, by what the push
 /// `found`, and those that neither the plugin nor the native writer can set.
+/// Nor does it send one that Studio has beside another one that changes it.
 /// `whole` instances first get the defaults of `name_defaults`.
 pub(crate) fn leave_held_values(
     changes: &mut EditorChangeSet,
@@ -2541,7 +2543,23 @@ pub(crate) fn leave_held_values(
         name_defaults(changes, last, found)?;
     }
     changes.property_changes.retain_mut(|row| {
-        let (Some(id), Some(held)) = (&row.settings_id, last(row)) else {
+        let Some(id) = &row.settings_id else {
+            return true;
+        };
+        let stands = |name: &str, value: &Value| {
+            let held = found.values.get(&(id.clone(), name.to_string()));
+            held.is_some_and(|held| values_equal(&row.class_name, name, Some(value), held.as_ref()))
+        };
+        let edited = row.properties.iter().filter(|(name, _)| {
+            changed_along(name).is_some_and(|along| row.properties.contains_key(along))
+        });
+        let along = (edited.filter(|(name, value)| !stands(name, value)))
+            .filter_map(|(name, _)| changed_along(name))
+            .filter(|along| stands(along, &row.properties[*along]))
+            .collect::<Vec<_>>();
+        row.properties
+            .retain(|name, _| !along.contains(&name.as_str()));
+        let Some(held) = last(row) else {
             return true;
         };
         let is_left = found.leaves(&row.path_segments);

@@ -2140,7 +2140,7 @@ fn build_bulk_property_patch_with_rows<'a>(
         (BulkColumnKind::Property, "Size") => (2_u8, col.property_name.clone()),
         (BulkColumnKind::Property, "CFrame") => (3_u8, col.property_name.clone()),
         (BulkColumnKind::Property, name) => {
-            let rank = if LEADING.contains(&name) { 4_u8 } else { 5 };
+            let rank = changed_along(name).map_or(5_u8, |_| 4);
             (rank, col.property_name.clone())
         }
         (BulkColumnKind::Attribute | BulkColumnKind::AttributesReplace, _) => {
@@ -2186,33 +2186,42 @@ pub(super) fn block_property_names<'a>(
         .collect()
 }
 
-/// The values that go ahead of those they can change (`BESIDE` in the plugin's
+/// The values that go ahead of the one each can change (`BESIDE` in the plugin's
 /// BridgeFollowers).
-const LEADING: [&str; 23] = [
-    "AcousticSimulationEnabled",
-    "BinType",
-    "LimitEnabled",
-    "LimitsEnabled",
-    "MaxHealth",
-    "MaxValue",
-    "MeshContent",
-    "MeshId",
-    "MinValue",
-    "OverlayTextureContent",
-    "OverlayTextureId",
-    "PressedThreshold",
-    "PrimaryAxisOnly",
-    "PrimaryTangentAxis",
-    "SimulationFidelity",
-    "Steer",
-    "SteerFloat",
-    "TextureContent",
-    "TextureId",
-    "Throttle",
-    "ThrottleFloat",
-    "VRTiltAndRollEnabled",
-    "VelocityConstraintMode",
+const LEADING: [(&str, &str); 23] = [
+    ("AcousticSimulationEnabled", "SimulationFidelity"),
+    ("BinType", "TextureContent"),
+    ("LimitEnabled", "LimitsEnabled"),
+    ("LimitsEnabled", "LimitEnabled"),
+    ("MaxHealth", "Health"),
+    ("MaxValue", "Value"),
+    ("MeshContent", "MeshType"),
+    ("MeshId", "MeshType"),
+    ("MinValue", "Value"),
+    ("OverlayTextureContent", "OverlayTextureId"),
+    ("OverlayTextureId", "OverlayTextureContent"),
+    ("PressedThreshold", "ReleasedThreshold"),
+    ("PrimaryAxisOnly", "AlignType"),
+    ("PrimaryTangentAxis", "SecondaryTangentAxis"),
+    ("SimulationFidelity", "AcousticSimulationEnabled"),
+    ("Steer", "SteerFloat"),
+    ("SteerFloat", "Steer"),
+    ("TextureContent", "MeshType"),
+    ("TextureId", "MeshType"),
+    ("Throttle", "ThrottleFloat"),
+    ("ThrottleFloat", "Throttle"),
+    ("VRTiltAndRollEnabled", "CFrame"),
+    ("VelocityConstraintMode", "ForceLimitMode"),
 ];
+
+/// The value that one of that `name` can change along with it, of the classes
+/// that have both.
+pub(crate) fn changed_along(name: &str) -> Option<&'static str> {
+    let row = LEADING
+        .binary_search_by_key(&name, |(lead, _)| *lead)
+        .ok()?;
+    Some(LEADING[row].1)
+}
 
 fn is_bulk_plain_property_class_eligible(
     database: &ReflectionDatabase<'_>,
@@ -4668,8 +4677,13 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
-        let names = (table.trim().lines()).map(|row| row.trim().split_once(" = ").unwrap().0);
-        assert_eq!(names.collect::<Vec<_>>(), LEADING);
+        let pairs = (table.trim().lines()).flat_map(|row| {
+            let (name, classes) = row.trim().split_once(" = ").unwrap();
+            let along = classes.split('"').skip(1).step_by(2);
+            along.map(move |along| (name, along))
+        });
+        let pairs = pairs.collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pairs.into_iter().collect::<Vec<_>>(), LEADING);
     }
 
     #[test]

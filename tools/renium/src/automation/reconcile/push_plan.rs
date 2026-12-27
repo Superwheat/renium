@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 
 pub(crate) struct StagedPushResult {
     pub(crate) generated: ProjectSnapshot,
@@ -2027,6 +2028,10 @@ pub(super) fn takes_default(
         // A store written with the legacy spelling still states the script's
         // enabled flag.
         && !(name == "Enabled" && properties.contains_key("Disabled"))
+        // Of two that change each other the files may give one.
+        && !changed_along(name).is_some_and(|other| {
+            changed_along(other) == Some(name) && properties.contains_key(other)
+        })
 }
 
 #[cfg(test)]
