@@ -2153,7 +2153,8 @@ impl Day<'_> {
     }
 
     /// Runs `pl` with the services it names, `ps` with the paths it names or
-    /// `lon`, which takes Studio's side where only that may stand.
+    /// `--replace-studio`, or `lon`, which takes Studio's side where only that
+    /// may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         let _lease = self.bridge.activate_request_lease(Arc::new(
             crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
@@ -2165,7 +2166,9 @@ impl Day<'_> {
             "pl" => self.pull(&words.collect::<Vec<_>>()),
             "ps" => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
-                args.changed_paths = words.map(|path| self.root.join(path)).collect();
+                let (options, paths) = words.partition::<Vec<_>, _>(|word| word.starts_with("--"));
+                args.replace_studio = options == ["--replace-studio"];
+                args.changed_paths = paths.iter().map(|path| self.root.join(path)).collect();
                 Ok(self.push(args, None, false)?.text)
             }
             _ => {
@@ -2733,6 +2736,28 @@ fn a_script_studio_edited_stays_while_its_store_is_gone_and_the_files_renamed_it
     let told = day.run("ps")?;
     let source = day.studio.borrow().nodes["tool"].source.clone();
     assert_eq!(source, edited, "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_took_the_place_of_a_script_stays_one_while_a_store_is_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("part", "Part", "ModuleScript", "tool"),
+        ],
+    )?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    fs::remove_file(day.root.join("src/ServerStorage/Tool/init.luau"))?;
+    (day.studio.borrow_mut().nodes).retain(|id, _| id != "tool" && id != "part");
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    for command in ["ps --replace-studio", "lon"] {
+        let told = day.run(command)?;
+        let source = day.studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(source, None, "{command}: {told}");
+    }
     Ok(())
 }
 

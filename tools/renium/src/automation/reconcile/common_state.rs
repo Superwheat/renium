@@ -3010,7 +3010,11 @@ pub(super) fn with_what_may_have_moved(
                 continue;
             };
             let folder = now[path].rows()?.get(id);
-            if folder.is_some_and(|folder| stands_for_script(folder, script)) {
+            let had =
+                (was.get(path).map(|was| was.rows()).transpose()?).and_then(|was| was.get(id));
+            if folder.is_some_and(|folder| stands_for_script(folder, script))
+                && had.is_none_or(|had| is_lua_source_class(&had.class_name))
+            {
                 (folders.entry(path.clone()).or_default()).insert(id.clone());
             }
         }
