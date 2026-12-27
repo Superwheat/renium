@@ -180,6 +180,7 @@ jobs:
           RENIUM_NO_AUDIO_HELPERS: "1"
           CARGO_INCREMENTAL: "0"
         run: |
+          set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
           out=tools/renium/target/${{ matrix.target }}/fast
           sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics |
