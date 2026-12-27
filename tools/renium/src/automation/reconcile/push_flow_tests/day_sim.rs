@@ -2837,6 +2837,43 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_renamed_script_the_files_removed_stays_away_when_the_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("part", "Part", "ModuleScript", "tool"),
+        ],
+    )?;
+    let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+    fs::remove_file(scripts.join("Tool/init.luau"))?;
+    let mut studio = day.studio.borrow_mut();
+    let tool = studio.nodes.get_mut("tool").unwrap();
+    tool.name = "Named".into();
+    tool.source = Some("return 1\n".into());
+    drop(studio);
+    day.save()?;
+    let lease = day.bridge.activate_request_lease(Arc::new(
+        crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+    ))?;
+    day.arm();
+    let asked = day.start(writing_pair())?;
+    let mut configuration = writing_pair();
+    let ids = asked.conflicts.iter().map(|conflict| conflict.id.clone());
+    configuration.decisions = ids.map(|id| (id, ConflictSide::Editor)).collect();
+    assert!(!configuration.decisions.is_empty());
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    drop(lease);
+    day.reopen()?;
+    day.run("lon")?;
+    assert_eq!(day.studio.borrow().nodes["tool"].source, None);
+    assert!(!scripts.join("Named/init.luau").exists());
+    Ok(())
+}
+
+#[test]
 fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -> Result<()> {
     for (edited, stays) in [
         ("return 'grip'\nreturn 1\n", true),
