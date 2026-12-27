@@ -771,6 +771,23 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
+    /// Lets the values that a push named as not kept stand as the files' in
+    /// `studio`, as the next pull has them.
+    fn stand_in(&self, files: &ProjectSnapshot, studio: &mut ProjectSnapshot) -> Result<()> {
+        let key = self.identity.pair_key();
+        let mut known = KnownUnkept::read(unkept_path(&self.root, &key))?;
+        for (path, held) in &mut studio.entries {
+            if let (Some(SnapshotEntry::File(wanted)), SnapshotEntry::File(bytes)) =
+                (files.entries.get(path), &*held)
+                && let Some(given) =
+                    known.stand_in(path, || Ok(wanted.to_vec()), || Ok(bytes.to_vec()))?
+            {
+                *held = SnapshotEntry::file(given);
+            }
+        }
+        Ok(())
+    }
+
     /// The files with Studio's places in those references, which only the
     /// session finds and the next pull writes.
     fn found_by_session(&self, studio: &ProjectSnapshot) -> Result<ProjectSnapshot> {
@@ -2182,8 +2199,9 @@ impl<'a> Day<'a> {
                     on(&after, mark)
                 ));
             }
-            let studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
+            let mut studio = laid_out(self.context, &self.studio.borrow().snapshot(None))?;
             let files = without_dangling_references(self.found_by_session(&studio)?)?;
+            self.stand_in(&files, &mut studio)?;
             if twins.is_empty()
                 && let Some(unsettled) = super::super::sim::unsettled(&files, &studio)?
             {
@@ -3913,11 +3931,11 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 43] = [
+    const FAILED: [u64; 44] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
-        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548,
+        6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
         1006014513,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
@@ -3942,7 +3960,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
             1003002802, 1006000935, 1006003489, 1006005375, 1006006869, 6000094, 6000321, 6000384,
             6000408, 6000581, 6000912, 7100113, 7200064, 7200509, 7200587, 7300117, 7300303,
-            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 1006014453,
+            7500062, 7900198, 8000053, 8000261, 8000347, 8100589, 8200529, 1006014453,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
