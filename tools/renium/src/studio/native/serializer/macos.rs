@@ -224,6 +224,7 @@ fn unsupported(operation: NativeOperation) -> Unjudged {
         NativeOperation::LayoutSaving => {
             "Saving the window layout as it changes is only supported on Windows"
         }
+        NativeOperation::TestPanels => "Studio's own panels load at once in every test on macOS",
         _ => "This operation has no macOS probe",
     })
 }

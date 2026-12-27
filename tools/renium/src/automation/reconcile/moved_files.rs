@@ -2178,7 +2178,7 @@ impl Stores<'_> {
                 continue;
             };
             let id = store.id(row).to_string();
-            let step = match self.moved_folder(row, (&from, &moving.to))? {
+            let step = match self.moved_folder(row, [&moving.at, &from, &moving.to])? {
                 Some(folder) => folder,
                 None => Step {
                     id,
@@ -2249,12 +2249,21 @@ impl Stores<'_> {
 
     /// The highest folder above the script at `row` that went as a whole:
     /// its directory is gone, nothing stands at its new place, where no script
-    /// has its file either, and the names below are the same.
-    fn moved_folder(&mut self, row: usize, (from, to): (&Place, &Place)) -> Result<Option<Step>> {
+    /// has its file either, and the names below are the same. Where the script
+    /// `was` by its file counts too: what is above it may have moved without its
+    /// directory.
+    fn moved_folder(&mut self, row: usize, [was, from, to]: [&Place; 3]) -> Result<Option<Step>> {
         let most = same_ends(from, to).0.min(from.len().min(to.len()) - 2);
+        let along = same_ends(was, from).0.min(was.len() - 2);
         for levels in (1..=most).rev() {
             let (from, to) = (&from[..from.len() - levels], &to[..to.len() - levels]);
-            if self.folders.path(from).is_dir()
+            let stayed = levels <= along && {
+                let old = &was[..was.len() - levels];
+                place_key(old) != place_key(to)
+                    && (self.folders.path(old).is_dir() || stands_in(was, &to.to_vec()))
+            };
+            if stayed
+                || self.folders.path(from).is_dir()
                 || self.files.contains(&place_key(to))
                 || self.store(&to[0])?.at(to).is_some()
             {

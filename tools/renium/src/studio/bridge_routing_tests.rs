@@ -443,7 +443,7 @@ fn handshake(
     let ack: Value = serde_json::from_str(&ack.into_text().ok()?).ok()?;
     assert_eq!(ack["method"], "bridgeRegistered");
     // Only the handshake is bounded: on a loaded machine the next request can
-    // take longer than its two seconds.
+    // take longer than its ten seconds.
     peer.get_ref().set_read_timeout(None).unwrap();
     // macOS's real owner lookup deliberately accepts only Studio processes.
     // These real sockets belong to this test executable, so supply its
@@ -480,7 +480,7 @@ fn connect_until_registered(address: &str) -> (WebSocket<TcpStream>, Value) {
         };
         stream.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut peer = match tungstenite::client(format!("ws://{address}"), stream) {
             Ok((peer, _)) => peer,

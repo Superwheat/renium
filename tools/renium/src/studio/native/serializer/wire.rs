@@ -201,9 +201,11 @@ macro_rules! calls {
             search_ahead() -> () = super::search_ahead;
             prepare_service_reader() -> () = super::prepare_service_reader;
             keep_layout() -> () = super::keep_layout;
+            find_panels() -> () = super::find_panels;
             protect_process() -> () = windows_launch::protect_process;
             protect_started() -> () = windows_launch::protect_started;
             protect_children(starts: bool, early_players: bool) -> () = windows_launch::protect_children;
+            hold_panels(starts: bool) -> () = windows_launch::hold_panels;
             note_settings_change() -> () = super::note_settings_change;
             watch_auto_recovery_dialog() -> () = watch_auto_recovery_dialog;
             suppress_package_notices() -> () = super::suppress_package_notices;

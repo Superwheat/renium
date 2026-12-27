@@ -212,34 +212,35 @@ end
 -- chunk and says by its name that nothing changed. So is one for the
 -- InsertionHash that Studio's first save of a place adds. A waypoint also drops
 -- the steps the user can still redo, so while there are some it takes a change
--- that was seen; reading then costs the user nothing. Two steps in a row differ
--- in name, which is how `changedAt` tells that the second was kept.
+-- that was seen; reading then costs the user nothing. A chunk that undoes or
+-- redoes itself gets no step while there is more to redo. Two steps in a row
+-- differ in name, which is how `changedAt` tells that the second was kept.
 local insertionHash: Instance? = nil
 local function beginUndoStep(history: ChangeHistoryService): () -> ()
 	local canUndo, last = history:GetCanUndo()
 	local name = if last == "rbx l" then "rbx l " else "rbx l"
-	if not history:GetCanRedo() then
+	local canRedo = history:GetCanRedo()
+	local changed = not canRedo
+	local connections = {}
+	if changed then
 		local hash = game:GetService("InsertService"):FindFirstChild("InsertionHash")
 		if not canUndo or hash ~= insertionHash then
 			insertionHash = hash
 			history:SetWaypoint("rbx l (read)")
 		end
-		return function()
-			history:SetWaypoint(name)
+	else
+		for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
+			table.insert(connections, signal:Connect(function()
+				changed = true
+			end))
 		end
-	end
-	local changed = false
-	local connections = {}
-	for _, signal in { (game :: any).ItemChanged, game.DescendantAdded, game.DescendantRemoving } do
-		table.insert(connections, signal:Connect(function()
-			changed = true
-		end))
 	end
 	return function()
 		for _, connection in connections do
 			connection:Disconnect()
 		end
-		if changed then
+		local _, now = history:GetCanUndo()
+		if changed and (not history:GetCanRedo() or canRedo and now == last) then
 			history:SetWaypoint(name)
 		end
 	end

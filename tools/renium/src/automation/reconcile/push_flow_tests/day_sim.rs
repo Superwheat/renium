@@ -2255,7 +2255,8 @@ impl Day<'_> {
     }
 
     /// Runs `pl` with the services it names, `ps` with the paths it names or
-    /// `lon`, which takes Studio's side where only that may stand.
+    /// `--replace-studio`, or `lon`, which takes Studio's side where only that
+    /// may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         let _lease = self.bridge.activate_request_lease(Arc::new(
             crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
@@ -2267,7 +2268,9 @@ impl Day<'_> {
             "pl" => self.pull(&words.collect::<Vec<_>>()),
             "ps" => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
-                args.changed_paths = words.map(|path| self.root.join(path)).collect();
+                let (options, paths) = words.partition::<Vec<_>, _>(|word| word.starts_with("--"));
+                args.replace_studio = options == ["--replace-studio"];
+                args.changed_paths = paths.iter().map(|path| self.root.join(path)).collect();
                 Ok(self.push(args, None, false)?.text)
             }
             _ => {
@@ -2837,6 +2840,74 @@ fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() ->
 }
 
 #[test]
+fn a_folder_keeps_its_place_when_its_script_leaves_and_the_one_above_takes_another_name()
+-> Result<()> {
+    for (command, emptied) in [("ps", false), ("ps", true), ("lon", false), ("lon", true)] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("value", "Value", "StringValue", "tool"),
+                ("box", "Box", "Folder", "value"),
+                ("part", "Part", "ModuleScript", "box"),
+            ],
+        )?;
+        let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+        let tool = scripts.join("Tool");
+        fs::rename(tool.join("Value/Box/Part.luau"), tool.join("Part.luau"))?;
+        if emptied {
+            fs::remove_dir_all(tool.join("Value"))?;
+        }
+        fs::rename(tool.join("init.luau"), scripts.join("Named.luau"))?;
+        let answer = day.run(command)?;
+        let studio = day.studio.borrow();
+        let held = studio.nodes.get("box");
+        let held = held.map(|node| (node.name.as_str(), node.parent.as_deref()));
+        let what = format!("{command}, emptied: {emptied}: {answer}");
+        assert_eq!(held, Some(("Box", Some("value"))), "{what}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_renamed_script_the_files_removed_stays_away_when_the_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("part", "Part", "ModuleScript", "tool"),
+        ],
+    )?;
+    let scripts = day.root.join(&day.scopes["ReplicatedStorage"][1]);
+    fs::remove_file(scripts.join("Tool/init.luau"))?;
+    let mut studio = day.studio.borrow_mut();
+    let tool = studio.nodes.get_mut("tool").unwrap();
+    tool.name = "Named".into();
+    tool.source = Some("return 1\n".into());
+    drop(studio);
+    day.save()?;
+    let lease = day.bridge.activate_request_lease(Arc::new(
+        crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
+    ))?;
+    day.arm();
+    let asked = day.start(writing_pair())?;
+    let mut configuration = writing_pair();
+    let ids = asked.conflicts.iter().map(|conflict| conflict.id.clone());
+    configuration.decisions = ids.map(|id| (id, ConflictSide::Editor)).collect();
+    assert!(!configuration.decisions.is_empty());
+    day.arm();
+    assert_eq!(day.start(configuration)?.error, None);
+    drop(lease);
+    day.reopen()?;
+    day.run("lon")?;
+    assert_eq!(day.studio.borrow().nodes["tool"].source, None);
+    assert!(!scripts.join("Named/init.luau").exists());
+    Ok(())
+}
+
+#[test]
 fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -> Result<()> {
     for (edited, stays) in [
         ("return 'grip'\nreturn 1\n", true),
@@ -2875,6 +2946,102 @@ fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -
             let studio = day.studio.borrow();
             assert_eq!(studio.nodes["grip"].name == "Grip", stays, "{command}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_studio_edited_and_renamed_stays_contested_in_a_renamed_folder() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("level", "Level", "StringValue", "tool"),
+        ],
+    )?;
+    let folder = day.root.join("src/ReplicatedStorage");
+    fs::remove_file(folder.join("Box/Tool/init.luau"))?;
+    let edited = Some("return 1\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    let told = day.run("ps")?;
+    assert!(
+        told.contains("Studio changed it and the files removed it"),
+        "{told}"
+    );
+    fs::create_dir_all(folder.join("Crate/Tool"))?;
+    let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let named = document
+        .instances
+        .iter_mut()
+        .find(|row| row.settings_id == "box");
+    named.unwrap().name = "Crate".into();
+    crate::system::files::atomic_write_file(&store, &encode_settings_bytecode(&document)?)?;
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).name = "Hammer".into();
+    for _ in 0..2 {
+        let told = day.run("pl")?;
+        let contested = "\"conflicts\":[\"src/ReplicatedStorage/Crate/Hammer/init.luau\"]";
+        assert!(told.contains(contested), "{told}");
+    }
+    let told = day.run("ps")?;
+    let source = day.studio.borrow().nodes["tool"].source.clone();
+    assert_eq!(source, edited, "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_script_studio_edited_stays_while_its_store_is_gone_and_the_files_renamed_it() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("far", "Far", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "far"),
+            ("level", "Level", "StringValue", "tool"),
+        ],
+    )?;
+    day.move_row("tool", ["ReplicatedStorage"; 2], "box")?;
+    day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    let folder = day.root.join("src/ServerStorage/Box");
+    fs::rename(folder.join("Tool"), folder.join("Hammer"))?;
+    day.run("pl")?;
+    fs::remove_file(folder.join("Hammer/init.luau"))?;
+    let edited = Some("return 1\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    let [store, scripts] = day.scopes["ServerStorage"].clone();
+    let told = day.run(&format!("ps {} {}", store.display(), scripts.display()))?;
+    assert!(
+        told.contains("Studio changed it and the files removed it"),
+        "{told}"
+    );
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    let told = day.run("ps")?;
+    let source = day.studio.borrow().nodes["tool"].source.clone();
+    assert_eq!(source, edited, "{told}");
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_took_the_place_of_a_script_stays_one_while_a_store_is_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("part", "Part", "ModuleScript", "tool"),
+        ],
+    )?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    fs::remove_file(day.root.join("src/ServerStorage/Tool/init.luau"))?;
+    (day.studio.borrow_mut().nodes).retain(|id, _| id != "tool" && id != "part");
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    for command in ["ps --replace-studio", "lon"] {
+        let told = day.run(command)?;
+        let source = day.studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(source, None, "{command}: {told}");
     }
     Ok(())
 }
@@ -2988,9 +3155,12 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
+    // A few chosen days need not come by all three.
+    let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
     let counts = WITHOUT_A_CAPTURE.each_ref();
     let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+    let all = counts.iter().all(|count| *count > 0);
+    assert!(all || chosen.iter().any(Option::is_some), "{counts:?}");
 }
 
 #[test]
