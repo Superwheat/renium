@@ -1506,6 +1506,7 @@ pub(super) fn try_zero_capture_bulk_restore(
             args,
             expected_project: Some(held_project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if pushed.summary.get("fallbackFullCapture") == Some(&Value::Bool(true)) {
@@ -2370,6 +2371,7 @@ fn retry_full_push_without_bulk(
             args: retry_args,
             expected_project: Some(input.project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {
@@ -2993,6 +2995,7 @@ fn push_compared_project(
             args: push_args,
             expected_project: Some(&project),
             kept_stores: HashSet::new(),
+            merged: None,
         },
     )?;
     if let Some(release_result) = pushed.summary.remove("_inlineReleaseResult") {

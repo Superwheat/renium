@@ -91,7 +91,11 @@ pub(crate) struct StagedPushRequest<'a> {
     pub(crate) guard: Option<&'a StudioChangeGuard>,
     pub(crate) args: PushEditorChangesArgs,
     pub(crate) expected_project: Option<&'a ProjectSnapshot>,
+    /// The stores the push does not write in the project as it stages them.
     pub(crate) kept_stores: HashSet<PathBuf>,
+    /// The stage's content where the kept stores have Studio's own changes: the
+    /// files take what the push changes in these without them.
+    pub(crate) merged: Option<&'a ProjectSnapshot>,
 }
 
 pub(crate) fn push_staged_project(
@@ -109,6 +113,7 @@ pub(crate) fn push_staged_project(
         args: mut push_args,
         expected_project,
         kept_stores,
+        merged,
     } = request;
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
@@ -156,7 +161,8 @@ pub(crate) fn push_staged_project(
         &push_args,
         &plan,
         &prepared_documents,
-        (expected_project, &kept_stores),
+        expected_project,
+        (&kept_stores, merged),
         &virtual_files,
     ) {
         return result;
@@ -188,7 +194,7 @@ pub(crate) fn push_staged_project(
                 &stage.project_root,
                 Path::new(&context.root),
                 expected_project,
-                &kept_stores,
+                (&kept_stores, merged),
             )?;
             Ok(())
         },
@@ -458,7 +464,7 @@ pub(crate) fn redirect_staged_settings_writes(
     staged_root: &Path,
     project_root: &Path,
     expected_project: Option<&ProjectSnapshot>,
-    kept_stores: &HashSet<PathBuf>,
+    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
 ) -> Result<ProjectSnapshot> {
     let mut generated = ProjectSnapshot::default();
     for mut write in std::mem::take(&mut changes.settings_writes) {
@@ -486,11 +492,24 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let store = SnapshotEntry::File(write.store_bytes()?.into_owned());
-        if !kept_stores.contains(&relative) {
+        let mut store = write.store_bytes()?.into_owned();
+        let is_kept = kept_stores.contains(&relative);
+        if let Some(merged) = merged.filter(|_| is_kept) {
+            let [
+                Some(SnapshotEntry::File(files)),
+                Some(SnapshotEntry::File(staged)),
+            ] = [expected_project, Some(merged)].map(|side| side?.entries.get(&relative))
+            else {
+                continue;
+            };
+            let took = (&*relative, Took::PUSH);
+            store = super::common_state::studio_store_after(files, [staged, &store], took)?;
+            write.encoded = Some(store.clone());
+        }
+        if !is_kept || merged.is_some() {
             changes.settings_writes.push(write);
         }
-        generated.entries.insert(relative, store);
+        (generated.entries).insert(relative, SnapshotEntry::File(store));
     }
     Ok(generated)
 }
@@ -2162,6 +2181,7 @@ mod review_threshold_tests {
                 args,
                 expected_project: None,
                 kept_stores: HashSet::new(),
+                merged: None,
             },
         );
         let Err(skipped) = skipped else {

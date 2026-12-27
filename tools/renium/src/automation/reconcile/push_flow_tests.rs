@@ -17,6 +17,7 @@ struct MutationInput<'a> {
     prepared: &'a HashMap<String, Arc<SettingsBytecode>>,
     expected_project: Option<&'a ProjectSnapshot>,
     kept_stores: &'a HashSet<PathBuf>,
+    merged: Option<&'a ProjectSnapshot>,
     virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 impl MutationInput<'_> {
@@ -48,6 +49,25 @@ impl MutationInput<'_> {
                 ..Default::default()
             },
         )
+    }
+
+    /// Writes the stores of `changes` to the project as a push does, and
+    /// returns them.
+    fn written(&self, changes: &mut EditorChangeSet) -> Result<ProjectSnapshot> {
+        let root = self.args.link_project_root.as_deref();
+        let generated = crate::automation::reconcile::redirect_staged_settings_writes(
+            changes,
+            &self.args.project.project_root,
+            root.context("no project")?,
+            self.expected_project,
+            (self.kept_stores, self.merged),
+        )?;
+        for write in &changes.settings_writes {
+            if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
+                crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+            }
+        }
+        Ok(generated)
     }
 }
 #[test]
@@ -142,7 +162,8 @@ pub(super) fn mutation(
     args: &PushEditorChangesArgs,
     plan: &ReconcilePushPlan,
     prepared: &HashMap<String, Arc<SettingsBytecode>>,
-    (expected_project, kept_stores): (Option<&ProjectSnapshot>, &HashSet<PathBuf>),
+    expected_project: Option<&ProjectSnapshot>,
+    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
     virtual_files: &Option<Arc<crate::editor::types::VirtualStageFiles>>,
 ) -> Option<Result<StagedPushResult>> {
     MUTATION
@@ -156,6 +177,7 @@ pub(super) fn mutation(
                     prepared,
                     expected_project,
                     kept_stores,
+                    merged,
                     virtual_files,
                 },
             )
@@ -974,6 +996,76 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
             assert_eq!(left, reset.iter().copied().filter(|_| !is_left).collect());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let document = |values: &[(&str, Value)], own: bool| {
+        let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let mut seat = settings_instance("Seat", "Seat", "VehicleSeat", Some(0));
+        let values = values
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()));
+        seat.properties.extend(values);
+        (seat.attributes).extend(own.then(|| ("Own".to_string(), json!(true))));
+        encode_settings_bytecode(&settings_document(vec![service, seat]))
+    };
+    let edited = ("SteerFloat", json!(0.5));
+    let along = ("Steer", json!(1));
+    let write =
+        |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
+    write(document(&[], false)?)?;
+    let synced = capture_snapshot(root, &scopes)?;
+    remember_pushed(context, bridge, &scopes, &synced)?;
+    write(document(std::slice::from_ref(&edited), false)?)?;
+    let both = [edited, along];
+    CAPTURES.with(|slot| slot.borrow_mut().clear());
+    let after = document(&both, true)?;
+    for studio in [document(&[], true)?, after.clone(), after] {
+        let mut held = synced.clone();
+        (held.entries).insert(store.clone(), SnapshotEntry::File(studio));
+        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(held))));
+    }
+    let of_push = store.clone();
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let mut changes = EditorChangeSet::default();
+            let staged = input.args.project.project_root.join(&of_push);
+            changes.edit_store_values(staged.clone(), &staged, |document, read| {
+                read(document, &[1])?;
+                (document.instances[1].properties).insert("Steer".into(), json!(1));
+                Ok(true)
+            })?;
+            Ok(StagedPushResult {
+                generated: input.written(&mut changes)?,
+                summary: summary(true),
+            })
+        }));
+    });
+    let mut args = fixture.push_args();
+    args.replace_studio = false;
+    let services = std::slice::from_ref(&fixture.service);
+    let answer = push_project_replacement(context, bridge, services, args.clone())?;
+    assert!(
+        answer
+            .get("note")
+            .and_then(Value::as_str)
+            .is_some_and(|note| note.contains("left alone")),
+        "{answer:?}"
+    );
+    let written = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    assert_eq!(written, decode_settings_bytecode(&document(&both, false)?)?);
+    // Nothing is left to send.
+    let sent = next_push();
+    let answer = push_project_replacement(context, bridge, services, args)?;
+    assert!(sent().is_none(), "{answer:?}");
     Ok(())
 }
 

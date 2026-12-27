@@ -467,23 +467,7 @@ fn take_push(
         }
     }
     clear_dangling_references(studio);
-    let generated = crate::automation::reconcile::redirect_staged_settings_writes(
-        &mut changes,
-        stage,
-        input
-            .args
-            .link_project_root
-            .as_deref()
-            .context("no project")?,
-        input.expected_project,
-        input.kept_stores,
-    )?;
-    for write in &changes.settings_writes {
-        if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
-            crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
-        }
-    }
-    Ok(generated)
+    input.written(&mut changes)
 }
 
 impl<'a> Day<'a> {
