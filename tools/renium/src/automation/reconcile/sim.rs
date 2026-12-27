@@ -2629,7 +2629,7 @@ fn scoped_pull_step(
     if by_instances {
         let (roots, nested, alone) = told;
         log.push(format!(
-            "  instance pull of {roots} instances, written: {wrote}, over a store a pull aligned: {kept}, beside a capture: {beside}, one read by itself: {alone}, a script's file: {wrote_script}"
+            "  instance pull of {roots} instances, written: {wrote}, over a store a pull aligned: {kept}, beside a capture: {beside}"
         ));
         instance_outcome(usize::from(!wrote));
         for (index, reached) in [
