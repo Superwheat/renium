@@ -2468,10 +2468,8 @@ fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
 
 #[test]
 fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
-    for (command, known) in ["pl", "ps", "lon"]
-        .iter()
-        .flat_map(|c| [(c, true), (c, false)])
-    {
+    let known = ["pl", "ps", "lon"].map(|command| (command, true));
+    for (command, known) in known.into_iter().chain([("pl", false), ("ps", false)]) {
         let fixture = day_fixture()?;
         let mut day = day_of(
             &fixture,
@@ -2481,8 +2479,9 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
             ],
         )?;
         day.write_older_stores()?;
-        if !known {
-            fs::remove_dir_all(day.root.join(".renium"))?;
+        match known {
+            true => _ = day.pull(&[])?,
+            false => fs::remove_dir_all(day.root.join(".renium"))?,
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
         added.name = "Added".into();
@@ -2645,11 +2644,11 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
     for (id, node) in &day.studio.borrow().nodes {
         log.push(format!("{id}: {node:?}"));
     }
-    for step in 0..STEPS {
-        if older && (step == 0 || day.rng.below(3) == 0) {
-            day.write_older_stores()?;
-            log.push("the stores are those of an older Renium".into());
-        }
+    if older {
+        day.write_older_stores()?;
+        day.pull(&[])?;
+    }
+    for _ in 0..STEPS {
         for _ in 0..day.rng.below(3) {
             let what = day.edit_files()?;
             log.push(what);

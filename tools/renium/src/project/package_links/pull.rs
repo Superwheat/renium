@@ -270,7 +270,7 @@ fn capture_outside_references(src_root: &Path, services: &[String]) -> Result<Ou
     let mut inputs = Vec::new();
     for path in collect_project_settings_files(src_root, std::iter::empty())? {
         let bytes = fs::read(&path)?;
-        let (service, file_ids) = if crate::settings::bytecode::blocks::is_block_store(&bytes) {
+        let (service, file_ids) = if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
             let (service, refs) =
                 crate::settings::bytecode::blocks::external_reference_targets(&bytes, None)?;
             let ids = refs.into_iter().flat_map(|item| item.ids).collect();

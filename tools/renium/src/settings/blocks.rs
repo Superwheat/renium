@@ -218,18 +218,25 @@ fn is_older_store(bytes: &[u8]) -> bool {
         })
 }
 
+/// Whether a file is a store `BlockStore::open` gives the rows of.
+pub(crate) fn reads_in_blocks(bytes: &[u8]) -> bool {
+    is_block_store(bytes) || is_older_store(bytes)
+}
+
 /// How many bytes of older stores are held in blocks at once, but for one
 /// that is larger alone.
 const OLDER_STORES_HELD: usize = 32 << 20;
 
-/// The older stores read last, each by its digest, in blocks: a command opens
-/// one several times.
-static OLDER_STORES: Mutex<VecDeque<([u8; 16], Arc<[u8]>)>> = Mutex::new(VecDeque::new());
+/// An older store by its digest, in blocks.
+type OlderStore = ([u8; 16], Arc<[u8]>);
+
+/// The older stores read last: a command opens one several times.
+static OLDER_STORES: Mutex<VecDeque<OlderStore>> = Mutex::new(VecDeque::new());
 
 /// An older store as this writer writes the document it holds.
 fn older_in_blocks(bytes: &[u8]) -> Result<Vec<u8>> {
     let id = digest(&[bytes]);
-    let find = |held: &VecDeque<([u8; 16], Arc<[u8]>)>| {
+    let find = |held: &VecDeque<OlderStore>| {
         let held = held.iter().find(|(held, _)| *held == id);
         held.map(|(_, store)| Arc::clone(store))
     };

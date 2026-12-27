@@ -3958,9 +3958,9 @@ pub(crate) fn document_of_targets(
     exact: bool,
     synced: impl FnOnce() -> Option<SettingsBytecode>,
 ) -> Result<Option<(SettingsBytecode, HashSet<String>)>> {
-    use crate::settings::bytecode::blocks::{RowReader, is_block_store};
+    use crate::settings::bytecode::blocks::{RowReader, reads_in_blocks};
 
-    if !is_block_store(bytes) {
+    if !reads_in_blocks(bytes) {
         return Ok(None);
     }
     let (mut document, mut stored) = RowReader::decode(bytes)?;

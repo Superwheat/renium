@@ -34,7 +34,7 @@ use crate::rbx::encode::{
 };
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use crate::settings::bytecode::blocks::{
-    decode_rows_with_structure, is_block_store, same_structure_frame,
+    decode_rows_with_structure, reads_in_blocks, same_structure_frame,
 };
 use crate::settings::bytecode::property_edit::decode_for_property_edit;
 use crate::settings::bytecode::{
@@ -2367,8 +2367,8 @@ pub(super) fn edited_between([before, after]: [&Arc<Store>; 2]) -> Result<AHashS
         return Ok(AHashSet::new());
     }
     let _span = crate::app::profile::span("edited instances found");
-    if is_block_store(&before.bytes)
-        && is_block_store(&after.bytes)
+    if reads_in_blocks(&before.bytes)
+        && reads_in_blocks(&after.bytes)
         && let Some(sides) = rows_apart(&before.bytes, &after.bytes)?
     {
         let ids = sides.iter().flat_map(|(held, rows)| {
