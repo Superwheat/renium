@@ -281,30 +281,41 @@ pub(crate) fn project_script_path(
     )
 }
 
-/// The files of the folders asked about, each listed once a second file of it
-/// is: Windows takes as long to list a folder as to say whether one file is
-/// there.
-#[derive(Default)]
-pub(crate) struct ListedFiles(RefCell<HashMap<PathBuf, Option<HashSet<OsString>>>>);
+/// The files of a service: those of the listing this thread holds of its
+/// folder, else those of the folders asked about, each listed once a second
+/// file of it is: Windows takes as long to list a folder as to say whether one
+/// file is there.
+struct ListedFiles {
+    held: Option<AHashSet<PathBuf>>,
+    folders: RefCell<HashMap<PathBuf, Option<HashSet<OsString>>>>,
+}
 
 impl ListedFiles {
-    pub(crate) fn has(&self, path: &Path) -> bool {
+    fn of(service_dir: &Path) -> Self {
+        Self {
+            held: Listing::held_files(service_dir),
+            folders: RefCell::default(),
+        }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        // A link and another spelling of the name lead to a file as well.
+        if let Some(held) = &self.held {
+            return held.contains(path) || path.is_file();
+        }
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
-        let mut folders = self.0.borrow_mut();
+        let mut folders = self.folders.borrow_mut();
         let Some(files) = folders.get_mut(folder) else {
-            let held = Listing::held_names(folder);
-            let found = held.as_ref().is_some_and(|files| files.contains(name));
-            folders.insert(folder.to_path_buf(), held);
-            return found || path.is_file();
+            folders.insert(folder.to_path_buf(), None);
+            return path.is_file();
         };
         let files = files.get_or_insert_with(|| {
             let entries = fs::read_dir(folder).into_iter().flatten().flatten();
             let files = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
             files.map(|entry| entry.file_name()).collect()
         });
-        // A link and another spelling of the name lead to a file as well.
         files.contains(name) || path.is_file()
     }
 }
@@ -356,7 +367,7 @@ pub(crate) fn build_editor_source_path_map(
         return HashMap::new();
     };
     let mut map = HashMap::new();
-    let listed = ListedFiles::default();
+    let listed = ListedFiles::of(service_dir);
     let mut walk = EditorSourceMapWalk {
         document,
         is_file: &|path| listed.has(path),
@@ -898,7 +909,7 @@ pub(crate) fn selected_editor_source_paths(
     selected: &[usize],
 ) -> Vec<Option<PathBuf>> {
     const ASKED_ALONE: usize = 8;
-    let listed = ListedFiles::default();
+    let listed = ListedFiles::of(service_dir);
     let is_file: &dyn Fn(&Path) -> bool = match selected.len() > ASKED_ALONE {
         true => &|path| listed.has(path),
         false => &|path| path.is_file(),
@@ -955,7 +966,7 @@ fn source_paths_for_rows(
     let _span = crate::app::profile::span("script paths");
     let mut out = vec![None; document.instances.len()];
     let contains_source = rows_with_sources(document, selected);
-    let listed = ListedFiles::default();
+    let listed = ListedFiles::of(service_dir);
     let mut walk = EditorSourcePathWalk {
         document,
         naming: config::script_naming_throughout(service_dir),

@@ -2,13 +2,14 @@
 //! a project asks about them.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
@@ -192,17 +193,10 @@ impl Listing {
         })
     }
 
-    /// The names of the files in `folder`, where this thread holds a listing
-    /// of it.
-    pub(crate) fn held_names(folder: &Path) -> Option<HashSet<OsString>> {
+    /// The files below `folder`, where this thread holds a listing of it.
+    pub(crate) fn held_files(folder: &Path) -> Option<AHashSet<PathBuf>> {
         let listing = Self::held(&[folder])?;
-        let files = listing.under(folder).iter();
-        let files = files.filter(|file| file.parent() == Some(folder));
-        Some(
-            files
-                .filter_map(|file| Some(file.file_name()?.to_owned()))
-                .collect(),
-        )
+        Some(listing.under(folder).iter().cloned().collect())
     }
 
     /// The files below `folder`, where every folder there could be read.
