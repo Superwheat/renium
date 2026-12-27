@@ -1450,7 +1450,7 @@ fn load_link_settings_documents(
             );
         } else {
             let bytes = fs::read(path).with_context(read_err)?;
-            if crate::settings::bytecode::blocks::is_block_store(&bytes) {
+            if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
                 let structure = crate::settings::bytecode::blocks::BlockStore::open(&bytes)
                     .and_then(|store| store.structure())
                     .with_context(read_err)?;

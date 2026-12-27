@@ -39,6 +39,18 @@ fn awaits_value(args: &[String]) -> bool {
     })
 }
 
+/// Whether a heredoc of an edit is the next OLD or NEW, not the text of a new
+/// script; `after` follows the heredoc's mark.
+fn takes_pairs(args: &[String], after: &str) -> bool {
+    let after = after.lines().next().unwrap_or_default();
+    let mut words = args
+        .iter()
+        .map(String::as_str)
+        .chain(after.split_whitespace());
+    step_subcommand(args).is_some_and(|(_, name)| name == "se")
+        && !words.any(|word| word == "--new")
+}
+
 /// The commands of `text`, each with the text of its heredoc.
 fn lines(text: &str) -> Result<Vec<Command>, String> {
     let text = text.replace("\r\n", "\n");
@@ -63,6 +75,8 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
                     None => commands[at].1 = Some(input.to_owned()),
                 }
                 rest = after;
+                // The next text of the same command may begin beside the mark.
+                ends = !rest.trim_start_matches([' ', '\t']).starts_with("<<");
             }
         } else if let Some(after) = alone("&&").or_else(|| alone(";")) {
             rest = after;
@@ -72,7 +86,7 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
         } else if let Some(after) = rest.strip_prefix("<<") {
             let (mark, after) = checks::next_word(after.strip_prefix('-').unwrap_or(after))?;
             let args = &mut commands[at].0;
-            let value = awaits_value(args).then(|| {
+            let value = (awaits_value(args) || takes_pairs(args, after)).then(|| {
                 args.push(String::new());
                 args.len() - 1
             });
@@ -119,13 +133,18 @@ fn lines(text: &str) -> Result<Vec<Command>, String> {
     Ok(commands)
 }
 
-/// The text up to the line that is `mark` alone, and what follows that line.
+/// The text up to the line that is `mark` alone, or `mark` with the start of
+/// another text beside it, and what follows.
 fn heredoc(text: &str, mark: impl AsRef<str>) -> Result<(&str, &str), String> {
     let mark = mark.as_ref();
     let mut end = 0;
     for line in text.split_inclusive('\n') {
         if line.trim() == mark {
             return Ok((&text[..end], &text[end + line.len()..]));
+        }
+        let beside = line.trim_start().strip_prefix(mark);
+        if let Some(next) = beside.filter(|next| next.trim_start().starts_with("<<")) {
+            return Ok((&text[..end], &text[end + line.len() - next.len()..]));
         }
         end += line.len();
     }
@@ -303,6 +322,14 @@ fn clear_input_is_taken_and_unclear_input_answered_with_its_form() {
         (
             json!({"run": "l --server \"return `\\`{me.Name}\\`, \\$ \\n`\" 'a\n  b'"}),
             "l|--server|return ``{me.Name}`, $ \\n`|a\n  b",
+        ),
+        (
+            json!({"run": "se A <<'EOF'\n\ta\nEOF <<'EOF'\n\tb\n\tc\nEOF\nps\nse B --all <<'OLD' <<'NEW'\na\nOLD\nNEW\nco"}),
+            "se|A|\ta\n|\tb\n\tc\n; ps; se|B|--all|a\n|; co",
+        ),
+        (
+            json!({"run": "se A <<EOF --new\na\nEOF\nse A $'a\\n\\tb' $'it\\'s \\\\ \\d' \"$'\""}),
+            "se|A|--new < a\n; se|A|a\n\tb|it's \\ \\d|$'",
         ),
         (json!({"run": [["co"], "ps"]}), "co; ps"),
         (json!({"steps": "sg A\nco"}), "sg|A; co"),

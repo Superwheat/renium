@@ -178,9 +178,9 @@ fn align_settings_bytes(
 /// other values alone; `None` where the whole documents have to say.
 fn aligned_in_place(reference: &[u8], observed: &[u8]) -> Result<Option<SettingsAlignment>> {
     use crate::settings::bytecode::blocks::{
-        BlockStore, RowBatches, is_block_store, values_unlike,
+        BlockStore, RowBatches, reads_in_blocks, values_unlike,
     };
-    if !is_block_store(reference) || !is_block_store(observed) {
+    if !reads_in_blocks(reference) || !reads_in_blocks(observed) {
         return Ok(None);
     }
     let held = BlockStore::open(reference)?.blocks_held_by(&BlockStore::open(observed)?)?;
@@ -2518,9 +2518,9 @@ pub(crate) fn match_block_stores_compact(
     desired_bytes: &[u8],
     observed_bytes: &[u8],
 ) -> Result<Option<(Vec<String>, Vec<Option<usize>>)>> {
-    use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
+    use crate::settings::bytecode::blocks::{BlockStore, reads_in_blocks};
 
-    if !is_block_store(desired_bytes) || !is_block_store(observed_bytes) {
+    if !reads_in_blocks(desired_bytes) || !reads_in_blocks(observed_bytes) {
         return Ok(None);
     }
     let (ref_store, obs_store) = (

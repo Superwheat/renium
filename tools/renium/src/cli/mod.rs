@@ -4460,6 +4460,10 @@ pub(super) struct PushEditorChangesArgs {
     /// it names.
     #[arg(skip)]
     pub(crate) only_named: bool,
+    /// The script files, from the project's root, that were gone when the push
+    /// had the stores follow them. One that is back is newer than the push.
+    #[arg(skip)]
+    pub(crate) gone: Vec<PathBuf>,
     /// What Studio is taken to have of the files that a command changed, which
     /// has it take that change alone.
     #[arg(skip)]
@@ -4560,6 +4564,7 @@ impl PushEditorChangesArgs {
             saved_fields: None,
             inline_release_tracking: None,
             only_named: false,
+            gone: Vec::new(),
             merged_from: None,
             last_sync: None,
             pair_state: None,
