@@ -236,6 +236,20 @@ fn code_of_a_page_runs_all_along_while_an_instruction_of_it_changes() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn panels_for_people_wait_until_somebody_uses_the_window() {
+    for name in ["renium-panels-test", "renium-panels-studio-test"] {
+        assert!(
+            crate::system::tools::hidden_command(std::path::Path::new(env!("OUT_DIR")).join(name))
+                .status()
+                .expect("run panels regression")
+                .success(),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn players_that_started_with_their_server_are_handed_to_it() {
     assert!(
         crate::system::tools::hidden_command(
