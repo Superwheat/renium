@@ -4968,6 +4968,20 @@ function BridgePluginRuntime.start(context)
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
+	local playEdits = requireChildModule("BridgePlayEdits").create({
+		pathOf = IdentityModule.getRefPathParts,
+		childOf = IdentityModule.resolveOrdinalChild,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
+		serializeValue = function(value)
+			return Config.serializeEditorValue(value)
+		end,
+		decodeValue = EditorSyncModule.decodeValue,
+		valuesEqual = EditorSyncModule.valuesEqual,
+	})
+	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
+	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset

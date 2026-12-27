@@ -49,6 +49,7 @@ pub(crate) mod monitor;
 mod movers;
 pub(crate) mod network;
 mod own_lines;
+pub(crate) mod play_edits;
 mod play_names;
 pub(crate) mod property_access;
 mod pushed;
