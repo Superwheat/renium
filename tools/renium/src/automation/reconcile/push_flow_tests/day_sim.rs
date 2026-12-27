@@ -1752,9 +1752,17 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
-    fn check(&mut self, before: &[Marks; 2], answer: &Answer) -> Result<()> {
+    fn check(&mut self, before: &[Marks; 2], stood: &Tree, answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
+        // Another one of that name may be away.
+        let named_anew = (stood.nodes.iter())
+            .filter(|(id, node)| {
+                let studio = self.studio.borrow();
+                (studio.nodes.get(*id)).is_some_and(|now| now.name != node.name)
+            })
+            .map(|(_, node)| node.name.clone())
+            .collect::<BTreeSet<_>>();
         let on = |marks: &[Marks; 2], mark: &str| [0, 1].map(|side| marks[side].contains_key(mark));
         let named =
             answer.held || answer.yields.contains(&true) || answer.text.contains("conflict");
@@ -1782,6 +1790,7 @@ impl<'a> Day<'a> {
                 && !is[1]
                 && !dropped.contains(&true)
                 && away.contains_key(mark)
+                && !named_anew.contains(mark)
                 && answer.yields == [false; 2]
             {
                 failures.push(format!("{mark} left Studio while it is away"));
@@ -2680,14 +2689,14 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
             }
             _ => {}
         }
-        let before = day.marks()?;
+        let (before, stood) = (day.marks()?, day.studio.borrow().clone());
         let answer = day.command(log)?;
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
         if std::env::var_os("RENIUM_SIM_DUMP").is_some() {
             log.push(day.dump()?);
         }
-        day.check(&before, &answer)?;
+        day.check(&before, &stood, &answer)?;
         day.note_written_again(&answer)?;
     }
     Ok(())
@@ -2714,7 +2723,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489, 1006005375,
+            1003002802, 1006000935, 1006003489, 1006005375, 1006006869,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
