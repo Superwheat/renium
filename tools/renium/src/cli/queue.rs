@@ -133,8 +133,10 @@ pub(crate) fn uses_files(args: &[String]) -> bool {
 pub(crate) enum Ground {
     /// Brings it about, so the steps after one that failed test nothing.
     Lays,
-    /// Acts on it or measures it.
+    /// Measures it.
     Needs,
+    /// Asks a Play that runs, whatever state it is in.
+    Asks,
     /// Shows it as it is, or has nothing to do with it.
     Leaves,
 }
@@ -153,13 +155,10 @@ pub(crate) fn ground(args: &[String]) -> Ground {
         {
             Ground::Lays
         }
-        Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Needs,
+        Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Asks,
+        Ok(Commands::ExecuteClientLuau(_)) => Ground::Asks,
         Ok(Commands::Shot(shot)) if shot.run.is_some() && !shot.studio => Ground::Needs,
-        Ok(
-            Commands::ExecuteClientLuau(_)
-            | Commands::RecordStart(_)
-            | Commands::PerformanceMonitor(_),
-        ) => Ground::Needs,
+        Ok(Commands::RecordStart(_) | Commands::PerformanceMonitor(_)) => Ground::Needs,
         Err(error) if !asks_for_help(&error) => {
             match crate::app::mcp::step_subcommand(args).map(|(_, name)| name) {
                 Some("wait" | "go" | "inp" | "pr" | "ty") => Ground::Lays,

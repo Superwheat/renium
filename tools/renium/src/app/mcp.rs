@@ -151,7 +151,7 @@ se src/ServerScriptService/Pay.server.luau --new <<'EOF'
 print(\"paid\")
 EOF
 l --server 'return #workspace:GetChildren()'
-After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait, walk or start also holds back what acts in that Play or measures it; pictures, reads and `play -x` still run. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
+After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait or walk also holds back the later ones in that Play, recordings and perf; Luau, pictures and reads still run. Without its start nothing runs in a Play. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
 
 fn tool(base: &Path) -> Value {
     let mut place = String::from(
@@ -608,7 +608,7 @@ impl Server {
                 let left = earlier.owned.lock_recover().clone();
                 let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
                 if !answered && earlier.unread_at(writing) {
-                    owned.follow(left);
+                    owned.follow(left, earlier.unread_at(began));
                 }
             }
             let result = match call {
@@ -1645,10 +1645,20 @@ fn with_step_place(args: &[String], place: Option<&str>) -> Vec<String> {
 enum Hold {
     #[default]
     Nothing,
+    /// After a write that failed in an earlier call: a Play start, until a
+    /// write goes through.
+    Starts,
     /// After a failed check or act: what pushes, saves or publishes.
     Pushes,
     /// After a write that failed or was skipped: a Play start as well.
     PushesAndStarts,
+}
+
+#[derive(Clone)]
+struct LostGround {
+    cause: String,
+    /// Whether there is no Play at all, or an older one.
+    no_play: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1658,7 +1668,7 @@ struct OwnedSteps {
     cause: String,
     /// The places whose Play is not as the steps after a failed click, wait,
     /// walk or start need it, each with that step.
-    ground: HashMap<String, String>,
+    ground: HashMap<String, LostGround>,
     tokens: Vec<String>,
     play: HashMap<String, PlayCleanup>,
     recording: HashMap<String, String>,
@@ -1722,9 +1732,11 @@ impl PlayCleanup {
 }
 
 impl OwnedSteps {
-    fn follow(&mut self, earlier: Self) {
-        if earlier.hold == Hold::PushesAndStarts {
-            self.hold = earlier.hold;
+    /// Goes on where an earlier call ended. `unread` tells that its answer
+    /// cannot have been read, otherwise it is only likely.
+    fn follow(&mut self, earlier: Self, unread: bool) {
+        if matches!(earlier.hold, Hold::Starts | Hold::PushesAndStarts) {
+            self.hold = if unread { earlier.hold } else { Hold::Starts };
             self.cause = earlier.cause;
         }
         self.ground.extend(earlier.ground);
@@ -1746,25 +1758,30 @@ impl OwnedSteps {
 
     /// What an earlier call left undone.
     fn told_before(&self) -> String {
-        let lost = self.ground.values().next().cloned();
-        match self.cause.as_str() {
-            "" => lost.unwrap_or_default(),
-            cause => cause.to_owned(),
+        let lost = self.ground.values().next().map(|lost| &lost.cause);
+        match lost {
+            Some(lost) if self.cause.is_empty() => lost.clone(),
+            _ => self.cause.clone(),
         }
     }
 
     fn holds(&self, kind: StepKind, args: &[String]) -> bool {
         match kind {
-            StepKind::Push => self.hold != Hold::Nothing,
-            StepKind::Start => self.hold == Hold::PushesAndStarts,
+            StepKind::Push => self.hold >= Hold::Pushes,
+            StepKind::Start => matches!(self.hold, Hold::Starts | Hold::PushesAndStarts),
             _ => self.lost_ground(kind, args).is_some(),
         }
     }
 
     fn lost_ground(&self, kind: StepKind, args: &[String]) -> Option<&String> {
         let lost = self.ground.get(&option_value(args, &["--place"]))?;
-        let needs = kind != StepKind::Start && queue::ground(args) != Ground::Leaves;
-        needs.then_some(lost)
+        let needs = match queue::ground(args) {
+            Ground::Lays => kind != StepKind::Start,
+            Ground::Needs => true,
+            Ground::Asks => lost.no_play,
+            Ground::Leaves => false,
+        };
+        needs.then_some(&lost.cause)
     }
 
     fn failed(&mut self, kind: StepKind, args: &[String]) {
@@ -1783,7 +1800,11 @@ impl OwnedSteps {
     fn lacks(&mut self, kind: StepKind, args: &[String], cause: String) {
         if queue::ground(args) == Ground::Lays {
             let place = option_value(args, &["--place"]);
-            self.ground.entry(place).or_insert_with(|| cause.clone());
+            let no_play = is_play_start_step(args);
+            if no_play || !self.ground.contains_key(&place) {
+                let cause = cause.clone();
+                self.ground.insert(place, LostGround { cause, no_play });
+            }
         }
         self.missed(kind, cause);
     }
@@ -1791,7 +1812,7 @@ impl OwnedSteps {
     fn missed(&mut self, kind: StepKind, cause: String) {
         let hold = match kind {
             StepKind::Read | StepKind::Look => Hold::Nothing,
-            _ if kind.writes() => Hold::PushesAndStarts,
+            _ if kind.writes() || self.hold == Hold::Starts => Hold::PushesAndStarts,
             _ => Hold::Pushes,
         };
         if hold > self.hold {
@@ -1814,6 +1835,15 @@ impl OwnedSteps {
                 step_kind(args)
             };
             self.failed(kind, args);
+            if launched
+                && answer["stopped"] != true
+                && let Some(lost) = self.ground.get_mut(&option_value(args, &["--place"]))
+            {
+                lost.no_play = false;
+            }
+        } else if self.hold == Hold::Starts && step_kind(args).writes() {
+            self.hold = Hold::Nothing;
+            self.cause.clear();
         }
         let studio_closed = [NOT_OPEN, STUDIO_CLOSED, ENDED]
             .iter()
@@ -2358,13 +2388,12 @@ mod tests {
     fn a_failure_holds_pushes_and_a_failed_write_play_starts_too() {
         const STARTED: &str = r#"{"ok":true,"launchNonce":"play-1"}"#;
         const TESTED: &str = r#"{"ok":false,"launchNonce":"play-1","stopped":true}"#;
-        let ran = |steps: &[&str], one_call: bool| {
-            let mut owned = OwnedSteps::default();
+        let ran = |mut owned: OwnedSteps, steps: &[&str], one_call: bool| {
             let mut ran = String::new();
             for command in steps {
                 if !one_call {
                     let earlier = std::mem::take(&mut owned);
-                    owned.follow(earlier);
+                    owned.follow(earlier, true);
                 }
                 let words = command.trim_start_matches('!').split_whitespace();
                 let args = meant(words.map(str::to_string).collect());
@@ -2444,8 +2473,8 @@ mod tests {
                     "play -r",
                     "ps",
                 ],
-                "xx-x-",
-                "xx-xx",
+                "xxxx-",
+                "xxxxx",
                 1,
                 "`inp -p 1 click Shop` failed, so `ps` did not run",
             ),
@@ -2461,8 +2490,8 @@ mod tests {
                     "play -r",
                     "inp -p 1 click Shop",
                 ],
-                "xxx---xxx",
-                "xxx---xxx",
+                "xxx-x-xxx",
+                "xxx-x-xxx",
                 1,
                 "`wait -p 1 Shop` failed",
             ),
@@ -2470,7 +2499,7 @@ mod tests {
                 &[
                     "play -s",
                     "!inp -p 1 click Shop --shot-before",
-                    "lc return(1)",
+                    "wait -p 1 Shop",
                     "--place 5 inp -p 1 click Shop",
                     "ui",
                     "play -x",
@@ -2552,9 +2581,22 @@ mod tests {
             ),
         ] {
             let expected = (one_call.to_owned(), open, cause.to_owned());
-            assert_eq!(ran(steps, true), expected, "{steps:?}");
-            let (ran, ..) = ran(steps, false);
+            let fresh = OwnedSteps::default;
+            assert_eq!(ran(fresh(), steps, true), expected, "{steps:?}");
+            let (ran, ..) = ran(fresh(), steps, false);
             assert_eq!(ran, separate_calls, "{steps:?}");
+        }
+        for (steps, expected) in [
+            (&["play -s", "inp -p 1 click Shop", "ps"][..], "---"),
+            (&["l return(1)", "play -r", "sc -p 1"], "x-x"),
+            (&["!se A.luau a b", "play -s"], "x-"),
+            (&["se A.luau a b", "play -s", "inp -p 1 click Shop"], "xxx"),
+        ] {
+            let mut earlier = OwnedSteps::default();
+            earlier.failed(StepKind::Push, &["se".into(), "A.luau".into()]);
+            let mut owned = OwnedSteps::default();
+            owned.follow(earlier, false);
+            assert_eq!(ran(owned, steps, true).0, expected, "{steps:?}");
         }
     }
 
