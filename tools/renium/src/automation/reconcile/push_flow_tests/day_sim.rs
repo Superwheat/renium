@@ -2707,6 +2707,47 @@ fn a_script_edited_beside_its_copy_keeps_its_file_as_their_folder_is_renamed() -
 }
 
 #[test]
+fn a_script_studio_edited_and_renamed_stays_contested_in_a_renamed_folder() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("level", "Level", "StringValue", "tool"),
+        ],
+    )?;
+    let folder = day.root.join("src/ReplicatedStorage");
+    fs::remove_file(folder.join("Box/Tool/init.luau"))?;
+    let edited = Some("return 1\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    let told = day.run("ps")?;
+    assert!(
+        told.contains("Studio changed it and the files removed it"),
+        "{told}"
+    );
+    fs::create_dir_all(folder.join("Crate/Tool"))?;
+    let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+    let mut document = SettingsBytecode::read_file(&store)?;
+    let named = document
+        .instances
+        .iter_mut()
+        .find(|row| row.settings_id == "box");
+    named.unwrap().name = "Crate".into();
+    crate::system::files::atomic_write_file(&store, &encode_settings_bytecode(&document)?)?;
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).name = "Hammer".into();
+    for _ in 0..2 {
+        let told = day.run("pl")?;
+        let contested = "\"conflicts\":[\"src/ReplicatedStorage/Crate/Hammer/init.luau\"]";
+        assert!(told.contains(contested), "{told}");
+    }
+    let told = day.run("ps")?;
+    let source = day.studio.borrow().nodes["tool"].source.clone();
+    assert_eq!(source, edited, "{told}");
+    Ok(())
+}
+
+#[test]
 fn a_script_studio_edited_stays_while_its_store_is_gone_and_the_files_renamed_it() -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = day_of(
