@@ -19,7 +19,7 @@ use crate::settings::tree::{
 };
 use crate::snapshot::export::is_store_path;
 use crate::system::files::{
-    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key, sha256_hex,
+    absolutize_for_daemon, case_folded_path_key, normalized_child_stem_key, path_key,
 };
 
 /// Where an instance stands: the name `Folders` has for the folder of its
@@ -449,7 +449,7 @@ fn follow_all_moves(
     loop {
         looks += 1;
         match follow_as_found(folders, synced, bridge, reach, (&mut followed, gone)) {
-            Err(error) if looks < 20 && error.is::<FileIsBack>() => {}
+            Err(error) if looks < 20 && error.is::<FileIsBack>() => list_again(),
             Err(error) => return Err(error),
             Ok(apart) => {
                 // One that is there again is back, or another script took its name.
@@ -460,6 +460,7 @@ fn follow_all_moves(
                     return Ok((followed, apart));
                 }
                 back = there;
+                list_again();
             }
         }
     }
@@ -484,6 +485,7 @@ fn follow_as_found(
         refuse_twins(root, files.iter().filter(|path| new(path)))?;
     }
     if join_forms(root, synced, files.iter().filter(|path| new(path)))? {
+        list_again();
         files = folders.script_files();
     }
     let missing = |files: &[PathBuf]| {
@@ -495,17 +497,19 @@ fn follow_as_found(
     let mut gone = missing(&files);
     let paths = gone.iter().map(|(path, _)| path);
     if still_gone(root, paths.collect()).len() < gone.len() {
+        list_again();
         files = folders.script_files();
         gone = missing(&files);
     }
     // A store that gives a script another place than the last sync did, such
     // as after a move no sync has sent.
+    let hashing = crate::app::profile::span("stores hashed");
     let mut edited = folders.named.keys().cloned().collect::<BTreeSet<_>>();
     let mut changed = (edited.iter())
         .filter(|folder| {
             let store = folders.store(folder);
             let last = (store.strip_prefix(root).ok()).and_then(|path| synced.hashes.get(path));
-            fs::read(&store).is_ok_and(|bytes| Some(&sha256_hex(&bytes)) != last)
+            contents::sha256(&store).is_ok_and(|(now, _)| Some(&now) != last)
         })
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -514,13 +518,14 @@ fn follow_as_found(
             .filter(|folder| {
                 let store = folders.store(folder);
                 let last = (store.strip_prefix(root).ok()).and_then(|path| synced.kept(path));
-                !(last.zip(fs::read(&store).ok())).is_some_and(|(last, now)| {
+                !(last.zip(contents::read(&store).ok())).is_some_and(|(last, now)| {
                     crate::settings::bytecode::blocks::same_structure_frame(&last, &now)
                 })
             })
             .cloned()
             .collect();
     }
+    drop(hashing);
     let apart = !edited.is_empty();
     let (some_gone, some_new) = (!gone.is_empty(), files.iter().any(new));
     let moved = some_gone && some_new;
@@ -531,6 +536,7 @@ fn follow_as_found(
     if synced.hashes.is_empty() || !any && !apart {
         return Ok(apart);
     }
+    list_again();
     let on_disk = files.clone();
     let mut links = None;
     let loaded = config::try_load_project(None, Some(root))?;
@@ -836,7 +842,7 @@ pub(super) fn join_forms<'a>(
             continue;
         }
         let unedited = |file: &Path| -> Result<bool> {
-            let held = SnapshotEntry::File(fs::read(file)?);
+            let held = SnapshotEntry::file(fs::read(file)?);
             Ok(held_at_last_sync(synced, place, Some(&held)))
         };
         if unedited(&form)? {
@@ -1868,7 +1874,7 @@ impl Stores<'_> {
         let Some(kept) = kept.transpose()?.and_then(|path| self.synced.kept(path)) else {
             return Ok(());
         };
-        let last = settings_document(Some(&SnapshotEntry::File(kept)))?;
+        let last = settings_document(Some(&SnapshotEntry::file(kept)))?;
         let mut rows = (document.instances.iter().enumerate())
             .map(|(row, instance)| (instance.settings_id.clone(), row))
             .collect();
@@ -2325,6 +2331,7 @@ impl Stores<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::files::sha256_hex;
     use crate::tests::support::{project_dir, settings_instance};
 
     #[test]

@@ -53,6 +53,7 @@ use crate::studio::bridge::{
 };
 use crate::studio::renium::Kind;
 use crate::system::LockRecover;
+use crate::system::listing::ListedOnce;
 
 const RECENT_STUDIO_LAUNCH_WAIT_SECONDS: f64 = 30.0;
 
@@ -632,16 +633,52 @@ pub(crate) fn automation_requires_runtime(operation: u16, parameters: &Value) ->
             && parameters.get("editor").and_then(Value::as_bool) == Some(true)
 }
 
-fn pending_change_ack(bridge: &BridgeServer, services: &[String]) -> Result<Option<(u64, String)>> {
-    let state = bridge.call_for_target(
-        "getStudioChangeState",
-        json!({
-            "services": services,
-            "start": false,
-        }),
-        BridgeTarget::Edit,
-    )?;
-    ensure_plugin_api_ok(&state)?;
+/// What Studio changed in the services of a pull before the pull reads them,
+/// which it acknowledges once the files have it.
+pub(crate) struct PendingChanges<'a> {
+    services: &'a [String],
+    state: Option<Value>,
+}
+
+impl PendingChanges<'_> {
+    /// Asks Studio's change state by `params`, and for the pending changes in
+    /// the same request where they are not known yet.
+    pub(crate) fn beside(
+        &mut self,
+        bridge: &BridgeServer,
+        runtime: &str,
+        mut params: Value,
+    ) -> Result<Value> {
+        if self.state.is_some() {
+            return super::reconcile::studio_change_state(bridge, runtime, params);
+        }
+        let method = "getStudioChangeState";
+        params["attachTerrainRelay"] = json!(true);
+        let pending = json!({ "services": self.services, "start": false });
+        let mut answers = bridge.call_in_turn(vec![(method, pending), (method, params)])?;
+        let answer = answers.pop().context("Studio left a request unanswered")?;
+        self.state = answers.pop();
+        ensure_plugin_api_ok(&answer)?;
+        super::reconcile::observe_offered_terrain(bridge, runtime, &answer);
+        Ok(answer)
+    }
+
+    fn seen(&mut self, bridge: &BridgeServer) -> Result<()> {
+        if self.state.is_none() {
+            let pending = json!({ "services": self.services, "start": false });
+            self.state = Some(bridge.call("getStudioChangeState", pending)?);
+        }
+        Ok(())
+    }
+
+    /// The last of them and the runtime that has them, where there are any.
+    fn last(self) -> Result<Option<(u64, String)>> {
+        self.state.as_ref().map_or(Ok(None), last_pending_change)
+    }
+}
+
+fn last_pending_change(state: &Value) -> Result<Option<(u64, String)>> {
+    ensure_plugin_api_ok(state)?;
     let has_pending = ["dirtyServices", "propertyChanges", "changes"]
         .iter()
         .any(|key| {
@@ -831,9 +868,7 @@ fn compact_push_summary(
     let changed = changed_studio(summary);
     let nothing_sent = summary.get("unchanged") == Some(&Value::Bool(true))
         || summary.keys().all(|key| key == "ok")
-        || ["instanceQueued", "sourceQueued", "propertyQueued"]
-            .iter()
-            .all(|key| summary.get(*key).and_then(Value::as_f64) == Some(0.0));
+        || crate::automation::reconcile::queued_nothing(summary);
     // What was sent and changed nothing was in Studio already, when the
     // read-back agreed with the files or Studio counted the values as held.
     let already_held = read_back
@@ -912,26 +947,32 @@ fn pull_publication(
     bridge: &BridgeServer,
     info: &crate::studio::bridge::BridgeInfoPayload,
     mut args: PullArgs,
-    live: bool,
+    pending: &mut PendingChanges<'_>,
+    (live, listed): (bool, ListedOnce),
 ) -> Result<PublishedProjectChanges> {
     use crate::automation::reconcile::{PullBaseline, pull_baseline};
-    let baseline_of = |args: &PullArgs| {
-        pull_baseline(context, bridge, args).unwrap_or_else(|error| {
+    let mut baseline_of = |args: &PullArgs| {
+        let _span = crate::app::profile::span("baseline of the pull");
+        let baseline = pull_baseline(context, bridge, args, pending);
+        let baseline = baseline.unwrap_or_else(|error| {
             log_global(
                 5,
                 format_args!("[renium] baseline: none for this pull: {error:#}"),
             );
             None
-        })
+        });
+        pending.seen(bridge).map(|()| baseline)
     };
     // Without a last sync on disk every file is read and recorded again.
     let synced = args.last_sync.as_ref();
     let synced = synced.is_some_and(|last| !last.hashes.is_empty());
-    let mut baseline = baseline_of(&args)
+    let mut baseline = baseline_of(&args)?
         .filter(|baseline| synced || matches!(baseline, PullBaseline::Capture(_)));
-    if let Some(PullBaseline::Unchanged) = baseline {
-        crate::snapshot::export::record_bridge_sync_completion(bridge)?;
-        return Ok(PublishedProjectChanges::default());
+    drop(listed);
+    if let Some(PullBaseline::Unchanged(unsent)) = baseline {
+        let mut published = PublishedProjectChanges::default();
+        published.kept_beside(unsent);
+        return Ok(published);
     }
     if let Some(PullBaseline::Scoped(scoped)) = baseline {
         if let Some(published) = scoped.run(
@@ -944,7 +985,7 @@ fn pull_publication(
             return Ok(published);
         }
         // The held baseline is gone: this one captures the whole place.
-        baseline = baseline_of(&args);
+        baseline = baseline_of(&args)?;
     }
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
@@ -984,7 +1025,10 @@ pub(crate) fn pull_into_files(
         follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
         with_edited_beside_lost,
     };
+    let listed = ListedOnce::begin();
+    let reading = crate::app::profile::span("pull arguments read");
     let mut args = automation_pull_args(context, parameters)?;
+    drop(reading);
     let synced = crate::automation::reconcile::synced_files(context, bridge)?;
     let mut parsed_services = parse_services(&args.services)?;
     let mut followed = Vec::new();
@@ -992,6 +1036,7 @@ pub(crate) fn pull_into_files(
         parsed_services = with_edited_beside_lost(context, &synced, parsed_services);
         args.services.clone_from(&parsed_services);
         let root = Path::new(&context.root);
+        let _span = crate::app::profile::span("moved files followed");
         refuse_unmapped(bridge, (root, &synced.path), &parsed_services)?;
         let apart;
         (followed, apart) = follow_before_pull(context, bridge, &synced)?;
@@ -1003,22 +1048,34 @@ pub(crate) fn pull_into_files(
         bridge,
     ));
     args.last_sync = Some(synced.clone());
+    let informing = crate::app::profile::span("Studio's facts read");
     let info = bridge.cached_bridge_info_for_target(BridgeTarget::Main)?;
-    let pending_ack = pending_change_ack(bridge, &parsed_services)?;
+    drop(informing);
+    let mut pending = PendingChanges {
+        services: &parsed_services,
+        state: None,
+    };
     let last = synced.clone();
-    let mut published = pull_publication(context, bridge, &info, args, live)?;
+    let mut published =
+        pull_publication(context, bridge, &info, args, &mut pending, (live, listed))?;
+    let pending_ack = pending.last()?;
     let known = |path: &PathBuf| synced.hashes.contains_key(path);
     published.synced = published.conflicts.iter().any(known);
+    let _span = crate::app::profile::span("pull recorded");
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
+    let remembering = crate::app::profile::span("last sync remembered");
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
         &published.settled,
         published.both.clone(),
     )?;
+    drop(remembering);
     remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    let learning = crate::app::profile::span("place state learnt");
     forget_told_changes(&last.path, &published.publish_paths)?;
     crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
+    drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
         let confirmed = pulled_services(context, parsed_services, &published.conflicts);
@@ -2771,6 +2828,7 @@ fn push_operation(
     }
     let undone = args.sent_edit.as_ref().map(|edit| edit.merged_from(root));
     args.merged_from = undone.transpose()?.flatten().map(Arc::new);
+    let _listed = ListedOnce::begin();
     crate::automation::reconcile::follow_before_push(context, bridge, &mut args, false)?;
     if args.verify {
         let summary = push_editor_changes_with_warm_bridge(args, bridge)?;
@@ -3301,20 +3359,29 @@ fn push_lost_work(
     }
     let root = Path::new(&context.root);
     let paths = lost.paths.iter().map(|path| root.join(path));
-    let push = json!({
-        "changedPaths": paths.collect::<Vec<_>>(),
-        "yes": lost.as_synced,
-        "reviewReport": true,
-    });
-    let sent = automation_dispatch_managed(
-        op::PUSH,
-        context,
-        &push,
-        state,
-        bridge,
-        bridge_wait_seconds,
-        true,
-    );
+    let paths = json!(paths.collect::<Vec<_>>());
+    let send = |whole: bool| {
+        let mut push = json!({ "yes": lost.as_synced, "reviewReport": true });
+        if !whole {
+            push["changedPaths"] = paths.clone();
+        }
+        automation_dispatch_managed(
+            op::PUSH,
+            context,
+            &push,
+            state,
+            bridge,
+            bridge_wait_seconds,
+            true,
+        )
+    };
+    let alone = automation::reconcile::waits_alone(context, bridge, &lost);
+    let whole = alone.map_err(automation_failure)? && lost.as_synced;
+    let whole = whole.then(|| send(true));
+    // What refuses all of the project may have nothing to do with these files.
+    let sent = whole
+        .filter(|sent| sent.is_ok())
+        .unwrap_or_else(|| send(false));
     let sent = sent.unwrap_or_else(|failure| {
         log_global(
             2,
@@ -3500,6 +3567,7 @@ fn automation_dispatch_managed(
         let _ = state.live_sync().attach(context);
     }
     if pauses_file_watcher {
+        let _span = crate::app::profile::span("file watcher paused");
         state.live_sync().pause(context.id);
     }
     let push_capture = if sends {
@@ -3522,7 +3590,9 @@ fn automation_dispatch_managed(
         _ => None,
     }
     .map(crate::app::context::run_as);
+    let selecting = crate::app::profile::span("project selected");
     let _pull_selection = (operation == op::PULL).then(|| select_bridge_context(context, bridge));
+    drop(selecting);
     let result = if operation == op::PULL {
         let failed = failure_with(operation, context, bridge);
         let live = state.live_sync().has_session(context.id);
@@ -3569,6 +3639,7 @@ fn automation_dispatch_managed(
             return Err(error);
         }
     };
+    let _finishing = crate::app::profile::span("file watcher resumed and the answer finished");
     if result.get("ok").and_then(Value::as_bool) != Some(false) {
         let paths = result
             .get("changedPaths")
@@ -3811,6 +3882,7 @@ fn report_persistence(
     runtime_id: Option<&str>,
     parameters: &Value,
 ) {
+    let _span = crate::app::profile::span("what is saved told");
     let team_create = edit_persistence(bridge, runtime_id);
     attach_persistence(result, team_create);
     let Some(runtime) = bridge.edit_runtime(runtime_id) else {
@@ -5499,6 +5571,7 @@ fn automation_execute_request_inner(
                     && state
                         .context(context_id)
                         .is_some_and(|context| context.runtime_id.is_some());
+            let resolving = crate::app::profile::span("place resolved");
             let context = if disconnected_open {
                 bound_context::resolve_project(state, context_id)?
             } else if requires_connected_runtime {
@@ -5510,6 +5583,7 @@ fn automation_execute_request_inner(
                 automation::reconcile::import_settle::wait(&context, bridge)
                     .map_err(automation_failure)?;
             }
+            drop(resolving);
             if operation.id == op::CONTEXT {
                 return serde_json::to_value(context).map_err(|error| {
                     automation::Failure::new("internal", error.to_string(), false, "bind")
@@ -6044,6 +6118,13 @@ fn execute_gated(
     let cancelled = |error: anyhow::Error| {
         automation::Failure::new("cancelled", error.to_string(), false, "retry")
     };
+    if matches!(gate, Some(None))
+        && matches!(request.op, op::LUAU | op::WAIT | op::SHOT)
+        && let Some(context) = request.cx
+    {
+        let _files = crate::app::profile::span("wait for the files saved before");
+        state.live_sync().wait_for_saved_files(context);
+    }
     let queued = crate::daemon::memory::queue_request(
         served_name(request, state),
         request

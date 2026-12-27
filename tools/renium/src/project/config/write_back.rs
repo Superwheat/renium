@@ -179,7 +179,8 @@ impl Composed {
     ) -> Result<Self> {
         let copy = projection_copy(loaded)?;
         let records = stage_services(loaded, &copy.0, services.clone())?;
-        complete_outward_references(&records, &copy.0, studio.unwrap_or(&copy.0))?;
+        let folders = (copy.0.as_path(), studio.unwrap_or(&copy.0));
+        complete_outward_references(&records, folders, false)?;
         let stage = ProjectionStage::of_copy(copy, records);
         let mut documents = HashMap::new();
         for service in services {
@@ -632,7 +633,7 @@ fn before_edits<'a>(
             continue;
         }
         if let Some(bytes) = last_sync.kept(path) {
-            before.insert(file, Some(bytes));
+            before.insert(file, Some(bytes.into()));
         }
     }
     for file in given {

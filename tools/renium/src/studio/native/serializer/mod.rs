@@ -273,6 +273,9 @@ pub(crate) fn validate_function_arguments(
     functions::validate_api_base(name, items)
 }
 
+/// The most instances one capture takes.
+pub(crate) const ROOTS_PER_CAPTURE: usize = 256;
+
 /// An instance to capture by itself. Its debug ID tells it from another one
 /// that took its place at the path.
 pub(crate) struct NativeCaptureRoot<'a> {

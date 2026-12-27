@@ -298,7 +298,8 @@ pub(crate) fn editor_revert(mut args: EditorRevertArgs) -> Result<()> {
     if args.list {
         let limit = args.limit.map_or(20, |n| n.get());
         let result = sync_history::history_list(&project_root, &src_root, limit)?;
-        return print_json_output(&result, false);
+        let text = sync_history::history_lines(&result);
+        return crate::app::output::emit_global_output(&result, &text);
     }
     if let Some(id) = args.preview.as_ref().or(args.through.as_ref()) {
         let apply = args.through.is_some();

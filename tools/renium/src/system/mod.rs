@@ -1,7 +1,9 @@
 pub(crate) mod captures;
+pub(crate) mod contents;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
 pub(crate) mod files;
+pub(crate) mod listing;
 pub(crate) mod net;
 pub(crate) mod picture;
 pub(crate) mod picture_diff;

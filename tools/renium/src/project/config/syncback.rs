@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
 use globset::escape as escape_glob;
 use serde_json::{Map, Value, json};
@@ -2710,8 +2711,8 @@ fn reverse_script_plan(
         naming,
         output: &mut output,
     };
-    let mut used_root_names = HashSet::new();
-    let mut next_root_suffix = HashMap::new();
+    let mut used_root_names = AHashSet::new();
+    let mut next_root_suffix = AHashMap::new();
     for index in &roots {
         let directory = if roots.len() == 1 {
             root.to_path_buf()
@@ -2768,8 +2769,8 @@ fn plan_reverse_script_node(
     } else {
         parent.join(stem.unwrap_or(&instance.name))
     };
-    let mut used_names = HashSet::new();
-    let mut next_suffix = HashMap::new();
+    let mut used_names = AHashSet::new();
+    let mut next_suffix = AHashMap::new();
     let child_count = context.children[index].len();
     for child_position in 0..child_count {
         let child = context.children[index][child_position];

@@ -18,6 +18,13 @@
 - **Batches that test nothing stop.** After a `wait`, `go`, or start that failed, the steps that act in that test or measure it are held back. Pictures, console reads, and `play -x` still run. A test sent together with an edit that failed is held back more reliably, instead of running for half a minute against the unchanged script.
 - **Kept checks fail on new errors.** `rbx do` compares the errors of the whole run with those the check had when it was kept, and when it fails it names the scripts that changed since it last passed.
 - **Pictures and films that prove nothing say so.** `looksWrong` tells when the light was still changing or the camera stood inside a part, and a film of a client also names the faults of its screen.
+### Improvements
+
+- **Pulls that find little or nothing new.** `rbx pl` now reads only what changed right after your own edits, beside edits you have not pushed, and after more than five idle minutes too. In a 209,000-instance place on Linux it takes 0.2 s when nothing is new (was 5–6 s) and 0.6 s after one value changed in Studio (was 4.4 s).
+- **Small edits in big places.** In the same place, `rbx ps` of one script takes 0.1 s (was 0.3 s), `rbx ps` after editing one or twelve scripts 0.5 s (was 1.1–1.2 s), `rbx se --push` 0.2 s (was 3.2 s), and `rbx bs`, `rbx ba`, `rbx mv`, or `rbx br` with `--push` 0.6–0.9 s (was 0.8–1.3 s).
+- **Pushes by name.** After `rbx ps` of a new script, of a folder in which only some scripts changed, or of a file without changes, the next `rbx ps` or `rbx pl` no longer reads the whole place.
+- **Mapped folders in big places.** With a folder from `mounts` or `$path` inside the changed service, `rbx pl` takes 0.3 s with nothing new (was 7.3 s) and 0.4 s after a script changed in Studio (was 2.7–3.5 s), and `rbx ps` of one mapped script takes 3–4 s (was 9–16 s).
+- **Read-only linked files.** After a change in one, `rbx ps` no longer reads the whole place.
 
 ## 0.7.8 - 2026-12-27
 

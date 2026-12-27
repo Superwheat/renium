@@ -3399,8 +3399,10 @@ function BridgePluginRuntime.start(context)
 		local scriptSourcesByIndex = {}
 		local nonArchivableInstances = {}
 		local nonArchivableInstance
+		-- To know it of a service may take a walk through all of it.
 		local descendantsAreArchivable = nativeExport
 			and not snapshotInstances
+			and #descendants > 1024
 			and Config.studioChanges.hasNonArchivable(serviceName) == false
 		if not snapshotInstances and not service.Archivable then
 			nonArchivableInstance = service
@@ -4658,10 +4660,46 @@ function BridgePluginRuntime.start(context)
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.finishBinaryImport, p)
 	end
 
+	-- Commits the push whose last request left nothing for Renium to do first,
+	-- and gives its tracking lease back: each request takes a frame of Studio.
+	function Config.endPush(p: any, result: any, terrain: string?)
+		if
+			p.commit ~= true
+			or type(result) ~= "table"
+			or result.ok ~= true
+			or result.fallbackFullCapture == true
+			-- The files take in what moved along before the commit.
+			or result.followers ~= nil
+			or (tonumber(result.errors) or 0) > 0
+			or (type(result.protectedWrites) == "table" and #result.protectedWrites > 0)
+			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
+		then
+			return
+		end
+		scopedTerrainProof = terrain
+		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
+			transactionId = p.transactionId,
+		})
+		if okCommit and type(commitRes) == "table" then
+			result.commitResult = commitRes
+			if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
+				local releaseParams = table.clone(p.releaseTracking)
+				releaseParams.retainPushProof = commitRes.verifiedPushProof
+				local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
+				if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
+					result.releaseResult = releaseRes
+				end
+			end
+		end
+		scopedTerrainProof = nil
+	end
+
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
 		local transactionScoped = transactionExpectations[tostring(p.transactionId or "")] ~= nil
 		if transactionScoped then
-			return editorSync.applyChanges(p)
+			local result = editorSync.applyChanges(p)
+			Config.endPush(p, result)
+			return result
 		end
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.applyChanges, p, p)
 	end
@@ -4678,37 +4716,8 @@ function BridgePluginRuntime.start(context)
 		if type(result) == "table" then
 			result._preTerrainDigest = nil
 		end
-		if
-			p.commit == true
-			and transactionScoped
-			and type(result) == "table"
-			and result.ok == true
-			and result.fallbackFullCapture ~= true
-			-- The files take in what moved along before the commit.
-			and result.followers == nil
-			and (tonumber(result.errors) or 0) == 0
-			and (type(result.protectedWrites) ~= "table" or #result.protectedWrites == 0)
-		then
-			if type(preTerrain) == "string" then
-				scopedTerrainProof = preTerrain
-			end
-			local okCommit, commitRes = pcall(editorSync.commitTransaction, {
-				transactionId = p.transactionId,
-			})
-			if okCommit and type(commitRes) == "table" then
-				result.commitResult = commitRes
-				if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
-					local releaseParams = table.clone(p.releaseTracking)
-					if commitRes.verifiedPushProof ~= nil then
-						releaseParams.retainPushProof = commitRes.verifiedPushProof
-					end
-					local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
-					if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
-						result.releaseResult = releaseRes
-					end
-				end
-			end
-			scopedTerrainProof = nil
+		if transactionScoped then
+			Config.endPush(p, result, preTerrain)
 		end
 		return result
 	end
@@ -4814,7 +4823,14 @@ function BridgePluginRuntime.start(context)
 				liveSyncLock = liveSyncLock(),
 			}
 		end
+		-- What changes while an instance is copied is in the state after it.
+		local copies = if type(p.copies) == "table" then editorSync.serializedCopies(p.copies) else nil
 		local changeState = Config.studioChanges.getState(p, leaseId)
+		changeState.copies = copies
+		-- A pull that finds all as it left it is done with that.
+		if p.recordSyncCompletion == true and changeState.pushProofMatches == true then
+			Config.recordSyncCompletion()
+		end
 		-- A pull of chosen instances converts them by the schema a capture of
 		-- their service reads.
 		if type(p.propertySchemaClasses) == "table" then

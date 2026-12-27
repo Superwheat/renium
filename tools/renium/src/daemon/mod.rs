@@ -236,17 +236,17 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     Ok(())
 }
 
-/// Freed memory goes back to the system at once. A command frees gigabytes
-/// that the steps after it do not take again from the same thread, so holding
-/// them even for seconds stacked each command's memory on the one before it:
-/// on a place of 200,000 instances that was 6 to 8 GB against 3 to 5 GB, at no
-/// difference in time that could be measured. `memory::release_when_idle`
+/// Freed memory goes back to the system after a tenth of a second. The next
+/// step of a command takes up what the one before it freed, where pages taken
+/// anew cost a seventh of the time of an edit in a place of 200,000 instances.
+/// Held for seconds, each command's memory would stack on that of the one
+/// before it. `memory::release_when_idle`
 /// hands back what the thread caches still hold after a run of commands.
 /// `RENIUM_PURGE_DELAY_MS` sets another delay for measuring.
 pub(crate) fn release_freed_memory_when_idle() {
     const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
     const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-    const PURGE_DELAY_MS: std::ffi::c_long = 0;
+    const PURGE_DELAY_MS: std::ffi::c_long = 100;
     unsafe {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
         libmimalloc_sys::mi_option_set(
