@@ -874,20 +874,22 @@ impl EditorChangeSet {
     }
 
     /// Changes values of a few instances of the store at `path` in what this
-    /// push writes there: `edit` reads each instance it changes whole first,
-    /// and says whether it changed any. The store is never whole in memory.
+    /// push writes there, or as it is `held` where it writes nothing: `edit`
+    /// reads each instance it changes whole first, and says whether it changed
+    /// any. The store is never whole in memory.
     pub(crate) fn edit_store_values(
         &mut self,
         path: PathBuf,
+        held: &Path,
         edit: impl FnOnce(&mut SettingsBytecode, &mut ReadRows<'_>) -> Result<bool>,
     ) -> Result<()> {
         use crate::settings::bytecode::property_edit::{
             decode_for_property_edit, read_for_property_edit,
         };
         let at = (self.settings_writes.iter()).position(|write| write.path == path);
-        let held = at.map(|at| self.settings_writes.swap_remove(at));
-        let written = held.is_some();
-        let (expected_hash, mut document, mut rows) = match held {
+        let write = at.map(|at| self.settings_writes.swap_remove(at));
+        let written = write.is_some();
+        let (expected_hash, mut document, mut rows) = match write {
             Some(EditorSettingsWrite {
                 expected_hash,
                 document,
@@ -899,8 +901,8 @@ impl EditorChangeSet {
                 (write.expected_hash, document.into(), Some(rows))
             }
             None => {
-                let expected_hash = super::sync::settings_file_hash(&path)?;
-                let (document, rows) = read_for_property_edit(&path)?;
+                let expected_hash = super::sync::settings_file_hash(held)?;
+                let (document, rows) = read_for_property_edit(held)?;
                 (expected_hash, document.into(), Some(rows))
             }
         };

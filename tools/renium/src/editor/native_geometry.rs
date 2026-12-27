@@ -89,7 +89,7 @@ pub(crate) fn capture_generated(
     }
     for (service, targets) in services {
         let path = crate::system::files::service_settings_path(&src_root.join(&service));
-        changes.edit_store_values(path, |document, read| {
+        changes.edit_store_values(path.clone(), &path, |document, read| {
             let by_id = document
                 .instances
                 .iter()

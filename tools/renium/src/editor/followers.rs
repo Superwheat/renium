@@ -4,7 +4,6 @@
 //! gave them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -12,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::types::{EditorChangeSet, EditorInstancePath, ReadRows};
 use crate::bytecode::answer::counted_paths;
+use crate::cli::PushEditorChangesArgs;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::equivalence::reconciliation_property_values_equal as equal;
 use crate::settings::tree::editor_service_root_index;
@@ -56,7 +56,7 @@ impl Follower {
 pub(crate) fn adopt(
     bridge: &BridgeServer,
     changes: &mut EditorChangeSet,
-    src_root: &Path,
+    args: &PushEditorChangesArgs,
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
@@ -64,6 +64,7 @@ pub(crate) fn adopt(
         return Ok(());
     }
     let transaction_id = transaction_id.context("Studio kept no transaction for this push")?;
+    let project = &args.project;
     let mut services = BTreeMap::<(bool, String), Vec<Follower>>::new();
     let mut next = Some(1);
     while let Some(first) = next {
@@ -87,9 +88,14 @@ pub(crate) fn adopt(
     for (is_beside, key) in [(false, "movedAlong"), (true, "changedAlong")] {
         let (mut changed, mut kept) = (Vec::new(), Vec::new());
         for ((_, service), followers) in services.iter().filter(|((of, _), _)| *of == is_beside) {
-            let path = service_settings_path(&src_root.join(service));
-            if path.is_file() {
-                changes.edit_store_values(path, |document, read| {
+            let path = service_settings_path(&project.src_root.join(service));
+            // A push of values alone puts no store in its stage.
+            let within = path.strip_prefix(&project.project_root).ok();
+            let in_project = args.link_project_root.as_ref().zip(within);
+            let in_project = in_project.map(|(root, within)| root.join(within));
+            let mut held = [Some(path.clone()), in_project].into_iter().flatten();
+            if let Some(held) = held.find(|path| path.is_file()) {
+                changes.edit_store_values(path, &held, |document, read| {
                     take_values(document, service, read, followers, &mut changed, &mut kept)
                 })?;
             }
@@ -226,6 +232,60 @@ mod tests {
             version: crate::settings::bytecode::SETTINGS_BINARY_VERSION,
             instances,
         }
+    }
+
+    #[test]
+    fn a_push_that_staged_no_store_takes_the_projects() -> Result<()> {
+        use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs};
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let follower = json!({"className": "VehicleSeat", "pathSegments": ["Workspace", "Seat"],
+            "pathOrdinals": [1, 1], "before": {"Steer": 0}, "after": {"Steer": 1}, "beside": ["Steer"]});
+        let root = temp_dir("followers");
+        for (stores, takes) in [
+            (&["project"][..], true),
+            (&["project", "stage"], true),
+            (&[], false),
+        ] {
+            for side in ["project", "stage"] {
+                _ = std::fs::remove_dir_all(root.join(side));
+                std::fs::create_dir_all(root.join(side).join("instances"))?;
+            }
+            for side in stores {
+                let path = service_settings_path(&root.join(side).join("src/Workspace"));
+                let service = settings_instance("root", "Workspace", "Workspace", None);
+                let seat = settings_instance("seat", "Seat", "VehicleSeat", Some(0));
+                settings_document(vec![service, seat]).write_file(&path)?;
+            }
+            let answer = json!({"ok": true, "result": {"followers": [follower]}});
+            let (bridge, peer) = crate::editor::sync::transaction_recovery_tests::scripted_plugin(
+                true,
+                vec![("getEditorTransactionState", answer)],
+            );
+            let stage = root.join("stage");
+            let source = ProjectSourceArgs {
+                project_root: stage.clone(),
+                src_root: stage.join("src"),
+            };
+            let mut args = PushEditorChangesArgs::new(source, BridgeConnectionArgs::local(0.1));
+            args.link_project_root = Some(root.join("project"));
+            let mut changes = EditorChangeSet::default();
+            let mut summary = Map::from_iter([("followers".to_string(), json!(1))]);
+            adopt(&bridge, &mut changes, &args, Some("id"), &mut summary)?;
+            peer.join().unwrap();
+            let writes = changes.settings_writes.iter().map(|write| {
+                let store =
+                    crate::settings::bytecode::decode_settings_bytecode(&write.store_bytes()?)?;
+                Ok((
+                    write.path.starts_with(&stage),
+                    store.instances[1].properties["Steer"] == 1,
+                ))
+            });
+            let writes = writes.collect::<Result<Vec<_>>>()?;
+            assert_eq!(writes, vec![(true, true); usize::from(takes)], "{stores:?}");
+            assert_eq!(summary.contains_key("changedAlong"), takes, "{stores:?}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

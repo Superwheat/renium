@@ -6377,14 +6377,13 @@ fn push_with_reader_platform(
         let phase_started = Instant::now();
         {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-            let src_root = &args.project.src_root;
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
-                src_root,
+                &args.project.src_root,
                 transaction_id,
             )?;
-            super::followers::adopt(bridge, &mut changes, src_root, transaction_id, &mut summary)?;
+            super::followers::adopt(bridge, &mut changes, &args, transaction_id, &mut summary)?;
             if let Some(finalize_settings) = finalize_settings {
                 finalize_settings(&mut changes)?;
             }
