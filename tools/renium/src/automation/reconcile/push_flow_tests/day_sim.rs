@@ -2453,6 +2453,31 @@ fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
 }
 
 #[test]
+fn what_studio_deletes_from_a_store_that_a_pull_wrote_again_stays_deleted() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("holder", "Holder", "ObjectValue", "root2"),
+                ("rest", "Rest", "Folder", "root2"),
+            ],
+        )?;
+        let tool = day.root.join("src/ReplicatedStorage/Tool.luau");
+        fs::rename(&tool, tool.with_file_name("Moved.luau"))?;
+        fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+        let named = Some("tool".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("holder").unwrap()).value = named;
+        day.run("pl")?;
+        day.studio.borrow_mut().nodes.remove("rest");
+        let answer = day.run(command)?;
+        assert!(!day.studio.borrow().nodes.contains_key("rest"), "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_below_it()
 -> Result<()> {
     for edit in ["", "return 'edited'\n"] {
@@ -2637,7 +2662,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489,
+            1003002802, 1006000935, 1006003489, 1006005375,
         ],
         |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
     );
