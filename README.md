@@ -142,9 +142,9 @@ Scripts remain plain `.luau` files, while compressed stores hold the rest of the
 | Offline `.rbxl` import & build (209k public place, Dec 2026) | ✅ 1.21 s, 0.80 s (0.7.7) | ⚠️ 3.59 s, 1.68 s (2,480 names changed) | ⚠️ 3.23 s build of Rojo's project (references missing); no import | ❌ Needs Studio open | ❌ Needs Studio open |
 | Touch, gamepad & drag input in the background | ✅ Keeps focus on your work | ❌ | ❌ | ⚠️ Mouse & one-finger drag, keys; no gamepad | ⚠️ Mouse drag, keys & taps; no gamepad |
 | 60 FPS video with game audio while muted | ✅ Windows, Edit & Play | ❌ | ❌ | ⚠️ Playtest video only; no audio control | ⚠️ 60 FPS in front, 15 behind; no audio |
-| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ No tool; scripted through Luau | Pending |
+| Multiplayer playtests & per-client Luau | ✅ One command | ❌ | ⚠️ Starts playtest; Luau in Edit only | ⚠️ No tool; scripted through Luau | ✅ Own tool (up to 8 per docs) |
 
-Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS and Studio MCP video details from their docs).
+Live sync timings: November 2026 (Renium 0.6.18, Argon 2.0.29, Rojo 7.7.1). Size: 202,552-instance place (Renium 0.7.7, Rojo 7.8.1; Argon 2.0.29 in November 2026). Offline: December 2026, 208,921-instance public place on MacBook Pro M1 Pro. Studio MCP and robloxstudio-mcp 3.7.0: Studio 0.751 on Linux under Wine, December 2026 (Windows/macOS, Studio MCP video, and robloxstudio-mcp's 8-player limit from their docs; robloxstudio-mcp's multiplayer start finished in 1 of 3 tries under Wine, and adding/removing players was not proven).
 
 ---
 
