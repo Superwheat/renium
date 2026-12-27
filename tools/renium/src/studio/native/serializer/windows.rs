@@ -2677,11 +2677,8 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
             &mut search as *mut _ as LPARAM,
         )
     };
-    anyhow::ensure!(
-        ok != 0,
-        "Could not enumerate Studio windows: {}",
-        std::io::Error::last_os_error()
-    );
+    let failed = (ok == 0).then(std::io::Error::last_os_error);
+    // A desktop without any window ends the search as a failure does.
     if search.matches.is_empty()
         && let Some(own) = crate::studio::input::headless_title(pid)
     {
@@ -2690,6 +2687,9 @@ fn capture_window(pid: u32, title: &str) -> Result<(usize, String)> {
             "Studio process {pid} runs {own:?}, not {title:?}"
         );
         return Ok((NO_WINDOW, own));
+    }
+    if let Some(error) = failed {
+        bail!("Could not enumerate Studio windows: {error}");
     }
     anyhow::ensure!(
         search.matches.len() == 1,
