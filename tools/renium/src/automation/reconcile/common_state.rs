@@ -3198,9 +3198,17 @@ pub(crate) fn pulled_edits(
             .find(|path| project.entries.contains_key(path))
             .filter(|_| conflict.kind == ConflictKind::Removal)
     };
+    // The files may have had the script in the other form of its file.
+    let in_place = |path: PathBuf| match other_file_form(&path) {
+        Some(other) if !files.entries.contains_key(&path) && files.entries.contains_key(&other) => {
+            other
+        }
+        _ => path,
+    };
     let conflicts = (conflicts.iter())
         .flat_map(|conflict| [Some(PathBuf::from(&conflict.path)), kept_script(conflict)])
         .flatten()
+        .map(in_place)
         .collect::<BTreeSet<_>>();
     let settled = if conflicts.is_empty() {
         SettledFiles::new()
@@ -3241,7 +3249,10 @@ fn settled_beside(
     differences: &HashSet<PathBuf>,
     (conflicts, removed): (&BTreeSet<PathBuf>, &HashSet<String>),
 ) -> Result<SettledFiles> {
-    let synced = |path: &PathBuf| last_sync.hashes.get(path).cloned();
+    let synced = |path: &PathBuf| {
+        let other = || last_sync.hashes.get(&other_file_form(path)?);
+        last_sync.hashes.get(path).or_else(other).cloned()
+    };
     let mut settled = (conflicts.iter())
         .map(|path| (path.clone(), synced(path)))
         .collect::<SettledFiles>();
@@ -3318,7 +3329,7 @@ fn settled_beside(
                     Some(SnapshotEntry::File(text)) => Some(sha256_hex(text)),
                     _ => None,
                 },
-                None => was.and_then(|[_, script]| synced(script)),
+                None => was.or(theirs).and_then(|[_, script]| synced(script)),
             };
             settled.insert(file_in_place(name, [theirs, was]), text);
         }
