@@ -3025,9 +3025,12 @@ fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
+    // A few chosen days need not come by all three.
+    let chosen = ["RENIUM_SIM_SEED", "RENIUM_SIM_SEEDS"].map(std::env::var_os);
     let counts = WITHOUT_A_CAPTURE.each_ref();
     let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
-    assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+    let all = counts.iter().all(|count| *count > 0);
+    assert!(all || chosen.iter().any(Option::is_some), "{counts:?}");
 }
 
 #[test]
