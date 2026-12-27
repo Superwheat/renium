@@ -18,6 +18,8 @@
 - **Looking around in projects with mapped folders.** A command puts together only the services it needs, and an agent's session keeps them for the next command. With 70 scripts in folders from `mounts` or `$path`, `rbx tr`, `rbx bg`, `rbx in`, and `rbx sr` take about 0.02 s (was 0.1 s) and `rbx f` 0.07 s (was 1.1 s). In a place with 100,000 parts beside such folders, `rbx tr`, `rbx bg`, and `rbx in` take 0.05 s (was 0.4 s), `rbx f` 0.35 s (was 5.7 s), and `rbx cp`, `rbx mv`, and `rbx mep` 0.1–0.3 s (was 0.5–0.7 s).
 - **Commands without Studio in big places.** In a place with 100,000 parts, `rbx bs` and `rbx ba` take 0.1–0.2 s (was 0.2–0.35 s), `rbx f` 0.09 s (was 0.22 s), `rbx vct` 0.45 s (was 1 s), and `rbx pi` 5.7 s (was 6.7 s).
 - **Memory of Renium's background process.** On Linux it gives back what the graphics driver and the system's libraries leave behind after a recording: it holds about 40 MB after a row of them (was 120 to 200 MB). Should the process ever hold more than 2 GB while nothing runs, whatever the reason, a new one takes its place. Commands wait for it, and Studio and Live Sync go on with it.
+- **Tests with several players on Linux start at once.** While the sign-in was about to be renewed, two of every 15 minutes, `rbx play -s -p N` waited up to a minute and then started one window after the other. Studios now take turns by themselves, and only one that Renium does not guard (`signIn` in `rbx dr`) still starts tests that way.
+- **Lighter tests on macOS.** Tests that Renium starts now leave Studio's own panels out until someone uses that window, as on Windows and Linux.
 
 ### Bug fixes
 
@@ -33,25 +35,6 @@
 - **A test that Renium cannot reach can still be ended.** `rbx play -x`, `rbx play -r`, the next `rbx play -s`, and `rbx test` now use Studio's own Stop when the test has no plugin to ask, for example because Studio ended it. Before, they failed until someone stopped the test by hand.
 - **A lost sign-in is named at once.** When the windows of a test with players show the Roblox sign-in instead of the place, `rbx play -s` says so as soon as the first one asks. Before, it waited 100 s and then advised to start again.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
-### Improvements
-
-- **Use Studio's plugins from the command line.** `rbx sp` lists the buttons, menus, and panels of every plugin in Studio. `rbx sp "Tag Editor"` presses a button, `rbx sp "Tag Editor" click Search text Lava --shot` clicks and types in a panel and takes its picture, and `rbx sp view click Workspace.Wall` uses a plugin's tool in the 3D view. It also answers questions and gives files to the file dialogs a plugin opens (`--file`).
-### Improvements
-
-- **Agents hear of every error in a test.** After each command that touches a running test, Renium tells the agent the errors it has not heard of yet, from the server and all clients, with the line of source. That includes errors of its own Luau, errors between two commands, and those just before the test ended. An error that goes on is told again when it has come ten times as often. Before, only some commands told new errors, only to the first of several agents, and an error counted as told even when the agent had thrown the text away. In JSON answers, `stepErrors` is gone and `earlierErrors` names the errors instead of counting them.
-- **What happens to the player of a test.** The same lines say when the character was hurt, fell, or died, and where, so a check on a dead player no longer looks like a good one.
-- **Batches that test nothing stop.** After a `wait`, `go`, or start that failed, the steps that act in that test or measure it are held back. Pictures, console reads, and `play -x` still run. A test sent together with an edit that failed is held back more reliably, instead of running for half a minute against the unchanged script.
-- **Kept checks fail on new errors.** `rbx do` compares the errors of the whole run with those the check had when it was kept, and when it fails it names the scripts that changed since it last passed.
-- **Pictures and films that prove nothing say so.** `looksWrong` tells when the light was still changing or the camera stood inside a part, and a film of a client also names the faults of its screen.
-### Improvements
-
-- **Pulls that find little or nothing new.** `rbx pl` now reads only what changed right after your own edits, beside edits you have not pushed, and after more than five idle minutes too. In a 209,000-instance place on Linux it takes 0.2 s when nothing is new (was 5–6 s) and 0.6 s after one value changed in Studio (was 4.4 s).
-- **Small edits in big places.** In the same place, `rbx ps` of one script takes 0.1 s (was 0.3 s), `rbx ps` after editing one or twelve scripts 0.5 s (was 1.1–1.2 s), `rbx se --push` 0.2 s (was 3.2 s), and `rbx bs`, `rbx ba`, `rbx mv`, or `rbx br` with `--push` 0.6–0.9 s (was 0.8–1.3 s).
-- **Pushes by name.** After `rbx ps` of a new script, of a folder in which only some scripts changed, or of a file without changes, the next `rbx ps` or `rbx pl` no longer reads the whole place.
-- **Mapped folders in big places.** With a folder from `mounts` or `$path` inside the changed service, `rbx pl` takes 0.3 s with nothing new (was 7.3 s) and 0.4 s after a script changed in Studio (was 2.7–3.5 s), and `rbx ps` of one mapped script takes 3–4 s (was 9–16 s).
-- **Read-only linked files.** After a change in one, `rbx ps` no longer reads the whole place.
-- **Tests with several players on Linux start at once.** While the sign-in was about to be renewed, two of every 15 minutes, `rbx play -s -p N` waited up to a minute and then started one window after the other. Studios now take turns by themselves, and only one that Renium does not guard (`signIn` in `rbx dr`) still starts tests that way.
-- **Lighter tests on macOS.** Tests that Renium starts now leave Studio's own panels out until someone uses that window, as on Windows and Linux.
 
 ## 0.7.8 - 2026-12-27
 
