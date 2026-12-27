@@ -7,7 +7,7 @@ use super::batch::{Item, media, read_map};
 use super::*;
 use crate::studio::sound::listen;
 use crate::system::files::{atomic_write_file, sha256_hex, write_json_file};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 const TRACKED: &str = ".renium/staged-assets.json";
 /// Lines told of the staged files at one start of a Play.
