@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use serde::de::{DeserializeOwned, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use walkdir::WalkDir;
 
@@ -67,6 +65,7 @@ use crate::system::files::{
     retry_denied, sanitize_name, sha256_hex, unless_gone, write_bytes_if_changed,
 };
 use crate::system::listing::{Kind, standing_at};
+use crate::system::path_map::PathMap;
 
 pub(crate) const BRIDGE_PROTOCOL_VERSION: &str = "compact-v5";
 pub(crate) const LARGE_SERVICE_DETERMINISTIC_FETCH_MIN_INSTANCES: usize = 20_000;
@@ -227,7 +226,7 @@ pub(crate) struct ExportProjectStage {
     pub(crate) import_project_root: PathBuf,
     pub(crate) import_src_dir: PathBuf,
     publish_paths: Vec<PathBuf>,
-    publish_baseline: BTreeMap<PathBuf, PublishEntryState>,
+    publish_baseline: PathMap<PublishEntryState>,
     virtual_scripts: Option<Arc<crate::snapshot::import::VirtualScriptStage>>,
     pub(crate) loaded: Option<config::LoadedProject>,
     pub(crate) projection: Option<config::ProjectionStage>,
@@ -450,7 +449,7 @@ impl ExportProjectStage {
         let (loaded, clone_paths, publish_paths) =
             export_paths(project_root, src_dir, services, clone_project_data)?;
         let publish_baseline = match baseline {
-            _ if !clone_project_data => BTreeMap::new(),
+            _ if !clone_project_data => PathMap::new(),
             Some(baseline) => baseline(&publish_paths)?,
             None => collect_publish_entries(project_root, &publish_paths)?.0,
         };
@@ -524,7 +523,7 @@ impl ExportProjectStage {
         let own = if plain_service_stage {
             own_entries(&publish_baseline, PublishEntryState::kind, |_| false)
         } else {
-            BTreeMap::new()
+            PathMap::new()
         };
         let mut deferred = Vec::new();
         for relative in &clone_paths {
@@ -549,7 +548,7 @@ impl ExportProjectStage {
                             &destination.join(crate::system::files::SERVICE_SETTINGS_FILE_NAME),
                         )?;
                     }
-                    for (path, state) in entries_at(&own, relative) {
+                    for (path, state) in own.at_and_below(relative) {
                         let staged = staged_root.join(path);
                         if matches!(state, PublishEntryState::Directory) {
                             fs::create_dir_all(staged)?;
@@ -627,7 +626,7 @@ impl ExportProjectStage {
             Some(StageCopy::spawn(deferred)?)
         };
         let virtual_scripts = use_virtual_scripts.then(|| {
-            let own = (virtual_service_dir_set.iter()).flat_map(|dir| entries_at(&own, dir));
+            let own = (virtual_service_dir_set.iter()).flat_map(|dir| own.at_and_below(dir));
             Arc::new(crate::snapshot::import::VirtualScriptStage::new(
                 project_root.to_path_buf(),
                 staged_root.clone(),
@@ -653,7 +652,7 @@ impl ExportProjectStage {
             placed: HashSet::new(),
             link_restore: None,
             restored_links: Vec::new(),
-            studio_overrides: BTreeMap::new(),
+            studio_overrides: PathMap::new(),
             pull_guard: None,
             stops_at_local_work: false,
             last_sync: None,
@@ -868,9 +867,8 @@ impl ExportProjectStage {
             }
             (captured.entries).retain(|entry, _| !entry.starts_with(path));
             let files = files.filter(|_| unheld.kind != config::UnheldKind::Unsent);
-            let held = files.map(|files| files.entries.range(path.clone()..));
-            let held =
-                (held.into_iter().flatten()).take_while(|(entry, _)| entry.starts_with(path));
+            let held = files.map(|files| files.entries.at_and_below(path));
+            let held = held.into_iter().flatten();
             (captured.entries).extend(held.map(|(path, entry)| (path.clone(), entry.clone())));
         }
         let Some(files) = files else {
@@ -887,7 +885,7 @@ impl ExportProjectStage {
             SnapshotEntry::Symlink { .. } => Kind::Link,
         };
         for (path, entry) in own_entries(&files.entries, kind, described) {
-            (captured.entries.entry(path)).or_insert_with(|| entry.clone());
+            captured.entries.or_insert_with(path, || entry.clone());
         }
         known.into_inner().transpose()?;
         Ok(())
@@ -942,7 +940,7 @@ impl ExportProjectStage {
     pub(crate) fn publish_beside(
         &mut self,
         paths: Vec<PathBuf>,
-        current: BTreeMap<PathBuf, PublishEntryState>,
+        current: PathMap<PublishEntryState>,
     ) {
         self.publish_baseline.extend(current);
         self.order.retain(|path, _| !paths.contains(path));
@@ -1398,16 +1396,10 @@ impl ExportProjectStage {
             true => self.studio_side(&preserved, &held, &staged)?,
             false => None,
         };
-        let expected = current
-            .keys()
-            .chain(staged.keys())
-            .filter(|path| {
-                config::project_part(path).is_none()
-                    && operation_paths
-                        .iter()
-                        .any(|root| *path == root || path.starts_with(root))
-            })
-            .map(|path| (path.clone(), staged.get(path).cloned()))
+        let operated = ScopeSet::new(&operation_paths);
+        let expected = (current.beside(&staged))
+            .filter(|(path, _)| config::project_part(path).is_none() && operated.contains(path))
+            .map(|(path, [_, staged])| (path.clone(), staged.cloned()))
             .collect();
         let changed_roots = operation_paths.clone();
         log_phase("final staging plan", phase);
@@ -1554,7 +1546,7 @@ impl ExportProjectStage {
         &self,
         preserved: &[PathBuf],
         held: &StudioOverrides,
-        staged: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &PathMap<PublishEntryState>,
     ) -> Result<Option<StudioOverrides>> {
         let mut studio = held.clone();
         for path in preserved.iter().filter(|path| !held.contains_key(*path)) {
@@ -1574,8 +1566,8 @@ impl ExportProjectStage {
         &self,
         project_root: &Path,
         operations: Vec<PathBuf>,
-        current: &mut BTreeMap<PathBuf, PublishEntryState>,
-        staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+        current: &mut PathMap<PublishEntryState>,
+        staged: &mut PathMap<PublishEntryState>,
     ) -> Result<Vec<PathBuf>> {
         let (parts, mut operations) = (operations.into_iter())
             .partition::<Vec<_>, _>(|path| config::project_part(path).is_some());
@@ -1614,8 +1606,8 @@ impl ExportProjectStage {
         &self,
         guard: &PullGuard,
         project_root: &Path,
-        current: &BTreeMap<PathBuf, PublishEntryState>,
-        staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+        current: &PathMap<PublishEntryState>,
+        staged: &mut PathMap<PublishEntryState>,
     ) -> Result<Unsynced> {
         let (mut kept, mut conflicts) = guard.changes(current, staged);
         let mut found = Unsynced::default();
@@ -1721,10 +1713,7 @@ impl ExportProjectStage {
         &self,
         guard: &PullGuard,
         project_root: &Path,
-        (current, staged): (
-            &BTreeMap<PathBuf, PublishEntryState>,
-            &mut BTreeMap<PathBuf, PublishEntryState>,
-        ),
+        (current, staged): (&PathMap<PublishEntryState>, &mut PathMap<PublishEntryState>),
         (found, mut apart): (&mut Unsynced, StoresApart),
     ) -> Result<()> {
         let Some(files) = &guard.last_sync else {
@@ -1767,9 +1756,9 @@ impl ExportProjectStage {
             write_bytes_if_changed(&file, &now)?;
             staged.insert(path.clone(), file_publish_state(&now));
             let digest = files.keep(&path, &was)?;
-            found.both.entry(path.clone()).or_insert(Some(digest));
-            let held = found.held.entry(path);
-            held.or_insert(Some(SnapshotEntry::file(was)));
+            found.both.or_insert(path.clone(), Some(digest));
+            let was = SnapshotEntry::file(was);
+            found.held.or_insert(path, Some(was));
         }
         Ok(())
     }
@@ -1783,10 +1772,7 @@ impl ExportProjectStage {
         &self,
         project_root: &Path,
         kept: &[PathBuf],
-        (current, staged): (
-            &BTreeMap<PathBuf, PublishEntryState>,
-            &BTreeMap<PathBuf, PublishEntryState>,
-        ),
+        (current, staged): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
         naming: &config::ProjectScriptNaming,
     ) -> Result<Vec<PathBuf>> {
         use crate::automation::reconcile::{hold_same_scripts, is_source_path, script_paths_in};
@@ -1857,8 +1843,8 @@ impl ExportProjectStage {
         guard: &PullGuard,
         files: &SyncedFiles,
         (scope, forms): (&ScopeSet, &[(PathBuf, PathBuf)]),
-        (project_root, current): (&Path, &BTreeMap<PathBuf, PublishEntryState>),
-        staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+        (project_root, current): (&Path, &PathMap<PublishEntryState>),
+        staged: &mut PathMap<PublishEntryState>,
     ) -> Result<Option<(PulledEdits, StudioOverrides, StoresApart)>> {
         // A staged script that is as the project has it was not written.
         let project = held_snapshot(current, scope, [project_root, project_root])?;
@@ -1901,15 +1887,13 @@ impl ExportProjectStage {
             .filter_map(|path| path.parent())
             .filter(|folder| !current.contains_key(*folder));
         for folder in folders {
-            let below = (Bound::Excluded(folder), Bound::Unbounded);
-            let next = merged.range::<Path, _>(below).next();
-            if next.is_none_or(|(path, _)| !path.starts_with(folder)) {
+            if merged.below(folder).next().is_none() {
                 merged.remove(folder);
             }
         }
         let merged = &pulled.files.entries;
-        let unlike = (studio.entries.keys().chain(merged.keys()))
-            .filter(|path| studio.entries.get(*path) != merged.get(*path))
+        let unlike = studio
+            .unlike(&pulled.files)
             .cloned()
             .collect::<HashSet<_>>();
         for path in &unlike {
@@ -1974,7 +1958,7 @@ impl ExportProjectStage {
         &self,
         project_root: &Path,
         swaps: &[Swap],
-        staged: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &PathMap<PublishEntryState>,
     ) -> Vec<String> {
         swaps
             .iter()
@@ -1995,7 +1979,7 @@ impl ExportProjectStage {
         &self,
         project_root: &Path,
         swap: &Swap,
-        staged: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &PathMap<PublishEntryState>,
     ) -> Result<()> {
         let destination = project_root.join(&swap.relative);
         if swap.placed {
@@ -2028,7 +2012,7 @@ impl ExportProjectStage {
         &self,
         project_root: &Path,
         swap: &Swap,
-        staged: &BTreeMap<PathBuf, PublishEntryState>,
+        staged: &PathMap<PublishEntryState>,
     ) -> Result<()> {
         let scope = std::slice::from_ref(&swap.relative);
         let placed = collect_publish_hashes(project_root, scope)?;
@@ -2210,10 +2194,7 @@ struct Unsynced {
 fn edited_services(
     project_root: &Path,
     mut edited: Vec<PathBuf>,
-    (current, staged): (
-        &BTreeMap<PathBuf, PublishEntryState>,
-        &BTreeMap<PathBuf, PublishEntryState>,
-    ),
+    (current, staged): (&PathMap<PublishEntryState>, &PathMap<PublishEntryState>),
     left: impl Fn(&Path) -> bool,
 ) -> ScopeSet {
     let stores = script_folders(project_root, current.keys().chain(staged.keys()));
@@ -2235,7 +2216,7 @@ fn edited_services(
 /// What `states` lists under `scope`, each file read from the first of
 /// `roots` that has it.
 fn held_snapshot(
-    states: &BTreeMap<PathBuf, PublishEntryState>,
+    states: &PathMap<PublishEntryState>,
     scope: &ScopeSet,
     roots: [&Path; 2],
 ) -> Result<ProjectSnapshot> {
@@ -2259,7 +2240,7 @@ fn held_snapshot(
             };
             Ok((path.clone(), entry))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect::<Result<PathMap<_>>>()?;
     let mut read = config::ProjectParts::default();
     for (path, _) in parts {
         let part = read.read(roots[0], path)?;
@@ -2274,8 +2255,8 @@ fn held_snapshot(
 fn keep_scripts_of_kept_stores<'a>(
     (project_root, source_roots): (&Path, &[PathBuf]),
     kept: &[PathBuf],
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &mut BTreeMap<PathBuf, PublishEntryState>,
+    current: &PathMap<PublishEntryState>,
+    staged: &mut PathMap<PublishEntryState>,
     synced: impl Iterator<Item = &'a PathBuf>,
 ) -> Vec<PathBuf> {
     let kept = kept.iter().map(PathBuf::as_path).collect::<HashSet<_>>();
@@ -2323,8 +2304,8 @@ fn instance_key(folder: &Path, name: &str) -> (String, String) {
 
 fn scripts_in_another_form(
     unsynced: &[PathBuf],
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &BTreeMap<PathBuf, PublishEntryState>,
+    current: &PathMap<PublishEntryState>,
+    staged: &PathMap<PublishEntryState>,
     naming: &config::ProjectScriptNaming,
 ) -> Vec<(PathBuf, PathBuf)> {
     let studio_scripts = staged
@@ -2347,8 +2328,8 @@ fn scripts_in_another_form(
 /// Leaves each script that the files moved the form of its file that `current`
 /// has, with its merged text, and answers with the files of the other form.
 fn keep_file_forms(
-    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
-    current: &BTreeMap<PathBuf, PublishEntryState>,
+    merged: &mut PathMap<SnapshotEntry>,
+    current: &PathMap<PublishEntryState>,
 ) -> Vec<PathBuf> {
     use crate::automation::reconcile::{is_source_path, other_file_form};
     let twice = (merged.keys())
@@ -2370,8 +2351,8 @@ fn keep_file_forms(
 fn split_preserved_paths(
     operations: Vec<PathBuf>,
     preserved: &[PathBuf],
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &BTreeMap<PathBuf, PublishEntryState>,
+    current: &PathMap<PublishEntryState>,
+    staged: &PathMap<PublishEntryState>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let kept_back = |path: &Path| preserved.iter().any(|kept| path.starts_with(kept));
     let holds_preserved = |path: &Path| preserved.iter().any(|kept| kept.starts_with(path));
@@ -2386,23 +2367,11 @@ fn split_preserved_paths(
             kept.push(operation);
             continue;
         }
-        let mut entries = current
-            .keys()
-            .chain(staged.keys())
-            .filter(|path| {
-                path.starts_with(&operation)
-                    && **path != operation
-                    && current.get(*path) != staged.get(*path)
-            })
+        let mut entries = (current.unlike(staged))
+            .filter(|path| path.starts_with(&operation) && **path != operation)
             .cloned()
             .collect::<Vec<_>>();
-        entries.sort_by(|left, right| {
-            left.components()
-                .count()
-                .cmp(&right.components().count())
-                .then_with(|| left.cmp(right))
-        });
-        entries.dedup();
+        entries.sort_by_key(|path| path.components().count());
         for entry in entries {
             if kept_back(&entry) {
                 dropped.push(entry);
@@ -2557,7 +2526,7 @@ fn collect_nested_project_paths(
 #[derive(Default)]
 pub(crate) struct PublishedProjectChanges {
     pub(crate) changed_roots: Vec<PathBuf>,
-    pub(crate) expected: BTreeMap<PathBuf, Option<PublishEntryState>>,
+    pub(crate) expected: PathMap<Option<PublishEntryState>>,
     pub(crate) read_only_links_restored: Vec<Value>,
     pub(crate) studio_overrides: StudioOverrides,
     /// Project paths the publish left alone because their edits are unsynced.
@@ -2580,7 +2549,7 @@ pub(crate) struct PublishedProjectChanges {
     pub(crate) publish_paths: Vec<PathBuf>,
     /// What each entry under them held once the publish wrote, outside the
     /// paths it preserved.
-    pub(crate) settled: BTreeMap<PathBuf, PublishEntryState>,
+    pub(crate) settled: PathMap<PublishEntryState>,
     /// What both sides hold where a merged service's files hold more.
     pub(crate) both: SettledFiles,
     /// The instances that `with_what_may_have_moved` put back.
@@ -2714,12 +2683,12 @@ pub(crate) struct PullGuard {
 }
 
 /// The digest of what both sides hold at some paths, `None` for nothing.
-pub(crate) type SettledFiles = BTreeMap<PathBuf, Option<String>>;
+pub(crate) type SettledFiles = PathMap<Option<String>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct SyncedFiles {
     pub(crate) path: PathBuf,
-    pub(crate) hashes: Arc<BTreeMap<PathBuf, String>>,
+    pub(crate) hashes: Arc<PathMap<String>>,
 }
 
 pub(crate) fn publish_digest(entry: Option<&PublishEntryState>) -> Option<&str> {
@@ -2740,11 +2709,11 @@ pub(crate) fn is_store_path(path: &Path) -> bool {
 /// links, files that hold no instance and are not `described`, folders with
 /// nothing in them, and the folders of all these.
 fn own_entries<E>(
-    files: &BTreeMap<PathBuf, E>,
+    files: &PathMap<E>,
     kind: impl Fn(&E) -> Kind,
     described: impl Fn(&Path) -> bool,
-) -> BTreeMap<PathBuf, &E> {
-    let mut own = BTreeMap::new();
+) -> PathMap<&E> {
+    let mut own = PathMap::new();
     let mut entries = files.iter().peekable();
     while let Some((path, entry)) = entries.next() {
         let is_own = match kind(entry) {
@@ -2809,7 +2778,7 @@ impl PullGuard {
     /// Whether the project lost the file at `path` with no edit meant by it: a
     /// store holds no local work and its absence can never reach Studio, so a
     /// pull that was asked for writes it again with what went with it.
-    fn is_lost(&self, path: &Path, local: &BTreeMap<PathBuf, PublishEntryState>) -> bool {
+    fn is_lost(&self, path: &Path, local: &PathMap<PublishEntryState>) -> bool {
         !self.leaves_missing_stores
             && !local.contains_key(path)
             && (is_store_path(path) || self.gone_with_stores.contains(path))
@@ -2832,8 +2801,8 @@ impl PullGuard {
     /// lost.
     fn lost_stores<'a>(
         &self,
-        local: &BTreeMap<PathBuf, PublishEntryState>,
-        incoming: &'a BTreeMap<PathBuf, PublishEntryState>,
+        local: &PathMap<PublishEntryState>,
+        incoming: &'a PathMap<PublishEntryState>,
     ) -> Vec<&'a PathBuf> {
         let known = |path: &PathBuf| {
             (self.last_sync.as_ref()).is_some_and(|files| files.hashes.contains_key(path))
@@ -2849,10 +2818,7 @@ impl PullGuard {
         &self,
         project_root: &Path,
         stage_root: &Path,
-        (current, staged): (
-            &BTreeMap<PathBuf, PublishEntryState>,
-            &mut BTreeMap<PathBuf, PublishEntryState>,
-        ),
+        (current, staged): (&PathMap<PublishEntryState>, &mut PathMap<PublishEntryState>),
     ) -> Result<()> {
         let Some(unkept) = &self.unkept else {
             return Ok(());
@@ -2888,8 +2854,8 @@ impl PullGuard {
 
     fn changes(
         &self,
-        local: &BTreeMap<PathBuf, PublishEntryState>,
-        incoming: &BTreeMap<PathBuf, PublishEntryState>,
+        local: &PathMap<PublishEntryState>,
+        incoming: &PathMap<PublishEntryState>,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut dirty = Vec::new();
         let mut conflicts = Vec::new();
@@ -2913,26 +2879,28 @@ impl PullGuard {
     }
 }
 
-/// Files and their digests as they were written, in order: made into a map at
-/// once, not one by one.
-struct InOrder(BTreeMap<PathBuf, String>);
+/// What the notes used last say, the latest first, each with the bytes it is
+/// written with: a sync asks for those of its pair and of its place file by
+/// turns.
+struct Notes(Vec<(FileBytes, Arc<PathMap<String>>)>);
 
-impl<'de> Deserialize<'de> for InOrder {
-    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        struct Entries;
-        impl<'de> Visitor<'de> for Entries {
-            type Value = InOrder;
-            fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
-                to.write_str("files and their digests")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<InOrder, A::Error> {
-                let entries = std::iter::from_fn(|| map.next_entry().transpose());
-                entries
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(|entries| InOrder(entries.into_iter().collect()))
-            }
-        }
-        from.deserialize_map(Entries)
+static NOTES: Mutex<Notes> = Mutex::new(Notes(Vec::new()));
+
+impl Notes {
+    const HELD: usize = 4;
+
+    fn of(bytes: &FileBytes) -> Option<Arc<PathMap<String>>> {
+        let notes = &mut NOTES.lock_recover().0;
+        let at = notes.iter().position(|(held, _)| held == bytes)?;
+        notes[..=at].rotate_right(1);
+        Some(Arc::clone(&notes[0].1))
+    }
+
+    fn keep(bytes: FileBytes, hashes: &Arc<PathMap<String>>) {
+        let notes = &mut NOTES.lock_recover().0;
+        notes.retain(|(held, _)| *held != bytes);
+        notes.truncate(Self::HELD - 1);
+        notes.insert(0, (bytes, Arc::clone(hashes)));
     }
 }
 
@@ -2940,18 +2908,29 @@ impl SyncedFiles {
     /// What was noted at `path`. A note that a power cut left torn says
     /// nothing.
     pub(crate) fn read(path: PathBuf) -> Result<Option<Self>> {
-        let bytes = match fs::read(&path) {
+        let bytes = match contents::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let hashes = rmp_serde::from_slice(&bytes).or_else(|_| {
+        if let Some(hashes) = Notes::of(&bytes) {
+            return Ok(Some(Self { path, hashes }));
+        }
+        let hashes = rmp_serde::from_slice::<PathMap<_>>(&bytes).or_else(|_| {
             rmp_serde::from_slice::<(BTreeSet<PathBuf>, _)>(&bytes).map(|(_, hashes)| hashes)
         });
-        Ok(hashes.ok().map(|InOrder(hashes)| Self {
-            path,
-            hashes: Arc::new(hashes),
+        Ok(hashes.ok().map(Arc::new).map(|hashes| {
+            Notes::keep(bytes, &hashes);
+            Self { path, hashes }
         }))
+    }
+
+    /// Notes the same files at its path.
+    fn write(&self) -> Result<()> {
+        let bytes = FileBytes::from(rmp_serde::to_vec(&*self.hashes)?);
+        crate::system::files::atomic_write_note(&self.path, &bytes)?;
+        Notes::keep(bytes, &self.hashes);
+        Ok(())
     }
 
     /// The digest of the file at `path`. A part of a project file that gave
@@ -2969,8 +2948,7 @@ impl SyncedFiles {
     /// in it.
     pub(crate) fn held_below(&self, root: &Path, path: &Path) -> bool {
         let path = path.strip_prefix(root).unwrap_or(path);
-        let mut held = self.hashes.range(path.to_path_buf()..);
-        held.next().is_some_and(|(held, _)| held.starts_with(path))
+        self.hashes.at_and_below(path).next().is_some()
     }
 
     /// Where the pair keeps what Studio does not hold of the files.
@@ -2994,7 +2972,7 @@ impl SyncedFiles {
         self,
         scopes: &[PathBuf],
         kept: &[PathBuf],
-        files: &BTreeMap<PathBuf, PublishEntryState>,
+        files: &PathMap<PublishEntryState>,
         settled: SettledFiles,
     ) -> Result<Self> {
         self.advance(
@@ -3022,7 +3000,7 @@ impl SyncedFiles {
         if scopes.is_empty() && settled.is_empty() {
             return Ok(self);
         }
-        let store_digests = |files: &BTreeMap<PathBuf, String>| {
+        let store_digests = |files: &PathMap<String>| {
             let stores = files.iter().filter(|(path, _)| is_store_path(path));
             stores.map(|(_, digest)| digest.clone()).collect()
         };
@@ -3038,7 +3016,7 @@ impl SyncedFiles {
         let taken = hashes.filter(|(p, _)| !derived_project_path(p) && covers(p));
         let (_, mut synced) = rayon::join(
             || files.retain(|p, _| !covers(p)),
-            || taken.collect::<BTreeMap<_, _>>(),
+            || taken.collect::<PathMap<_>>(),
         );
         for (path, digest) in settled {
             files.remove(&path);
@@ -3059,17 +3037,17 @@ impl SyncedFiles {
         let known = Aside::read(&self.path)?;
         let aside = known.unsaid();
         aside.put_back(&mut files);
-        crate::system::files::atomic_write_note(&self.path, &rmp_serde::to_vec(&files)?)?;
-        if aside != known {
-            aside.write(&self.path)?;
-        }
-        let stale = !named.is_subset(&store_digests(&files));
-        keep_synced_stores(&self.path, &stores, stale)?;
-        keep_described_files(&self.path, &others, &files)?;
         let synced = Self {
             path: self.path,
             hashes: Arc::new(files),
         };
+        synced.write()?;
+        if aside != known {
+            aside.write(&synced.path)?;
+        }
+        let stale = !named.is_subset(&store_digests(&synced.hashes));
+        keep_synced_stores(&synced.path, &stores, stale)?;
+        keep_described_files(&synced.path, &others, &synced.hashes)?;
         KnownUnkept::forget_replaced(&synced, &stores)?;
         Ok(synced)
     }
@@ -3142,7 +3120,11 @@ impl SyncedFiles {
     /// The same files as the state at `path`, with the stores they name kept.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<Self> {
         use crate::automation::reconcile::{SnapshotEntry, recorded_files};
-        crate::system::files::atomic_write_note(path, &rmp_serde::to_vec(&*self.hashes)?)?;
+        let copy = Self {
+            path: path.to_path_buf(),
+            hashes: Arc::clone(&self.hashes),
+        };
+        copy.write()?;
         let kept = synced_stores(&self.path);
         let unkept = (self.hashes.iter())
             .filter(|(path, digest)| is_store_path(path) && !kept.join(digest).exists())
@@ -3158,10 +3140,7 @@ impl SyncedFiles {
                 self.keep(&path, &bytes)?;
             }
         }
-        Ok(Self {
-            path: path.to_path_buf(),
-            hashes: Arc::clone(&self.hashes),
-        })
+        Ok(copy)
     }
 }
 
@@ -3201,7 +3180,7 @@ fn described_copies(state: &Path) -> PathBuf {
 fn keep_described_files(
     state: &Path,
     synced: &[(PathBuf, String)],
-    all: &BTreeMap<PathBuf, String>,
+    all: &PathMap<String>,
 ) -> Result<()> {
     let (Some(states), Some(root)) = (state.parent(), state.ancestors().nth(3)) else {
         return Ok(());
@@ -3278,7 +3257,7 @@ fn a_pull_keeps_every_local_file_that_differs_from_the_last_sync() {
                     file_publish_state(v.as_bytes()),
                 )
             })
-            .collect::<BTreeMap<_, _>>()
+            .collect::<PathMap<_>>()
     };
     let paths = |list: &[&str]| {
         list.iter()
@@ -3312,8 +3291,8 @@ fn a_pull_keeps_every_local_file_that_differs_from_the_last_sync() {
     assert_eq!(conflicts, paths(&["both", "edited", "new"]));
 
     let store = "instances/Lighting.renium";
-    let studio = BTreeMap::from([(PathBuf::from(store), file_publish_state(b"old"))]);
-    let (dirty, _) = synced(&[store]).changes(&BTreeMap::new(), &studio);
+    let studio = PathMap::from([(PathBuf::from(store), file_publish_state(b"old"))]);
+    let (dirty, _) = synced(&[store]).changes(&PathMap::new(), &studio);
     assert!(dirty.is_empty());
 }
 
@@ -3547,13 +3526,12 @@ fn what_a_capture_cannot_read_stays_as_the_last_sync_left_it() -> Result<()> {
 }
 
 /// The publication baseline of a stage's publish paths.
-pub(crate) type PublishBaseline<'a> =
-    &'a dyn Fn(&[PathBuf]) -> Result<BTreeMap<PathBuf, PublishEntryState>>;
+pub(crate) type PublishBaseline<'a> = &'a dyn Fn(&[PathBuf]) -> Result<PathMap<PublishEntryState>>;
 
 pub(crate) fn collect_publish_hashes(
     root: &Path,
     publish_paths: &[PathBuf],
-) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+) -> Result<PathMap<PublishEntryState>> {
     let _span = crate::app::profile::span("files hashed");
     PublishFiles::find(root, publish_paths)?.hashed()
 }
@@ -3561,7 +3539,7 @@ pub(crate) fn collect_publish_hashes(
 /// The files of a project that go to Studio, each with the stamp it had when
 /// it was found.
 pub(crate) struct PublishFiles {
-    states: BTreeMap<PathBuf, PublishEntryState>,
+    states: PathMap<PublishEntryState>,
     root: PathBuf,
     found: Vec<(PathBuf, FoundFile)>,
 }
@@ -3575,7 +3553,7 @@ enum FoundFile {
 impl PublishFiles {
     pub(crate) fn find(root: &Path, publish_paths: &[PathBuf]) -> Result<Self> {
         let mut parts = config::ProjectParts::default();
-        let mut states = BTreeMap::new();
+        let mut states = PathMap::new();
         let mut paths = Vec::new();
         for relative in publish_paths {
             match parts.read(root, relative)? {
@@ -3602,7 +3580,7 @@ impl PublishFiles {
         })
     }
 
-    pub(crate) fn hashed(self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+    pub(crate) fn hashed(self) -> Result<PathMap<PublishEntryState>> {
         Ok(self.read(|stamp, _| stamp)?.0)
     }
 
@@ -3612,7 +3590,7 @@ impl PublishFiles {
         self,
         root: &Path,
         work: impl FnOnce() -> T + Send,
-    ) -> (T, Result<BTreeMap<PathBuf, PublishEntryState>>) {
+    ) -> (T, Result<PathMap<PublishEntryState>>) {
         let (done, read) = rayon::join(work, || self.read(|stamp, _| stamp));
         let unchanged = read.map(|(mut states, stamps)| {
             let stamp = |path: &Path| file_stamp(&fs::symlink_metadata(root.join(path)).ok()?);
@@ -3632,10 +3610,7 @@ impl PublishFiles {
     fn read(
         self,
         stamped: impl Fn(Option<FileStamp>, u64) -> Option<FileStamp> + Sync,
-    ) -> Result<(
-        BTreeMap<PathBuf, PublishEntryState>,
-        BTreeMap<PathBuf, FileStamp>,
-    )> {
+    ) -> Result<(PathMap<PublishEntryState>, PathMap<FileStamp>)> {
         let Self {
             mut states,
             root,
@@ -3663,7 +3638,7 @@ impl PublishFiles {
             .into_par_iter()
             .map(read)
             .collect::<Result<Vec<_>>>()?;
-        let mut stamps = BTreeMap::new();
+        let mut stamps = PathMap::new();
         for (relative, state, stamp) in entries.into_iter().flatten() {
             if let Some(stamp) = stamp {
                 stamps.insert(relative.clone(), stamp);
@@ -3680,10 +3655,7 @@ impl PublishFiles {
 fn collect_publish_entries(
     root: &Path,
     publish_paths: &[PathBuf],
-) -> Result<(
-    BTreeMap<PathBuf, PublishEntryState>,
-    BTreeMap<PathBuf, FileStamp>,
-)> {
+) -> Result<(PathMap<PublishEntryState>, PathMap<FileStamp>)> {
     let read_at = SystemTime::now();
     PublishFiles::find(root, publish_paths)?.read(|stamp, read| {
         stamp.filter(|(length, modified)| {
@@ -3702,29 +3674,18 @@ fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
 fn moved_aside_unchanged(
     backup_root: &Path,
     relative: &Path,
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    stamps: &BTreeMap<PathBuf, FileStamp>,
+    current: &PathMap<PublishEntryState>,
+    stamps: &PathMap<FileStamp>,
 ) -> Result<()> {
     if stamps_hold(backup_root, relative, current, stamps)? {
         return Ok(());
     }
     let scope = [relative.to_path_buf()];
     let moved = collect_publish_hashes(backup_root, &scope)?;
-    if entries_at(current, relative).eq(moved.iter()) {
+    if current.at_and_below(relative).eq(moved.iter()) {
         return Ok(());
     }
     ensure_publish_entries_unchanged(current, &moved, &scope)
-}
-
-/// The entries of `entries` at `path` and under it. Paths order by their
-/// components, so those under one follow it.
-fn entries_at<'a, E>(
-    entries: &'a BTreeMap<PathBuf, E>,
-    path: &'a Path,
-) -> impl Iterator<Item = (&'a PathBuf, &'a E)> {
-    entries
-        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
-        .take_while(move |(entry, _)| entry.starts_with(path))
 }
 
 /// Whether the entries at `relative` under `root` are those `current` holds
@@ -3733,15 +3694,15 @@ fn entries_at<'a, E>(
 fn stamps_hold(
     root: &Path,
     relative: &Path,
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    stamps: &BTreeMap<PathBuf, FileStamp>,
+    current: &PathMap<PublishEntryState>,
+    stamps: &PathMap<FileStamp>,
 ) -> Result<bool> {
     let entries = WalkDir::new(root.join(relative))
         .follow_links(false)
         .follow_root_links(false)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    if entries.len() != entries_at(current, relative).count() {
+    if entries.len() != current.at_and_below(relative).count() {
         return Ok(false);
     }
     entries
@@ -3869,7 +3830,7 @@ pub(crate) fn file_publish_state(bytes: &[u8]) -> PublishEntryState {
 
 fn refresh_publish_hashes(
     root: &Path,
-    entries: &mut BTreeMap<PathBuf, PublishEntryState>,
+    entries: &mut PathMap<PublishEntryState>,
     paths: &[PathBuf],
 ) -> Result<()> {
     if paths.is_empty() {
@@ -3883,22 +3844,13 @@ fn refresh_publish_hashes(
 }
 
 fn ensure_publish_entries_unchanged(
-    before: &BTreeMap<PathBuf, PublishEntryState>,
-    after: &BTreeMap<PathBuf, PublishEntryState>,
+    before: &PathMap<PublishEntryState>,
+    after: &PathMap<PublishEntryState>,
     scopes: &[PathBuf],
 ) -> Result<()> {
-    let changed = before
-        .keys()
-        .chain(after.keys())
-        .filter(|path| {
-            scopes
-                .iter()
-                .any(|scope| *path == scope || path.starts_with(scope))
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|path| path.as_path() != Path::new("sourcemap.json"))
-        .filter(|path| before.get(*path) != after.get(*path))
+    let scopes = ScopeSet::new(scopes);
+    let changed = (before.unlike(after))
+        .filter(|path| scopes.contains(path) && path.as_path() != Path::new("sourcemap.json"))
         .take(10)
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
@@ -3926,23 +3878,18 @@ impl std::fmt::Display for ProjectFilesChanged {
 impl std::error::Error for ProjectFilesChanged {}
 
 pub(crate) fn publish_operation_paths(
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &BTreeMap<PathBuf, PublishEntryState>,
+    current: &PathMap<PublishEntryState>,
+    staged: &PathMap<PublishEntryState>,
 ) -> Vec<PathBuf> {
-    let mut candidates = current
-        .keys()
-        .chain(staged.keys())
-        .filter(|path| current.get(*path) != staged.get(*path))
-        .cloned()
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|path| path.components().count());
     let mut operations = Vec::<PathBuf>::new();
-    for path in candidates {
-        if operations.iter().any(|parent| path.starts_with(parent)) {
-            continue;
+    for path in current.unlike(staged) {
+        // What is below a path follows it.
+        if !(operations.last()).is_some_and(|parent| path.starts_with(parent)) {
+            operations.push(path.clone());
         }
-        operations.push(path);
     }
+    // What goes or changes comes before what is new at the same depth.
+    operations.sort_by_key(|path| (path.components().count(), !current.contains_key(path)));
     operations
 }
 
@@ -3950,8 +3897,8 @@ fn publish_directory_swaps(
     project_root: &Path,
     staged_root: &Path,
     owned_paths: &[PathBuf],
-    current: &BTreeMap<PathBuf, PublishEntryState>,
-    staged: &BTreeMap<PathBuf, PublishEntryState>,
+    current: &PathMap<PublishEntryState>,
+    staged: &PathMap<PublishEntryState>,
     operations: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     let mut directories = Vec::new();
@@ -6665,7 +6612,7 @@ mod publication_tests {
             (lost.guard(), vec![]),
             (lost.guard().of_live_sync(PathBuf::new()), vec![store]),
         ] {
-            assert_eq!(guard.changes(&BTreeMap::new(), &incoming).0, left);
+            assert_eq!(guard.changes(&PathMap::new(), &incoming).0, left);
         }
         assert!(published.changed_roots.contains(&gone));
         assert!(published.expected[&gone].is_none());

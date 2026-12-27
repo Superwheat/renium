@@ -50,6 +50,7 @@ use crate::system::files::{
     OnDrop, path_key, sanitize_name, service_settings_path, unique_child_stem,
     write_bytes_if_changed_in_existing_dir,
 };
+use crate::system::path_map::PathMap;
 use sha2::{Digest, Sha256};
 
 struct DirectImportTask {
@@ -313,10 +314,10 @@ pub(crate) struct VirtualScriptStage {
     #[cfg(target_os = "macos")]
     project_root: PathBuf,
     pub(crate) stage_root: PathBuf,
-    pub(crate) baseline: Arc<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
+    pub(crate) baseline: Arc<PathMap<crate::snapshot::export::PublishEntryState>>,
     baseline_ci: HashMap<String, PathBuf>,
     pub(crate) baseline_empty: bool,
-    pub(crate) staged_entries: Mutex<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
+    pub(crate) staged_entries: Mutex<PathMap<crate::snapshot::export::PublishEntryState>>,
     pub(crate) virtual_roots: Mutex<HashSet<PathBuf>>,
     pub(crate) skipped_paths: Mutex<HashSet<PathBuf>>,
 }
@@ -340,8 +341,8 @@ impl VirtualScriptStage {
     pub(crate) fn new(
         project_root: PathBuf,
         stage_root: PathBuf,
-        baseline: Arc<BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>>,
-        own: BTreeMap<PathBuf, crate::snapshot::export::PublishEntryState>,
+        baseline: Arc<PathMap<crate::snapshot::export::PublishEntryState>>,
+        own: PathMap<crate::snapshot::export::PublishEntryState>,
     ) -> Self {
         #[cfg(not(target_os = "macos"))]
         let _ = project_root;
@@ -3248,7 +3249,7 @@ mod projection_tests {
                     stage.clone(),
                     stage.clone(),
                     Arc::default(),
-                    BTreeMap::new(),
+                    PathMap::new(),
                 )),
             },
             &(0..state.instances.len())

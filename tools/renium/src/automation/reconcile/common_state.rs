@@ -902,7 +902,7 @@ struct Versions {
 pub(crate) struct SentPush<'a> {
     /// The paths it names, and the files there as they are sent.
     paths: &'a [PathBuf],
-    files: &'a BTreeMap<PathBuf, PublishEntryState>,
+    files: &'a PathMap<PublishEntryState>,
     /// The stores among them that it sends a part of.
     stores: &'a [PathBuf],
     /// Is told what it sends of all that.
@@ -912,7 +912,7 @@ pub(crate) struct SentPush<'a> {
 
 impl<'a> SentPush<'a> {
     pub(crate) fn of(
-        (paths, files): (&'a [PathBuf], &'a BTreeMap<PathBuf, PublishEntryState>),
+        (paths, files): (&'a [PathBuf], &'a PathMap<PublishEntryState>),
         stores: &'a [PathBuf],
         told: Receiver<SentParts>,
     ) -> Self {
@@ -1239,7 +1239,7 @@ pub(crate) fn settled_by_edit(
 /// `None` where that is lost.
 pub(super) fn settle_written(
     (files, root): (&SyncedFiles, &Path),
-    sent: &BTreeMap<PathBuf, PublishEntryState>,
+    sent: &PathMap<PublishEntryState>,
     (written, replaced): (&[StoreWrite], &ReplacedFiles),
     settled: &mut SettledFiles,
 ) -> Result<Option<StoreSides>> {
@@ -1894,14 +1894,9 @@ pub(super) fn baseline_after(
     for path in held.keys() {
         let folders = path.ancestors().skip(1);
         for folder in folders.take_while(|folder| within.contains(folder)) {
-            use std::ops::Bound::{Excluded, Unbounded};
-            let mut after = (project.entries).range::<Path, _>((Excluded(folder), Unbounded));
-            if after
-                .next()
-                .is_some_and(|(path, _)| path.starts_with(folder))
-            {
-                let entry = project.entries.entry(folder.to_path_buf());
-                entry.or_insert(SnapshotEntry::Directory);
+            if project.entries.below(folder).next().is_some() {
+                let folder = folder.to_path_buf();
+                project.entries.or_insert(folder, SnapshotEntry::Directory);
             } else if !root.join(folder).is_dir() {
                 project.entries.remove(folder);
             }
@@ -3285,21 +3280,15 @@ pub(crate) fn pulled_edits(
     apart: [&ProjectSnapshot; 2],
     lost: &dyn Fn(&Path) -> bool,
 ) -> Result<Option<PulledEdits>> {
-    let unlike = |project: &ProjectSnapshot| {
-        (project.entries.keys().chain(studio.entries.keys()))
-            .filter(|path| project.entries.get(*path) != studio.entries.get(*path))
-            .cloned()
-            .collect::<HashSet<_>>()
-    };
+    let unlike =
+        |project: &ProjectSnapshot| (project.unlike(studio).cloned()).collect::<HashSet<_>>();
     let mut differences = unlike(&project);
     let within = |path: &Path| scope.contains(path);
     let sides = (&project, studio);
     let none = &LeftAlone::default();
     let (mut baseline, _) = last_sync_of((last_sync, none), sides, &differences, &within)?;
     // No edit is meant by a store file that is gone and what went with it.
-    let mut unknown = (baseline.entries)
-        .extract_if(.., |path, held| lost(path) && is_lost_text(held))
-        .collect::<BTreeMap<_, _>>();
+    let mut unknown = (baseline.entries).extract_if(|path, held| lost(path) && is_lost_text(held));
     let any_lost = baseline.entries.keys().any(|path| lost(path));
     for (path, held) in baseline.entries.iter_mut().filter(|_| any_lost) {
         if is_store_path(path)

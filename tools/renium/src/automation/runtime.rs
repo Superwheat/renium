@@ -965,7 +965,6 @@ fn pull_publication(
     let synced = synced.is_some_and(|last| !last.hashes.is_empty());
     let mut baseline = baseline_of(&args)?
         .filter(|baseline| synced || matches!(baseline, PullBaseline::Capture(_)));
-    drop(listed);
     if let Some(PullBaseline::Unchanged(unsent)) = baseline {
         let mut published = PublishedProjectChanges::default();
         published.kept_beside(unsent);
@@ -984,6 +983,7 @@ fn pull_publication(
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args)?;
     }
+    drop(listed);
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
     let purpose = ExportPurpose::Pull;

@@ -423,7 +423,7 @@ fn a_push_sends_again_what_refers_to_an_instance_it_creates() -> Result<()> {
             server.push(value);
         }
         Ok(ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 ("instances/ReplicatedStorage.renium".into(), store(storage)?),
                 ("instances/ServerStorage.renium".into(), store(server)?),
             ]),

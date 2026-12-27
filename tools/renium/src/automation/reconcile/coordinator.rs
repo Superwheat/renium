@@ -98,11 +98,7 @@ impl ReconcileCapture {
         let Some((_, standing)) = &self.apart else {
             return Vec::new();
         };
-        let (files, standing) = (&self.editor.entries, &standing.entries);
-        (files.keys().chain(standing.keys()))
-            .filter(|path| files.get(*path) != standing.get(*path))
-            .cloned()
-            .collect()
+        self.editor.unlike(standing).cloned().collect()
     }
 }
 
@@ -418,12 +414,7 @@ fn pushed_alone(
     context: &BoundContext,
     (held, editor): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Result<Option<Vec<PathBuf>>> {
-    let paths = (held.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| held.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let paths = held.unlike(editor).cloned().collect::<Vec<_>>();
     let compares = |reason: &str| {
         log_global(
             5,
@@ -658,9 +649,6 @@ pub(super) fn moved_services(
         Err(reason) => return Ok(Err(reason)),
     };
     let services = moved.captured();
-    if services.is_empty() {
-        return Ok(Err("Studio moved in no service".to_string()));
-    }
     if services.len() >= sync_services().len() {
         return Ok(Err("Studio moved in every service".to_string()));
     }
@@ -742,10 +730,7 @@ pub(crate) fn studio_beside_files(
     let Some(studio) = studio? else {
         return Ok(None);
     };
-    let moved = (studio.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let moved = studio.unlike(&editor).cloned().collect::<HashSet<_>>();
     let mut services = BTreeSet::from_iter(services_for_snapshot_paths(context, &moved));
     services.extend(asked);
     let scopes = ScopeSet::new(&crate::snapshot::export::service_publish_paths(
@@ -1071,10 +1056,7 @@ fn studio_over_files(
         &sync_services(),
         &|paths| super::push_flow::publish_baseline(root, &editor, &read, paths),
     )?;
-    let moved = (studio.entries.keys().chain(editor.entries.keys()))
-        .filter(|path| studio.entries.get(*path) != editor.entries.get(*path))
-        .cloned()
-        .collect::<HashSet<_>>();
+    let moved = studio.unlike(&editor).cloned().collect::<HashSet<_>>();
     apply_snapshot_paths(&stage.project_root, &moved, &studio)?;
     Ok((stage, studio, editor))
 }
@@ -1212,7 +1194,7 @@ fn take_scopes(
     let within = ScopeSet::new(scopes);
     let digests = |sync: &StoredSnapshot| {
         let digests = sync.file_digests(|path| within.contains(path));
-        digests.collect::<BTreeMap<_, _>>()
+        digests.collect::<PathMap<_>>()
     };
     let last = digests(last_sync);
     last_sync.replace_scopes(Path::new(&context.root), key, scopes, files)?;
@@ -3003,7 +2985,7 @@ impl Coordinator {
         log_reconcile_timing("incremental baseline update", phase);
         let mut accepted = accepted_editor_entries(root, &previous, files, &generated);
         for path in &deferred {
-            accepted.remove(&root.join(path));
+            accepted.remove(root.join(path));
         }
         let phase = Instant::now();
         if pending.is_empty() {
@@ -3241,18 +3223,9 @@ fn incremental_push_inputs(
         prepared = prepare(&current)?;
     }
     log_reconcile_timing("incremental settings preparation", phase);
-    let changed = previous
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .filter(|path| {
-            !entries_equivalent(
-                path,
-                previous.entries.get(*path),
-                current.entries.get(*path),
-            )
-        })
-        .cloned()
+    let changed = (previous.entries.beside(&current.entries))
+        .filter(|(path, [was, now])| !entries_equivalent(path, *was, *now))
+        .map(|(path, _)| path.clone())
         .collect();
     Ok(IncrementalPushInputs {
         previous,
@@ -3865,7 +3838,7 @@ mod decision_tests {
             })
             .unwrap();
             ProjectSnapshot {
-                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::file(bytes))]),
+                entries: PathMap::from([(PathBuf::from(STORE), SnapshotEntry::file(bytes))]),
             }
         })
     }
@@ -4296,7 +4269,7 @@ mod pushed_alone_tests {
             Ok(bytes)
         };
         let snap = |bytes: Vec<u8>| ProjectSnapshot {
-            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::file(bytes))]),
+            entries: PathMap::from([(store_path.clone(), SnapshotEntry::file(bytes))]),
         };
 
         let base_bytes = make_store(0.25, false)?;

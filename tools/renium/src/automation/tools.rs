@@ -1157,10 +1157,17 @@ pub(crate) fn script_files(source: &Path) -> Vec<PathBuf> {
     source_tree(source).0
 }
 
-/// The script files below each folder in turn.
-pub(crate) fn script_files_below(folders: &[PathBuf]) -> Vec<PathBuf> {
-    let listing = Listing::of_all(folders);
-    let files = folders.iter().flat_map(|folder| listing.under(folder));
+/// The script files below each folder in turn, most of which stand in `source`.
+pub(crate) fn script_files_below(source: &Path, folders: &[PathBuf]) -> Vec<PathBuf> {
+    let listing = Listing::of(source);
+    // One that is a link there is in no walk of `source`.
+    let others = Listing::of_all(folders.iter().filter(|folder| !listing.lists(folder)));
+    let files = folders
+        .iter()
+        .flat_map(|folder| match listing.lists(folder) {
+            true => listing.under(folder),
+            false => others.under(folder),
+        });
     let scripts = files.filter(|file| has_script_extension(file));
     scripts.cloned().collect()
 }

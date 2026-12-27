@@ -143,7 +143,7 @@ fn merged(
     let path = Path::new("src/Workspace/__roblox_sync_settings.renium");
     let [files, studio] = sides.map(|side| {
         let entry = SnapshotEntry::file(encode(side)?);
-        let entries = BTreeMap::from([(path.to_path_buf(), entry)]);
+        let entries = PathMap::from([(path.to_path_buf(), entry)]);
         Ok::<_, anyhow::Error>(ProjectSnapshot { entries })
     });
     let (merged, conflicts, changes) =

@@ -233,11 +233,11 @@ pub(crate) fn source_for_instances(root: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn service_for_store(source: &Path, path: &Path) -> Option<String> {
-    let root = instances_root(source)?;
-    let path = absolutize_for_daemon(path);
     if path.extension().is_none_or(|ext| ext != "renium") {
         return None;
     }
+    let root = instances_root(source)?;
+    let path = absolutize_for_daemon(path);
     let relative = path.strip_prefix(root).ok()?;
     if relative.components().count() == 1 {
         store_stem(&path).map(str::to_owned)

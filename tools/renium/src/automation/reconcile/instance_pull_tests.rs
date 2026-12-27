@@ -374,7 +374,7 @@ fn a_push_since_the_last_pull_is_read_with_what_studio_named() {
     let file = |text: &str| Some(SnapshotEntry::file(text));
     let script = PathBuf::from("src/Workspace/Run.server.luau");
     let now = ProjectSnapshot {
-        entries: BTreeMap::from([(script.clone(), file("return 2").unwrap())]),
+        entries: PathMap::from([(script.clone(), file("return 2").unwrap())]),
     };
     let then = HeldEntries::from([(script.clone(), file("return 1"))]);
     let sent = |service: Option<&str>| {
@@ -423,11 +423,23 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     set(&mut edited, "new-p1", "Transparency", json!(0.5));
     let mut removed = opened.clone();
     removed.instances.pop();
+    let mut reordered = opened.clone();
+    let anim = reordered.instances.remove(7);
+    reordered.instances.insert(3, anim);
+    for row in &mut reordered.instances {
+        row.parent_index = row.parent_index.map(|at| at + usize::from(at >= 3));
+    }
     let store = PathBuf::from("instances/Workspace.renium");
     let holds = |place: &SettingsBytecode| ProjectSnapshot {
         entries: [(store.clone(), SnapshotEntry::file(encoded(place)))].into(),
     };
-    for (studio, is_left) in [(&opened, true), (&edited, false), (&removed, false)] {
+    let cases = [
+        (&opened, true),
+        (&reordered, true),
+        (&edited, false),
+        (&removed, false),
+    ];
+    for (studio, is_left) in cases {
         let mut pulled = types::Pulled::captured(&holds(studio), &holds(&files));
         assert!(pulled.files.contains_key(&store));
         pulled.leave_alike(&holds(&files));
@@ -690,7 +702,7 @@ fn a_script_edited_in_studio_writes_its_file_alone() {
     };
     let store = Path::new("src/Workspace").join("__roblox_sync_settings.renium");
     let files = |file: &str, text: &str, document: &SettingsBytecode| ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (store.clone(), SnapshotEntry::file(encoded(document))),
             (file.into(), SnapshotEntry::file(text)),
         ]),
@@ -1157,7 +1169,7 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
     ]));
     let file = |text: &str| SnapshotEntry::file(text);
     let held = ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (store.clone(), SnapshotEntry::file(bytes.clone())),
             (of_code.clone(), file("return 1\r\n")),
             ("src/Workspace/A/Other.luau".into(), file("return 1\n")),

@@ -158,6 +158,7 @@ pub(crate) use unlike_rows::with_ids;
 pub(crate) use verify::*;
 
 use crate::system::LockRecover;
+use crate::system::path_map::{PathMap, in_order, together};
 use store::StoredSnapshot;
 
 const RECORD_VERSION: u8 = 3;

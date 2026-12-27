@@ -226,6 +226,11 @@ fn load_record_drops_a_baseline_whose_packs_are_missing() -> Result<()> {
         assert_eq!(intact.synced_checkpoint().is_none(), studio_differs);
     }
     // A listed record may be gone when it is read: a sync settles beside this.
+    // It is the later of the two, also where both take one tick of the clock.
+    let written = fs::File::options()
+        .write(true)
+        .open(record_path(&context, "pair"))?;
+    written.set_modified(std::time::SystemTime::now() - Duration::from_secs(9))?;
     #[cfg(unix)]
     for name in ["pair.pull.rmp", "gone.rmp"] {
         let gone = root.join(".renium/reconcile").join(name);
@@ -312,7 +317,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     write_record(&context, "pull-test", &record)?;
     let studio = SnapshotEntry::file(b"return 'studio'");
     let mut restored = crate::snapshot::export::PublishedProjectChanges {
-        studio_overrides: BTreeMap::from([
+        studio_overrides: PathMap::from([
             (source.clone(), Some(studio.clone())),
             (added.clone(), None),
         ]),
@@ -345,7 +350,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
         sent,
         &[],
         &crate::snapshot::export::collect_publish_hashes(&root, sent)?,
-        BTreeMap::new(),
+        PathMap::new(),
     )?;
     for (text, left) in [
         ("return 'later user edit'", Vec::new()),
@@ -416,7 +421,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     let sources = [PathBuf::from("src")];
     let sent = crate::snapshot::export::collect_publish_hashes(&root, &sources)?;
     let synced = saved_synced_files(&root, "pull-test")?.unwrap();
-    synced.remember(&sources, &[], &sent, BTreeMap::new())?;
+    synced.remember(&sources, &[], &sent, PathMap::new())?;
     let bridge = crate::studio::bridge::routing_tests::fixture();
     for (text, left) in [
         ("return 'edited since'", Vec::new()),
@@ -439,7 +444,7 @@ fn pulled_baseline_records_studio_bytes_even_when_restoration_publishes_no_file_
     let sent = || -> Result<_> {
         let sent = crate::snapshot::export::collect_publish_hashes(&root, &sources)?;
         let synced = saved_synced_files(&root, "pull-test")?.unwrap();
-        synced.remember(&sources, &[], &sent, BTreeMap::new())
+        synced.remember(&sources, &[], &sent, PathMap::new())
     };
     let whole =
         || coordinator.record_full_editor_push_with_gate_held(&context, "pull-test", &bridge);
@@ -602,13 +607,13 @@ fn native_bootstrap_preserves_retained_root_edits_and_source_paths() {
         Some(0),
     ));
     let mut before = ProjectSnapshot {
-        entries: BTreeMap::from([(
+        entries: PathMap::from([(
             path.clone(),
             SnapshotEntry::file(encode_settings_bytecode(&outgoing).unwrap()),
         )]),
     };
     let mut requested = ProjectSnapshot {
-        entries: BTreeMap::from([(
+        entries: PathMap::from([(
             path.clone(),
             SnapshotEntry::file(encode_settings_bytecode(&prepared[&path].current).unwrap()),
         )]),
@@ -674,7 +679,7 @@ fn full_push_clears_authored_contents_when_only_engine_containers_remain() {
         ));
         let path = PathBuf::from(format!("instances/{service}.renium"));
         let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
-            entries: BTreeMap::from([(
+            entries: PathMap::from([(
                 path.clone(),
                 SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
             )]),
@@ -735,7 +740,7 @@ fn full_push_reuses_populated_instances_and_plans_only_the_delta() {
     ));
     let path = PathBuf::from("src/ServerStorage/__roblox_sync_settings.renium");
     let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
-        entries: BTreeMap::from([(
+        entries: PathMap::from([(
             path.clone(),
             SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
         )]),
@@ -1516,7 +1521,7 @@ fn what_studio_keeps_in_a_description_goes_with_it() {
             rows.push(instance("part", class, class, Some(1), Some(value)));
         }
         ProjectSnapshot {
-            entries: BTreeMap::from([(path.clone(), reference_merge_store(rows))]),
+            entries: PathMap::from([(path.clone(), reference_merge_store(rows))]),
         }
     };
     let (green, removed) = (json!(2), snapshot(None, None));
@@ -1562,7 +1567,7 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
             instance("target", "Target", "Folder", Some(1), None)
         };
         ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 (
                     workspace_path.clone(),
                     reference_merge_store(vec![
@@ -1691,7 +1696,7 @@ fn a_restored_reference_target_brings_back_what_it_refers_to() {
     let snapshot = |with_targets: bool, value: Option<&Value>| {
         let mut workspace = vec![instance("ws", "Workspace", "Workspace", None, None)];
         let mut server = vec![instance("ss", "ServerStorage", "ServerStorage", None, None)];
-        let mut entries = BTreeMap::new();
+        let mut entries = PathMap::new();
         if with_targets {
             workspace.push(instance(
                 "a",
@@ -2714,7 +2719,7 @@ fn native_import_settlement_keeps_checked_values_and_rejects_failed_captures() -
     );
     let snapshot = |document: &SettingsBytecode| -> Result<ProjectSnapshot> {
         Ok(ProjectSnapshot {
-            entries: BTreeMap::from([(
+            entries: PathMap::from([(
                 path.clone(),
                 SnapshotEntry::file(encode_settings_bytecode(document)?),
             )]),
@@ -3291,7 +3296,7 @@ fn a_store_means_its_own_instance_by_an_id_that_is_made_anew_in_another() {
     let [other, own, made] = ["Lighting", "ReplicatedStorage", "ServerStorage"];
     let path = |service: &str| PathBuf::from(format!("instances/{service}.renium"));
     let project = ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (path(other), store(other, false)),
             (path(own), store(own, true)),
             (path(made), store(made, true)),
@@ -3948,7 +3953,7 @@ fn scripts_snapshot(instances: &[(&str, &str, &str)], files: &[(&str, &str)]) ->
 fn script_text(snapshot: &ProjectSnapshot, name: &str) -> Option<String> {
     match snapshot
         .entries
-        .get(&PathBuf::from("src/ReplicatedStorage").join(name))
+        .get(PathBuf::from("src/ReplicatedStorage").join(name))
     {
         Some(SnapshotEntry::File(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
@@ -4981,7 +4986,7 @@ fn a_store_prepared_from_its_changed_instances_is_pushed_as_the_whole_documents_
         }
         let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
         let snapshot = |document: &SettingsBytecode, of_files: bool| {
-            let mut entries = BTreeMap::from([(
+            let mut entries = PathMap::from([(
                 path.clone(),
                 SnapshotEntry::File(
                     in_blocks(document, block_rows)
@@ -5515,7 +5520,7 @@ fn an_instance_moved_to_another_store_is_pushed_from_the_changed_instances_as_th
         let stores = ["Workspace", "ReplicatedStorage", "ServerStorage"]
             .map(|service| PathBuf::from(format!("src/{service}/__roblox_sync_settings.renium")));
         let snapshot = |documents: [&SettingsBytecode; 3]| {
-            let mut entries = BTreeMap::new();
+            let mut entries = PathMap::new();
             for (path, document) in stores.iter().zip(documents) {
                 let bytes =
                     in_blocks(document, block_rows).map_err(|error| format!("{error:#}"))?;
@@ -5912,7 +5917,7 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
             return Ok(());
         };
         let snapshot = |entry: &SnapshotEntry| ProjectSnapshot {
-            entries: BTreeMap::from([(path.clone(), entry.clone())]),
+            entries: PathMap::from([(path.clone(), entry.clone())]),
         };
         let (project, held) = (snapshot(&desired), snapshot(&studio));
         let paths = project_replacement_paths(&project, &held);
@@ -6131,7 +6136,7 @@ fn a_lost_write_among_reordered_namesakes_is_refused_by_rows() {
     let after = store(&[terrain, ("A", "Part", 0.5, 0.75), ("A", "Part", 0.0, 0.25)]);
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let snapshot = |entry: &SnapshotEntry| ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), entry.clone())]),
+        entries: PathMap::from([(path.clone(), entry.clone())]),
     };
     let (project, held) = (snapshot(&files), snapshot(&before));
     let paths = project_replacement_paths(&project, &held);
@@ -6170,7 +6175,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
     let sourcemap = PathBuf::from("sourcemap.json");
     fs::write(root.join(&sourcemap), b"{\"name\":\"left\"}")?;
     let mut published = crate::snapshot::export::PublishedProjectChanges::default();
-    let kept = Box::new(BTreeMap::from([(
+    let kept = Box::new(PathMap::from([(
         sourcemap.clone(),
         crate::snapshot::export::file_publish_state(b"{\"name\":\"kept\"}"),
     )]));
@@ -6186,7 +6191,7 @@ fn a_baseline_answers_a_pull_only_while_the_sourcemap_is_as_its_pull_left_it() -
         crate::system::files::service_settings_path(Path::new("src/ReplicatedStorage")),
     );
     let project = |module_bytes: &[u8], store_bytes: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (module.clone(), SnapshotEntry::file(module_bytes.to_vec())),
             (store.clone(), SnapshotEntry::file(store_bytes.to_vec())),
         ]),
@@ -6477,7 +6482,7 @@ fn prepared_full_push_reuses_the_same_duplicate_and_reference_mapping() {
         .insert("Revision".into(), json!(1));
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let snapshot = |doc: &SettingsBytecode| ProjectSnapshot {
-        entries: BTreeMap::from([(
+        entries: PathMap::from([(
             path.clone(),
             SnapshotEntry::file(encode_settings_bytecode(doc).unwrap()),
         )]),

@@ -3,7 +3,9 @@ use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
 use crate::settings::bytecode::blocks::{decode_rows, same_structure_frame, values_unlike};
-use crate::settings::equivalence::pulled_instance_values_unchanged;
+use crate::settings::equivalence::{
+    SettingsAlignment, align_pulled_settings_bytes_to_reference, pulled_instance_values_unchanged,
+};
 use crate::snapshot::export::{SettledFiles, is_store_path};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,13 +23,35 @@ impl SnapshotEntry {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProjectSnapshot {
-    pub(crate) entries: BTreeMap<PathBuf, SnapshotEntry>,
+    pub(crate) entries: PathMap<SnapshotEntry>,
 }
 
 /// What a project holds at some paths, or nothing there.
-pub(crate) type HeldEntries = BTreeMap<PathBuf, Option<SnapshotEntry>>;
+pub(crate) type HeldEntries = PathMap<Option<SnapshotEntry>>;
 
 impl ProjectSnapshot {
+    /// The paths where this and `other` do not hold the same, in order.
+    pub(crate) fn unlike<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a PathBuf> {
+        self.entries.unlike(&other.entries)
+    }
+
+    /// The stores that this and `other` both have but do not hold the same, with
+    /// what either holds.
+    pub(crate) fn unlike_stores<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> Vec<(&'a PathBuf, [&'a FileBytes; 2])> {
+        let stores =
+            (self.entries.beside(&other.entries)).filter_map(|(path, sides)| match sides {
+                [
+                    Some(SnapshotEntry::File(ours)),
+                    Some(SnapshotEntry::File(its)),
+                ] if is_store_path(path) && ours != its => Some((path, [ours, its])),
+                _ => None,
+            });
+        stores.collect()
+    }
+
     /// Holds `entries` at their paths, which hold what stood there after.
     pub(crate) fn exchange(&mut self, entries: &mut HeldEntries) {
         for (path, entry) in entries {
@@ -46,34 +70,21 @@ impl ProjectSnapshot {
     }
 }
 
-/// Paths inside any of a set of scopes, each scope as its names with an end
-/// each: in order and none below another, so a path can only be in the last one
-/// that does not come after it.
-pub(crate) struct ScopeSet(Vec<Vec<u8>>);
+/// Paths inside any of a set of scopes, which are in order and none below
+/// another, so a path can only be in the last one that does not come after it.
+pub(crate) struct ScopeSet(Vec<PathBuf>);
 
 impl ScopeSet {
     pub(crate) fn new<'a>(scopes: impl IntoIterator<Item = &'a PathBuf>) -> Self {
-        let mut scopes = (scopes.into_iter())
-            .map(|scope| Self::names(scope))
-            .collect::<Vec<_>>();
-        scopes.sort_unstable();
+        let mut scopes = scopes.into_iter().cloned().collect::<Vec<_>>();
+        scopes.sort_unstable_by(|left, right| in_order(left, right));
         scopes.dedup_by(|path, scope| path.starts_with(scope));
         Self(scopes)
     }
 
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        let path = Self::names(path);
-        let after = self.0.partition_point(|scope| *scope <= path);
+        let after = (self.0).partition_point(|scope| in_order(scope, path).is_le());
         (self.0[..after].last()).is_some_and(|scope| path.starts_with(scope))
-    }
-
-    fn names(path: &Path) -> Vec<u8> {
-        let mut names = Vec::with_capacity(path.as_os_str().len() + 1);
-        for name in path.components() {
-            names.extend_from_slice(name.as_os_str().as_encoded_bytes());
-            names.push(0);
-        }
-        names
     }
 }
 
@@ -173,11 +184,9 @@ impl Pulled {
 
     /// Follows the files, which held `before`, to what they hold `now`.
     pub(crate) fn follow(mut self, before: &ProjectSnapshot, now: &ProjectSnapshot) -> Self {
-        for path in before.entries.keys().chain(now.entries.keys()) {
-            let was = before.entries.get(path);
-            if was != now.entries.get(path) && !self.files.contains_key(path) {
-                self.files.insert(path.clone(), was.cloned());
-            }
+        for path in before.unlike(now) {
+            let was = || before.entries.get(path).cloned();
+            self.files.or_insert_with(path.clone(), was);
         }
         (self.files).retain(|path, was| was.as_ref() != now.entries.get(path));
         self
@@ -250,9 +259,16 @@ fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<S
         true => None,
         false => under_ids_of(files, studio)?,
     };
+    let given = studio;
     let studio = paired.as_deref().unwrap_or(studio);
     let Some(unlike) = values_unlike(files, studio)? else {
-        return Ok(Some("other instances".into()));
+        // Studio may list the same instances in another order.
+        return Ok(
+            match align_pulled_settings_bytes_to_reference(files, given)? {
+                SettingsAlignment::Equivalent => None,
+                SettingsAlignment::Changed(_) => Some("other instances".into()),
+            },
+        );
     };
     let rows = unlike.keys().copied().collect::<Vec<_>>();
     let (files, studio) = rayon::join(|| decode_rows(files, &rows), || decode_rows(studio, &rows));
@@ -304,7 +320,7 @@ pub(crate) struct LeftAlone {
     /// What the files held wherever Studio's copy is not the same to the byte.
     pub(crate) files: HeldEntries,
     /// What tells these changes (`own_changes`).
-    pub(crate) told: BTreeMap<PathBuf, String>,
+    pub(crate) told: PathMap<String>,
     /// Those of `changed` that Studio changed again since they were told.
     pub(crate) new: HashSet<PathBuf>,
     /// The order Studio has same-named siblings in of the stores whose copy has
@@ -332,10 +348,11 @@ impl LeftAlone {
         studio: &ProjectSnapshot,
         changed: HashSet<PathBuf>,
     ) -> Self {
-        let paths = project_replacement_paths(files, studio).into_iter();
+        let paths = files
+            .unlike(studio)
+            .filter(|path| !derived_project_path(path));
         let files = paths
-            .filter(|path| files.entries.get(path) != studio.entries.get(path))
-            .map(|path| (path.clone(), files.entries.get(&path).cloned()))
+            .map(|path| (path.clone(), files.entries.get(path).cloned()))
             .collect();
         Self {
             changed,
@@ -345,12 +362,14 @@ impl LeftAlone {
     }
 
     /// With what Studio changed itself where it held `moved` before, whose ids
-    /// its stores take. `None` where nothing pairs the instances of a store, or
-    /// same-named ones changed their order.
+    /// its stores take: those `captured` whole, as one that single instances
+    /// were read into has them. `None` where nothing pairs the instances of a
+    /// store, or same-named ones changed their order.
     pub(super) fn since(
         mut self,
         moved: &HeldEntries,
         studio: &mut ProjectSnapshot,
+        captured: impl Fn(&Path) -> bool,
     ) -> Result<Option<Self>> {
         for (path, was) in moved {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
@@ -358,13 +377,15 @@ impl LeftAlone {
                 && is_store_path(path)
                 && !same_structure_frame(was, now)
             {
-                let Some(paired) = under_ids_of(was, now)? else {
-                    return Ok(None);
-                };
-                if studio_order::order_of_copies(was, &paired)?.is_some() {
+                if captured(path) {
+                    let Some(paired) = under_ids_of(was, now)? else {
+                        return Ok(None);
+                    };
+                    *now = paired.into();
+                }
+                if studio_order::order_of_copies(was, now)?.is_some() {
                     return Ok(None);
                 }
-                *now = paired.into();
             }
             let (was, now) = (was.as_ref(), studio.entries.get(path));
             if was == now {
@@ -374,7 +395,7 @@ impl LeftAlone {
                 self.changed.insert(path.clone());
                 self.new.insert(path.clone());
             }
-            (self.files.entry(path.clone())).or_insert_with(|| was.cloned());
+            self.files.or_insert_with(path.clone(), || was.cloned());
         }
         Ok(Some(self))
     }
@@ -388,7 +409,9 @@ impl LeftAlone {
         (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
     ) -> Result<Option<ProjectSnapshot>> {
         let both = |path: &Path| [project, studio].map(|side| side.entries.get(path));
-        let mut moved = project_replacement_paths(project, studio);
+        let mut moved = unlike_paths(project, studio);
+        let known = (self.files.keys()).filter(|path| !derived_project_path(path));
+        moved.extend(known.filter(|path| both(path) != [None; 2]).cloned());
         moved.retain(|path| match (self.files.get(path), both(path)) {
             (Some(was), [now, _]) => was.as_ref() != now,
             (_, [Some(SnapshotEntry::File(_)), Some(SnapshotEntry::File(_))])
@@ -553,7 +576,7 @@ impl LeftAlone {
         }
         let order = studio_order::stores_as_kept(studio, &std::mem::take(&mut self.stands))?;
         for (path, file) in studio_order::stand_in_order(studio, &order)? {
-            self.files.entry(path).or_insert(file);
+            self.files.or_insert(path, file);
         }
         self.keep_apart(studio);
         Ok(())
@@ -1057,7 +1080,7 @@ pub(crate) fn remember_import(
     root: &Path,
     place: &Path,
     scopes: &[PathBuf],
-    files: &BTreeMap<PathBuf, PublishEntryState>,
+    files: &PathMap<PublishEntryState>,
 ) -> Result<()> {
     super::open_place::remember_place(root, place, scopes, files)?;
     let path = pull_state_path(root, "import");
@@ -1065,9 +1088,7 @@ pub(crate) fn remember_import(
         path,
         ..Default::default()
     });
-    state
-        .remember(scopes, &[], files, BTreeMap::new())
-        .map(drop)
+    state.remember(scopes, &[], files, PathMap::new()).map(drop)
 }
 
 /// Tells the files that hold what an import or a sync of the project left in
@@ -1198,7 +1219,7 @@ pub(super) fn remember_sent(
     let files = synced_files(context, bridge)?;
     let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store)?))))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect::<Result<PathMap<_>>>()?;
     let named = ScopeSet::new(paths);
     let has_file = |path: &Path| project.entries.contains_key(path);
     let lost = files.hashes.keys();
@@ -1586,7 +1607,7 @@ pub(crate) fn retain_full_push(
 const SOURCEMAP: &str = "sourcemap.json";
 
 /// What the project's sourcemap path holds, as a publish records it.
-pub(crate) type SourcemapState = BTreeMap<PathBuf, PublishEntryState>;
+pub(crate) type SourcemapState = PathMap<PublishEntryState>;
 
 /// The sourcemap a baseline keeps after `published`: as the publish left
 /// it, or `held` where it did not write one.
@@ -1891,7 +1912,7 @@ impl PullLease<'_> {
 /// Whether `files` holds exactly what a publish left at its paths.
 pub(crate) fn publish_settled(
     files: &ProjectSnapshot,
-    settled: &BTreeMap<PathBuf, PublishEntryState>,
+    settled: &PathMap<PublishEntryState>,
 ) -> bool {
     let settled = settled
         .iter()
@@ -2567,6 +2588,8 @@ impl ScopedPull {
                 .collect::<BTreeSet<_>>()
         };
         drop(releasing);
+        // What is written over is looked at anew.
+        stop_holding();
         if taken.whole.is_empty() {
             let stores = (&taken.stores[..], &edited(&taken.stores));
             match pull_instance_stores(args, &self.held.project, stores, bridge)? {

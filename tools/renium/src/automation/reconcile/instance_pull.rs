@@ -979,8 +979,7 @@ impl Sent {
 
 /// Whether a script file stands under `folder` in `files`.
 pub(super) fn holds_scripts(files: &ProjectSnapshot, folder: &Path) -> bool {
-    (files.entries.range(folder.to_path_buf()..))
-        .take_while(|(path, _)| path.starts_with(folder))
+    (files.entries.at_and_below(folder))
         .any(|(path, entry)| matches!(entry, SnapshotEntry::File(_)) && is_source_path(path))
 }
 

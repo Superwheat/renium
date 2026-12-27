@@ -161,7 +161,7 @@ mod tests {
         let root = temp_dir("older-history");
         let folder = root.join(FOLDER);
         let script = |text: &str| ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 ("src".into(), SnapshotEntry::Directory),
                 ("src/A.luau".into(), SnapshotEntry::File(text.into())),
             ]),

@@ -215,7 +215,7 @@ impl Sides {
         Ok(())
     }
 
-    fn hashes(&self) -> Result<BTreeMap<PathBuf, PublishEntryState>> {
+    fn hashes(&self) -> Result<PathMap<PublishEntryState>> {
         collect_publish_hashes(&self.root, &Self::scopes())
     }
 
@@ -958,7 +958,7 @@ impl Sides {
             bail!("the push sends another tree: {difference}");
         }
         let scopes = Self::scopes();
-        (self.synced()?).remember(&scopes, &[], &self.hashes()?, BTreeMap::new())?;
+        (self.synced()?).remember(&scopes, &[], &self.hashes()?, PathMap::new())?;
         self.studio = expected;
         self.common = self.files.clone();
         self.compare()
@@ -1141,7 +1141,7 @@ fn synced_project(
         baseline: Some(capture_snapshot(root, &Sides::scopes())?),
     };
     let scopes = Sides::scopes();
-    (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, BTreeMap::new())?;
+    (sides.synced()?).remember(&scopes, &[], &sides.hashes()?, PathMap::new())?;
     Ok((sides, selection))
 }
 
@@ -1319,7 +1319,7 @@ fn what_a_push_leaves_refers_to_what_it_moved_by_its_new_place() -> Result<()> {
         files.nodes.insert("link".into(), link);
         sides.write(files.clone())?;
         let hashes = sides.hashes()?;
-        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+        (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
         sides.baseline = None;
         sides.note_sources();
         let link = |store: Option<&SnapshotEntry>| {
@@ -1370,7 +1370,7 @@ fn what_names_a_removed_instance_is_held_until_the_push_that_clears_it() -> Resu
             files.nodes.insert(link.into(), node("ObjectValue", target));
             sides.write(files.clone())?;
             let hashes = sides.hashes()?;
-            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
             if unsent {
                 Op::Value("work".into(), "unsent".into()).apply(&mut files);
                 sides.write(files.clone())?;
@@ -1412,7 +1412,7 @@ fn a_script_holds_nothing_until_the_push_that_sends_what_it_holds() -> Result<()
             (files.nodes).insert("held".into(), node("Folder", "code", 98));
             sides.write(files.clone())?;
             let hashes = sides.hashes()?;
-            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, BTreeMap::new())?;
+            (sides.synced()?).remember(&Sides::scopes(), &[], &hashes, PathMap::new())?;
             (sides.studio, sides.common) = (files.clone(), files.clone());
             sides.baseline = None;
             let _command = context::run_as("bs");

@@ -167,14 +167,9 @@ pub(crate) fn record_published_files(
     let before = capture_snapshot(backups.root(), &roots)?;
     let after = &published.written;
     validate_paths(root, &roots)?;
-    let paths = before.entries.keys().chain(after.entries.keys());
-    let files = paths
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|path| {
-            let sides = [&before, after].map(|side| side.entries.get(path));
-            (sides[0] != sides[1]).then(|| (path.clone(), sides.map(|side| held_entry(side?))))
-        })
+    let files = (before.entries.beside(&after.entries))
+        .filter(|(_, [before, after])| before != after)
+        .map(|(path, sides)| (path.clone(), sides.map(|side| held_entry(side?))))
         .filter(|(_, sides)| sides.iter().any(Option::is_some))
         .collect::<Vec<_>>();
     if files.is_empty() {

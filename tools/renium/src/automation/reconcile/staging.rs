@@ -496,7 +496,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
     by_changed: bool,
 ) -> Result<HashMap<PathBuf, PreparedEditorSettingsChange>> {
     let by_changed = by_changed && {
-        let paths = project_replacement_paths(current, previous);
+        let paths = unlike_paths(current, previous);
         super::push_flow::stores_read_of(true, &paths, current, previous)
             == StoresRead::ChangedOfBoth
     };

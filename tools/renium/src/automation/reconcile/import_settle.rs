@@ -763,10 +763,7 @@ fn publish_checked(
     if let Some(vs) = stage.virtual_scripts() {
         for (rel, state) in vs.staged_entries.lock_recover().iter() {
             if matches!(state, crate::snapshot::export::PublishEntryState::Directory) {
-                staged
-                    .entries
-                    .entry(rel.clone())
-                    .or_insert(SnapshotEntry::Directory);
+                (staged.entries).or_insert(rel.clone(), SnapshotEntry::Directory);
             }
         }
         for rel in vs.skipped_paths.lock_recover().iter() {
@@ -1596,7 +1593,7 @@ mod tests {
     const SAVED: &str = "saved while down";
     const SAVED_BEFORE: &str = "saved before the kill";
 
-    type Tree = BTreeMap<PathBuf, String>;
+    type Tree = PathMap<String>;
 
     fn tree(files: &[(&str, &str)]) -> Tree {
         files

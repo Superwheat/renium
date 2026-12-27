@@ -57,10 +57,11 @@ pub(super) fn with_defaults_told<'a>(
 ) -> Result<(Cow<'a, ProjectSnapshot>, Vec<PathBuf>, Unsaid)> {
     let _span = crate::app::profile::span("values the files took back");
     let stores = (compared.entries.iter())
+        .filter(|(path, _)| is_store_path(path))
         .filter_map(|(path, store)| {
             let held = studio.entries.get(path)?;
             let given = files.entries.get(path)?;
-            (is_store_path(path) && store != held).then_some((path, [given, store], held))
+            (store != held).then_some((path, [given, store], held))
         })
         .collect::<Vec<_>>();
     if stores.is_empty() {

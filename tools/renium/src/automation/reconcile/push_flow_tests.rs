@@ -636,11 +636,11 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     synced()?.remember(
         &[service],
         &[],
-        &BTreeMap::from([(file.clone(), file_publish_state(b"new"))]),
-        BTreeMap::new(),
+        &PathMap::from([(file.clone(), file_publish_state(b"new"))]),
+        PathMap::new(),
     )?;
     let snapshot = |bytes: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([(store.clone(), SnapshotEntry::file(bytes.to_vec()))]),
+        entries: PathMap::from([(store.clone(), SnapshotEntry::file(bytes.to_vec()))]),
     };
     remember_pushed(
         context,
@@ -705,7 +705,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         let hashes = synced()?.hashes;
         let held = crate::system::files::sha256_hex(b"held");
         assert_eq!(hashes.get(&unsent[0]), Some(&held), "{is:?}");
-        assert!(!hashes.contains_key(&file_of(was)), "{is:?}");
+        assert!(!hashes.contains_key(file_of(was)), "{is:?}");
     }
     Ok(())
 }
@@ -760,7 +760,7 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         assert!(!holds(&written)?);
         fs::write(root.join(&store), pushed)?;
         let synced = synced_files(context, bridge)?;
-        let mut settled = BTreeMap::new();
+        let mut settled = PathMap::new();
         let replaced = [(root.join(&store), Some(before))].into();
         let sent = crate::snapshot::export::collect_publish_hashes(
             root,
@@ -847,7 +847,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         let know = |held: &[u8]| {
             let synced = synced_files(context, bridge)?;
             let digest = synced.keep(&store, held)?;
-            let settled = BTreeMap::from([(store.clone(), Some(digest))]);
+            let settled = PathMap::from([(store.clone(), Some(digest))]);
             synced.advance(&[], &[], std::iter::empty(), settled)
         };
         if is_synced {
@@ -1588,7 +1588,7 @@ fn writing_pair() -> PairConfiguration {
 
 /// What a push sent to Studio: what its stage held at each path it planned,
 /// and the identities its plan targets, recreates and deletes.
-type Sent = (BTreeMap<PathBuf, Option<SnapshotEntry>>, String);
+type Sent = (PathMap<Option<SnapshotEntry>>, String);
 
 /// The seed whose edits also add 2,000 instances to a store.
 const HEAVY_SEED: u64 = 24;
@@ -4060,7 +4060,7 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
 
     let path = PathBuf::from("src/Workspace/Workspace.renium");
     let desired_snap = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(desired_bytes.clone()))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(desired_bytes.clone()))]),
     };
     let prepared_settings = HashMap::from([(
         path.clone(),
@@ -5165,7 +5165,11 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         assert_eq!(kept.proof, json!({"held": true}), "{sent}: {answer:?}");
         let left = Some(SnapshotEntry::file(first.clone()));
         let expected = HeldEntries::from_iter((now != first).then_some((store.clone(), left)));
-        assert!(kept.files == expected, "{sent}: {:?}", kept.files.keys());
+        assert!(
+            kept.files == expected,
+            "{sent}: {:?}",
+            kept.files.keys().collect::<Vec<_>>()
+        );
         assert_eq!(held.left.files.contains_key(&store), own == "studio");
         assert!(held.sourcemap.is_none(), "{sent}");
     }
@@ -6159,7 +6163,7 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
 
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
-    let hold = |names: [&str; 4]| -> Result<(Vec<u8>, BTreeMap<PathBuf, String>)> {
+    let hold = |names: [&str; 4]| -> Result<(Vec<u8>, PathMap<String>)> {
         let service = "ReplicatedStorage";
         let mut rows = vec![settings_instance("root", service, service, None)];
         for (id, name) in ["a", "b", "c", "d"].into_iter().zip(names) {
@@ -6916,7 +6920,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     };
     let digest = synced.keep(&paths[0], store(&was))?;
     let synced = SyncedFiles {
-        hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
+        hashes: Arc::new(PathMap::from([(paths[0].clone(), digest)])),
         ..synced
     };
     let align = |[was, files]: [&ProjectSnapshot; 2],

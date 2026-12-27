@@ -35,6 +35,7 @@ use crate::project::workflows;
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
 use crate::studio::automation::network::Preset;
 use crate::system::LockRecover;
+use crate::system::path_map::PathMap;
 
 fn players_argument(value: &str) -> Result<u32, String> {
     crate::studio::bridge::BridgeServer::client_number(value)
@@ -4473,7 +4474,7 @@ pub(super) struct PushEditorChangesArgs {
     /// What the last sync left in the files, for a push that must not
     /// overwrite what Studio changed since.
     #[arg(skip)]
-    pub(crate) last_sync: Option<std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>>,
+    pub(crate) last_sync: Option<std::sync::Arc<PathMap<String>>>,
     #[arg(skip)]
     pub(crate) pair_state: Option<crate::automation::reconcile::LastSync>,
     #[arg(skip)]
