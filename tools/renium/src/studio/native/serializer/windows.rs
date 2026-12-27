@@ -60,6 +60,8 @@ mod observation;
 mod pace;
 #[path = "windows_package_notice.rs"]
 mod package_notice;
+#[path = "windows_panels.rs"]
+mod panels;
 #[path = "windows_properties.rs"]
 mod properties;
 #[path = "windows_publish_as.rs"]
@@ -84,6 +86,7 @@ pub(crate) use layout::{keep_layout, note_settings_change};
 pub(crate) use observation::{AttributeGuard, begin_attribute_guard, begin_attribute_relay};
 pub(crate) use pace::skip_waits;
 pub(crate) use package_notice::suppress_package_notices;
+pub(crate) use panels::find_panels;
 pub(crate) use publish_as::{PreparedPublishAs, prepare_publish_as};
 pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(super) use texture_memory::set_permission;
@@ -1318,6 +1321,7 @@ pub(crate) fn search_ahead(pid: u32) -> Result<()> {
     let path = &studio_module(&modules)?.path;
     package_layout(path)?;
     undo_selection::layout(path)?;
+    let _ = panels::layout(path);
     observation::prepared(path)?;
     serializer_trace(path)?;
     LOADERS.get(path, loader::loader)?;

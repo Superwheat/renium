@@ -685,14 +685,7 @@ pub(crate) fn watch_and_protect_children(
 ) -> ChildLaunchGuard {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
-        let _early = early_players.then(|| {
-            let name = format!("Local\\renium-early-players-{parent_pid}\0");
-            let name: Vec<u16> = name.encode_utf16().collect();
-            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
-            crate::system::files::OnDrop::new(move || unsafe {
-                CloseHandle(event);
-            })
-        });
+        let _early = early_players.then(|| named_event("early-players", parent_pid));
         let guard = LaunchModule::load(None).map(std::sync::Arc::new).ok();
         let mut known = baseline;
         known.insert(parent_pid);
@@ -713,6 +706,34 @@ pub(crate) fn watch_and_protect_children(
         stop: Some(stop_tx),
         worker: Some(worker),
     }
+}
+
+/// Tells Studio `pid` something for as long as the result lives.
+fn named_event(what: &str, pid: u32) -> impl Sized + use<> {
+    let name = format!("Local\\renium-{what}-{pid}\0");
+    let name: Vec<u16> = name.encode_utf16().collect();
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) } as usize;
+    crate::system::files::OnDrop::new(move || unsafe {
+        CloseHandle(event as HANDLE);
+    })
+}
+
+/// Has a Studio that began before they were known read where its panels load.
+pub(crate) fn find_panels(pid: u32) -> Result<()> {
+    call_on_ui_thread(pid, c"ReniumFindPanels", 0, ANSWER)
+}
+
+/// While the result lives, the tests of Studio `pid` start without the panels
+/// that only a person looks at. Studio loads them once one uses the window.
+pub(crate) fn without_panels(pid: u32) -> impl Sized + use<> {
+    named_event("panels-held", pid)
+}
+
+/// Does so while a test starts, for Renium on Linux.
+pub(crate) fn hold_panels(pid: u32, starts: bool) -> Result<()> {
+    static HELD: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
+    *HELD.lock_recover() = starts.then(|| Box::new(without_panels(pid)) as _);
+    Ok(())
 }
 
 /// Does so while a test starts, for Renium on Linux.
@@ -837,6 +858,11 @@ mod tests {
     }
 
     #[test]
+    fn panels_for_people_wait_until_one_comes() {
+        native_test_passes("renium-panels-test.exe");
+    }
+
+    #[test]
     fn a_large_shader_cache_leaves_the_working_set_and_still_reads_right() {
         native_test_passes("renium-shader-cache-test.exe");
     }
@@ -889,6 +915,7 @@ mod tests {
             c"ReniumKeepLayout",
             c"ReniumKeepBehind",
             c"ReniumRecordingChanged",
+            c"ReniumFindPanels",
             c"ReniumLayoutNeed",
             c"ReniumShaderCache",
         ] {
