@@ -1410,7 +1410,7 @@ mod platform {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     restored = true;
                 }
-                match native_viewport_candidate(hwnd, pid) {
+                match viewport_candidate((hwnd, &title), pid) {
                     Ok(Some(view)) => {
                         return Ok(Some((window_label(pid, &title, restored), view)));
                     }
@@ -1480,6 +1480,34 @@ mod platform {
     }
 
     const ENGINE_WIDGET: &str = "RBX::Studio::QEngineWidget";
+
+    /// The 3D view in this window of Studio. The helper inside Studio tells it in
+    /// one request. Only where that cannot be asked, Windows UI Automation asks
+    /// window after window, and Studio answers each between two of its frames.
+    fn viewport_candidate(
+        (top, title): (isize, &str),
+        pid: u32,
+    ) -> Result<Option<CaptureCandidate>> {
+        let view = match crate::studio::native::serializer::view_in(pid, title) {
+            Ok(view) => view,
+            Err(error) => {
+                crate::app::output::log_global(
+                    5,
+                    format_args!("[renium] the helper does not tell the view: {error:#}"),
+                );
+                return native_viewport_candidate(top, pid);
+            }
+        };
+        let _dpi = ThreadDpiAwareness::per_monitor_v2();
+        Ok(view.and_then(|view| {
+            let (width, height) = visible_client_size(view as HWND)?;
+            Some(CaptureCandidate {
+                hwnd: view as isize,
+                width,
+                height,
+            })
+        }))
+    }
 
     // Qt gives every native child the same Win32 class. Its accessibility provider
     // exposes the actual C++ widget class, including the engine's rendering widget.
@@ -2011,7 +2039,7 @@ mod platform {
     /// running game.
     fn device_emulator_close_button(
         automation: &IUIAutomation,
-        top: isize,
+        (top, title): (isize, &str),
         pid: u32,
     ) -> Result<Option<IUIAutomationElement>> {
         let identified = |id: &str| {
@@ -2023,7 +2051,7 @@ mod platform {
         let device_list_condition = identified("DeviceList")?;
         let mut size = None;
         let mut around = Vec::new();
-        let mut window = native_viewport_candidate(top, pid)
+        let mut window = viewport_candidate((top, title), pid)
             .ok()
             .flatten()
             .map_or(top, |view| view.hwnd);
@@ -2113,13 +2141,13 @@ mod platform {
     }
 
     pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-        let (top, _, _) = main_studio_window(pid)?;
+        let (top, _, title) = main_studio_window(pid)?;
         let _com = ComGuard::initialize()?;
         // SAFETY: COM is initialized for this thread and CUIAutomation is an in-process COM class.
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("Could not start Windows UI Automation")?;
-        let Some(button) = device_emulator_close_button(&automation, top, pid)? else {
+        let Some(button) = device_emulator_close_button(&automation, (top, &title), pid)? else {
             return Ok(false);
         };
         // SAFETY: the queried element advertises the Invoke pattern for its close action.
