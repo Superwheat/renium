@@ -5656,11 +5656,7 @@ mod publication_tests {
 
     impl Fixture {
         fn new() -> Self {
-            let container = create_unique_directory(
-                &crate::tests::support::source_dir().join("target"),
-                "export-publication-test-",
-            )
-            .unwrap();
+            let container = crate::tests::support::temp_dir("export-publication");
             let root = container.join("project");
             fs::create_dir_all(root.join("src/ReplicatedStorage")).unwrap();
             fs::write(

@@ -597,10 +597,7 @@ mod tests {
     use serde_json::json;
 
     fn fixture() -> Result<PathBuf> {
-        let root = create_unique_directory(
-            &absolutize_for_daemon(Path::new("target/storage-tests")),
-            "project-",
-        )?;
+        let root = crate::tests::support::temp_dir("storage");
         fs::write(
             root.join("renium.project.jsonc"),
             br#"{"schemaVersion":1,"sourceRoot":"code/scripts"}"#,
