@@ -904,7 +904,7 @@ fn studio_holds_the_last_sync_written_its_own_way() {
         let SnapshotEntry::File(bytes) = entry else {
             unreachable!()
         };
-        (path.clone(), files.keep(path, bytes, None).unwrap())
+        (path.clone(), files.keep(path, bytes).unwrap())
     });
     files.hashes = Arc::new(kept.collect());
     let project = side("one, edited", (30, "Kept"));

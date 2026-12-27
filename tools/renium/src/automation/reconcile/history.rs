@@ -2459,7 +2459,7 @@ mod tests {
                 path: root.join("last-sync.json"),
                 ..Default::default()
             };
-            let digest = last.keep(&store, &held(value, "synced")?, None)?;
+            let digest = last.keep(&store, &held(value, "synced")?)?;
             last.hashes = Arc::new([(store.clone(), digest)].into());
             Ok::<_, anyhow::Error>(last)
         };
