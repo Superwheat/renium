@@ -463,7 +463,9 @@ fn held_comparison_files(
 ) -> Result<std::result::Result<(ExportProjectStage, ProjectSnapshot), &'static str>> {
     let root = Path::new(&context.root);
     let enforcement = packing_link_enforcement(root, Path::new(&context.source))?;
-    let stage = project_comparison_stage(context, &sync_services())?;
+    // Nobody reads the project composed in it: the files are read themselves.
+    let source = bound_context::source_dir(context)?;
+    let stage = ExportProjectStage::create_for_comparison(root, &source, &sync_services())?;
     let sorted = |paths: &[PathBuf]| {
         let mut paths = paths
             .iter()
@@ -862,7 +864,7 @@ pub(super) fn pull_what_studio_moved(
         if !pull_is_whole(&args)? {
             return Ok(None);
         }
-        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None)? else {
+        let Some(scoped) = plan_scoped_pull(context, bridge, &mut held, None, None)? else {
             return Ok(None);
         };
         if scoped.holds_package_link()? {
@@ -935,12 +937,11 @@ fn nothing_held(
         .runtime_id
         .as_deref()
         .context("Studio context has no edit-mode runtime")?;
-    let stage = project_comparison_stage(context, &sync_services())?;
     Ok(VerifiedFullPush {
         connections: bridge.runtime_connection_signature(runtime),
         input,
         project: ProjectSnapshot::default(),
-        paths: stage.publish_paths().to_vec(),
+        paths: project_compared_paths(context)?,
         proof: Value::Null,
         expires: Instant::now() + BASELINE_IDLE,
         sourcemap: None,
@@ -1664,13 +1665,10 @@ impl Coordinator {
             let phase = Instant::now();
             let read = match files {
                 Some(_) => None,
-                None => {
-                    let stage = project_comparison_stage(context, &sync_services())?;
-                    Some(capture_snapshot(
-                        Path::new(&context.root),
-                        stage.publish_paths(),
-                    )?)
-                }
+                None => Some(capture_snapshot(
+                    Path::new(&context.root),
+                    &project_compared_paths(context)?,
+                )?),
             };
             let editor = files.or(read.as_ref()).context("no read of the files")?;
             log_reconcile_timing("clean restart comparison", phase);
@@ -2364,7 +2362,8 @@ impl Coordinator {
             left = baseline.replace_pushed(root, key, &scopes, &current)?;
         }
         if is_push && let Some(baseline) = record.baseline.as_mut() {
-            // A push of named files can have sent all that changed.
+            // A push of named files can have sent all that changed. Live Sync
+            // sends what is back since, also as it was.
             left.extend(baseline.catch_up(root, key, super::merge::is_source_path)?);
         }
         // The advanced paths now agree on both sides, so their recorded
@@ -2474,7 +2473,7 @@ impl Coordinator {
         if !pull_is_whole(args)? {
             (held.proof, held.sourcemap, held.pulled) = (Value::Null, None, None);
         }
-        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes))?
+        plan_scoped_pull(context, bridge, &mut Some(held), Some(changes), None)?
             .context("A live pull has no plan")?
             .run(context, bridge, info, args, &mut |_: &[PathBuf]| Ok(()))?
             .context("A live pull published nothing")
@@ -2600,8 +2599,7 @@ impl Coordinator {
         }
         let settled = record.settle_review(PairRecord::clear_review);
         let root = Path::new(&context.root);
-        let stage = project_comparison_stage(context, &sync_services())?;
-        let scopes = stage.publish_paths().to_vec();
+        let scopes = project_compared_paths(context)?;
         let current = capture_snapshot(root, &scopes)?;
         let mut baseline = record.baseline.take().unwrap_or_default();
         let left = if baseline.matches(&current) {
@@ -2609,7 +2607,6 @@ impl Coordinator {
         } else {
             baseline.replace_pushed(root, key, &scopes, &current)?
         };
-        drop(stage);
         record.baseline = Some(baseline);
         record.studio_checkpoint = current_studio_checkpoint(context, bridge);
         write_record(context, key, &record)?;
@@ -2755,9 +2752,7 @@ impl Coordinator {
             // A replacement sends the service's unchanged scripts too and
             // rewrites every reference into it from any service, so it plans
             // against the whole project, not the pending scopes alone.
-            let stage = project_comparison_stage(context, &sync_services())?;
-            let full = stage.publish_paths().to_vec();
-            drop(stage);
+            let full = project_compared_paths(context)?;
             inputs = incremental_push_inputs(root, baseline, key, &full, false)?;
             promoted_services = promote_heavy_deltas_to_replacement(
                 context,
@@ -3059,7 +3054,7 @@ impl Coordinator {
             let Some(SnapshotEntry::File(bytes)) = baseline.entries.get(&relative) else {
                 continue;
             };
-            let content = String::from_utf8(bytes.clone())
+            let content = String::from_utf8(bytes.to_vec())
                 .with_context(|| format!("Baseline file {} is not UTF-8", relative.display()))?;
             files.insert(absolute.to_string_lossy().into_owned(), content);
         }
@@ -3870,7 +3865,7 @@ mod decision_tests {
             })
             .unwrap();
             ProjectSnapshot {
-                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::File(bytes))]),
+                entries: BTreeMap::from([(PathBuf::from(STORE), SnapshotEntry::file(bytes))]),
             }
         })
     }
@@ -4015,7 +4010,7 @@ mod pushed_alone_tests {
         let mut studio = baseline.clone();
         studio.entries.insert(
             rs_store_rel.clone(),
-            SnapshotEntry::File(studio_rs_store.clone()),
+            SnapshotEntry::file(studio_rs_store.clone()),
         );
 
         let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -4029,16 +4024,13 @@ mod pushed_alone_tests {
             conflicts.is_empty(),
             "disjoint file and Studio edits must not conflict"
         );
-        assert!(
-            merged.entries.get(&ws_script_rel)
-                == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
-        );
+        assert!(merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n")));
         assert!(
             merged.entries.get(&rs_linked_rel)
-                == Some(&SnapshotEntry::File(b"return 'linked-v2'\n".to_vec()))
+                == Some(&SnapshotEntry::file(b"return 'linked-v2'\n"))
         );
         assert!(merged.entries.get(&ws_store_rel) == editor.entries.get(&ws_store_rel));
-        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::File(studio_rs_store)));
+        assert!(merged.entries.get(&rs_store_rel) == Some(&SnapshotEntry::file(studio_rs_store)));
         Ok(())
     }
 
@@ -4214,16 +4206,15 @@ mod pushed_alone_tests {
                 b"return 'v1'\n"
             );
             assert!(
-                editor.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                editor.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(
                 studio.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 studio.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
 
             let (merged, conflicts, _) = merge_snapshots_with_changes(
@@ -4235,17 +4226,16 @@ mod pushed_alone_tests {
             )?;
             assert!(conflicts.is_empty(), "{conflicts:?}");
             assert!(
-                merged.entries.get(&ws_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'v2'\n".to_vec()))
+                merged.entries.get(&ws_script_rel) == Some(&SnapshotEntry::file(b"return 'v2'\n"))
             );
             assert!(merged.entries.get(&ws_store_rel) == offline_editor.entries.get(&ws_store_rel));
             assert!(
                 merged.entries.get(&rs_script_rel)
-                    == Some(&SnapshotEntry::File(b"return 'rs-studio'\n".to_vec()))
+                    == Some(&SnapshotEntry::file(b"return 'rs-studio'\n"))
             );
             assert!(
                 merged.entries.get(&rs_store_rel)
-                    == Some(&SnapshotEntry::File(studio_rs_store.clone()))
+                    == Some(&SnapshotEntry::file(studio_rs_store.clone()))
             );
         }
 
@@ -4306,7 +4296,7 @@ mod pushed_alone_tests {
             Ok(bytes)
         };
         let snap = |bytes: Vec<u8>| ProjectSnapshot {
-            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::File(bytes))]),
+            entries: BTreeMap::from([(store_path.clone(), SnapshotEntry::file(bytes))]),
         };
 
         let base_bytes = make_store(0.25, false)?;
@@ -4328,7 +4318,7 @@ mod pushed_alone_tests {
             "one-sided v12 store merge must not hold a full aligned_studio document"
         );
         assert!(
-            merged.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes.clone()))
+            merged.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes.clone()))
         );
 
         let (merged_studio, conflicts_studio, changes_studio) = merge_snapshots_with_changes(
@@ -4342,7 +4332,7 @@ mod pushed_alone_tests {
         assert!(changes_studio.editor.contains(&store_path));
         assert!(changes_studio.studio.is_empty());
         assert!(changes_studio.aligned_studio.is_empty());
-        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::File(edited_bytes)));
+        assert!(merged_studio.entries.get(&store_path) == Some(&SnapshotEntry::file(edited_bytes)));
 
         let pkg_base = make_store(0.25, true)?;
         let pkg_removed = make_store(0.25, false)?;

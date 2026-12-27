@@ -126,7 +126,8 @@ pub(crate) fn running_processes() -> Vec<(u32, bool)> {
         .map(|pid| {
             let program = crate::studio::native::serializer::process_executable_path(pid);
             let studio = program.is_ok_and(|program| {
-                program.ends_with("RobloxStudio") || program.ends_with("RobloxStudio.bin")
+                crate::studio::is_studio(&program)
+                    && !headless::is_foreign(&program.to_string_lossy(), pid)
             });
             (pid, studio && runs_a_program_of_its_own(pid))
         })
@@ -458,6 +459,10 @@ pub(crate) fn studio_open_failure(pid: u32, started_unix: Option<u64>) -> Option
 /// failure interrupts the sign-in check), and only the user can sign in again.
 pub(crate) fn studio_signed_out(pid: u32, started_unix: Option<u64>) -> bool {
     studio_log_startup(pid, started_unix).is_some_and(|text| signed_out_in_log(&text))
+}
+
+pub(crate) fn studio_process_signed_out(pid: u32) -> bool {
+    studio_signed_out(pid, studio_process_started_unix(pid))
 }
 
 /// Whether a Studio that has just started has yet to log in.

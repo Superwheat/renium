@@ -9,6 +9,7 @@ pub(super) mod frames;
 pub(super) mod history;
 pub(super) mod image;
 pub(super) mod loader;
+pub(super) mod panels;
 pub(super) mod reflection;
 pub(super) mod requests;
 #[cfg(test)]

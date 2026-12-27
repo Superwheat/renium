@@ -11,6 +11,12 @@ pub(crate) fn push_applied_nothing(summary: &Map<String, Value>) -> bool {
         .any(|key| summary.get(*key) == Some(&Value::Bool(true)))
 }
 
+/// Whether a push found nothing to send: Studio held all of it.
+pub(crate) fn queued_nothing(summary: &Map<String, Value>) -> bool {
+    (["instanceQueued", "sourceQueued", "propertyQueued"].iter())
+        .all(|key| summary.get(*key).and_then(Value::as_f64) == Some(0.0))
+}
+
 /// Hands the previous push's native attribute observer over to the fresh
 /// lease: the old one stops only once the proof check inside the lease has
 /// passed, and the new relay starts from the path the state names.
@@ -256,20 +262,28 @@ fn reuse_verified_full_push(
     Ok(VerifiedFullPushReuse::Continue(candidate.map(Box::new)))
 }
 
-/// The copy of the project a push goes by. Where the project needs a staged
-/// one, what it holds is the push's one read of the project: what others
-/// write in the meantime goes out with the next push.
+/// The stage of a push. In a project that maps files the push goes by one
+/// read of the project, which it gives: what others write in the meantime goes
+/// out with the next push. Where `held` says what Studio has, that is all it
+/// needs so far; a capture of Studio goes over a copy of the files, which are
+/// then what was read.
 fn stage_for_push(
     (context, bridge): (&BoundContext, &BridgeServer),
     root: &Path,
     src_dir: &Path,
     services: &[String],
+    held: bool,
 ) -> Result<(ExportProjectStage, Option<ProjectSnapshot>)> {
     if !requires_temporary_stage(root)? {
         let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
         return Ok((stage, None));
     }
     let read = || -> Result<_> {
+        if held {
+            let stage = ExportProjectStage::create_for_comparison(root, src_dir, services)?;
+            let project = capture_snapshot(root, stage.publish_paths())?;
+            return Ok((stage, project));
+        }
         let stage = ExportProjectStage::create(root, src_dir, services)?;
         let project = capture_snapshot(&stage.project_root, stage.publish_paths())?;
         Ok((stage, project))
@@ -280,6 +294,7 @@ fn stage_for_push(
         let synced = synced_files(context, bridge)?;
         let before = synced.hashes.keys().filter(|path| scopes.contains(path));
         if misses_a_file(root, before, &project) {
+            list_again();
             (stage, project) = read()?;
         }
     }
@@ -592,8 +607,8 @@ pub(super) fn capture_scoped_push_baseline(
     (stage, requires_stage): (&ExportProjectStage, bool),
     (mut baseline, sent): (ProjectSnapshot, Option<&Sent>),
 ) -> Result<(ProjectSnapshot, HeldEntries, Vec<String>)> {
-    let runtime = (context.runtime_id.as_deref()).filter(|_| !requires_stage);
-    let mut taken = match runtime {
+    let moved = &moved.clone().mapped_whole(root)?;
+    let mut taken = match context.runtime_id.as_deref() {
         Some(runtime) => super::instance_pull::touched_stores(
             (bridge, runtime),
             (&baseline, sent.unwrap_or(&Sent::default())),
@@ -616,7 +631,7 @@ pub(super) fn capture_scoped_push_baseline(
         .filter(|service| services.contains(service))
         .collect::<Vec<_>>();
     let mut moved = (taken.stores.into_iter())
-        .map(|store| (store.path, Some(SnapshotEntry::File(store.now))))
+        .map(|store| (store.path, Some(SnapshotEntry::file(store.now))))
         .collect::<HeldEntries>();
     if !whole.is_empty() {
         log_global(
@@ -911,7 +926,9 @@ fn drop_promoted_bulk_patches(
     });
 }
 
-fn bulk_inline_release_tracking(
+/// What ends the tracking lease with the commit of a push of values or scripts
+/// alone.
+fn inline_release_tracking(
     plan: &ReconcilePushPlan,
     services: &[String],
     guard: &StudioChangeGuard,
@@ -919,31 +936,24 @@ fn bulk_inline_release_tracking(
     requires_stage: bool,
     has_link_enforcement: bool,
 ) -> Option<Value> {
-    if !plan.changed_paths.is_empty()
+    let (scripts, values) = (&plan.changed_paths, &plan.bulk_property_patches);
+    if scripts.is_empty() == values.is_empty()
+        || !(scripts.iter()).all(|path| is_source_path(path))
+        || !(values.iter()).all(|patch| patch.package_targets.is_empty())
         || !plan.target_settings_ids.is_empty()
         || !plan.initial_native_services.is_empty()
         || !plan.extra_property_changes.is_empty()
-        || plan.bulk_property_patches.is_empty()
-        || plan
-            .bulk_property_patches
-            .iter()
-            .any(|patch| !patch.package_targets.is_empty())
         || requires_stage
         || has_link_enforcement
         || tracking_release.guard_id.is_none()
     {
         return None;
     }
-    Some(json!({
+    Some(tracking_release.request(json!({
         "services": services,
         "ackSeq": guard.change_seq,
         "runtimeId": guard.runtime_id,
-        "start": false,
-        "includeGenerations": true,
-        "releaseTrackingGuardId": tracking_release.guard_id,
-        "continuesPushProof": tracking_release.continues,
-        "retainSeconds": BASELINE_IDLE.as_secs(),
-    }))
+    })))
 }
 
 pub(super) struct ZeroCaptureContext<'a> {
@@ -1339,9 +1349,9 @@ fn reconstruct_zero_capture_before(
             Some(cols) if !cols.is_empty() => {
                 patch_v12_bulk_old_value_columns(desired_bytes, cols, node_to_row)?
             }
-            _ => desired_bytes.clone(),
+            _ => desired_bytes.to_vec(),
         };
-        before_entries.insert(store_rel.clone(), SnapshotEntry::File(before_bytes));
+        before_entries.insert(store_rel.clone(), SnapshotEntry::file(before_bytes));
         mutation_paths.insert(store_rel.clone());
     }
     if let Some((store_rel, terrain_row)) = terrain_restore {
@@ -1360,7 +1370,7 @@ fn reconstruct_zero_capture_before(
                 .and_then(|grids| grids.get("PhysicsGrid"))
                 .cloned();
             let patched = patch_v12_terrain_voxels(base_bytes, *terrain_row, smooth, physics)?;
-            before_entries.insert(store_rel.clone(), SnapshotEntry::File(patched));
+            before_entries.insert(store_rel.clone(), SnapshotEntry::file(patched));
             mutation_paths.insert(store_rel.clone());
         }
     }
@@ -1490,7 +1500,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     let phase = Instant::now();
     let mut args = zctx.push_args.clone();
     args.inline_release_tracking = if extracted.extra_mutation_paths.is_empty() {
-        bulk_inline_release_tracking(
+        inline_release_tracking(
             &extracted.plan,
             zctx.services,
             zctx.guard,
@@ -2266,10 +2276,12 @@ fn push_edits_over_studio(
     let (guard, files) = (push.guard, push.project);
     let (mut summary, held) = edits.push(context, bridge, push, tracking_release)?;
     let proof = summary.remove("verifiedPushProof");
-    if let Some((mut left, mut project)) = held {
+    if let Some((mut left, mut project, has_more)) = held {
         project.exchange(&mut left.files);
         let pulled = pulled.map(|pulled| pulled.follow(files, &project));
         project.exchange(&mut left.files);
+        // The next push finds what this one did not send in all that differs.
+        let left = if has_more { LeftAlone::default() } else { left };
         hold_studio(
             (bridge, guard),
             tracking_release,
@@ -2499,6 +2511,36 @@ fn still_left<'a>(
     })
 }
 
+/// The held files as all that Studio holds, or as what holds where it did not
+/// move. The proof was checked inside the request that armed tracking, so a
+/// match means every later Studio edit is caught by the transaction's
+/// generation checks and the last verified files are a complete baseline.
+fn verified_or_scoped(
+    held: Option<ProjectSnapshot>,
+    state: &Value,
+) -> (Option<ProjectSnapshot>, Option<ProjectSnapshot>) {
+    if held.is_none() {
+        return (None, None);
+    }
+    if state["pushProofMatches"] == true {
+        log_global(
+            5,
+            format_args!("[renium] baseline: full push compared with the held files"),
+        );
+        return (held, None);
+    }
+    log_global(
+        5,
+        format_args!(
+            "[renium] full push cache miss: {}",
+            state["pushProofMismatch"]
+                .as_str()
+                .unwrap_or("Studio proof unavailable")
+        ),
+    );
+    (None, held)
+}
+
 /// Pushes what differs, also where the files are as held if values of them
 /// are `sent_again`. `unheld` says what Studio changed and keeps, as no file
 /// of the project can say it, and `learned` what Studio held before.
@@ -2570,11 +2612,9 @@ fn push_compared_project(
         )?
     };
     log_reconcile_timing("full push guard", phase);
-    if initial_state["nativeRelayContinued"] == true {
-        native_relay = previous_attributes.take();
-    } else {
-        drop(previous_attributes.take());
-    }
+    let previous = previous_attributes.take();
+    native_relay =
+        (previous.filter(|_| initial_state["nativeRelayContinued"] == true)).or(native_relay);
     // The held proof the lease verified as it began, over files a pull wrote:
     // the import settlement may skip services only from such a baseline.
     let prior_proof = candidate_proof.clone();
@@ -2583,31 +2623,9 @@ fn push_compared_project(
     } else {
         (None, held_sourcemap)
     };
-    // The proof was checked inside the request that armed tracking, so a match
-    // means every later Studio edit is caught by the transaction's generation
-    // checks and the last verified files are a complete baseline.
-    let (mut verified_baseline, mut scoped_baseline) = match candidate_parts {
-        Some((_, project)) if initial_state["pushProofMatches"] == true => {
-            log_global(
-                5,
-                format_args!("[renium] baseline: full push compared with the held files"),
-            );
-            (Some(project), None)
-        }
-        Some((_, project)) => {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] full push cache miss: {}",
-                    initial_state["pushProofMismatch"]
-                        .as_str()
-                        .unwrap_or("Studio proof unavailable")
-                ),
-            );
-            (None, Some(project))
-        }
-        None => (None, None),
-    };
+    let candidate = candidate_parts.map(|(_, project)| project);
+    let (mut verified_baseline, mut scoped_baseline) =
+        verified_or_scoped(candidate, &initial_state);
     let phase = Instant::now();
     // Declared before the tracking lease so unwinding releases Lua tracking
     // before native observation. On cancellation the native guard can promote
@@ -2616,7 +2634,9 @@ fn push_compared_project(
         StudioTrackingGuardRelease::new(bridge, &guard.runtime_id, guard.tracking_guard_id.clone());
     let src_dir = push_args.project.src_root.clone();
     let root = push_args.project.project_root.clone();
-    let (mut stage, project) = stage_for_push((context, bridge), &root, &src_dir, services)?;
+    let mut holds_files = verified_baseline.is_none() && scoped_baseline.is_none();
+    let staged = |held| stage_for_push((context, bridge), &root, &src_dir, services, held);
+    let (mut stage, project) = staged(!holds_files)?;
     if !keeps_studio_changes {
         stage.unkept = Mutex::new(UnkeptValues::Changed);
     }
@@ -2632,7 +2652,6 @@ fn push_compared_project(
     if !described.is_empty() && verified_baseline.is_some() {
         scoped_baseline = verified_baseline.take();
     }
-    let capture_project = || project.map_or_else(|| capture_snapshot(&root, &source_paths), Ok);
     let link_enforcement = super::staging::packing_link_enforcement(
         Path::new(&context.root),
         Path::new(&context.source),
@@ -2684,6 +2703,14 @@ fn push_compared_project(
         replace && verified_baseline.is_none() && scoped_baseline.is_some(),
     );
     let takes_held = verified_baseline.is_some();
+    let mut project = project;
+    let scoped = scoped_capture_services.is_some() && scoped_baseline.is_some();
+    if requires_stage && !holds_files && !takes_held && !scoped {
+        let unkept = std::mem::take(&mut stage.unkept);
+        (stage, project) = staged(false)?;
+        (stage.unkept, holds_files) = (unkept, true);
+    }
+    let capture_project = || project.map_or_else(|| capture_snapshot(&root, &source_paths), Ok);
     // Under another order the names of what was read are not those held.
     let left_counts = keeps_studio_changes
         && lost.is_empty()
@@ -2724,11 +2751,13 @@ fn push_compared_project(
             )
         })
     };
-    let (stage, (mut studio, moved)) = captured?;
+    let (mut stage, (mut studio, moved)) = captured?;
+    let captured_anew = moved.is_none();
     let (mut moved, captured_whole) = moved.unzip();
     let before = (!requires_stage).then(|| studio.entries.keys());
     let before = before.into_iter().flatten();
     let project = seen_whole(&root, &source_paths, before, project?)?.without(&push_args.gone);
+    stop_holding();
     let pulled = (pulled.zip(moved.as_mut())).map(|(pulled, moved)| {
         pulled.follow_captured((&mut studio, moved), left.as_mut(), &project)
     });
@@ -2788,7 +2817,14 @@ fn push_compared_project(
     log_reconcile_timing("full push capture", phase);
     let phase = Instant::now();
     let last = synced_files(context, bridge)?;
-    let before = |path: &Path| push_args.merged_from.as_ref()?.get(path)?.clone();
+    let before = |path: &Path| {
+        push_args
+            .merged_from
+            .as_ref()?
+            .get(path)?
+            .clone()
+            .map(FileBytes::from)
+    };
     let held = |path: &Path| last.kept(path).or_else(|| before(path));
     let synced = |path: &Path| held(path).filter(|_| captured(path));
     let beside = studio_order::stores_beside(&root, &last, &compared)?;
@@ -2802,6 +2838,10 @@ fn push_compared_project(
         (captured, &held_names),
         &beside,
     )?;
+    let pulled = pulled.or_else(|| {
+        let whole = whole_project_push && captured_anew;
+        whole.then(|| Pulled::captured(&aligned, &project))
+    });
     let is_moved = |path: &PathBuf| moved.iter().flatten().any(|moved| moved == path);
     left.files.retain(|path, _| !is_moved(path));
     let sides = (&*compared, &aligned);
@@ -2839,7 +2879,7 @@ fn push_compared_project(
         phase,
     );
     log_full_push_differences(&differences);
-    let as_synced = |paths: &mut HashSet<PathBuf>, parts: &BTreeMap<PathBuf, Vec<u8>>| {
+    let as_synced = |paths: &mut HashSet<PathBuf>, parts: &BTreeMap<PathBuf, FileBytes>| {
         // The files get the ids they know back with what Studio held.
         let mut held = Cow::Borrowed(&studio);
         let known = kept_ids.keys().chain(parts.keys());
@@ -2869,7 +2909,17 @@ fn push_compared_project(
         )
     });
     let edits = edits.transpose()?.flatten();
+    let hold = |stage: &mut ExportProjectStage, paths: &HashSet<PathBuf>| {
+        let services = services_for_snapshot_paths(context, paths);
+        stage.hold((&root, &src_dir), &services, &project)
+    };
     if let Some(edits) = edits {
+        if let super::file_edits::FileEdits::Merged(edits) = &edits
+            && requires_stage
+            && !holds_files
+        {
+            hold(&mut stage, edits.sent())?;
+        }
         let push = super::file_edits::EditsPush {
             stage: &stage,
             project: &project,
@@ -2949,7 +2999,12 @@ fn push_compared_project(
     let settle_native_import = replace && !plan.initial_native_services.is_empty();
     let held_pull =
         merge_held_pull_touched(context, held_pull, replace, &plan, prior_differing_services);
-    let virtual_files = if replace {
+    let virtual_files = if requires_stage && !holds_files {
+        let mut sent = mutation_paths.clone();
+        sent.extend(prepared_settings.keys().chain(&plan.changed_paths).cloned());
+        hold(&mut stage, &sent)?;
+        None
+    } else if replace {
         stage_replace_push_paths(
             (&root, &stage, requires_stage),
             &src_dir,
@@ -2971,7 +3026,7 @@ fn push_compared_project(
         prepared_verification.retain(|path, _| !bulk_paths.contains(path));
     }
     let can_settle_in_background = replace && import_settle::can_continue(&stage, requires_stage);
-    push_args.inline_release_tracking = bulk_inline_release_tracking(
+    push_args.inline_release_tracking = inline_release_tracking(
         &plan,
         services,
         &guard,
@@ -3548,6 +3603,7 @@ fn push_named(
                 .map(Path::to_path_buf)
         })
         .collect::<Vec<_>>();
+    let reading = crate::app::profile::span("chosen files read");
     let stamped = stamps(root, &paths)?;
     let sent = crate::snapshot::export::collect_publish_hashes(root, &paths)?;
     let sends_part_of_a_store = args.sends_parts_of_stores()
@@ -3571,6 +3627,7 @@ fn push_named(
     }
     args.pair_state = Some(LastSync::with(synced.path.clone(), bridge));
     args.dropped = dropped_since_last_sync(context, &synced, &args, &paths)?.map(Arc::new);
+    drop(reading);
     let edit = args.sent_edit.clone();
     let edited = args.edited_values.clone();
     let found = Arc::default();
@@ -3579,7 +3636,9 @@ fn push_named(
     let (tell, told) = std::sync::mpsc::channel();
     args.told = Some(tell);
     let push = SentPush::of((&paths, &sent), &partly_sent, told);
+    let taking = crate::app::profile::span("held state taken");
     let mut leased = LeasedBaseline::take(context, bridge, &args)?;
+    drop(taking);
     let is_unchanged = leased.as_ref().is_some_and(|held| held.guard().is_some());
     let sends_parts = edit.is_none() && edited.is_empty() && !partly_sent.is_empty();
     let mut is_known = false;
@@ -3617,7 +3676,9 @@ fn push_named(
         return Err(unplaced.into());
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    args.inline_release_tracking = leased.as_ref().and_then(LeasedBaseline::release_request);
     let send = || push_chosen(context, bridge, args, unchanged);
+    let sending = crate::app::profile::span("push sent");
     let pushed = settled_while(context, &synced, (edit.as_ref(), Some(push)), send);
     if let Err(error) = &pushed
         && error.is::<NamesakesNotPlaced>()
@@ -3626,24 +3687,32 @@ fn push_named(
         leased.follow(context, bridge, (None, &Map::new()), None);
     }
     let (mut summary, mut settled) = pushed?;
+    drop(sending);
+    if let Some(released) = summary.remove("_inlineReleaseResult")
+        && let Some(Ok((guard, release))) = leased.as_mut().map(|leased| &mut leased.lease)
+    {
+        apply_release_tracking_result(guard, release, &released);
+    }
+    let _span = crate::app::profile::span("push recorded");
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
-        let at = root.join(store);
-        let before = edit.as_ref().map(|edit| edit.before(root, &at));
-        let before = before.transpose()?.flatten();
-        let held = before
-            .as_ref()
-            .map_or_else(|| fs::read(&at), |held| Ok(held.clone()))?;
+        let known = settled.as_mut();
+        let before = match known.and_then(|settled| settled.edited.remove(store)) {
+            Some(before) => before,
+            None => common_state::StoreBefore::read(&synced, (root, store), edit.as_ref())?,
+        };
         let own = (&*edited, &*found.lock_recover());
-        let own = common_state::own_values(&synced, store, &held, own)?;
-        match edit.as_ref().filter(|_| before.is_some()) {
+        let own = common_state::own_values(&before, own)?;
+        match edit.as_ref().filter(|_| before.in_file) {
             Some(edit) if own != Default::default() => {
                 history::SyncHistory::note_own(root, &edit.entry, store, own)?;
             }
             // The command changed Studio alone.
             None if !own.values.is_empty() => {
                 let mut replaced = replaced.lock_recover();
-                let held = replaced.remove(&at).flatten().unwrap_or(held);
-                let held = common_state::with_values(&held, &own.values)?;
+                let at = root.join(store);
+                let held = replaced.remove(&at).flatten();
+                let held = held.as_deref().unwrap_or(&before.held.bytes);
+                let held = common_state::with_values(held, &own.values)?;
                 replaced.insert(at, Some(held));
             }
             _ => {}
@@ -3665,15 +3734,8 @@ fn push_named(
     }
     let took_it = took_the_push(&summary);
     let took = Took::told(edit.is_some(), Some(&mut summary));
-    let verified = services_verified_by(&summary).map(str::to_lowercase);
-    let count = |name| summary.get(name).and_then(Value::as_u64);
-    let scripts = sent.keys().filter(|path| is_source_path(path)).count() as u64;
-    let sources = ["sourceVerifyFailed", "sourceQueued", "sourceSent"].map(count);
-    let verified = Some(VerifiedPush {
-        services: verified.collect(),
-        scripts: sources[..2] == [Some(0), Some(scripts)] && count("sourceVerified") == sources[2],
-        imported_scripts: sources[1] != sources[2],
-    });
+    let scripts = sent.keys().filter(|path| is_source_path(path)).count();
+    let verified = Some(VerifiedPush::told(&summary, scripts));
     let mut taken = None;
     if let Some(mut settled) = settled
         && !push_applied_nothing(&summary)
@@ -3984,7 +4046,7 @@ fn dropped_since_last_sync(
             );
         }
         match kept.filter(|_| !super::file_edits::held_at_last_sync(files, &path, current)) {
-            Some(kept) => drop(held.entries.insert(path, SnapshotEntry::File(kept))),
+            Some(kept) => drop(held.entries.insert(path, SnapshotEntry::file(kept))),
             None => drop(described.remove(&path)),
         }
     }
@@ -4065,7 +4127,7 @@ pub(super) fn edited_values_patch(
         else {
             return Ok(None);
         };
-        held
+        &held[..]
     };
     let patches = match diff_v12_bulk_paired(bytes, held, &service, None, edited)? {
         BulkDiffOutcome::Unchanged => Vec::new(),
@@ -4169,9 +4231,20 @@ pub(crate) struct TakenFiles {
 /// What a push read back in Studio.
 struct VerifiedPush {
     services: HashSet<String>,
-    /// Every script, but for those that came in with their instance.
+    /// Every script, also those that Studio held already.
     scripts: bool,
-    imported_scripts: bool,
+}
+
+impl VerifiedPush {
+    /// What the `summary` of a push of so many `scripts` says of it.
+    fn told(summary: &Map<String, Value>, scripts: usize) -> Self {
+        let count = |name| summary.get(name).and_then(Value::as_u64);
+        Self {
+            services: (services_verified_by(summary).map(str::to_lowercase)).collect(),
+            scripts: count("sourceVerifyFailed") == Some(0)
+                && count("sourceVerified") == Some(scripts as u64),
+        }
+    }
 }
 
 impl TakenFiles {
@@ -4323,7 +4396,7 @@ impl<'a> LeasedBaseline<'a> {
     pub(super) fn hold_last_sync(&self, synced: &SyncedFiles, stores: &[PathBuf]) -> bool {
         stores.iter().all(|path| {
             let held = self.store_of_files(path);
-            held.is_some_and(|held| synced.kept(path).is_some_and(|last| last == held))
+            held.is_some_and(|held| synced.kept(path).is_some_and(|last| *last == *held))
         })
     }
 
@@ -4363,9 +4436,16 @@ impl<'a> LeasedBaseline<'a> {
         }
     }
 
+    /// What ends the lease with the commit of a push.
+    fn release_request(&self) -> Option<Value> {
+        let (_, release) = self.lease.as_ref().ok()?;
+        Some(release.request(json!({})))
+    }
+
     /// Ends the lease and holds the baseline as the request left the place:
-    /// Studio gave `proof` of it, and `taken` tells what it is; without that
-    /// the request changed nothing. A push has its `summary`. With no lease
+    /// Studio gave `proof` of it, and `taken` tells what it is; without that,
+    /// and where a push sent nothing as its `summary` says, the request changed
+    /// nothing. With no lease
     /// it stays the baseline of its own proof, which has what the request did
     /// there too, so that this is not taken for a change of Studio's own.
     pub(crate) fn follow(
@@ -4385,8 +4465,12 @@ impl<'a> LeasedBaseline<'a> {
         let held = &mut followed.held;
         let before = held.proof.clone();
         if let Ok((guard, mut release)) = lease {
-            release.proof = proof.or_else(|| taken.is_none().then(|| before.clone()));
-            if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+            let changed_nothing = taken.is_none() || queued_nothing(summary);
+            release.proof = proof.or_else(|| changed_nothing.then(|| before.clone()));
+            // The commit of a push may have ended it already.
+            if release.guard_id.is_some()
+                && let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({}))
+            {
                 return baseline_not_kept(&error);
             }
             let Some(proof) = (release.proof.take())
@@ -4438,7 +4522,7 @@ impl<'a> LeasedBaseline<'a> {
                     return true;
                 };
                 let is_store = crate::snapshot::export::is_store_path(path);
-                if !is_store && (!verified.scripts || !verified.imported_scripts) {
+                if !is_store {
                     return verified.scripts;
                 }
                 let service = crate::editor::paths::service_from_changed_path(
@@ -4761,7 +4845,10 @@ pub(super) fn publish_baseline(
 pub(crate) fn entry_publish_state(entry: &SnapshotEntry) -> PublishEntryState {
     match entry {
         SnapshotEntry::Directory => PublishEntryState::Directory,
-        SnapshotEntry::File(bytes) => crate::snapshot::export::file_publish_state(bytes),
+        SnapshotEntry::File(bytes) => PublishEntryState::File {
+            sha256: bytes.sha256().to_owned(),
+            length: bytes.len() as u64,
+        },
         SnapshotEntry::Symlink { target, .. } => PublishEntryState::Symlink(target.clone()),
     }
 }
@@ -4881,7 +4968,7 @@ fn native_import_readback_publishes_once_and_protects_newer_files() -> Result<()
     let held = capture_snapshot(&root, &paths)?;
     let (after, _) = publish_native_import_readback(stage, &root, (&paths, &held))?;
     assert_eq!(fs::read(root.join("sourcemap.json"))?, map);
-    assert!(after.entries[&path] == SnapshotEntry::File(accepted.clone()));
+    assert!(after.entries[&path] == SnapshotEntry::file(accepted.clone()));
     let modified = fs::metadata(root.join(&path))?.modified()?;
     assert!(publish_native_import_readback(prepare()?, &root, (&paths, &after))?.0 == after);
     assert_eq!(fs::metadata(root.join(&path))?.modified()?, modified);
@@ -5048,7 +5135,7 @@ pub(super) fn capture_sent_services(
     let sent = super::push_plan::described_paths(root, paths)?
         .into_iter()
         .map(|path| match project.entries.get(&path) {
-            Some(SnapshotEntry::File(bytes)) => (path, Some(bytes.clone())),
+            Some(SnapshotEntry::File(bytes)) => (path, Some(bytes.to_vec())),
             _ => (path, None),
         });
     stage.unkept = UnkeptValues::sent(sent.collect());
@@ -5201,7 +5288,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
         for (path, bytes) in projection {
             let relative = path.strip_prefix(&stage.project_root)?.to_path_buf();
             if !derived_project_path(&relative) {
-                let entry = bytes.map_or(SnapshotEntry::Directory, SnapshotEntry::File);
+                let entry = bytes.map_or(SnapshotEntry::Directory, SnapshotEntry::file);
                 anyhow::ensure!(
                     entries.insert(relative, entry).is_none(),
                     "Native verification projected overlapping paths"
@@ -5216,7 +5303,7 @@ pub(crate) fn capture_studio_services_in_memory_options(
                 crate::snapshot::import::CapturedStore::Bytes(bytes) => {
                     anyhow::ensure!(
                         entries
-                            .insert(relative, SnapshotEntry::File(bytes))
+                            .insert(relative, SnapshotEntry::file(bytes))
                             .is_none(),
                         "Native verification projected overlapping paths"
                     );
@@ -5426,7 +5513,7 @@ mod stores_read_tests {
         assert!(
             matches!(
                 recaptured.entries.get(&script_rel),
-                Some(SnapshotEntry::File(bytes)) if bytes == b"return 2\n"
+                Some(SnapshotEntry::File(bytes)) if **bytes == b"return 2\n"
             ),
             "capture_snapshot must read replaced bytes"
         );
@@ -5578,7 +5665,7 @@ mod stores_read_tests {
         let desired_bytes = encode_settings_bytecode(&doc).unwrap();
         fs::write(root.join(&store_rel), &desired_bytes).unwrap();
         let held_project = ProjectSnapshot {
-            entries: BTreeMap::from([(store_rel.clone(), SnapshotEntry::File(desired_bytes))]),
+            entries: BTreeMap::from([(store_rel.clone(), SnapshotEntry::file(desired_bytes))]),
         };
         let context = BoundContext {
             id: 1,
@@ -5764,7 +5851,7 @@ mod stores_read_tests {
         let snapshot = |document: &SettingsBytecode| ProjectSnapshot {
             entries: BTreeMap::from([(
                 store_rel.clone(),
-                SnapshotEntry::File(encode_settings_bytecode(document).unwrap()),
+                SnapshotEntry::file(encode_settings_bytecode(document).unwrap()),
             )]),
         };
         let (project, studio) = (snapshot(&desired), snapshot(&observed));
@@ -6054,24 +6141,24 @@ mod stores_read_tests {
             entries: BTreeMap::from([
                 (
                     ws_rel.clone(),
-                    SnapshotEntry::File(encode_settings_bytecode(&ws_desired).unwrap()),
+                    SnapshotEntry::file(encode_settings_bytecode(&ws_desired).unwrap()),
                 ),
                 (
                     rs_rel.clone(),
-                    SnapshotEntry::File(encode_settings_bytecode(&rs_desired).unwrap()),
+                    SnapshotEntry::file(encode_settings_bytecode(&rs_desired).unwrap()),
                 ),
-                (extra_rel.clone(), SnapshotEntry::File(b"{}\n".to_vec())),
+                (extra_rel.clone(), SnapshotEntry::file(b"{}\n")),
             ]),
         };
         let studio = ProjectSnapshot {
             entries: BTreeMap::from([
                 (
                     ws_rel.clone(),
-                    SnapshotEntry::File(encode_settings_bytecode(&ws_observed).unwrap()),
+                    SnapshotEntry::file(encode_settings_bytecode(&ws_observed).unwrap()),
                 ),
                 (
                     rs_rel.clone(),
-                    SnapshotEntry::File(encode_settings_bytecode(&rs_observed).unwrap()),
+                    SnapshotEntry::file(encode_settings_bytecode(&rs_observed).unwrap()),
                 ),
             ]),
         };
@@ -6124,11 +6211,48 @@ mod stores_read_tests {
 
 #[cfg(test)]
 mod review_hold_tests {
-    use super::push_applied_nothing;
+    use super::{VerifiedPush, push_applied_nothing};
     use serde_json::{Map, Value, json};
 
     fn summary(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn a_push_read_every_script_back_that_studio_holds_after_it() {
+        for (summary, scripts, all) in [
+            // One came in with its new instance.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 0, "sourceVerified": 1}),
+                1,
+                true,
+            ),
+            // Studio held seven of them.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 1, "sourceUnchanged": 7, "sourceVerified": 8}),
+                8,
+                true,
+            ),
+            (
+                json!({"sourceQueued": 0, "sourceUnchanged": 1, "sourceVerified": 1}),
+                1,
+                true,
+            ),
+            // A filter kept one from Studio.
+            (
+                json!({"sourceQueued": 1, "sourceSent": 1, "sourceVerified": 1}),
+                2,
+                false,
+            ),
+            (json!({"sourceQueued": 1, "sourceSent": 1}), 1, false),
+        ] {
+            let mut summary = summary.as_object().unwrap().clone();
+            summary.insert("sourceVerifyFailed".into(), json!(0));
+            let told = |summary: &Map<_, _>| VerifiedPush::told(summary, scripts).scripts;
+            assert_eq!(told(&summary), all, "{summary:?}");
+            summary.insert("sourceVerifyFailed".into(), json!(1));
+            assert!(!told(&summary));
+        }
     }
 
     #[test]

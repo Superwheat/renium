@@ -101,6 +101,8 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
+- In Play a picture of the world also says when the light was still changing or the camera stood inside a part: such a picture proves nothing about light or place, so take it again.
+- `re` names the faults of the screen that was filmed.
 - `looked` says what a look at a large map has not reached yet. The same call goes on there.
 - No `looksWrong` means none of these faults. Whether it looks good you must see yourself.
 

@@ -28,6 +28,9 @@ struct Created<'p> {
     /// Their ids, and those of Studio's as a reference from another store
     /// gives them.
     ids: HashSet<&'p str>,
+    /// Those that a push creates in a service it does not write whole.
+    of_service: HashMap<&'p str, HashSet<&'p str>>,
+    plan: &'p ReconcilePushPlan,
     stores: Vec<CreatedIn<'p>>,
     /// Read for the first reference that leads into one of their services by
     /// no such id.
@@ -122,6 +125,8 @@ impl<'p> Created<'p> {
         ids.extend(of_studio);
         let mut created = Self {
             ids,
+            of_service,
+            plan,
             stores: Vec::new(),
             places: OnceLock::new(),
         };
@@ -129,43 +134,29 @@ impl<'p> Created<'p> {
             return Ok(created);
         }
         for (path, change) in prepared {
-            created.add(path, Cow::Borrowed(&change.current), (&of_service, plan))?;
+            created.add(path, Cow::Borrowed(&change.current))?;
         }
         let unprepared = |service: &&str| {
             let mut stores = created.stores.iter();
             !stores.any(|store| store.service == *service)
         };
-        if of_service.keys().any(unprepared) {
+        if created.of_service.keys().any(unprepared) {
             for (path, entry) in stores_of(desired) {
                 if let SnapshotEntry::File(bytes) = entry
                     && !prepared.contains_key(path)
                 {
                     let store = Cow::Owned(SettingsBytecode::decode_structure(bytes)?);
-                    created.add(path, store, (&of_service, plan))?;
+                    created.add(path, store)?;
                 }
             }
         }
         Ok(created)
     }
 
-    fn add(
-        &mut self,
-        path: &'p Path,
-        store: Cow<'p, SettingsBytecode>,
-        (of_service, plan): (&HashMap<&str, HashSet<&str>>, &ReconcilePushPlan),
-    ) -> Result<()> {
+    fn add(&mut self, path: &'p Path, store: Cow<'p, SettingsBytecode>) -> Result<()> {
         let service = settings_service_name(path, &store, &store)?;
-        let replaced = plan.replaced_services.contains(&service);
-        let ids = of_service.get(service.as_str());
-        if !replaced && ids.is_none() {
-            return Ok(());
-        }
         let instances = &store.instances;
-        let created = |row: usize| {
-            let instance = &instances[row];
-            replaced && instance.parent_index.is_some()
-                || ids.is_some_and(|ids| ids.contains(instance.settings_id.as_str()))
-        };
+        let created = |row: usize| self.creates(&service, &instances[row]);
         let first = (0..instances.len())
             .filter(|row| created(*row) && !instances[*row].parent_index.is_some_and(created))
             .collect::<Vec<_>>();
@@ -178,6 +169,12 @@ impl<'p> Created<'p> {
             });
         }
         Ok(())
+    }
+
+    fn creates(&self, service: &str, instance: &SettingsBytecodeInstance) -> bool {
+        let ids = self.of_service.get(service);
+        self.plan.replaced_services.contains(service) && instance.parent_index.is_some()
+            || ids.is_some_and(|ids| ids.contains(instance.settings_id.as_str()))
     }
 
     fn sought(&self) -> SoughtStrings<'_> {
@@ -214,22 +211,34 @@ impl<'p> Created<'p> {
         })
     }
 
-    /// Whether `reference` leads to one of them or into one.
-    fn named_by(&self, reference: &Map<String, Value>) -> bool {
+    /// Whether `reference` leads to one of them or into one. `stays` are the
+    /// ids of a service that names its own instances by them, whatever is made
+    /// again under the same ones in another.
+    fn named_by(
+        &self,
+        reference: &Map<String, Value>,
+        stays: Option<&(String, HashSet<&str>)>,
+    ) -> bool {
+        let service = reference
+            .get("pathSegments")
+            .and_then(|path| path.get(0)?.as_str());
+        let stays = stays.filter(|(own, _)| service.is_none_or(|service| service == own));
         let named = ["settingsId", "instanceId", "debugId"].iter().any(|key| {
             let id = reference.get(*key).and_then(Value::as_str);
+            let id = id.filter(|id| stays.is_none_or(|(_, stays)| !stays.contains(id)));
             id.is_some_and(|id| self.ids.contains(id))
         });
         named || {
-            let service = reference
-                .get("pathSegments")
-                .and_then(|path| path.get(0)?.as_str());
             service.is_some_and(|service| self.stores.iter().any(|store| store.service == service))
                 && self.places().lead(reference)
         }
     }
 
-    fn named_in(&self, instance: &SettingsBytecodeInstance) -> bool {
+    fn named_in(
+        &self,
+        instance: &SettingsBytecodeInstance,
+        stays: &(String, HashSet<&str>),
+    ) -> bool {
         let mut named = false;
         for value in instance
             .properties
@@ -237,7 +246,7 @@ impl<'p> Created<'p> {
             .chain(instance.attributes.values())
         {
             for_each_reference(value, &mut |reference| {
-                named = named || self.named_by(reference)
+                named = named || self.named_by(reference, Some(stays))
             });
         }
         named
@@ -245,8 +254,14 @@ impl<'p> Created<'p> {
 
     /// What refers to one of them in the store at `path`, read as `document`.
     fn named_in_document(&self, path: &Path, document: &SettingsBytecode) -> Result<Referring> {
+        let service = settings_service_name(path, document, document)?;
+        let stays = (document.instances.iter())
+            .filter(|own| self.ids.contains(&*own.settings_id) && !self.creates(&service, own))
+            .map(|own| own.settings_id.as_str())
+            .collect();
+        let stays = (service, stays);
         let named = (document.instances.par_iter())
-            .filter(|instance| self.named_in(instance))
+            .filter(|instance| self.named_in(instance, &stays))
             .collect::<Vec<_>>();
         Referring::of(path, document, named.into_iter())
     }
@@ -257,7 +272,7 @@ impl<'p> Created<'p> {
         (path, bytes): (&Path, &[u8]),
         sought: &SoughtStrings,
     ) -> Result<Option<Referring>> {
-        let rows = rows_led_out(bytes, sought, |reference| self.named_by(reference))?;
+        let rows = rows_led_out(bytes, sought, |reference| self.named_by(reference, None))?;
         if rows.is_empty() {
             return Ok(None);
         }
@@ -382,7 +397,7 @@ fn a_push_sends_again_what_refers_to_an_instance_it_creates() -> Result<()> {
     let store = |instances: Vec<SettingsBytecodeInstance>| {
         let version = crate::settings::bytecode::SETTINGS_BINARY_VERSION;
         let store = SettingsBytecode { version, instances };
-        encode_settings_bytecode(&store).map(SnapshotEntry::File)
+        encode_settings_bytecode(&store).map(SnapshotEntry::file)
     };
     // As a pull writes one: Studio's id of that session, and the path.
     let references = [

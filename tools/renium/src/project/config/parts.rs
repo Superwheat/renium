@@ -46,6 +46,21 @@ pub(crate) fn remembered_files(root: &Path) -> PathBuf {
     root.join(".renium").join("reconcile").join("files")
 }
 
+fn some_services(root: &Path) -> PathBuf {
+    root.join(".renium").join("some-services")
+}
+
+/// Notes that the copy of a project at `root` has only some of its services.
+pub(crate) fn note_some_services(root: &Path) -> Result<()> {
+    let note = some_services(root);
+    fs::create_dir_all(note.parent().context("The note has no folder")?)?;
+    fs::write(&note, []).with_context(|| format!("Failed to write {}", note.display()))
+}
+
+pub(super) fn has_some_services(root: &Path) -> bool {
+    some_services(root).is_file()
+}
+
 pub(super) fn remembers_files(root: &Path) -> bool {
     remembered_files(root).is_dir()
 }

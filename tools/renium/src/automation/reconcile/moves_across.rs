@@ -152,7 +152,7 @@ impl Bench {
     /// Where the project holds the scripts at and below each of `tops`, in
     /// the same order wherever those stand.
     fn scripts(&self, service: &str, tops: &[String]) -> Result<Vec<Option<PathBuf>>> {
-        let store = SnapshotEntry::File(fs::read(self.file(service))?);
+        let store = SnapshotEntry::file(fs::read(self.file(service))?);
         let document = scripts_document(Some(&store))?;
         let paths = source_paths_by_settings_index(&document, &self.stores[service])?;
         let children = settings_children_by_parent(&document);
@@ -168,7 +168,7 @@ impl Bench {
     fn give(&self, project: &mut ProjectSnapshot) -> Result<Vec<PathBuf>> {
         let mut changed = Vec::new();
         for (service, path) in &self.stores {
-            let store = SnapshotEntry::File(fs::read(self.file(service))?);
+            let store = SnapshotEntry::file(fs::read(self.file(service))?);
             if project.entries.get(path) != Some(&store) {
                 project.entries.insert(path.clone(), store);
                 changed.push(path.clone());

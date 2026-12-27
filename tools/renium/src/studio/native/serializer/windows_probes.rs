@@ -95,6 +95,7 @@ fn check_locators(
         NativeOperation::Gamepad => return gamepad::probe(memory, pid, title, loaded),
         NativeOperation::LayoutSaving
         | NativeOperation::BackgroundLaunch
+        | NativeOperation::TestPanels
         | NativeOperation::ShaderCache
             if crate::studio::headless::of(memory.pid).is_some() =>
         {
@@ -104,6 +105,7 @@ fn check_locators(
             .into());
         }
         NativeOperation::LayoutSaving => return layout::probe(memory, loaded, studio),
+        NativeOperation::TestPanels => return panels::probe(memory, studio),
         NativeOperation::BackgroundLaunch => return layout::probe_launch(memory, loaded, studio),
         NativeOperation::InstanceLimit => return instance_limit_probe(studio),
         NativeOperation::SignIn => return layout::probe_sign_in(memory, loaded, studio),

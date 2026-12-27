@@ -1453,8 +1453,8 @@ fn derive_parent_path(path: &str) -> Option<String> {
 }
 
 fn name_child_indices(state: &ServiceState, child_indices: &[usize]) -> Vec<(usize, String)> {
-    let mut used_stem_keys = HashSet::new();
-    let mut next_suffix_by_base = HashMap::new();
+    let mut used_stem_keys = ahash::AHashSet::new();
+    let mut next_suffix_by_base = ahash::AHashMap::new();
     let mut named_children = Vec::with_capacity(child_indices.len());
     for child_index in child_indices {
         let child = &state.instances[*child_index];

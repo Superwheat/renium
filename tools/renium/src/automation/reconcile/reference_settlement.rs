@@ -94,7 +94,7 @@ pub(super) fn without_lost_references(
     let store = lost
         .then(|| encode_settings_bytecode(&document))
         .transpose()?;
-    Ok(store.map(SnapshotEntry::File))
+    Ok(store.map(SnapshotEntry::file))
 }
 
 fn classes_by_exact_path(document: &SettingsBytecode, service: &str) -> HashMap<String, String> {
@@ -474,7 +474,7 @@ impl MergeOutcome<'_> {
     ) -> Result<()> {
         self.merged.insert(
             path.to_path_buf(),
-            SnapshotEntry::File(encode_settings_bytecode(document)?),
+            SnapshotEntry::file(encode_settings_bytecode(document)?),
         );
         let unchanged_in_files = match self.sides.editor.entries.get(path) {
             Some(entry) => settings_documents_equivalent(

@@ -273,6 +273,9 @@ pub(crate) fn validate_function_arguments(
     functions::validate_api_base(name, items)
 }
 
+/// The most instances one capture takes.
+pub(crate) const ROOTS_PER_CAPTURE: usize = 256;
+
 /// An instance to capture by itself. Its debug ID tells it from another one
 /// that took its place at the path.
 pub(crate) struct NativeCaptureRoot<'a> {
@@ -364,6 +367,12 @@ pub(crate) fn trigger_studio_action(
     action: &str,
 ) -> Result<StudioActionOutcome> {
     platform_trigger_studio_action(pid, studio_title, action)
+}
+
+/// Lists or uses the buttons, menus and questions of the plugins in the Studio
+/// window titled `studio_title`, as `renium_studio_plugins.h` takes it.
+pub(crate) fn studio_plugins(pid: u32, studio_title: &str, request: &str) -> Result<String> {
+    platform_studio_plugins(pid, studio_title, request)
 }
 
 /// Hidden diagnostic: runs one package action against a Studio process from

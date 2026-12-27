@@ -604,6 +604,8 @@ pub(crate) struct BridgeSocket {
     pending_player_identity: Option<(u64, Instant)>,
     active_request_lease: Option<Arc<BridgeRequestLease>>,
     cancel_request_id: Option<u64>,
+    /// What a Play runtime told on its own and nobody took yet.
+    news: Vec<Value>,
     pub(crate) socket: WebSocket<SharedTcpStream>,
 }
 
@@ -870,6 +872,17 @@ impl NativeConnectionPreparation {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (self.patch_notices)(pid);
+        #[cfg(not(target_os = "macos"))]
+        if crate::studio::headless::of(pid).is_none() {
+            thread::spawn(move || {
+                if let Err(error) = crate::studio::native::serializer::find_panels(pid) {
+                    crate::app::output::log_global(
+                        4,
+                        format_args!("[renium] Studio's panels: {error:#}"),
+                    );
+                }
+            });
+        }
         #[cfg(not(target_os = "linux"))]
         if let Ok(studio) = crate::studio::input::process_executable_path(pid) {
             crate::studio::native::patches::set_studio_flags(&studio);
@@ -1741,6 +1754,11 @@ impl BridgeServer {
             .lock_recover()
             .get(runtime_id)
             .map(|holder| (holder.operation, holder.since.elapsed()))
+    }
+
+    /// Whether a command or Live Sync works with any Studio or project.
+    pub(crate) fn works(&self) -> bool {
+        !self.runtime_gates.lock_recover().is_empty()
     }
 
     /// The command that keeps a runtime busy and for how long, for a reply.
@@ -2932,6 +2950,7 @@ impl BridgeServer {
             bridge_info: BridgeInfoPayload::default(),
             request_session_id: request_session_id.to_string(),
             pending_player_identity: None,
+            news: Vec::new(),
             active_request_lease: None,
             cancel_request_id: None,
             socket,
@@ -4197,6 +4216,10 @@ impl BridgeServer {
     }
 
     fn capture_socket_notification(socket: &mut BridgeSocket, value: &Value) -> bool {
+        if value["event"] == "news" {
+            socket.news.push(value["result"].clone());
+            return true;
+        }
         if value["event"] == "watchdogIncident" {
             let info = &socket.bridge_info;
             let recorded_at = std::time::SystemTime::now()
@@ -4254,7 +4277,21 @@ impl BridgeServer {
         false
     }
 
+    /// Takes what a socket sent on its own; says whether it closed.
     pub(crate) fn drain_socket_notifications(&self, socket: &mut BridgeSocket) -> bool {
+        let closed = self.read_socket_notifications(socket);
+        let info = &socket.bridge_info;
+        if !socket.news.is_empty()
+            && let Some(window) = self.play_owner_runtime(info, socket.studio_pid)
+        {
+            for news in socket.news.drain(..) {
+                crate::studio::automation::play_news::note(&window, info, &news);
+            }
+        }
+        closed
+    }
+
+    fn read_socket_notifications(&self, socket: &mut BridgeSocket) -> bool {
         let mut closed = false;
         if socket.socket.get_mut().set_nonblocking(true).is_ok() {
             socket

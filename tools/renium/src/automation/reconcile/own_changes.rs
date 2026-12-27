@@ -135,7 +135,7 @@ fn told_by(
         let SnapshotEntry::File(text) = entry else {
             return Ok(Some(String::new()));
         };
-        return Ok(Some(sha256_hex(text)));
+        return Ok(Some(text.sha256().to_owned()));
     }
     if files.is_none() && is_told_by_files(&settings_document(merged)?, path, has_file)? {
         return Ok(None);
@@ -262,7 +262,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             version: SETTINGS_BINARY_VERSION,
             instances,
         };
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let icon = json!({ "_type": "Content", "value": "" });
     let hull = |fidelity: u8| {
@@ -323,7 +323,7 @@ fn a_store_has_changes_of_studio_where_its_values_really_differ() {
             version: SETTINGS_BINARY_VERSION,
             instances,
         };
-        SnapshotEntry::File(encode_settings_bytecode(&document).unwrap())
+        SnapshotEntry::file(encode_settings_bytecode(&document).unwrap())
     };
     let sides = [1, 2].map(under);
     for (studio, differs) in [(0, false), (1, true)] {

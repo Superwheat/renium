@@ -180,6 +180,21 @@ function BridgeConnection.create(context)
 	if context.watchdog then
 		context.watchdog.setIncidentSink(sendWatchdogIncident)
 	end
+	local function handNews(client)
+		context.news.hand(function(news)
+			return (TransportModule.sendEnvelope(client, { event = "news", result = news }))
+		end)
+	end
+	if context.news then
+		function context.news.flush()
+			for _, channel in ipairs(channels) do
+				if channel.ready and channel.client then
+					handNews(channel.client)
+					return
+				end
+			end
+		end
+	end
 	local connectChannel
 	local releaseClient
 	local recoverClient
@@ -480,9 +495,15 @@ function BridgeConnection.create(context)
 		channel.ready = true
 		Config.bridgeConnectionStatus = "Connected"
 		updateStatusText()
+		if context.news then
+			context.news.flush()
+		end
 	end
 
 	local function sendRequestResult(channel, client, id, method, okCall, result, serverMs)
+		if context.news and channel.ready then
+			handNews(client)
+		end
 		if okCall then
 			if method == "getBridgeInfo" then
 				result.registrationAck = true

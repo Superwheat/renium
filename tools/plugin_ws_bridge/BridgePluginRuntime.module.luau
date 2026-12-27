@@ -258,6 +258,9 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
+	-- Studio offers to end a plugin that works for 10 s without a break, and on
+	-- a very busy computer the start alone takes as long.
+	local pause = ParallelModule.newWorkBudget(1)
 	local WatchdogModule = requireChildModule("BridgeWatchdog")
 	Config.watchdog = WatchdogModule.new()
 	local stopWatchdogHeartbeat = Config.watchdog.startHeartbeatMonitor(RunService)
@@ -286,6 +289,7 @@ function BridgePluginRuntime.start(context)
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
 	local RbxDomDatabase = RbxDomModule.database
+	pause()
 	local reportLiveSyncMoved
 	sessionLock = SessionLockModule.create(
 		Config.bridgeRuntimeId,
@@ -432,6 +436,7 @@ function BridgePluginRuntime.start(context)
 	Config.collisionGroups = CollisionGroupsModule
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
 	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
+	pause()
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
 		transactionExpectations[transactionId] = params
@@ -510,6 +515,9 @@ function BridgePluginRuntime.start(context)
 		showLanguage = requireChildModule("BridgeLanguages").show,
 		closedIn = function(screen, window)
 			return Config.looks.closed(screen, window)
+		end,
+		copyOfPanel = function(name)
+			return Config.plugins.copy(name)
 		end,
 	})
 	if RunService:IsEdit() then
@@ -1976,15 +1984,7 @@ function BridgePluginRuntime.start(context)
 		end
 
 		Config.studioChanges.configurePropertyCandidates(EXTERNAL_PROPERTY_CANDIDATES_BY_CLASS)
-		local classCount, propertyCount = PropertySchemaModule.countCandidates(EXTERNAL_PROPERTY_SCHEMAS_BY_CLASS)
-
-		return {
-			ok = true,
-			classCount = classCount,
-			propertyCount = propertyCount,
-			configuredClassCount = configuredClassCount,
-			configuredPropertyCount = configuredPropertyCount,
-		}
+		return { ok = true, classCount = configuredClassCount, propertyCount = configuredPropertyCount }
 	end
 
 	local function configureExportOptions(payload: any): { [string]: any }
@@ -3412,8 +3412,10 @@ function BridgePluginRuntime.start(context)
 		local scriptSourcesByIndex = {}
 		local nonArchivableInstances = {}
 		local nonArchivableInstance
+		-- To know it of a service may take a walk through all of it.
 		local descendantsAreArchivable = nativeExport
 			and not snapshotInstances
+			and #descendants > 1024
 			and Config.studioChanges.hasNonArchivable(serviceName) == false
 		if not snapshotInstances and not service.Archivable then
 			nonArchivableInstance = service
@@ -4676,10 +4678,46 @@ function BridgePluginRuntime.start(context)
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.finishBinaryImport, p)
 	end
 
+	-- Commits the push whose last request left nothing for Renium to do first,
+	-- and gives its tracking lease back: each request takes a frame of Studio.
+	function Config.endPush(p: any, result: any, terrain: string?)
+		if
+			p.commit ~= true
+			or type(result) ~= "table"
+			or result.ok ~= true
+			or result.fallbackFullCapture == true
+			-- The files take in what moved along before the commit.
+			or result.followers ~= nil
+			or (tonumber(result.errors) or 0) > 0
+			or (type(result.protectedWrites) == "table" and #result.protectedWrites > 0)
+			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
+		then
+			return
+		end
+		scopedTerrainProof = terrain
+		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
+			transactionId = p.transactionId,
+		})
+		if okCommit and type(commitRes) == "table" then
+			result.commitResult = commitRes
+			if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
+				local releaseParams = table.clone(p.releaseTracking)
+				releaseParams.retainPushProof = commitRes.verifiedPushProof
+				local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
+				if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
+					result.releaseResult = releaseRes
+				end
+			end
+		end
+		scopedTerrainProof = nil
+	end
+
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
 		local transactionScoped = transactionExpectations[tostring(p.transactionId or "")] ~= nil
 		if transactionScoped then
-			return editorSync.applyChanges(p)
+			local result = editorSync.applyChanges(p)
+			Config.endPush(p, result)
+			return result
 		end
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.applyChanges, p, p)
 	end
@@ -4696,37 +4734,8 @@ function BridgePluginRuntime.start(context)
 		if type(result) == "table" then
 			result._preTerrainDigest = nil
 		end
-		if
-			p.commit == true
-			and transactionScoped
-			and type(result) == "table"
-			and result.ok == true
-			and result.fallbackFullCapture ~= true
-			-- The files take in what moved along before the commit.
-			and result.followers == nil
-			and (tonumber(result.errors) or 0) == 0
-			and (type(result.protectedWrites) ~= "table" or #result.protectedWrites == 0)
-		then
-			if type(preTerrain) == "string" then
-				scopedTerrainProof = preTerrain
-			end
-			local okCommit, commitRes = pcall(editorSync.commitTransaction, {
-				transactionId = p.transactionId,
-			})
-			if okCommit and type(commitRes) == "table" then
-				result.commitResult = commitRes
-				if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
-					local releaseParams = table.clone(p.releaseTracking)
-					if commitRes.verifiedPushProof ~= nil then
-						releaseParams.retainPushProof = commitRes.verifiedPushProof
-					end
-					local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
-					if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
-						result.releaseResult = releaseRes
-					end
-				end
-			end
-			scopedTerrainProof = nil
+		if transactionScoped then
+			Config.endPush(p, result, preTerrain)
 		end
 		return result
 	end
@@ -4832,7 +4841,14 @@ function BridgePluginRuntime.start(context)
 				liveSyncLock = liveSyncLock(),
 			}
 		end
+		-- What changes while an instance is copied is in the state after it.
+		local copies = if type(p.copies) == "table" then editorSync.serializedCopies(p.copies) else nil
 		local changeState = Config.studioChanges.getState(p, leaseId)
+		changeState.copies = copies
+		-- A pull that finds all as it left it is done with that.
+		if p.recordSyncCompletion == true and changeState.pushProofMatches == true then
+			Config.recordSyncCompletion()
+		end
 		-- A pull of chosen instances converts them by the schema a capture of
 		-- their service reads.
 		if type(p.propertySchemaClasses) == "table" then
@@ -4957,6 +4973,8 @@ function BridgePluginRuntime.start(context)
 	end
 	if Config.bridgeRole == "play-client" then
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
+		ownPlayer.tellTo(RuntimeApi.news)
+		Config.looks.watchLight()
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -4972,6 +4990,12 @@ function BridgePluginRuntime.start(context)
 			Config.bridgeMethodHandlers[method] = ownPlayer.whileHere(Config.bridgeMethodHandlers[method])
 		end
 	end
+	Config.plugins = requireChildModule("BridgePlugins").create(setmetatable({
+		world = RuntimeApi.resolveWorldInstance,
+		move = Config.moveQuietly,
+	}, { __index = RuntimeApi.gui }))
+	Config.bridgeMethodHandlers.pluginPanels = Config.plugins.panels
+	Config.bridgeMethodHandlers.pluginPanel = Config.plugins.panel
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
@@ -5122,6 +5146,7 @@ function BridgePluginRuntime.start(context)
 		renderQuality = true,
 		captureViewportProbe = true,
 		sendVirtualInput = true,
+		pluginPanel = true,
 		walkCharacter = true,
 		executeLuau = true,
 		startStopPlay = true,
@@ -5179,6 +5204,7 @@ function BridgePluginRuntime.start(context)
 		getGuiBounds = true,
 		getMouseLocation = true,
 		sendVirtualInput = true,
+		pluginPanel = true,
 		walkCharacter = true,
 		deviceSimulator = true,
 		networkSimulation = true,
@@ -5214,6 +5240,7 @@ function BridgePluginRuntime.start(context)
 			end, { circuitBreaker = true })
 		)
 	end
+	pause()
 	ConnectionModule.create({
 		plugin = plugin,
 		config = Config,
@@ -5249,6 +5276,7 @@ function BridgePluginRuntime.start(context)
 			return not not Config.bridgeReplayProtectedMethods[method]
 		end,
 		handleMethod = Config.handleMethod,
+		news = RuntimeApi.news,
 		updateStatusText = Config.updateStatusText,
 		onRuntimeSettingsChanged = Config.applyBridgeRuntimeSettings,
 		onRequestLeaseDisconnected = cancelRequestLeaseResources,
