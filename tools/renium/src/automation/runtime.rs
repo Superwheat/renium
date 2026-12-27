@@ -1260,7 +1260,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
         .write(true)
         .open(file)
         .with_context(|| format!("{} cannot be written; nothing was saved", file.display()))?;
-    let before = file.metadata()?.modified()?;
+    let before = written_at(file)?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
     if let Err(error) =
@@ -1298,15 +1298,42 @@ fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> R
 fn place_written_since(file: &Path, before: std::time::SystemTime) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut place = std::fs::File::open(file)?;
-    let written = place.metadata()?;
-    if written.modified()? == before {
+    if written_at(file)? == before {
         return Ok(false);
     }
-    place.seek(SeekFrom::Start(written.len().saturating_sub(16)))?;
+    let mut place = std::fs::File::open(file)?;
+    let length = place.metadata()?.len();
+    place.seek(SeekFrom::Start(length.saturating_sub(16)))?;
     let mut end = Vec::new();
     place.read_to_end(&mut end)?;
     Ok(end.trim_ascii_end().ends_with(b"</roblox>"))
+}
+
+/// When a file was written, as its folder tells it: Studio cannot replace a
+/// file on Windows while anybody has it open, be it only for its date.
+#[cfg(windows)]
+fn written_at(file: &Path) -> std::io::Result<std::time::SystemTime> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    const FROM_1601_TO_1970: u64 = 116_444_736_000_000_000;
+    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut found = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
+    let search = unsafe { FindFirstFileW(name.as_ptr(), &mut found) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe { FindClose(search) };
+    let time = found.ftLastWriteTime;
+    let time = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let since_1970 = Duration::from_nanos(time.saturating_sub(FROM_1601_TO_1970) * 100);
+    Ok(std::time::UNIX_EPOCH + since_1970)
+}
+
+#[cfg(not(windows))]
+fn written_at(file: &Path) -> std::io::Result<std::time::SystemTime> {
+    file.metadata()?.modified()
 }
 
 /// Takes the window a pid names once its pending import has settled. The
@@ -6697,6 +6724,42 @@ mod tests {
         let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
         assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Studio writes a place beside its file, then moves it over the file.
+    #[test]
+    #[cfg(windows)]
+    fn a_place_file_can_be_replaced_while_its_save_is_waited_for() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+
+        let folder =
+            crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-save-")
+                .unwrap();
+        let [new, file] = ["New.rbxl", "Place.rbxl"].map(|name| folder.join(name));
+        let [from, to] = [&new, &file]
+            .map(|path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() });
+        std::fs::write(&file, "0").unwrap();
+        let saved = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !saved.load(Ordering::Relaxed) {
+                    let _ = written_at(&file);
+                }
+            });
+            let moved = |_: &i32| {
+                std::fs::write(&new, "1").unwrap();
+                unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0 }
+            };
+            let refused = 300 - (0..300).filter(moved).count();
+            saved.store(true, Ordering::Relaxed);
+            refused
+        });
+        let told = written_at(&file).unwrap();
+        assert_eq!(told, file.metadata().unwrap().modified().unwrap());
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(refused, 0);
     }
 
     #[test]

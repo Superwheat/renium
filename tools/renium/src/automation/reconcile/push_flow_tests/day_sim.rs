@@ -2481,7 +2481,11 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
         day.write_older_stores()?;
         match known {
             true => _ = day.pull(&[])?,
-            false => fs::remove_dir_all(day.root.join(".renium"))?,
+            false => {
+                // A pull deletes its stage in there in the background.
+                crate::system::files::wait_for_discards();
+                fs::remove_dir_all(day.root.join(".renium"))?;
+            }
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
         added.name = "Added".into();
@@ -2559,31 +2563,38 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
 }
 
 #[test]
-fn a_pull_brings_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
-    let fixture = day_fixture()?;
-    let mut day = day_of(
-        &fixture,
-        &[
-            ("rest", "Rest", "Folder", "root"),
-            ("tool", "Tool", "ModuleScript", "rest"),
-        ],
-    )?;
-    let [store, folder] = &day.scopes["ReplicatedStorage"];
-    let below = day.root.join(folder).join("Rest");
-    fs::remove_file(day.root.join(store))?;
-    fs::remove_dir_all(&below)?;
-    fs::write(below.with_extension("luau"), "return 1\n")?;
-    day.run("ps")?;
-    let edited = Some("return 2\n".to_string());
-    day.studio
-        .borrow_mut()
-        .nodes
-        .get_mut("rest")
-        .unwrap()
-        .source = edited;
-    let answer = day.run("pl")?;
-    let text = fs::read_to_string(below.join("init.luau"))?;
-    assert_eq!(text, "return 2\n", "{answer}");
+fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
+    for both_edit_then in [None, Some("lon"), Some("ps")] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("rest", "Rest", "Folder", "root"),
+                ("tool", "Tool", "ModuleScript", "rest"),
+            ],
+        )?;
+        let [store, folder] = &day.scopes["ReplicatedStorage"];
+        let below = day.root.join(folder).join("Rest");
+        let file = below.with_extension("luau");
+        fs::remove_file(day.root.join(store))?;
+        fs::remove_dir_all(&below)?;
+        fs::write(&file, "return 1\n")?;
+        day.run("ps")?;
+        let edited = Some("return 2\n".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("rest").unwrap()).source = edited.clone();
+        if both_edit_then.is_some() {
+            fs::write(&file, "return 3\n")?;
+        }
+        let answer = day.run("pl")?;
+        let Some(command) = both_edit_then else {
+            let text = fs::read_to_string(below.join("init.luau"))?;
+            assert_eq!(Some(text), edited, "{answer}");
+            continue;
+        };
+        let told = day.run(command);
+        let source = day.studio.borrow().nodes["rest"].source.clone();
+        assert_eq!(source, edited, "{command}: {answer}, {told:?}");
+    }
     Ok(())
 }
 

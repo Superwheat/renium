@@ -264,9 +264,10 @@ impl Known {
         given.then(|| encode_settings_bytecode(&studio)).transpose()
     }
 
-    /// What the store at `path` holds, where any of these is in it.
+    /// What the store at `path` holds, where any of these is in it. The project
+    /// file's entry of a service has that service's name and is no store.
     fn known_target(&self, path: &Path) -> Option<Vec<String>> {
-        let target = crate::project::storage::store_target(path)?;
+        let target = crate::project::storage::store_target(path).filter(|_| is_store_path(path))?;
         let mut rows = self.rows.iter();
         (!target.is_empty() && rows.any(|row| row.path_segments.starts_with(&target)))
             .then_some(target)
@@ -322,28 +323,33 @@ impl Known {
     }
 
     /// The stores of `held`, a copy of Studio that a push or a pull left with
-    /// the files' values of these, as Studio holds them; `None` where a value
-    /// of it is not known.
+    /// the files' values of these, as Studio holds them, and whether each of
+    /// these is in one: other files may give it. `None` where a value of it is
+    /// not known.
     fn as_studio_holds(
         &self,
         held: &ProjectSnapshot,
         services: &[String],
-    ) -> Result<Option<HeldEntries>> {
+    ) -> Result<Option<(HeldEntries, bool)>> {
         let mut studio = HeldEntries::new();
-        if (self.rows.iter()).any(|row| row.is_of(services) && row.studio.is_none()) {
+        let rows = self.rows.iter().filter(|row| row.is_of(services));
+        if rows.clone().any(|row| row.studio.is_none()) {
             return Ok(None);
         }
+        let stored = std::cell::Cell::new(0);
         for (path, entry) in &held.entries {
             let (Some(target), SnapshotEntry::File(store)) = (self.known_target(path), entry)
             else {
                 continue;
             };
             let left = self.without(&target, store, |row| {
-                row.studio.clone().filter(|_| row.is_of(services))
+                let held = row.studio.clone().filter(|_| row.is_of(services))?;
+                stored.set(stored.get() + 1);
+                Some(held)
             })?;
             studio.extend(left.map(|store| (path.clone(), Some(SnapshotEntry::File(store)))));
         }
-        Ok(Some(studio))
+        Ok(Some((studio, stored.get() == rows.count())))
     }
 
     /// The store of `service` that a sync left, as Studio took it.
@@ -421,7 +427,7 @@ pub(super) fn before_push(
         join_pending_targeted_baseline(bridge, runtime);
         let held = bridge.verified_full_pushes.lock_recover().remove(runtime);
         if let Some(mut held) = held
-            && let Some(studio) = known.as_studio_holds(&held.project, services)?
+            && let Some((studio, true)) = known.as_studio_holds(&held.project, services)?
             && !studio.keys().any(|path| held.left.changed.contains(path))
         {
             held.give_studios(studio);
@@ -448,7 +454,7 @@ pub(super) fn as_captured(
         return Ok(HeldEntries::new());
     }
     let studio = known.as_studio_holds(held, &sync_services())?;
-    Ok(studio.unwrap_or_default())
+    Ok(studio.map_or_else(HeldEntries::new, |(studio, _)| studio))
 }
 
 /// Names what differs still after a push of `services`, and forgets the rest
@@ -481,7 +487,7 @@ pub(super) fn leave_unsent(
     synced: &mut ProjectSnapshot,
 ) -> Result<()> {
     let known = Known::read(files.unkept_path())?;
-    for path in differences.iter().filter(|path| is_store_path(path)) {
+    for path in differences {
         let Some(target) = known.known_target(path) else {
             continue;
         };
@@ -521,9 +527,6 @@ pub(super) fn stand_in(
         else {
             continue;
         };
-        if !is_store_path(path) {
-            continue;
-        }
         if let Some(bytes) = known.stand_in(path, || Ok(wanted.clone()), || Ok(bytes.clone()))? {
             *held = SnapshotEntry::File(bytes);
         }
@@ -558,7 +561,7 @@ pub(super) fn verified_push(
     unkept.extend(readback.found_unkept(paths));
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let mut known = Known::read(unkept_path(Path::new(&context.root), &key))?;
-    for path in paths.iter().filter(|path| is_store_path(path)) {
+    for path in paths {
         let held = std::cell::LazyCell::new(|| {
             decoded_settings_document(observed.entries.get(path)).unwrap_or_default()
         });

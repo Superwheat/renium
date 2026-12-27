@@ -6536,6 +6536,10 @@ function NativeSerialization.captureGenerations(
 	session: { [string]: any },
 	services: { string }
 ): { [string]: number }?
+	-- A payload of chosen instances would pass for that of their whole service.
+	if session.chosen then
+		return nil
+	end
 	local generations = {}
 	for _, serviceName in ipairs(services) do
 		-- Voxel edits do not emit the property events behind this generation.
