@@ -1091,11 +1091,6 @@ function BridgePluginRuntime.start(context)
 		ending.digest = digest
 		return digest
 	end
-	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
-		local editor = game:GetService("ScriptEditorService")
-		return { editor.TextDocumentDidChange:Connect(changed), editor.TextDocumentDidOpen:Connect(changed),
-			editor.TextDocumentDidClose:Connect(changed) }
-	end
 	local function markStructureChanged(serviceName: string, instance: Instance)
 		hierarchyGeneration += 1
 		local included = includeExportInstance(serviceName, instance)
