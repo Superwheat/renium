@@ -6,7 +6,7 @@
 
 - **Agents hear of every error in a test.** After each command that touches a running test, Renium tells the agent the errors it has not heard of yet, from the server and all clients, with the line of source. That includes errors of its own Luau, errors between two commands, and those just before the test ended. An error that goes on is told again when it has come ten times as often. Before, only some commands told new errors, only to the first of several agents, and an error counted as told even when the agent had thrown the text away. In JSON answers, `stepErrors` is gone and `earlierErrors` names the errors instead of counting them.
 - **What happens to the player of a test.** The same lines say when the character was hurt, fell, or died, and where, so a check on a dead player no longer looks like a good one.
-- **Batches that test nothing stop.** After a `wait`, `go`, or start that failed, the steps that act in that test or measure it are held back. Pictures, console reads, and `play -x` still run.
+- **Batches that test nothing stop.** After a `wait`, `go`, or start that failed, the steps that act in that test or measure it are held back. Pictures, console reads, and `play -x` still run. A test sent together with an edit that failed is held back more reliably, instead of running for half a minute against the unchanged script.
 - **Kept checks fail on new errors.** `rbx do` compares the errors of the whole run with those the check had when it was kept, and when it fails it names the scripts that changed since it last passed.
 - **Pictures and films that prove nothing say so.** `looksWrong` tells when the light was still changing or the camera stood inside a part, and a film of a client also names the faults of its screen.
 

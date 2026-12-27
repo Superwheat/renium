@@ -594,7 +594,8 @@ impl Server {
             };
             let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
             let steps = call.as_ref().map(|call| call.steps.as_slice());
-            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), began);
+            let writing = turns::begun(began, &params["arguments"]);
+            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), writing);
             let key = id.to_string();
             server
                 .calls
@@ -606,7 +607,7 @@ impl Server {
             for earlier in earlier {
                 let left = earlier.owned.lock_recover().clone();
                 let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
-                if !answered && earlier.unread_at(began) {
+                if !answered && earlier.unread_at(writing) {
                     owned.follow(left);
                 }
             }
