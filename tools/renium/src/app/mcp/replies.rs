@@ -35,7 +35,7 @@ impl Replies {
         let Some((_, text)) = pages.iter().find(|(id, _)| id == token).cloned() else {
             return tool_result(
                 vec![text_content(
-                    "No page goes by this token; the last 8 are kept. Run the command again for a narrower range.".into(),
+                    "Nothing goes by this token any more: the last 8 pages and answers are kept, none of a call that a later one ended. Run the command again.".into(),
                 )],
                 true,
             );

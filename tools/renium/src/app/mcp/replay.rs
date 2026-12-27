@@ -1,7 +1,6 @@
 //! Keeps the steps of a call as a check of the project, and runs it again.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +10,7 @@ use serde_json::Value;
 
 use super::batch::{Queued, named};
 use super::checks::{self, Check, Line, compare, facts, varying};
+use super::turns::{Stop, Turn};
 use super::{
     Images, OwnedSteps, Server, Step, collect_image_paths_from_json, extract_step_images,
     is_play_start_step, is_play_stop_step, option_value, project_step_output, replies, step_output,
@@ -61,7 +61,7 @@ pub(super) struct Replayed {
 /// What a step has at hand while its call runs.
 pub(super) struct Running<'a> {
     pub(super) worker: &'a mut Option<worker::Worker>,
-    pub(super) cancelled: &'a AtomicBool,
+    pub(super) turn: &'a Turn,
     pub(super) owned: &'a mut OwnedSteps,
     /// Which pictures the call asked for, where it said so.
     pub(super) images: Option<Images>,
@@ -808,7 +808,7 @@ impl Server {
         }
         let mut all = Replayed::default();
         for asked in asked {
-            if running.cancelled.load(Ordering::Relaxed) {
+            if running.turn.is_cancelled() || running.turn.is_ended() {
                 all.failed = true;
                 break;
             }
@@ -834,16 +834,18 @@ impl Server {
         cwd: &Path,
         running: &mut Running,
     ) -> Result<Settled, String> {
-        let ends = AtomicBool::new(false);
         let Running {
             worker,
-            cancelled,
+            turn,
             owned,
             ..
         } = running;
         let mut exec = |args: &[String], input: Option<&str>, ending: bool| {
-            let cancelled = if ending { &ends } else { *cancelled };
-            let step = self.run_step(worker, args, input, cwd, cancelled);
+            let stop = Stop {
+                turn,
+                cleans_up: ending,
+            };
+            let step = self.run_step(worker, args, input, cwd, stop);
             self.memory.note_session(args, &step);
             step
         };
@@ -875,7 +877,11 @@ impl Server {
             return String::new();
         }
         let args = with_step_place(&args, Some(&place));
-        let step = self.run_step(running.worker, &args, None, &root, running.cancelled);
+        let stop = Stop {
+            turn: running.turn,
+            cleans_up: false,
+        };
+        let step = self.run_step(running.worker, &args, None, &root, stop);
         let verified = step_output(&step.text).unwrap_or_default();
         let Some(errors) = verified["sourceVerifyErrors"].as_array() else {
             return String::new();

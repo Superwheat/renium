@@ -849,6 +849,8 @@ pub(super) struct Learned {
     /// The digest of the place file then.
     file: u64,
     changed: Digests,
+    /// Those of `changed` that the files have no more.
+    gone: HashSet<PathBuf>,
     /// The stores that the files do not have so.
     stores: Vec<(PathBuf, WorkedOut)>,
     /// The stores among `changed`, of which the last sync may keep others.
@@ -870,7 +872,8 @@ impl Learned {
         }
         let last = synced_files(context, bridge)?;
         let synced = |path: &Path| last.hashes.contains_key(path);
-        (self.changed).retain(|path, digest| digest.is_none() || synced(path));
+        (self.changed)
+            .retain(|path, digest| digest.is_none() || self.gone.contains(path) || synced(path));
         self.stores.retain(|(path, _)| synced(path));
         self.keep(context, bridge)
     }
@@ -942,6 +945,16 @@ pub(super) fn learn_studio(
     let with_lost = gone_with_stores(&lost, gone.iter().copied(), &has_file);
     let with_lost = with_lost.chain(&lost).collect::<HashSet<_>>();
     let gone = (gone.iter().copied()).filter(|path| !with_lost.contains(path));
+    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
+    // With its first child in Studio, or without its last, a script has the
+    // other form of its file there.
+    let forms = (gone.clone().filter_map(|path| other_file_form(path)))
+        .filter(|path| !has_file(path))
+        .filter_map(|path| match studio.entries.get(&path) {
+            Some(SnapshotEntry::File(bytes)) => Some((path, digest(bytes))),
+            _ => None,
+        });
+    let forms = forms.collect::<Digests>();
     let paths = (files.entries.iter())
         .filter(|(_, entry)| matches!(entry, SnapshotEntry::File(_)))
         .map(|(path, _)| path)
@@ -955,7 +968,6 @@ pub(super) fn learn_studio(
                 }
         })
         .collect::<Vec<_>>();
-    let digest = |bytes: &[u8]| Some(crate::system::files::sha256_hex(bytes));
     let found = (paths.par_iter())
         .map(|path| {
             let file = match files.entries.get(*path) {
@@ -983,6 +995,7 @@ pub(super) fn learn_studio(
         .collect::<Vec<_>>();
     let mut learned = Learned {
         file: state.file.digest,
+        changed: forms,
         compared: compared.map_or(Vec::new(), |(paths, _)| paths.to_vec()),
         ..Default::default()
     };
@@ -1004,6 +1017,8 @@ pub(super) fn learn_studio(
             }
         }
     }
+    let gone = learned.changed.keys().filter(|path| !has_file(path));
+    learned.gone = gone.cloned().collect();
     if !learned.changed.is_empty() || !learned.stores.is_empty() {
         let files = compared.map_or(Assumed::Some, |_| Assumed::All);
         learned.assumed = unless_saved(context, bridge, files);
