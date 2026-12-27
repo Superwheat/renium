@@ -190,9 +190,11 @@ do
 		end,
 	})
 	assert(after - landed < 2 / 60, `a small place waits for nothing but the landing, took {after - landed} s more`)
-	for within, waited in { [5] = 0.3, [0.1] = 0.1 } do
+	for within, waited in { [5] = 0.3, [0.1] = 0.1, [4] = 0.3 } do
 		local asked = client()
-		asked.spawn(0)
+		if within ~= 4 then
+			asked.spawn(0)
+		end
 		local told
 		local answer = coroutine.wrap(function()
 			told = asked.watcher.playerState({ within = within })
