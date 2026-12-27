@@ -472,6 +472,7 @@ fn merge_each_path(
     paths.dedup();
     let mut merged = BTreeMap::new();
     let mut changes = MergeChanges::default();
+    let mut otherwise = Vec::new();
     for path in paths {
         let base = baseline.and_then(|snapshot| snapshot.entries.get(&path));
         let editor_entry = editor.entries.get(&path);
@@ -483,6 +484,7 @@ fn merge_each_path(
                 studio_changed: false,
                 aligned_studio: None,
                 editor_script_paths: None,
+                named_otherwise: Vec::new(),
             }
         } else if path
             .file_name()
@@ -511,6 +513,9 @@ fn merge_each_path(
                 changes.aligned_studio.insert(path.clone(), document);
             }
         }
+        if !result.named_otherwise.is_empty() {
+            otherwise.push((path.clone(), result.named_otherwise));
+        }
         if let Some(paths) = result.editor_script_paths {
             changes.editor_script_paths.insert(path.clone(), paths);
         }
@@ -524,7 +529,8 @@ fn merge_each_path(
             &mut merged,
             conflicts,
             &mut changes,
-        )
+        )?;
+        reference_settlement::refer_to_where_it_stands(&mut merged, otherwise, &mut changes)
     })?;
     keep_directories_implied_by_files(&mut merged, sides, &mut changes);
     pass("merge: script paths settled", || {
@@ -1102,7 +1108,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
-        let no_text = SnapshotEntry::File(Vec::new());
+        let no_text = SnapshotEntry::file(Vec::new());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
@@ -1335,6 +1341,7 @@ pub(crate) fn merge_entry(
         value,
         aligned_studio: None,
         editor_script_paths: None,
+        named_otherwise: Vec::new(),
     }
 }
 
@@ -1708,6 +1715,7 @@ pub(crate) fn merge_settings_entry(
             studio_changed: false,
             aligned_studio: None,
             editor_script_paths: None,
+            named_otherwise: Vec::new(),
         });
     }
     let open_before = conflicts.open().len();
@@ -1738,6 +1746,7 @@ pub(crate) fn merge_settings_entry(
             studio_changed: false,
             aligned_studio: None,
             editor_script_paths: None,
+            named_otherwise: named_otherwise(&editor_doc, &[&studio_doc]),
         });
     }
     pass("store merge: derived properties removed", || {
@@ -1747,6 +1756,7 @@ pub(crate) fn merge_settings_entry(
     let mut names = (rows.as_ref()).map_or_else(Default::default, |rows| rows.names());
     let editor_script_paths;
     let mut taken_from_files = false;
+    let mut otherwise = Vec::new();
     let (merged, editor_equivalent, studio_equivalent, aligned_studio) = if first_pairing {
         let previous_conflicts = conflicts.open().len();
         super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
@@ -1832,6 +1842,7 @@ pub(crate) fn merge_settings_entry(
             super::verify::align_externally_managed_root_properties(&editor_doc, &mut studio_doc);
         });
         pass("store merge: equivalent values aligned", || {
+            otherwise = named_otherwise(&editor_doc, &[&base_doc, &studio_doc]);
             follow_moved_targets(&mut base_doc, [&mut editor_doc, &mut studio_doc]);
             super::silence::say_what_studio_held(&mut base_doc, [&editor_doc, &studio_doc]);
             align_equivalent_values(&base_doc, &mut editor_doc);
@@ -1983,6 +1994,7 @@ pub(crate) fn merge_settings_entry(
                 None => document,
             }),
         editor_script_paths: Some(editor_script_paths),
+        named_otherwise: otherwise,
     })
 }
 

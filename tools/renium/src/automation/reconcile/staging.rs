@@ -567,6 +567,7 @@ pub(crate) fn incremental_push_plan(
     };
     let carried = plan.as_ref().is_ok_and(|plan| {
         plan_reads_changed_alone(plan)
+            && plan.unread_referrers.is_empty()
             && (prepared.len() == 1 || plan.recreated_settings_ids.is_empty())
     });
     if carried || !prepared.values().any(unread) {

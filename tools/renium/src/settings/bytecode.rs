@@ -833,31 +833,6 @@ pub(crate) fn decode_settings_bytecode_holding(bytes: &[u8]) -> Result<SettingsB
     )
 }
 
-/// Whether a store may hold a value that names an instance by one of `ids`:
-/// one of its instances has one of them as its id, or its strings hold one
-/// of them whole. Every text a value holds is one of its strings, and a
-/// reference by position names the id of its instance. A store that cannot
-/// be read may.
-pub(crate) fn may_name_any(bytes: &[u8], ids: &std::collections::HashSet<&str>) -> bool {
-    if blocks::is_block_store(bytes) {
-        return blocks::BlockStore::open(bytes)
-            .and_then(|store| store.holds_any_whole(ids))
-            .unwrap_or(true);
-    }
-    let Ok((_, decoded)) = decode_settings_bytecode_container(bytes) else {
-        return true;
-    };
-    let mut reader = BytecodeReader::new(&decoded);
-    let Ok(header) =
-        decode_settings_payload_header(&mut reader, &DecodeBudget::for_store(bytes.len()))
-    else {
-        return true;
-    };
-    (header.instances.iter().map(|row| row.settings_id.as_str()))
-        .chain(header.strings)
-        .any(|text| ids.contains(text))
-}
-
 /// Whether a store holds every string of one of the `required` sets, as
 /// `decode_settings_bytecode_if_contains_any_string_set` asks before it
 /// decodes one. A store that cannot be read counts as holding them: its
@@ -4968,7 +4943,12 @@ fn resolve_ref_index(
         let debug_id = raw_debug_id
             .as_str()
             .context("Ref debugId must be a string")?;
-        accept_stable("debugId", lookup.by_debug_id.get(debug_id).copied())?;
+        let held = lookup.by_debug_id.get(debug_id).copied();
+        // It is of one Studio session, and a store knows none.
+        let named = ref_value.contains_key("settingsId") || path.is_some();
+        if held.is_some() || !named {
+            accept_stable("debugId", held)?;
+        }
     }
     if path.is_some() {
         accept_stable("pathSegments", at_path)?;

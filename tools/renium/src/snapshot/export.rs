@@ -35,14 +35,16 @@ use crate::project::config;
 use crate::project::layout::apply_configured_project_layout;
 use crate::project::package_links::{PullLinkRestore, StudioOverrides};
 use crate::project::sourcemap::generate_project_sourcemap;
+use crate::project::storage::store_key;
 use crate::project::structural::{
-    moved_references_between_documents, rewrite_moved_references, store_paths,
+    MovedReference, NamedById, is_to_moved, moved_references_between_documents,
+    rewrite_moved_references, store_paths,
 };
 use crate::roblox::schema::{configure_bridge_property_candidates, load_rbx_dom_property_schema};
 use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::captured::{UNIQUE_ID, keep_unique_ids};
 use crate::settings::bytecode::property_edit::root_values;
-use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
+use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode, holds_any_string_set};
 use crate::settings::equivalence::{SettingsAlignment, align_settings_bytes_to_reference};
 use crate::snapshot::import::{
     DirectImportDispatcher, DirectImportRoots, SourcemapWriter, build_service_state_from_instances,
@@ -1002,20 +1004,17 @@ impl ExportProjectStage {
         Ok(vec![project_root.join(&self.import_src_dir)])
     }
 
-    /// Has the stores beside the `published` ones name what moves there by its
-    /// new place. Answers those that changes, and which of them have work that
-    /// Studio does not.
+    /// Has the stores that say what the files did name what Studio moved, or
+    /// gives back with a lost store, by its place in the stores `pulled`.
+    /// Answers those that changes, and which of those that are not pulled have
+    /// work that Studio does not.
     fn stage_moved_reference_updates(
         &mut self,
         project_root: &Path,
-        published: &[PathBuf],
+        pulled: &PulledStores<'_>,
     ) -> Result<[Vec<PathBuf>; 2]> {
         let mut updated = BTreeSet::new();
         let mut unsynced = Vec::new();
-        let changed_stores = published
-            .iter()
-            .map(|relative| exact_path_key(relative))
-            .collect::<HashSet<_>>();
         let mut seen_store_sets = HashSet::new();
         for current_source_root in self.source_roots(project_root)? {
             // The stores of a source root are where its layout keeps them,
@@ -1028,54 +1027,51 @@ impl ExportProjectStage {
             if !seen_store_sets.insert(store_key) {
                 continue;
             }
-            let mut before = BTreeMap::new();
-            let mut after = BTreeMap::new();
-            let document_pairs = stores
-                .par_iter()
-                .map(|(service, current_path)| -> Result<Option<_>> {
-                    let Ok(relative) = current_path.strip_prefix(project_root) else {
-                        return Ok(None);
-                    };
-                    if !changed_stores.contains(&exact_path_key(relative)) {
-                        return Ok(None);
-                    }
-                    let (current, staged) = (
-                        fs::read(current_path)?,
-                        fs::read(self.project_root.join(relative))?,
-                    );
-                    if same_structure_frame(&current, &staged) {
-                        return Ok(None);
-                    }
-                    let (current, staged) = rayon::join(
-                        || SettingsBytecode::decode_structure(&current),
-                        || SettingsBytecode::decode_structure(&staged),
-                    );
-                    Ok(Some((service.clone(), current?, staged?)))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for (service, current, staged) in document_pairs.into_iter().flatten() {
-                before.insert(service.clone(), current);
-                after.insert(service, staged);
-            }
-            let placed = stores.values().next();
-            let placed =
-                placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
-            let moved = moved_references_between_documents(&before, &after, &placed);
-            if moved.is_empty() {
+            let taken = pulled.places(project_root, &self.project_root, &stores)?;
+            let sought = taken.sought();
+            if sought.is_empty() {
                 continue;
             }
-            let source_path_segments = moved
-                .keys()
-                .filter_map(|key| key.split_once('\u{1}').map(|(path, _)| path))
-                .map(|path| path.split('\0').map(ToString::to_string).collect())
-                .collect::<Vec<Vec<String>>>();
             for current_path in stores.values() {
                 let relative = current_path.strip_prefix(project_root)?.to_path_buf();
-                // Studio's references of now came with a pulled store.
-                if self.publish_baseline.contains_key(&relative) {
+                let from_studio = self.publish_baseline.contains_key(&relative)
+                    && !pulled.kept.contains(&relative);
+                if from_studio && !pulled.merged.contains(&relative) {
                     continue;
                 }
                 let staged_path = self.project_root.join(&relative);
+                let Some(mut document) = SettingsBytecode::read_file_if_contains_any_string_set(
+                    if from_studio {
+                        &staged_path
+                    } else {
+                        current_path
+                    },
+                    &sought,
+                )?
+                else {
+                    continue;
+                };
+                let by_id = NamedById::of([&document], &taken.stores, &taken.placed);
+                let is_it = is_to_moved(&taken.stores);
+                let mut changed = false;
+                for instance in &mut document.instances {
+                    let mut instance_changed = false;
+                    let is_link = instance.class_name == "PackageLink";
+                    for values in [&mut instance.properties, &mut instance.attributes] {
+                        instance_changed |= !is_link && by_id.refer(values);
+                        instance_changed |=
+                            !from_studio && rewrite_moved_references(values, &taken.moved, &is_it);
+                    }
+                    if instance_changed && is_link {
+                        bail!(
+                            "A PackageLink refers to a moved instance and cannot be edited directly"
+                        );
+                    }
+                    changed |= instance_changed;
+                }
+                if !changed {
+                    continue;
+                }
                 let baseline =
                     collect_publish_hashes(project_root, std::slice::from_ref(&relative))?;
                 let held = baseline.get(&relative);
@@ -1086,37 +1082,13 @@ impl ExportProjectStage {
                     (None, Some(guard)) => guard.synced(&relative, held),
                     (None, None) => true,
                 };
-                let Some(mut document) = SettingsBytecode::read_file_if_contains_any_string_set(
-                    current_path,
-                    &source_path_segments,
-                )?
-                else {
-                    continue;
-                };
-                let mut changed = false;
-                for instance in &mut document.instances {
-                    let instance_changed =
-                        rewrite_moved_references(&mut instance.properties, &moved, |_, _| true)
-                            | rewrite_moved_references(&mut instance.attributes, &moved, |_, _| {
-                                true
-                            });
-                    if instance_changed && instance.class_name == "PackageLink" {
-                        bail!(
-                            "A PackageLink refers to a moved instance and cannot be edited directly"
-                        );
-                    }
-                    changed |= instance_changed;
-                }
-                if !changed {
-                    continue;
-                }
                 self.publish_baseline.extend(baseline);
                 if let Some(parent) = staged_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 write_bytes_if_changed(&staged_path, &encode_settings_bytecode(&document)?)?;
                 updated.insert(relative.clone());
-                if !synced {
+                if !synced && !from_studio && !pulled.kept.contains(&relative) {
                     unsynced.push(relative.clone());
                 }
                 self.publish_paths.push(relative);
@@ -1311,19 +1283,39 @@ impl ExportProjectStage {
             both,
             held,
             back,
+            merged,
         } = match guard {
             Some(guard) => self.unsynced_paths(&guard, project_root, &current, &mut staged)?,
             None => Default::default(),
         };
         log_phase("local work", phase);
         let phase = Instant::now();
-        if repair_reference_paths {
+        let mut left = kept.clone();
+        let own_stores = !merged.is_empty() || kept.iter().any(|path| is_store_path(path));
+        if repair_reference_paths || own_stores {
             settings_candidates
                 .retain(|path| !kept.contains(path) && current.get(path) != staged.get(path));
+            let lost = (staged.iter())
+                .filter(|(path, state)| {
+                    matches!(state, PublishEntryState::File { .. })
+                        && is_store_path(path)
+                        && !current.contains_key(*path)
+                        && !kept.contains(path)
+                })
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>();
+            let stores = PulledStores {
+                changed: &settings_candidates,
+                lost: &lost,
+                kept: &kept,
+                merged: &merged,
+                beside: repair_reference_paths,
+            };
             let [repaired, mut unsynced] =
-                self.stage_moved_reference_updates(project_root, &settings_candidates)?;
+                self.stage_moved_reference_updates(project_root, &stores)?;
             refresh_publish_hashes(project_root, &mut current, &repaired)?;
             refresh_publish_hashes(&self.project_root, &mut staged, &repaired)?;
+            left.retain(|path| !repaired.contains(path));
             // They would count as sent.
             gone.append(&mut unsynced);
         }
@@ -1331,10 +1323,11 @@ impl ExportProjectStage {
         let phase = Instant::now();
         let (operation_paths, mut preserved) = split_preserved_paths(
             publish_operation_paths(&current, &staged),
-            &kept,
+            &left,
             &current,
             &staged,
         );
+        preserved.extend((kept.iter()).filter(|path| !left.contains(path)).cloned());
         preserved.extend(own);
         preserved.extend(conflicts.iter().cloned());
         preserved.sort_unstable();
@@ -1658,6 +1651,11 @@ impl ExportProjectStage {
                 conflicts.extend(pulled.conflicts);
                 (found.own, found.both, found.held) = (pulled.own, pulled.settled, held);
                 found.back = pulled.back;
+                let stores = staged.keys().filter(|path| is_store_path(path));
+                found.merged = stores
+                    .filter(|path| scope.contains(path))
+                    .cloned()
+                    .collect();
                 (merged, apart) = (scope, merged_apart);
             }
         }
@@ -2045,6 +2043,135 @@ impl ExportProjectStage {
     }
 }
 
+/// The stores of a pull.
+struct PulledStores<'a> {
+    /// Those both sides have, which it changes.
+    changed: &'a [PathBuf],
+    /// Those the files lack, which Studio gives back.
+    lost: &'a [PathBuf],
+    /// Those the files keep as they are.
+    kept: &'a [PathBuf],
+    /// Those that can have work of both sides.
+    merged: &'a [PathBuf],
+    /// Whether there are others beside them.
+    beside: bool,
+}
+
+/// The places instances have after a pull that stood elsewhere in the files.
+struct PulledPlaces {
+    moved: HashMap<String, MovedReference>,
+    /// The services of the stores that Studio gives back.
+    given_back: Vec<String>,
+    /// The stores that have them, by their `store_key`.
+    stores: BTreeMap<String, SettingsBytecode>,
+    placed: PlacedStores,
+}
+
+impl PulledPlaces {
+    /// Names of which a store that says one of the old places holds a set.
+    fn sought(&self) -> Vec<Vec<String>> {
+        let paths = (self.moved.keys())
+            .filter_map(|key| key.split_once('\u{1}').map(|(path, _)| path))
+            .map(|path| path.split('\0').map(ToString::to_string).collect());
+        let given_back = self.given_back.iter().map(|service| vec![service.clone()]);
+        paths.chain(given_back).collect()
+    }
+}
+
+impl PulledStores<'_> {
+    /// Where the `stores` of the files and the lost ones beside them have the
+    /// instances after the pull that `stage` holds.
+    fn places(
+        &self,
+        project_root: &Path,
+        stage: &Path,
+        stores: &BTreeMap<String, PathBuf>,
+    ) -> Result<PulledPlaces> {
+        let service = |key: &str| key.split('/').next().unwrap_or(key).to_string();
+        let holds = |stores: &[PathBuf], store: &Path| {
+            let same = exact_path_key(store);
+            stores.iter().any(|held| exact_path_key(held) == same)
+        };
+        let mut pulled = Vec::new();
+        for (key, file) in stores {
+            let store = file.strip_prefix(project_root).unwrap_or(file);
+            if !holds(self.kept, store) && (holds(self.changed, store) || holds(self.merged, store))
+            {
+                pulled.push((key.clone(), store.to_path_buf(), Some(file)));
+            }
+        }
+        for store in self.lost {
+            let file = project_root.join(store);
+            if stores
+                .values()
+                .any(|beside| beside.parent() == file.parent())
+                && let Some(key) = store_key(&file)
+            {
+                pulled.push((key, store.clone(), None));
+            }
+        }
+        // What the pull leaves as the files have it can say their places.
+        let kept = self.kept.iter().filter(|path| is_store_path(path));
+        let kept = kept.map(|kept| (kept, project_root));
+        let says = kept.chain(self.merged.iter().map(|merged| (merged, stage)));
+        let says = if self.beside {
+            Vec::new()
+        } else {
+            says.collect()
+        };
+        let says = (says.par_iter())
+            .map(|(from, root)| -> Result<Vec<&PathBuf>> {
+                let Some(said) = read_file_if_present(&root.join(from))? else {
+                    return Ok(Vec::new());
+                };
+                let others = pulled.iter().filter(|(_, store, _)| store != *from);
+                let says =
+                    others.filter(|(key, ..)| holds_any_string_set(&said, &[vec![service(key)]]));
+                Ok(says.map(|(_, store, _)| store).collect())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let said = says.into_iter().flatten().collect::<HashSet<_>>();
+        let is_said = |store: &PathBuf| self.beside || said.contains(store);
+        let placed = stores.values().next();
+        let placed = placed.map_or_else(PlacedStores::default, |file| PlacedStores::beside(file));
+        let mut places = PulledPlaces {
+            moved: HashMap::new(),
+            given_back: Vec::new(),
+            stores: BTreeMap::new(),
+            placed,
+        };
+        if !pulled.iter().any(|(_, store, _)| is_said(store)) {
+            return Ok(places);
+        }
+        let read = (pulled.par_iter())
+            .map(|(key, store, file)| -> Result<Option<_>> {
+                let Some(is) = read_file_if_present(&stage.join(store))? else {
+                    return Ok(None);
+                };
+                let was = file.map(fs::read).transpose()?;
+                let decoded = |store: &[u8]| SettingsBytecode::decode_structure(store);
+                Ok(match was {
+                    Some(was) if same_structure_frame(&was, &is) => None,
+                    None if !is_said(store) => None,
+                    Some(was) if is_said(store) => Some((key, Some(decoded(&was)?), decoded(&is)?)),
+                    _ => Some((key, None, decoded(&is)?)),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut before = BTreeMap::new();
+        for (key, was, is) in read.into_iter().flatten() {
+            match was {
+                Some(was) => drop(before.insert(key.clone(), was)),
+                None if !stores.contains_key(key) => places.given_back.push(service(key)),
+                None => {}
+            }
+            places.stores.insert(key.clone(), is);
+        }
+        places.moved = moved_references_between_documents(&before, &places.stores, &places.placed);
+        Ok(places)
+    }
+}
+
 /// What of a pull is not as Studio has it.
 #[derive(Default)]
 struct Unsynced {
@@ -2063,6 +2190,8 @@ struct Unsynced {
     held: StudioOverrides,
     /// The instances that `with_what_may_have_moved` put back.
     back: Vec<String>,
+    /// The stores of the services that were merged.
+    merged: Vec<PathBuf>,
 }
 
 /// The files `edited` with all else of the services they belong to, without
@@ -2718,6 +2847,15 @@ impl PullGuard {
             return Ok(());
         };
         let mut known = KnownUnkept::read(unkept.clone())?;
+        let store = |root: &Path, path: &Path| {
+            Ok(read_file_if_present(&root.join(path))?.map(FileBytes::from))
+        };
+        known.forget_followed(
+            project_root,
+            [&|path| store(project_root, path), &|path| {
+                store(stage_root, path)
+            }],
+        )?;
         let mut left = Vec::new();
         for path in staged.keys() {
             if !is_store_path(path) || !current.contains_key(path) {

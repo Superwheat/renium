@@ -1989,7 +1989,16 @@ impl Coordinator {
             root,
             (composed, link_enforcement.is_some()),
         )?;
-        let places = PlacesTaken::of(root, [&studio, &merged], &changes)?;
+        let places = PlacesTaken::of(
+            (root, &state),
+            [&editor, &studio, &merged],
+            (&changes, &side_differences),
+        )?;
+        let named = places.name_in(&mut merged)?;
+        changes.editor.extend(named.iter().cloned());
+        let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
+            super::unlike_rows::keeps_ids(editor.entries.get(path), merged.entries.get(path))
+        };
         let (push_plan, prepared_documents) = build_reconcile_push_plan(
             context,
             (standing, [&studio; 2], &merged),
@@ -2012,6 +2021,10 @@ impl Coordinator {
             if changes.editor.is_empty() {
                 studio
             } else {
+                let mut studio = studio;
+                overlay_snapshot_paths(&mut studio, &merged, &named);
+                apply_snapshot_paths(&stage.project_root, &named, &merged)?;
+                stage.note_placed(named.iter().filter(|path| keeps_ids(path, &merged)));
                 publish_captured_studio(
                     context,
                     bridge,
@@ -2031,7 +2044,8 @@ impl Coordinator {
                 &changes.studio,
                 &mut args,
             )?);
-            let sent = (changes.studio.clone(), &*push_plan.changed_paths);
+            let sent = changes.studio.union(&named).cloned().collect();
+            let sent = (sent, &*push_plan.changed_paths);
             let virtual_files =
                 super::push_flow::stage_sent_paths(&stage, sent, &merged, composed)?;
             log_reconcile_timing("staged project write", phase);
@@ -2106,7 +2120,6 @@ impl Coordinator {
             // had, with what was sent. Only what Studio did not verify of that
             // is read back.
             let synced = changes.studio.union(&changes.editor).cloned().collect();
-            places.name_in(&mut merged, &changes.editor)?;
             apply_snapshot_paths(&stage.project_root, &changes.editor, &merged)?;
             let mut readback = studio;
             let mut captured_again = HashSet::new();
@@ -2140,13 +2153,8 @@ impl Coordinator {
             }
             stage.note_placed(
                 (changes.editor.intersection(&changes.studio))
-                    .filter(|path| !captured_again.contains(*path))
-                    .filter(|path| {
-                        super::unlike_rows::keeps_ids(
-                            editor.entries.get(*path),
-                            merged.entries.get(*path),
-                        )
-                    }),
+                    .chain(&named)
+                    .filter(|path| !captured_again.contains(*path) && keeps_ids(path, &merged)),
             );
             log_reconcile_timing("readback capture", phase);
             let phase = Instant::now();
@@ -2848,8 +2856,8 @@ impl Coordinator {
             plan.bulk_property_patches.extend(patch);
         }
         extend_replaced_service_references(
-            &current,
-            &prepared_settings,
+            (&current, &previous),
+            &mut prepared_settings,
             &promoted_services,
             &mut plan,
         )?;

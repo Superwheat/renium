@@ -927,6 +927,8 @@ fn canonicalize_settings_reference_documents_scoped(
         let settings_id = Value::String(target.settings_id.clone());
         if object.get("settingsId") != Some(&settings_id) {
             object.insert("settingsId".to_string(), settings_id.clone());
+            // That of the session it was captured in says nothing beside it.
+            object.remove("debugId");
             changed = true;
         }
         if object.contains_key("instanceId") && object.get("instanceId") != Some(&settings_id) {
