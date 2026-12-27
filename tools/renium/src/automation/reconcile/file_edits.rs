@@ -928,6 +928,7 @@ impl MergedEdits {
             merged.entries.insert(path.clone(), store);
         }
         let written = generated.entries.keys().cloned().collect();
+        let unreported = push_flow::unreported_stores(&mut summary, &generated);
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;
         history.note_studio(&changes.editor, [&held, &merged])?;
         history.commit_push(project, &generated, &mut summary)?;
@@ -957,7 +958,7 @@ impl MergedEdits {
         let unverified = push_flow::zero_capture_verification_paths(
             context,
             &summary,
-            &written,
+            &unreported,
             &sent,
             None,
             None,

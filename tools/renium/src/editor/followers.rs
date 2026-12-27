@@ -49,6 +49,10 @@ impl Follower {
     }
 }
 
+/// Marks the summary of a staged push whose own store writes hold only values
+/// Studio reported while it was open.
+pub(crate) const REPORTED: &str = "_reportedStores";
+
 /// Writes what followed the values of an open push to the stores, and names
 /// it in the summary as `movedAlong`, and as `changedAlong` where it is of the
 /// instance the push wrote to. A store that held another value than Studio
@@ -65,6 +69,7 @@ pub(crate) fn adopt(
     }
     let transaction_id = transaction_id.context("Studio kept no transaction for this push")?;
     let project = &args.project;
+    let mut reported = args.link_project_root.is_some() && changes.settings_writes.is_empty();
     let mut services = BTreeMap::<(bool, String), Vec<Follower>>::new();
     let mut next = Some(1);
     while let Some(first) = next {
@@ -113,8 +118,12 @@ pub(crate) fn adopt(
         }
         if !kept.is_empty() {
             along["notInFiles"] = paths(&kept);
+            reported = false;
         }
         summary.insert(key.to_string(), along);
+    }
+    if reported && !changes.settings_writes.is_empty() {
+        summary.insert(REPORTED.to_string(), json!(true));
     }
     Ok(())
 }
@@ -282,7 +291,9 @@ mod tests {
             });
             let writes = writes.collect::<Result<Vec<_>>>()?;
             assert_eq!(writes, vec![(true, true); usize::from(takes)], "{stores:?}");
-            assert_eq!(summary.contains_key("changedAlong"), takes, "{stores:?}");
+            for key in ["changedAlong", REPORTED] {
+                assert_eq!(summary.contains_key(key), takes, "{key} {stores:?}");
+            }
         }
         std::fs::remove_dir_all(root)?;
         Ok(())

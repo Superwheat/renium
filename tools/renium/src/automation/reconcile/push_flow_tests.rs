@@ -1002,11 +1002,6 @@ fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
 #[test]
 fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
-    let fixture = Fixture::new()?;
-    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
-    let root = Path::new(&context.root);
-    let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
-    let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let document = |values: &[(&str, Value)], own: bool| {
         let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
         let mut seat = settings_instance("Seat", "Seat", "VehicleSeat", Some(0));
@@ -1017,55 +1012,69 @@ fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<
         (seat.attributes).extend(own.then(|| ("Own".to_string(), json!(true))));
         encode_settings_bytecode(&settings_document(vec![service, seat]))
     };
-    let edited = ("SteerFloat", json!(0.5));
-    let along = ("Steer", json!(1));
-    let write =
-        |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
-    write(document(&[], false)?)?;
-    let synced = capture_snapshot(root, &scopes)?;
-    remember_pushed(context, bridge, &scopes, &synced)?;
-    write(document(std::slice::from_ref(&edited), false)?)?;
-    let both = [edited, along];
-    CAPTURES.with(|slot| slot.borrow_mut().clear());
-    let after = document(&both, true)?;
-    for studio in [document(&[], true)?, after.clone(), after] {
-        let mut held = synced.clone();
-        (held.entries).insert(store.clone(), SnapshotEntry::File(studio));
-        CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(held))));
+    let both = [("SteerFloat", json!(0.5)), ("Steer", json!(1))];
+    // Whether Studio has changes of its own, and whether the stores the push
+    // wrote hold only what Studio reported, which it need not show again.
+    for (own, reported) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let write =
+            |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
+        write(document(&[], false)?)?;
+        let synced = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &synced)?;
+        write(document(&both[..1], false)?)?;
+        CAPTURES.with(|slot| slot.borrow_mut().clear());
+        let after = document(&both, own)?;
+        for studio in [document(&[], own)?, after.clone(), after] {
+            let mut held = synced.clone();
+            (held.entries).insert(store.clone(), SnapshotEntry::File(studio));
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(held))));
+        }
+        let of_push = store.clone();
+        let at_push = std::rc::Rc::new(std::cell::Cell::new(0));
+        let asked = std::rc::Rc::clone(&at_push);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                asked.set(capture_requests());
+                let mut changes = EditorChangeSet::default();
+                let staged = input.args.project.project_root.join(&of_push);
+                changes.edit_store_values(staged.clone(), &staged, |document, read| {
+                    read(document, &[1])?;
+                    (document.instances[1].properties).insert("Steer".into(), json!(1));
+                    Ok(true)
+                })?;
+                let mut summary = summary(true);
+                let mark = crate::editor::followers::REPORTED.to_string();
+                summary.extend(reported.then_some((mark, json!(true))));
+                Ok(StagedPushResult {
+                    generated: input.written(&mut changes)?,
+                    summary,
+                })
+            }));
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args.clone())?;
+        let case = format!("{own} {reported} {answer:?}");
+        let read = capture_requests() - at_push.get();
+        assert_eq!(read, usize::from(!reported), "{case}");
+        assert!(!answer.keys().any(|key| key.starts_with('_')), "{case}");
+        let note = answer.get("note").and_then(Value::as_str);
+        let left = note.is_some_and(|note| note.contains("left alone"));
+        assert_eq!(left, own, "{case}");
+        let written = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+        let expected = decode_settings_bytecode(&document(&both, false)?)?;
+        assert_eq!(written, expected, "{case}");
+        // Nothing is left to send.
+        let sent = next_push();
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        assert!(sent().is_none(), "{case} {answer:?}");
     }
-    let of_push = store.clone();
-    MUTATION.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |_, input| {
-            let mut changes = EditorChangeSet::default();
-            let staged = input.args.project.project_root.join(&of_push);
-            changes.edit_store_values(staged.clone(), &staged, |document, read| {
-                read(document, &[1])?;
-                (document.instances[1].properties).insert("Steer".into(), json!(1));
-                Ok(true)
-            })?;
-            Ok(StagedPushResult {
-                generated: input.written(&mut changes)?,
-                summary: summary(true),
-            })
-        }));
-    });
-    let mut args = fixture.push_args();
-    args.replace_studio = false;
-    let services = std::slice::from_ref(&fixture.service);
-    let answer = push_project_replacement(context, bridge, services, args.clone())?;
-    assert!(
-        answer
-            .get("note")
-            .and_then(Value::as_str)
-            .is_some_and(|note| note.contains("left alone")),
-        "{answer:?}"
-    );
-    let written = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
-    assert_eq!(written, decode_settings_bytecode(&document(&both, false)?)?);
-    // Nothing is left to send.
-    let sent = next_push();
-    let answer = push_project_replacement(context, bridge, services, args)?;
-    assert!(sent().is_none(), "{answer:?}");
     Ok(())
 }
 

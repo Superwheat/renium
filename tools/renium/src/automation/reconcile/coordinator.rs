@@ -2065,6 +2065,7 @@ impl Coordinator {
             );
             let pending = deferred_fields(&pushed.summary)?;
             let generated = pushed.generated;
+            let unreported = super::push_flow::unreported_stores(&mut pushed.summary, &generated);
             // Studio now holds the project's content for these paths. Record
             // that before anything else can fail, or the next reconcile would
             // mistake Renium's own push for a Studio edit and report a conflict.
@@ -2089,7 +2090,7 @@ impl Coordinator {
             let unverified = super::push_flow::zero_capture_verification_paths(
                 context,
                 &pushed.summary,
-                &generated_paths,
+                &unreported,
                 &changes.studio,
                 None,
                 None,
@@ -2947,6 +2948,7 @@ impl Coordinator {
                 merged: None,
             },
         )?;
+        summary.remove(crate::editor::followers::REPORTED);
         keep_order(&Took::told(false, Some(&mut summary)))?;
         // The stores the push writes over stood beside the changed files.
         let mut left = supporting;
