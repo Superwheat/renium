@@ -1,14 +1,14 @@
 //! The line of the project map that says what place it is and where its
 //! ground and spawns are.
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::bytecode::value_text::{Place, value_text};
-use crate::settings::bytecode::outline::Outline;
+use crate::settings::bytecode::outline::{Outline, RowValues};
 use crate::settings::equivalence::reflection_default_settings_value;
 use crate::system::files::write_bytes_if_changed;
 
@@ -67,69 +67,66 @@ pub(super) fn known_place(root: &Path) -> Option<String> {
     Some(format!("{name}, {kind}; {}", facts["settings"].as_str()?))
 }
 
-/// `baseplate 512,20,512 at 0,-10,0; spawn Lobby.Spawn 12,1,12 at 0,.5,0`,
-/// from the Workspace store.
-pub(super) fn ground(
-    outline: &Outline,
-    rows: &GroundRows,
-    values: &HashMap<usize, Map<String, Value>>,
-    workspace: usize,
-) -> Option<String> {
-    let measured = |row: usize| {
-        let text = |property: &str| {
-            let held = values.get(&row).and_then(|values| values.get(property));
-            let value = held.cloned().or_else(|| {
-                let database = rbx_reflection_database::get().ok()?;
-                reflection_default_settings_value(database, outline.class(row), property)
-            })?;
-            let text = value_text(&value, Place::Row);
-            Some(text.split(';').next().unwrap_or_default().to_string())
-        };
-        Some(format!("{} at {}", text("Size")?, text("CFrame")?))
-    };
-    let mut facts = Vec::new();
-    for row in &rows.baseplates {
-        facts.extend(measured(*row).map(|measured| format!("baseplate {measured}")));
-    }
-    for row in &rows.spawns {
-        let path = path_below(outline, *row, workspace);
-        facts.extend(measured(*row).map(|measured| format!("spawn {path} {measured}")));
-    }
-    if rows.left_out > 0 {
-        facts.push(format!("+{} spawns", rows.left_out));
-    }
-    (!facts.is_empty()).then(|| facts.join("; "))
-}
-
-/// The baseplates and the first spawns of a place, and how many more spawns
-/// it has.
-#[derive(Default)]
-pub(super) struct GroundRows {
-    baseplates: Vec<usize>,
-    spawns: Vec<usize>,
+/// The baseplates and the first spawns of a place, each with its class and
+/// what the map calls it, and how many more spawns it has.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Marks {
+    marked: Vec<(usize, String, String)>,
     left_out: usize,
 }
 
-impl GroundRows {
-    pub(super) fn named(&self) -> Vec<usize> {
-        [self.baseplates.as_slice(), &self.spawns].concat()
+impl Marks {
+    pub(super) fn of(outline: &Outline, workspace: usize) -> Self {
+        let is_spawn = |outline: &Outline, row: usize| outline.class(row) == "SpawnLocation";
+        let mut spawns = outline.rows_of("SpawnLocation", is_spawn);
+        let left_out = spawns.len().saturating_sub(SPAWNS_NAMED);
+        spawns.truncate(SPAWNS_NAMED);
+        let baseplates = outline.rows_of("Baseplate", |outline, row| {
+            outline.name(row) == "Baseplate"
+                && outline.parent(row) == Some(workspace)
+                && !is_spawn(outline, row)
+        });
+        let baseplates = (baseplates.into_iter()).map(|row| (row, "baseplate".to_string()));
+        let spawn = |row| {
+            (
+                row,
+                format!("spawn {}", path_below(outline, row, workspace)),
+            )
+        };
+        let marked = baseplates.chain(spawns.into_iter().map(spawn));
+        let marked = marked.map(|(row, name)| (row, outline.class(row).to_string(), name));
+        Self {
+            marked: marked.collect(),
+            left_out,
+        }
     }
-}
 
-pub(super) fn ground_rows(outline: &Outline, workspace: usize) -> GroundRows {
-    let is_spawn = |outline: &Outline, row: usize| outline.class(row) == "SpawnLocation";
-    let mut spawns = outline.rows_of("SpawnLocation", is_spawn);
-    let left_out = spawns.len().saturating_sub(SPAWNS_NAMED);
-    spawns.truncate(SPAWNS_NAMED);
-    let baseplates = outline.rows_of("Baseplate", |outline, row| {
-        outline.name(row) == "Baseplate"
-            && outline.parent(row) == Some(workspace)
-            && !is_spawn(outline, row)
-    });
-    GroundRows {
-        baseplates,
-        spawns,
-        left_out,
+    pub(super) fn rows(&self) -> Vec<usize> {
+        self.marked.iter().map(|(row, ..)| *row).collect()
+    }
+
+    /// `baseplate 512,20,512 at 0,-10,0; spawn Lobby.Spawn 12,1,12 at 0,.5,0`,
+    /// from the Workspace store.
+    pub(super) fn ground(&self, values: &RowValues) -> Option<String> {
+        let mut facts = Vec::new();
+        for (row, class, name) in &self.marked {
+            let text = |property: &str| {
+                let held = values.get(row).and_then(|values| values.get(property));
+                let value = held.cloned().or_else(|| {
+                    let database = rbx_reflection_database::get().ok()?;
+                    reflection_default_settings_value(database, class, property)
+                })?;
+                let text = value_text(&value, Place::Row);
+                Some(text.split(';').next().unwrap_or_default().to_string())
+            };
+            if let (Some(size), Some(place)) = (text("Size"), text("CFrame")) {
+                facts.push(format!("{name} {size} at {place}"));
+            }
+        }
+        if self.left_out > 0 {
+            facts.push(format!("+{} spawns", self.left_out));
+        }
+        (!facts.is_empty()).then(|| facts.join("; "))
     }
 }
 

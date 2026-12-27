@@ -1616,6 +1616,10 @@ fn the_project_map_follows_the_stores_and_decodes_only_a_changed_store() {
     assert!(map().contains("kept line"), "{}", map());
     assert_eq!(replace_cached("digest", "of other contents"), json!(false));
     refresh();
+    assert!(map().contains("kept line"), "{}", map());
+    replace_cached("structure", "of other instances");
+    replace_cached("digest", "of other contents");
+    refresh();
     assert!(!map().contains("kept line"), "{}", map());
 
     stamp_store(-1);

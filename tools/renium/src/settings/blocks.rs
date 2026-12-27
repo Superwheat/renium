@@ -1695,6 +1695,11 @@ impl<'a> BlockStore<'a> {
         (frames.par_iter()).all(|frame| self.frame_bytes(*frame).is_ok())
     }
 
+    /// The digest of `structure_frame`, as the file holds it.
+    pub(super) fn structure_digest(&self) -> [u8; 16] {
+        self.structure.digest
+    }
+
     /// The payload the instances are read from.
     pub(super) fn structure_frame(&self) -> Result<Vec<u8>> {
         self.content(self.structure)

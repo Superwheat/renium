@@ -31,6 +31,7 @@ use crate::project::experience::{
 use crate::project::package_links::{WallyMissing, behind_shared_note, sync_wally_packages_result};
 use crate::project::storage::service_directories;
 use crate::rbx::model::{ProjectPlace, RbxPlaceFormat};
+use crate::settings::bytecode::outline::{Outline, OutlinedFile};
 use crate::studio::automation::PollWait;
 use crate::studio::headless;
 use crate::studio::renium::{self, Kind};
@@ -54,6 +55,7 @@ pub(crate) mod vinegar;
 pub(crate) mod windows_launch;
 
 use build_watch::{package_uses_roblox_ts, roblox_ts_command, should_run_tool, watch_build};
+use place_facts::Marks;
 
 const CLI_DOCS: &str = include_str!("../../../README.md");
 const AGENT_POINTER: &str =
@@ -2723,36 +2725,26 @@ fn project_map_stores(
         let stamp = format!("{}:{modified}", metadata.len());
         let read = nanos(std::time::SystemTime::now());
         let settled = read.saturating_sub(modified) > clock_grain(modified);
-        let kept = cached
-            .and_then(|cache| cache.get("stores")?.get(&key))
-            .filter(|entry| {
-                entry["stamp"] == stamp.as_str()
-                    && entry.get("line").is_some()
-                    && (entry["settled"] == true
-                        || crate::system::files::file_sha256_hex(&store)
-                            .is_ok_and(|digest| entry["digest"] == digest))
-            });
-        let ((line, store_ground), digest) = match kept {
-            Some(entry) => {
-                let text = |key: &str| entry[key].as_str().map(str::to_owned);
-                ((text("line"), text("ground")), text("digest"))
-            }
-            None => {
-                let (line, digest) = project_map_store_line(&store, &label)?;
-                (line, Some(digest))
-            }
+        let before = cached.and_then(|cache| cache.get("stores")?.get(&key));
+        let kept = before.filter(|entry| {
+            entry["stamp"] == stamp.as_str()
+                && entry.get("line").is_some()
+                && (entry["settled"] == true
+                    || OutlinedFile::read(&store, |file| Ok(file.digest()))
+                        .is_ok_and(|digest| entry["digest"] == digest))
+        });
+        let mut entry = match kept {
+            Some(entry) => entry.clone(),
+            None => project_map_store_line(&store, &label, before)?,
         };
-        stores.insert(
-            key,
-            json!({
-                "stamp": stamp, "line": line, "ground": store_ground, "settled": settled,
-                "digest": digest,
-            }),
-        );
-        ground = ground.or(store_ground);
-        if let Some(line) = line {
+        entry["stamp"] = json!(stamp);
+        entry["settled"] = json!(settled);
+        let text = |key: &str| entry[key].as_str().map(str::to_owned);
+        ground = ground.or(text("ground"));
+        if let Some(line) = text("line") {
             lines.push((label, line));
         }
+        stores.insert(key, entry);
     }
     Ok((lines, ground))
 }
@@ -2987,29 +2979,42 @@ fn first_sibling_folder(folder: &str) -> String {
         .join("/")
 }
 
-/// One store's line of the map, without its scripts, and for Workspace where
-/// the ground is; neither when the store has no service root.
-type StoreLine = (Option<String>, Option<String>);
-
-/// The line of a store, and the digest of the file it was read from.
-fn project_map_store_line(store: &Path, service: &str) -> Result<(StoreLine, String)> {
-    use crate::settings::bytecode::outline::Outline;
+/// What the map keeps of a store: its line, its ground and what they were made
+/// from. An edit of values leaves the line of `before` as it is.
+fn project_map_store_line(store: &Path, service: &str, before: Option<&Value>) -> Result<Value> {
     let _span = crate::app::profile::span("project map store line");
-    let of_ground = |outline: &Outline| match outline.root(service) {
-        Some(root) if service == "Workspace" => place_facts::ground_rows(outline, root),
-        _ => place_facts::GroundRows::default(),
-    };
-    let ((outline, values), digest) = Outline::read(
-        store,
-        |outline| of_ground(outline).named(),
-        |property| ["Size", "CFrame"].contains(&property),
-    )?;
+    let version = crate::app::build::VERSION;
+    let before = before.filter(|before| before["version"] == version);
+    OutlinedFile::read(store, |file| {
+        let structure = file.structure();
+        let stands =
+            |before: &&Value| structure.is_some() && json!(structure) == before["structure"];
+        let before = before.filter(stands);
+        let marks = before.and_then(|before| Marks::deserialize(&before["marks"]).ok());
+        let (line, marks) = match before.zip(marks) {
+            Some((before, marks)) => (before["line"].clone(), marks),
+            None => instances_line(&file.outline()?, service),
+        };
+        let values = file.values(&marks.rows(), |name| ["Size", "CFrame"].contains(&name))?;
+        Ok(json!({
+            "line": line, "ground": marks.ground(&values), "marks": marks, "version": version,
+            "structure": structure, "digest": file.digest(),
+        }))
+    })
+}
+
+/// The line of a store with these instances, null where it has no root, and
+/// what its ground is measured at.
+fn instances_line(outline: &Outline, service: &str) -> (Value, Marks) {
     let Some(root) = outline.root(service) else {
-        return Ok(((None, None), digest));
+        return Default::default();
     };
-    let ground = place_facts::ground(&outline, &of_ground(&outline), &values, root);
+    let marks = match service {
+        "Workspace" => Marks::of(outline, root),
+        _ => Marks::default(),
+    };
     let map = InstanceMap {
-        outline: &outline,
+        outline,
         children: outline.children(root, MAP_LEVELS),
     };
     let mut line = match outline.len().saturating_sub(1) {
@@ -3019,14 +3024,14 @@ fn project_map_store_line(store: &Path, service: &str) -> Result<(StoreLine, Str
     if let Some((cut, _)) = line.char_indices().nth(PROJECT_MAP_INSTANCE_CHARS) {
         line.truncate(cut);
     }
-    Ok(((Some(line), ground), digest))
+    (json!(line), marks)
 }
 
 const MAP_LEVELS: usize = 2;
 
 /// The instances of a store as its line of the map lists them.
 struct InstanceMap<'a> {
-    outline: &'a crate::settings::bytecode::outline::Outline,
+    outline: &'a Outline,
     children: ahash::AHashMap<usize, Vec<usize>>,
 }
 
