@@ -1058,11 +1058,13 @@ pub(crate) fn settle_script_paths(
             first.map(|at| paths[at].clone());
         // A script whose form did not change stays in the file both sides have,
         // but not one that held instances at the last sync or on both sides.
+        // Files that lost the store have it in Studio's form only.
+        let lost = sides.lost.contains(&settings_path);
         let [had, files_name, studio_names] = [&baseline_paths, &editor_paths, &studio_paths]
             .map(|paths| paths.values().map(PathBuf::as_path).collect::<HashSet<_>>());
         let merged_paths = paths_as_held(merged_paths, |path| {
             let on_both = [editor, studio].map(|side| side.entries.contains_key(path));
-            let named = files_name.contains(path) && studio_names.contains(path);
+            let named = (lost || files_name.contains(path)) && studio_names.contains(path);
             on_both == [true; 2] && !had.contains(path) && !named
         });
         let merged_store =
@@ -1100,6 +1102,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
+        let no_text = SnapshotEntry::File(Vec::new());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
@@ -1112,7 +1115,9 @@ pub(crate) fn settle_script_paths(
             let (editor_path, studio_path) = match (editor_path, studio_by_merged_id.get(id)) {
                 (Some(editor_path), Some(studio_path)) => (editor_path, studio_path),
                 (Some(path), None) => {
-                    one_sided.push((desired, editor.entries.get(path)));
+                    // Where its text went with the store, Studio gets it empty.
+                    let text = editor.entries.get(path).or(lost.then_some(&no_text));
+                    one_sided.push((desired, text));
                     continue;
                 }
                 (None, Some(path)) => {

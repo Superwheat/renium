@@ -6409,6 +6409,20 @@ pub(crate) fn fixed_wait_seconds(condition: &str) -> Option<f64> {
     (seconds > 0.0).then_some(seconds)
 }
 
+/// The duration that `rbx wait` was given in place of a condition. A bare
+/// number is milliseconds in `inp`, so a long one has to say what it means.
+fn fixed_wait(condition: &str) -> Result<Option<f64>> {
+    let text = condition.trim();
+    let Some(seconds) = fixed_wait_seconds(text) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        seconds <= 60.0 || text.ends_with(['s', 'm']),
+        "write {text}ms or {text}s: a bare number over 60 needs its unit"
+    );
+    run_limit(seconds).map(Some)
+}
+
 /// `rbx wait 30s` waits that long and nothing else: a sampler's window, or
 /// time for the game to move on, without a condition that never holds. A test
 /// passes them itself. What it does not pass, and all of it without one, is
@@ -7886,9 +7900,7 @@ pub(crate) fn type_command(args: TypeArgs) -> Result<()> {
 }
 
 pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
-    if let Some(seconds) = fixed_wait_seconds(&args.condition) {
-        run_limit(seconds)?;
-    } else {
+    if fixed_wait(&args.condition)?.is_none() {
         let checked = check_condition(&asked_condition(args));
         match args.server && screen_condition(&args.condition) {
             true => checked.context("--server reads no screen; leave it out for a path on one")?,
@@ -7902,9 +7914,7 @@ pub(crate) fn check_wait(args: &WaitUntilArgs) -> Result<()> {
 }
 
 pub(crate) fn wait_until_command(args: WaitUntilArgs) -> Result<()> {
-    let fixed = fixed_wait_seconds(&args.condition)
-        .map(run_limit)
-        .transpose()?
+    let fixed = fixed_wait(&args.condition)?
         .map(|seconds| fixed_wait_result(&args.condition, seconds, &args.bridge));
     let condition = match fixed.is_some() {
         true => "true".to_string(),
@@ -8858,6 +8868,12 @@ mod play_state_tests {
         assert_eq!(result_run_seconds(400.0, 50.0), 350.0);
         assert_eq!(wait_probe_run_limit(5.0, 300.0, true), 300.0);
         assert_eq!(fixed_wait_seconds("5000s"), Some(5000.0));
+        for (said, seconds) in [("30", 30.0), ("3500ms", 3.5), ("90s", 90.0), ("2m", 120.0)] {
+            assert_eq!(fixed_wait(said).unwrap(), Some(seconds));
+        }
+        for said in ["3500", "90", "5000s"] {
+            assert!(fixed_wait(said).is_err(), "{said}");
+        }
     }
 
     #[test]

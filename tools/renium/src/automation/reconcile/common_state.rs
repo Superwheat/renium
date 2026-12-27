@@ -3191,6 +3191,8 @@ pub(crate) fn pulled_edits(
     }
     let went = super::lost_stores::leave_what_moved(&mut project, &baseline, &stores, lost)?;
     (baseline.entries).extend(went.iter().filter_map(|path| unknown.remove_entry(path)));
+    let sides = [&mut project, &mut baseline];
+    super::lost_stores::leave_what_a_push_moved(sides, studio, &stores, lost)?;
     let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
     differences.extend(put_back.paths);
     for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {
