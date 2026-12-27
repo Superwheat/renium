@@ -406,14 +406,42 @@ pub(crate) fn has_studio_window(pid: u32) -> bool {
     crate::studio::headless::of(pid).is_none()
 }
 
+/// Closes the toolbar that the device emulator shows above the view, where it
+/// is open.
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar(pid)?)
+    use crate::studio::native::serializer;
+    if !has_studio_window(pid) {
+        return Ok(false);
+    }
+    let title = serializer::target_name(pid, "")?;
+    let shown = |request: &str| -> Result<bool> {
+        Ok(serializer::studio_plugins(pid, &title, request)? == "true")
+    };
+    if !shown("device-toolbar\nclose")? {
+        return Ok(false);
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while shown("device-toolbar")? {
+        anyhow::ensure!(
+            std::time::Instant::now() < until,
+            "Device toolbar still visible"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(true)
 }
 
 #[cfg(windows)]
 pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-    Ok(has_studio_window(pid) && platform::close_device_emulator_toolbar_when_visible(pid)?)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        if close_device_emulator_toolbar(pid)? {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(false)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -931,9 +959,9 @@ mod platform {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-        TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-        UIA_ClassNamePropertyId, UIA_InvokePatternId, UIA_NamePropertyId,
-        UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
+        TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
+        UIA_InvokePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+        UIA_ProcessIdPropertyId,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -951,8 +979,8 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EnumChildWindows, EnumWindows,
-        GA_PARENT, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW,
-        GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
+        GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetMessageW, GetWindow,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
         IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE,
         SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SendMessageTimeoutW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP,
@@ -2034,70 +2062,6 @@ mod platform {
         Ok(StartupNoticeInvoke::Invoked)
     }
 
-    /// The toolbar stands beside the view, so the windows around that are
-    /// searched from the inside out: all of Studio takes seconds beside a
-    /// running game.
-    fn device_emulator_close_button(
-        automation: &IUIAutomation,
-        (top, title): (isize, &str),
-        pid: u32,
-    ) -> Result<Option<IUIAutomationElement>> {
-        let identified = |id: &str| {
-            unsafe {
-                automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
-            }
-            .context("Could not create the device toolbar query")
-        };
-        let device_list_condition = identified("DeviceList")?;
-        let mut size = None;
-        let mut around = Vec::new();
-        let mut window = viewport_candidate((top, title), pid)
-            .ok()
-            .flatten()
-            .map_or(top, |view| view.hwnd);
-        while window != top && window != 0 {
-            let now = client_size(window as HWND);
-            if size.replace(now).is_some_and(|inner| inner != now) {
-                around.push(window);
-            }
-            window = unsafe { GetAncestor(window as HWND, GA_PARENT) } as isize;
-        }
-        around.push(top);
-        let all = unsafe { automation.CreateTrueCondition()? };
-        let cache = unsafe { automation.CreateCacheRequest()? };
-        unsafe {
-            cache.SetTreeScope(TreeScope_Children)?;
-            cache.AddProperty(UIA_AutomationIdPropertyId)?;
-        }
-        let Some(device_list) = around.into_iter().find_map(|window| unsafe {
-            let root = automation
-                .ElementFromHandle(AutomationHwnd(window as HWND))
-                .ok()?;
-            if let Ok(list) = root.FindFirst(TreeScope_Children, &device_list_condition) {
-                return Some(list);
-            }
-            let bars = root
-                .FindAllBuildCache(TreeScope_Children, &all, &cache)
-                .ok()?;
-            (0..bars.Length().ok()?).find_map(|i| {
-                let items = bars.GetElement(i).ok()?.GetCachedChildren().ok()?;
-                (0..items.Length().ok()?).find_map(|j| {
-                    let item = items.GetElement(j).ok()?;
-                    (item.CachedAutomationId().ok()? == "DeviceList").then_some(item)
-                })
-            })
-        }) else {
-            return Ok(None);
-        };
-        let walker = unsafe { automation.ControlViewWalker() }
-            .context("Could not inspect the device toolbar")?;
-        let toolbar = unsafe { walker.GetParentElement(&device_list) }
-            .context("Could not locate the device toolbar")?;
-        unsafe { toolbar.FindFirst(TreeScope_Children, &identified("CloseButton")?) }
-            .map(Some)
-            .context("Device toolbar has no close button")
-    }
-
     fn package_changes_ok_button(
         automation: &IUIAutomation,
         top: isize,
@@ -2138,46 +2102,6 @@ mod platform {
             return Ok(Some((dialog, button)));
         }
         Ok(None)
-    }
-
-    pub fn close_device_emulator_toolbar(pid: u32) -> Result<bool> {
-        let (top, _, title) = main_studio_window(pid)?;
-        let _com = ComGuard::initialize()?;
-        // SAFETY: COM is initialized for this thread and CUIAutomation is an in-process COM class.
-        let automation: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .context("Could not start Windows UI Automation")?;
-        let Some(button) = device_emulator_close_button(&automation, (top, &title), pid)? else {
-            return Ok(false);
-        };
-        // SAFETY: the queried element advertises the Invoke pattern for its close action.
-        let invoke: IUIAutomationInvokePattern =
-            unsafe { button.GetCurrentPatternAs(UIA_InvokePatternId) }
-                .context("The device emulator close button is not invokable")?;
-        // SAFETY: invoking the accessibility action is equivalent to pressing the visible button.
-        unsafe { invoke.Invoke() }.context("Could not close the device emulator toolbar")?;
-        use windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE;
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            match unsafe { button.CurrentIsOffscreen() } {
-                Ok(hidden) if hidden.as_bool() => return Ok(true),
-                Err(e) if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE => return Ok(true),
-                Err(e) => return Err(e.into()),
-                _ if std::time::Instant::now() >= until => bail!("Device toolbar still visible"),
-                _ => std::thread::sleep(std::time::Duration::from_millis(25)),
-            }
-        }
-    }
-
-    pub fn close_device_emulator_toolbar_when_visible(pid: u32) -> Result<bool> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            if close_device_emulator_toolbar(pid)? {
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        Ok(false)
     }
 
     pub fn watch_package_changes_dialog(
