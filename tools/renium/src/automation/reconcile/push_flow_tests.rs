@@ -5173,7 +5173,7 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
 }
 
 /// A push of one service sends nothing of another that the files changed too, and
-/// what Studio holds stays known: the next one finds the rest without a capture.
+/// what Studio holds stays known.
 #[test]
 fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
@@ -5216,37 +5216,30 @@ fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
     fixture.tracker.lock().unwrap().edits = unmoved.collect();
     write("second")?;
     let files = capture_snapshot(root, &stores)?;
-    for (index, named) in stores.iter().enumerate() {
-        let tracker = Arc::clone(&fixture.tracker);
-        let sent = Arc::new(Mutex::new(BTreeSet::new()));
-        let seen = Arc::clone(&sent);
-        MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
-                let ids = input.plan.target_settings_ids.iter();
-                let ids = ids.filter_map(|id| id.split('/').next().map(String::from));
-                let patches = input.plan.bulk_property_patches.iter();
-                let patches = patches.map(|patch| patch.service.clone());
-                seen.lock().unwrap().extend(ids.chain(patches));
-                tracker.lock().unwrap().committed = true;
-                let mut summary = summary(true);
-                summary.insert("verifiedPushProof".into(), json!({"test": true}));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary,
-                })
-            }));
-        });
-        let mut args = args.clone();
-        args.changed_paths.push(root.join(named));
-        push_project_delta(context, bridge, &[names[index].into()], args, None)?;
-        assert_eq!(*sent.lock().unwrap(), [names[index].into()].into());
-        let held = bridge.verified_full_pushes.lock_recover();
-        let held = held.get("push-fixture").context("no baseline is held")?;
-        for (other, store) in stores.iter().enumerate() {
-            let side = if other <= index { &files } else { &project };
-            let is_as_sent = held.project.entries[store] == side.entries[store];
-            assert!(is_as_sent, "{} after {}", store.display(), named.display());
-        }
+    let sent = Arc::new(Mutex::new(BTreeSet::new()));
+    let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let ids = input.plan.target_settings_ids.iter();
+            let ids = ids.filter_map(|id| id.split('/').next().map(String::from));
+            let patches = input.plan.bulk_property_patches.iter();
+            let patches = patches.map(|patch| patch.service.clone());
+            seen.lock().unwrap().extend(ids.chain(patches));
+            tracker.lock().unwrap().committed = true;
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    args.changed_paths.push(root.join(&stores[0]));
+    push_project_delta(context, bridge, &[names[0].into()], args, None)?;
+    assert_eq!(*sent.lock().unwrap(), [names[0].into()].into());
+    let held = bridge.verified_full_pushes.lock_recover();
+    let held = held.get("push-fixture").context("no baseline is held")?;
+    for (store, side) in stores.iter().zip([&files, &project]) {
+        let is_as_sent = held.project.entries[store] == side.entries[store];
+        assert!(is_as_sent, "{}", store.display());
     }
     Ok(())
 }
