@@ -1337,6 +1337,15 @@ struct EditorServiceChangeGenerations {
     absent_roots: Vec<NewRoots>,
 }
 
+/// What a push asks of the packages around the roots it adds, with the answer
+/// that came beside the one for the roots.
+pub(crate) struct AskedBeside {
+    pub(crate) targets: Vec<Value>,
+    pub(crate) answer: Value,
+}
+
+const ROOTS_QUESTION: &str = "getEditorServiceChangeGenerations";
+
 /// So many ids of new roots go in one request; Studio goes on between two.
 const ROOT_IDS_ASKED: usize = 10_000;
 
@@ -1381,18 +1390,32 @@ fn editor_service_change_generations(
     bridge: &BridgeServer,
     services: &[String],
     roots: &[NewRoots],
+    beside: Option<&mut AskedBeside>,
 ) -> Result<EditorServiceChangeGenerations> {
     let started = Instant::now();
     let mut absent_roots = roots.to_vec();
     let mut result = Value::Null;
-    for part in asked_in_parts(roots) {
+    let parts = asked_in_parts(roots);
+    let mut beside = beside.filter(|_| parts.len() == 1);
+    for part in parts {
         let (numbers, asked): (Vec<_>, Vec<_>) = part.into_iter().unzip();
         let answer = if result.is_null() {
-            ask_for_roots(bridge, services, &asked, true)?
+            let mut steps = vec![(ROOTS_QUESTION, roots_question(services, &asked, true))];
+            steps.extend(beside.as_ref().map(|beside| {
+                let targets = json!({ "targets": beside.targets });
+                (crate::editor::sync::PACKAGES_QUESTION, targets)
+            }));
+            let mut answers = bridge.call_in_turn(steps)?.into_iter();
+            let answer = answers.next().unwrap_or_default();
+            if let Some((beside, packages)) = beside.take().zip(answers.next()) {
+                beside.answer = packages;
+            }
+            answer
         } else {
             let services = asked.iter().map(|above| above.service.clone());
             let services = Vec::from_iter(services.collect::<HashSet<_>>());
-            ask_for_roots(bridge, &services, &asked, !bridge.takes_many_at_once())?
+            let question = roots_question(&services, &asked, !bridge.takes_many_at_once());
+            bridge.call(ROOTS_QUESTION, question)?
         };
         let absent = absent_names(&answer, &asked)?;
         for ((number, above), absent) in numbers.into_iter().zip(&asked).zip(absent) {
@@ -1445,12 +1468,7 @@ fn editor_service_change_generations(
 
 /// `for_older` plugins it also has the names and ids by service, which they
 /// read instead.
-fn ask_for_roots(
-    bridge: &BridgeServer,
-    services: &[String],
-    asked: &[NewRoots],
-    for_older: bool,
-) -> Result<Value> {
+fn roots_question(services: &[String], asked: &[NewRoots], for_older: bool) -> Value {
     let mut request = json!({ "services": services, "roots": asked });
     let below_services = || asked.iter().filter(|above| above.is_service());
     if for_older {
@@ -1462,7 +1480,7 @@ fn ask_for_roots(
             .map(|above| (above.service.clone(), json!(above.roots)))
             .collect();
     }
-    bridge.call("getEditorServiceChangeGenerations", request)
+    request
 }
 
 /// For each of the `asked`, the names of the new roots that Studio's
@@ -1517,7 +1535,7 @@ fn capture_editor_package_preflight_live<'a>(
 ) -> Result<EditorPackagePreflightLive<'a>> {
     let first = match attempt.first {
         Some(first) => first,
-        None => editor_service_change_generations(bridge, service_names, asked)?,
+        None => editor_service_change_generations(bridge, service_names, asked, None)?,
     };
     // New roots replace nothing, so the packages beside them stay as they are.
     let retains = |(service, has_link): (&String, &bool)| {
@@ -1937,7 +1955,7 @@ fn plan_editor_package_root_retention(
         guard.finish(false)?;
     }
     let services = live_generations.keys().cloned().collect::<Vec<_>>();
-    let generations = editor_service_change_generations(bridge, &services, &[])?.generations;
+    let generations = editor_service_change_generations(bridge, &services, &[], None)?.generations;
     if generations != live_generations {
         bail!("Studio changed while Renium captured the package snapshot; retry the sync");
     }
@@ -2279,6 +2297,7 @@ pub(crate) struct BinaryImportSelection {
     additive_roots: Vec<NewRoots>,
     pub(crate) fallback_reason: Option<ServiceReaderFallback>,
     first_generation: Option<EditorServiceChangeGenerations>,
+    beside: Option<AskedBeside>,
 }
 
 impl BinaryImportSelection {
@@ -2295,10 +2314,17 @@ impl BinaryImportSelection {
     /// The instances below a service that the import adds to, for a look at
     /// the packages around them.
     pub(crate) fn holders(&self) -> Vec<Value> {
-        (self
-            .additive_roots
-            .iter()
-            .filter(|above| !above.is_service()))
+        holders_of(&self.additive_roots)
+    }
+
+    /// What Studio said of these beside the roots.
+    pub(crate) fn take_beside(&mut self) -> Option<AskedBeside> {
+        self.beside.take()
+    }
+}
+
+fn holders_of(roots: &[NewRoots]) -> Vec<Value> {
+    (roots.iter().filter(|above| !above.is_service()))
         .map(|above| {
             json!({
                 "service": above.service,
@@ -2309,7 +2335,6 @@ impl BinaryImportSelection {
             })
         })
         .collect()
-    }
 }
 
 /// Whether a place is in one of `roots`.
@@ -2333,11 +2358,13 @@ fn read_additive_generation(
     bridge: &BridgeServer,
     services: &mut HashSet<String>,
     roots: &mut Vec<NewRoots>,
+    beside: Option<&mut AskedBeside>,
 ) -> Result<EditorServiceChangeGenerations> {
     let mut first = editor_service_change_generations(
         bridge,
         &services.iter().cloned().collect::<Vec<_>>(),
         roots,
+        beside,
     )
     .map_err(|error| {
         crate::app::output::log_global(
@@ -2372,6 +2399,7 @@ pub(crate) fn refresh_import_after_review(
             bridge,
             &mut plan.services,
             &mut plan.additive_roots,
+            None,
         )?);
         if plan.services.is_empty() {
             *selection = None;
@@ -2431,8 +2459,16 @@ pub(crate) fn select_editor_binary_import(
     }
     // A root upsert is also used for edits to an existing instance. Its live
     // existence decides whether there is any binary import work at all.
+    let mut beside = None;
     let first_generation = if only_additive {
-        let first = read_additive_generation(bridge, &mut services, &mut additive_roots)?;
+        // As if Studio lacks them all; where it does not, the push asks again.
+        if missing.is_none() {
+            let holders = holders_of(&additive_roots);
+            let makes = places_within(&additive_roots);
+            beside = crate::editor::sync::asked_beside_roots(args, changes, holders, makes);
+        }
+        let first =
+            read_additive_generation(bridge, &mut services, &mut additive_roots, beside.as_mut())?;
         if services.is_empty() {
             crate::app::output::log_global(
                 5,
@@ -2483,6 +2519,7 @@ pub(crate) fn select_editor_binary_import(
         additive_roots,
         fallback_reason,
         first_generation,
+        beside,
     }))
 }
 
@@ -3209,6 +3246,7 @@ fn build_editor_binary_import_for_services(
         additive_roots,
         fallback_reason,
         first_generation,
+        beside: _,
     } = selection;
     let additive_roots = &additive_roots;
     let project_root = resolve_project_root_if_present(&args.project.project_root)?;
@@ -3325,7 +3363,10 @@ fn build_editor_binary_import_for_services(
     } else {
         let first = for_request(|| {
             first_generation.map_or_else(
-                || editor_service_change_generations(bridge, &ordered_services, additive_roots),
+                || {
+                    let services = &ordered_services;
+                    editor_service_change_generations(bridge, services, additive_roots, None)
+                },
                 Ok,
             )
         });

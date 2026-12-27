@@ -574,6 +574,7 @@ fn failed_unread_preparation_stops_before_snapshot_export() -> Result<()> {
             additive_roots: Vec::new(),
             fallback_reason: Some(ServiceReaderFallback::Disabled),
             first_generation: None,
+            beside: None,
         },
         HashMap::new(),
     );
@@ -784,7 +785,7 @@ fn many_new_roots_are_asked_for_in_parts() {
     });
     let services = ["Workspace", "Lighting"].map(String::from);
     let found =
-        editor_service_change_generations(&bridge, &services, &[part, row.clone()]).unwrap();
+        editor_service_change_generations(&bridge, &services, &[part, row.clone()], None).unwrap();
     drop(bridge);
     let asked = peer.join().unwrap();
     assert_eq!(
@@ -1386,6 +1387,7 @@ fn additive_import_with_outside_reference_skips_unstaged_sibling_script_sources(
             additive_roots: vec![new_roots(&[service], &[1], &[("AltSpawnRef", "alt")])],
             fallback_reason: Some(ServiceReaderFallback::Disabled),
             first_generation: None,
+            beside: None,
         };
         let bridge = fixture();
         let stream = connect(&bridge, 0, edit_info("additive-outside-ref", 31));
@@ -1481,6 +1483,7 @@ fn weld_import(service: &'static str, held: Value) -> Result<EditorBinaryImport>
         additive_roots: Vec::new(),
         fallback_reason: None,
         first_generation: None,
+        beside: None,
     };
     let import = build_editor_binary_import_with_documents(
         &args,

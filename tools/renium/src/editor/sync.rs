@@ -83,7 +83,8 @@ use crate::studio::native::editor::{
     send_editor_change_batches,
 };
 use crate::studio::native::import::{
-    BinaryImportSelection, build_editor_binary_import_with_documents, select_editor_binary_import,
+    AskedBeside, BinaryImportSelection, build_editor_binary_import_with_documents,
+    select_editor_binary_import,
 };
 use crate::system::LockRecover;
 use crate::system::files::{
@@ -941,6 +942,7 @@ pub(super) mod transaction_recovery_tests {
                 "generations": {"ReplicatedStorage": 7},
                 "hasPackageLinks": {"ReplicatedStorage": false},
                 "absentRoots": [[]],
+                "next": {"packages": []},
             }});
             let lacking = json!({"ok": true, "result": {"packages": [], "missing": [1, 2, 3, 4]}});
             for synced in [false, true] {
@@ -1029,6 +1031,35 @@ pub(super) mod transaction_recovery_tests {
         let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
         assert!(format!("{error:#}").contains("enough"), "{error:#}");
         assert_eq!(peer.join().unwrap()[1]["changeCount"], 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_instance_and_the_packages_around_it_are_one_question() {
+        let answer = json!({"ok": true, "result": {
+            "generations": {"Workspace": 7},
+            "hasPackageLinks": {"Workspace": false},
+            "absentRoots": [["Lid"]],
+            "next": {"packages": []},
+        }});
+        let refusal = json!({"ok": false, "error": "enough"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("getEditorServiceChangeGenerations", answer),
+            ("requestEditorPushReview", refusal),
+        ]);
+        let (root, mut args) = edited_crate();
+        args.edited_values.clear();
+        args.target_settings_ids = vec!["Lid".to_string()];
+        args.exact_target_ids = false;
+        args.yes = false;
+        let error = push_editor_changes_with_warm_bridge(args, &bridge).unwrap_err();
+        assert!(format!("{error:#}").contains("enough"), "{error:#}");
+        let next = &peer.join().unwrap()[0]["next"];
+        assert_eq!(next["method"], "getEditorMutationPackages");
+        assert_eq!(
+            next["params"]["targets"][0]["pathSegments"],
+            json!(["Workspace", "Crate"])
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1488,31 +1519,29 @@ fn ask_for_values(
     }
 }
 
-/// The packages that the `targets` of the push `args` are in. The places that
-/// Studio lacks go to `missing`; what holds what is sent has to be there.
-fn owners_of_targets(
-    mut targets: Vec<Value>,
+/// Whether the push names files whose instances, or what holds these, Studio
+/// may lack.
+fn names_files(args: &PushEditorChangesArgs) -> bool {
+    !sends_an_edit(args)
+        && args.told.is_some()
+        && (args.target_settings_ids.is_empty() || args.targets_extend_paths)
+}
+
+/// Adds to the `targets` of the push `args` what it asks of them beside their
+/// packages, and what has to hold them in Studio.
+fn complete_targets(
+    targets: &mut Vec<Value>,
     changes: &EditorChangeSet,
     args: &PushEditorChangesArgs,
-    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
-    bridge: &BridgeServer,
-) -> Result<Vec<EditorPackageTarget>> {
-    let own = targets.len();
+) {
     if args.sent_edit.is_none()
         && args.sends_parts_of_stores()
         && let Some(found) = &args.found
     {
-        ask_for_values(
-            &mut targets,
-            changes,
-            found.lock_recover().own_places.as_ref(),
-        );
+        ask_for_values(targets, changes, found.lock_recover().own_places.as_ref());
     }
-    let edits = sends_an_edit(args);
-    let names_files = !edits
-        && args.told.is_some()
-        && (args.target_settings_ids.is_empty() || args.targets_extend_paths);
-    for change in (changes.instance_changes.iter()).filter(|_| edits || names_files) {
+    let tells = sends_an_edit(args) || names_files(args);
+    for change in changes.instance_changes.iter().filter(|_| tells) {
         let above = change.instances.iter().filter(|row| row.anchor_only);
         targets.extend(above.map(|row| {
             json!({
@@ -1522,8 +1551,48 @@ fn owners_of_targets(
             })
         }));
     }
-    let timeout = Some(Duration::from_secs(20));
-    let found = discover_editor_mutation_packages_with_timeout(bridge, &targets, None, timeout)?;
+}
+
+/// The question for the packages of a push that `makes` new instances below
+/// `holders`, to go beside the one for these instances.
+pub(crate) fn asked_beside_roots(
+    args: &PushEditorChangesArgs,
+    changes: &EditorChangeSet,
+    holders: Vec<Value>,
+    makes: impl Fn(&[String], &[usize]) -> bool,
+) -> Option<AskedBeside> {
+    let mut targets = holders;
+    targets.extend(editor_mutation_package_targets(changes, None, makes));
+    complete_targets(&mut targets, changes, args);
+    (1..=INSTANCE_BATCH_SIZE)
+        .contains(&targets.len())
+        .then_some(AskedBeside {
+            targets,
+            answer: Value::Null,
+        })
+}
+
+/// The packages that the `targets` of the push `args` are in, which Studio
+/// may have told `beside` another answer. The places that it lacks go to
+/// `missing`; what holds what is sent has to be there.
+fn owners_of_targets(
+    mut targets: Vec<Value>,
+    changes: &EditorChangeSet,
+    args: &PushEditorChangesArgs,
+    missing: &mut HashSet<(Vec<String>, Vec<usize>)>,
+    (bridge, beside): (&BridgeServer, Option<AskedBeside>),
+) -> Result<Vec<EditorPackageTarget>> {
+    let own = targets.len();
+    complete_targets(&mut targets, changes, args);
+    let mut beside = beside.filter(|beside| !beside.answer.is_null() && beside.targets == targets);
+    let found = mutation_packages(bridge, &targets, |params| match beside.take() {
+        Some(beside) => Ok(beside.answer),
+        None => {
+            let timeout = Some(Duration::from_secs(20));
+            let edit = BridgeTarget::Edit;
+            bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
+        }
+    })?;
     for held in found.held {
         if let Some(id) = targets[held.number - 1]["settingsId"].as_str() {
             held.tell(id, args);
@@ -1545,7 +1614,7 @@ fn owners_of_targets(
     if synced_before(args, &lacking)? {
         return Err(EditedAreMissing(lacking).into());
     }
-    if names_files {
+    if names_files(args) {
         let lacks = |path: &[String], ordinals: &[usize]| {
             let place = (path.to_vec(), ordinals.to_vec());
             above.contains(&place) || missing.contains(&place)
@@ -1909,6 +1978,24 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     runtime_id: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<EditorMutationPackages> {
+    let edit = BridgeTarget::Edit;
+    mutation_packages(bridge, targets, |params| match runtime_id {
+        Some(id) => {
+            bridge.call_for_runtime_with_timeout(PACKAGES_QUESTION, params, edit, id, timeout)
+        }
+        None => {
+            bridge.call_for_selector_with_timeout(PACKAGES_QUESTION, params, edit, None, timeout)
+        }
+    })
+}
+
+pub(crate) const PACKAGES_QUESTION: &str = "getEditorMutationPackages";
+
+fn mutation_packages(
+    bridge: &BridgeServer,
+    targets: &[Value],
+    mut ask: impl FnMut(Value) -> Result<Value>,
+) -> Result<EditorMutationPackages> {
     let mut packages = BTreeMap::new();
     let (mut missing, mut unsure, mut held) = (Vec::new(), Vec::new(), Vec::new());
     let mut before = 0;
@@ -1918,25 +2005,8 @@ pub(crate) fn discover_editor_mutation_packages_with_timeout(
     };
     while before < targets.len() {
         let chunk = batch_of_whole_groups(&targets[before..], most);
-        let params = json!({ "targets": chunk });
-        let value = if let Some(runtime_id) = runtime_id {
-            bridge.call_for_runtime_with_timeout(
-                "getEditorMutationPackages",
-                params,
-                BridgeTarget::Edit,
-                runtime_id,
-                timeout,
-            )?
-        } else {
-            bridge.call_for_selector_with_timeout(
-                "getEditorMutationPackages",
-                params,
-                BridgeTarget::Edit,
-                None,
-                timeout,
-            )?
-        };
-        let result: EditorMutationPackages = serde_json::from_value(value)
+        let answer = ask(json!({ "targets": chunk }))?;
+        let result: EditorMutationPackages = serde_json::from_value(answer)
             .context("Studio returned invalid mutation package targets")?;
         missing.extend(result.missing.iter().map(|number| before + number));
         unsure.extend(result.unsure.iter().map(|number| before + number));
@@ -6318,9 +6388,12 @@ fn push_with_reader_platform(
             crate::automation::reconcile::last_synced_store(&last.state, service)
         })?;
     }
-    let selected = (args.edited_values.is_empty() || !looks_up)
+    let mut selected = (args.edited_values.is_empty() || !looks_up)
         .then(|| select(&changes, None))
         .transpose()?;
+    let beside = (selected.iter_mut().flatten())
+        .next()
+        .and_then(BinaryImportSelection::take_beside);
     if let Some(selection) = &selected {
         let makes = selection.as_ref().map(BinaryImportSelection::makes);
         tell_of_created(&mut changes, &stores_root, |_, segments, ordinals| {
@@ -6349,7 +6422,8 @@ fn push_with_reader_platform(
     };
     let made = missing.len();
     if !ownership_targets.is_empty() {
-        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, bridge)?;
+        let asking = (bridge, beside);
+        packages = owners_of_targets(ownership_targets, &changes, &args, &mut missing, asking)?;
     }
     if let (Some(told), Some(scripts)) = (&args.told, sent_scripts) {
         let instances = SentParts::instances_of(&changes, projection);
