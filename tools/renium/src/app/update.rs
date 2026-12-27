@@ -3971,6 +3971,7 @@ mod result_tests {
                 scope.spawn(|| {
                     while !written.load(Ordering::Relaxed) {
                         helper_reservation_in(&path).unwrap();
+                        thread::sleep(Duration::from_millis(1));
                     }
                 });
             }
