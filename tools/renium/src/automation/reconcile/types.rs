@@ -608,6 +608,11 @@ impl VerifiedFullPush {
         (self.sourcemap.as_ref().map(|_| &self.proof)).or(pulled)
     }
 
+    /// Asks where Studio moved since then, with a proof of what it holds now.
+    fn where_studio_moved(&self) -> Value {
+        json!({"start": false, "capturePushProof": true, "scopeFrom": self.since()})
+    }
+
     /// The proof what Studio moved counts from: that of the pull, else its own.
     pub(super) fn since(&self) -> &Value {
         self.pulled_proof().unwrap_or(&self.proof)
@@ -1696,22 +1701,27 @@ pub(crate) fn pull_baseline<'a>(
         None => None,
     };
     if let Some(unsent) = unsent.filter(|unsent| unsent.is_empty() || !args.replace_local) {
-        let as_pulled = (held.as_ref())
-            .filter(|entry| entry.sourcemap.is_some() && entry.left.files.is_empty());
-        let unchanged = match as_pulled {
-            Some(entry) => {
-                pin_edit_runtime(context, bridge)?;
-                let held = json!({
-                    "start": false,
-                    "verifyPushProof": entry.proof,
-                    "retainSeconds": BASELINE_IDLE.as_secs(),
-                    "recordSyncCompletion": true,
-                });
-                proof_matches(&pending.beside(bridge, runtime, held)?)
+        let mut state = None;
+        if let Some(entry) = held.as_ref() {
+            pin_edit_runtime(context, bridge)?;
+            let mut asked = entry.where_studio_moved();
+            let as_pulled = entry.sourcemap.is_some() && entry.left.files.is_empty();
+            if as_pulled {
+                asked["verifyPushProof"] = entry.proof.clone();
+                asked["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
+                asked["recordSyncCompletion"] = json!(true);
             }
-            None => false,
-        };
-        if unchanged && let Some(mut entry) = held.take() {
+            let mut told = pending.beside(bridge, runtime, asked)?;
+            let unchanged = as_pulled && proof_matches(&told);
+            if !unchanged && told["pushProofScope"].is_null() {
+                // An older plugin answers only whether it holds the proof.
+                told = pending.beside(bridge, runtime, entry.where_studio_moved())?;
+            }
+            state = (!unchanged).then_some(told);
+        }
+        if state.is_none()
+            && let Some(mut entry) = held.take()
+        {
             // Studio still holds the proof it held when it and these files
             // were one, and the files are still those files: a capture would
             // find nothing to write.
@@ -1723,7 +1733,7 @@ pub(crate) fn pull_baseline<'a>(
                 .insert(runtime.to_string(), entry);
             return Ok(Some(PullBaseline::Unchanged(unsent)));
         }
-        match plan_scoped_pull(context, bridge, &mut held, None, Some(pending)) {
+        match plan_scoped_pull(context, bridge, &mut held, None, state) {
             Ok(Some(mut scoped)) => {
                 scoped.unsent = unsent;
                 return Ok(Some(PullBaseline::Scoped(Box::new(scoped))));
@@ -2361,24 +2371,21 @@ pub(crate) struct LiveChanges<'a> {
 
 /// Has Studio take a new proof under the held proof's observation and, where
 /// it can say which services moved between the two, plans a pull of those: in
-/// a `live` session of those it changed, whatever Studio can say.
+/// a `live` session of those it changed, whatever Studio can say. `told` is
+/// what Studio said to that, where it was asked already.
 pub(crate) fn plan_scoped_pull(
     context: &BoundContext,
     bridge: &BridgeServer,
     held: &mut Option<VerifiedFullPush>,
     live: Option<&LiveChanges<'_>>,
-    pending: Option<&mut crate::automation::runtime::PendingChanges<'_>>,
+    told: Option<Value>,
 ) -> Result<Option<ScopedPull>> {
     let (Some(entry), Some(runtime)) = (held.as_ref(), context.runtime_id.as_deref()) else {
         return Ok(None);
     };
-    let asked = json!({"start": false, "capturePushProof": true, "scopeFrom": entry.since()});
-    let state = match pending {
-        Some(pending) => {
-            pin_edit_runtime(context, bridge)?;
-            pending.beside(bridge, runtime, asked)?
-        }
-        None => studio_change_state(bridge, runtime, asked)?,
+    let state = match told {
+        Some(told) => told,
+        None => studio_change_state(bridge, runtime, entry.where_studio_moved())?,
     };
     let not_scoped = |reason: &str| {
         log_global(

@@ -647,19 +647,16 @@ impl PendingChanges<'_> {
         &mut self,
         bridge: &BridgeServer,
         runtime: &str,
-        mut params: Value,
+        params: Value,
     ) -> Result<Value> {
-        if self.state.is_some() {
-            return super::reconcile::studio_change_state(bridge, runtime, params);
-        }
-        let method = "getStudioChangeState";
-        params["attachTerrainRelay"] = json!(true);
         let pending = json!({ "services": self.services, "start": false });
-        let mut answers = bridge.call_in_turn(vec![(method, pending), (method, params)])?;
-        let answer = answers.pop().context("Studio left a request unanswered")?;
-        self.state = answers.pop();
-        ensure_plugin_api_ok(&answer)?;
-        super::reconcile::observe_offered_terrain(bridge, runtime, &answer);
+        let steps = match self.state {
+            Some(_) => Vec::new(),
+            None => vec![("getStudioChangeState", pending)],
+        };
+        let (mut before, answer) =
+            super::reconcile::studio_change_state_after(bridge, runtime, steps, params)?;
+        self.state = self.state.take().or_else(|| before.pop());
         Ok(answer)
     }
 

@@ -306,7 +306,8 @@ pub(crate) fn fit_in_one(steps: &[(&str, Value)], more: usize) -> Result<bool> {
 }
 
 /// What only asks Studio something, with which another step may go.
-const QUESTIONS: [&str; 4] = [
+const QUESTIONS: [&str; 5] = [
+    "getEditorNamesakes",
     "getLiveSourceBatch",
     "getEditorMutationPackages",
     "getEditorServiceChangeGenerations",
@@ -4007,7 +4008,7 @@ impl BridgeServer {
     /// request, for each is a frame of Studio, where they fit in one and the
     /// plugin takes them so.
     pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
-        self.finish_in_turn(steps, None)
+        self.finish_in_turn(steps, None, None)
     }
 
     /// The same for `steps` that Studio may have run already: then `first` is
@@ -4016,6 +4017,7 @@ impl BridgeServer {
         &self,
         steps: Vec<(&str, Value)>,
         first: Option<Value>,
+        runtime_id: Option<&str>,
     ) -> Result<Vec<Value>> {
         let timeout = (steps
             .iter()
@@ -4035,7 +4037,9 @@ impl BridgeServer {
                         params["next"] = std::mem::take(&mut together);
                     }
                     let target = default_method_target(method);
-                    self.call_for_selector_with_timeout(method, params, target, None, timeout)?
+                    self.call_for_selector_runtime_with_timeout(
+                        method, params, target, None, runtime_id, timeout,
+                    )?
                 }
             };
             taken = (answer.as_object_mut()).and_then(|answer| answer.remove("next"));

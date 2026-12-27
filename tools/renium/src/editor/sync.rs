@@ -2604,7 +2604,7 @@ impl<'a> EditorTransaction<'a> {
                 params.as_object_mut().and_then(|p| p.remove("commit"));
             }
         }
-        self.bridge.finish_in_turn(steps, first)
+        self.bridge.finish_in_turn(steps, first, None)
     }
 
     /// Begins it in Studio, if nothing did, with the first `steps` of the push

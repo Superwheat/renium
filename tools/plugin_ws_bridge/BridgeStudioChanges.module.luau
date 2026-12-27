@@ -6275,7 +6275,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					params.skipTerrainIfWorkspaceOverflow == true
 				)
 			end
-			if params.start ~= true and params.retainPushProof == nil then
+			-- Where it does not hold, the answer goes on to tell what changed.
+			if params.start ~= true and params.retainPushProof == nil
+				and (pushProofMatches or params.capturePushProof ~= true) then
 				-- Each answer keeps the listeners of a retained proof as long again.
 				local retainSeconds = tonumber(params.retainSeconds)
 				if pushProofMatches and retainSeconds ~= nil then

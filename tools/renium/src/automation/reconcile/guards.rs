@@ -253,6 +253,25 @@ pub(crate) fn studio_change_state(
     Ok(state)
 }
 
+/// The same after `steps`, with what Studio answers to these: in one request
+/// where they fit in one.
+pub(crate) fn studio_change_state_after(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    mut steps: Vec<(&'static str, Value)>,
+    mut request: Value,
+) -> Result<(Vec<Value>, Value)> {
+    request["attachTerrainRelay"] = json!(true);
+    steps.push(("getStudioChangeState", request));
+    let count = steps.len();
+    let mut answers = bridge.finish_in_turn(steps, None, Some(runtime_id))?;
+    anyhow::ensure!(answers.len() == count, "Studio left a request unanswered");
+    let state = answers.pop().unwrap_or_default();
+    ensure_plugin_api_ok(&state)?;
+    observe_offered_terrain(bridge, runtime_id, &state);
+    Ok((answers, state))
+}
+
 /// Attaches the native observer to the relay that Studio's answer `state`
 /// offers, if it does, once the command is answered.
 pub(crate) fn observe_offered_terrain(bridge: &BridgeServer, runtime_id: &str, state: &Value) {
