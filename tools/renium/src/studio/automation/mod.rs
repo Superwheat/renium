@@ -4199,20 +4199,32 @@ impl Drop for StandingStill {
     }
 }
 
-/// Closes the windows of a test whose server is frozen, and says for how long
-/// it had answered nothing.
-fn close_frozen_test(
+/// Ends a test whose server is frozen, and says for how long that had answered
+/// nothing and how it ended.
+fn end_frozen_test(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
     state: &PlayState,
-) -> Option<Duration> {
+    own_processes: bool,
+) -> Option<String> {
     let mut windows = state.running.iter().chain(&state.closing);
     let server = windows.find(|window| window["role"] == BRIDGE_ROLE_PLAY_SERVER)?;
     let silent = bridge.silent_for(server["runtimeId"].as_str()?);
-    let edit = (silent >= SERVER_IS_FROZEN)
-        .then(|| bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id))?;
-    close_test_processes(leftover_test_processes(edit.ok()?));
-    Some(silent)
+    if silent < SERVER_IS_FROZEN {
+        return None;
+    }
+    let how = if own_processes {
+        let edit = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+        close_test_processes(leftover_test_processes(edit.ok()?));
+        "its windows were closed without BindToClose"
+    } else {
+        stop_in_studio(bridge, edit_runtime_id, false).ok()?;
+        "Studio's own Stop ended it"
+    };
+    Some(format!(
+        "the server had answered nothing for {} s (at a breakpoint or frozen), so {how}",
+        silent.as_secs()
+    ))
 }
 
 /// Closes the players of a test whose server is gone, as after a crash: Studio
@@ -8508,7 +8520,7 @@ pub(crate) fn stop_play_session(
     wait: PollWait<'_>,
 ) -> Result<Value> {
     let began = SystemTime::now();
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let mut deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
     let own_processes = state.status["mode"] == "multi";
@@ -8574,8 +8586,11 @@ pub(crate) fn stop_play_session(
                 }
                 Err(error) => Some(error),
             };
-            if own_processes && frozen.is_none() {
-                frozen = close_frozen_test(bridge, edit_runtime_id, &state);
+            if frozen.is_none() {
+                frozen = end_frozen_test(bridge, edit_runtime_id, &state, own_processes);
+                if frozen.is_some() {
+                    deadline = deadline.max(Instant::now() + TEST_END);
+                }
             }
             close_deserted_players(bridge, edit_runtime_id, &state);
             let out_of_time = Instant::now() >= deadline;
@@ -8601,11 +8616,8 @@ pub(crate) fn stop_play_session(
         }
     };
     let closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
-    if let Some(silent) = frozen {
-        result["waitedFor"] = json!(format!(
-            "the server had answered nothing for {} s (at a breakpoint or frozen), so its windows were closed without BindToClose",
-            silent.as_secs()
-        ));
+    if let Some(how) = frozen {
+        result["waitedFor"] = json!(how);
     } else if outlived && closing.waits.is_empty() {
         result["waitedFor"] = json!(
             "another Studio's test had ended, and Studio's Edit window had taken this one for ended too; its server waits 4 s for the window then"
@@ -9242,14 +9254,16 @@ mod play_state_tests {
         assert_eq!(*asked.lock().unwrap(), ["server", "edit"]);
     }
 
-    #[test]
+    /// Stops a test whose end only Studio itself brings about. Its server has no
+    /// plugin, or one that has answered nothing for as long as `silent`.
     #[cfg(target_os = "linux")]
-    fn a_test_without_a_plugin_to_ask_is_ended_by_studio_itself() {
+    fn stopped_by_studio_itself(silent: Option<Duration>) -> Value {
         use std::io::{BufRead, BufReader, Write};
 
+        let folder = crate::tests::support::temp_dir("stop");
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let file = std::env::temp_dir().join(format!("renium-stop-{}", std::process::id()));
+        let file = folder.join("1-1.json");
         let ready = json!({ "port": port, "token": "secret", "pid": 1 });
         fs::write(&file, ready.to_string()).unwrap();
         let mut studio = std::process::Command::new("sleep")
@@ -9261,14 +9275,24 @@ mod play_state_tests {
         let bridge = fixture();
         let running = Arc::clone(&runs);
         data_model(&bridge, edit_info("edit", 20), move |_| {
-            json!({ "ok": true, "running": running.load(Ordering::Relaxed), "mode": "play" })
+            let running = running.load(Ordering::Relaxed);
+            json!({ "ok": true, "running": running, "mode": "play" })
         });
         runs_in(&bridge, 0, "edit", studio.id());
+        let server = silent.map(|silent| {
+            let role = BRIDGE_ROLE_PLAY_SERVER;
+            let server = connect(&bridge, 0, play_info("server", "edit", role, "", 20));
+            crate::studio::bridge::routing_tests::note_silent(&bridge, "server", silent);
+            server
+        });
         thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let request = BufReader::new(&stream).lines().nth(1).unwrap().unwrap();
                 if request.contains(r#""method":"stop""#) {
                     runs.store(false, Ordering::Relaxed);
+                    if let Some(server) = &server {
+                        server.shutdown(std::net::Shutdown::Both).unwrap();
+                    }
                 }
                 writeln!(stream, r#"{{"result":{{"play":"Stopped"}}}}"#).unwrap();
             }
@@ -9276,8 +9300,19 @@ mod play_state_tests {
         let result = stop_play_session(&bridge, "edit", None, &thread::sleep);
         studio.kill().unwrap();
         studio.wait().unwrap();
-        fs::remove_file(&file).unwrap();
-        assert_eq!(result.unwrap()["action"], "stop");
+        result.unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_test_whose_plugin_does_not_answer_is_ended_by_studio_itself() {
+        assert_eq!(stopped_by_studio_itself(None)["action"], "stop");
+        let frozen = stopped_by_studio_itself(Some(SERVER_IS_FROZEN));
+        let waited = frozen["waitedFor"].as_str().unwrap();
+        assert!(
+            waited.ends_with("so Studio's own Stop ended it"),
+            "{waited}"
+        );
     }
 
     #[test]
