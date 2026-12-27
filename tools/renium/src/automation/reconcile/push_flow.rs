@@ -4524,6 +4524,7 @@ impl<'a> LeasedBaseline<'a> {
         let Self {
             mut followed,
             lease,
+            ..
         } = self;
         let Some(runtime) = context.runtime_id.as_deref() else {
             return;

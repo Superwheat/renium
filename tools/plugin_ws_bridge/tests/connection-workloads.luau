@@ -236,6 +236,19 @@ do
 	assert(compared == 2, "each method must see the collision groups as they are")
 	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
 		"nothing follows a method that failed")
+	local began
+	methods.bridgeMethodHandlers.beginEditorTransaction = function() return began end
+	local function begin(answer, method)
+		began = answer
+		local first = { method = method, params = { item = 3 } }
+		return methods.handleMethod("beginEditorTransaction", { first = first }, nil, "lease")
+	end
+	assert(begin({ ok = true, packageMutation = false }, "give").first.answer.item == 3)
+	assert(begin({ ok = true }, "fail").first.error == "refused", "a push stays open where its first change fails")
+	assert(#given == 3)
+	assert(begin({ ok = true, packageMutation = true }, "give").first == nil)
+	assert(begin({ ok = false, studioChanged = true }, "give").first == nil)
+	assert(#given == 3, "a package leaves its sync before a push goes into it")
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end

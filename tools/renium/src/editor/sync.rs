@@ -74,8 +74,10 @@ use crate::settings::bytecode::{SettingsBytecode, is_reference_object, settings_
 use crate::settings::equivalence::drop_settings_document;
 use crate::settings::instance::remove_instances_at_indices;
 use crate::settings::tree::settings_children_by_parent;
-use crate::studio::bridge::BridgeTarget;
-use crate::studio::bridge::{BridgeServer, MAX_BRIDGE_CHUNK_BYTES, MAX_BRIDGE_REQUEST_BYTES};
+use crate::studio::bridge::{
+    BridgeApplicationError, BridgeServer, BridgeTarget, MAX_BRIDGE_CHUNK_BYTES,
+    MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
+};
 use crate::studio::native::editor::{
     INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply, send_editor_change_batches,
 };
@@ -97,6 +99,8 @@ struct EditorTransaction<'a> {
     mutation_started: Option<&'a std::sync::atomic::AtomicBool>,
     bridge: &'a BridgeServer,
     id: String,
+    /// What begins it in Studio, until that is sent.
+    unsent: Option<Value>,
     plugin_session_id: Option<String>,
     active: bool,
     package_mutation: bool,
@@ -136,6 +140,8 @@ struct EditorCommitStatus {
     auto_desynced_packages: Vec<String>,
     auto_desync_confirmed: bool,
     read_back: Option<Value>,
+    /// How the tracking lease ended that the commit gave back.
+    released: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -282,6 +288,46 @@ fn property_change_can_modify_package_root(change: &EditorPropertyChange) -> boo
 const ABANDONED_TRANSACTION: &str = "Studio released the failed transaction; unresolved Studio edits and rollback data are retained only in this plugin session and can be lost when the plugin reloads or Studio closes. Recovery has at most eight scheduled opportunities while the original Studio ownership remains valid. Local data release is scheduled 30 minutes after terminal transfer and waits for the exclusive gate. Package contents are not confirmed restored";
 const NATIVE_OUTCOME_UNKNOWN: &str = "Native work has an unknown terminal outcome; rollback remains blocked because a native write may still be running. Restart Studio to clear this operation";
 
+/// The rows that write the voxels of Terrain, which only Studio's own setter
+/// does.
+fn terrain_rows(changes: &EditorChangeSet) -> impl Iterator<Item = &EditorPropertyChange> {
+    changes.property_changes.iter().filter(|change| {
+        change.class_name == "Terrain"
+            && (change.properties.keys().chain(&change.reset_properties))
+                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
+    })
+}
+
+/// Whether the rows have a field that only Studio's own setter writes.
+fn writes_native_properties(changes: &EditorChangeSet) -> bool {
+    changes.property_changes.iter().any(|change| {
+        (change.properties.keys().chain(&change.reset_properties))
+            .any(|name| super::native_roots::is_property(&change.class_name, name))
+    })
+}
+
+/// Whether Renium does nothing in Studio between the begin of the push and its
+/// first change, as long as that goes into no package.
+fn begins_with_a_change(
+    changes: &EditorChangeSet,
+    import: Option<&EditorBinaryImport>,
+    history_suppressed: bool,
+) -> bool {
+    changes.bulk_property_patches.is_empty()
+        && terrain_rows(changes).next().is_none()
+        && match import {
+            Some(import) => {
+                history_suppressed
+                    && !import.is_native_replacement()
+                    && (import.groups.iter()).all(|group| group.package_roots.is_empty())
+            }
+            None => {
+                history_suppressed
+                    || changes.instance_changes.is_empty() && !writes_native_properties(changes)
+            }
+        }
+}
+
 fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) -> Result<Value> {
     let result =
         if crate::settings::held::payload_len(&parameters)? + 65536 > MAX_BRIDGE_REQUEST_BYTES {
@@ -296,6 +342,16 @@ fn begin_editor_transaction(bridge: &BridgeServer, id: &str, parameters: Value) 
             error
         }
     })
+}
+
+/// Studio's answer to the `steps` that it ran with the begin of a push.
+fn first_answer(mut first: Value, steps: &[(&str, Value)]) -> Result<Value> {
+    if let Some(error) = first["error"].as_str() {
+        let message = crate::app::output::without_plugin_line(error).to_owned();
+        let method = steps[0].0.to_owned();
+        return Err(BridgeApplicationError { method, message }.into());
+    }
+    Ok(first["answer"].take())
 }
 
 fn editor_transaction_state(result: &Value) -> Option<&str> {
@@ -355,6 +411,7 @@ pub(super) mod transaction_recovery_tests {
             mutation_started: None,
             bridge,
             id: "retained".into(),
+            unsent: None,
             plugin_session_id: Some("original-plugin-session".into()),
             active: true,
             package_mutation: true,
@@ -482,10 +539,49 @@ pub(super) mod transaction_recovery_tests {
     }
 
     #[test]
+    fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"error": "no such parent"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("beginEditorTransaction", began),
+            ("rollbackEditorTransaction", state_response("rolledBack")),
+        ]);
+        let changes = EditorChangeSet {
+            property_changes: vec![EditorPropertyChange {
+                service: "Workspace".into(),
+                settings_id: None,
+                path_segments: vec!["Workspace".into(), "Coins".into()],
+                path_ordinals: vec![1, 1],
+                class_name: "IntValue".into(),
+                properties: Map::from_iter([("Value".into(), json!(3))]),
+                reset_properties: Vec::new(),
+                attributes: Map::new(),
+                deleted_attributes: Vec::new(),
+                attributes_complete: false,
+            }],
+            ..Default::default()
+        };
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let mut transaction =
+            EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
+        let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, (false, None));
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        let sent = EditorTransaction::finish(transaction.as_mut(), sent.map(|_| ()));
+        assert!(format!("{:#}", sent.unwrap_err()).contains("no such parent"));
+        assert!(!transaction.unwrap().active);
+        let asked = peer.join().unwrap();
+        assert_eq!(
+            asked[0]["first"]["params"]["transactionId"],
+            asked[1]["transactionId"]
+        );
+    }
+
+    #[test]
     fn a_commit_reads_back_what_studio_holds() {
         for in_one_request in [true, false] {
             let read = json!({"ok": true, "results": [[{"path": "Workspace.Part"}]]});
             let mut committed = state_response("committed");
+            committed["result"]["releaseResult"] = json!({"retainedPushProof": 7});
             let mut responses = Vec::new();
             if in_one_request {
                 committed["result"]["next"] = read;
@@ -494,10 +590,14 @@ pub(super) mod transaction_recovery_tests {
             }
             responses.insert(0, ("commitEditorTransaction", committed));
             let (bridge, peer) = scripted_bridge(responses);
-            let status = transaction(&bridge).commit_with_options(false, Some("return {}"));
-            let read = status.unwrap().read_back;
-            assert_eq!(read, Some(json!([{"path": "Workspace.Part"}])));
+            let (code, release) = ("return {}", json!({"releaseTrackingGuardId": "push"}));
+            let status =
+                transaction(&bridge).commit_with_options(false, Some(code), Some(&release));
+            let status = status.unwrap();
+            assert_eq!(status.read_back, Some(json!([{"path": "Workspace.Part"}])));
+            assert_eq!(status.released, Some(json!({"retainedPushProof": 7})));
             let asked = peer.join().unwrap();
+            assert_eq!(asked[0]["releaseTracking"], release);
             assert_eq!(asked[0]["next"]["method"], "executeLuau");
             assert_eq!(asked[0]["next"]["params"]["code"], "return {}");
         }
@@ -1070,20 +1170,26 @@ pub(super) mod transaction_recovery_tests {
             ]}))
         };
         let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
-        for ends in [true, false] {
+        for (with_begin, ends) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut applied = json!({"ok": true, "sourceUpdated": 1});
             if ends {
                 applied["sourcesHeld"] = json!(1);
                 applied["commitResult"] = committed.clone();
                 applied["releaseResult"] = json!({"ok": true, "retainedPushProof": 7});
             }
+            let mut began = state_response("open");
+            if with_begin {
+                began["result"]["first"] = json!({"answer": applied});
+            }
             let mut answers = vec![
                 ("getLiveSourceBatch", holds("return 1\n")),
                 ("getEditorMutationPackages", answer(json!({"packages": []}))),
                 ("getLiveSourceBatch", holds("return 1\n")),
-                ("beginEditorTransaction", state_response("open")),
-                ("applyEditorChanges", answer(applied)),
+                ("beginEditorTransaction", began),
             ];
+            if !with_begin {
+                answers.push(("applyEditorChanges", answer(applied)));
+            }
             if !ends {
                 answers.push(("getLiveSourceBatch", holds("return 2\n")));
                 answers.push(("commitEditorTransaction", answer(committed.clone())));
@@ -1102,7 +1208,13 @@ pub(super) mod transaction_recovery_tests {
             let summary = push_editor_changes_with_warm_bridge(args, &bridge);
             crate::editor::native_roots::RECORDED_WRITES.set(None);
             let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
-            let sent = &asked[4];
+            let first = &asked[3]["first"];
+            assert_eq!(first["method"], "applyEditorChanges");
+            let sent = if with_begin {
+                &first["params"]
+            } else {
+                &asked[4]
+            };
             assert_eq!(sent["commit"], true);
             assert_eq!(sent["releaseTracking"]["releaseTrackingGuardId"], "push");
             assert_eq!(summary["sourceVerified"], 1);
@@ -2154,6 +2266,63 @@ impl<'a> EditorTransaction<'a> {
             parameters["hasInstanceChanges"] = json!(copies);
             parameters["mutationRoots"] = json!(mutation_roots(changes, binary_import));
         }
+        let waits = begins_with_a_change(changes, binary_import, native_history_suppress);
+        let mut transaction = Self {
+            mutation_started,
+            bridge,
+            id,
+            unsent: Some(parameters),
+            plugin_session_id: None,
+            active: false,
+            package_mutation: false,
+            package_dialog: None,
+            auto_desynced_packages: Vec::new(),
+            auto_desynced_package_targets: Vec::new(),
+            package_runtime: None,
+            auto_desync_confirmed: false,
+        };
+        if !waits {
+            transaction.start((changes, binary_import), &[])?;
+        }
+        Ok(Some(transaction))
+    }
+
+    /// Sends the next `steps` of the push of `changes`, and begins it in Studio
+    /// first where nothing did.
+    fn send(
+        &mut self,
+        changes: &EditorChangeSet,
+        mut steps: Vec<(&str, Value)>,
+    ) -> Result<Vec<Value>> {
+        let first = self.start((changes, None), &steps)?.transpose()?;
+        if self.package_mutation {
+            // Studio may ask about the package before it takes them.
+            for (_, params) in &mut steps {
+                params.as_object_mut().and_then(|p| p.remove("commit"));
+            }
+        }
+        self.bridge.finish_in_turn(steps, first)
+    }
+
+    /// Begins it in Studio, if nothing did, with the first `steps` of the push
+    /// in the same request: each takes a frame of Studio. Gives what Studio
+    /// answers to these, or nothing where it left them: it does where they go
+    /// into a package, which is taken out of its sync first.
+    fn start(
+        &mut self,
+        (changes, binary_import): (&EditorChangeSet, Option<&EditorBinaryImport>),
+        steps: &[(&str, Value)],
+    ) -> Result<Option<Result<Value>>> {
+        let Some(mut parameters) = self.unsent.take() else {
+            return Ok(None);
+        };
+        let (bridge, mutation_started) = (self.bridge, self.mutation_started);
+        let native_properties_available = parameters["nativePropertiesAvailable"] == true;
+        let native_history_suppress = parameters["nativeHistorySuppress"] == true;
+        if !steps.is_empty() && fit_in_one(steps, crate::settings::held::payload_len(&parameters)?)?
+        {
+            parameters["first"] = in_one(steps);
+        }
         if let Some(started) = mutation_started {
             started.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -2164,16 +2333,7 @@ impl<'a> EditorTransaction<'a> {
             #[cfg(not(test))]
             let mocked = false;
             let terrain_change = (!mocked && native_properties_available)
-                .then(|| {
-                    changes.property_changes.iter().find(|change| {
-                        change.class_name == "Terrain"
-                            && change
-                                .properties
-                                .keys()
-                                .chain(change.reset_properties.iter())
-                                .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                    })
-                })
+                .then(|| terrain_rows(changes).next())
                 .flatten();
             terrain_change.and_then(|change| {
                 let info = bridge
@@ -2194,7 +2354,7 @@ impl<'a> EditorTransaction<'a> {
         };
         #[cfg(not(target_os = "macos"))]
         let (result, mut prewarmed_terrain) = std::thread::scope(|scope| {
-            let id = &id;
+            let id = &self.id;
             let lease = bridge.active_request_lease();
             let begin_handle = scope.spawn(crate::studio::bridge::for_request(move || {
                 let _lease = bridge.inherit_request_lease(lease)?;
@@ -2224,34 +2384,27 @@ impl<'a> EditorTransaction<'a> {
             (result, prewarmed)
         });
         #[cfg(target_os = "macos")]
-        let result = begin_editor_transaction(bridge, &id, parameters);
-        let result = result?;
+        let result = begin_editor_transaction(bridge, &self.id, parameters);
+        let mut result = result.inspect_err(|error| {
+            // Studio may have begun it without an answer reaching Renium.
+            self.active = !steps.is_empty() && !error.is::<BridgeApplicationError>();
+        })?;
         if result.get("studioChanged").and_then(Value::as_bool) == Some(true) {
             if let Some(started) = mutation_started {
                 started.store(false, std::sync::atomic::Ordering::Release);
             }
             return Err(StudioChangedBeforePush.into());
         }
-        let package_mutation = result
-            .get("packageMutation")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut transaction = Self {
-            mutation_started,
-            bridge,
-            id,
-            plugin_session_id: result
-                .get("pluginSessionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            active: true,
-            package_mutation,
-            package_dialog: None,
-            auto_desynced_packages: Vec::new(),
-            auto_desynced_package_targets: Vec::new(),
-            package_runtime: None,
-            auto_desync_confirmed: false,
-        };
+        let package_mutation = result["packageMutation"] == true;
+        self.plugin_session_id = result["pluginSessionId"].as_str().map(str::to_owned);
+        self.active = true;
+        self.package_mutation = package_mutation;
+        if let Some(first) = result
+            .as_object_mut()
+            .and_then(|result| result.remove("first"))
+        {
+            return Ok(Some(first_answer(first, steps)));
+        }
 
         // A newly imported package has no live root for native desync preflight.
         // Its first edits can still open Studio's package notice on Windows/macOS.
@@ -2282,7 +2435,7 @@ impl<'a> EditorTransaction<'a> {
             #[cfg(not(target_os = "macos"))]
             let suppressed = false;
             if !suppressed {
-                transaction.package_dialog = Some(
+                self.package_dialog = Some(
                     studio_pid_for_bridge(bridge)
                         .and_then(crate::studio::input::watch_package_changes_dialog)
                         .context("Package changes cannot be applied without a dialog watcher")?,
@@ -2294,39 +2447,19 @@ impl<'a> EditorTransaction<'a> {
             );
         }
 
-        if (!native_history_suppress
-            && (binary_import.is_some()
-                || package_mutation
-                || !changes.instance_changes.is_empty()
-                || changes.property_changes.iter().any(|change| {
-                    change
-                        .properties
-                        .keys()
-                        .chain(change.reset_properties.iter())
-                        .any(|name| super::native_roots::is_property(&change.class_name, name))
-                })))
-            || changes.property_changes.iter().any(|change| {
-                change.class_name == "Terrain"
-                    && change
-                        .properties
-                        .keys()
-                        .chain(change.reset_properties.iter())
-                        .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-            })
+        let terrain_write = terrain_rows(changes).next().is_some();
+        if terrain_write
+            || !native_history_suppress
+                && (binary_import.is_some()
+                    || package_mutation
+                    || !changes.instance_changes.is_empty()
+                    || writes_native_properties(changes))
         {
             #[cfg(test)]
             let mocked = crate::editor::native_roots::RECORDED_WRITES.with_borrow(Option::is_some);
             #[cfg(not(test))]
             let mocked = false;
             if !mocked {
-                let terrain_write = changes.property_changes.iter().any(|change| {
-                    change.class_name == "Terrain"
-                        && change
-                            .properties
-                            .keys()
-                            .chain(change.reset_properties.iter())
-                            .any(|name| matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid"))
-                });
                 let token = match result.get("historyRecording").and_then(Value::as_str) {
                     Some(token) => Some(token),
                     None if terrain_write && native_properties_available => {
@@ -2347,16 +2480,7 @@ impl<'a> EditorTransaction<'a> {
                     #[cfg(not(target_os = "macos"))]
                     if terrain_write
                         && native_properties_available
-                        && let Some(change) = changes.property_changes.iter().find(|change| {
-                            change.class_name == "Terrain"
-                                && change
-                                    .properties
-                                    .keys()
-                                    .chain(change.reset_properties.iter())
-                                    .any(|name| {
-                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
-                                    })
-                        })
+                        && let Some(change) = terrain_rows(changes).next()
                     {
                         let (mut batch, mut terrain) = match prewarmed_terrain.take() {
                             Some(Ok(prepared)) => prepared,
@@ -2384,7 +2508,7 @@ impl<'a> EditorTransaction<'a> {
                         };
                         batch.register_history_token(pid, &title, token, true)?;
                         terrain.write(token, None, None)?;
-                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
+                        bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":self.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         registered_terrain = true;
                     }
                     #[cfg(target_os = "macos")]
@@ -2396,32 +2520,18 @@ impl<'a> EditorTransaction<'a> {
                             token,
                             terrain_write && native_properties_available,
                         )?;
-                        for change in changes
-                            .property_changes
-                            .iter()
-                            .filter(|_| native_properties_available)
+                        if native_properties_available
+                            && let Some(change) = terrain_rows(changes).next()
                         {
-                            if change.class_name == "Terrain"
-                                && change
-                                    .properties
-                                    .keys()
-                                    .chain(change.reset_properties.iter())
-                                    .any(|name| {
-                                        matches!(name.as_str(), "SmoothGrid" | "PhysicsGrid")
-                                    })
-                            {
-                                let mut terrain =
-                                    crate::studio::native::serializer::prepare_terrain(
-                                        pid,
-                                        &title,
-                                        &change.path_segments,
-                                        &change.path_ordinals,
-                                        crate::studio::native::field_batch::NATIVE_LIMIT,
-                                    )?;
-                                terrain.write(token, None, None)?;
-                                bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":transaction.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
-                                break;
-                            }
+                            let mut terrain = crate::studio::native::serializer::prepare_terrain(
+                                pid,
+                                &title,
+                                &change.path_segments,
+                                &change.path_ordinals,
+                                crate::studio::native::field_batch::NATIVE_LIMIT,
+                            )?;
+                            terrain.write(token, None, None)?;
+                            bridge.call_for_runtime_with_timeout("getEditorTransactionState", json!({"transactionId":self.id,"nativeTerrainBaseline":terrain.fingerprint()}), BridgeTarget::Edit, &info.runtime_id, Some(crate::studio::native::field_batch::NATIVE_LIMIT))?;
                         }
                     }
                 }
@@ -2436,7 +2546,7 @@ impl<'a> EditorTransaction<'a> {
         }))
         .context("Studio returned invalid transaction package targets")?;
         if let Err(error) = ensure_packages_owned(&packages.packages) {
-            if let Err(rollback_error) = transaction.rollback() {
+            if let Err(rollback_error) = self.rollback() {
                 return Err(error.context(format!(
                     "Rollback after refusing a foreign package also failed: {rollback_error:#}"
                 )));
@@ -2470,7 +2580,7 @@ impl<'a> EditorTransaction<'a> {
                     .place_name,
             )?;
             log_timing("native editor package title lookup", started);
-            transaction.package_runtime = Some((pid, title.clone()));
+            self.package_runtime = Some((pid, title.clone()));
             for root in &packages.packages {
                 let action_started = Instant::now();
                 let result = (|| {
@@ -2492,12 +2602,12 @@ impl<'a> EditorTransaction<'a> {
                 log_timing("native editor package desync action", action_started);
                 match result {
                     Ok(result) if result.changed => {
-                        transaction.auto_desynced_packages.push(result.path);
-                        transaction.auto_desynced_package_targets.push(root.clone());
+                        self.auto_desynced_packages.push(result.path);
+                        self.auto_desynced_package_targets.push(root.clone());
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        if let Err(rollback_error) = transaction.rollback() {
+                        if let Err(rollback_error) = self.rollback() {
                             return Err(error.context(format!(
                                 "Automatic package desync rollback also failed: {rollback_error:#}"
                             )));
@@ -2506,9 +2616,9 @@ impl<'a> EditorTransaction<'a> {
                     }
                 }
             }
-            transaction.auto_desync_confirmed = true;
+            self.auto_desync_confirmed = true;
         }
-        Ok(Some(transaction))
+        Ok(None)
     }
 
     fn restore_auto_desynced_packages(&mut self) -> Result<()> {
@@ -2620,16 +2730,18 @@ impl<'a> EditorTransaction<'a> {
     }
 
     fn commit(&mut self) -> Result<EditorCommitStatus> {
-        self.commit_with_options(false, None)
+        self.commit_with_options(false, None, None)
     }
 
-    /// `read_back` is Luau that reads what Studio holds then.
+    /// `read_back` is Luau that reads what Studio holds then, and `release`
+    /// gives back the tracking lease under which the push ran.
     fn commit_with_options(
         &mut self,
         defer_terrain_proof: bool,
         read_back: Option<&str>,
+        release: Option<&Value>,
     ) -> Result<EditorCommitStatus> {
-        let mut params = json!({ "transactionId": &self.id });
+        let mut params = json!({ "transactionId": &self.id, "releaseTracking": release });
         if defer_terrain_proof {
             params["deferTerrainProof"] = Value::Bool(true);
         }
@@ -2759,6 +2871,7 @@ impl<'a> EditorTransaction<'a> {
             auto_desynced_packages: std::mem::take(&mut self.auto_desynced_packages),
             auto_desync_confirmed: self.auto_desync_confirmed,
             read_back: None,
+            released: told("releaseResult"),
         })
     }
 
@@ -6043,6 +6156,32 @@ fn push_with_root_availability(
     )
 }
 
+/// Sends the `changes` of a push, the first of them with what begins its
+/// `transaction` in Studio.
+fn send_changes(
+    bridge: &BridgeServer,
+    transaction: Option<&mut EditorTransaction<'_>>,
+    changes: &EditorChangeSet,
+    binary_import: Option<&mut EditorBinaryImport>,
+    (inline_commit, inline_release): (bool, Option<&Value>),
+) -> Result<crate::studio::native::editor::EditorBatchResult> {
+    let Some(transaction) = transaction else {
+        return send_editor_change_batches(bridge, changes, binary_import, None);
+    };
+    let id = transaction.id.clone();
+    let sent = crate::studio::native::editor::send_editor_change_batches_with_options(
+        (bridge, &mut |steps| transaction.send(changes, steps)),
+        changes,
+        binary_import,
+        Some(&id),
+        inline_commit,
+        inline_release,
+    )?;
+    // It may have had nothing to send.
+    transaction.start((changes, None), &[])?;
+    Ok(sent)
+}
+
 fn push_with_reader_platform(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -6354,17 +6493,14 @@ fn push_with_reader_platform(
             offline_route,
         );
         let (mut summary, mut inline_commit_result, mut inline_release_result) = {
-            let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
             let phase_started = Instant::now();
-            let result = crate::studio::native::editor::send_editor_change_batches_with_options(
+            let release = args.inline_release_tracking.as_ref();
+            let result = send_changes(
                 bridge,
+                transaction.as_mut(),
                 &changes,
                 binary_import.as_mut(),
-                transaction_id,
-                can_inline_commit,
-                can_inline_commit
-                    .then_some(args.inline_release_tracking.as_ref())
-                    .flatten(),
+                (can_inline_commit, release.filter(|_| can_inline_commit)),
             );
             log_timing("native editor change batches", phase_started);
             let batch = result?;
@@ -6490,7 +6626,12 @@ fn push_with_reader_platform(
                 let done = changes.deferred_native_rows.is_empty() && edited_saved_fields.is_none();
                 let read_back = (args.read_back.as_deref().filter(|_| done))
                     .map(|read| read_by_ids(read, &changes.property_changes));
-                transaction.commit_with_options(defer_terrain_proof, read_back.as_deref())
+                let release = args.inline_release_tracking.as_ref();
+                transaction.commit_with_options(
+                    defer_terrain_proof,
+                    read_back.as_deref(),
+                    release.filter(|_| done && !defer_terrain_proof),
+                )
             };
             match commit_outcome {
                 Ok(status) => commit_status = Some(status),
@@ -6507,9 +6648,10 @@ fn push_with_reader_platform(
                 }
             }
         }
-        if let Some(status) = commit_status {
+        if let Some(mut status) = commit_status {
+            let released = status.released.take();
             add_editor_commit_status(&mut summary, status);
-            if let Some(release_result) = inline_release_result.take() {
+            if let Some(release_result) = released.or_else(|| inline_release_result.take()) {
                 summary.insert("_inlineReleaseResult".to_string(), release_result);
             }
         }
@@ -6640,14 +6782,15 @@ fn can_inline_commit(
     offline_route: bool,
 ) -> bool {
     let (values, scripts) = (&changes.bulk_property_patches, &changes.source_changes);
-    let sends = match (values.is_empty(), scripts.is_empty()) {
-        (false, true) => (values.iter()).all(|patch| patch.package_targets.is_empty()),
-        (true, false) => (scripts.iter()).all(|script| !script.deleted && script.source.is_some()),
-        _ => false,
-    };
+    let sends = transaction.is_some()
+        && match (values.is_empty(), scripts.is_empty()) {
+            (false, true) => (values.iter()).all(|patch| patch.package_targets.is_empty()),
+            (true, false) => {
+                (scripts.iter()).all(|script| !script.deleted && script.source.is_some())
+            }
+            _ => false,
+        };
     sends
-        && transaction
-            .is_some_and(|transaction| scripts.is_empty() || !transaction.package_mutation)
         && changes.instance_changes.is_empty()
         && changes.property_changes.is_empty()
         && changes.deferred_native_rows.is_empty()
@@ -6938,8 +7081,7 @@ fn apply_deferred_native_rows(
     let mut transaction = None;
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
-        let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-        let applied = send_editor_change_batches(bridge, &changes, None, transaction_id)?;
+        let applied = send_changes(bridge, transaction.as_mut(), &changes, None, (false, None))?;
         let follow_up = applied.summary;
         let errors = follow_up
             .get("errors")
@@ -7081,9 +7223,8 @@ fn apply_editor_change_with_warm_bridge(
     }
     let mut transaction = EditorTransaction::begin(bridge, &changes, None, None, None)?;
     let result = (|| {
-        let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-        let mut summary =
-            send_editor_change_batches(bridge, &changes, None, transaction_id)?.summary;
+        let sent = send_changes(bridge, transaction.as_mut(), &changes, None, (false, None))?;
+        let mut summary = sent.summary;
         let errors = summary.get("errors").and_then(Value::as_f64).unwrap_or(0.0);
         if summary.get("ok").and_then(Value::as_bool) == Some(false) || errors > 0.0 {
             bail!("Studio rejected or failed editor {label} apply");
@@ -13689,6 +13830,7 @@ mod named_script_tests {
             mutation_started: None,
             bridge: &bridge,
             id: "tx-fail-rb".into(),
+            unsent: None,
             plugin_session_id: None,
             active: true,
             package_mutation: false,

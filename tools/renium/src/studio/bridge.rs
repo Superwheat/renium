@@ -285,12 +285,33 @@ fn reports_native_end(method: &str, params: &Value) -> bool {
     }
 }
 
+/// `steps` as one request, which has the plugin run them one after the other.
+pub(crate) fn in_one(steps: &[(&str, Value)]) -> Value {
+    let mut together = Value::Null;
+    for (method, params) in steps.iter().rev() {
+        let mut params = params.clone();
+        if !together.is_null() {
+            params["next"] = together;
+        }
+        together = json!({ "method": method, "params": params });
+    }
+    together
+}
+
+/// Whether there are `steps`, and one request takes them beside `more` bytes.
+pub(crate) fn fit_in_one(steps: &[(&str, Value)], more: usize) -> Result<bool> {
+    let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
+    let size = sizes.sum::<serde_json::Result<usize>>()?;
+    Ok(!steps.is_empty() && size + more + 65536 <= MAX_BRIDGE_REQUEST_BYTES)
+}
+
 /// Whether Studio keeps the changes of a push after this. The rest of the
 /// push then notes it for the next sync, also when nobody waits any more.
 fn commits_a_push(method: &str, params: &Value) -> bool {
     match method {
         "commitEditorTransaction" => params["prepareOnly"] != true,
         "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"] == true,
+        "beginEditorTransaction" => params["first"]["params"]["commit"] == true,
         _ => false,
     }
 }
@@ -3951,28 +3972,28 @@ impl BridgeServer {
     /// request, for each is a frame of Studio, where they fit in one and the
     /// plugin takes them so.
     pub(crate) fn call_in_turn(&self, steps: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+        self.finish_in_turn(steps, None)
+    }
+
+    /// The same for `steps` that Studio may have run already: then `first` is
+    /// its answer to `in_one`.
+    pub(crate) fn finish_in_turn(
+        &self,
+        steps: Vec<(&str, Value)>,
+        first: Option<Value>,
+    ) -> Result<Vec<Value>> {
         let timeout = (steps
             .iter()
             .map(|(method, _)| bridge_response_timeout(method)))
         .max();
-        let sizes = (steps.iter()).map(|(_, params)| crate::settings::held::payload_len(params));
-        let size = sizes.sum::<serde_json::Result<usize>>()?;
         let mut together = Value::Null;
-        if size + 65536 <= MAX_BRIDGE_REQUEST_BYTES {
-            for (method, params) in steps.iter().skip(1).rev() {
-                let mut params = params.clone();
-                if !together.is_null() {
-                    params["next"] = together;
-                }
-                together = json!({ "method": method, "params": params });
-            }
+        if first.is_none() && fit_in_one(&steps, 0)? {
+            together = in_one(&steps[1..]);
         }
+        let mut taken = first;
         let mut answers = Vec::<Value>::with_capacity(steps.len());
         for (method, mut params) in steps {
-            let taken = answers
-                .last_mut()
-                .and_then(|answer| answer.as_object_mut()?.remove("next"));
-            let answer = match taken {
+            let mut answer = match taken {
                 Some(answer) => answer,
                 None => {
                     if !together.is_null() {
@@ -3982,6 +4003,7 @@ impl BridgeServer {
                     self.call_for_selector_with_timeout(method, params, target, None, timeout)?
                 }
             };
+            taken = (answer.as_object_mut()).and_then(|answer| answer.remove("next"));
             answers.push(answer);
         }
         Ok(answers)

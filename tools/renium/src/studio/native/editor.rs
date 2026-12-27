@@ -5219,7 +5219,7 @@ pub(crate) fn wait_for_editor_review_decision(
 }
 
 fn send_editor_binary_import(
-    bridge: &BridgeServer,
+    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
     binary_import: &EditorBinaryImport,
     transaction_id: &str,
     container_settings: &[EditorPropertyChange],
@@ -5273,7 +5273,7 @@ fn send_editor_binary_import(
         if chunks.is_empty() {
             ending.insert(0, begin);
         } else {
-            bridge.call(begin.0, begin.1)?;
+            send(vec![begin])?;
         }
         let transfer_threads = bridge.channel_count().min(chunks.len()).max(1);
         rayon::ThreadPoolBuilder::new()
@@ -5290,7 +5290,7 @@ fn send_editor_binary_import(
             })?;
         log_timing("native editor import transfer", started);
         let started = Instant::now();
-        let mut answers = bridge.call_in_turn(ending)?;
+        let mut answers = send(ending)?;
         log_timing("native editor import finish", started);
         answers.pop().context("Studio did not finish the import")
     })();
@@ -5767,6 +5767,18 @@ pub(crate) struct EditorBatchResult {
     pub(crate) release_result: Option<Value>,
 }
 
+/// Sends the next steps of a push to Studio, one after the other, and gives
+/// their answers.
+pub(crate) type SendInTurn<'s> = dyn FnMut(Vec<(&'static str, Value)>) -> Result<Vec<Value>> + 's;
+
+fn apply_changes(send: &mut SendInTurn<'_>, request: Value) -> Result<Value> {
+    let answers = send(vec![("applyEditorChanges", request)])?;
+    answers
+        .into_iter()
+        .next()
+        .context("Studio did not answer the push")
+}
+
 pub(crate) fn send_editor_change_batches(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
@@ -5774,7 +5786,7 @@ pub(crate) fn send_editor_change_batches(
     transaction_id: Option<&str>,
 ) -> Result<EditorBatchResult> {
     send_editor_change_batches_with_options(
-        bridge,
+        (bridge, &mut |steps| bridge.call_in_turn(steps)),
         changes,
         binary_import,
         transaction_id,
@@ -5784,7 +5796,7 @@ pub(crate) fn send_editor_change_batches(
 }
 
 fn apply_pre_import_root_changes(
-    bridge: &BridgeServer,
+    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
     changes: &EditorChangeSet,
     native_import: bool,
     transaction_id: Option<&str>,
@@ -5814,8 +5826,8 @@ fn apply_pre_import_root_changes(
         crate::editor::native_roots::NativeRootVerification::default();
     if !pre_import_changes.is_empty() {
         let started = Instant::now();
-        let result = bridge.call(
-            "applyEditorChanges",
+        let result = apply_changes(
+            send,
             json!({
                 "instanceChanges": [], "sourceChanges": [],
                 "propertyChanges": pre_import_changes, "transactionId": transaction_id,
@@ -5834,7 +5846,7 @@ fn apply_pre_import_root_changes(
 }
 
 fn run_editor_binary_import(
-    bridge: &BridgeServer,
+    sender: (&BridgeServer, &mut SendInTurn<'_>),
     binary_import: &mut EditorBinaryImport,
     changes: &EditorChangeSet,
     transaction_id: Option<&str>,
@@ -5845,7 +5857,7 @@ fn run_editor_binary_import(
         transaction_id.context("Native editor import requires an active transaction")?;
     let container_settings = container_setting_rows(changes, binary_import);
     let response =
-        send_editor_binary_import(bridge, binary_import, transaction_id, &container_settings)?;
+        send_editor_binary_import(sender, binary_import, transaction_id, &container_settings)?;
     let payload_verified_services = verified_payload_services(binary_import, &response);
     merge_editor_summary_checked(summary, &response)?;
     summary.insert(
@@ -5860,7 +5872,7 @@ fn run_editor_binary_import(
 }
 
 pub(crate) fn send_editor_change_batches_with_options(
-    bridge: &BridgeServer,
+    (bridge, send): (&BridgeServer, &mut SendInTurn<'_>),
     changes: &EditorChangeSet,
     mut binary_import: Option<&mut EditorBinaryImport>,
     transaction_id: Option<&str>,
@@ -5910,7 +5922,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         .as_deref()
         .is_some_and(EditorBinaryImport::is_native_replacement);
     let (pre_import_changes, mut pre_import_verification) = apply_pre_import_root_changes(
-        bridge,
+        (bridge, &mut *send),
         changes,
         native_import,
         transaction_id,
@@ -5921,7 +5933,8 @@ pub(crate) fn send_editor_change_batches_with_options(
         collect_post_import_property_changes(changes, binary_import.as_deref(), native_import);
     let payload_verified_services = match binary_import.as_deref_mut() {
         Some(binary_import) => {
-            run_editor_binary_import(bridge, binary_import, changes, transaction_id, &mut summary)?
+            let sender = (bridge, &mut *send);
+            run_editor_binary_import(sender, binary_import, changes, transaction_id, &mut summary)?
         }
         None => Default::default(),
     };
@@ -5964,7 +5977,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         && changes.bulk_property_patches.is_empty()
         && let Some(request) = combined_editor_change_batch(changes, transaction_id)?
     {
-        let result = bridge.call("applyEditorChanges", request)?;
+        let result = apply_changes(send, request)?;
         merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
             let entries = changes
                 .instance_changes
@@ -6049,7 +6062,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 "propertyChanges": [],
                 "transactionId": transaction_id,
             });
-            let result = bridge.call("applyEditorChanges", request)?;
+            let result = apply_changes(send, request)?;
             merge_editor_summary_checked(&mut summary, &result).inspect_err(|error| {
                 let entries = together.iter().flat_map(|change| &change.instances);
                 log_rejected_entries(error, &entries.collect::<Vec<_>>());
@@ -6092,27 +6105,23 @@ pub(crate) fn send_editor_change_batches_with_options(
                 request["allowDeletes"] = (last && instance_change.allow_deletes).into();
                 request["reconcileSession"] = session_id.as_str().into();
             }
-            let result = bridge
-                .call(
-                    "applyEditorChanges",
-                    json!({
-                        "instanceChanges": [request],
-                        "sourceChanges": [],
-                        "propertyChanges": [],
-                        "transactionId": transaction_id,
-                    }),
-                )
-                .inspect_err(|_| {
-                    if let Some(session_id) = &session_id {
-                        let _ = bridge.call(
-                            "cancelEditorReconcile",
-                            json!({
-                                "service": &instance_change.service,
-                                "reconcileSession": session_id,
-                            }),
-                        );
-                    }
-                })?;
+            let request = json!({
+                "instanceChanges": [request],
+                "sourceChanges": [],
+                "propertyChanges": [],
+                "transactionId": transaction_id,
+            });
+            let result = apply_changes(send, request).inspect_err(|_| {
+                if let Some(session_id) = &session_id {
+                    let _ = bridge.call(
+                        "cancelEditorReconcile",
+                        json!({
+                            "service": &instance_change.service,
+                            "reconcileSession": session_id,
+                        }),
+                    );
+                }
+            })?;
             merge_editor_summary_checked(&mut summary, &result)
                 .inspect_err(|error| log_rejected_entries(error, instances))?;
         }
@@ -6150,7 +6159,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             request["releaseTracking"] = json!(inline_release);
         }
         sent += source_batch.len();
-        let mut result = bridge.call("applyEditorChanges", request)?;
+        let mut result = apply_changes(send, request)?;
         commit_result = result.get_mut("commitResult").map(Value::take);
         release_result = result.get_mut("releaseResult").map(Value::take);
         merge_editor_summary_checked(&mut summary, &result)?;
@@ -6161,7 +6170,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         json!((property_changes.len() + pre_import_changes.len()) as u64),
     );
     let started = Instant::now();
-    send_property_batches(bridge, &property_changes, transaction_id, &mut summary)?;
+    send_property_batches(send, &property_changes, transaction_id, &mut summary)?;
     log_timing("native editor property batches", started);
 
     // Native mesh writes rebuild geometry, which moves welded neighbours and
@@ -6221,7 +6230,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 .then_some(row)
             })
             .collect::<Vec<_>>();
-        send_property_batches(bridge, &ordinary_rows, transaction_id, &mut summary)?;
+        send_property_batches(send, &ordinary_rows, transaction_id, &mut summary)?;
         log_timing("native editor property batches after mesh writes", started);
     }
     if let Some(import) = binary_import.as_deref().filter(|import| {
@@ -7520,14 +7529,14 @@ fn property_batches(rows: &[EditorPropertyChange]) -> Result<Vec<&[EditorPropert
 }
 
 fn send_property_batches(
-    bridge: &BridgeServer,
+    send: &mut SendInTurn<'_>,
     property_changes: &[EditorPropertyChange],
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
     for property_batch in property_batches(property_changes)? {
-        let result = bridge.call(
-            "applyEditorChanges",
+        let result = apply_changes(
+            send,
             json!({
                 "instanceChanges": [],
                 "sourceChanges": [],

@@ -4664,9 +4664,38 @@ function BridgePluginRuntime.start(context)
 		end
 		return result
 	end
+	-- Commits a push and gives its tracking lease back: each request takes a
+	-- frame of Studio. Gives how the lease ended beside what the commit did.
+	local function commitPush(p: any, terrain: string?): (any, any)
+		local released = nil
+		endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
+		local ok, committed = pcall(function()
+			local committed = editorSync.commitTransaction(p)
+			if type(p.releaseTracking) == "table" and type(committed) == "table" and committed.state == "committed" then
+				local release = table.clone(p.releaseTracking)
+				release.retainPushProof = committed.verifiedPushProof
+				local okRelease, state = pcall(Config.studioChanges.getState, release)
+				if okRelease and type(state) == "table" and state.ok == true then
+					released = state
+				end
+			end
+			return committed
+		end)
+		endingTerrain = nil
+		if not ok then
+			error(committed, 0)
+		end
+		return committed, released
+	end
+
 	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
 		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
-			return editorSync.commitTransaction(p)
+			local committed, released = commitPush(p)
+			if released ~= nil then
+				committed = table.clone(committed)
+				committed.releaseResult = released
+			end
+			return committed
 		end
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
 	end
@@ -4700,22 +4729,13 @@ function BridgePluginRuntime.start(context)
 		then
 			return
 		end
-		endingTerrain = { digest = terrain }
-		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
+		local ok, committed, released = pcall(commitPush, {
 			transactionId = p.transactionId,
-		})
-		if okCommit and type(commitRes) == "table" then
-			result.commitResult = commitRes
-			if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
-				local releaseParams = table.clone(p.releaseTracking)
-				releaseParams.retainPushProof = commitRes.verifiedPushProof
-				local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
-				if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
-					result.releaseResult = releaseRes
-				end
-			end
+			releaseTracking = p.releaseTracking,
+		}, terrain)
+		if ok and type(committed) == "table" then
+			result.commitResult, result.releaseResult = committed, released
 		end
-		endingTerrain = nil
 	end
 
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
@@ -5119,6 +5139,14 @@ function BridgePluginRuntime.start(context)
 		end
 		local aheadBefore = if pace then BridgePace.aheadMs() else 0
 		local answer = if pace then pace.during(run) else run()
+		local first = if method == "beginEditorTransaction" then params.first else nil
+		if first ~= nil and answer.ok == true and answer.packageMutation ~= true then
+			-- The push stays open where this fails, so that Renium takes it back.
+			local ok, result =
+				pcall(Config.handleMethod, first.method, first.params, sessionGeneration, leaseId)
+			answer = table.clone(answer)
+			answer.first = if ok then { answer = result } else { error = tostring(result) }
+		end
 		local following = params.next
 		if following ~= nil then
 			answer = table.clone(answer)
