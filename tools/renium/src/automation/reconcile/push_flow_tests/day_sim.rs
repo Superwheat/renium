@@ -2481,7 +2481,11 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
         day.write_older_stores()?;
         match known {
             true => _ = day.pull(&[])?,
-            false => fs::remove_dir_all(day.root.join(".renium"))?,
+            false => {
+                // A pull deletes its stage in there in the background.
+                crate::system::files::wait_for_discards();
+                fs::remove_dir_all(day.root.join(".renium"))?;
+            }
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
         added.name = "Added".into();
