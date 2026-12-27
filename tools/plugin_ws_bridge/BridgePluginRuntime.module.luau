@@ -4979,6 +4979,14 @@ function BridgePluginRuntime.start(context)
 		end,
 		decodeValue = EditorSyncModule.decodeValue,
 		valuesEqual = EditorSyncModule.valuesEqual,
+		pack = function(instance)
+			local model = game:GetService("SerializationService"):SerializeInstancesAsync({ instance })
+			return buffer.tostring(EncodingService:Base64Encode(model))
+		end,
+		unpack = function(model)
+			local bytes = EncodingService:Base64Decode(buffer.fromstring(model))
+			return game:GetService("SerializationService"):DeserializeInstancesAsync(bytes)[1]
+		end,
 	})
 	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
 	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface

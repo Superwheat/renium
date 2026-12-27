@@ -60,7 +60,7 @@ rbx play -x
 ```
 
 - Every start costs its seconds again, 20 with two players. Collect what is wrong, put it right in one message and start once, with only the players the fix needs (`play -r -p 1`). A different device needs none: `dev set`.
-- Values that `bs` and `ba` give elements of StarterGui with `--push` show in the running Play too, in every client, and in what its scripts cloned from those elements. `play` in the reply says what shows them. A value a script has changed since the start stays as the script left it, and is named there. Added, removed and renamed elements need `play -r`.
+- Values that `bs` and `ba` give elements of StarterGui with `--push`, and elements they add there, show in the running Play too, in every client, and in what its scripts cloned from those elements. `play` in the reply says what shows them. A value a script has changed since the start stays as the script left it, and is named there. Removed and renamed elements, and new ones with scripts in them, need `play -r`.
 - Play keeps the scripts it started with. `ps` and Live Sync bring edits into the Edit place meanwhile, so nothing has to be stopped for them; `play -r` starts the new code again with the same players and mode, `--until` and the other waits, `-t`, `--at`, setup, teardown, fixture, device, `--net` and saves (`repeated`). A part you give anew replaces the old one, and `--plain` drops all but players and mode.
 - `--server`, `--client`, `--read`, `--console` and `--shot` are not repeated.
 - `play -x` returns when `BindToClose` and the saves have finished, with the errors they raised, and `play -s` can follow at once.
@@ -92,7 +92,7 @@ rbx play -s --saves fresh                           # start over from the real d
 - `--seed STORE/KEY=JSON` (repeatable) puts a save into the copy before the start, such as an old or a broken one. `{id}` is your user id, `null` removes the key. It brings `--saves copy` with it.
 - The copy lasts while the place stays open in that Studio. Later starts go on with it, `--saves real` returns to the live data, and `startedFrom` says what a session began with.
 - With several players the user ids are -1, -2 and so on. Player1 has your saves where the id is a part of its own in the key (`Player_-1`), the others start as new players.
-- `return saved(me)` on the server returns all that the stores hold for that player. For a real player's saves see `saved` in [live Luau](runtime.md).
+- `return saved(me)` on the server returns all that the stores hold for that player, `saved("Player2")` also after that one has left. For a real player's saves see `saved` in [live Luau](runtime.md).
 - `saves` in the reply lists `changedKeys`, and `refused` requests that were not sent: a result that needed one proves nothing. `saves.notRead` names a player for whom the game has asked nothing yet.
 - `AwardBadge` returns true and awards nothing (`saves.badges`), while `UserHasBadge` gives the real answer. Without the copy the badge is really awarded.
 - Messages of a published place still reach its live servers. Purchases in Studio are always mocked.

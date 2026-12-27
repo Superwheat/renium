@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -2766,10 +2767,15 @@ fn push_operation(
         automation_push_args(context, parameters, reviewed)?
     };
     let edited = args.edited_values.clone();
-    let named = edited.iter().map(|edit| edit.ids.len()).sum::<usize>();
-    let adds = args.target_settings_ids.len() > named;
-    let of_interface =
-        !edited.is_empty() && automation::reconcile::services_named(context, &args)? == [INTERFACE];
+    let named = edited.iter().flat_map(|edit| &edit.ids);
+    let named = named.collect::<HashSet<_>>();
+    let added = args
+        .target_settings_ids
+        .iter()
+        .filter(|id| !named.contains(id));
+    let added = added.cloned().collect::<Vec<_>>();
+    let of_interface = !args.target_settings_ids.is_empty()
+        && automation::reconcile::services_named(context, &args)? == [INTERFACE];
     let root = Path::new(&context.root);
     let mut by_id = None;
     if let Some(edit) = &args.sent_edit {
@@ -2869,7 +2875,7 @@ fn push_operation(
         && result.get("ok") == Some(&Value::Bool(true))
         && let Some(edit) = context.runtime_id.as_deref()
         && let Some(shown) =
-            crate::studio::automation::play_edits::show(bridge, edit, &edited, adds)
+            crate::studio::automation::play_edits::show(bridge, edit, &edited, &added)
     {
         result.insert("play".into(), json!(shown));
     }

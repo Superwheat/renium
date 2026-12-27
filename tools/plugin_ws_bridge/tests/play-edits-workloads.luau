@@ -77,11 +77,14 @@ local api = PlayEdits.create({
 	childOf = Identity.resolveOrdinalChild,
 	decodeValue = function(raw) return true, raw end,
 	valuesEqual = function(left, right) return left == right end,
+	unpack = function(name)
+		return setmetatable({}, { __newindex = function(_, _, parent) parent:add(build("UIPadding", name, {})) end })
+	end,
 })
 
 local function give(path, values)
 	local segments = string.split(`StarterGui.Trade.{path}`, ".")
-	return api.showEditedInterface({ edits = { { segments = segments, ordinals = {}, values = values } } })
+	return api.showEditedInterface({ edits = { { segments = segments, ordinals = {}, values = values } }, added = {} })
 end
 
 local label = give("Window.Template.Label", { TextSize = 11, Size = WIDE })
@@ -93,6 +96,18 @@ for index = 1, 3 do
 end
 assert(mine:FindFirstChild("Row").TextSize == 18, "an element a script made by itself stays")
 assert(starter:FindFirstChild("Trade"):FindFirstChild("Window"):FindFirstChild("Template"):FindFirstChild("Label").TextSize == 11, "the next respawn has it")
+
+local function add(path)
+	local segments = string.split(`StarterGui.Trade.{path}`, ".")
+	return api.showEditedInterface({ edits = {}, added = { { segments = segments, ordinals = {}, model = segments[#segments] } } })
+end
+local padded = add("Window.Template.Padding")
+assert(padded.shown == 4 and padded.clones[1] == "3 of Trade.Window.Template.Padding" and #padded.missing == 0)
+assert(mine:FindFirstChild("Slot2"):FindFirstChild("Padding").ClassName == "UIPadding")
+local template = starter:FindFirstChild("Trade"):FindFirstChild("Window"):FindFirstChild("Template")
+assert(template:FindFirstChild("Padding") == nil, "the server gives the client's StarterGui the new element")
+assert(add("Window.Title").missing[1] == "Trade.Window.Title", "one that is there already was remade")
+assert(add("Window.Gone.Padding").missing[1] == "Trade.Window.Gone.Padding")
 
 local ready = give("Window.Mine.Ready", { TextSize = 12 })
 assert(ready.shown == 1 and #ready.clones == 0)

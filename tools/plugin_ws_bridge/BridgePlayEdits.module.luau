@@ -1,10 +1,11 @@
--- Values an edit gave the interface in StarterGui, carried into the windows of
--- a Play that runs: its look can be judged there without another start.
+-- What an edit gave the interface in StarterGui, carried into the windows of a
+-- Play that runs: its look can be judged there without another start.
 local BridgePlayEdits = {}
 
 local INTERFACE = "StarterGui"
 -- What stands for another instance or other code: only a start shows it.
 local NEEDS_A_START = { Name = true, Parent = true, ClassName = true, Source = true }
+local REMOVED = "what the edit removed gone"
 
 local function read(instance, name: string): (boolean, any)
 	if string.sub(name, 1, 1) == "@" then
@@ -102,12 +103,17 @@ local function follow(shown, original, templates, found, isMade: boolean)
 	end
 end
 
+local function hasScripts(instance): boolean
+	return instance:IsA("LuaSourceContainer") or instance:FindFirstChildWhichIsA("LuaSourceContainer", true) ~= nil
+end
+
 function BridgePlayEdits.create(context)
 	local api = {}
 
-	-- In Edit: the paths and values of what the edit names by its ids.
+	-- In Edit: the paths of what the edit names by its ids, with the values it
+	-- gave and the elements it added.
 	function api.editedInterface(params)
-		local edits, later = {}, {}
+		local edits, added, later = {}, {}, {}
 		for _, edited in params.edited do
 			for _, id in edited.ids do
 				local instance = context.storedInstance(INTERFACE, id)
@@ -127,29 +133,83 @@ function BridgePlayEdits.create(context)
 				table.insert(edits, { segments = segments, ordinals = ordinals, values = values })
 			end
 		end
-		return { ok = true, edits = edits, later = later }
+		local new = {}
+		for _, id in params.added do
+			local instance = context.storedInstance(INTERFACE, id)
+			if instance ~= nil then
+				new[instance] = true
+			elseif not table.find(later, REMOVED) then
+				table.insert(later, REMOVED)
+			end
+		end
+		for instance in new do
+			local above = instance.Parent
+			while above ~= nil and not new[above] do
+				above = above.Parent
+			end
+			if above ~= nil then
+				continue
+			end
+			local segments, ordinals = context.pathOf(instance)
+			if hasScripts(instance) then
+				table.insert(later, table.concat(segments, ".", 2))
+			else
+				table.insert(added, { segments = segments, ordinals = ordinals, model = context.pack(instance) })
+			end
+		end
+		return { ok = true, edits = edits, added = added, later = later }
 	end
 
-	-- In Play: gives the values to the client's own StarterGui, to what it
-	-- shows of it and to the clones scripts made. A value a script has changed
-	-- since the start stays the script's.
+	-- In Play: gives them to the client's own StarterGui, to what it shows of
+	-- it and to the clones scripts made. A value a script has changed since the
+	-- start stays the script's.
 	function api.showEditedInterface(params)
 		local starter = game:GetService(INTERFACE)
 		local player = game:GetService("Players").LocalPlayer
 		local gui = if player then player:FindFirstChildOfClass("PlayerGui") else nil
 		local wanted, templates, order = {}, {}, {}
 		local missing, held, clones = {}, {}, {}
-		for _, edit in params.edits do
+		local function originalOf(edit, depth: number)
 			local original = starter
-			for index = 2, #edit.segments do
+			for index = 2, depth do
 				original = original and context.childOf(original, edit.segments[index], edit.ordinals[index] or 1)
 			end
+			return original
+		end
+		local function want(original)
+			local entry = wanted[original]
+			if entry == nil then
+				entry = { values = {}, places = {} }
+				wanted[original] = entry
+				local above = original
+				while above ~= starter and above.Parent ~= starter do
+					if table.find(templates, above) == nil then
+						table.insert(templates, above)
+					end
+					above = above.Parent
+				end
+			end
+			return entry
+		end
+		local added = {}
+		for _, edit in params.added do
+			local parent = originalOf(edit, #edit.segments - 1)
+			local path = table.concat(edit.segments, ".", 2)
+			if parent == nil or originalOf(edit, #edit.segments) ~= nil then
+				table.insert(missing, path)
+			else
+				table.insert(added, { path = path, model = edit.model, parent = parent, places = want(parent).places })
+			end
+		end
+		for _, edit in params.edits do
+			local original = originalOf(edit, #edit.segments)
 			local path = table.concat(edit.segments, ".", 2)
 			if original == nil or original == starter then
 				table.insert(missing, path)
 				continue
 			end
-			local values = {}
+			local entry = want(original)
+			local values = entry.values
 			for name, raw in edit.values do
 				local ok, value = context.decodeValue(raw, name)
 				local readable, before = read(original, name)
@@ -159,15 +219,8 @@ function BridgePlayEdits.create(context)
 					table.insert(missing, `{path}.{name}`)
 				end
 			end
-			wanted[original] = { path = path, values = values, places = {} }
+			entry.path = path
 			table.insert(order, original)
-			local above = original
-			while above.Parent ~= starter do
-				if table.find(templates, above) == nil then
-					table.insert(templates, above)
-				end
-				above = above.Parent
-			end
 		end
 		if gui then
 			follow(gui, starter, templates, function(original, shown, isMade)
@@ -198,6 +251,21 @@ function BridgePlayEdits.create(context)
 			end
 			for name, value in edit.values do
 				write(original, name, value.after)
+			end
+		end
+		for _, new in added do
+			local copies = 0
+			for _, place in new.places do
+				context.unpack(new.model).Parent = place.shown
+				copies += if place.isMade then 1 else 0
+				shown += 1
+			end
+			if copies > 0 then
+				table.insert(clones, `{copies} of {new.path}`)
+			end
+			-- The server's reaches the StarterGui of every client.
+			if gui == nil then
+				context.unpack(new.model).Parent = new.parent
 			end
 		end
 		local kept = {}
