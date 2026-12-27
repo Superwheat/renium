@@ -9,6 +9,7 @@ use super::op;
 use super::presence::DEFAULT_WAIT_SECONDS;
 use crate::app::timing::current_millis;
 use crate::daemon::daemon_control_endpoints;
+use crate::daemon::renewal::TAKES_TO_END;
 use crate::daemon::transport::{
     BoundedLineRead, DAEMON_CONTROL_CONNECT_TIMEOUT, DAEMON_CONTROL_IDLE_TIMEOUT,
     DAEMON_CONTROL_RESPONSE_TIMEOUT, MAX_DAEMON_LINE_BYTES, read_bounded_line,
@@ -47,7 +48,16 @@ fn connect_daemon() -> Option<TcpStream> {
 }
 
 fn send_on_stream(stream: &TcpStream, request: &super::Request) -> Result<super::Response> {
-    send_on_stream_with_timeout(stream, request, response_limit(request))
+    let limit = response_limit(request);
+    let mut response = send_on_stream_with_timeout(stream, request, limit)?;
+    let started = Instant::now();
+    while response.handed_over() && started.elapsed() < TAKES_TO_END {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(next) = connect_daemon() {
+            response = send_on_stream_with_timeout(&next, request, limit)?;
+        }
+    }
+    Ok(response)
 }
 
 fn response_limit(request: &super::Request) -> Duration {

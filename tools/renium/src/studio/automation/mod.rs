@@ -53,7 +53,7 @@ mod play_names;
 pub(crate) mod plugins;
 pub(crate) mod property_access;
 mod pushed;
-mod recording;
+pub(crate) mod recording;
 #[cfg(target_os = "macos")]
 mod recording_apple;
 mod recording_audio;

@@ -1743,6 +1743,11 @@ impl BridgeServer {
             .map(|holder| (holder.operation, holder.since.elapsed()))
     }
 
+    /// Whether a command or Live Sync works with any Studio or project.
+    pub(crate) fn works(&self) -> bool {
+        !self.runtime_gates.lock_recover().is_empty()
+    }
+
     /// The command that keeps a runtime busy and for how long, for a reply.
     pub(crate) fn busy_with(&self, runtime_id: &str) -> Option<String> {
         let (operation, age) = self.runtime_gate_holder(runtime_id)?;

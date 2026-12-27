@@ -156,6 +156,28 @@ pub(crate) fn quiet_for() -> Option<Duration> {
     Some(last.map_or_else(uptime, |last| last.elapsed()))
 }
 
+/// Whether this daemon is about to end: it begins no request any more.
+static ENDS: AtomicBool = AtomicBool::new(false);
+
+/// Has no request begin from here on, if none is served and `quiet` has
+/// passed since the last one.
+pub(crate) fn stop_serving(quiet: Duration) -> bool {
+    let active = ACTIVE_REQUESTS.lock_recover();
+    let passed = LAST_REQUEST.lock_recover().map(|last| last.elapsed());
+    let ends = active.is_empty() && passed.is_none_or(|passed| passed >= quiet);
+    ENDS.store(ends, Ordering::Relaxed);
+    ends
+}
+
+pub(crate) fn serve_on() {
+    ENDS.store(false, Ordering::Relaxed);
+}
+
+/// Asked with the guard of a request, which `stop_serving` would have seen.
+pub(crate) fn ends() -> bool {
+    ENDS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn after_background_work() {
     collect_thread_heap();
     note_work_finished();
@@ -188,11 +210,7 @@ pub(crate) fn release_when_idle() {
     }
     if PAYLOAD_CACHES_HELD.load(Ordering::Relaxed) && idle_for >= PAYLOAD_CACHE_IDLE_LIMIT {
         PAYLOAD_CACHES_HELD.store(false, Ordering::Relaxed);
-        // Decoded stores stay (their own entry, instance and byte limits bound
-        // them); projections are keyed by project and have no limit of their own.
-        let payload_bytes = crate::snapshot::export::drop_bridge_text_payload_cache()
-            + crate::studio::native::editor::drop_native_payload_cache();
-        let projections = crate::project::config::drop_projection_cache();
+        let (payload_bytes, projections) = drop_payload_caches();
         release_now();
         log_global(
             3,
@@ -203,6 +221,94 @@ pub(crate) fn release_when_idle() {
             ),
         );
     }
+}
+
+/// Decoded stores stay (their own entry, instance and byte limits bound them);
+/// projections are keyed by project and have no limit of their own.
+fn drop_payload_caches() -> (usize, usize) {
+    let payload_bytes = crate::snapshot::export::drop_bridge_text_payload_cache()
+        + crate::studio::native::editor::drop_native_payload_cache();
+    (
+        payload_bytes,
+        crate::project::config::drop_projection_cache(),
+    )
+}
+
+/// Leaves only what a daemon at rest keeps, all freed memory given back.
+pub(crate) fn drop_caches() {
+    drop_payload_caches();
+    bulk_diff::rest_held_trees();
+    release_between_phases();
+    release_libraries();
+}
+
+/// The bytes that go back to the system when this process ends, in memory or
+/// moved out of it; 0 where the system does not say.
+#[cfg(target_os = "linux")]
+pub(crate) fn held() -> u64 {
+    let areas = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let own = ["Private_Clean:", "Private_Dirty:", "Swap:"];
+    let sizes = areas.lines().filter_map(|line| {
+        let (kind, size) = line.split_once(char::is_whitespace)?;
+        let size = size.trim().strip_suffix(" kB")?.parse::<u64>().ok()?;
+        own.contains(&kind).then_some(size << 10)
+    });
+    sizes.sum()
+}
+
+#[cfg(windows)]
+pub(crate) fn held() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the structure is plain numbers and tells its own size.
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let filled =
+            GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb);
+        match filled {
+            0 => 0,
+            _ => counters.PrivateUsage as u64,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn held() -> u64 {
+    // SAFETY: the structure is plain numbers, of the version that is asked for.
+    unsafe {
+        let mut usage: libc::rusage_info_v2 = std::mem::zeroed();
+        let asked = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            (&raw mut usage).cast(),
+        );
+        match asked {
+            0 => usage.ri_phys_footprint,
+            _ => 0,
+        }
+    }
+}
+
+#[test]
+fn what_the_process_holds_counts_memory_in_use() {
+    #[cfg(windows)]
+    // SAFETY: both names end in a zero, and the library is always loaded.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let system = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
+        // Wine reports no private memory.
+        if GetProcAddress(system, c"wine_get_version".as_ptr().cast()).is_some() {
+            return;
+        }
+    }
+    let before = held();
+    let taken = std::hint::black_box(vec![1u8; 256 << 20]);
+    let grown = held().saturating_sub(before) >> 20;
+    drop(taken);
+    assert!(before > 0 && grown > 150, "{grown} MB of 256 were seen");
 }
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -222,6 +328,19 @@ fn release_now() {
     serde_json::let_go_of_dropped();
     rayon::spawn_broadcast(|_| collect_thread_heap());
     collect_thread_heap();
+    release_libraries();
+}
+
+/// Gives back what the libraries of the system and of a graphics card freed.
+/// They do not use Renium's allocator but glibc's, which keeps what is free in
+/// an area of its own for every few threads: 30 MB more with a recording that
+/// ran on another thread than those before it.
+pub(crate) fn release_libraries() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it may run beside any use of that allocator.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Returns the memory a finished phase of a command freed to the system

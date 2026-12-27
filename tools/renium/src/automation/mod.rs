@@ -213,7 +213,15 @@ impl Failure {
         self.0.d = Some(detail);
         self
     }
+
+    /// Of a daemon that ends for another one and did nothing of the request.
+    pub fn handed_over() -> Self {
+        let message = "The Renium daemon is being replaced. Run the command again";
+        Self::new(HANDED_OVER, message, true, "retry")
+    }
 }
+
+const HANDED_OVER: &str = "handed_over";
 
 #[derive(Serialize, Deserialize)]
 pub struct Response {
@@ -272,6 +280,10 @@ impl Response {
 
     pub fn is_notice(&self) -> bool {
         self.ok == 2
+    }
+
+    pub fn handed_over(&self) -> bool {
+        self.e.as_ref().is_some_and(|error| error.c == HANDED_OVER)
     }
 
     pub fn notice_text(&self) -> Option<&str> {

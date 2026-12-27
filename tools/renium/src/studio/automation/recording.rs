@@ -133,6 +133,13 @@ pub(super) fn judge_ending(bridge: &BridgeServer, ending: &[Value]) {
     }
 }
 
+/// Whether one is still being written.
+pub(crate) fn runs() -> bool {
+    let active = ACTIVE.lock_recover();
+    let mut workers = active.iter().filter_map(|active| active.worker.as_ref());
+    workers.any(|worker| !worker.is_finished())
+}
+
 /// What starts, judges or ends a recording of the project at `root` takes its
 /// turn, for the list of all recordings is held for no longer than an entry.
 fn turn(root: &Path) -> Arc<Mutex<()>> {
@@ -795,7 +802,10 @@ impl Video for Written {
             ..
         } = *self;
         // A graphics card takes a third of a second to close its encoder.
-        thread::spawn(move || drop(coder));
+        thread::spawn(move || {
+            drop(coder);
+            crate::daemon::memory::release_libraries();
+        });
         let mut writer = writer.context("The recording holds no frame")?;
         let has_sound = sound.is_some();
         if let Some(sound) = sound {
