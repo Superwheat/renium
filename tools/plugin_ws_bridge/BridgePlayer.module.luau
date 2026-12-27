@@ -4,6 +4,7 @@ local QUIET_SECONDS = 0.3
 local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local JOIN_SECONDS = 60
+local LONGEST_FRAME = 0.1
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
@@ -59,13 +60,16 @@ end
 -- What a play client's player has got so far, watched from the client's first
 -- frame: by the time a start asks, the quiet moment that says he is complete
 -- has usually passed. A name counts once, so a respawn or a notice that comes
--- and goes does not keep a start waiting. `coveredBy` names a loading screen.
+-- and goes does not keep a start waiting. `played` counts LONGEST_FRAME for a
+-- frame at most: on a computer with too much to do, 5 s are only a few frames of
+-- the game, and the character comes later. `coveredBy` names a loading screen.
 -- `now` tells the time outside of the test, in Unix milliseconds.
 function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	local Players = game:GetService("Players")
 	local player
 	local seen = {}
-	local latest, latestAt = "", os.clock()
+	local played = 0
+	local latest, latestAt = "", played
 	local shieldedAt = 0
 	local restsAt, restsSince = Vector3.zero, 0
 	local spawns = true
@@ -92,10 +96,14 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end)
 
+	game:GetService("RunService").Heartbeat:Connect(function(passed)
+		played += math.min(passed, LONGEST_FRAME)
+	end)
+
 	local function arrived(name)
 		if not seen[name] then
 			seen[name] = true
-			latest, latestAt = name, os.clock()
+			latest, latestAt = name, played
 		end
 	end
 
@@ -193,15 +201,15 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		if params.spawns ~= nil then
 			spawns = params.spawns
 		end
-		local quiet = os.clock() - latestAt
+		local quiet = played - latestAt
 		local character = present()
 		local waiting
 		if character then
 			waiting = unready(character)
 			local position = character:GetPivot().Position
 			if (position - restsAt).Magnitude > 0.05 then
-				restsAt, restsSince = position, os.clock()
-			elseif os.clock() - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
+				restsAt, restsSince = position, played
+			elseif played - restsSince >= QUIET_SECONDS and waiting == IN_THE_AIR then
 				-- A game with its own movement, or one that holds him up there.
 				waiting = nil
 			end
