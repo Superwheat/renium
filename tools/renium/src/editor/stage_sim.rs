@@ -25,8 +25,8 @@ use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
-    LoadedProject, ProjectionStage, forget_projection, load_project, stage_one_service,
-    stage_project, stage_project_cached, stage_to_read,
+    LoadedProject, forget_projection, load_project, stage_one_service, stage_project,
+    stage_project_cached, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -319,37 +319,45 @@ fn first_difference(
         .map(|path| format!("the kept copy still holds {path}"))
 }
 
-/// Where a service differs from the same one in the whole project: composed
-/// alone, or in the copy that leaves services in their own files.
-fn difference_alone(
-    loaded: &LoadedProject,
-    (whole, to_read): (&Path, &ProjectionStage),
-    service: &str,
-) -> Result<Option<String>, String> {
-    let alone = stage_one_service(loaded, service).map_err(text)?;
-    let read = |folder: PathBuf| {
+/// Reads some services, each composed alone, and then all in the copy that
+/// leaves services in their own files, and fails where one differs from the
+/// same one in the `whole` project.
+fn differences_read(loaded: &LoadedProject, whole: &Path, rng: &mut SimRng) -> Result<(), String> {
+    let mut services = Vec::new();
+    for service in fs::read_dir(whole).map_err(text_of)? {
+        let service = service.map_err(text_of)?.file_name();
+        services.push(service.to_string_lossy().into_owned());
+    }
+    services.sort();
+    for service in services.iter().filter(|_| rng.below(2) == 0) {
+        let alone = stage_one_service(loaded, service).map_err(text)?;
+        same_service(service, "alone", (&alone.root().join(service), whole))?;
+    }
+    let to_read = stage_to_read(loaded, None).map_err(text)?;
+    for service in &services {
+        let folder = to_read.stores().folder(service);
+        same_service(service, "to read", (&folder, whole))?;
+    }
+    Ok(())
+}
+
+fn same_service(service: &str, how: &str, (folder, whole): (&Path, &Path)) -> Result<(), String> {
+    let read = |folder: &Path| {
         let mut files = match folder.is_dir() {
-            true => staged_files(&folder)?,
+            true => staged_files(folder)?,
             false => BTreeMap::new(),
         };
         files.retain(|path, _| path.ends_with(".luau"));
-        let store = service_settings_path(&folder);
+        let store = service_settings_path(folder);
         if store.is_file() {
             files.insert("store.renium".into(), fs::read(store).map_err(text_of)?);
         }
         Ok::<_, String>(files)
     };
-    let composed = read(whole.join(service))?;
-    let folders = [
-        ("alone", alone.root().join(service)),
-        ("to read", to_read.stores().folder(service)),
-    ];
-    for (how, folder) in folders {
-        if let Some(difference) = first_difference(&read(folder)?, &composed) {
-            return Ok(Some(format!("{service} {how}: {difference}")));
-        }
+    match first_difference(&read(folder)?, &read(&whole.join(service))?) {
+        Some(difference) => Err(format!("{service} {how}: {difference}")),
+        None => Ok(()),
     }
-    Ok(None)
 }
 
 fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
@@ -382,21 +390,26 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             ));
             let (changes, from_kept) = project.push(&named)?;
             let loaded = load_project(Some(&project_file), None).map_err(text)?;
-            let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let fresh = stage_project(&loaded).map_err(text)?;
+            // What reads leave in the kept copy is part of the service or all
+            // of them, and older than the files of the next step.
+            let reads_first = rng.below(2) == 0;
+            if reads_first {
+                if rng.below(4) == 0 {
+                    forget_projection(&project_file);
+                }
+                differences_read(&loaded, fresh.root(), &mut rng)
+                    .map_err(|difference| format!("step {step}: {difference}"))?;
+            }
+            let kept = stage_project_cached(&loaded, &named).map_err(text)?;
             let difference =
                 first_difference(&staged_files(kept.root())?, &staged_files(fresh.root())?);
             if let Some(difference) = difference {
                 return Err(format!("step {step}: {difference}"));
             }
-            let to_read = stage_to_read(&loaded, None).map_err(text)?;
-            for service in fs::read_dir(fresh.root()).map_err(text_of)? {
-                let service = service.map_err(text_of)?.file_name();
-                let service = service.to_string_lossy();
-                let stages = (fresh.root(), &to_read);
-                if let Some(difference) = difference_alone(&loaded, stages, &service)? {
-                    return Err(format!("step {step}: {difference}"));
-                }
+            if !reads_first {
+                differences_read(&loaded, fresh.root(), &mut rng)
+                    .map_err(|difference| format!("step {step}: {difference}"))?;
             }
             if rng.below(2) == 0 {
                 forget_projection(&project_file);

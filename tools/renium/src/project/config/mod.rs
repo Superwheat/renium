@@ -993,7 +993,7 @@ struct ProjectionIdentity {
 struct CachedProjection {
     copy: Arc<StageRoot>,
     project_hash: String,
-    inputs: ProjectionInputs,
+    inputs: Arc<ProjectionInputs>,
     services: BTreeMap<String, Arc<StageRecord>>,
 }
 
@@ -1022,6 +1022,11 @@ impl ProjectionStage {
     /// The folders of all services, in the order of their names.
     pub(crate) fn service_folders(&self) -> Result<Vec<PathBuf>> {
         let mut folders = super::storage::service_directories(&self.root)?;
+        if self.is_temporary() {
+            // The copy may have more, for another command.
+            let name = |folder: &PathBuf| Some(folder.file_name()?.to_str()?.to_string());
+            folders.retain(|at| name(at).is_some_and(|name| self.services.contains_key(&name)));
+        }
         folders.extend(self.own.values().cloned());
         folders.sort_by(|one, other| one.file_name().cmp(&other.file_name()));
         Ok(folders)

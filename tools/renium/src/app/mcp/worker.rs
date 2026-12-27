@@ -494,6 +494,9 @@ fn end_with_server() {
     };
     // SAFETY: poll writes only `revents` of the one entry it is given.
     while unsafe { libc::poll(&raw mut server, 1, 1000) } < 1 {}
+    // The staged copy that this worker keeps goes with it.
+    crate::project::config::drop_projection_cache();
+    crate::system::files::wait_for_discards();
     std::process::exit(1);
 }
 

@@ -285,6 +285,23 @@ pub(crate) fn wait_for_discards() {
     }
 }
 
+/// The folders below the system's temporary one that a process keeps staged
+/// copies of projects in.
+pub(crate) const KEPT_STAGE_PREFIX: &str = "renium-projection-";
+
+/// Whether a path is that of such a copy or in one.
+pub(crate) fn is_kept_stage(path: &Path) -> bool {
+    path.iter()
+        .any(|part| part.to_string_lossy().starts_with(KEPT_STAGE_PREFIX))
+}
+
+/// Removes what processes that were killed left in `parent`, while this one
+/// goes on.
+pub(crate) fn sweep_abandoned(parent: PathBuf) {
+    let sweep = std::thread::Builder::new().name("renium-sweep".to_string());
+    let _ = sweep.spawn(move || sweep_abandoned_trash(&parent));
+}
+
 fn sweep_abandoned_trash(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
@@ -296,7 +313,9 @@ fn sweep_abandoned_trash(parent: &Path) {
         let Some(pid) = name
             .to_str()
             .and_then(|value| {
-                value.strip_prefix(TRASH_PREFIX).or_else(|| {
+                let left = [TRASH_PREFIX, KEPT_STAGE_PREFIX];
+                let left = left.iter().find_map(|prefix| value.strip_prefix(prefix));
+                left.or_else(|| {
                     value
                         .strip_prefix(EXPORT_STAGE_PREFIX)
                         .filter(|_| is_own && !entry.path().join("previous").exists())

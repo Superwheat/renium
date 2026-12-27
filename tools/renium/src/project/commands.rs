@@ -59,6 +59,7 @@ use crate::system::files::{
     absolutize_under, canonical_path, exact_path_key as path_slash, path_key,
     service_settings_path, strip_extended_prefix,
 };
+use crate::system::listing::list_again;
 fn structural_source_root(
     project: Option<&Path>,
     project_root: &Path,
@@ -234,6 +235,7 @@ impl Staged {
     fn make_parent(&mut self, service: &str, to_make: Option<(PathBuf, String)>) -> Result<()> {
         if let Some((store, path)) = to_make {
             make_parent_folders(&store, &path)?;
+            list_again();
             self.stages.remove(service);
             self.structures = Structures::default();
         }
@@ -274,6 +276,7 @@ impl Staged {
             take_in_script_files(&store)?;
         }
         if written() != before {
+            list_again();
             self.stages.remove(service);
             self.structures.0.remove(&path_key(&store));
         }

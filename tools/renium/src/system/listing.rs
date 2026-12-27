@@ -14,7 +14,7 @@ use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
-use crate::system::files::unless_gone;
+use crate::system::files::{is_kept_stage, unless_gone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -213,7 +213,7 @@ impl Listing {
         let read = Arc::new(Self::read(&folders));
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held
-                && !folders.iter().any(|folder| is_private(folder))
+                && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
             {
                 held.listings.push(Arc::clone(&read));
             }
