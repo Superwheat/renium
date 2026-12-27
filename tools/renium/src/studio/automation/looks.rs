@@ -211,6 +211,10 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
             continue;
         };
         let (right, low) = (right / across, low / down);
+        if ink["even"] == true {
+            lines.extend(uneven_sign(path, &frame, (right, low), (across, down)));
+            continue;
+        }
         let text = ink["text"].as_str();
         let slack = |outer: f64, inner: f64, scale: f64| (outer - inner).max(0.) / scale;
         let least_right = (0.06 * slack(frame.width, expected.width, across))
@@ -253,6 +257,30 @@ fn off_center(seen: &Value, (width, height, rgba): Pixels<'_>, lines: &mut Vec<L
     for (index, more) in alike.into_values().filter(|(_, more)| *more > 0) {
         lines[index].1 += &format!(" (and {more} more like it)");
     }
+}
+
+/// A cross or a plus that sits beside the middle of its button. It is the same
+/// on all sides, so already a pixel or two show.
+fn uneven_sign(
+    path: &str,
+    frame: &Area,
+    (right, low): (f64, f64),
+    (across, down): (f64, f64),
+) -> Option<Line> {
+    let side = (frame.width / across).min(frame.height / down);
+    if right.hypot(low) < (0.035 * side).max(1.2) {
+        return None;
+    }
+    let far = |off: f64, less: &str, more: &str| {
+        let side = if off < 0. { less } else { more };
+        (off.abs() >= 0.5).then(|| format!("{:.1} px {side}", off.abs()))
+    };
+    let off = [far(right, "left", "right"), far(low, "up", "down")];
+    let off = off.into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    Some((
+        40.,
+        format!("{path}: its sign is drawn {off} of the middle"),
+    ))
 }
 
 /// How far right and low of the middle of `frame` its letters or its icon are
@@ -435,6 +463,20 @@ mod tests {
         assert_eq!(
             told_of(&[button, halves, letters(262, 232)], label("PLAY")),
             none
+        );
+
+        let cross = |x, y| {
+            let mut ink = label("X");
+            ink["box"] = json!([100, 100, 40, 40]);
+            ink["ink"] = json!([112, 108, 16, 24]);
+            ink["even"] = json!(true);
+            told_of(&[([200, 200, 80, 80], BLUE), ([x, y, 24, 24], WHITE)], ink)
+        };
+        assert_eq!(cross(228, 228), none);
+        assert_eq!(cross(229, 227), none, "half a pixel");
+        assert_eq!(
+            cross(230, 225),
+            ["Hud.Play: its sign is drawn 1.0 px right and 1.5 px up of the middle"]
         );
 
         let icon = json!({

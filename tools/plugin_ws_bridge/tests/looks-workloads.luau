@@ -1031,7 +1031,7 @@ local function object(class, parent, name, x, y, w, h, props)
 		Name = name, AbsolutePosition = Vector2.new(x, y - 58), AbsoluteSize = Vector2.new(w, h), AbsoluteRotation = 0, ZIndex = 1, Visible = true,
 		BackgroundTransparency = 0, BackgroundColor3 = GRAY, ClipsDescendants = false, Interactable = true, AnchorPoint = Vector2.new(),
 		ContentText = "", TextTransparency = 0, TextColor3 = Color3.new(1, 1, 1), TextFits = true, TextWrapped = false, TextScaled = false, TextSize = 24, TextStrokeTransparency = 1, MaxVisibleGraphemes = -1,
-		TextTruncate = Enum.TextTruncate.None, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, FontFace = "", RichText = false,
+		TextTruncate = Enum.TextTruncate.None, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, FontFace = { Family = "" }, RichText = false,
 		Image = "", ImageTransparency = 0, ImageRectSize = Vector2.new(), ScaleType = Enum.ScaleType.Stretch, IsLoaded = true, Size = UDim2.new(),
 	}
 	for key, value in props or {} do
@@ -1082,6 +1082,7 @@ sliding:Disconnect()
 
 cutout = 46
 services.GuiService.TopbarInset = { Height = 58, Min = Vector2.new(164, 0), Max = Vector2.new(1874, 58) }
+object("TextLabel", hud, "Icon", 500, 600, 40, 40, { ContentText = "backpack", TextWrapped = true, TextBounds = Vector2.new(24, 48), FontFace = { Family = "rbxasset://BuilderIcons.json" } })
 object("TextButton", hud, "Pause", 1834, 10, 36, 36)
 object("TextButton", hud, "Menu", 100, 10, 36, 36)
 lines = screenTold("Hud.Pause") .. screenTold("Hud.Menu")

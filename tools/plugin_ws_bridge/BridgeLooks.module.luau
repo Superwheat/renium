@@ -50,6 +50,8 @@ local LIGHT = {
 	FogStart = true,
 }
 local HOURS_A_SECOND = 0.2
+-- Its texts are the names of the pictures it draws.
+local ICON_FONT = "Icons"
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
 
@@ -254,7 +256,10 @@ function BridgeLooks.create(context)
 		elseif gui:IsA("ViewportFrame") or gui:IsA("VideoFrame") and gui.Video ~= "" then
 			element.art = fade
 		elseif gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox") then
-			if fade > 0.1 then
+			if string.find(gui.FontFace.Family, ICON_FONT) then
+				element.look, element.icon = gui.Text, gui.Text
+				element.art = if gui.Text == "" then 0 else fade * clearness(gui, gui.TextTransparency)
+			elseif fade > 0.1 then
 				readText(gui, element, scale)
 			end
 		elseif gui:IsA("ScrollingFrame") then
@@ -477,7 +482,7 @@ function BridgeLooks.create(context)
 			if #measured < 30 and inScope(ink.p) and still(ink.p) then
 				table.insert(measured, {
 					p = pathOf(ink.p), box = sides(ink.box), ink = sides(ink.ink),
-					color = ink.color, text = ink.text, across = ink.w, down = ink.h,
+					color = ink.color, text = ink.text, across = ink.w, down = ink.h, even = ink.even,
 				})
 			end
 		end
