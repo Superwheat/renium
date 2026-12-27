@@ -57,12 +57,13 @@ pub(crate) use write_back::{
 
 pub(crate) use projection::{
     OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in, own_files,
-    projection_source_owner_paths, rewrite_staged_stores, stage_some, stage_to_read,
+    projection_source_owner_paths, rewrite_staged_stores, services_of_source, stage_some,
+    stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
-    metadata_sidecar_target, nested_project_targets, path_is_ignored, services_of_source,
-    sync_rule_instance_name, target_segments,
+    metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
+    target_segments,
 };
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
@@ -2818,7 +2819,7 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
 
 pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Path>) -> Result<()> {
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
-    let stage = stage_to_read(&loaded)?;
+    let stage = stage_to_read(&loaded, None)?;
     let projection = compile_projection(&loaded);
     crate::app::output::emit_with_warning(
         json!({

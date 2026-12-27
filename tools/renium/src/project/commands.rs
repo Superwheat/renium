@@ -1486,7 +1486,11 @@ pub(crate) fn import_path_command(
             loaded = Some(config::load_project(None, Some(&root))?);
         }
         let project = loaded.as_ref().context("No Renium project was found")?;
-        let projection = config::stage_project(project)?;
+        let services = (files.iter())
+            .map(|(_, target)| config::services_of_source(project, target))
+            .collect::<Result<Vec<_>>>()?;
+        let services = services.into_iter().flatten().collect();
+        let projection = config::stage_to_read(project, Some(&services))?;
         for (_, target) in &files {
             validate_import_destination_ownership(project, &projection, target)?;
         }

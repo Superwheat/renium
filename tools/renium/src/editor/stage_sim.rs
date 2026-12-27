@@ -25,8 +25,8 @@ use super::sync::{EditorSettingsTransaction, collect_project_editor_changes};
 use super::types::EditorChangeSet;
 use crate::cli::{BridgeConnectionArgs, ProjectSourceArgs, PushEditorChangesArgs};
 use crate::project::config::{
-    LoadedProject, forget_projection, load_project, stage_one_service, stage_project,
-    stage_project_cached,
+    LoadedProject, ProjectionStage, forget_projection, load_project, stage_one_service,
+    stage_project, stage_project_cached, stage_to_read,
 };
 use crate::settings::bytecode::{
     SettingsBytecode, SettingsBytecodeInstance, decode_settings_bytecode,
@@ -319,16 +319,15 @@ fn first_difference(
         .map(|path| format!("the kept copy still holds {path}"))
 }
 
-/// Where a service composed alone differs from the same one in the whole
-/// project.
+/// Where a service differs from the same one in the whole project: composed
+/// alone, or in the copy that leaves services in their own files.
 fn difference_alone(
     loaded: &LoadedProject,
-    whole: &Path,
+    (whole, to_read): (&Path, &ProjectionStage),
     service: &str,
 ) -> Result<Option<String>, String> {
     let alone = stage_one_service(loaded, service).map_err(text)?;
-    let read = |root: &Path| {
-        let folder = root.join(service);
+    let read = |folder: PathBuf| {
         let mut files = match folder.is_dir() {
             true => staged_files(&folder)?,
             false => BTreeMap::new(),
@@ -340,8 +339,17 @@ fn difference_alone(
         }
         Ok::<_, String>(files)
     };
-    let difference = first_difference(&read(alone.root())?, &read(whole)?);
-    Ok(difference.map(|difference| format!("{service} alone: {difference}")))
+    let composed = read(whole.join(service))?;
+    let folders = [
+        ("alone", alone.root().join(service)),
+        ("to read", to_read.stores().folder(service)),
+    ];
+    for (how, folder) in folders {
+        if let Some(difference) = first_difference(&read(folder)?, &composed) {
+            return Ok(Some(format!("{service} {how}: {difference}")));
+        }
+    }
+    Ok(None)
 }
 
 fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
@@ -381,10 +389,12 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
             if let Some(difference) = difference {
                 return Err(format!("step {step}: {difference}"));
             }
+            let to_read = stage_to_read(&loaded, None).map_err(text)?;
             for service in fs::read_dir(fresh.root()).map_err(text_of)? {
                 let service = service.map_err(text_of)?.file_name();
                 let service = service.to_string_lossy();
-                if let Some(difference) = difference_alone(&loaded, fresh.root(), &service)? {
+                let stages = (fresh.root(), &to_read);
+                if let Some(difference) = difference_alone(&loaded, stages, &service)? {
                     return Err(format!("step {step}: {difference}"));
                 }
             }

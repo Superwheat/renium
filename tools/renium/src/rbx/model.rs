@@ -3475,7 +3475,10 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let src_root = absolutize_under(&project_root, &args.project.src_root);
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
-    let projection = loaded.as_ref().map(config::stage_to_read).transpose()?;
+    let projection = loaded
+        .as_ref()
+        .map(|loaded| config::stage_to_read(loaded, None))
+        .transpose()?;
     let stores = match &projection {
         Some(projection) => projection.stores(),
         None => ServiceFolders::from(&src_root),

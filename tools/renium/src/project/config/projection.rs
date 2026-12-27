@@ -395,15 +395,20 @@ pub(crate) fn own_files(loaded: &LoadedProject) -> Result<Rc<Option<OwnFiles>>> 
 
 /// `stage_project` for what asks the stage where each service stands
 /// (`service_folders`): those with their instances in their own folders and
-/// stores are read there.
-pub(crate) fn stage_to_read(loaded: &LoadedProject) -> Result<ProjectionStage> {
+/// stores are read there. Of `only` some services, the others may be missing.
+pub(crate) fn stage_to_read(
+    loaded: &LoadedProject,
+    only: Option<&BTreeSet<String>>,
+) -> Result<ProjectionStage> {
     let _span = crate::app::profile::span("project stage");
     let own = own_files(loaded)?;
     let Some(own) = own.as_ref() else {
         return Ok(unstaged_project(loaded));
     };
-    let services = staged_services(loaded)?.into_iter();
-    let (held, composed) = services.partition::<Vec<_>, _>(|service| own.hold(service));
+    let mut services = staged_services(loaded)?;
+    services.retain(|service| only.is_none_or(|only| only.contains(service)));
+    let (held, composed) =
+        (services.into_iter()).partition::<Vec<_>, _>(|service| own.hold(service));
     let composed = composed.iter().map(String::as_str).collect::<Vec<_>>();
     let mut stage = stage_some(loaded, Some(own), &composed)?;
     if stage.is_temporary() {
@@ -499,7 +504,7 @@ fn service_of_root_file(loaded: &LoadedProject, path: &Path) -> Result<Option<St
 
 /// The services that hold what the project makes of the file or folder at
 /// `source`.
-pub(super) fn services_of_source(loaded: &LoadedProject, source: &Path) -> Result<Vec<String>> {
+pub(crate) fn services_of_source(loaded: &LoadedProject, source: &Path) -> Result<Vec<String>> {
     let mut services = BTreeSet::new();
     for relative in project_source_to_staged_relatives(loaded, source)? {
         let of_file = match relative.components().count() {

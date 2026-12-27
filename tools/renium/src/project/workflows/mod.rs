@@ -506,7 +506,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             if maps {
                 plan.mapped = config::map_sources(&mut loaded)?;
             }
-            config::stage_to_read(&loaded).map(|stage| (loaded, stage))
+            config::stage_to_read(&loaded, None).map(|stage| (loaded, stage))
         });
         plan.warning = match loaded {
             Ok((loaded, stage)) => match config::unbuilt_sources_note(&loaded, &stage)? {
@@ -776,10 +776,8 @@ pub(crate) fn doctor_result(
     match config::load_project(explicit_project, Some(root)) {
         Ok(project) => {
             bundle_project = Some(project.path.clone());
-            match config::validate_project(&project)
-                .and_then(|()| config::stage_project(&project).map(drop))
-            {
-                Ok(()) => {
+            match config::stage_to_read(&project, None) {
+                Ok(_) => {
                     checks.push(DoctorCheck {
                         name: "project".to_string(),
                         status: "ok",
@@ -3616,10 +3614,10 @@ pub(super) fn build_once(
         if let Some(changed_sources) = changed_sources {
             config::stage_project_cached(loaded, changed_sources)?
         } else {
-            config::stage_to_read(loaded)?
+            config::stage_to_read(loaded, None)?
         }
     } else {
-        config::stage_to_read(loaded)?
+        config::stage_to_read(loaded, None)?
     };
     if args.sourcemap || loaded.root.join("sourcemap.json").exists() {
         crate::project::sourcemap::generate_project_sourcemap_for_projection(loaded, &projection)?;
