@@ -1102,7 +1102,7 @@ pub(crate) fn settle_script_paths(
             },
             |path| studio.entries.contains_key(path),
         );
-        let no_text = SnapshotEntry::File(Vec::new());
+        let no_text = SnapshotEntry::File(Vec::new().into());
         let mut one_sided = Vec::new();
         let mut unnamed = Vec::new();
         let names = InstanceNames::default();
