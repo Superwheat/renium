@@ -5199,7 +5199,7 @@ fn launch_play_session(
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = (false, 0usize);
-    let mut asked = None::<Instant>;
+    let mut ask_again = started;
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server_ready = clients
@@ -5213,14 +5213,16 @@ fn launch_play_session(
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
-        // Studio is asked now and then, and its new windows are looked for always.
-        if asked.is_some_and(|asked| asked.elapsed() < PLAY_POLL) {
+        // The new windows are looked for always, but not during a question to Studio,
+        // which can take a second on a busy computer. So most of the time none runs.
+        let asked = Instant::now();
+        if asked < ask_again {
             wait(PLAY_POLL / 10);
             continue;
         }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
-        asked = Some(Instant::now());
+        ask_again = Instant::now() + PLAY_POLL.max(asked.elapsed() * 2);
         let last_status = match &status {
             Ok(status) => {
                 let serves = watch.serves();
