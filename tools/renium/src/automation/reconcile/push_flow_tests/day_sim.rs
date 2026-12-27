@@ -2633,6 +2633,32 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
 }
 
 #[test]
+fn a_script_both_sides_deleted_stays_away_when_the_store_it_came_from_goes() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("grip", "Grip", "Folder", "tool"),
+            ("crate", "Crate", "Folder", "root2"),
+        ],
+    )?;
+    day.save()?;
+    day.move_row("tool", ["ReplicatedStorage", "ServerStorage"], "crate")?;
+    day.run("ps")?;
+    fs::remove_file(day.root.join("src/ServerStorage/Crate/Tool/init.luau"))?;
+    day.reopen()?;
+    let kept = |id: &str| id != "tool" && id != "grip";
+    day.studio.borrow_mut().nodes.retain(|id, _| kept(id));
+    let asked = day.run("lon").unwrap_err();
+    assert_eq!(asked.to_string(), "a choice");
+    fs::remove_file(day.root.join(&day.scopes["ReplicatedStorage"][0]))?;
+    let told = day.run("pl")?;
+    assert_eq!(day.scripts()?, [] as [PathBuf; 0], "{told}");
+    Ok(())
+}
+
+#[test]
 fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
