@@ -2571,6 +2571,9 @@ const STORE_WINDOW_LOG: u32 = 27;
 /// over threads. What a store's bytes are depends on its size alone, never on
 /// the machine: zstd cuts the work by size, not by how many threads take it.
 const LARGE_STORE_PAYLOAD_BYTES: usize = 1 << 20;
+/// What one thread takes of such a payload at a time. Left to itself zstd
+/// gives a payload of up to four of these to one thread, and saves nothing.
+const STORE_JOB_BYTES: u32 = 1 << 20;
 
 fn compression_workers() -> u32 {
     thread::available_parallelism().map_or(1, |cores| cores.get().min(8) as u32)
@@ -2664,6 +2667,7 @@ fn compress_store_frame(payload: &[u8], workers: u32, checksum: bool) -> Result<
         CParameter::EnableLongDistanceMatching(true),
         CParameter::WindowLog(STORE_WINDOW_LOG),
         CParameter::NbWorkers(workers.max(1)),
+        CParameter::JobSize(STORE_JOB_BYTES),
         CParameter::ChecksumFlag(checksum),
     ] {
         context.set_parameter(parameter).map_err(failed)?;
@@ -2696,6 +2700,7 @@ fn compress_store_payload_at_once(payload: &[u8], workers: u32) -> Result<Vec<u8
         compressor.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
         compressor.set_parameter(CParameter::WindowLog(STORE_WINDOW_LOG))?;
         compressor.set_parameter(CParameter::NbWorkers(workers.max(1)))?;
+        compressor.set_parameter(CParameter::JobSize(STORE_JOB_BYTES))?;
     }
     Ok(compressor.compress(payload)?)
 }
