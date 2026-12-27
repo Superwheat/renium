@@ -7387,17 +7387,8 @@ mod tests {
     /// Runs the calling test alone in a child process: its requests select
     /// their contexts for the whole process, which every other test shares.
     fn runs_in_its_own_process(test: &str) -> bool {
-        const MARK: &str = "RENIUM_TEST_PLAY_START_GATES";
-        if std::env::var_os(MARK).is_some() {
-            return true;
-        }
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("automation::runtime::tests::{test}")])
-            .env(MARK, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        false
+        let test = format!("automation::runtime::tests::{test}");
+        crate::tests::support::runs_in_its_own_process(&test)
     }
 
     /// A fixture Studio window: it answers every plugin call, a Luau run with
