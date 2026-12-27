@@ -1484,13 +1484,12 @@ fn path_segments(path: &Path) -> Vec<String> {
 /// The project a folder describes with its own default.project.json, as Rojo
 /// reads it: the folder is the instance of that project.
 fn folder_project(loaded: &LoadedProject, folder: &Path) -> Result<Option<LoadedProject>> {
-    let Some(project) = default_project_in(folder) else {
-        return Ok(None);
-    };
-    if absolute_path(folder) == absolute_path(&loaded.root) || !maps_folder_projects(loaded)? {
+    if !maps_folder_projects(loaded)? || absolute_path(folder) == absolute_path(&loaded.root) {
         return Ok(None);
     }
-    load_nested_project(&project).map(Some)
+    default_project_in(folder)
+        .map(|project| load_nested_project(&project))
+        .transpose()
 }
 
 /// The project file Rojo reads for a folder.
