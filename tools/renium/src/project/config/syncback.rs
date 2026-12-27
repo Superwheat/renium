@@ -120,7 +120,7 @@ fn create_adapter_stage(loaded: &LoadedProject, name: &str) -> Result<Projection
         &loaded.root.join(".renium").join("build-staging"),
         &format!("adapter-{name}-"),
     )?;
-    let copy = StageRoot(root);
+    let copy = StageRoot::of(loaded, root);
     let source_root = loaded.root.join(&loaded.project.source_root);
     crate::project::storage::copy_stores_to_stage(&source_root, &copy.0)?;
     if source_root.is_dir() {
@@ -520,7 +520,7 @@ fn restore_file_snapshot(path: &Path, original: Option<&[u8]>) -> Result<()> {
 
 pub(super) fn projection_copy(loaded: &LoadedProject) -> Result<StageRoot> {
     let parent = loaded.root.join(".renium").join("build-staging");
-    fresh_projection_stage(&parent, "").map(StageRoot)
+    fresh_projection_stage(&parent, "").map(|copy| StageRoot::of(loaded, copy))
 }
 
 /// The staged services under a folder, with the text of their scripts.

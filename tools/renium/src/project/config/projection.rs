@@ -27,9 +27,10 @@ use crate::settings::equivalence::migrate_legacy_property;
 use crate::settings::instance::PropertyScope;
 use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
-    KEPT_STAGE_PREFIX, atomic_write_file, canonical_path, create_unique_directory, exact_path_key,
-    hex, normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path,
-    sha256_hex, sweep_abandoned, symlink_refusal, unless_gone, validate_filesystem_instance_name,
+    KEPT_STAGE_PREFIX, atomic_write_file, canonical_path, clear_directory, create_unique_directory,
+    exact_path_key, hex, normalized_child_stem_key, path_extension_is, sanitize_name,
+    service_settings_path, sha256_hex, sweep_abandoned, symlink_refusal, unless_gone,
+    validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, list_again};
 use crate::system::text::few;
@@ -44,7 +45,7 @@ use super::projection_references::{
     ReferenceIndex, canonicalize_projection_references, complete_outward_references,
 };
 use super::syncback::{
-    is_nested_project_path, projection_instance_path_parts, reverse_owners,
+    is_nested_project_path, projection_copy, projection_instance_path_parts, reverse_owners,
     stabilize_reference_indices_with_paths, write_file_transaction,
 };
 use super::validation::{validate_nested_project, validate_project};
@@ -361,10 +362,7 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     if !temporary {
         return Ok(unstaged_project(loaded));
     }
-    let copy = StageRoot(fresh_projection_stage(
-        &loaded.root.join(".renium").join("build-staging"),
-        "",
-    )?);
+    let copy = projection_copy(loaded)?;
     let services = stage_services(loaded, &copy.0, staged_services(loaded)?)?;
     let whole = !has_some_services(&loaded.root);
     complete_outward_references(&services, (&copy.0, &copy.0), whole)?;
@@ -692,7 +690,7 @@ impl CachedProjection {
     ) -> Result<(Self, bool)> {
         let fresh = |inputs| {
             let kept = Self {
-                copy: Arc::new(StageRoot(fresh_kept_stage()?)),
+                copy: Arc::new(StageRoot::of(loaded, fresh_kept_stage()?)),
                 project_hash,
                 inputs,
                 services: BTreeMap::new(),
@@ -715,7 +713,7 @@ impl CachedProjection {
             .map(|(service, _)| service.clone())
             .collect::<Vec<_>>();
         stale.extend(refers);
-        kept.renew(&stale, texts)?;
+        kept.renew(loaded, &stale, texts)?;
         kept.inputs = inputs;
         Ok((kept, other_files))
     }
@@ -763,7 +761,12 @@ impl CachedProjection {
 
     /// Takes the `stale` services out of the copy, and gives scripts there
     /// their `texts`.
-    fn renew(&mut self, stale: &BTreeSet<String>, texts: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    fn renew(
+        &mut self,
+        loaded: &LoadedProject,
+        stale: &BTreeSet<String>,
+        texts: Vec<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
         if texts.is_empty()
             && !stale
                 .iter()
@@ -771,7 +774,7 @@ impl CachedProjection {
         {
             return Ok(());
         }
-        self.leave_to_readers(stale)?;
+        self.leave_to_readers(loaded, stale)?;
         let mut writes = Vec::with_capacity(texts.len());
         for (source, relative) in texts {
             match fs::read(&source) {
@@ -789,7 +792,7 @@ impl CachedProjection {
             let staged = self.copy.0.join(service);
             if staged.exists() {
                 remove_cached_script_naming(&staged);
-                fs::remove_dir_all(&staged)?;
+                clear_directory(&staged, self.copy.0.parent().unwrap_or(&self.copy.0))?;
             }
         }
         Ok(())
@@ -850,11 +853,11 @@ impl CachedProjection {
 
     /// Goes on in a folder of its own where a command still reads this one,
     /// with all services but those that are staged again anyway.
-    fn leave_to_readers(&mut self, stale: &BTreeSet<String>) -> Result<()> {
+    fn leave_to_readers(&mut self, loaded: &LoadedProject, stale: &BTreeSet<String>) -> Result<()> {
         if Arc::strong_count(&self.copy) == 1 {
             return Ok(());
         }
-        let copy = StageRoot(fresh_kept_stage()?);
+        let copy = StageRoot::of(loaded, fresh_kept_stage()?);
         for service in self.services.keys().filter(|name| !stale.contains(*name)) {
             let staged = self.copy.0.join(service);
             if staged.is_dir() {

@@ -197,7 +197,12 @@ const TRASH_PREFIX: &str = ".renium-trash-";
 pub(crate) const EXPORT_STAGE_PREFIX: &str = "export-";
 
 /// The deletions `discard_directory` started that may still be running.
-static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static PENDING_DISCARDS: Mutex<Vec<Discard>> = Mutex::new(Vec::new());
+
+struct Discard {
+    parent: PathBuf,
+    deletion: JoinHandle<()>,
+}
 
 /// Removes a directory tree without making the caller wait for it. The tree is
 /// renamed aside, which is instant on one volume, and deleted on a background
@@ -206,35 +211,53 @@ static PENDING_DISCARDS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// deletion finished are swept here too, and so are the export stages of such
 /// processes, except one that files were moved aside into.
 pub(crate) fn discard_directory(path: &Path) {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let Some(parent) = path.parent().map(Path::to_path_buf) else {
+    let Some(parent) = path.parent() else {
         let _ = fs::remove_dir_all(path);
         return;
     };
+    let target = moved_to_trash(path, parent).unwrap_or_else(|_| path.to_path_buf());
+    remove_in_background(target, parent.to_path_buf());
+}
+
+/// Has nothing stand at `path` any more when it returns, for what is written
+/// there next. The deletion goes on in `parent`, as that of
+/// `discard_directory` does.
+pub(crate) fn clear_directory(path: &Path, parent: &Path) -> io::Result<()> {
+    match moved_to_trash(path, parent) {
+        Ok(trash) => {
+            remove_in_background(trash, parent.to_path_buf());
+            Ok(())
+        }
+        Err(_) => fs::remove_dir_all(path),
+    }
+}
+
+fn moved_to_trash(path: &Path, parent: &Path) -> io::Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let trash = parent.join(format!(
         "{TRASH_PREFIX}{}-{}-{}",
         std::process::id(),
         current_millis(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let target = if fs::rename(path, &trash).is_ok() {
-        trash
-    } else {
-        path.to_path_buf()
-    };
-    let background_target = target.clone();
+    fs::rename(path, &trash)?;
+    Ok(trash)
+}
+
+fn remove_in_background(target: PathBuf, parent: PathBuf) {
+    let (background_target, background_parent) = (target.clone(), parent.clone());
     let spawned = std::thread::Builder::new()
         .name("renium-discard".to_string())
         .spawn(move || {
             remove_folder(&background_target);
-            sweep_abandoned_trash(&parent);
-            remove_empty_staging(&parent);
+            sweep_abandoned_trash(&background_parent);
+            remove_empty_staging(&background_parent);
         });
     match spawned {
-        Ok(handle) => {
+        Ok(deletion) => {
             let mut pending = PENDING_DISCARDS.lock_recover();
-            pending.retain(|running| !running.is_finished());
-            pending.push(handle);
+            pending.retain(|running| !running.deletion.is_finished());
+            pending.push(Discard { parent, deletion });
         }
         Err(_) => remove_folder(&target),
     }
@@ -279,9 +302,21 @@ fn remove_empty_staging(folder: &Path) {
 /// this before it exits: exiting stops the background threads, and a tree
 /// they had not finished deleting would stay on disk.
 pub(crate) fn wait_for_discards() {
+    wait_for_discards_in(|_| true);
+}
+
+/// Waits for those deletions that a look into a project could still see. A
+/// process that goes on calls this when a command of it is done.
+pub(crate) fn wait_for_discards_in_projects() {
+    let temporary = std::env::temp_dir();
+    wait_for_discards_in(|parent| parent != temporary);
+}
+
+fn wait_for_discards_in(is_awaited: impl Fn(&Path) -> bool) {
     // Another caller waits here until the deletions this one took have ended.
-    for handle in PENDING_DISCARDS.lock_recover().drain(..) {
-        let _ = handle.join();
+    let mut pending = PENDING_DISCARDS.lock_recover();
+    for discard in pending.extract_if(.., |discard| is_awaited(&discard.parent)) {
+        let _ = discard.deletion.join();
     }
 }
 

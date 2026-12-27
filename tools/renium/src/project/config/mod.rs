@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -962,8 +962,23 @@ struct StageRecord {
 /// The folder of a staged copy, there until the last stage in it ends.
 struct StageRoot(PathBuf);
 
+/// The project file of each staged copy there is, by the name of its folder,
+/// of which there is one.
+static STAGED_PROJECTS: Mutex<BTreeMap<OsString, PathBuf>> = Mutex::new(BTreeMap::new());
+
+impl StageRoot {
+    fn of(loaded: &LoadedProject, folder: PathBuf) -> Self {
+        let name = folder.file_name().unwrap_or_default().to_os_string();
+        let mut projects = STAGED_PROJECTS.lock_recover();
+        projects.insert(name, loaded.path.clone());
+        Self(folder)
+    }
+}
+
 impl Drop for StageRoot {
     fn drop(&mut self) {
+        let name = self.0.file_name().unwrap_or_default();
+        STAGED_PROJECTS.lock_recover().remove(name);
         remove_cached_script_naming(&self.0);
         discard_directory(&self.0);
     }
@@ -1593,14 +1608,17 @@ pub fn staged_path_to_project_source(
     staged_segments_to_source(loaded, &path_segments(staged_relative), false)
 }
 
-/// The file of the project that one in the staged copy of a build is made
-/// from, for a message.
+/// The file of the project that one in a staged copy is made from, for a
+/// message.
 pub(crate) fn project_file_of(path: &Path) -> PathBuf {
     let staged = || {
-        let copy = (path.ancestors()).find(|folder| {
-            (folder.parent()).is_some_and(|parent| parent.ends_with(".renium/build-staging"))
-        })?;
-        let loaded = try_load_project(None, copy.ancestors().nth(3)).ok()??;
+        let project = |folder: &Path| {
+            let projects = STAGED_PROJECTS.lock_recover();
+            projects.get(folder.file_name()?).cloned()
+        };
+        let mut above = path.ancestors();
+        let (copy, project) = above.find_map(|folder| Some((folder, project(folder)?)))?;
+        let loaded = load_project(Some(&project), None).ok()?;
         staged_path_to_project_source(&loaded, path.strip_prefix(copy).ok()?).ok()
     };
     staged().unwrap_or_else(|| path.to_path_buf())
