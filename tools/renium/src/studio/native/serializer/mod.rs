@@ -585,8 +585,20 @@ pub(crate) fn register_history_if_available(
     finish_register_history(pid, token, terrain, result)
 }
 
-pub(crate) fn ensure_history_suppression(pid: u32, title: &str) -> bool {
-    register_history_if_available(pid, title, "__ReniumInit", false).unwrap_or_else(|error| {
+/// The `title` of the Studio's window, which takes a while to read, is asked
+/// for the first time alone.
+pub(crate) fn ensure_history_suppression(
+    pid: u32,
+    title: impl FnOnce() -> anyhow::Result<String>,
+) -> bool {
+    const TOKEN: &str = "__ReniumInit";
+    if history_token_registered(pid, TOKEN) {
+        return true;
+    }
+    let Ok(title) = title() else {
+        return false;
+    };
+    register_history_if_available(pid, &title, TOKEN, false).unwrap_or_else(|error| {
         crate::app::output::log_global(
             2,
             format_args!("[renium] Studio's undo history (pid {pid}) did not answer: {error:#}"),

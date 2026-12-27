@@ -1971,16 +1971,11 @@ pub(crate) fn keeps_out_of_undo(bridge: &BridgeServer) -> bool {
         return false;
     }
     use crate::studio::native::serializer::{ensure_history_suppression, target_name};
-    let edit = || {
-        let info = bridge
-            .cached_bridge_info_for_target(BridgeTarget::Edit)
-            .ok()?;
-        let pid = bridge
-            .studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id)
-            .ok()?;
-        Some((pid, target_name(pid, &info.place_name).ok()?))
+    let Ok(info) = bridge.cached_bridge_info_for_target(BridgeTarget::Edit) else {
+        return false;
     };
-    edit().is_some_and(|(pid, title)| ensure_history_suppression(pid, &title))
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &info.runtime_id);
+    pid.is_ok_and(|pid| ensure_history_suppression(pid, || target_name(pid, &info.place_name)))
 }
 
 /// The instances right below each service that a push changes something in, for
@@ -6180,6 +6175,18 @@ fn send_changes(
     Ok(sent)
 }
 
+/// What Studio has to tell the packages of before the push. Of a push of
+/// scripts alone, all of which it `has`, it tells them as the push begins.
+fn targets_to_look_up(changes: &EditorChangeSet, has_scripts: bool) -> Vec<EditorPackageTarget> {
+    let is_scripts_alone = changes.instance_changes.is_empty()
+        && changes.property_changes.is_empty()
+        && changes.bulk_property_patches.is_empty();
+    if has_scripts && is_scripts_alone {
+        return Vec::new();
+    }
+    editor_mutation_package_targets(changes, None, |_, _| false)
+}
+
 fn push_with_reader_platform(
     args: PushEditorChangesArgs,
     bridge: &BridgeServer,
@@ -6257,15 +6264,8 @@ fn push_with_reader_platform(
         let mut targets = import.holders();
         targets.extend(editor_mutation_package_targets(&changes, None, makes));
         targets
-    } else if has_scripts
-        && changes.instance_changes.is_empty()
-        && changes.property_changes.is_empty()
-        && changes.bulk_property_patches.is_empty()
-    {
-        // Studio has them, and tells their packages as the push begins.
-        Vec::new()
     } else {
-        editor_mutation_package_targets(&changes, None, |_, _| false)
+        targets_to_look_up(&changes, has_scripts)
     };
     let made = missing.len();
     if !ownership_targets.is_empty() {
@@ -12486,7 +12486,7 @@ pub(crate) mod sync_tests {
         );
         assert_eq!(
             drop_unchanged_source_changes(&bridge, &mut changes, &args)?,
-            2
+            (2, true)
         );
         let sent = changes.source_changes.iter();
         let sent = sent.map(|sent| sent.path_segments[1].as_str());
