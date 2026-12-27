@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::app::timing::current_millis;
 use crate::system::LockRecover;
 use crate::system::files::{
-    hex, home_directory, resolved_current_executable, retry_while_denied, sha256_hex,
+    atomic_write_file, hex, home_directory, read_file_if_present, resolved_current_executable,
+    retry_denied, retry_while_denied, sha256_hex,
 };
 use crate::system::tools::child_command;
 
@@ -698,33 +699,37 @@ fn update_helper_reservation_path() -> Result<PathBuf> {
 }
 
 fn read_update_helper_reservation() -> Result<Option<UpdateHelperReservation>> {
-    let path = update_helper_reservation_path()?;
-    recover_file_install(&path)?;
-    if !path.is_file() {
+    helper_reservation_in(&update_helper_reservation_path()?)
+}
+
+/// The update, its helper and every other `rbx` read this file while one of
+/// them writes it, so it is replaced in one step and a reader repairs nothing.
+fn helper_reservation_in(path: &Path) -> Result<Option<UpdateHelperReservation>> {
+    let Some(bytes) = retry_denied(|| read_file_if_present(path))
+        .with_context(|| format!("Failed to read {}", path.display()))?
+    else {
         return Ok(None);
-    }
-    let reservation = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?,
-    )
-    .with_context(|| format!("Invalid update helper reservation {}", path.display()))?;
-    Ok(Some(reservation))
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("Invalid update helper reservation {}", path.display()))
 }
 
 fn write_update_helper_reservation(reservation: &UpdateHelperReservation) -> Result<()> {
-    let path = update_helper_reservation_path()?;
+    write_helper_reservation(&update_helper_reservation_path()?, reservation)
+}
+
+fn write_helper_reservation(path: &Path, reservation: &UpdateHelperReservation) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(reservation)?;
     bytes.push(b'\n');
-    install_bytes(&path, &bytes)
+    atomic_write_file(path, &bytes)
 }
 
 fn clear_update_helper_reservation(transaction_id: &str) -> Result<()> {
     let path = update_helper_reservation_path()?;
-    recover_file_install(&path)?;
-    if !path.is_file() {
+    let Some(reservation) = helper_reservation_in(&path)? else {
         return Ok(());
-    }
-    let reservation = read_update_helper_reservation()?
-        .context("The update helper reservation disappeared while clearing it")?;
+    };
     if reservation.transaction_id != transaction_id {
         bail!("A different Renium update helper reservation is active");
     }
@@ -2949,19 +2954,19 @@ pub fn run_update_helper(args: UpdateHelperArgs) -> Result<()> {
         .context("Could not read the update helper process start identity")?;
     let reservation_deadline = Instant::now() + Duration::from_secs(1);
     let mut reservation = loop {
-        let reservation = read_update_helper_reservation()?
-            .context("The update helper reservation is missing")?;
-        if reservation.transaction_id != args.transaction_id
-            || reservation.parent_pid != args.parent_pid
-            || !paths_equal(&reservation.helper, &helper)
-        {
-            bail!("The update helper reservation belongs to a different transaction");
-        }
-        if reservation.helper_pid == Some(std::process::id())
-            && reservation.helper_start_identity.as_deref() == Some(helper_start_identity.as_str())
-            && reservation.phase == "spawned"
-        {
-            break reservation;
+        if let Some(reservation) = read_update_helper_reservation()? {
+            if reservation.transaction_id != args.transaction_id
+                || reservation.parent_pid != args.parent_pid
+                || !paths_equal(&reservation.helper, &helper)
+            {
+                bail!("The update helper reservation belongs to a different transaction");
+            }
+            if reservation.helper_pid == Some(std::process::id())
+                && reservation.helper_start_identity.as_ref() == Some(&helper_start_identity)
+                && reservation.phase == "spawned"
+            {
+                break reservation;
+            }
         }
         if Instant::now() >= reservation_deadline {
             bail!("The update helper reservation was not published completely");
@@ -3941,6 +3946,43 @@ mod result_tests {
         let foreign = root.join("foreign.exe");
         fs::write(&foreign, b"other").unwrap();
         assert!(pending_update_result(&primary, &foreign, &temp, Some(&reservation)).is_none());
+    }
+
+    #[test]
+    fn a_helper_reads_its_reservation_while_the_update_writes_it() {
+        let root = crate::tests::support::temp_dir("update-reservation");
+        let _cleanup = crate::system::files::OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        let path = root.join("update-helper-reservation.json");
+        let mut reservation = UpdateHelperReservation {
+            transaction_id: "test".into(),
+            helper: root.join("helper"),
+            parent_pid: 1,
+            parent_start_identity: "test".into(),
+            helper_pid: None,
+            helper_start_identity: None,
+            phase: "reserved".into(),
+        };
+        write_helper_reservation(&path, &reservation).unwrap();
+        let written = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !written.load(Ordering::Relaxed) {
+                        helper_reservation_in(&path).unwrap();
+                    }
+                });
+            }
+            let wrote = (0..30).try_for_each(|pid| {
+                reservation.helper_pid = Some(pid);
+                write_helper_reservation(&path, &reservation)
+            });
+            written.store(true, Ordering::Relaxed);
+            wrote.unwrap();
+        });
+        let left = helper_reservation_in(&path).unwrap().unwrap();
+        assert_eq!(left.helper_pid, Some(29));
     }
 
     /// Without room for a copy, what is removed first is gone.
