@@ -173,7 +173,7 @@ fn says(answer: &Value, text: &str) -> bool {
     }
 }
 
-fn without_numbers(line: &str) -> String {
+pub(super) fn without_numbers(line: &str) -> String {
     line.replace(|letter: char| letter.is_ascii_digit() || letter == '.', "")
 }
 

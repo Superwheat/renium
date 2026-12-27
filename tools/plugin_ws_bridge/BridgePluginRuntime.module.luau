@@ -5074,7 +5074,7 @@ function BridgePluginRuntime.start(context)
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
-		requireChildModule("BridgeSounds").watch(RuntimeApi.pathOf, RuntimeApi.news)
+		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen

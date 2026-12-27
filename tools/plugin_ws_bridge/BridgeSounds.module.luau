@@ -424,8 +424,12 @@ end
 
 -- Tells `news`, for as long as the game runs, what players hear as wrong: each
 -- fault of a sound once. That one is still loading is no news right after a
--- start, and that it cannot be loaded stands in the console.
+-- start, and that it cannot be loaded stands in the console. It begins once the
+-- game is there: a map that arrives would call it for each of its instances.
 function BridgeSounds.watch(pathOf, news)
+	if not game:IsLoaded() then
+		game.Loaded:Wait()
+	end
 	local _, _, plays = BridgeSounds.follow(pathOf, EVERY)
 	local latest, known = {}, {}
 	local function listen()

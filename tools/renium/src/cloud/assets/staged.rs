@@ -13,8 +13,22 @@ const TRACKED: &str = ".renium/staged-assets.json";
 /// Lines told of the staged files at one start of a Play.
 const TOLD: usize = 6;
 
+/// `path` with the separators of this system alone.
+fn spelled(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+/// The staged files by their paths, however an earlier version spelled those.
 pub(super) fn tracked(root: &Path) -> Result<Map<String, Value>> {
-    read_map(&root.join(TRACKED))
+    let entries = read_map(&root.join(TRACKED))?.into_iter();
+    let entries = entries.map(|(key, mut entry)| {
+        let Some(file) = entry["file"].as_str().map(|file| spelled(Path::new(file))) else {
+            return (key, entry);
+        };
+        entry["file"] = json!(file);
+        (file.display().to_string(), entry)
+    });
+    Ok(entries.collect())
 }
 
 pub(super) fn preview_name(root: &Path) -> String {
@@ -26,6 +40,7 @@ pub(super) fn preview_name(root: &Path) -> String {
 
 /// The folder of this project's files in Studio's `content`.
 fn folder(root: &Path, content: &Path) -> Result<PathBuf> {
+    let content = spelled(content);
     let dir = content.join(preview_name(root));
     ensure!(
         content.is_dir() && !dir.is_symlink() && !content.is_symlink(),
@@ -285,7 +300,7 @@ fn a_studio_gets_the_staged_files_it_lacks_and_old_ones_are_named_once() {
     fs::create_dir_all(&old).unwrap();
     let mut entries = Map::new();
     for name in ["horn", "drum", "bell"] {
-        let file = old.join(format!("{}.ogg", hash(name)));
+        let file = old.join(format!("./{}.ogg", hash(name)));
         fs::write(&file, name).unwrap();
         fs::write(root.join(name), name).unwrap();
         entries.insert(
@@ -295,8 +310,11 @@ fn a_studio_gets_the_staged_files_it_lacks_and_old_ones_are_named_once() {
     }
     write_json_file(&root.join(TRACKED), &entries, true).unwrap();
     assert!(played("old").is_empty());
+    let horn = old.join(format!("{}.ogg", hash("horn")));
+    let known = tracked(&root).unwrap();
+    assert!(known.contains_key(&horn.display().to_string()), "{known:?}");
     // Another installation, and one file that is only in the project.
-    fs::remove_file(old.join(format!("{}.ogg", hash("horn")))).unwrap();
+    fs::remove_file(horn).unwrap();
     assert!(played("new").is_empty());
     let new = place.join("new/content").join(preview_name(&root));
     assert_eq!(fs::read_dir(&new).unwrap().count(), 3);

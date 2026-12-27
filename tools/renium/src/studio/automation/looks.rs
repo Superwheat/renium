@@ -1,7 +1,7 @@
 //! Says what looks wrong in a picture that was just taken. The plugin judges
 //! boxes and parts; this measures the letters and icons it asks about in the
 //! picture itself, and tells a fault in full once.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use super::*;
@@ -140,6 +140,13 @@ pub(super) fn told(
         return None;
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Edit and a client name the same fault of what both have, each with its
+    // own numbers.
+    let mut named_now = HashSet::new();
+    lines.retain(|(_, line)| {
+        let (place, fault) = line.split_once(": ").unwrap_or((line, ""));
+        named_now.insert(format!("{place}: {}", play_news::without_numbers(fault)))
+    });
     let studio = edit_runtime(bridge);
     let mut memory = TOLD.lock_recover();
     memory.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
@@ -762,6 +769,10 @@ mod tests {
                 "could not look at everything: no camera"
             ]
         );
+        let steam = |share: u32| json!([{ "t": format!("Workspace.Pot.Steam: {share} % of its particles fly through Workspace.Roof"), "w": 64 }]);
+        let both = json!({ "world": steam(36), "edit": { "world": steam(34) } });
+        let both = told(&bridge, lines(&both, None), false).unwrap();
+        assert_eq!(both.len(), 1, "{both:?}");
         let alike = json!({ "world": (0..8).map(|i| json!({ "t": format!("Workspace.Rock[{i}]: has no texture"), "w": 60 }))
             .chain([json!({ "t": "Workspace.Door: does nothing", "w": 40 })]).collect::<Vec<_>>() });
         let alike = told(&bridge, lines(&alike, None), false).unwrap();

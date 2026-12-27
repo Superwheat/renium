@@ -147,6 +147,9 @@ local function recorded(before, act, seconds: number?, fresh: boolean?): (string
 	}
 	local env = {
 		game = {
+			IsLoaded = function()
+				return true
+			end,
 			DescendantAdded = signal(signals.added),
 			GetService = function(_, name)
 				return services[name]
