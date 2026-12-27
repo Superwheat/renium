@@ -21,7 +21,7 @@ using Files = std::vector<const char*>;
 
 struct StudioLoader
 {
-    Files files = {"Debugger.rbxm", "Ribbon.rbxm", "ExplorerPlugin_25302.rbxm", "NewPanel.rbxm"};
+    Files files = {"Draggers.rbxm", "Ribbon.rbxm", "ExplorerPlugin_25302.rbxm", "NewPanel.rbxm"};
     std::string loaded;
     bool ended = false;
     std::deque<Values> tasks;

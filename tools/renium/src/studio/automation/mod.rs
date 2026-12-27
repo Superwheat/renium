@@ -1915,12 +1915,20 @@ fn check_play_start(
         }
     }
     read_consoles(&args, has_client, &mut result);
-    if has_client
-        && !args.stop
-        && !args.no_ready
-        && (unmet.is_some() || !args.stop_after)
-        && let Some(ended) = describe_players(&mut result, &args)
-    {
+    let describes =
+        has_client && !args.stop && !args.no_ready && (unmet.is_some() || !args.stop_after);
+    let ends_later = args.rejoin.is_some() || args.stop_after || args.stop_on_failure;
+    let started = result.clone();
+    // Each question takes a frame of the game, so both go out together.
+    let (ended, errors) = thread::scope(|scope| {
+        let errors = (describes && !ends_later && reports_errors(&args, &started))
+            .then(|| scope.spawn(for_request(|| collect_play_console_errors(&args, &started))));
+        let ended = describes.then(|| describe_players(&mut result, &args));
+        let errors = errors.map(|errors| errors.join().expect("a question does not panic"));
+        (ended.flatten(), errors)
+    });
+    let errors = errors.filter(|_| ended.is_none());
+    if let Some(ended) = ended {
         if result["alreadyRunning"] == true {
             return start_stop_play_command(args);
         }
@@ -1971,7 +1979,7 @@ fn check_play_start(
         );
     }
     let failed = result["ok"] == false;
-    print_play_result(result, &args)?;
+    print_play_result(result, &args, errors)?;
     if failed {
         return Err(ReportedFailure.into());
     }
@@ -2160,7 +2168,15 @@ fn capture_play_shot(
 /// They also tell which scripts wait for a child that can never come, or in a
 /// start that failed for any that is missing.
 fn play_errors_to_report(args: &StartStopPlayArgs, result: &mut Value) -> Option<Value> {
-    let mut errors = collect_play_console_errors(args, result);
+    let errors = collect_play_console_errors(args, result);
+    errors_to_report(args, result, errors)
+}
+
+fn errors_to_report(
+    args: &StartStopPlayArgs,
+    result: &mut Value,
+    mut errors: Value,
+) -> Option<Value> {
     let take = |side: &mut Value| {
         let earlier = side.as_object_mut()?.remove("earlierErrors")?;
         earlier.as_u64()
@@ -2467,14 +2483,24 @@ fn await_console_text(
     })
 }
 
-/// Prints a Play result. Text mode keeps the decision fields on one JSON line
-/// and prints the consoles the result carries as text after it.
-fn print_play_result(mut result: Value, args: &StartStopPlayArgs) -> Result<()> {
-    if !args.stop
+fn reports_errors(args: &StartStopPlayArgs, result: &Value) -> bool {
+    !args.stop
         && result["stopped"] != true
         && result.get("console").is_none()
         && (result["launchNonce"].is_string() || result["alreadyRunning"] == true)
-        && let Some(errors) = play_errors_to_report(args, &mut result)
+}
+
+/// Prints a Play result with its console `errors`, which it asks for unless they
+/// are known. Text mode keeps the decision fields on one JSON line and prints
+/// the consoles the result carries as text after it.
+fn print_play_result(
+    mut result: Value,
+    args: &StartStopPlayArgs,
+    errors: Option<Value>,
+) -> Result<()> {
+    if reports_errors(args, &result)
+        && let errors = errors.unwrap_or_else(|| collect_play_console_errors(args, &result))
+        && let Some(errors) = errors_to_report(args, &mut result, errors)
     {
         result["consoleErrors"] = errors;
     }
@@ -3844,7 +3870,7 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
 }
 
 fn server_player_names(bridge: &BridgeServer, server: &str) -> Result<Vec<String>> {
-    Ok(server_players(bridge, server)?.names)
+    Ok(server_players(bridge, server, Duration::from_secs(2))?.names)
 }
 
 /// Whether the play server runs its scripts, whether it spawns a character
@@ -3858,13 +3884,13 @@ struct ServerPlayers {
     left: Vec<String>,
 }
 
-fn server_players(bridge: &BridgeServer, server: &str) -> Result<ServerPlayers> {
+fn server_players(bridge: &BridgeServer, server: &str, limit: Duration) -> Result<ServerPlayers> {
     let listed = bridge.call_for_runtime_with_timeout(
         "startStopPlay",
         json!({ "listPlayers": true }),
         BridgeTarget::Server,
         server,
-        Some(Duration::from_secs(2)),
+        Some(limit),
     )?;
     ensure_plugin_api_ok(&listed)?;
     if listed["action"] != "players" {
@@ -3926,22 +3952,25 @@ const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first player a check cannot use yet, why, and how long that is waited
 /// for: he has no character, does not stand, still gets stats, tools,
 /// attributes or UI, or for `cover_seconds` sees nothing but a loading screen.
+/// `spawns` says whether the game gives him a character, once that is known. He
+/// answers as soon as he can be used.
 fn unusable_player(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
-    spawns: bool,
+    spawns: Option<bool>,
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
+    let within = PLAY_POLL.as_secs_f64() * 10.0;
     studio_play_clients(bridge, edit_runtime_id)
         .iter()
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
         .find_map(|client| {
             let answer = bridge.call_for_runtime_with_timeout(
                 "playerState",
-                json!({ "spawns": spawns, "cover": cover_seconds > 0 }),
+                json!({ "spawns": spawns, "cover": cover_seconds > 0, "within": within }),
                 BridgeTarget::Client,
                 client["runtimeId"].as_str()?,
-                Some(Duration::from_secs(2)),
+                Some(PLAYERS_USABLE_TIMEOUT),
             );
             let (waiting, limit) = match &answer {
                 Ok(state) => (
@@ -3997,19 +4026,34 @@ fn attach_play_readiness(
         lease.is_some_and(|lease| lease.is_cancelled())
             || sessions::over(bridge, edit_runtime_id).is_some()
     };
-    let server = loop {
-        let server = studio_play_clients(bridge, edit_runtime_id)
-            .iter()
-            .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
-            .and_then(|server| server["runtimeId"].as_str())
-            .and_then(|server| server_players(bridge, server).ok())
-            .unwrap_or_default();
+    let unready = |spawns| {
+        #[cfg(not(target_os = "macos"))]
+        if saves::is_reading(bridge) {
+            let reading = "the game still reads its saves".to_string();
+            return Some((reading, PLAYERS_USABLE_TIMEOUT));
+        }
+        unusable_player(bridge, edit_runtime_id, spawns, args.cover_seconds)
+    };
+    let (server, mut unready_yet, joined_at) = loop {
+        let asked = Instant::now();
+        // Each question takes a frame of the game, so both go out together.
+        let (server, unready_yet) = thread::scope(|scope| {
+            let player = (needed > 0).then(|| scope.spawn(for_request(|| unready(None))));
+            let server = studio_play_clients(bridge, edit_runtime_id)
+                .iter()
+                .find(|client| client["role"] == BRIDGE_ROLE_PLAY_SERVER)
+                .and_then(|server| server["runtimeId"].as_str())
+                .and_then(|server| server_players(bridge, server, PLAYERS_USABLE_TIMEOUT).ok())
+                .unwrap_or_default();
+            let player = player.map(|player| player.join().expect("a question does not panic"));
+            (server, player.flatten())
+        });
         if (server.running && server.names.len() + server.left.len() >= needed)
             || server.paused.is_some()
             || started.elapsed() >= limit
             || given_up()
         {
-            break server;
+            break (server, unready_yet, asked);
         }
         wait(PLAY_POLL);
     };
@@ -4028,16 +4072,7 @@ fn attach_play_readiness(
         if args.shot.is_some() {
             load_view(bridge, None, args.until_timeout);
         }
-        let joined_at = Instant::now();
-        let unready = || {
-            #[cfg(not(target_os = "macos"))]
-            if saves::is_reading(bridge) {
-                let reading = "the game still reads its saves".to_string();
-                return Some((reading, PLAYERS_USABLE_TIMEOUT));
-            }
-            unusable_player(bridge, edit_runtime_id, server.spawns, args.cover_seconds)
-        };
-        while let Some((reason, limit)) = unready() {
+        while let Some((reason, limit)) = unready_yet {
             if given_up() {
                 break;
             }
@@ -4049,6 +4084,7 @@ fn attach_play_readiness(
                 break;
             }
             wait(PLAY_POLL);
+            unready_yet = unready(Some(server.spawns));
         }
         result["readySeconds"] = json!(started.elapsed().as_millis() as f64 / 1000.0);
     } else if running && !server.left.is_empty() {
@@ -4572,8 +4608,8 @@ fn start_play_with_retries(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let outcome = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)
-            .and_then(|launch| start_attempt(bridge, &launch, plan, args, saves, device, wait))?;
+        let launch = new_play_launch(bridge, plan.label(), &edit_runtime_id, args.net)?;
+        let outcome = start_attempt(bridge, &launch, plan, args, saves, device, wait)?;
         let mut result = match outcome {
             AttemptOutcome::AlreadyRunning(existing) => {
                 already_running_result(existing, &edit_runtime_id)
@@ -4626,7 +4662,37 @@ fn start_play_with_retries(
                 result["network"] = json!(connected);
             }
         }
-        attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+        // The players' windows get their size and device while the game gets ready.
+        let opened = thread::scope(|scope| {
+            let opening = plan
+                .players()
+                .filter(|_| result["alreadyRunning"] != true)
+                .map(|_| {
+                    let clients = result["clients"].as_array().into_iter().flatten();
+                    let players = clients
+                        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let (lease, edit) = (bridge.active_request_lease(), &edit_runtime_id);
+                    scope.spawn(for_request(move || {
+                        let _lease = bridge.inherit_request_lease(lease)?;
+                        device::open_clients(bridge, edit, &players, device, &thread::sleep)
+                    }))
+                });
+            attach_play_readiness(bridge, &edit_runtime_id, plan, args, wait, &mut result);
+            opening.map_or(Ok(None), |opening| {
+                opening.join().expect("opening windows does not panic")
+            })
+        });
+        match opened {
+            Ok(Some(device)) => result["device"] = device,
+            Ok(None) => {}
+            Err(error) => {
+                cancel_test_launch_best_effort(bridge, &launch, wait);
+                sessions::failed(&edit_runtime_id);
+                return Err(error);
+            }
+        }
         if let Some(ended) = sessions::over(bridge, &edit_runtime_id) {
             if result["alreadyRunning"] == true {
                 continue;
@@ -4736,23 +4802,9 @@ fn start_attempt(
         )?,
         waited.elapsed().as_millis() - waited_ms,
     );
-    let mut applied_device =
-        device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
+    let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();
-    let launched = launch_play_session(bridge, launch, plan, wait).and_then(|outcome| {
-        if own_processes && let LaunchOutcome::Started(result) = &outcome {
-            let clients = result["clients"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-                .cloned()
-                .collect::<Vec<_>>();
-            applied_device =
-                device::open_clients(bridge, &launch.edit_runtime_id, &clients, device, wait)?;
-        }
-        Ok(outcome)
-    });
+    let launched = launch_play_session(bridge, launch, plan, wait);
     #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     let note = || {
@@ -5195,6 +5247,7 @@ fn launch_play_session(
     let started = Instant::now();
     let mut last_progress = started;
     let mut last_seen = (false, 0usize);
+    let mut ask_again = started;
     loop {
         let clients = test_launch_clients(bridge, launch);
         let server_ready = clients
@@ -5208,8 +5261,16 @@ fn launch_play_session(
             let result = started_result(bridge, launch, plan, clients);
             return Ok(LaunchOutcome::Started(result));
         }
+        // The new windows are looked for always, but not during a question to Studio,
+        // which can take a second on a busy computer. So most of the time none runs.
+        let asked = Instant::now();
+        if asked < ask_again {
+            wait(PLAY_POLL / 10);
+            continue;
+        }
         let status =
             studio_play_status_for_runtime(bridge, &launch.edit_runtime_id, PLAY_POLL_LIMIT);
+        ask_again = Instant::now() + PLAY_POLL.max(asked.elapsed() * 2);
         let last_status = match &status {
             Ok(status) => {
                 let serves = watch.serves();
@@ -5251,7 +5312,6 @@ fn launch_play_session(
         if Instant::now() >= plan.start_deadline(started, last_progress) {
             return Err(start_timeout_error(plan, last_seen, &last_status));
         }
-        wait(PLAY_POLL);
     }
 }
 
@@ -9440,7 +9500,7 @@ mod play_state_tests {
             &bridge,
             play_info("client", "edit", BRIDGE_ROLE_PLAY_CLIENT, "Player1", 20),
             move |params| {
-                assert_eq!(params["spawns"], false);
+                assert_ne!(params["spawns"], true, "the server tells that");
                 let left = polls.load(Ordering::Relaxed);
                 polls.store(left.saturating_sub(1), Ordering::Relaxed);
                 json!({ "ok": true, "waiting": (left > 0).then_some("is in the air") })
