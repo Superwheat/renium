@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, bail};
@@ -1562,6 +1563,20 @@ pub(crate) fn rbx_canonical_property_descriptor_for_serialized_name<'db>(
     exact
 }
 
+/// The names that some property serializes as.
+static SERIALIZED_AS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    let database = rbx_reflection_database::get().into_iter();
+    let classes = database.flat_map(|database| database.classes.values());
+    let properties = classes.flat_map(|class| class.properties.values());
+    let names = properties.filter_map(|property| match &property.kind {
+        RbxPropertyKind::Canonical {
+            serialization: RbxPropertySerialization::SerializesAs(name),
+        } => Some(*name),
+        _ => None,
+    });
+    names.collect()
+});
+
 pub(crate) fn rbx_logical_property_name<'db>(
     database: &'db ReflectionDatabase<'db>,
     class_name: &str,
@@ -1581,6 +1596,9 @@ pub(crate) fn rbx_logical_property_name<'db>(
                     .properties
                     .get(*alias_for)
                     .map(|property| property.name),
+                RbxPropertyKind::Canonical { .. } if !SERIALIZED_AS.contains(property.name) => {
+                    Some(property.name)
+                }
                 // A serialized alias can also be listed as its own canonical
                 // property (Use2022MaterialsXml); the logical name is the one
                 // that serializes as it.
