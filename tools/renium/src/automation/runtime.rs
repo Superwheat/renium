@@ -3134,7 +3134,7 @@ fn automation_dispatch_operation(
         op::PLAY_START | op::PLAY_STOP => {
             let parsed = studio_args::play(operation, parameters)?;
             #[cfg(windows)]
-            let old = (operation == op::PLAY_START).then(|| restaged(context, bridge));
+            let old = parsed.start.then(|| restaged(context, bridge));
             let result = start_stop_play_result(parsed, bridge, &std::thread::sleep);
             #[cfg(windows)]
             let result = result.map(|mut result| {
