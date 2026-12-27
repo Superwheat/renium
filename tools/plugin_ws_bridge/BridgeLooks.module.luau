@@ -23,6 +23,14 @@ local FLOATS = 80
 -- Has more air below than its kind and only touches something beside it.
 local LEANS = 81
 local MOST_CHANGES = 2000
+-- What is at least this high, wide and near the ground stops a player, unless
+-- it is one of several alike: those are grass and bushes.
+local STOPS = Vector3.new(1.5, 3, 1.5)
+local NEAR_GROUND = 6
+local ALIKE = 4
+-- How many emitters a look follows through the walls around them.
+local MOST_FLOWN = 20
+local FLOWN_SECONDS = 0.01
 -- How far off particles are still looked at for a picture of a running game.
 local SEEN_EFFECT = 100
 local MOST_LOADED = 300
@@ -54,9 +62,24 @@ local HOURS_A_SECOND = 0.2
 local ICON_FONT = "Icons"
 local ROBLOX_SCREENS = { TouchGui = true, Freecam = true, BubbleChat = true, Chat = true }
 local DEFAULT_GRAY = Color3.fromRGB(163, 162, 165)
+-- What nobody expects to be stopped by.
+local UNSOLID = {
+	Neon = true,
+	ForceField = true,
+	Glass = true,
+	Water = true,
+	Grass = true,
+	LeafyGrass = true,
+}
 
 local function rounded(studs: number): string
 	return string.format("%.1f", studs)
+end
+
+-- A name without its number.
+local function plainName(target): string
+	local name = string.match(target.Name, "^(.-)[%d_ ]*$")
+	return if name == "" then target.Name else name
 end
 
 -- Whether it reaches deeper into the ground than things are let into it.
@@ -84,6 +107,9 @@ function BridgeLooks.wrongInWorld(thing, say)
 		elseif thing.hangs then
 			say(79, `rests on %s on one side and hangs {rounded(thing.hangs)} studs above the ground on the other`, thing.ground, thing.hangs)
 		end
+	end
+	if thing.soft and (thing.gap or math.huge) < NEAR_GROUND then
+		say(62, "players walk through it: CanCollide is off on every part of it")
 	end
 	if thing.black then
 		say(78, "all of its parts are black")
@@ -892,6 +918,24 @@ function BridgeLooks.create(context)
 		thing.hangs = hangs
 	end
 
+	-- Whether players walk through something large that looks solid.
+	local function isSoft(thing, parts, looksSolid: number): boolean
+		local over = thing.target.Parent
+		if thing.solid or thing.blocked or thing.alive or thing.size:Min(STOPS) ~= STOPS or 2 * looksSolid < #parts or over == nil then
+			return false
+		end
+		for _, part in thing.target:GetDescendants() do
+			if part:IsA("BasePart") and part.CanCollide then
+				return false
+			end
+		end
+		local alike, name = 0, plainName(thing.target)
+		for _, other in over:GetChildren() do
+			alike += if plainName(other) == name then 1 else 0
+		end
+		return alike < ALIKE
+	end
+
 	-- `how` it was asked for: "named" itself, "listed" by what holds it, or as
 	-- the "whole" whose parts are listed too.
 	local function measure(target, spawn, how: string?)
@@ -907,7 +951,7 @@ function BridgeLooks.create(context)
 		local thing = { target = target, size = size, meshes = 0, gray = 0, lost = 0, anchored = true, named = named, listed = how == "listed" or how == "whole" }
 		local person = target:FindFirstChildWhichIsA("Humanoid", true)
 		thing.alive = person ~= nil or target:FindFirstChildWhichIsA("AnimationController", true) ~= nil
-		local dark, solid, opaque = 0, false, false
+		local dark, solid, opaque, looksSolid = 0, false, false, 0
 		for _, part in parts do
 			local color = part.Color
 			local mesh = part:IsA("MeshPart")
@@ -915,6 +959,7 @@ function BridgeLooks.create(context)
 			dark += if math.max(color.R, color.G, color.B) <= 3 / 255 and not textured then 1 else 0
 			opaque = opaque or part.Transparency < 0.5
 			solid = solid or part.CanCollide and part.Transparency < 0.5
+			looksSolid += if part.Transparency < 0.5 and not UNSOLID[part.Material.Name] then 1 else 0
 			thing.anchored = thing.anchored and realOf(part).Anchored
 			if mesh then
 				thing.meshes += 1
@@ -954,7 +999,9 @@ function BridgeLooks.create(context)
 		end
 		thing.beside = {}
 		for _, other in workspace:GetPartBoundsInBox(box, size + Vector3.one * 0.3, params) do
-			if other.Transparency < 0.95 and not other:IsA("Terrain") then
+			if other.Transparency >= 0.95 then
+				thing.blocked = thing.blocked or other.CanCollide
+			elseif not other:IsA("Terrain") then
 				table.insert(thing.beside, other)
 				if fillsItsBox(other) then
 					local place = other.CFrame:ToObjectSpace(box)
@@ -989,6 +1036,7 @@ function BridgeLooks.create(context)
 				thing.depth, thing.gap, thing.ground = nil, nil, nil
 			end
 		end
+		thing.soft = how ~= "whole" and isSoft(thing, parts, looksSolid)
 		if how == "whole" then
 			thing.black, thing.gray, thing.lost, thing.failed, thing.inside = nil, 0, 0, nil, nil
 			return thing
@@ -1099,8 +1147,9 @@ function BridgeLooks.create(context)
 		return context.pathOf(realOf(instance))
 	end
 
-	-- The emitters in `emitters` whose particles show as black squares.
-	local function squares(emitters, seconds: number?)
+	-- The emitters in `emitters` whose particles show as black squares, or fly
+	-- through walls.
+	local function particles(emitters, seconds: number?)
 		local jobs, faults = {}, {}
 		for _, emitter in emitters do
 			if emitter.LightEmission < 0.9 then
@@ -1115,11 +1164,21 @@ function BridgeLooks.create(context)
 			end
 		end
 		run(jobs, seconds)
+		local deadline = os.clock() + FLOWN_SECONDS
+		for index, emitter in emitters do
+			if index > MOST_FLOWN or os.clock() > deadline then
+				break
+			elseif emitter:IsDescendantOf(workspace) then
+				context.effects.pass(emitter, function(weight, text, other)
+					table.insert(faults, { element = emitter, weight = weight, text = text, other = other, group = "through" })
+				end)
+			end
+		end
 		return context.rules.lines(faults, context.pathOf, MOST_LINES)
 	end
 
-	local function withSquares(lines, emitters, seconds: number?)
-		local more = squares(emitters, seconds)
+	local function withParticles(lines, emitters, seconds: number?)
+		local more = particles(emitters, seconds)
 		return table.move(more, 1, #more, #lines + 1, lines)
 	end
 
@@ -1206,12 +1265,6 @@ function BridgeLooks.create(context)
 			table.move(group, 1, #group, #things + 1, things)
 		end
 		return things, ground
-	end
-
-	-- A name without its number.
-	local function plainName(target): string
-		local name = string.match(target.Name, "^(.-)[%d_ ]*$")
-		return if name == "" then target.Name else name
 	end
 
 	-- What it is one of: its plain name, or the mesh of what has no name of its
@@ -1718,7 +1771,7 @@ function BridgeLooks.create(context)
 			if not holds or target:FindFirstChildOfClass("Humanoid") or target:FindFirstChildOfClass("AnimationController") then
 				table.move(context.rigFaults(target), 1, MOST_LINES, #lines + 1, lines)
 			end
-			return withSquares(lines, emittersIn({ target }), 1), rest
+			return withParticles(lines, emittersIn({ target }), 1), rest
 		elseif RunService:IsRunning() then
 			local near = {}
 			local eye = workspace.CurrentCamera.CFrame.Position
@@ -1745,11 +1798,11 @@ function BridgeLooks.create(context)
 			if astray then
 				table.insert(lines, { t = `the camera follows {follows}`, w = 88 })
 			end
-			return withSquares(lines, emitters)
+			return withParticles(lines, emitters)
 		end
 		local things = if changes and changes.count > 0 then changedThings() else {}
 		api.watch()
-		return withSquares(linesFor(things, onlySpawn()), emittersIn(things), 1)
+		return withParticles(linesFor(things, onlySpawn()), emittersIn(things), 1)
 	end
 
 	-- What of the light changed last, each with the two last moments.

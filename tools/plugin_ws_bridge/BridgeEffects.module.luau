@@ -10,6 +10,13 @@ local WAITS = 2
 -- Particles that live shorter flicker anyway.
 local FLICKERS = 0.4
 local MOMENTS = { 0, 0.08, 0.2, 0.4, 0.65, 1 }
+-- What stops a look is this wide, and particles this far behind it are seen.
+local WALL = 4
+local BEHIND = 1.5
+-- What falls through a roof is wrong where a room is below it.
+local ROOM = { 4, 40 }
+-- The share of its particles from which on it is no matter of a corner.
+local MANY = 0.3
 
 local function isDrawn(object): boolean
 	for _, class in DRAWN do
@@ -65,21 +72,28 @@ local function placeOf(holder)
 	return nil
 end
 
--- Where the particles of a middling speed and life get to.
-local function particlesReach(emitter, place: CFrame, half: Vector3, add)
-	local life, speed, drag = mean(emitter.Lifetime), mean(emitter.Speed), emitter.Drag
+-- How far from `place` the particles of a middling speed are after `life`, in
+-- the directions they take.
+local function flights(emitter, place: CFrame, life: number, use)
+	local speed, drag = mean(emitter.Speed), emitter.Drag
 	local way = if drag > 0 then speed * (1 - 2 ^ (-drag * life)) / (drag * math.log(2)) else speed * life
-	local wide = most(emitter.Size) / 2
-	add(place.Position, half.Magnitude + wide)
 	local out = Vector3.FromNormalId(emitter.EmissionDirection)
 	local side = if math.abs(out.Y) > 0.5 then Vector3.xAxis else Vector3.yAxis
 	local spread, falls = emitter.SpreadAngle, emitter.Acceleration * life * life / 2
-	for across = -1, 1, 0.5 do
-		for along = -1, 1, 0.5 do
+	for across = -1, 1, if spread.X == 0 then 3 else 0.5 do
+		for along = -1, 1, if spread.Y == 0 then 3 else 0.5 do
 			local turned = CFrame.fromAxisAngle(side, math.rad(spread.X) * across) * CFrame.fromAxisAngle(side:Cross(out), math.rad(spread.Y) * along) * out
-			add(place * (turned * way) + falls, wide)
+			use(place:VectorToWorldSpace(turned * way) + falls)
 		end
 	end
+end
+
+local function particlesReach(emitter, place: CFrame, half: Vector3, add)
+	local wide = most(emitter.Size) / 2
+	add(place.Position, half.Magnitude + wide)
+	flights(emitter, place, mean(emitter.Lifetime), function(flight)
+		add(place.Position + flight, wide)
+	end)
 end
 
 -- The upright box around what `effects` draw, as its low and high corners.
@@ -154,6 +168,83 @@ function BridgeEffects.wrong(effect, stored: boolean, failure, say)
 	local why = if effect.Texture ~= "" then failure(effect.Texture) else nil
 	if why then
 		say(67, `texture did not load ({why})`)
+	end
+end
+
+-- The share of its life for which a particle can be seen.
+local function shown(emitter): number
+	local last, before = 0, nil
+	for _, point in emitter.Transparency.Keypoints do
+		if point.Value < 0.7 then
+			last = point.Time
+		elseif before and before.Value < 0.7 then
+			last = before.Time + (point.Time - before.Time) * (0.7 - before.Value) / (point.Value - before.Value)
+		end
+		before = point
+	end
+	return last
+end
+
+-- What of a flight from `from` comes out again behind a wall or a roof: that,
+-- and how far it goes on.
+local function passes(from: Vector3, flight: Vector3, rays)
+	local hit = workspace:Raycast(from, flight, rays)
+	local wall = hit and hit.Instance
+	if wall == nil or not wall:IsA("Part") or not wall.Anchored or wall.Transparency > 0.2 then
+		return nil
+	end
+	local sides = { wall.Size.X, wall.Size.Y, wall.Size.Z }
+	table.sort(sides)
+	local only = RaycastParams.new()
+	only.FilterType = Enum.RaycastFilterType.Include
+	only:AddToFilter(wall)
+	local exit = if sides[2] >= WALL then workspace:Raycast(from + flight, -flight, only) else nil
+	local behind = exit and (from + flight - exit.Position).Magnitude or 0
+	if behind < BEHIND then
+		return nil
+	elseif flight.Y < -0.5 * flight.Magnitude then
+		local floor = workspace:Raycast(exit.Position - Vector3.yAxis * 0.05, Vector3.yAxis * -ROOM[2], rays)
+		if floor == nil or floor.Distance < ROOM[1] then
+			return nil
+		end
+		behind = math.min(behind, floor.Distance)
+	end
+	return wall, behind
+end
+
+-- Tells `say` when much of what an emitter in the world gives out flies through
+-- a wall or a roof and shows behind it.
+function BridgeEffects.pass(emitter, say)
+	local place, half = placeOf(emitter.Parent)
+	if place == nil or emitter.LockedToPart then
+		return
+	end
+	local rays = RaycastParams.new()
+	rays.IgnoreWater = true
+	rays:AddToFilter(emitter.Parent)
+	local all, through, wall, furthest = 0, 0, nil, 0
+	local step = if math.max(half.X, half.Z) > WALL then 0.4 else 1
+	for across = -0.8, 0.8, if step < 1 then step else 9 do
+		for along = -0.8, 0.8, if step < 1 then step else 9 do
+			local from = if step < 1 then place * Vector3.new(across * half.X, 0, along * half.Z) else place.Position
+			local taken = 0
+			flights(emitter, place, mean(emitter.Lifetime) * shown(emitter), function(flight)
+				taken += 1
+				-- From a wide part each spot gives one, straight or to a side.
+				if step < 1 and taken ~= 1 + all % 25 and (emitter.SpreadAngle.X ~= 0 or emitter.SpreadAngle.Y ~= 0) then
+					return
+				end
+				all += 1
+				local by, behind = passes(from, flight, rays)
+				if by then
+					through += 1
+					wall, furthest = if behind > furthest then by else wall, math.max(furthest, behind)
+				end
+			end)
+		end
+	end
+	if through >= MANY * all or step < 1 and through >= 2 then
+		say(64, `{math.round(100 * through / all)} % of its particles fly through %s and show up to {math.round(furthest)} studs behind it`, wall)
 	end
 end
 

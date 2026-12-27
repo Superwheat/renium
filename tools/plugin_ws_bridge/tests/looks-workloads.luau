@@ -39,6 +39,8 @@ local PARENTS = {
 	HingeConstraint = { "Constraint" },
 }
 
+-- The parts in Workspace, until something is put elsewhere.
+local standing
 local Fake = {}
 Fake.__index = function(self, key)
 	return if key == "Parent" then rawget(self, "parent") else Fake[key]
@@ -48,6 +50,7 @@ Fake.__newindex = function(self, key, value)
 		rawset(self, key, value)
 		return
 	end
+	standing = nil
 	local old = rawget(self, "parent")
 	if old then
 		table.remove(old.children, table.find(old.children, self))
@@ -63,6 +66,7 @@ local function new(class, parent, props)
 		instance[key] = value
 	end
 	if parent then
+		standing = nil
 		table.insert(parent.children, instance)
 	end
 	return instance
@@ -207,7 +211,8 @@ end }
 
 local function solid(params)
 	local parts = {}
-	for _, part in Workspace:QueryDescendants("BasePart") do
+	standing = standing or Workspace:QueryDescendants("BasePart")
+	for _, part in standing do
 		local named = false
 		for _, one in params.list do
 			named = named or part == one or part:IsDescendantOf(one)
@@ -230,25 +235,26 @@ function Workspace.Raycast(_, from, way, params)
 	local nearest, found = 1, nil
 	for _, part in solid(params or { list = {} }) do
 		local enter, leave = 0, 1
-		local half, center = part.Size / 2, part.CFrame.Position
+		local half, start = part.Size / 2, from - part.CFrame.Position
 		local outside = false
-		for _, axis in { "X", "Y", "Z" } do
-			local start, along = from[axis] - center[axis], way[axis]
+		for _, axis in { { start.X, way.X, half.X }, { start.Z, way.Z, half.Z }, { start.Y, way.Y, half.Y } } do
+			local at, along, most = axis[1], axis[2], axis[3]
 			if math.abs(along) < 1e-9 then
-				if math.abs(start) >= half[axis] then
+				if math.abs(at) >= most then
 					enter = 2
+					break
 				end
 			else
-				local first, second = (-half[axis] - start) / along, (half[axis] - start) / along
+				local first, second = (-most - at) / along, (most - at) / along
 				enter, leave = math.max(enter, math.min(first, second)), math.min(leave, math.max(first, second))
 			end
-			outside = outside or math.abs(start) >= half[axis]
+			outside = outside or math.abs(at) >= most
 		end
 		if outside and enter < leave and enter < nearest then
 			nearest, found = enter, part
 		end
 	end
-	return if found then { Instance = found, Position = from + way * nearest } else nil
+	return if found then { Instance = found, Position = from + way * nearest, Distance = way.Magnitude * nearest } else nil
 end
 function Workspace.GetPartBoundsInBox(_, box, size, params)
 	local found = {}
@@ -580,6 +586,34 @@ new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Fr
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
 expect("a board in a union that is open in front of it", framed, "")
 
+-- What a player should bump into.
+local shown = #Workspace.children
+local function relic(name, x, props)
+	local model = new("Model", Workspace, { Name = name })
+	for index = 0, 2 do
+		part(model, "Slab", Vector3.new(x, 1 + 2 * index, -200), Vector3.new(5, 2, 5), props or { CanCollide = false })
+	end
+	return model
+end
+local ghostly = "players walk through it: CanCollide is off on every part of it"
+expect("a relic that nothing stops at", relic("Relic", -220), `Workspace.Relic: {ghostly}`)
+expect("one of glass", relic("Vitrine", -200, { CanCollide = false, Material = Enum.Material.Glass }), "")
+part(relic("Boxed", -180), "Blocker", Vector3.new(-180, 3, -200), Vector3.new(5, 6, 5), { Transparency = 1 })
+expect("one with a clear block around it", Workspace:FindFirstChild("Boxed"), "")
+part(Workspace, "Border", Vector3.new(-160, 3, -200), Vector3.new(6, 6, 6), { Transparency = 1 })
+expect("one behind a clear block of its own", relic("Shut", -160), "")
+for index = 1, 4 do
+	relic(`Bush{index}`, -160 + 20 * index)
+end
+expect("one of many bushes", Workspace:FindFirstChild("Bush2"), "")
+expect("a small one", part(Workspace, "Twig", Vector3.new(200, 1, -200), Vector3.new(2, 2, 2), { CanCollide = false }), "")
+local function clear(from)
+	for index = #Workspace.children, from + 1, -1 do
+		Workspace.children[index].Parent = nil
+	end
+end
+clear(shown)
+
 -- Effects: what of them shows nothing, and how far what shows reaches.
 local NumberRange = roblox.NumberRange
 -- Lune's own reads a second number as 0.
@@ -651,6 +685,27 @@ squares.LightEmission = 1
 expect("the same in the light of its own", squares, "")
 squares.LightEmission, squares.Texture = 0.2, "rbxassetid://clear"
 expect("a texture with a clear background", squares, "")
+
+-- Particles that come out behind a wall, or fall through a roof into a room.
+shown = #Workspace.children
+local stove = part(Workspace, "Stove", Vector3.new(700, 2, 100), Vector3.new(2, 4, 2))
+local jet = emitter(stove, "Steam", { EmissionDirection = Enum.NormalId.Front, Speed = NumberRange.new(20) })
+expect("steam in the open", jet, "")
+local partition = part(Workspace, "Partition", Vector3.new(700, 5, 92), Vector3.new(20, 10, 1))
+expect("steam through a wall", jet, "Workspace.Stove.Steam: 100 % of its particles fly through Workspace.Partition and show up to 6 studs behind it")
+jet.Speed = NumberRange.new(11)
+expect("steam that is gone at the wall", jet, "")
+jet.Speed, partition.Transparency = NumberRange.new(20), 0.5
+expect("steam behind glass", jet, "")
+local cloud = part(Workspace, "RainCloud", Vector3.new(800, 40, 100), Vector3.new(60, 1, 60))
+part(Workspace, "Yard", Vector3.new(800, -1, 100), Vector3.new(90, 2, 90))
+local rain = emitter(cloud, "Rain", { Speed = NumberRange.new(0), Acceleration = Vector3.new(0, -400, 0) })
+expect("rain on the ground", rain, "")
+part(Workspace, "Roof", Vector3.new(800, 12, 100), Vector3.new(30, 1, 30))
+expect("rain in a house", rain, "Workspace.RainCloud.Rain: 36 % of its particles fly through Workspace.Roof and show up to 11 studs behind it")
+rain.LockedToPart = true
+expect("a glow that goes along with its part", rain, "")
+clear(shown)
 
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
