@@ -1316,8 +1316,9 @@ pub(super) fn refer_to_moved(
 pub(crate) type StoresApart = Vec<(PathBuf, [SettingsBytecode; 2])>;
 
 /// The places in the files of the instances that they have elsewhere than
-/// Studio, or once both took a merge, of those that one of them moved and of
-/// those of a lost store that Studio gives back.
+/// Studio, or once both took a merge, of those that one of them moved, of those
+/// of a lost store that Studio gives back and of those that a store which came
+/// back to the files names.
 #[derive(Default)]
 pub(crate) struct PlacesTaken {
     moved: HashMap<String, MovedReference>,
@@ -1327,11 +1328,13 @@ pub(crate) struct PlacesTaken {
 }
 
 impl PlacesTaken {
-    /// The stores that `files` lost are those of the last sync at `state`.
+    /// The stores that `files` lost are those of the last sync at `state`. One
+    /// that is `apart` from Studio's without a change of either side came back
+    /// from another time, and can name an instance by the place it had then.
     pub(super) fn of(
         (root, state): (&Path, &Path),
         [files, studio, merged]: [&ProjectSnapshot; 3],
-        changes: &MergeChanges,
+        (changes, apart): (&MergeChanges, &HashSet<PathBuf>),
     ) -> Result<Self> {
         let last = OnceLock::new();
         let kept = |path: &Path| {
@@ -1399,6 +1402,28 @@ impl PlacesTaken {
             taken.insert(key, is);
             services.insert(service);
         }
+        let changed = |path: &Path| changes.studio.contains(path) || changes.editor.contains(path);
+        let back = (apart.iter().filter(|path| !changed(path)))
+            .filter_map(|path| Some((path, store_in(merged, path)?)))
+            .collect::<Vec<_>>();
+        for path in merged.entries.keys().filter(|_| !back.is_empty()) {
+            let file = root.join(path);
+            let (Some(store), Some(service)) =
+                (store_in(merged, path), storage::store_service_name(&file))
+            else {
+                continue;
+            };
+            let key = storage::store_key(&file).context("A store has no service name")?;
+            let named = [vec![service.clone()]];
+            let names = |(holder, store): &(&PathBuf, &[u8])| {
+                *holder != path && holds_any_string_set(store, &named)
+            };
+            if !taken.contains_key(&key) && back.iter().any(names) {
+                placed.get_or_insert_with(|| PlacedStores::beside(&file));
+                taken.insert(key, SettingsBytecode::decode_structure(store)?);
+                services.insert(service);
+            }
+        }
         let placed = placed.unwrap_or_default();
         let mut moved = moved_references_between_documents(&before, &taken, &placed);
         // A path leads to what Studio has there, where that has something.
@@ -1407,7 +1432,7 @@ impl PlacesTaken {
         for (path, target) in by_files.filter(|(path, _)| !in_studio.contains(path)) {
             moved.entry(path).or_insert(target);
         }
-        if moved.is_empty() && !gives_back {
+        if moved.is_empty() && !gives_back && back.is_empty() {
             return Ok(Self::default());
         }
         Ok(Self {

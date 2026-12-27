@@ -1991,7 +1991,11 @@ impl Coordinator {
             root,
             (composed, link_enforcement.is_some()),
         )?;
-        let places = PlacesTaken::of((root, &state), [&editor, &studio, &merged], &changes)?;
+        let places = PlacesTaken::of(
+            (root, &state),
+            [&editor, &studio, &merged],
+            (&changes, &side_differences),
+        )?;
         let named = places.name_in(&mut merged)?;
         changes.editor.extend(named.iter().cloned());
         let keeps_ids = |path: &Path, merged: &ProjectSnapshot| {
