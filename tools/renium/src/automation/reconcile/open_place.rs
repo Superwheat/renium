@@ -259,8 +259,8 @@ impl PlaceState {
             let had = |file: &Path| assumed.contains_key(file) || held.hashes.contains_key(file);
             had(script) || other_file_form(script).is_some_and(|other| had(&other))
         };
-        for (path, (_, opened)) in &mut stores {
-            leave_own(opened, (path, assumed[path]), &synced)?;
+        for (path, (known, opened)) in &mut stores {
+            leave_own((known, opened), (path, assumed[path]), &synced)?;
         }
         name_targets(Path::new(&context.root), &mut stores, held)?;
         for (path, (known, mut opened)) in stores {
@@ -467,20 +467,33 @@ fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, Stri
     }
 }
 
-/// Takes out of a store that a Studio `opened` what is Studio's own there: the
-/// files never deleted a script that was not `synced`.
+/// Takes out of a store that a Studio `opened` what is Studio's own there. Of
+/// a sync that had `assumed` all, that is a script that was not `synced` and
+/// went to another store with the one above it.
 fn leave_own(
-    opened: &mut SettingsBytecode,
+    (known, opened): (&SettingsBytecode, &mut SettingsBytecode),
     (path, assumed): (&Path, Assumed),
     synced: &dyn Fn(&Path) -> bool,
 ) -> Result<()> {
     if assumed == Assumed::Some {
         return remove_others(opened, |id| !id.starts_with(OPENED_ID));
     }
+    let ids = known.instances.iter().map(|row| row.settings_id.as_str());
+    let ids = ids.collect::<HashSet<_>>();
+    let rows = &opened.instances;
+    let is_new = |row: &SettingsBytecodeInstance| row.settings_id.starts_with(OPENED_ID);
+    let moved = |row: usize| !is_new(&rows[row]) && !ids.contains(rows[row].settings_id.as_str());
+    if !(0..rows.len()).any(moved) {
+        return Ok(());
+    }
+    let below_moved = |row: &SettingsBytecodeInstance| {
+        std::iter::successors(row.parent_index, |above| rows[*above].parent_index).any(moved)
+    };
     let scripts = source_paths_by_settings_index(opened, path)?;
-    let own = (opened.instances.iter().zip(scripts))
-        .filter(|(row, _)| row.settings_id.starts_with(OPENED_ID))
-        .filter(|(_, script)| script.as_ref().is_some_and(|script| !synced(script)))
+    let own = (rows.iter().zip(scripts))
+        .filter(|(row, script)| {
+            is_new(row) && below_moved(row) && script.as_ref().is_some_and(|script| !synced(script))
+        })
         .map(|(row, _)| row.settings_id.clone())
         .collect::<HashSet<_>>();
     remove_others(opened, |id| !own.contains(id))
