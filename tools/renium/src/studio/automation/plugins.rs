@@ -823,10 +823,9 @@ fn told_after(
         done["now"] = json!(changed);
     }
     add_open(&mut done, is);
-    let told = ["others", "opened", "nowClosed", "now", "menu", "question"];
     if matches!(host, Host::Engine(_, in_vain) if in_vain.load(Ordering::Relaxed)) {
         done["note"] = json!("It asked for a file and got none: do it again with --file PATH");
-    } else if !done["pressed"].is_null() && told.iter().all(|key| done[*key].is_null()) {
+    } else if !done["pressed"].is_null() && before == after {
         done["note"] = json!("It changed no panel, button, menu or question");
     }
     Ok(done)
