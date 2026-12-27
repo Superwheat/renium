@@ -4669,18 +4669,20 @@ function BridgePluginRuntime.start(context)
 	local function commitPush(p: any, terrain: string?): (any, any)
 		local released = nil
 		endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
-		local ok, committed = pcall(function()
-			local committed = editorSync.commitTransaction(p)
-			if type(p.releaseTracking) == "table" and type(committed) == "table" and committed.state == "committed" then
-				local release = table.clone(p.releaseTracking)
-				release.retainPushProof = committed.verifiedPushProof
-				local okRelease, state = pcall(Config.studioChanges.getState, release)
-				if okRelease and type(state) == "table" and state.ok == true then
-					released = state
-				end
+		local ok, committed = pcall(editorSync.commitTransaction, p)
+		if
+			ok
+			and type(p.releaseTracking) == "table"
+			and type(committed) == "table"
+			and committed.state == "committed"
+		then
+			local release = table.clone(p.releaseTracking)
+			release.retainPushProof = committed.verifiedPushProof
+			local okRelease, state = pcall(Config.studioChanges.getState, release)
+			if okRelease and type(state) == "table" and state.ok == true then
+				released = state
 			end
-			return committed
-		end)
+		end
 		endingTerrain = nil
 		if not ok then
 			error(committed, 0)
@@ -4689,15 +4691,25 @@ function BridgePluginRuntime.start(context)
 	end
 
 	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
-		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
-			local committed, released = commitPush(p)
-			if released ~= nil then
-				committed = table.clone(committed)
-				committed.releaseResult = released
+		local checked = nil
+		if type(p.check) == "table" then
+			-- The push stays open where Studio holds other values than it wrote.
+			checked = editorSync.applyChanges(p.check)
+			if checked.ok ~= true or checked.errors > 0 or #checked.verifyMismatches > 0 then
+				return { ok = true, transactionId = p.transactionId, state = "open", checked = checked }
 			end
-			return committed
 		end
-		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
+		local committed, released = nil, nil
+		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
+			committed, released = commitPush(p)
+		else
+			committed = BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
+		end
+		if checked ~= nil or released ~= nil then
+			committed = table.clone(committed)
+			committed.checked, committed.releaseResult = checked, released
+		end
+		return committed
 	end
 	Config.bridgeMethodHandlers.rollbackEditorTransaction = function(p)
 		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then

@@ -249,6 +249,23 @@ do
 	assert(begin({ ok = true, packageMutation = true }, "give").first == nil)
 	assert(begin({ ok = false, studioChanged = true }, "give").first == nil)
 	assert(#given == 3, "a package leaves its sync before a push goes into it")
+
+	local checked, commits = nil, 0
+	source = assert(runtimeSource:match("Config%.bridgeMethodHandlers%.commitEditorTransaction = function.-\n\tend\n"))
+	luau.load(`local Config, editorSync, transactionExpectations, commitPush = ... {source}`)(methods, {
+		applyChanges = function(check) assert(check.verifyOnly); return checked end,
+	}, { push = true }, function() commits += 1; return { state = "committed" }, { released = true } end)
+	local function commit(answer)
+		checked = answer
+		return methods.bridgeMethodHandlers.commitEditorTransaction({ transactionId = "push", check = if answer then { verifyOnly = true } else nil })
+	end
+	local held = commit({ ok = true, errors = 0, verifyMismatches = {} })
+	assert(held.state == "committed" and held.checked == checked and held.releaseResult.released and commits == 1)
+	assert(commit(nil).state == "committed" and commits == 2)
+	for _, other in { { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }, { ok = false, errors = 1, verifyMismatches = {} } } do
+		local open = commit(other)
+		assert(open.state == "open" and open.checked == other and commits == 2, "a push that Studio does not hold stays open")
+	end
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end

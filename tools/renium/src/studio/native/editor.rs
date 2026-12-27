@@ -5765,6 +5765,8 @@ pub(crate) struct EditorBatchResult {
     pub(crate) individual_dispatches: usize,
     pub(crate) commit_result: Option<Value>,
     pub(crate) release_result: Option<Value>,
+    /// What Studio still has to be asked for before the commit.
+    pub(crate) unchecked: Option<FieldCheck>,
 }
 
 /// Sends the next steps of a push to Studio, one after the other, and gives
@@ -5785,14 +5787,18 @@ pub(crate) fn send_editor_change_batches(
     binary_import: Option<&mut EditorBinaryImport>,
     transaction_id: Option<&str>,
 ) -> Result<EditorBatchResult> {
-    send_editor_change_batches_with_options(
+    let mut sent = send_editor_change_batches_with_options(
         (bridge, &mut |steps| bridge.call_in_turn(steps)),
         changes,
         binary_import,
         transaction_id,
         false,
         None,
-    )
+    )?;
+    if let Some(check) = sent.unchecked.take() {
+        check.run(bridge, &mut sent.summary)?;
+    }
+    Ok(sent)
 }
 
 fn apply_pre_import_root_changes(
@@ -5912,6 +5918,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             individual_dispatches: 0,
             commit_result: None,
             release_result: None,
+            unchecked: None,
         });
     }
 
@@ -5968,6 +5975,7 @@ pub(crate) fn send_editor_change_batches_with_options(
                 individual_dispatches: 0,
                 commit_result: None,
                 release_result: None,
+                unchecked: None,
             });
         }
     }
@@ -6002,7 +6010,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             summary.insert("_beforeTerrainGrids".to_string(), grids);
         }
         crate::editor::native_geometry::apply(bridge, &mut summary, transaction_id)?;
-        verify_in_place_editor_fields(
+        let unchecked = verify_in_place_editor_fields(
             bridge,
             changes,
             (None, &[]),
@@ -6016,6 +6024,7 @@ pub(crate) fn send_editor_change_batches_with_options(
             individual_dispatches: native_root_verification.completed_dispatches,
             commit_result: None,
             release_result: None,
+            unchecked,
         });
     }
 
@@ -6312,7 +6321,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         commit_result = committed;
         release_result = released;
     }
-    verify_in_place_editor_fields(
+    let unchecked = verify_in_place_editor_fields(
         bridge,
         changes,
         (binary_import.as_deref(), &property_changes),
@@ -6326,6 +6335,7 @@ pub(crate) fn send_editor_change_batches_with_options(
         individual_dispatches: native_root_verification.completed_dispatches,
         commit_result,
         release_result,
+        unchecked,
     })
 }
 
@@ -6788,6 +6798,9 @@ fn send_bulk_property_patches(
     Ok((verified_services, commit_result, release_result))
 }
 
+/// Reads back what a push wrote, and notes the services that hold all of it.
+/// What fits in one request is not asked for here: the push does that, with its
+/// commit where Studio takes both at once.
 fn verify_in_place_editor_fields(
     bridge: &BridgeServer,
     changes: &EditorChangeSet,
@@ -6796,14 +6809,14 @@ fn verify_in_place_editor_fields(
     native_roots: &crate::editor::native_roots::NativeRootVerification,
     bulk_verified_services: &std::collections::BTreeSet<String>,
     summary: &mut Map<String, Value>,
-) -> Result<()> {
+) -> Result<Option<FieldCheck>> {
     // Filtered plans can intentionally omit requested fields. Their remaining
     // writes cannot prove the complete desired service snapshot.
     if changes.files_to_studio_filters_active {
-        return Ok(());
+        return Ok(None);
     }
     let Some(transaction_id) = transaction_id else {
-        return Ok(());
+        return Ok(None);
     };
     let database = rbx_reflection_database::get().ok();
     let resolve_reset = |class_name: &str, name: &str| -> Option<Value> {
@@ -6867,6 +6880,8 @@ fn verify_in_place_editor_fields(
                 })
         })
         .collect::<std::collections::BTreeSet<_>>();
+    let is_only = field_services.len() == 1;
+    let mut unchecked = None;
     let mut verified_services = Vec::new();
     for service in field_services {
         let structural = changes
@@ -6940,8 +6955,17 @@ fn verify_in_place_editor_fields(
             .iter()
             .map(|row| row.properties.len() + row.attributes.len() + row.deleted_attributes.len())
             .sum::<usize>();
-        let verified =
-            verify_native_property_rows(bridge, &rows, transaction_id, native_roots, summary)?;
+        let check = PropertyCheck::new(&rows, native_roots, summary);
+        if is_only && property_batches(&check.rows)?.len() == 1 {
+            unchecked = Some(FieldCheck {
+                check,
+                expected,
+                service: service.to_string(),
+                transaction_id: transaction_id.to_string(),
+            });
+            continue;
+        }
+        let verified = check.run(bridge, transaction_id, summary)?;
         // Skipped native-only fields are not a proof. Keep that service's full
         // readback without discarding complete proofs for other services.
         if verified == expected as u64 {
@@ -6971,7 +6995,45 @@ fn verify_in_place_editor_fields(
         summary.insert("fieldVerifiedServices".into(), json!(verified_services));
     }
 
-    Ok(())
+    Ok(unchecked)
+}
+
+/// The values a push wrote to its only service, which Studio has not been
+/// asked for again yet.
+pub(crate) struct FieldCheck {
+    check: PropertyCheck,
+    expected: usize,
+    service: String,
+    transaction_id: String,
+}
+
+impl FieldCheck {
+    pub(crate) fn request(&self) -> Value {
+        PropertyCheck::request(&self.check.rows, &self.transaction_id)
+    }
+
+    /// Notes the service if Studio's `answer` to `request` has all of it.
+    pub(crate) fn take_in(
+        self,
+        bridge: &BridgeServer,
+        answer: Value,
+        summary: &mut Map<String, Value>,
+    ) -> Result<()> {
+        let verified = self.check.take_in(bridge, vec![answer], summary)?;
+        if verified == self.expected as u64 {
+            let services = summary.entry("fieldVerifiedServices");
+            let services = services.or_insert_with(|| json!([])).as_array_mut();
+            services
+                .context("Invalid list of verified services")?
+                .push(self.service.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run(self, bridge: &BridgeServer, summary: &mut Map<String, Value>) -> Result<()> {
+        let answer = bridge.call("applyEditorChanges", self.request())?;
+        self.take_in(bridge, answer, summary)
+    }
 }
 
 fn verified_payload_services(
@@ -7034,92 +7096,141 @@ fn verify_native_property_rows(
     native_roots: &crate::editor::native_roots::NativeRootVerification,
     summary: &mut Map<String, Value>,
 ) -> Result<u64> {
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let mut verified = rows
-        .iter()
-        .map(|row| native_roots.verified_fields(row))
-        .sum::<u64>();
-    let mut mismatches = Vec::new();
-    let refused = summary.get("protectedWrites").and_then(Value::as_array);
-    let not_kept = (refused.into_iter().flatten())
-        .filter(|write| write.get("notKept").is_some())
-        .collect::<Vec<_>>();
-    let mut empty = 0;
-    // Credit the native setter's exact readback once. Ask the plugin to read
-    // the remaining fields, including native setters that were already equal
-    // and therefore needed no native invocation.
-    let rows = rows
-        .iter()
-        .cloned()
-        .map(|mut row| {
-            native_roots.remove_verified_properties(&mut row);
-            for write in &not_kept {
-                let ordinals = write.get("pathOrdinals").cloned().unwrap_or(json!([]));
-                if write["pathSegments"] == json!(row.path_segments)
-                    && ordinals == json!(row.path_ordinals)
-                    && let Some(name) = write["name"].as_str()
-                {
-                    let sent = row.properties.remove(name).is_some();
-                    // The plugin wrote that a reference has no target there.
-                    empty += u64::from(sent && write["missing"] == true);
-                    row.attributes.remove(name);
-                    row.deleted_attributes.retain(|deleted| deleted != name);
+    PropertyCheck::new(rows, native_roots, summary).run(bridge, transaction_id, summary)
+}
+
+/// The rows whose values Studio has to hold, and how many it is known to.
+struct PropertyCheck {
+    rows: Vec<EditorPropertyChange>,
+    verified: Option<u64>,
+}
+
+impl PropertyCheck {
+    fn new(
+        rows: &[EditorPropertyChange],
+        native_roots: &crate::editor::native_roots::NativeRootVerification,
+        summary: &Map<String, Value>,
+    ) -> Self {
+        if rows.is_empty() {
+            return Self {
+                rows: Vec::new(),
+                verified: None,
+            };
+        }
+        let mut verified = rows
+            .iter()
+            .map(|row| native_roots.verified_fields(row))
+            .sum::<u64>();
+        let refused = summary.get("protectedWrites").and_then(Value::as_array);
+        let not_kept = (refused.into_iter().flatten())
+            .filter(|write| write.get("notKept").is_some())
+            .collect::<Vec<_>>();
+        let mut empty = 0;
+        // Credit the native setter's exact readback once. Ask the plugin to read
+        // the remaining fields, including native setters that were already equal
+        // and therefore needed no native invocation.
+        let rows = rows
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                native_roots.remove_verified_properties(&mut row);
+                for write in &not_kept {
+                    let ordinals = write.get("pathOrdinals").cloned().unwrap_or(json!([]));
+                    if write["pathSegments"] == json!(row.path_segments)
+                        && ordinals == json!(row.path_ordinals)
+                        && let Some(name) = write["name"].as_str()
+                    {
+                        let sent = row.properties.remove(name).is_some();
+                        // The plugin wrote that a reference has no target there.
+                        empty += u64::from(sent && write["missing"] == true);
+                        row.attributes.remove(name);
+                        row.deleted_attributes.retain(|deleted| deleted != name);
+                    }
                 }
-            }
-            row
-        })
-        .filter(|row| {
-            !row.properties.is_empty()
-                || !row.attributes.is_empty()
-                || !row.deleted_attributes.is_empty()
-        })
-        .collect::<Vec<_>>();
-    verified += empty;
-    let mut unread = Vec::new();
-    let mut sent = 0;
-    for batch in property_batches(&rows)? {
-        let result = bridge.call(
-            "applyEditorChanges",
-            json!({
-                "verifyOnly": true, "instanceChanges": [], "sourceChanges": [],
-                "propertyChanges": batch, "transactionId": transaction_id,
-            }),
-        )?;
-        anyhow::ensure!(
-            result["ok"] == true
-                && result["verifyOnly"] == true
-                && result["errors"].as_f64() == Some(0.0),
-            "Studio did not complete read-only native property verification: {result}"
-        );
-        verified += result["verified"]
-            .as_u64()
-            .context("Studio omitted the verified property count")?;
-        let fields = unreadable_property_rows(batch, &result)?;
-        unread.extend(fields.into_iter().map(|(row, name)| (sent + row, name)));
-        sent += batch.len();
-        for mismatch in result["verifyMismatches"]
-            .as_array()
-            .context("Studio omitted container verification results")?
-        {
-            mismatches.push(
-                mismatch
-                    .as_str()
-                    .context("Invalid container verification result")?
-                    .to_string(),
-            );
+                row
+            })
+            .filter(|row| {
+                !row.properties.is_empty()
+                    || !row.attributes.is_empty()
+                    || !row.deleted_attributes.is_empty()
+            })
+            .collect::<Vec<_>>();
+        verified += empty;
+        Self {
+            rows,
+            verified: Some(verified),
         }
     }
-    anyhow::ensure!(
-        mismatches.is_empty(),
-        "Studio did not retain native supplemental properties: {}",
-        mismatches.join(", ")
-    );
-    let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
-    verified += held.into_iter().filter(|held| *held).count() as u64;
-    summary.insert("nativePropertiesVerified".to_string(), json!(verified));
-    Ok(verified)
+
+    fn request(rows: &[EditorPropertyChange], transaction_id: &str) -> Value {
+        json!({
+            "verifyOnly": true, "instanceChanges": [], "sourceChanges": [],
+            "propertyChanges": rows, "transactionId": transaction_id,
+        })
+    }
+
+    fn run(
+        self,
+        bridge: &BridgeServer,
+        transaction_id: &str,
+        summary: &mut Map<String, Value>,
+    ) -> Result<u64> {
+        let answers = property_batches(&self.rows)?
+            .into_iter()
+            .map(|batch| bridge.call("applyEditorChanges", Self::request(batch, transaction_id)))
+            .collect::<Result<Vec<_>>>()?;
+        self.take_in(bridge, answers, summary)
+    }
+
+    /// Counts the values Studio holds by its `answers` to the batches of rows.
+    fn take_in(
+        self,
+        bridge: &BridgeServer,
+        answers: Vec<Value>,
+        summary: &mut Map<String, Value>,
+    ) -> Result<u64> {
+        let Self { rows, verified } = self;
+        let Some(mut verified) = verified else {
+            return Ok(0);
+        };
+        let mut mismatches = Vec::new();
+        let mut unread = Vec::new();
+        let mut sent = 0;
+        for (batch, result) in property_batches(&rows)?.into_iter().zip(answers) {
+            anyhow::ensure!(
+                result["ok"] == true
+                    && result["verifyOnly"] == true
+                    && result["errors"].as_f64() == Some(0.0),
+                "Studio did not complete read-only native property verification: {result}"
+            );
+            verified += result["verified"]
+                .as_u64()
+                .context("Studio omitted the verified property count")?;
+            let fields = unreadable_property_rows(batch, &result)?;
+            unread.extend(fields.into_iter().map(|(row, name)| (sent + row, name)));
+            sent += batch.len();
+            for mismatch in result["verifyMismatches"]
+                .as_array()
+                .context("Studio omitted container verification results")?
+            {
+                mismatches.push(
+                    mismatch
+                        .as_str()
+                        .context("Invalid container verification result")?
+                        .to_string(),
+                );
+            }
+        }
+        anyhow::ensure!(
+            mismatches.is_empty(),
+            "Studio did not retain native supplemental properties: {}",
+            mismatches.join(", ")
+        );
+        let held = crate::editor::native_roots::held_fields(bridge, &rows, &unread);
+        verified += held.into_iter().filter(|held| *held).count() as u64;
+        summary.insert("nativePropertiesVerified".to_string(), json!(verified));
+        Ok(verified)
+    }
 }
 
 fn unreadable_property_rows(

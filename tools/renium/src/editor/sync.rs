@@ -79,7 +79,8 @@ use crate::studio::bridge::{
     MAX_BRIDGE_REQUEST_BYTES, fit_in_one, in_one,
 };
 use crate::studio::native::editor::{
-    INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply, send_editor_change_batches,
+    FieldCheck, INSTANCE_BATCH_SIZE, property_change_needs_post_native_apply,
+    send_editor_change_batches,
 };
 use crate::studio::native::import::{
     BinaryImportSelection, build_editor_binary_import_with_documents, select_editor_binary_import,
@@ -101,6 +102,8 @@ struct EditorTransaction<'a> {
     id: String,
     /// What begins it in Studio, until that is sent.
     unsent: Option<Value>,
+    /// Whether the plugin does several steps of a push in one request.
+    joins: bool,
     plugin_session_id: Option<String>,
     active: bool,
     package_mutation: bool,
@@ -538,15 +541,8 @@ pub(super) mod transaction_recovery_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
-        let mut began = state_response("open");
-        began["result"]["first"] = json!({"error": "no such parent"});
-        let (bridge, peer) = scripted_bridge(vec![
-            ("beginEditorTransaction", began),
-            ("rollbackEditorTransaction", state_response("rolledBack")),
-        ]);
-        let changes = EditorChangeSet {
+    fn more_coins() -> EditorChangeSet {
+        EditorChangeSet {
             property_changes: vec![EditorPropertyChange {
                 service: "Workspace".into(),
                 settings_id: None,
@@ -560,7 +556,63 @@ pub(super) mod transaction_recovery_tests {
                 attributes_complete: false,
             }],
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn a_push_is_checked_by_the_request_that_commits_it() {
+        for held in [true, false] {
+            let mut began = state_response("open");
+            began["result"]["first"] = json!({"answer": {"ok": true}});
+            let mut committed = state_response(if held { "committed" } else { "open" });
+            let others = if held {
+                json!([])
+            } else {
+                json!(["Coins.Value"])
+            };
+            committed["result"]["checked"] = json!({
+                "ok": true, "verifyOnly": true, "errors": 0,
+                "verified": usize::from(held), "verifyMismatches": others,
+            });
+            let (bridge, peer) = scripted_bridge(vec![
+                ("beginEditorTransaction", began),
+                ("commitEditorTransaction", committed),
+            ]);
+            let changes = more_coins();
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let mut transaction =
+                EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
+            let sent = send_changes(&bridge, transaction.as_mut(), &changes, None, (false, None));
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let mut sent = sent.unwrap();
+            let check = sent.unchecked.map(|check| (check, &mut sent.summary));
+            let mut transaction = transaction.unwrap();
+            let done = transaction.commit_with_options(false, None, None, check);
+            let verified = sent.summary.get("fieldVerifiedServices");
+            assert_eq!(transaction.active, !held, "Studio left it open");
+            assert_eq!(verified, held.then(|| json!(["Workspace"])).as_ref());
+            match done {
+                Ok(_) => assert!(held),
+                Err(error) => assert!(format!("{error:#}").contains("Coins.Value")),
+            }
+            transaction.active = false;
+            let asked = peer.join().unwrap().remove(1);
+            assert_eq!(asked["check"]["verifyOnly"], true);
+            assert_eq!(asked["check"]["transactionId"], asked["transactionId"]);
+            let row = &asked["check"]["propertyChanges"][0];
+            assert_eq!(row["properties"], json!({"Value": 3}));
+        }
+    }
+
+    #[test]
+    fn a_push_whose_first_change_fails_with_its_begin_is_taken_back() {
+        let mut began = state_response("open");
+        began["result"]["first"] = json!({"error": "no such parent"});
+        let (bridge, peer) = scripted_bridge(vec![
+            ("beginEditorTransaction", began),
+            ("rollbackEditorTransaction", state_response("rolledBack")),
+        ]);
+        let changes = more_coins();
         crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
         let mut transaction =
             EditorTransaction::begin(&bridge, &changes, None, None, None).unwrap();
@@ -592,7 +644,7 @@ pub(super) mod transaction_recovery_tests {
             let (bridge, peer) = scripted_bridge(responses);
             let (code, release) = ("return {}", json!({"releaseTrackingGuardId": "push"}));
             let status =
-                transaction(&bridge).commit_with_options(false, Some(code), Some(&release));
+                transaction(&bridge).commit_with_options(false, Some(code), Some(&release), None);
             let status = status.unwrap();
             assert_eq!(status.read_back, Some(json!([{"path": "Workspace.Part"}])));
             assert_eq!(status.released, Some(json!({"retainedPushProof": 7})));
@@ -2265,6 +2317,7 @@ impl<'a> EditorTransaction<'a> {
             bridge,
             id,
             unsent: Some(parameters),
+            joins: false,
             plugin_session_id: None,
             active: false,
             package_mutation: false,
@@ -2396,6 +2449,7 @@ impl<'a> EditorTransaction<'a> {
             .as_object_mut()
             .and_then(|result| result.remove("first"))
         {
+            self.joins = true;
             return Ok(Some(first_answer(first, steps)));
         }
 
@@ -2723,18 +2777,24 @@ impl<'a> EditorTransaction<'a> {
     }
 
     fn commit(&mut self) -> Result<EditorCommitStatus> {
-        self.commit_with_options(false, None, None)
+        self.commit_with_options(false, None, None, None)
     }
 
     /// `read_back` is Luau that reads what Studio holds then, and `release`
-    /// gives back the tracking lease under which the push ran.
+    /// gives back the tracking lease under which the push ran. Studio commits
+    /// nothing that fails the `check`, whose result goes into the summary.
     fn commit_with_options(
         &mut self,
         defer_terrain_proof: bool,
         read_back: Option<&str>,
         release: Option<&Value>,
+        check: Option<(FieldCheck, &mut Map<String, Value>)>,
     ) -> Result<EditorCommitStatus> {
-        let mut params = json!({ "transactionId": &self.id, "releaseTracking": release });
+        let mut params = json!({
+            "transactionId": &self.id,
+            "releaseTracking": release,
+            "check": check.as_ref().map(|(check, _)| check.request()),
+        });
         if defer_terrain_proof {
             params["deferTerrainProof"] = Value::Bool(true);
         }
@@ -2753,7 +2813,14 @@ impl<'a> EditorTransaction<'a> {
                 return self.commit_after_error(commit_error, state_result);
             }
         };
-        let mut status = self.commit_response(answers.next().unwrap_or_default())?;
+        let mut answer = answers.next().unwrap_or_default();
+        if let Some((check, summary)) = check {
+            let checked = check.take_in(self.bridge, answer["checked"].take(), summary);
+            if editor_transaction_state(&answer) == Some("open") {
+                checked?;
+            }
+        }
+        let mut status = self.commit_response(answer)?;
         status.read_back = answers
             .next()
             .filter(|read| read["ok"] == true)
@@ -6150,7 +6217,7 @@ fn push_with_root_availability(
 }
 
 /// Sends the `changes` of a push, the first of them with what begins its
-/// `transaction` in Studio.
+/// `transaction` in Studio. What is left unchecked goes with its commit.
 fn send_changes(
     bridge: &BridgeServer,
     transaction: Option<&mut EditorTransaction<'_>>,
@@ -6162,7 +6229,7 @@ fn send_changes(
         return send_editor_change_batches(bridge, changes, binary_import, None);
     };
     let id = transaction.id.clone();
-    let sent = crate::studio::native::editor::send_editor_change_batches_with_options(
+    let mut sent = crate::studio::native::editor::send_editor_change_batches_with_options(
         (bridge, &mut |steps| transaction.send(changes, steps)),
         changes,
         binary_import,
@@ -6172,7 +6239,19 @@ fn send_changes(
     )?;
     // It may have had nothing to send.
     transaction.start((changes, None), &[])?;
+    if !transaction.joins {
+        check_now(bridge, sent.unchecked.take(), &mut sent.summary)?;
+    }
     Ok(sent)
+}
+
+/// Asks Studio for what a push wrote before anything else goes on.
+fn check_now(
+    bridge: &BridgeServer,
+    check: Option<FieldCheck>,
+    summary: &mut Map<String, Value>,
+) -> Result<()> {
+    check.map_or(Ok(()), |check| check.run(bridge, summary))
 }
 
 /// What Studio has to tell the packages of before the push. Of a push of
@@ -6497,7 +6576,7 @@ fn push_with_reader_platform(
             rerouted_fields,
             offline_route,
         );
-        let (mut summary, mut inline_commit_result, mut inline_release_result) = {
+        let (mut summary, mut unchecked, mut inline_commit_result, mut inline_release_result) = {
             let phase_started = Instant::now();
             let release = args.inline_release_tracking.as_ref();
             let result = send_changes(
@@ -6509,7 +6588,12 @@ fn push_with_reader_platform(
             );
             log_timing("native editor change batches", phase_started);
             let batch = result?;
-            (batch.summary, batch.commit_result, batch.release_result)
+            (
+                batch.summary,
+                batch.unchecked,
+                batch.commit_result,
+                batch.release_result,
+            )
         };
         if handle_bulk_fallback_capture(&summary, transaction.as_mut())? {
             return Ok(summary);
@@ -6588,6 +6672,7 @@ fn push_with_reader_platform(
             let transaction = transaction
                 .as_mut()
                 .context("Protected snapshot requires an active transaction")?;
+            check_now(bridge, unchecked.take(), &mut summary)?;
             transaction.prepare_snapshot()?;
             let result = (place.apply)(bridge, &args, &protected.writes, &mut || {
                 commit_status = Some(transaction.commit()?);
@@ -6636,6 +6721,7 @@ fn push_with_reader_platform(
                     defer_terrain_proof,
                     read_back.as_deref(),
                     release.filter(|_| done && !defer_terrain_proof),
+                    unchecked.take().map(|check| (check, &mut summary)),
                 )
             };
             match commit_outcome {
@@ -7087,7 +7173,7 @@ fn apply_deferred_native_rows(
     let result = (|| {
         transaction = EditorTransaction::begin(bridge, &changes, None, guard, None)?;
         let applied = send_changes(bridge, transaction.as_mut(), &changes, None, (false, None))?;
-        let follow_up = applied.summary;
+        let mut follow_up = applied.summary;
         let errors = follow_up
             .get("errors")
             .and_then(Value::as_f64)
@@ -7097,7 +7183,8 @@ fn apply_deferred_native_rows(
         }
         if let Some(transaction) = transaction.as_mut() {
             // The second commit retires the first one's push proof.
-            let status = transaction.commit()?;
+            let check = (applied.unchecked).map(|check| (check, &mut follow_up));
+            let status = transaction.commit_with_options(false, None, None, check)?;
             summary.remove("verifiedPushProof");
             add_editor_commit_status(summary, status);
         }
@@ -7244,7 +7331,8 @@ fn apply_editor_change_with_warm_bridge(
             );
         }
         if let Some(transaction) = transaction.as_mut() {
-            let status = transaction.commit()?;
+            let check = sent.unchecked.map(|check| (check, &mut summary));
+            let status = transaction.commit_with_options(false, None, None, check)?;
             add_editor_commit_status(&mut summary, status);
         }
         log_global(
