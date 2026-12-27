@@ -290,7 +290,7 @@ fn reports_native_end(method: &str, params: &Value) -> bool {
 fn commits_a_push(method: &str, params: &Value) -> bool {
     match method {
         "commitEditorTransaction" => params["prepareOnly"] != true,
-        "applyEditorBulkProperties" => params["commit"] == true,
+        "applyEditorBulkProperties" | "applyEditorChanges" => params["commit"] == true,
         _ => false,
     }
 }
