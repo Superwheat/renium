@@ -708,7 +708,7 @@ pub(super) fn edits_over_studio(
     .collect();
     let own = own_changes([files_alone, &both], &merged, (&own, left))?;
     // Of what no sync knows none tells whose change it is.
-    let never = |path: &&PathBuf| !files.hashes.contains_key(*path);
+    let never = |path: &&PathBuf| !files.hashes.contains_key(*path) && !as_here(path);
     let unsent = (removed_here.chain(&kept))
         .chain(left_unsent)
         .chain(changes.editor.iter().filter(never))

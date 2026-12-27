@@ -1623,15 +1623,20 @@ pub(crate) fn place_targets(
         if apart.is_none() && !astray.contains(&service) {
             continue;
         }
-        let studio = SettingsBytecode::decode_structure(&store)?;
-        let studio = match apart {
-            Some(apart) => as_kept(&studio, apart),
-            None => studio,
+        let mut studio = SettingsBytecode::held_structure(&store)?;
+        let asked = |store: &SettingsBytecode| {
+            let rows = store.instances.iter().enumerate();
+            rows.filter(|(_, row)| ids.contains(&row.settings_id))
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>()
         };
-        let rows = (studio.instances.iter().enumerate())
-            .filter(|(_, row)| ids.contains(&row.settings_id))
-            .map(|(row, _)| row)
-            .collect::<Vec<_>>();
+        let mut rows = asked(&studio);
+        // An instance alone under its name is the first of it in any order.
+        let apart = apart.filter(|_| common_state::among_namesakes(&studio, &rows, |_| true));
+        if let Some(apart) = apart {
+            studio = Arc::new(as_kept(&studio, apart));
+            rows = asked(&studio);
+        }
         for (row, path) in build_editor_instance_paths_for_indices(&studio, &service, &rows) {
             let id = studio.instances[row].settings_id.clone();
             let place = (json!(path.path_segments), json!(path.path_ordinals));
