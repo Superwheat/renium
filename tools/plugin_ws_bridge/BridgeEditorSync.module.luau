@@ -2306,8 +2306,10 @@ local function writePropertyForSync(
 		-- Studio keeps another value than the wanted one.
 		token.writing = true
 	end
-	local beside = if ctx ~= nil then BridgeFollowers.beside(instance, propertyName) else nil
-	local besideOld = if beside ~= nil then select(2, readProperty(instance, beside)) else nil
+	local beside, besideOld = nil, nil
+	if ctx ~= nil then
+		beside, besideOld = BridgeFollowers.beside(instance, propertyName, readProperty)
+	end
 	if beside ~= nil then
 		ctx.noteWriting(instance, beside)
 	end
@@ -2317,8 +2319,8 @@ local function writePropertyForSync(
 	else
 		ok, result = writeProperty(instance, propertyName, value)
 	end
-	if beside ~= nil and followers ~= nil and select(2, readProperty(instance, beside)) ~= besideOld then
-		BridgeFollowers.noteBeside(followers, instance, beside, besideOld)
+	if beside ~= nil and followers ~= nil then
+		BridgeFollowers.noteBeside(followers, instance, beside, besideOld, readProperty)
 	end
 	if ctx ~= nil and propertyName == "CollisionGroupData" then
 		ctx.noteCollisionGroups()
@@ -2388,6 +2390,24 @@ local function writePropertyForSync(
 		ctx.samplePropertyChange(instance, propertyName)
 	end
 	return true, result
+end
+
+-- Sets one value of a column, or sets it back, and notes in `followers` what
+-- Studio changes beside it.
+local function setColumnValue(instance: any, propName: string, value: any, followers: any, ctx: { [string]: any })
+	local beside, besideOld = BridgeFollowers.beside(instance, propName, readProperty)
+	ctx.noteWriting(instance, beside)
+	if propName == "LineDirection" then
+		local ok, err = writePropertyForSync(instance, propName, value, ctx)
+		if not ok then
+			error(err, 0)
+		end
+	else
+		instance[propName] = value
+	end
+	if beside ~= nil and followers ~= nil then
+		BridgeFollowers.noteBeside(followers, instance, beside, besideOld, readProperty)
+	end
 end
 
 local function setAttributeForSync(
@@ -5415,10 +5435,7 @@ function TransactionState.restoreMetadata(
 								if string.find(instance.ClassName, "Description", 1, true) then
 									ctx.expectPropertyEvent(instance, propName, oldValue)
 								end
-								ctx.noteWriting(instance)
-								local okWrite, writeError = pcall(function()
-									(instance :: any)[propName] = oldValue
-								end)
+								local okWrite, writeError = pcall(setColumnValue, instance, propName, oldValue, nil, ctx)
 								activeBulkWrite[1] = nil
 								if not okWrite then
 									expectedForProp[instance] = nil
@@ -12401,7 +12418,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"
-				local followers = if isProperty and BridgeFollowers.mayLead(propName) then session.snapshot.followers else nil
+				local followers = session.snapshot.followers
+				local mayLead = isProperty and BridgeFollowers.mayLead(propName)
 				local describes = false
 				for _, className in { "HumanoidDescription", "BodyPartDescription", "AccessoryDescription" } do
 					describes = describes or isProperty and RbxDomModule.findCanonicalPropertyDescriptor(className, propName) ~= nil
@@ -12411,16 +12429,16 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					if describes and string.find(instance.ClassName, "Description", 1, true) then
 						ctx.expectPropertyEvent(instance, propName, desired)
 					end
-					local alone = followers ~= nil
+					local alone = mayLead
 						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema)
 					activeBulkWrite[1] = instance
 					activeBulkWrite[2] = propName
 					activeBulkWrite[3] = desired
-					ctx.noteWriting(instance)
 					if alone then
+						ctx.noteWriting(instance)
 						BridgeFollowers.place(instance, desired)
 					else
-						instance[propName] = desired
+						setColumnValue(instance, propName, desired, followers, ctx)
 					end
 					activeBulkWrite[1] = nil
 					if propName == "CollisionGroup" then

@@ -1683,7 +1683,7 @@ end
 
 -- Studio takes a LineDirection only next to the RelativeTo of the world, and no
 -- Health above the MaxHealth. A push and its rollback give both all the same.
-do
+for _, route in { "rows", "columns" } do
 	local ws = root({})
 	ws.IsDescendantOf = always
 	local relative = roblox.Enum.ActuatorRelativeTo
@@ -1695,17 +1695,32 @@ do
 	local humanoid = fake({ Name = "Humanoid", ClassName = "Humanoid", Parent = ws, Health = 100, MaxHealth = 100 }, methods,
 		function(props, key, value)
 			props[key] = if key == "Health" then math.min(value, props.MaxHealth) else value
+			props.Health = math.min(props.Health, props.MaxHealth)
 		end)
 	ws.children[1], ws.children[2] = line, humanoid
-	local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", { Health = 500, MaxHealth = 500 }) }
-	local call = transaction(sync({ workspace = ws }).api, "tx-bounds", nil, true, changes)
-	local result = call("applyChanges", { services = WS, propertyChanges = changes })
-	assert(result.ok, result.error)
-	assert(line.LineDirection == "y" and line.RelativeTo == relative.Attachment0)
-	assert(humanoid.Health == 500 and humanoid.MaxHealth == 500)
-	assert(call("rollbackTransaction").state == "rolledBack")
-	assert(line.LineDirection == "x" and line.RelativeTo == relative.Attachment0)
-	assert(humanoid.Health == 100 and humanoid.MaxHealth == 100)
+	local api = sync({ workspace = ws }).api
+	for _, case in { { push = { Health = 500, MaxHealth = 500 }, ends = 500 }, { push = { MaxHealth = 50 }, ends = 50, beside = "Health" } } do
+		local where = `{route}, {case.ends}`
+		local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", case.push) }
+		local byRows = route == "rows"
+		local call = transaction(api, `tx-bounds-{where}`, nil, byRows, if byRows then changes else nil)
+		local columns = { column("MaxHealth", "f32_const", { 2 }, case.push.MaxHealth), column("LineDirection", "indexed", { 1 }, "y") }
+		if case.push.Health then
+			table.insert(columns, 2, column("Health", "f32_const", { 2 }, case.push.Health))
+		end
+		local result = if byRows
+			then call("applyChanges", { services = WS, propertyChanges = changes })
+			else bulk(call, tree({ "Line", "LinearVelocity", "Humanoid" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 2 } }), columns)
+		assert(result.ok, result.error)
+		assert(line.LineDirection == "y" and line.RelativeTo == relative.Attachment0, where)
+		assert(humanoid.Health == case.ends and humanoid.MaxHealth == case.ends, where)
+		local row = call("getTransactionState", { followers = 1 }).followers[1]
+		assert((if row then table.concat(row.beside) else nil) == case.beside, where)
+		assert(row == nil or row.before.Health == 100 and row.after.Health == 50, where)
+		assert(call("rollbackTransaction").state == "rolledBack")
+		assert(line.LineDirection == "x" and line.RelativeTo == relative.Attachment0, where)
+		assert(humanoid.Health == 100 and humanoid.MaxHealth == 100, where)
+	end
 end
 
 print("Bulk plain-property workloads: tree ordinals, binary columns, cache reuse, rollback, ItemChanged fast path, PackageLink guard and review regressions passed")

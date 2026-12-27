@@ -68,9 +68,14 @@ function BridgeFollowers.isView(className: string, name: string): boolean
 	return name ~= "Enabled" and (saved == "DoesNotSerialize" or type(saved) == "table" and saved.Migrate ~= nil)
 end
 
-function BridgeFollowers.beside(instance: Instance, name: string): string?
+-- The value that a write of `name` can change too, and what it holds now.
+function BridgeFollowers.beside(instance: Instance, name: string, read): (string?, any)
 	local classes = BESIDE[name]
-	return if classes ~= nil then classes[instance.ClassName] else nil
+	local beside = if classes ~= nil then classes[instance.ClassName] else nil
+	if beside == nil then
+		return nil, nil
+	end
+	return beside, select(2, read(instance, beside))
 end
 
 -- Whether the value `name` goes ahead of those that it can change.
@@ -78,9 +83,12 @@ function BridgeFollowers.leads(name: string): boolean
 	return BESIDE[name] ~= nil
 end
 
--- Called after a write that changed the value `name` of `instance` too, which
--- was `old`.
-function BridgeFollowers.noteBeside(followers: Followers, instance: Instance, name: string, old: any)
+-- Called after a write that could change the value `name` of `instance` too,
+-- which was `old`.
+function BridgeFollowers.noteBeside(followers: Followers, instance: Instance, name: string, old: any, read)
+	if select(2, read(instance, name)) == old then
+		return
+	end
 	local before = followers.before[instance]
 	if before == nil then
 		before = {}

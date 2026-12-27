@@ -732,6 +732,11 @@ fn diff_paired<'a>(
         log_fallback(service, format_args!("extra rows exceed limit"));
         return Ok(BulkDiffOutcome::Fallback);
     }
+    // The rows left over are written later, and their MeshId changes the MeshType.
+    edits.retain(|edit| {
+        let is_type = matches!(edit, BulkEdit::Property(_, name, _) if name == "MeshType");
+        !(is_type && left_observed[edit.row()])
+    });
     let name_of = |row: &'a SettingsBytecodeInstance| (row.parent_index, row.name.as_str());
     let mut names: AHashSet<(bool, Option<usize>, &str)> = AHashSet::new();
     for &d in &left_desired {
@@ -2134,11 +2139,14 @@ fn build_bulk_property_patch_with_rows<'a>(
         (BulkColumnKind::Property, "Anchored") => (1_u8, col.property_name.clone()),
         (BulkColumnKind::Property, "Size") => (2_u8, col.property_name.clone()),
         (BulkColumnKind::Property, "CFrame") => (3_u8, col.property_name.clone()),
-        (BulkColumnKind::Property, _) => (4_u8, col.property_name.clone()),
-        (BulkColumnKind::Attribute | BulkColumnKind::AttributesReplace, _) => {
-            (5_u8, col.property_name.clone())
+        (BulkColumnKind::Property, name) => {
+            let rank = if LEADING.contains(&name) { 4_u8 } else { 5 };
+            (rank, col.property_name.clone())
         }
-        (BulkColumnKind::Tag, _) => (6_u8, col.property_name.clone()),
+        (BulkColumnKind::Attribute | BulkColumnKind::AttributesReplace, _) => {
+            (6_u8, col.property_name.clone())
+        }
+        (BulkColumnKind::Tag, _) => (7_u8, col.property_name.clone()),
     });
 
     Some((
@@ -2178,45 +2186,33 @@ pub(super) fn block_property_names<'a>(
         .collect()
 }
 
-/// Whether Studio changes this value with another one of the same instance, or
-/// another one with it, or takes it only within another one (`BESIDE` in the
-/// plugin's BridgeFollowers).
-fn changes_with_another(class_name: &str, property_name: &str) -> bool {
-    matches!(
-        (class_name, property_name),
-        ("AlignOrientation", "PrimaryAxisOnly" | "AlignType")
-            | ("Camera", "VRTiltAndRollEnabled")
-            | (
-                "CharacterMesh",
-                "OverlayTextureContent" | "OverlayTextureId",
-            )
-            | (
-                "DoubleConstrainedValue" | "IntConstrainedValue",
-                "ConstrainedValue" | "MaxValue" | "MinValue" | "Value",
-            )
-            | ("HopperBin", "BinType" | "TextureContent")
-            | ("Humanoid", "Health" | "MaxHealth")
-            | (
-                "AudioEmitter" | "AudioListener",
-                "AcousticSimulationEnabled" | "SimulationFidelity",
-            )
-            | ("InputBinding", "PressedThreshold" | "ReleasedThreshold")
-            | (
-                "LinearVelocity",
-                "ForceLimitMode"
-                    | "LineDirection"
-                    | "PrimaryTangentAxis"
-                    | "SecondaryTangentAxis"
-                    | "VelocityConstraintMode",
-            )
-            | ("SpecialMesh", "MeshType" | "TextureContent" | "TextureId")
-            | ("TorsionSpringConstraint", "LimitEnabled" | "LimitsEnabled")
-            | (
-                "VehicleSeat",
-                "Steer" | "SteerFloat" | "Throttle" | "ThrottleFloat",
-            )
-    )
-}
+/// The values that go ahead of those they can change (`BESIDE` in the plugin's
+/// BridgeFollowers).
+const LEADING: [&str; 23] = [
+    "AcousticSimulationEnabled",
+    "BinType",
+    "LimitEnabled",
+    "LimitsEnabled",
+    "MaxHealth",
+    "MaxValue",
+    "MeshContent",
+    "MeshId",
+    "MinValue",
+    "OverlayTextureContent",
+    "OverlayTextureId",
+    "PressedThreshold",
+    "PrimaryAxisOnly",
+    "PrimaryTangentAxis",
+    "SimulationFidelity",
+    "Steer",
+    "SteerFloat",
+    "TextureContent",
+    "TextureId",
+    "Throttle",
+    "ThrottleFloat",
+    "VRTiltAndRollEnabled",
+    "VelocityConstraintMode",
+];
 
 fn is_bulk_plain_property_class_eligible(
     database: &ReflectionDatabase<'_>,
@@ -2264,8 +2260,7 @@ fn is_bulk_plain_property_class_eligible(
             | "FluidFidelity"
             | "Font"
             | "FontFace"
-    ) || changes_with_another(class_name, property_name)
-    {
+    ) {
         return false;
     }
     if matches!(property_name, "Position" | "Orientation" | "Rotation")
@@ -4415,6 +4410,62 @@ mod tests {
     }
 
     #[test]
+    fn a_value_goes_ahead_of_those_it_changes() {
+        let row = |class: &str, parent, values: &[(&str, Value)]| {
+            let mut row =
+                SettingsBytecodeInstance::new(class.into(), class.into(), class.into(), parent);
+            let values = values
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()));
+            row.properties.extend(values);
+            row
+        };
+        let kind = |name: &str| json!({"_type": "EnumItem", "enumType": "MeshType", "name": name});
+        let place = |health: f64, id: &str, shape: &str| SettingsBytecode {
+            version: SETTINGS_BINARY_VERSION,
+            instances: vec![
+                row("Workspace", None, &[]),
+                row(
+                    "Humanoid",
+                    Some(0),
+                    &[("Health", json!(health)), ("MaxHealth", json!(health))],
+                ),
+                row(
+                    "SpecialMesh",
+                    Some(0),
+                    &[("MeshId", json!(id)), ("MeshType", kind(shape))],
+                ),
+            ],
+        };
+        let store = |place: SettingsBytecode| encode_settings_bytecode(&place).unwrap();
+        let observed = store(place(100.0, "rbxassetid://1", "Head"));
+        // Each row: what the files hold, the columns, and whether the mesh is left.
+        for (id, shape, columns, is_left) in [
+            (
+                "rbxassetid://1",
+                "Brick",
+                &["MaxHealth", "Health", "MeshType"][..],
+                false,
+            ),
+            ("rbxassetid://2", "Brick", &["MaxHealth", "Health"], true),
+        ] {
+            let desired = store(place(500.0, id, shape));
+            let outcome = diff_v12_bulk_plain_properties(&desired, &observed, "Workspace").unwrap();
+            let (patch, left) = match outcome {
+                BulkDiffOutcome::Patch(patch) => (patch, Vec::new()),
+                BulkDiffOutcome::Hybrid(hybrid) => {
+                    assert!(hybrid.bulk_handled_on_extra.is_empty());
+                    (hybrid.patch.unwrap(), hybrid.extra_desired_rows)
+                }
+                _ => panic!("no patch"),
+            };
+            let named = patch.columns.iter().map(|column| &column.property_name);
+            assert_eq!(named.collect::<Vec<_>>(), columns);
+            assert_eq!(left == [2], is_left);
+        }
+    }
+
+    #[test]
     fn hybrid_diff_routes_session_lock_to_fallback_and_camera_source_unresolved_to_extra() {
         let mut d_doc = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
@@ -4607,7 +4658,7 @@ mod tests {
             "Sound",
             "SoundId"
         ));
-        // Those that change each other go through the writer that sees it.
+        // Both sides know the same ones that go ahead of others.
         let plugin = include_str!("../../../plugin_ws_bridge/BridgeFollowers.module.luau");
         let table = plugin.split_once("local BESIDE").unwrap().1;
         let table = table
@@ -4617,17 +4668,8 @@ mod tests {
             .split_once("\n}")
             .unwrap()
             .0;
-        for row in table.trim().lines() {
-            let (name, classes) = row.trim().split_once(" = { ").unwrap();
-            for pair in classes.trim_end_matches(" },").split(", ") {
-                let (class, other) = pair.split_once(" = ").unwrap();
-                for name in [name, other.trim_matches('"')] {
-                    let columns =
-                        is_bulk_plain_property_class_eligible(db, "Workspace", class, name);
-                    assert!(!columns, "{class}.{name}");
-                }
-            }
-        }
+        let names = (table.trim().lines()).map(|row| row.trim().split_once(" = ").unwrap().0);
+        assert_eq!(names.collect::<Vec<_>>(), LEADING);
     }
 
     #[test]
