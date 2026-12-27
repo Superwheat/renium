@@ -2878,6 +2878,32 @@ fn a_script_that_a_push_moved_out_of_a_lost_store_does_not_come_back_with_it() -
 }
 
 #[test]
+fn a_contested_edit_in_another_service_stays_when_its_place_opens_again() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("far", "Far", "Folder", "root"),
+            ("box", "Box", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "box"),
+            ("level", "Level", "Folder", "tool"),
+        ],
+    )?;
+    fs::remove_file(day.root.join("src/ReplicatedStorage/Box/Tool/init.luau"))?;
+    let edited = Some("return 1\n".to_string());
+    (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+    day.save()?;
+    day.move_row("far", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+    (day.studio.borrow_mut().nodes.get_mut("box").unwrap()).parent = Some("far".into());
+    day.run("pl")?;
+    day.reopen()?;
+    let asked = day.run("ps")?;
+    assert!(asked.contains("Tool"), "{asked}");
+    assert_eq!(day.studio.borrow().nodes["tool"].source, edited);
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;

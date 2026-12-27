@@ -988,7 +988,12 @@ pub(super) fn learn_taken(
     };
     let assumed = std::cell::LazyCell::new(|| unless_saved(context, bridge, Assumed::All));
     if !conflicts.is_empty() && assumed.is_some() {
-        let conflicts = conflicts.iter().cloned().collect();
+        // Studio may have one in another service: no file is there.
+        let in_studio = (changed.iter())
+            .filter(|(path, digest)| digest.is_some() && is_source_path(path))
+            .map(|(path, _)| path)
+            .filter(|path| !Path::new(&context.root).join(path).exists());
+        let conflicts = conflicts.iter().chain(in_studio).cloned().collect();
         let stores = supporting_settings_scopes(context, &conflicts)?;
         let folders = script_folders(Path::new(&context.root), &stores).into_iter();
         let folders = folders.map(|(_, folder)| folder).collect::<Vec<_>>();
