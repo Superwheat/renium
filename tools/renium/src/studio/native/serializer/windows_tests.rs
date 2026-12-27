@@ -180,10 +180,16 @@ fn service_capture_does_not_select_a_namesake_folder() -> Result<()> {
         assert_eq!(model.roots[0].instance, service.instance);
     }
     assert!(select_service_root(&memory, &mut PathFixture::model(&[shadow]), "Workspace").is_err());
+    let service = fixture.instance("World", "Workspace", &[]);
+    for known in [service.instance, shadow.instance] {
+        let mut model = PathFixture::model(&[shadow, service]);
+        model.classes = HashMap::from([(known, "Workspace".into())]).into();
+        assert!(service_roots(&memory, &model, "Workspace") == [service]);
+    }
     let shadow = fixture.instance("StudioPublishService", "Folder", &[]);
     let service = fixture.instance("Renamed", "StudioPublishService", &[]);
     let resolve = |roots: &[SharedEntry]| {
-        publish_as::find_studio_publish_service(&memory, &PathFixture::model(roots))
+        service_root(&memory, &PathFixture::model(roots), "StudioPublishService")
     };
     assert_eq!(resolve(&[shadow, service])?.instance, service.instance);
     assert!(resolve(&[shadow]).is_err());
@@ -326,6 +332,7 @@ impl PathFixture {
             outer: 0,
             owner: 0,
             roots: roots.to_vec(),
+            classes: Arc::default(),
             layout: InstanceLayout {
                 data_model_instance: 0,
                 self_pointer: 0,

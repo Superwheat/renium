@@ -17,34 +17,13 @@ struct PublishAsBinding {
     void_type: u64,
 }
 
-pub(super) fn find_studio_publish_service(
-    memory: &ProcessMemory,
-    model: &ActiveDataModel,
-) -> Result<SharedEntry> {
-    let matches = model
-        .roots
-        .iter()
-        .copied()
-        .filter(|root| {
-            read_instance_class(memory, root.instance, model.layout).as_deref()
-                == Some("StudioPublishService")
-        })
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        matches.len() == 1,
-        "Studio DataModel has {} StudioPublishService roots (expected 1)",
-        matches.len()
-    );
-    Ok(matches[0])
-}
-
 fn verify_publish_as_binding(
     memory: &ProcessMemory,
     studio: &ModuleEntry,
     layout: &PackageLayout,
     model: &ActiveDataModel,
 ) -> Result<PublishAsBinding> {
-    let service = find_studio_publish_service(memory, model)?;
+    let service = service_root(memory, model, "StudioPublishService")?;
     let descriptor =
         find_class_member_descriptor(memory, service.instance, model.layout, "PublishAs")
             .context("StudioPublishService.PublishAs reflection descriptor was not found")?;

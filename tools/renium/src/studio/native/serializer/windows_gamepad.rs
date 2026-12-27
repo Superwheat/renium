@@ -566,7 +566,7 @@ pub(super) fn probe(
     }
 
     let model = active_data_model(pid, memory, studio, &layout, title)?;
-    let vim = match find_virtual_input_manager(memory, &model) {
+    let vim = match service_root(memory, &model, "VirtualInputManager") {
         Ok(vim) => vim,
         Err(_) if crate::studio::headless::of(pid).is_some() => {
             return Err(Unjudged::RunningOnly("a running Play client").into());
@@ -702,7 +702,7 @@ fn discover_session(
     let search = memory.search();
     let nonce = (!init.nonce.is_empty()).then_some(init.nonce.as_str());
     let model = find_play_client_data_model(memory, studio, &layout, (&init.player_name, nonce))?;
-    let vim = find_virtual_input_manager(memory, &model)?;
+    let vim = service_root(memory, &model, "VirtualInputManager")?;
     let bindings = resolve_bindings(memory, studio, &layout, &model, vim.instance);
     let task_context = data_model_task_context(memory, studio, &layout, &model)?;
     let task_abi = task_abi::resolve(memory, studio, &layout, task_context)? as u32;
@@ -796,27 +796,6 @@ fn build_helper_parameters(
     parameters[properties::EXPECTED_IDENTITY..properties::EXPECTED_IDENTITY + 16]
         .copy_from_slice(&identity);
     Ok(parameters)
-}
-
-fn find_virtual_input_manager(
-    memory: &ProcessMemory,
-    model: &ActiveDataModel,
-) -> Result<SharedEntry> {
-    let matches = model
-        .roots
-        .iter()
-        .copied()
-        .filter(|root| {
-            read_instance_class(memory, root.instance, model.layout).as_deref()
-                == Some("VirtualInputManager")
-        })
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        matches.len() == 1,
-        "Play client DataModel has {} VirtualInputManager service roots (expected 1)",
-        matches.len()
-    );
-    Ok(matches[0])
 }
 
 fn resolve_bindings(
@@ -1001,8 +980,11 @@ fn inspect_data_model(
             || roots
                 .iter()
                 .any(|root| !valid_owner(memory, root.owner, module.base, module.size))
-            || !has_required_data_model_roots(memory, &roots, layout)
         {
+            continue;
+        }
+        let classes = root_classes(memory, &roots, layout);
+        if !has_required_data_model_roots(&classes) {
             continue;
         }
         let instance = outer.checked_add(layout.data_model_instance)?;
@@ -1014,6 +996,7 @@ fn inspect_data_model(
             outer,
             owner,
             roots,
+            classes: classes.into(),
             layout,
         };
         if properties::resolve_path(memory, &model, player_path, &[]).is_err() {

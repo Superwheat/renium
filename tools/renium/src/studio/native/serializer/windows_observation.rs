@@ -262,17 +262,6 @@ fn begin_observation(
         64,
     )?;
     let parent = properties::parent_offset(&memory, &model)?;
-    let roots = model
-        .roots
-        .iter()
-        .map(|entry| {
-            Ok((
-                *entry,
-                read_instance_class(&memory, entry.instance, model.layout)
-                    .context("Service class changed")?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let relay = relay_path
         .map(|path| -> Result<_> {
             anyhow::ensure!(
@@ -313,7 +302,7 @@ fn begin_observation(
             Ok((target, offset, studio.base + relay.fire))
         })
         .transpose()?;
-    model.roots = select_capture_roots(&roots, services)?;
+    model.roots = select_capture_roots(services, |class| service_roots(&memory, &model, class))?;
     let serializer = serializer_trace(&studio.path)?;
     drop(search);
     let helper = ensure_helper_loaded(&memory, &modules)?;

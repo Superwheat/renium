@@ -168,9 +168,7 @@ static HELPER_EXPORT_RVAS: OnceLock<Mutex<HashMap<u64, HelperExports>>> = OnceLo
 #[derive(Clone)]
 struct CachedDataModel {
     title: String,
-    outer: usize,
-    owner: usize,
-    layout: InstanceLayout,
+    model: ActiveDataModel,
 }
 
 #[derive(Clone)]
@@ -183,7 +181,7 @@ struct PackageLayout {
     function_ranges: std::sync::Arc<[(usize, usize)]>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct SharedEntry {
     instance: usize,
     owner: usize,
@@ -198,10 +196,13 @@ struct InstanceLayout {
     name: usize,
 }
 
+#[derive(Clone)]
 struct ActiveDataModel {
     outer: usize,
     owner: usize,
     roots: Vec<SharedEntry>,
+    /// The class each root had when the list of them last changed, by address.
+    classes: Arc<HashMap<usize, String>>,
     layout: InstanceLayout,
 }
 
@@ -1050,26 +1051,29 @@ fn expected_data_model_names(title: &str) -> Vec<String> {
 /// Whether these are the services of a place. Studio's own DataModel, in which
 /// its dialogs run, has most of them, but no ServerScriptService, and none of
 /// Lighting in a Studio without a window.
-fn has_required_data_model_roots(
+fn root_classes(
     memory: &ProcessMemory,
     roots: &[SharedEntry],
     layout: InstanceLayout,
-) -> bool {
-    let mut found = 0u8;
-    for root in roots {
-        found |= match read_instance_class(memory, root.instance, layout).as_deref() {
-            Some("Workspace") => 1,
-            Some("Players") => 2,
-            Some("MaterialService") => 4,
-            Some("Lighting") => 8,
-            Some("ServerScriptService") => 16,
-            _ => 0,
-        };
-        if found == 31 {
-            return true;
-        }
-    }
-    false
+) -> HashMap<usize, String> {
+    (roots.iter())
+        .filter_map(|root| {
+            let class = read_instance_class(memory, root.instance, layout)?;
+            Some((root.instance, class))
+        })
+        .collect()
+}
+
+fn has_required_data_model_roots(classes: &HashMap<usize, String>) -> bool {
+    [
+        "Workspace",
+        "Players",
+        "MaterialService",
+        "Lighting",
+        "ServerScriptService",
+    ]
+    .iter()
+    .all(|required| classes.values().any(|class| class == required))
 }
 
 fn discover_instance_layout(
@@ -1214,13 +1218,15 @@ fn find_active_data_model(
             continue;
         };
         for (layout, name, roots) in discover_instance_layout(memory, module, outer) {
-            if !has_required_data_model_roots(memory, &roots, layout) {
+            let classes = root_classes(memory, &roots, layout);
+            if !has_required_data_model_roots(&classes) {
                 continue;
             }
             let model = ActiveDataModel {
                 outer,
                 owner,
                 roots,
+                classes: classes.into(),
                 layout,
             };
             if required_path
@@ -1275,26 +1281,28 @@ fn refresh_active_data_model(
     title: &str,
     cached: &CachedDataModel,
 ) -> Option<ActiveDataModel> {
+    let model = &cached.model;
     if studio_title_base(&cached.title) != studio_title_base(title)
-        || read_rtti_type(memory, cached.outer, module.base, module.size).as_deref()
+        || read_rtti_type(memory, model.outer, module.base, module.size).as_deref()
             != Some(".?AVDataModel@RBX@@")
     {
         return None;
     }
-    let instance = cached
-        .outer
-        .checked_add(cached.layout.data_model_instance)?;
+    let instance = model.outer.checked_add(model.layout.data_model_instance)?;
     if memory
-        .read_u64(instance + cached.layout.self_pointer)
+        .read_u64(instance + model.layout.self_pointer)
         .ok()
         .map(|value| value as usize)
         != Some(instance)
-        || read_instance_class(memory, instance, cached.layout).as_deref() != Some("DataModel")
-        || !valid_owner(memory, cached.owner, module.base, module.size)
+        || read_instance_class(memory, instance, model.layout).as_deref() != Some("DataModel")
+        || !valid_owner(memory, model.owner, module.base, module.size)
     {
         return None;
     }
-    let roots = read_children(memory, instance, cached.layout)?;
+    let roots = read_children(memory, instance, model.layout)?;
+    if roots == model.roots {
+        return Some(model.clone());
+    }
     if roots.is_empty()
         || roots.len() > MAX_ROOTS
         || roots
@@ -1303,14 +1311,11 @@ fn refresh_active_data_model(
     {
         return None;
     }
-    if !has_required_data_model_roots(memory, &roots, cached.layout) {
-        return None;
-    }
-    Some(ActiveDataModel {
-        outer: cached.outer,
-        owner: cached.owner,
+    let classes = root_classes(memory, &roots, model.layout);
+    has_required_data_model_roots(&classes).then(|| ActiveDataModel {
         roots,
-        layout: cached.layout,
+        classes: classes.into(),
+        ..model.clone()
     })
 }
 
@@ -1380,8 +1385,13 @@ fn active_data_model_for_path(
     let (_, title) = memory.window(title)?;
     let cache = DATA_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
     let known = || {
-        let cached = cache.lock_recover().get(&pid).cloned();
-        refresh_active_data_model(memory, module, &title, cached.as_ref()?).filter(|model| {
+        let mut cached = cache.lock_recover().get(&pid).cloned()?;
+        let model = refresh_active_data_model(memory, module, &title, &cached)?;
+        if !Arc::ptr_eq(&model.classes, &cached.model.classes) {
+            cached.model = model.clone();
+            cache.lock_recover().insert(pid, cached);
+        }
+        Some(model).filter(|model| {
             required_path
                 .is_none_or(|path| properties::resolve_path(memory, model, path, &[]).is_ok())
         })
@@ -1404,9 +1414,7 @@ fn active_data_model_for_path(
         pid,
         CachedDataModel {
             title,
-            outer: data_model.outer,
-            owner: data_model.owner,
-            layout: data_model.layout,
+            model: data_model.clone(),
         },
     );
     Ok(data_model)
@@ -1423,19 +1431,48 @@ fn matching_roots(
         .classes
         .get(name)
         .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service));
-    Ok(data_model
-        .roots
-        .iter()
-        .copied()
-        .filter(|root| {
-            let identity = if service {
-                read_instance_class(memory, root.instance, data_model.layout)
-            } else {
-                read_instance_name(memory, root.instance, data_model.layout)
-            };
-            identity.as_deref() == Some(name)
-        })
-        .collect())
+    if service {
+        return Ok(service_roots(memory, data_model, name));
+    }
+    let named = |root: &&SharedEntry| {
+        read_instance_name(memory, root.instance, data_model.layout).as_deref() == Some(name)
+    };
+    Ok((data_model.roots.iter()).filter(named).copied().collect())
+}
+
+/// The roots of this class. Those known to be of it are read again; every root
+/// is, where none of them is.
+fn service_roots(
+    memory: &ProcessMemory,
+    data_model: &ActiveDataModel,
+    class: &str,
+) -> Vec<SharedEntry> {
+    let holds = |root: &&SharedEntry| {
+        read_instance_class(memory, root.instance, data_model.layout).as_deref() == Some(class)
+    };
+    let known = |root: &&SharedEntry| {
+        (data_model.classes.get(&root.instance)).is_some_and(|known| known == class)
+    };
+    let roots = data_model.roots.iter();
+    let found: Vec<_> = roots.clone().filter(known).filter(holds).copied().collect();
+    if found.is_empty() {
+        return roots.filter(holds).copied().collect();
+    }
+    found
+}
+
+fn service_root(
+    memory: &ProcessMemory,
+    data_model: &ActiveDataModel,
+    class: &str,
+) -> Result<SharedEntry> {
+    let roots = service_roots(memory, data_model, class);
+    anyhow::ensure!(
+        roots.len() == 1,
+        "Studio DataModel has {} {class} roots (expected 1)",
+        roots.len()
+    );
+    Ok(roots[0])
 }
 
 fn select_service_root(
@@ -2068,22 +2105,7 @@ fn package_ui_binding(
     data_model: &ActiveDataModel,
     member_name: &str,
 ) -> Result<PackageUiBinding> {
-    let services = data_model
-        .roots
-        .iter()
-        .copied()
-        .filter(|entry| {
-            read_instance_class(memory, entry.instance, data_model.layout).as_deref()
-                == Some("PackageUIService")
-        })
-        .collect::<Vec<_>>();
-    if services.len() != 1 {
-        bail!(
-            "Active Studio DataModel has {} PackageUIService instances",
-            services.len()
-        );
-    }
-    let service = services[0].instance;
+    let service = service_root(memory, data_model, "PackageUIService")?.instance;
     let descriptor = find_class_member_descriptor(memory, service, data_model.layout, member_name)?;
     let descriptor_type = read_rtti_type(memory, descriptor, studio.base, studio.size)
         .with_context(|| format!("PackageUIService.{member_name} descriptor has no Studio RTTI"))?;
@@ -2698,8 +2720,8 @@ fn transport_file(kind: &str, pid: u32) -> Result<(PathBuf, fs::File)> {
 }
 
 fn select_capture_roots(
-    roots: &[(SharedEntry, String)],
     services: &[String],
+    of_class: impl Fn(&str) -> Vec<SharedEntry>,
 ) -> Result<Vec<SharedEntry>> {
     anyhow::ensure!(
         !services.is_empty() && services.len() <= MAX_ROOTS,
@@ -2715,16 +2737,13 @@ fn select_capture_roots(
                 "Duplicate or empty capture service"
             );
             // Class identity only. A same-named Folder is never a service fallback.
-            let matches = roots
-                .iter()
-                .filter(|(_, class)| class == service)
-                .collect::<Vec<_>>();
+            let matches = of_class(service);
             anyhow::ensure!(
                 matches.len() == 1,
                 "Studio has {} exact service roots for {service}",
                 matches.len()
             );
-            let entry = matches[0].0;
+            let entry = matches[0];
             anyhow::ensure!(
                 entry.instance != 0 && entry.owner != 0 && instances.insert(entry.instance),
                 "Native capture service ownership is invalid or duplicated"
@@ -2880,18 +2899,7 @@ fn capture_live_services_once(
         })
         .transpose()?;
     if selected.is_none() {
-        let roots = model
-            .roots
-            .iter()
-            .map(|entry| {
-                Ok((
-                    *entry,
-                    read_instance_class(memory, entry.instance, model.layout)
-                        .context("Studio service class changed during capture discovery")?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        model.roots = select_capture_roots(&roots, services)?;
+        model.roots = select_capture_roots(services, |class| service_roots(memory, &model, class))?;
     }
     let helper = ensure_helper_loaded_with_timeout(
         memory,
@@ -3156,6 +3164,17 @@ pub fn write_live_service(
 #[cfg(test)]
 mod capture_contract_tests {
     use super::*;
+
+    fn select_capture_roots(
+        roots: &[(SharedEntry, String)],
+        services: &[String],
+    ) -> Result<Vec<SharedEntry>> {
+        super::select_capture_roots(services, |service| {
+            (roots.iter().filter(|(_, class)| class == service))
+                .map(|(root, _)| *root)
+                .collect()
+        })
+    }
 
     #[test]
     fn capture_selection_preserves_requested_class_order_and_rejects_ambiguity() {
