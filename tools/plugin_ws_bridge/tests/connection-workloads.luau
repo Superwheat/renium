@@ -256,8 +256,8 @@ do
 		fail = function() error("refused", 0) end,
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
-	luau.load(`local Config, editorSync = ... {source}`)(methods, {
-		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
+	luau.load(`local Config, leases = ... {source}`)(methods, {
+		with = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
 	local answer = methods.handleMethod("give", following("give"), nil, "lease")
@@ -265,6 +265,20 @@ do
 	assert(compared == 2, "each method must see the collision groups as they are")
 	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
 		"nothing follows a method that failed")
+end
+do
+	local loaded = 0
+	local source = assert(runtimeSource:match("local function whenNeeded%b().-\n\tend\n"))
+	local view = luau.load(`local requireChildModule = ... {source} return whenNeeded("BridgeView", "seen ")`)(function(name)
+		assert(name == "BridgeView")
+		loaded += 1
+		return { create = function(seen)
+			return { release = function() return 2 end, look = function(at) return seen .. at end }
+		end }
+	end)
+	local look = view.look
+	assert(view.release() == 0 and loaded == 0, "letting go of nothing must load nothing")
+	assert(look("A") == "seen A" and view.look("B") == "seen B" and view.release() == 2 and loaded == 1)
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end
