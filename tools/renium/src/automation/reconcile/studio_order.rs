@@ -13,7 +13,7 @@ use super::*;
 use crate::bytecode::edit::collect_settings_subtree_preorder;
 use crate::editor::paths::build_editor_instance_paths_for_indices;
 use crate::settings::bytecode::blocks::{
-    EditedStore, decode_rows_with_structure, is_block_store, is_marker, same_structure_frame,
+    EditedStore, decode_rows_with_structure, is_marker, reads_in_blocks, same_structure_frame,
 };
 use crate::settings::bytecode::{
     encode_service_settings_binary, for_each_reference, for_each_reference_mut,
@@ -232,7 +232,7 @@ impl Places {
     /// Has the references of `store` that lead to these places name the other
     /// ones, and answers whether it holds one.
     pub(crate) fn refer(&self, store: &mut Vec<u8>) -> Result<bool> {
-        if self.0.is_empty() || !is_block_store(store) {
+        if self.0.is_empty() || !reads_in_blocks(store) {
             return Ok(false);
         }
         let names = (self.0.keys())

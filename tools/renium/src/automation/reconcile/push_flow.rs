@@ -391,7 +391,7 @@ pub(super) fn split_prepared_settings_for_push(
         let large_block_store = matches!(
             project.entries.get(&path),
             Some(SnapshotEntry::File(bytes))
-                if crate::settings::bytecode::blocks::is_block_store(bytes)
+                if crate::settings::bytecode::blocks::reads_in_blocks(bytes)
                     && desired.instances.len() >= super::verify::rows::MIN_ROWS
         );
         let both_sparse = crate::settings::equivalence::holds_unread_instances(&desired)
