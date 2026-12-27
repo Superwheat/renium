@@ -19,7 +19,8 @@ pub(crate) mod named;
 pub(crate) mod pictures;
 mod staged;
 pub(crate) use batch::{BatchOptions, prepare_batch};
-pub(crate) use staged::restage;
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use staged::{restage, staged_files};
 
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 

@@ -35,6 +35,19 @@ fn folder(root: &Path, content: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// What the project of this folder has staged, by the uri: the source of each
+/// and a file with these very bytes.
+pub(crate) fn staged_files() -> std::collections::HashMap<String, (String, PathBuf)> {
+    let project = crate::project::config::try_load_project(None, None);
+    let project = project.ok().flatten();
+    let tracked = project.and_then(|project| tracked(&project.root).ok());
+    let entries = tracked.into_iter().flatten().filter_map(|(_, entry)| {
+        let text = |key: &str| entry[key].as_str().map(str::to_string);
+        Some((text("uri")?, (text("source")?, text("file")?.into())))
+    });
+    entries.collect()
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }

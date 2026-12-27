@@ -28,8 +28,9 @@ local FAULTS_TOLD = 8
 local TIMES_TOLD = 12
 local VOLUMES_TOLD = 16
 
+-- Not the files of a project that `rbx iu --stage` puts beside Roblox's own.
 local function ofRoblox(id: string): boolean
-	return string.find(id, "^rbxasset:") ~= nil
+	return string.find(id, "^rbxasset:") ~= nil and string.find(id, "^rbxasset://Renium%-") == nil
 end
 
 local function short(value: number): string

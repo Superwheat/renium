@@ -256,6 +256,7 @@ do -- what a player hears wrong
 			sound("6", { SoundId = "" }),
 			sound("7", { SoundId = "rbxasset://sounds/step.mp3", Looped = true }),
 			sound("8", { SoundId = "rbxasset://sounds/run.mp3", IsLoaded = false }),
+			sound("9", { SoundId = "rbxasset://Renium-0a/1b.ogg", Looped = true }),
 		}
 	end, function(world)
 		for _, each in world do
@@ -267,6 +268,7 @@ do -- what a player hears wrong
 		pass(0.25)
 		halt(world[5])
 		halt(world[8])
+		halt(world[10])
 		world[6].Parent = nil
 		pass(0.5)
 	end)
@@ -275,7 +277,8 @@ do -- what a player hears wrong
 		.. "3b: plays twice at once, also as 3 (at 0 s)\n"
 		.. "2: set in 0.35 s late, still loading; preload it with ContentProvider:PreloadAsync (at 0 s)\n"
 		.. "4: cut off at volume 1 in its loop; fade it out first (at 0.5 s)\n"
-		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)")
+		.. "5: cut off at volume 1 after 0.52 of 2 s; fade it out first (at 0.52 s)\n"
+		.. "9: cut off at volume 1 in its loop; fade it out first (at 0.5 s)")
 end
 
 do -- what an input played, beside music and steps, one sound still loading
