@@ -8,7 +8,7 @@ use super::*;
 use crate::system::LockRecover;
 
 const MOST_LINES: usize = 6;
-const REMEMBERED: Duration = Duration::from_secs(600);
+pub(super) const REMEMBERED: Duration = Duration::from_secs(600);
 
 pub(super) type Pixels<'a> = (u32, u32, &'a [u8]);
 type Line = (f64, String);

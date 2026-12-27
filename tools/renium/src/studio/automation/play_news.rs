@@ -3,10 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use super::console::{self, REPORTED_NAMES};
+use super::looks::REMEMBERED;
 use super::own_lines;
 use crate::automation::Failure;
 use crate::daemon::{emit_last_notice, request_caller};
@@ -28,6 +30,8 @@ enum Kind {
     Player,
     /// A chunk that had left something running was removed.
     Ended,
+    /// What a player hears as wrong.
+    Sound,
 }
 
 struct Item {
@@ -147,6 +151,7 @@ pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
             kind: match told["kind"].as_str() {
                 Some("player") => Kind::Player,
                 Some("ended") => Kind::Ended,
+                Some("sound") => Kind::Sound,
                 _ => Kind::Error,
             },
             message,
@@ -166,6 +171,35 @@ fn says(answer: &Value, text: &str) -> bool {
         Value::Object(fields) => fields.values().any(|item| says(item, text)),
         _ => false,
     }
+}
+
+fn without_numbers(line: &str) -> String {
+    line.replace(|letter: char| letter.is_ascii_digit() || letter == '.', "")
+}
+
+/// Whether a text of `answer` holds `line`, which is without its numbers.
+fn says_alike(answer: &Value, line: &str) -> bool {
+    match answer {
+        Value::String(told) => without_numbers(told).contains(line),
+        Value::Array(items) => items.iter().any(|item| says_alike(item, line)),
+        Value::Object(fields) => fields.values().any(|item| says_alike(item, line)),
+        _ => false,
+    }
+}
+
+/// Whether an agent was told `line`, which is without its numbers, in the last
+/// minutes, of whichever Play and player.
+fn told_lately(agent: &str, line: String) -> bool {
+    static TOLD: Mutex<Vec<(Instant, String, String)>> = Mutex::new(Vec::new());
+    let mut told = TOLD.lock_recover();
+    told.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
+    let known = told
+        .iter()
+        .any(|(_, by, known)| by == agent && *known == line);
+    if !known {
+        told.push((Instant::now(), agent.to_string(), line));
+    }
+    known
 }
 
 /// Tells the agent of this request, after its answer, what it has not heard of
@@ -251,7 +285,13 @@ fn untold(
                     "[ended] What {} connected or scheduled ended: a chunk is kept for 120 s, with `--detach NAME` for longer",
                     item.message
                 )),
-                Kind::Player | Kind::Ended => {}
+                Kind::Sound if live && told == 0 => {
+                    let line = without_numbers(item.first_line());
+                    if !says_alike(answer, &line) && !told_lately(agent, line) {
+                        lines.push(format!("[sound] {}", item.first_line()));
+                    }
+                }
+                Kind::Player | Kind::Ended | Kind::Sound => {}
                 Kind::Error => {
                     let raw = item.first_line();
                     let shown = own_lines::console_line(raw);
@@ -547,6 +587,29 @@ mod tests {
         assert_eq!(closing.len(), 2);
         drop_told(window, "", &mut closing);
         assert_eq!(closing, [entry("Main:9: new")]);
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_sound_is_told_once_for_all_plays() {
+        let play = |window: &str, volume: &str| {
+            let text = format!("Workspace.Horn: cut off at volume {volume}; fade it out first");
+            told_by(
+                window,
+                window,
+                "play-client",
+                json!([{ "id": 1, "kind": "sound", "message": text }]),
+            );
+            text
+        };
+        let first = play("news-horn", "0.4");
+        assert_eq!(hears("news-horn", "horn"), [format!("[sound] {first}")]);
+        play("news-horn2", "0.31");
+        assert!(hears("news-horn2", "horn").is_empty(), "the next Play");
+        let answer = Ok(json!({ "soundsWrong": [first] }));
+        let told = untold("news-horn2", true, None, &answer, "horn2", |_| true);
+        assert!(told.is_empty(), "the recording says it");
+        play("news-horn3", "0.2");
+        assert_eq!(hears("news-horn3", "horn2").len(), 1);
     }
 
     #[test]

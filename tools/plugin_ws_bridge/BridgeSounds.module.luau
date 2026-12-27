@@ -9,9 +9,19 @@ local SoundService = game:GetService("SoundService")
 
 local AT_ONCE = 0.06
 local CUT = 0.5
-local LATE = 0.1
+local LATE = 0.15
 local EVERY = 0.1
 local AUDIBLE = 0.01
+-- An effect no longer than this cannot be heard beside what is so many times
+-- louder all the while.
+local EFFECT = 10
+local DROWNS = 10
+-- From here on it is odd to hear something through a wall.
+local FAR = 40
+local FAR_AUDIBLE = 0.05
+local ENDLESS = 10000
+-- So long the plays of a game wait to be judged when nobody asks anything.
+local UNASKED = 30
 local LOADING = 0.3
 local SOUNDS_TOLD = 12
 local FAULTS_TOLD = 8
@@ -84,6 +94,16 @@ local function routed(node, volume: number, emitters, passed): number?
 	return loudest
 end
 
+-- A wall between the ear and a place.
+local function wallBefore(place: Vector3, holder): Instance?
+	local from = ear()
+	local rays = RaycastParams.new()
+	rays:AddToFilter(holder)
+	local hit = workspace:Raycast(from, place - from, rays)
+	local wall = hit and hit.Instance
+	return if wall and wall.Anchored and wall.Transparency < 0.2 then wall else nil
+end
+
 -- The volume at the player's ear, the place it comes from when it has one, and
 -- why no player can hear it.
 local function heardAt(sound): (number, Vector3?, string?)
@@ -113,15 +133,71 @@ local function heardAt(sound): (number, Vector3?, string?)
 	return loudest or 0, place, if loudest then nil else "no AudioListener that is wired to an AudioDeviceOutput hears its AudioEmitter; set SoundService.DefaultListenerLocation or add one"
 end
 
+-- What is wrong with a play of a sound after `last`, the one of the same asset
+-- before it: tells `wrong` its rank, the text and when that was.
+local function judge(play, last, wrong)
+	if play.id == "" then
+		wrong(1, "has no asset to play")
+	elseif not play.ready then
+		local refused = ContentProvider:GetAssetFetchStatus(play.id) == Enum.AssetFetchStatus.Failure
+		if refused or not ofRoblox(play.id) or (play.till or os.clock()) - play.at > LOADING then
+			wrong(1, `never loaded {play.id}{if refused then ", Roblox refuses it to this game" else ""}`)
+		end
+	elseif play.why then
+		wrong(2, play.why)
+	elseif play.ready > LATE and not play.before then
+		wrong(4, `set in {short(play.ready)} s late, still loading; preload it with ContentProvider:PreloadAsync`, play.at)
+	end
+	if last and not play.before and play.at - last.at < AT_ONCE and play.loudest > AUDIBLE
+		and (if play.place and last.place then (play.place - last.place).Magnitude < 4 else play.place == last.place)
+	then
+		wrong(3, `plays twice at once{if last.path == play.path then "" else `, also as {last.path}`}`, play.at)
+	end
+	if play.cut then
+		wrong(5, `cut off at volume {short(play.volume)} {if play.looped
+			then "in its loop" else `after {short(play.till - play.at)} of {short(play.length)} s`}; fade it out first`, play.till)
+	end
+	if play.till and play.drowned and play.drowned > 1 and not play.clear then
+		wrong(6, `hardly heard: {play.louder.path} is {math.floor(play.times)} times louder all the while`, play.at)
+	end
+	if play.wall then
+		wrong(7, `heard {math.round(play.heardFrom)} studs away through {play.wall}: its RollOffMaxDistance is still the default {ENDLESS}`)
+	end
+end
+
+local function keyOf(play): string
+	return if play.id == "" then play.path else play.id
+end
+
 -- Follows every sound of this client until stopped. Gives what tells of the
--- seconds after `start`, and what stops it. With `fresh` it tells only of the
--- game's own sounds that began after `start`, not of what played before and
--- the engine's steps. `pathOf` names an instance.
-function BridgeSounds.follow(pathOf)
-	local from, plays, playing, connections = os.clock(), {}, {}, {}
+-- seconds after `start`, what stops it, and all plays so far. With `fresh` it
+-- tells only of the game's own sounds that began after `start`, not of what
+-- played before and the engine's steps. `pathOf` names an instance. It looks
+-- each frame, or where that is enough not before `pause` is over.
+function BridgeSounds.follow(pathOf, pause: number?)
+	local from, plays, playing, connections, looked = os.clock(), {}, {}, {}, 0
 
 	local function on(signal, callback)
 		table.insert(connections, signal:Connect(callback))
+	end
+
+	-- Whether an effect close by can be heard beside what else plays.
+	local function besideOthers(play)
+		if play.level <= 0 or play.place and play.volume < 0.5 * play.sound.Volume then
+			return
+		end
+		local all, louder = 0, nil
+		for _, other in playing do
+			local level = if other ~= play then other.level or 0 else 0
+			all += level
+			louder = if level > 0 and (louder == nil or level > louder.level) then other else louder
+		end
+		if all < DROWNS * play.level then
+			play.clear = true
+		else
+			play.drowned = (play.drowned or 0) + 1
+			play.louder, play.times = louder, math.min(play.times or math.huge, all / play.level)
+		end
 	end
 
 	local function sample(play)
@@ -136,6 +212,16 @@ function BridgeSounds.follow(pathOf)
 		play.length, play.position = sound.TimeLength, sound.TimePosition
 		play.looped = if sound:IsA("Sound") then sound.Looped else sound.Looping
 		play.ready = play.ready or if sound[play.loaded] then os.clock() - play.at else nil
+		if sound:IsA("Sound") then
+			play.level = volume * sound.PlaybackLoudness
+			if not play.looped and play.length <= EFFECT then
+				besideOthers(play)
+			elseif place and play.wall == nil and #play.volumes % 10 == 1 and volume > FAR_AUDIBLE and sound.RollOffMaxDistance >= ENDLESS then
+				local distance = (place - ear()).Magnitude
+				local wall = if distance > FAR then wallBefore(place, sound.Parent) else nil
+				play.wall, play.heardFrom = wall and pathOf(wall), distance
+			end
+		end
 		for index = #play.volumes + 1, math.floor((os.clock() - play.at) / EVERY) + 1 do
 			play.volumes[index] = volume
 		end
@@ -177,8 +263,9 @@ function BridgeSounds.follow(pathOf)
 	end
 
 	local function add(sound, before: boolean?)
-		local plain = sound:IsA("Sound")
-		if not plain and not sound:IsA("AudioPlayer") or sound:IsDescendantOf(CoreGui) then
+		local class = sound.ClassName
+		local plain = class == "Sound"
+		if not plain and class ~= "AudioPlayer" or sound:IsDescendantOf(CoreGui) then
 			return
 		end
 		local runs, loaded = if plain then "Playing" else "IsPlaying", if plain then "IsLoaded" else "IsReady"
@@ -202,6 +289,10 @@ function BridgeSounds.follow(pathOf)
 	-- Roblox tells neither that a sound came to its end nor that one was played
 	-- again before that.
 	on(RunService.Heartbeat, function()
+		if pause and os.clock() - looked < pause then
+			return
+		end
+		looked = os.clock()
 		for sound, play in playing do
 			local position = sound.TimePosition
 			if sound.Parent == nil or not sound[play.runs] then
@@ -288,35 +379,18 @@ function BridgeSounds.follow(pathOf)
 			if play.at > last or play.till and play.till < zero or fresh and not isFresh(play, start) then
 				continue
 			end
-			local key = if play.id == "" then play.path else play.id
+			local key = keyOf(play)
 			if byAsset[key] == nil then
 				byAsset[key] = {}
 				table.insert(groups, byAsset[key])
 			end
 			table.insert(byAsset[key], play)
-			if play.id == "" then
-				wrong(1, play, "has no asset to play")
-			elseif not play.ready then
-				local refused = ContentProvider:GetAssetFetchStatus(play.id) == Enum.AssetFetchStatus.Failure
-				if refused or not ofRoblox(play.id) or (play.till or os.clock()) - play.at > LOADING then
-					wrong(1, play, `never loaded {play.id}{if refused then ", Roblox refuses it to this game" else ""}`)
+			judge(play, latest[key], function(rank, text, clock)
+				if clock == nil or clock <= last then
+					wrong(rank, play, text, clock)
 				end
-			elseif play.why then
-				wrong(2, play, play.why)
-			elseif play.ready > LATE and not play.before then
-				wrong(4, play, `set in {short(play.ready)} s late, still loading; preload it with ContentProvider:PreloadAsync`, play.at)
-			end
-			local same = latest[key]
-			if same and not play.before and play.at - same.at < AT_ONCE and play.loudest > AUDIBLE
-				and (if play.place and same.place then (play.place - same.place).Magnitude < 4 else play.place == same.place)
-			then
-				wrong(3, play, `plays twice at once{if same.path == play.path then "" else `, also as {same.path}`}`, play.at)
-			end
+			end)
 			latest[key] = play
-			if play.cut and play.till <= last then
-				wrong(5, play, `cut off at volume {short(play.volume)} {if play.looped
-					then "in its loop" else `after {short(play.till - play.at)} of {short(play.length)} s`}; fade it out first`, play.till)
-			end
 		end
 		table.sort(faults, function(left, right)
 			return left.rank < right.rank
@@ -344,7 +418,48 @@ function BridgeSounds.follow(pathOf)
 		for _, connection in connections do
 			connection:Disconnect()
 		end
+	end, plays
+end
+
+-- Tells `news`, for as long as the game runs, what players hear as wrong: each
+-- fault of a sound once. That one is still loading is no news right after a
+-- start, and that it cannot be loaded stands in the console.
+function BridgeSounds.watch(pathOf, news)
+	local _, _, plays = BridgeSounds.follow(pathOf, EVERY)
+	local latest, known = {}, {}
+	local function listen()
+		local open = {}
+		for _, play in plays do
+			local key = keyOf(play)
+			judge(play, if play.known then nil else latest[key], function(rank, text)
+				local fault = `{play.path} {rank}`
+				if
+					rank ~= 1 and rank ~= 4
+					and (rank ~= 5 or play.volume > FAR_AUDIBLE)
+					and not known[fault]
+					and not play.before
+					and not ofRoblox(play.id)
+				then
+					known[fault] = true
+					news.add("sound", { key = fault, message = `{play.path}: {text}` })
+				end
+			end)
+			if not play.known then
+				play.known, latest[key] = true, play
+			end
+			if play.till == nil then
+				table.insert(open, play)
+			end
+		end
+		table.clear(plays)
+		table.move(open, 1, #open, 1, plays)
 	end
+	news.beforeAnswers(listen)
+	task.spawn(function()
+		while task.wait(UNASKED) do
+			listen()
+		end
+	end)
 end
 
 return BridgeSounds

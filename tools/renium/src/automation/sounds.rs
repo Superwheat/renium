@@ -80,7 +80,9 @@ impl LibrarySound {
     /// What it is like at `gain` dB, or what is known of one that Roblox gives
     /// no file of here.
     pub(crate) fn told(&self, gain: f64) -> Option<String> {
-        self.heard.as_ref().ok().map(|heard| heard.told(gain))
+        let heard = self.heard.as_ref().ok()?;
+        let clicks = heard.clicks().map(|clicks| format!(", {clicks}"));
+        Some(heard.told(gain) + &clicks.unwrap_or_default())
     }
 }
 
@@ -300,6 +302,7 @@ pub(crate) fn command(words: &[String]) -> Result<()> {
         let error = match (known, found.map(|found| &found.heard)) {
             (Some(known), _) | (None, Some(Ok(known))) => {
                 lines.push(format!("{title}: {}", known.told(sound.gain)));
+                faults.extend(known.clicks().map(|clicks| format!("{title}: {clicks}")));
                 heard.push((sound, known));
                 continue;
             }

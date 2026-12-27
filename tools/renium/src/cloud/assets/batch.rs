@@ -1,5 +1,6 @@
 use super::*;
 use crate::project::{config, storage};
+use crate::studio::sound::listen;
 use crate::system::files::{atomic_write_file, read_json_file, sha256_hex, write_json_file};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -291,13 +292,15 @@ impl UploadRoute<'_> {
 }
 
 impl Batch {
+    /// Sends a file that was not sent before, and gives what a player will hear
+    /// as wrong in a sound.
     fn submit(
         &self,
         root: &Path,
         route: &UploadRoute<'_>,
         file: &Item,
         records: &mut Map<String, Value>,
-    ) -> Result<()> {
+    ) -> Result<Option<&'static str>> {
         if let Some(row) = records.get(&file.source)
             && same_upload(row, file)
             && !(self.resubmit && row["state"] == "submitting")
@@ -307,7 +310,7 @@ impl Batch {
                 "The earlier upload of {} got no answer, so it may exist. Check the creator's inventory: pass its id as assetId in the manifest, or upload it again with `rbx iu --resubmit` and the same flags",
                 file.source
             );
-            return Ok(());
+            return Ok(None);
         }
         let bytes = fs::read(root.join(&file.source))?;
         ensure!(
@@ -323,7 +326,13 @@ impl Batch {
             json!({"item":file,"state":"submitting"}),
         );
         write_json_file(&self.journal, records, true)?;
-        let created = match route.create(&boundary, &body) {
+        let (created, wrong) = thread::scope(|scope| {
+            let sound = (file.asset_type == "Audio").then(|| scope.spawn(move || listen(bytes)));
+            let created = route.create(&boundary, &body);
+            let heard = sound.and_then(|sound| sound.join().ok()?.ok());
+            (created, heard.and_then(|heard| heard.clicks()))
+        });
+        let created = match created {
             Ok(created) => created,
             Err(refusal) => {
                 if refusal.0.m.contains("HTTP 4") {
@@ -337,7 +346,8 @@ impl Batch {
             .map(|p| p.trim_start_matches("operations/"))
             .or_else(|| created["operationId"].as_str());
         records.insert(file.source.clone(),json!({"item":file,"state":"submitted","operationId":id,"assetId":asset_id(&created),"operation":created}));
-        write_json_file(&self.journal, records, true)
+        write_json_file(&self.journal, records, true)?;
+        Ok(wrong)
     }
 
     pub(super) fn run(&self, root: &Path, route: &UploadRoute<'_>, wait: f64) -> Result<Value> {
@@ -359,11 +369,13 @@ impl Batch {
         let mut records = read_map(&self.journal)?;
         let mut result = Map::new();
         let mut errors = Map::new();
-        for file in &self.files {
-            if !self.verify
-                && let Err(error) = self.submit(root, route, file, &mut records)
-            {
-                errors.insert(file.source.clone(), json!(format!("{error:#}")));
+        let mut wrong = Vec::new();
+        for file in self.files.iter().filter(|_| !self.verify) {
+            match self.submit(root, route, file, &mut records) {
+                Ok(heard) => wrong.extend(heard.map(|heard| format!("{}: {heard}", file.source))),
+                Err(error) => {
+                    errors.insert(file.source.clone(), json!(format!("{error:#}")));
+                }
             }
         }
         let mut pending = Vec::new();
@@ -458,9 +470,11 @@ impl Batch {
                 self.files.len()
             );
         }
-        Ok(
-            json!({"assets":result,"errors":errors,"pending":pending,"journal":self.journal,"next":(!pending.is_empty()).then_some("Resume by running the same command again (same --manifest, --journal, --name and creator flags); finished files are not uploaded twice")}),
-        )
+        let mut told = json!({"assets":result,"errors":errors,"pending":pending,"journal":self.journal,"next":(!pending.is_empty()).then_some("Resume by running the same command again (same --manifest, --journal, --name and creator flags); finished files are not uploaded twice")});
+        if !wrong.is_empty() {
+            told["soundsWrong"] = json!(wrong);
+        }
+        Ok(told)
     }
 }
 
