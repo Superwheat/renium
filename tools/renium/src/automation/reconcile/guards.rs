@@ -163,6 +163,19 @@ impl<'a> StudioTrackingGuardRelease<'a> {
         }
     }
 
+    /// What asks Studio to end the lease beside what `request` asks of it.
+    pub(crate) fn request(&self, mut request: Value) -> Value {
+        if request.get("services").is_none() {
+            request["services"] = json!(sync_services());
+        }
+        request["start"] = json!(false);
+        request["includeGenerations"] = json!(true);
+        request["releaseTrackingGuardId"] = json!(self.guard_id);
+        request["continuesPushProof"] = json!(self.continues);
+        request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
+        request
+    }
+
     pub(crate) fn finish(&mut self) -> Result<()> {
         let Some(guard_id) = self.guard_id.as_ref() else {
             return Ok(());
@@ -209,17 +222,10 @@ pub(crate) fn release_tracking_lease(
     bridge: &BridgeServer,
     guard: &StudioChangeGuard,
     release: &mut StudioTrackingGuardRelease<'_>,
-    mut request: Value,
+    request: Value,
 ) -> Result<()> {
-    if request.get("services").is_none() {
-        request["services"] = json!(sync_services());
-    }
-    request["start"] = json!(false);
-    request["includeGenerations"] = json!(true);
-    request["releaseTrackingGuardId"] = json!(release.guard_id);
+    let mut request = release.request(request);
     request["retainPushProof"] = json!(release.proof);
-    request["continuesPushProof"] = json!(release.continues);
-    request["retainSeconds"] = json!(BASELINE_IDLE.as_secs());
     let result = studio_change_state(bridge, &guard.runtime_id, request)?;
     apply_release_tracking_result(guard, release, &result);
     Ok(())

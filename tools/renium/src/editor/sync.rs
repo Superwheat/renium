@@ -1029,6 +1029,71 @@ pub(super) mod transaction_recovery_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Each request takes a frame of Studio. A plugin that does not end a push
+    /// itself is asked for each step.
+    #[test]
+    fn a_push_of_scripts_ends_with_the_request_that_sends_them() {
+        use crate::tests::support::{settings_document, settings_instance};
+        let root = crate::tests::support::temp_dir("ends-with-its-scripts");
+        let script = root.join("src/ReplicatedStorage/Main.luau");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "return 2\n").unwrap();
+        fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#).unwrap();
+        settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("main", "Main", "ModuleScript", Some(0)),
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))
+        .unwrap();
+        let answer = |result: Value| json!({"ok": true, "result": result});
+        let holds = |source: &str| {
+            answer(json!({"rows": [
+                {"index": 0, "source": source, "className": "ModuleScript"}
+            ]}))
+        };
+        let committed = json!({"ok": true, "state": "committed", "verifiedPushProof": 7});
+        for ends in [true, false] {
+            let mut applied = json!({"ok": true, "sourceUpdated": 1});
+            if ends {
+                applied["sourcesHeld"] = json!(1);
+                applied["commitResult"] = committed.clone();
+                applied["releaseResult"] = json!({"ok": true, "retainedPushProof": 7});
+            }
+            let mut answers = vec![
+                ("getLiveSourceBatch", holds("return 1\n")),
+                ("getEditorMutationPackages", answer(json!({"packages": []}))),
+                ("getLiveSourceBatch", holds("return 1\n")),
+                ("beginEditorTransaction", state_response("open")),
+                ("applyEditorChanges", answer(applied)),
+            ];
+            if !ends {
+                answers.push(("getLiveSourceBatch", holds("return 2\n")));
+                answers.push(("commitEditorTransaction", answer(committed.clone())));
+            }
+            let (bridge, peer) = scripted_bridge(answers);
+            let project = crate::cli::ProjectSourceArgs {
+                project_root: root.clone(),
+                src_root: "src".into(),
+            };
+            let mut args =
+                PushEditorChangesArgs::new(project, crate::cli::BridgeConnectionArgs::local(0.1));
+            args.changed_paths = vec![script.clone()];
+            args.yes = true;
+            args.inline_release_tracking = Some(json!({"releaseTrackingGuardId": "push"}));
+            crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+            let summary = push_editor_changes_with_warm_bridge(args, &bridge);
+            crate::editor::native_roots::RECORDED_WRITES.set(None);
+            let (summary, asked) = (summary.unwrap(), peer.join().unwrap());
+            let sent = &asked[4];
+            assert_eq!(sent["commit"], true);
+            assert_eq!(sent["releaseTracking"]["releaseTrackingGuardId"], "push");
+            assert_eq!(summary["sourceVerified"], 1);
+            assert_eq!(summary["verifiedPushProof"], 7);
+            assert_eq!(summary.contains_key("_inlineReleaseResult"), ends);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unconfirmed_rollback_never_restores_package_state() {
         for state in [
@@ -5330,7 +5395,16 @@ fn verify_pushed_sources(
     transaction_id: Option<&str>,
     summary: &mut Map<String, Value>,
 ) -> Result<()> {
-    let mut verification = verify_editor_source_changes(bridge, changes, transaction_id)?;
+    let sent = changes.source_changes.len();
+    let held = summary.remove("sourcesHeld").and_then(|held| held.as_f64());
+    let mut verification = match held == Some(sent as f64) && sent > 0 {
+        // Studio read each back as it wrote it.
+        true => EditorSourceVerification {
+            verified: sent,
+            ..Default::default()
+        },
+        false => verify_editor_source_changes(bridge, changes, transaction_id)?,
+    };
     if !verification.failed_indexes.is_empty() {
         let retry_changes = EditorChangeSet {
             source_changes: verification
@@ -6237,8 +6311,8 @@ fn push_with_reader_platform(
     )?;
     let result = (|| {
         log_timing("native editor transaction begin", phase_started);
-        let can_inline_commit = can_inline_bulk_commit(
-            transaction.is_some(),
+        let can_inline_commit = can_inline_commit(
+            transaction.as_ref(),
             &changes,
             binary_import.is_some(),
             !pre_routed_protected_writes.is_empty(),
@@ -6521,22 +6595,26 @@ fn ensure_editor_summary_succeeded(summary: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn can_inline_bulk_commit(
-    has_transaction: bool,
+/// Whether a push sends only values or only scripts that Studio checks itself,
+/// so that the request with the last of them can commit it.
+fn can_inline_commit(
+    transaction: Option<&EditorTransaction<'_>>,
     changes: &EditorChangeSet,
     has_binary_import: bool,
     has_pre_routed: bool,
     rerouted_fields: usize,
     offline_route: bool,
 ) -> bool {
-    has_transaction
-        && !changes.bulk_property_patches.is_empty()
-        && changes
-            .bulk_property_patches
-            .iter()
-            .all(|patch| patch.package_targets.is_empty())
+    let (values, scripts) = (&changes.bulk_property_patches, &changes.source_changes);
+    let sends = match (values.is_empty(), scripts.is_empty()) {
+        (false, true) => (values.iter()).all(|patch| patch.package_targets.is_empty()),
+        (true, false) => (scripts.iter()).all(|script| !script.deleted && script.source.is_some()),
+        _ => false,
+    };
+    sends
+        && transaction
+            .is_some_and(|transaction| scripts.is_empty() || !transaction.package_mutation)
         && changes.instance_changes.is_empty()
-        && changes.source_changes.is_empty()
         && changes.property_changes.is_empty()
         && changes.deferred_native_rows.is_empty()
         && changes.settings_writes.is_empty()

@@ -6135,16 +6135,24 @@ pub(crate) fn send_editor_change_batches_with_options(
     summary.insert("sourceSent".to_string(), json!(source_changes.len() as u64));
     let size =
         |change: &&EditorSourceChange| (1, 2 * change.source.as_ref().map_or(0, String::len));
+    let mut sent = 0;
     for source_batch in in_requests(&source_changes, SOURCE_BATCH_SIZE, size) {
-        let result = bridge.call(
-            "applyEditorChanges",
-            json!({
-                "instanceChanges": [],
-                "sourceChanges": source_batch,
-                "propertyChanges": [],
-                "transactionId": transaction_id,
-            }),
-        )?;
+        let mut request = json!({
+            "instanceChanges": [],
+            "sourceChanges": source_batch,
+            "propertyChanges": [],
+            "transactionId": transaction_id,
+        });
+        let held = summary.get("sourcesHeld").and_then(Value::as_f64);
+        let is_last = sent + source_batch.len() == source_changes.len();
+        if inline_commit && is_last && held.unwrap_or(0.0) == sent as f64 {
+            request["commit"] = json!(true);
+            request["releaseTracking"] = json!(inline_release);
+        }
+        sent += source_batch.len();
+        let mut result = bridge.call("applyEditorChanges", request)?;
+        commit_result = result.get_mut("commitResult").map(Value::take);
+        release_result = result.get_mut("releaseResult").map(Value::take);
         merge_editor_summary_checked(&mut summary, &result)?;
     }
 

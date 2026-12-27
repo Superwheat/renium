@@ -925,7 +925,9 @@ fn drop_promoted_bulk_patches(
     });
 }
 
-fn bulk_inline_release_tracking(
+/// What ends the tracking lease with the commit of a push of values or scripts
+/// alone.
+fn inline_release_tracking(
     plan: &ReconcilePushPlan,
     services: &[String],
     guard: &StudioChangeGuard,
@@ -933,31 +935,24 @@ fn bulk_inline_release_tracking(
     requires_stage: bool,
     has_link_enforcement: bool,
 ) -> Option<Value> {
-    if !plan.changed_paths.is_empty()
+    let (scripts, values) = (&plan.changed_paths, &plan.bulk_property_patches);
+    if scripts.is_empty() == values.is_empty()
+        || !(scripts.iter()).all(|path| is_source_path(path))
+        || !(values.iter()).all(|patch| patch.package_targets.is_empty())
         || !plan.target_settings_ids.is_empty()
         || !plan.initial_native_services.is_empty()
         || !plan.extra_property_changes.is_empty()
-        || plan.bulk_property_patches.is_empty()
-        || plan
-            .bulk_property_patches
-            .iter()
-            .any(|patch| !patch.package_targets.is_empty())
         || requires_stage
         || has_link_enforcement
         || tracking_release.guard_id.is_none()
     {
         return None;
     }
-    Some(json!({
+    Some(tracking_release.request(json!({
         "services": services,
         "ackSeq": guard.change_seq,
         "runtimeId": guard.runtime_id,
-        "start": false,
-        "includeGenerations": true,
-        "releaseTrackingGuardId": tracking_release.guard_id,
-        "continuesPushProof": tracking_release.continues,
-        "retainSeconds": BASELINE_IDLE.as_secs(),
-    }))
+    })))
 }
 
 pub(super) struct ZeroCaptureContext<'a> {
@@ -1497,7 +1492,7 @@ pub(super) fn try_zero_capture_bulk_restore(
     let phase = Instant::now();
     let mut args = zctx.push_args.clone();
     args.inline_release_tracking = if extracted.extra_mutation_paths.is_empty() {
-        bulk_inline_release_tracking(
+        inline_release_tracking(
             &extracted.plan,
             zctx.services,
             zctx.guard,
@@ -3023,7 +3018,7 @@ fn push_compared_project(
         prepared_verification.retain(|path, _| !bulk_paths.contains(path));
     }
     let can_settle_in_background = replace && import_settle::can_continue(&stage, requires_stage);
-    push_args.inline_release_tracking = bulk_inline_release_tracking(
+    push_args.inline_release_tracking = inline_release_tracking(
         &plan,
         services,
         &guard,
@@ -3673,6 +3668,7 @@ fn push_named(
         return Err(unplaced.into());
     }
     let unchanged = leased.as_ref().filter(|_| is_unchanged);
+    args.inline_release_tracking = leased.as_ref().and_then(LeasedBaseline::release_request);
     let send = || push_chosen(context, bridge, args, unchanged);
     let sending = crate::app::profile::span("push sent");
     let pushed = settled_while(context, &synced, (edit.as_ref(), Some(push)), send);
@@ -3684,6 +3680,11 @@ fn push_named(
     }
     let (mut summary, mut settled) = pushed?;
     drop(sending);
+    if let Some(released) = summary.remove("_inlineReleaseResult")
+        && let Some(Ok((guard, release))) = leased.as_mut().map(|leased| &mut leased.lease)
+    {
+        apply_release_tracking_result(guard, release, &released);
+    }
     let _span = crate::app::profile::span("push recorded");
     if let Some(store) = paths.first().filter(|_| !edited.is_empty()) {
         let known = settled.as_mut();
@@ -4427,6 +4428,12 @@ impl<'a> LeasedBaseline<'a> {
         }
     }
 
+    /// What ends the lease with the commit of a push.
+    fn release_request(&self) -> Option<Value> {
+        let (_, release) = self.lease.as_ref().ok()?;
+        Some(release.request(json!({})))
+    }
+
     /// Ends the lease and holds the baseline as the request left the place:
     /// Studio gave `proof` of it, and `taken` tells what it is; without that,
     /// and where a push sent nothing as its `summary` says, the request changed
@@ -4452,7 +4459,10 @@ impl<'a> LeasedBaseline<'a> {
         if let Ok((guard, mut release)) = lease {
             let changed_nothing = taken.is_none() || queued_nothing(summary);
             release.proof = proof.or_else(|| changed_nothing.then(|| before.clone()));
-            if let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({})) {
+            // The commit of a push may have ended it already.
+            if release.guard_id.is_some()
+                && let Err(error) = release_tracking_lease(bridge, &guard, &mut release, json!({}))
+            {
                 return baseline_not_kept(&error);
             }
             let Some(proof) = (release.proof.take())

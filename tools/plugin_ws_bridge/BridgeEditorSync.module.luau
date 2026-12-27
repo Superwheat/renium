@@ -2707,19 +2707,20 @@ local function normalizedSource(source: string): string
 	return (string.gsub(string.gsub(source, "\r\n", "\n"), "\r", "\n"))
 end
 
-local function verifySourceWrite(instance: Instance, expectedSource: string)
+-- Whether a reader of the script finds it written.
+local function verifySourceWrite(instance: Instance, expectedSource: string): boolean
 	local okRead, appliedSource = readScriptSource(instance)
 	if not okRead then
 		error(`Failed to verify Source for {instance:GetFullName()}: {appliedSource}`)
 	end
 	if normalizedSource(appliedSource) == normalizedSource(expectedSource) then
-		return
+		return true
 	end
 	-- An editor tab restored on reopen can lag behind the property it shows;
 	-- the property is what the write targeted and what the place saves.
 	local okProperty, propertySource = BridgeScriptDocuments.readPropertySource(instance)
 	if okProperty and normalizedSource(propertySource) == normalizedSource(expectedSource) then
-		return
+		return false
 	end
 	error(
 		`Source verification failed for {instance:GetFullName()}: expected {#expectedSource} bytes, got {#appliedSource} bytes`
@@ -2737,10 +2738,10 @@ local function writeSourceIfChanged(
 	nextSource: string,
 	action: string,
 	ctx: { [string]: any }
-): boolean
+): (boolean, boolean)
 	local okRead, currentSource = readScriptSource(instance)
 	if okRead and normalizedSource(currentSource) == normalizedSource(nextSource) then
-		return false
+		return false, true
 	end
 
 	local okWrite, writeError = setSource(instance, nextSource, ctx)
@@ -2748,8 +2749,7 @@ local function writeSourceIfChanged(
 		error(`Failed to {action} Source for {instance:GetFullName()}: {writeError}`)
 	end
 	markLiveMutation(ctx, instance)
-	verifySourceWrite(instance, nextSource)
-	return true
+	return true, verifySourceWrite(instance, nextSource)
 end
 
 local function applySourceChange(
@@ -2817,10 +2817,14 @@ local function applySourceChange(
 	assertSourceContainer(instance, ctx)
 
 	local nextSource = tostring(change.source or "")
-	if writeSourceIfChanged(instance, nextSource, "write", ctx) then
+	local written, held = writeSourceIfChanged(instance, nextSource, "write", ctx)
+	if written then
 		stats.sourceUpdated += 1
 	else
 		stats.noops += 1
+	end
+	if held then
+		stats.sourcesHeld += 1
 	end
 end
 
@@ -11383,6 +11387,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 			sourceCreated = 0,
 			sourceUpdated = 0,
 			sourceDeleted = 0,
+			sourcesHeld = 0,
 			instanceCreated = 0,
 			instanceReplaced = 0,
 			instanceDeleted = 0,
