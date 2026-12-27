@@ -60,12 +60,17 @@ fn a_reference_finds_the_instance_each_of_its_selectors_names() {
             let exact = json!({"pathSegments": names, "pathOrdinals": ordinals});
             let anew =
                 json!({"settingsId": "gone", "pathSegments": names, "pathOrdinals": ordinals});
+            let captured = json!({"debugId": "0_1", "settingsId": id});
+            let captured_at =
+                json!({"debugId": "0_1", "pathSegments": names, "pathOrdinals": ordinals});
             let all = json!({"instanceIndex": row + 1, "settingsId": id, "pathSegments": names, "pathOrdinals": ordinals});
             for reference in [
                 json!({ "settingsId": id }),
                 json!({ "ref": id }),
                 exact,
                 anew,
+                captured,
+                captured_at,
                 all,
             ] {
                 assert_eq!(

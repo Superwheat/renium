@@ -44,6 +44,8 @@ pub(crate) struct StructurePull<'t> {
     /// The touched instances above very many others that Studio named values
     /// of, each with its row, which are read by themselves.
     pub(crate) alone: Vec<(&'t TouchedInstance, usize)>,
+    /// What Studio named of those after the pull's proof, by their rows.
+    since: Vec<(usize, TouchedFields)>,
     orders: Vec<ChildOrder>,
 }
 
@@ -203,6 +205,7 @@ impl<'t> StructurePull<'t> {
             moved: Vec::new(),
             roots: Vec::new(),
             alone: Vec::new(),
+            since: Vec::new(),
             orders: Vec::new(),
         };
         let mut touched = Vec::new();
@@ -413,9 +416,10 @@ impl<'t> StructurePull<'t> {
     }
 
     /// Whether `holds` is true of all Studio reports in `since` for the services
-    /// of `plans`, and it moved in no other.
+    /// of `plans`, and it moved in no other. What it names there of an instance
+    /// read by itself counts as named too: the copy may not hold it.
     pub(crate) fn all_hold<'p>(
-        plans: impl IntoIterator<Item = &'p Self> + Clone,
+        plans: impl IntoIterator<Item = &'p mut Self>,
         since: &ProofScope,
     ) -> bool
     where
@@ -424,10 +428,21 @@ impl<'t> StructurePull<'t> {
         let ProofScope::Services { touched, .. } = since else {
             return false;
         };
+        let mut plans = plans.into_iter().collect::<Vec<_>>();
         (touched.iter()).all(|(service, since)| {
-            let plan = (plans.clone().into_iter()).find(|plan| plan.service == service);
-            (plan.zip(since.as_ref()))
-                .is_some_and(|(plan, since)| since.iter().all(|e| plan.holds(e)))
+            let plan = plans.iter_mut().find(|plan| plan.service == service);
+            let Some((plan, since)) = plan.zip(since.as_ref()) else {
+                return false;
+            };
+            for entry in since {
+                let alone = plan.alone.iter().find(|(alone, _)| {
+                    alone.path_segments == entry.path_segments
+                        && alone.path_ordinals == entry.path_ordinals
+                });
+                let named = alone.map(|(_, row)| *row).zip(entry.fields.clone());
+                plan.since.extend(named);
+            }
+            since.iter().all(|entry| plan.holds(entry))
         })
     }
 
@@ -877,7 +892,15 @@ impl<'t> StructurePull<'t> {
             if let Some(pushed) = pushed.filter(|pushed| pushed.changed.contains(row)) {
                 sent.extend(self.names_pushed(pushed, *row)?);
             }
-            let fields = (entry.fields.as_ref(), Some(&sent));
+            let mut fields = entry.fields.clone();
+            for (_, since) in self.since.iter().filter(|(at, _)| at == row) {
+                if let Some(fields) = &mut fields {
+                    fields.properties.extend(since.properties.iter().cloned());
+                    fields.attributes |= since.attributes;
+                    fields.tags |= since.tags;
+                }
+            }
+            let fields = (fields.as_ref(), Some(&sent));
             let now = accepted_row((database, self.service), held, &copy.values, fields)?;
             if now == *held {
                 continue;
@@ -1500,15 +1523,15 @@ pub(super) fn restructured_stores(
             Err(reason) => return refused(format!("{reason:#}")),
         };
         kept = KeptProof::told(&state, proof);
+        let read = conversions_in(&state, classes)
+            .and_then(|conversions| copies_in(&state, &copies, &conversions));
         if proof.is_some() && state["pushProofMatches"] != true {
             let since = ProofScope::parse(&state["pushProofScope"]);
-            if !StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
+            if !StructurePull::all_hold(plans.iter_mut().map(|(.., plan)| plan), &since) {
                 return refused("Studio moved outside the captured instances during the capture");
             }
             premise = ScopedPremise::Inside;
         }
-        let read = conversions_in(&state, classes)
-            .and_then(|conversions| copies_in(&state, &copies, &conversions));
         let Ok(read) = read else {
             return refused("the copies of the instances did not read");
         };

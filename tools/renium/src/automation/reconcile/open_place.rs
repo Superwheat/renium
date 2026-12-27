@@ -11,6 +11,7 @@ use super::lost_stores::gone_with_stores;
 use super::*;
 use crate::bytecode::references::PlacedStores;
 use crate::project::storage;
+use crate::settings::bytecode::blocks::same_structure_frame;
 use crate::settings::bytecode::{
     for_each_reference, strict_reference_path, visit_reference_objects_mut,
 };
@@ -109,6 +110,7 @@ enum Assumed {
 
 /// A place file and its state on disk: `held` is what its last save held.
 struct PlaceState {
+    root: PathBuf,
     place: PathBuf,
     held: PathBuf,
     known: Option<OpenPlace>,
@@ -125,6 +127,7 @@ impl PlaceState {
             .and_then(|bytes| rmp_serde::from_slice::<OpenPlace>(&bytes).ok());
         let file = SavedFile::of(place, known.as_ref().map(|open| &open.file))?;
         Ok(file.map(|file| Self {
+            root: root.into(),
             place: place.into(),
             held,
             known,
@@ -316,6 +319,40 @@ impl PlaceState {
         self.write(&open)
     }
 
+    /// Whether the files moved an instance since the save, that `held` then
+    /// had in its store at `path`, to another store. The store of `digest` that
+    /// `files` synced since lacks it, but the place file has it there still,
+    /// with what Studio had done to it by then.
+    fn has_moved(
+        &self,
+        held: &SyncedFiles,
+        (files, path, digest): (&SyncedFiles, &Path, &str),
+    ) -> Result<bool> {
+        let stores = held.kept(path).zip(files.kept_as(path, digest));
+        let Some((was, now)) = stores.filter(|(was, now)| !same_structure_frame(was, now)) else {
+            return Ok(false);
+        };
+        let ids = |store: SettingsBytecode| {
+            let rows = store.instances.into_iter();
+            rows.map(|row| row.settings_id).collect::<HashSet<_>>()
+        };
+        let now = ids(SettingsBytecode::decode_structure(&now)?);
+        let mut gone = ids(SettingsBytecode::decode_structure(&was)?);
+        gone.retain(|id| !now.contains(id));
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        // A push that left the store alone tells the last sync nothing of it.
+        let own = self.root.join(path);
+        let others = storage::store_files(&self.root)?.into_iter();
+        for store in others.filter(|store| *store != own) {
+            if !gone.is_disjoint(&ids(SettingsBytecode::read_structure_file(&store)?)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Takes `changed`, what `files` last synced from Studio, for what the
     /// place file holds there, or `assumed` to. Where a sync has compared both
     /// sides since the last save the file has none of it. `compared` are the
@@ -335,6 +372,15 @@ impl PlaceState {
             changed.retain(|path, _| {
                 !known.contains(path) || is_store_path(path) && !held.hashes.contains_key(path)
             });
+            let mut moved = Vec::new();
+            for (path, digest) in changed.iter().filter(|(path, _)| is_store_path(path)) {
+                if let Some(digest) = digest
+                    && self.has_moved(&held, (files, path, digest))?
+                {
+                    moved.push(path.clone());
+                }
+            }
+            changed.retain(|path, _| !moved.contains(path));
         }
         open.scopes.extend(compared);
         if !changed.is_empty() {
@@ -408,6 +454,18 @@ fn as_opened(
         .map(|row| give(row, None))
         .collect();
     refer_by_new_ids(&mut opened, &new);
+    if assumed == Assumed::All {
+        let moved = moved_by_name(known, &opened);
+        let taken = moved.values().collect::<HashSet<_>>();
+        let renamed = (opened.instances.iter_mut())
+            .filter_map(|row| match moved.get(&row.settings_id) {
+                Some(id) => Some(give(row, Some(id.clone()))),
+                None if taken.contains(&row.settings_id) => Some(give(row, None)),
+                None => None,
+            })
+            .collect();
+        refer_by_new_ids(&mut opened, &renamed);
+    }
     let given = opened.instances.iter().map(|row| row.settings_id.clone());
     let given = given.collect::<Vec<_>>();
     if !align_settings_ids_to_reference(known, &mut opened) {
@@ -453,6 +511,45 @@ fn as_opened(
         }
     }
     Ok(Some(opened))
+}
+
+/// The ids in `known` of the instances that a place file has elsewhere, by
+/// those in `opened`: one that alone has the name of one the files have is that
+/// one, and not what stands in its place, which the import takes for it.
+fn moved_by_name(known: &SettingsBytecode, opened: &SettingsBytecode) -> HashMap<String, String> {
+    let named = |store: &SettingsBytecode| {
+        let rows = store.instances.iter();
+        let named = rows.map(|row| {
+            let name = (row.name.clone(), row.class_name.clone());
+            (row.settings_id.clone(), name)
+        });
+        named.collect::<HashMap<_, _>>()
+    };
+    let (had, has) = (named(known), named(opened));
+    let elsewhere =
+        |row: &&SettingsBytecodeInstance| has.get(&row.settings_id) != had.get(&row.settings_id);
+    let was = ids_by_name(known.instances.iter().filter(elsewhere));
+    let new = |row: &&SettingsBytecodeInstance| !had.contains_key(&row.settings_id);
+    let is = ids_by_name(opened.instances.iter().filter(new));
+    let moved = is.into_iter().filter_map(|(name, id)| {
+        let known = was.get(&name).copied()??;
+        Some((id?.to_string(), known.to_string()))
+    });
+    moved.collect()
+}
+
+/// The ids of the `rows` by their names and classes, none for those that more
+/// than one has.
+fn ids_by_name<'a>(
+    rows: impl Iterator<Item = &'a SettingsBytecodeInstance>,
+) -> HashMap<(&'a str, &'a str), Option<&'a str>> {
+    let mut ids = HashMap::new();
+    for row in rows {
+        (ids.entry((row.name.as_str(), row.class_name.as_str())))
+            .and_modify(|id| *id = None)
+            .or_insert(Some(row.settings_id.as_str()));
+    }
+    ids
 }
 
 fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, String>) {
@@ -1662,6 +1759,40 @@ mod tests {
                 assert_eq!(ids, ["debug:2", "editor:7", "debug:4"]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_file_tells_what_unsaved_work_moved_from_what_it_replaced() -> Result<()> {
+        let store = |below: &[(&str, &str, usize)]| {
+            let root = SettingsBytecodeInstance::new(
+                "1".into(),
+                "ServerStorage".into(),
+                "ServerStorage".into(),
+                None,
+            );
+            let below = below.iter().map(|(id, name, parent)| {
+                let (id, name) = ((*id).into(), (*name).into());
+                SettingsBytecodeInstance::new(id, name, "Folder".into(), Some(*parent))
+            });
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: std::iter::once(root).chain(below).collect(),
+            }
+        };
+        let known = store(&[("2", "Shop", 0), ("3", "Price", 0)]);
+        // The import takes the one new child for the one that is gone.
+        let place = store(&[("2", "Shop", 0), ("3", "Deleted", 0), ("4", "Price", 1)]);
+        let place = encode_settings_bytecode(&place)?;
+        let now = ["1", "2", "3"].map(str::to_string).into();
+        let opened = as_opened(&known, (&place, &now), Assumed::All)?.unwrap();
+        let id = |name: &str| {
+            let mut rows = opened.instances.iter();
+            rows.find(|row| row.name == name)
+                .map(|row| row.settings_id.as_str())
+        };
+        assert_eq!(id("Price"), Some("3"));
+        assert!(id("Deleted").is_some_and(|id| id.starts_with(OPENED_ID)));
         Ok(())
     }
 }

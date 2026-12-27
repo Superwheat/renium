@@ -491,6 +491,7 @@ pub(super) fn plan_from_whole_stores_with(
     if ((stores_read != StoresRead::ChangedOfBoth && !has_sparse_current)
         || plan_reads_changed_alone(&plan))
         && !has_unread_replacement
+        && plan.unread_referrers.is_empty()
     {
         return Ok(plan);
     }
@@ -512,7 +513,7 @@ pub(super) fn plan_from_whole_stores_with(
             None if replace || in_native => !service_has_only_native_containers(&change.previous),
             None => unread,
         };
-        if whole {
+        if whole || plan.unread_referrers.contains(path) {
             read_whole.push(path.clone());
         }
     }
@@ -1038,6 +1039,13 @@ fn merge_zero_capture_scoped_services(
         &mut prepared_settings,
     )?;
     if !scoped_plan.initial_native_services.is_empty() {
+        return Ok(false);
+    }
+    // What refers to a created instance from a store outside the scope is not
+    // read here.
+    let mut whole = scoped_plan.clone();
+    super::append_recreated_reference_pushes(held_project, &prepared_settings, &mut whole)?;
+    if (whole.changed_paths.iter()).any(|path| !scoped_desired.entries.contains_key(path)) {
         return Ok(false);
     }
     extracted.virtual_files = stage_replace_push_paths(
@@ -2946,8 +2954,8 @@ fn push_compared_project(
         bulk_patches,
     )?;
     extend_replaced_service_references(
-        &project,
-        &prepared_settings,
+        (&project, &studio),
+        &mut prepared_settings,
         &promoted_services,
         &mut plan,
     )?;

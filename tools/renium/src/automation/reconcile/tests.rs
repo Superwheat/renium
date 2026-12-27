@@ -1636,7 +1636,16 @@ fn a_merge_settles_a_reference_whose_target_the_other_side_replaced_at_its_path(
         (&reference, &moved),
     ];
     for (files, studio) in cases {
-        let side = |held| snapshot(false, Some(held));
+        let side = |held: &Value| {
+            let mut side = snapshot(false, Some(held));
+            if held == &moved {
+                let store = side.entries.get_mut(&workspace_path).unwrap();
+                let mut document = settings_document(Some(store)).unwrap();
+                document.instances[1].name = "Box".into();
+                *store = reference_merge_store(document.instances);
+            }
+            side
+        };
         let mut files = side(files);
         let store = files.entries.get_mut(&replicated_path).unwrap();
         let mut document = settings_document(Some(store)).unwrap();

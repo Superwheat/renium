@@ -43,10 +43,10 @@ use crate::settings::bytecode::{
     encode_settings_bytecode,
 };
 use crate::settings::equivalence::{
-    align_equivalent_values, align_reconciliation_protected_workspace_cameras,
+    NamedOtherwise, align_equivalent_values, align_reconciliation_protected_workspace_cameras,
     align_settings_ids_to_reference, canonicalize_settings_property_names, drop_settings_document,
     drop_settings_documents, follow_moved_targets, is_reconciliation_protected_workspace_camera,
-    persistent_identity, persistent_identity_index, reconciliation_maps_equal,
+    named_otherwise, persistent_identity, persistent_identity_index, reconciliation_maps_equal,
     reconciliation_property_is_derived, reconciliation_property_value,
     reconciliation_property_values_equal, reconciliation_store_maps_equal,
     reconciliation_store_values_map_equal, reconciliation_values_equal,
@@ -96,6 +96,7 @@ mod push_flow;
 mod push_flow_tests;
 mod push_plan;
 mod reference_settlement;
+mod referrers;
 mod renamed;
 mod replacement;
 mod silence;
@@ -136,6 +137,7 @@ pub(crate) use own_changes::*;
 pub(crate) use pairing::*;
 pub(crate) use push_flow::*;
 pub(crate) use push_plan::*;
+use referrers::append_recreated_reference_pushes;
 pub(crate) use renamed::{follow_names, note_open_place};
 pub(crate) use replacement::*;
 pub(crate) use staging::*;

@@ -2236,6 +2236,64 @@ fn settle_references_to_removed_instances(
             });
         }
     }
+    if !settlement.placement.kept.is_empty() {
+        refer_to_what_a_decision_kept(merged, settlement, &service);
+    }
+}
+
+/// Whether the value of a reference names nothing.
+pub(crate) fn names_nothing(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(reference)) => {
+            let mut selectors = SETTINGS_REFERENCE_SELECTOR_KEYS.iter();
+            !selectors.any(|selector| reference.contains_key(*selector))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A side that removed an instance refers to nothing where it referred to it,
+/// which is no change of its own. Where a decision for the other side keeps
+/// the instance, that side's references to it come back too.
+fn refer_to_what_a_decision_kept(
+    merged: &mut [VcMergedInstance],
+    settlement: &ReferenceSettlement<'_>,
+    service: &str,
+) {
+    let (sides, placement) = (settlement.sides, &*settlement.placement);
+    let kept_by = |ours: bool, id: &str| {
+        let removal = || settlement.removals.get(id)?.side;
+        placement.kept.contains(id)
+            && sides.index(!ours, id).is_none()
+            && placement.follows.get(id).copied().or_else(removal) == Some(ours)
+    };
+    for record in merged {
+        for ours in [true, false] {
+            let rows = [ours, !ours].map(|side| {
+                let row = sides.index(side, &record.settings_id)?;
+                Some(&sides.document(side).instances[row])
+            });
+            let [Some(has), Some(lacks)] = rows else {
+                continue;
+            };
+            for (has, lacks, now) in [
+                (&has.properties, &lacks.properties, &mut record.properties),
+                (&has.attributes, &lacks.attributes, &mut record.attributes),
+            ] {
+                for (field, value) in has {
+                    let mut kept = false;
+                    for_each_reference(value, &mut |object| {
+                        let target = same_store_reference_id(object, service);
+                        kept |= target.is_some_and(|id| kept_by(ours, id));
+                    });
+                    if kept && names_nothing(lacks.get(field)) && names_nothing(now.get(field)) {
+                        now.insert(field.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Siblings of one name are told apart by their order, so what came back to
