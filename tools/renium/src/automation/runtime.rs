@@ -5936,8 +5936,8 @@ fn name_studio_to_end(
     Ok(())
 }
 
-/// Whether an operation that takes the gate of the Edit window films, draws or
-/// measures the Play in it.
+/// Whether an operation that takes no gate of a Play still films, draws or
+/// measures it.
 fn acts_in_play(operation: u16) -> bool {
     matches!(
         operation,
@@ -5949,6 +5949,19 @@ fn acts_in_play(operation: u16) -> bool {
             | op::PLAY_START
             | op::PLAY_STOP
     )
+}
+
+/// The Edit window of the Play that a request may work in.
+fn play_window(
+    request: &automation::Request,
+    state: &automation::State,
+    bridge: &BridgeServer,
+) -> Option<String> {
+    crate::studio::bridge::request_edit_runtime().or_else(|| {
+        let context = request.cx.filter(|_| acts_in_play(request.op))?;
+        let context = bound_context::resolve(state, bridge, context).ok()?;
+        context.runtime_id
+    })
 }
 
 /// Runs one request behind its gate: `None` runs unqueued, `Some(None)`
@@ -6006,7 +6019,7 @@ fn execute_gated(
         _ => None,
     };
     let in_play = matches!(gate, Some(Some(_)));
-    let request_guard = match gate {
+    let _request_guard = match gate {
         None => None,
         // A play request holds the gate of its play runtime, so it runs beside
         // the requests of its Edit window, which is bound to its thread.
@@ -6053,8 +6066,7 @@ fn execute_gated(
         )?),
     };
     drop(gate_wait);
-    let window = crate::studio::bridge::request_edit_runtime()
-        .or_else(|| request_guard.as_ref()?.window.clone());
+    let window = play_window(request, state, bridge);
     if let Some((_, owner)) = &play {
         for news in sessions::news(owner, false) {
             crate::daemon::emit_request_notice(&news);
@@ -6089,7 +6101,7 @@ fn execute_gated(
     if automation::reconcile::import_settle::active() {
         automation::reconcile::import_settle::finish_gated_request(
             result.as_ref().err().map(|failure| failure.0.m.as_str()),
-            || drop(request_guard),
+            || drop(_request_guard),
         )
         .map_err(automation_failure)?;
     }
@@ -6191,8 +6203,6 @@ fn sync_review_pending(operation: u16, live_status: &Value, result: &Value) -> b
 /// What a request holds and has bound to its thread while it runs.
 #[derive(Default)]
 struct RequestGuard<'a> {
-    /// The Edit window of a request that is not bound to it.
-    window: Option<String>,
     _edit_gates: Vec<EditGateGuard<'a>>,
     _runtime_gate: Option<RuntimeGateGuard<'a>>,
     _play: Option<crate::studio::bridge::RequestPlayRuntime>,
@@ -6248,7 +6258,6 @@ fn edit_request_guard<'a>(
             operation,
             op::PLACE_ADD | op::PLACE_RENAME | op::PLACE_REORDER
         );
-        let window = runtime_id.clone();
         let (roots, runtime_id) = if changes_places {
             (places::projects(&context), None)
         } else {
@@ -6263,17 +6272,13 @@ fn edit_request_guard<'a>(
         })?;
         return Ok(RequestGuard {
             _edit_gates: gates,
-            window,
             ..RequestGuard::default()
         });
     }
     let Some(runtime_id) = runtime_id else {
         return Ok(RequestGuard::default());
     };
-    let mut guard = RequestGuard {
-        window: Some(runtime_id.clone()),
-        ..RequestGuard::default()
-    };
+    let mut guard = RequestGuard::default();
     // creatorJob only reads the plugin's job table, so nothing is held
     // between its polls for up to 120s.
     if operation != op::JOB_STATUS {
@@ -7376,13 +7381,18 @@ mod tests {
             operation: u16,
             play: impl FnOnce() -> Result<Value>,
         ) -> std::result::Result<Value, String> {
-            let request: automation::Request = serde_json::from_value(json!({
-                "v": 1, "id": 90, "op": operation, "cx": self.a, "p": {}
-            }))
-            .unwrap();
-            let gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
+            let request = |operation: u16| -> automation::Request {
+                serde_json::from_value(json!({
+                    "v": 1, "id": 90, "op": operation, "cx": self.a, "p": {}
+                }))
+                .unwrap()
+            };
+            let window = |operation| play_window(&request(operation), &self.state, &self.bridge);
+            assert_eq!(window(op::RECORD_END).as_deref(), Some("gate-a"));
+            assert_eq!(window(op::TREE), None);
+            let request = request(operation);
+            let _gates = edit_request_guard(&request, &self.state, &self.bridge, 0.1, None)
                 .map_err(|failure| failure.0.m)?;
-            assert_eq!(gates.window.as_deref(), Some("gate-a"));
             let context = resolve_connected_context(&self.state, &self.bridge, self.a, 0.1)
                 .map_err(|failure| failure.0.m)?;
             let _selection = select_bridge_context(&context, &self.bridge);
