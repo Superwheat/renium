@@ -1157,12 +1157,14 @@ pub(crate) fn settled_by_edit(
     let left = left.unwrap_or_default();
     // A folder brings values of its stores along that no record has to say.
     let is_folder = |path: &&PathBuf| !is_source_path(path) && root.join(path).is_dir();
-    if let Some(push) = push.filter(|push| push.paths.iter().any(|path| is_folder(&path))) {
-        let named = ScopeSet::new(push.paths);
-        let mut stores = files.hashes.iter().filter(|(path, _)| is_store_path(path));
-        untold |= stores.any(|(path, digest)| {
+    let named = push.map_or(&[][..], |push| push.paths);
+    let folders = named.iter().filter(is_folder).collect::<Vec<_>>();
+    if !folders.is_empty() {
+        let brought = stores_of_folders(root, files.hashes.keys(), &folders);
+        let named = ScopeSet::new(named);
+        untold |= brought.into_iter().any(|path| {
             let now = || contents::sha256(&root.join(path));
-            !named.contains(path) && !now().is_ok_and(|(now, _)| now == *digest)
+            !named.contains(path) && !now().is_ok_and(|(now, _)| now == files.hashes[path])
         });
     }
     let mut settled = (left.iter())
@@ -1656,6 +1658,22 @@ pub(crate) fn script_folders<'a>(
         .collect::<Vec<_>>();
     folders.sort_by_key(|(_, folder)| std::cmp::Reverse(folder.components().count()));
     folders
+}
+
+/// The stores among `paths` whose scripts stand in the `folders` or above them:
+/// all where one of the folders is of none.
+fn stores_of_folders<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    folders: &[&PathBuf],
+) -> Vec<&'a PathBuf> {
+    let mut stores = script_folders(root, paths);
+    let holds = |at: &Path, folder: &Path| at.starts_with(folder) || folder.starts_with(at);
+    let is_known = |folder: &&PathBuf| stores.iter().any(|(_, at)| holds(at, folder));
+    if folders.iter().all(is_known) {
+        stores.retain(|(_, at)| folders.iter().any(|folder| holds(at, folder)));
+    }
+    stores.into_iter().map(|(store, _)| store).collect()
 }
 
 /// The stores whose scripts may have moved: as both sides held them, as they
