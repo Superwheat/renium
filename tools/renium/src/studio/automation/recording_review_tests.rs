@@ -15,7 +15,7 @@ fn review(
         output,
         ..Default::default()
     };
-    super::review(&[video], &selection, Tell::Nothing)
+    super::review(&[video], &selection, Tell::Pictures)
 }
 
 struct Fixture(PathBuf);
@@ -218,7 +218,7 @@ fn recording_review_reads_a_stream_whose_pictures_arrive_one_sample_late() {
         frames: vec![6, 7, 12],
         ..Default::default()
     };
-    let sheet = super::review(&[&video], &picked, Tell::Nothing).unwrap();
+    let sheet = super::review(&[&video], &picked, Tell::Pictures).unwrap();
     let frames = sheet["frames"].as_array().unwrap();
     assert_eq!(
         frames
@@ -346,7 +346,7 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
     };
     assert_eq!(notes.jumps.len(), 1);
     notes.add_to(&video).unwrap();
-    assert_eq!(Notes::of(&video), Some(notes));
+    assert_eq!(json!(Notes::of(&video)), json!(notes));
     assert!(fs::read(&video).unwrap().starts_with(&plain));
     let told = selected(&[&video], &ReviewSelection::default());
     let lines = told["jumps"].as_array().unwrap();
@@ -361,6 +361,6 @@ fn what_a_film_knows_is_told_and_shown_with_it() {
         ..Default::default()
     };
     assert_eq!(selected(&[&video], &at(1000.6))["frames"][0]["frame"], 2);
-    let gone = super::review(&[&video], &at(999.0), Tell::Nothing).unwrap_err();
+    let gone = super::review(&[&video], &at(999.0), Tell::Pictures).unwrap_err();
     assert!(gone.to_string().contains("is not in this film"), "{gone}");
 }

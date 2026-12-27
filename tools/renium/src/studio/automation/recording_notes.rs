@@ -37,7 +37,7 @@ impl Notes {
         while at + 8 <= end {
             let mut head = Vec::new();
             film.seek(SeekFrom::Start(at)).ok()?;
-            film.by_ref().take(28).read_to_end(&mut head).ok()?;
+            (&film).take(28).read_to_end(&mut head).ok()?;
             let size = match u32::from_be_bytes(head[..4].try_into().ok()?) {
                 1 => u64::from_be_bytes(head.get(8..16)?.try_into().ok()?),
                 size => size.into(),

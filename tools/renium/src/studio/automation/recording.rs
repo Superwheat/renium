@@ -206,7 +206,6 @@ struct FinishedRecording {
     filmed: bool,
     /// How often a second the picture changed while it moved.
     changes: Option<f64>,
-    notes: Notes,
     audio: bool,
     heard: Option<sound::Recorded>,
     audio_error: Option<String>,
@@ -1336,7 +1335,6 @@ fn drive_recording(
         encoder,
         filmed: options.filmed,
         changes: changes.per_second(),
-        notes,
         heard,
         audio,
         audio_error,
@@ -2404,6 +2402,7 @@ mod tests {
             fps: 60.0,
             started_unix_ms: 0,
             max_seconds: 10.0,
+            event: None,
             stop: AtomicBool::new(false).into(),
             worker: None,
             view: None,
@@ -2424,7 +2423,6 @@ mod tests {
             encoder: "openh264",
             filmed: true,
             changes: None,
-            notes: Notes::default(),
             audio: false,
             heard: None,
             audio_error: None,
@@ -2519,7 +2517,7 @@ mod tests {
             video,
             (None, None, None),
             |take| match take {
-                Take::Next => bail!("it takes another picture"),
+                Take::Early | Take::Next => bail!("it takes another picture"),
                 Take::Held => Ok(late
                     .next()
                     .map(|late| (drawn(*late as u8), at + Duration::from_millis(*late)))),
@@ -2612,6 +2610,7 @@ mod tests {
                 fps: 30.0,
                 started_unix_ms: 0,
                 max_seconds: 5.0,
+                event: None,
                 stop,
                 worker: Some(worker),
                 view: None,

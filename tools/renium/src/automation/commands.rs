@@ -1385,15 +1385,18 @@ fn frame_offsets(times: &str) -> Result<Vec<u64>> {
     Ok(offsets)
 }
 
-fn check_frames(times: &str, crop: Option<&str>) -> Result<()> {
-    frame_offsets(times)?;
-    crop.map_or(Ok(()), |crop| shares(crop, (4096, 4096)).map(drop))
+/// The last of the moments `--frames-ms` names, when they and the part are good.
+fn check_frames(times: &str, crop: Option<&str>) -> Result<u64> {
+    if let Some(crop) = crop {
+        shares(crop, (4096, 4096))?;
+    }
+    Ok(frame_offsets(times)?.into_iter().max().unwrap_or_default())
 }
 
 /// Finds what `sc` would refuse before the steps ahead of it run.
 pub(crate) fn check_shot(args: &ShotArgs) -> Result<()> {
     match &args.frames_ms {
-        Some(times) => check_frames(times, args.crop.as_deref()),
+        Some(times) => check_frames(times, args.crop.as_deref()).map(drop),
         None => Ok(()),
     }
 }
@@ -1516,7 +1519,7 @@ fn add_wrong(result: &mut Value, more: &mut Value) {
 /// `sc --frames-ms`: the moments after an effect is played, or after the Luau
 /// of `--run` starts.
 pub(crate) fn shot_frames(args: &ShotArgs, times: &str) -> Result<()> {
-    let last = frame_offsets(times)?.into_iter().max().unwrap_or_default();
+    let last = check_frames(times, args.crop.as_deref())?;
     let code = args
         .run
         .as_deref()
@@ -1642,7 +1645,7 @@ fn read_input(args: &mut InputArgs) -> Result<(TrailingInputOptions, Vec<Value>)
         "--look-at and --no-ui are for a picture: add --shot, or --frames-ms 0,100,250 for the frames after the input"
     );
     match (&args.frames_ms, &args.crop) {
-        (Some(times), crop) => check_frames(times, crop.as_deref())?,
+        (Some(times), crop) => drop(check_frames(times, crop.as_deref())?),
         (None, Some(crop)) => bail!(
             "--crop shows a part of the frames of --frames-ms 0,100,250; for one picture add `rbx sc -p 1 --crop {crop}`"
         ),
