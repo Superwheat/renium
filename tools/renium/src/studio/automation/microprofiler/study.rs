@@ -1,12 +1,16 @@
 //! What a capture says about its frames: where the time of each went, what the
 //! slow ones did more, and the scopes, scripts, draw calls and traffic behind it.
 use super::gprx::{Capture, Counter, Segment, Span, ThreadFrame, Timer, Walk};
-use super::{Question, SHARED, Whose};
+use super::{Question, Whose};
 use ahash::HashMap;
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
 
 const SLOW_FRAMES: usize = 3;
+/// A frame that lacks no more of what its threads logged is as good as whole:
+/// in heavy recordings, without the logs of so small a part, 95% of the frames
+/// wait less than a millisecond more or less.
+const KEPT: f64 = 0.9;
 const SCRIPT: &str = "Script_";
 /// The node that holds every script once, beside the threads they ran on.
 const SCRIPTS: u32 = 1;
@@ -16,7 +20,7 @@ pub(in crate::studio::automation) const VARIANTS: [&str; 2] = ["renium a", "reni
 /// Begins the label of a frame that shows a scene without one thing.
 const VIEW: &str = "'renium:";
 /// What a live server has for one of its heartbeats, 60 a second.
-const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
+pub(super) const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
 pub(in crate::studio::automation) const SWITCH: &str = "renium switch";
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
 const MAX_LABELS: usize = 64;
@@ -210,8 +214,10 @@ pub(super) struct Study {
     pub platform: String,
     walk: Walk,
     whose: Whose,
-    /// How many frames were not recorded whole, all their time and the longest.
+    /// How many frames lack too much to be counted, all their time and the longest.
     lost: (u32, f64, f64),
+    /// How many of those counted lack a little, and the most that one lacks.
+    partial: (u32, f64),
     /// The frames that switched, and whether to B or away from a variant.
     turns: Vec<(Option<bool>, usize)>,
     /// The view of a scene that a frame shows.
@@ -361,13 +367,18 @@ impl Study {
             self.last = frame.id;
             let threads = self.walk.frame(&segment, frame);
             let ms = frame.end.saturating_sub(frame.begin) as f64 * segment.cpu_ms;
-            if !self.walk.whole {
+            let kept = self.walk.kept;
+            if kept < KEPT {
                 let (frames, all, longest) = self.lost;
                 self.lost = (frames + 1, all + ms, longest.max(ms));
             }
-            let known = self.walk.follows && self.walk.whole;
+            let known = self.walk.follows && kept >= KEPT;
             if question.frame.map_or(!known, |id| id != frame.id) {
                 continue;
+            }
+            if kept < 1.0 {
+                let (frames, most) = self.partial;
+                self.partial = (frames + 1, most.max(1.0 - kept));
             }
             if ms > 0.0 {
                 let gpu = gpu.get(&frame.id).copied();
@@ -1311,6 +1322,28 @@ impl Study {
         })
     }
 
+    fn incomplete(&self) -> Option<String> {
+        let (frames, lack) = self.partial;
+        (frames > 0).then(|| {
+            format!(
+                "{frames} of the {} frames lack up to {}% of what their threads did",
+                self.rows.len(),
+                rounded((lack * 1000.0).ceil() / 10.0)
+            )
+        })
+    }
+
+    fn memory_mb(&self, top: usize) -> Value {
+        let mut memory = json!({});
+        for (name, path) in [("cpu", "memory/"), ("gpu", "memorygpu/")] {
+            let largest = self.largest(path, top / 2 + 1);
+            if !largest.is_empty() && (name == "cpu" || self.whose != Whose::Server) {
+                memory[name] = json!(largest);
+            }
+        }
+        memory
+    }
+
     fn answer(&self, question: &Question, profile: Option<&Vec<Value>>) -> Result<Value> {
         let tree = self.tree();
         if let Some(mask) = question.counter {
@@ -1330,11 +1363,14 @@ impl Study {
         if let Some(left_out) = self.left_out() {
             answer["leftOut"] = left_out;
         }
-        if self.whose == Whose::SharedServer {
-            answer["limit"] = json!(format!(
-                "Unknown: {SHARED}, so this counts only what is surely the server's. `rbx play -r -p 1 --mode play` gives the server a process of its own"
-            ));
+        if let Some(incomplete) = self.incomplete() {
+            answer["incomplete"] = json!(incomplete);
+        }
+        if self.whose == Whose::SharedServer || self.rows.is_empty() {
             answer["scripts"] = json!(self.scripts(&tree, profile, question.top));
+            if self.whose != Whose::SharedServer {
+                answer["memoryMb"] = self.memory_mb(question.top);
+            }
             return Ok(answer);
         }
         let gpu = known(&self.rows, |row| row.gpu).map(|times| mean(times.into_iter()));
@@ -1389,13 +1425,7 @@ impl Study {
             answer["parallel"] = json!(parallel);
         }
         answer["network"] = self.traffic(ms * self.frames() / 1000.0);
-        answer["memoryMb"] = json!({});
-        for (name, path) in [("cpu", "memory/"), ("gpu", "memorygpu/")] {
-            let largest = self.largest(path, question.top / 2 + 1);
-            if !largest.is_empty() && (name == "cpu" || self.whose != Whose::Server) {
-                answer["memoryMb"][name] = json!(largest);
-            }
-        }
+        answer["memoryMb"] = self.memory_mb(question.top);
         if self.whose != Whose::Server {
             answer["render"] = json!(self.passes(question.top));
         }
@@ -1454,12 +1484,24 @@ pub(super) fn views(bytes: &[u8], earlier: u64) -> Result<(Vec<Turn>, Option<Val
     Ok((scene_turns(&study), study.left_out()))
 }
 
+/// Answers from a capture and what was measured beside it, which is all there is
+/// to tell when Studio saved no frame or in a form that Renium cannot read.
 pub(super) fn study(
     bytes: &[u8],
     question: &Question,
-    profile: Option<&Vec<Value>>,
+    measured: &Value,
 ) -> Result<(Value, String)> {
-    let mut study = Study::of(bytes, question)?;
+    let beside = question.asks_all() && measured.is_object();
+    let mut unread = None;
+    let mut study = match Study::of(bytes, question) {
+        Err(error) if beside => {
+            unread = Some(format!("The recording was not read: {error:#}"));
+            let mut study = Study::new();
+            study.whose = question.whose;
+            study
+        }
+        study => study?,
+    };
     if let (Some(frame), Some(first)) = (question.frame, study.first) {
         ensure!(
             !study.rows.is_empty(),
@@ -1468,11 +1510,19 @@ pub(super) fn study(
         );
     }
     ensure!(
-        !study.rows.is_empty(),
-        "The capture holds no whole frame; measure longer with `rbx perf --seconds 5`"
+        !study.rows.is_empty() || beside || question.counter.is_some(),
+        "This capture has no frame with enough of what its threads did; {}",
+        match measured.is_object() {
+            true => "`rbx perf analyze FILE` without a filter tells what was measured beside it",
+            false => "measure with `rbx perf --seconds 5`",
+        }
     );
     let platform = std::mem::take(&mut study.platform);
-    Ok((study.summed().answer(question, profile)?, platform))
+    let mut answer = (study.summed()).answer(question, measured["scripts"].as_array())?;
+    if let Some(unread) = unread {
+        answer["note"] = json!(unread);
+    }
+    Ok((answer, platform))
 }
 
 #[cfg(test)]
@@ -1563,10 +1613,15 @@ mod tests {
             assert!(own[name].is_null() && own["memoryMb"]["gpu"].is_null());
         }
         let shared = answer(Whose::SharedServer);
-        let limit = shared["limit"].as_str().unwrap();
-        assert!(limit.contains("`rbx play -r -p 1 --mode play`"), "{limit}");
         assert!(shared["scripts"][0].as_str().unwrap().contains("Pets"));
-        for name in ["frameMs", "splitMs", "scopes", "slowestFrames", "memoryMb"] {
+        for name in [
+            "limit",
+            "frameMs",
+            "splitMs",
+            "scopes",
+            "slowestFrames",
+            "memoryMb",
+        ] {
             assert!(shared[name].is_null(), "{name}");
         }
         let undrawn = answer(Whose::Undrawn);
@@ -1673,8 +1728,7 @@ mod tests {
         segment.frames[1].whole = false;
         study.segment(segment, &question);
         let study = study.summed().answer(&question, None).unwrap();
-        // The one after a lost frame does not know what was open.
-        assert_eq!(study["frames"], 1);
+        assert_eq!(study["frames"], 2);
         assert_eq!(study["leftOut"]["frames"], 1);
         assert_eq!(study["leftOut"]["longestMs"], 10.0);
 
@@ -1688,9 +1742,53 @@ mod tests {
         let timers = [("Script", "Script_Pets")];
         study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question);
         let study = study.summed().answer(&question, None).unwrap();
-        assert_eq!(study["frames"], 2);
+        assert_eq!(study["frames"], 3);
         assert_eq!(study["leftOut"]["frames"], 1);
         assert_eq!(study["splitMs"]["scripts"], 1.0);
+        assert!(study["incomplete"].is_null());
+    }
+
+    #[test]
+    fn a_frame_that_lacks_little_is_counted_and_says_so() {
+        // The first worker runs a script again and again. What the second did in
+        // the frames from the third on was written over later.
+        let frames = |runs: u64| {
+            let frame = move |index: u64| {
+                let run = |at| [Did::Enter(at * 10, 0), Did::Leave(at * 10 + 5, 0)];
+                let late = if index > 1 { 5000 } else { 500 };
+                let other = vec![Did::Enter(late, 1), Did::Leave(late + 10, 1)];
+                (1000, vec![(0..runs).flat_map(run).collect(), other])
+            };
+            Vec::from_iter((0..5).map(frame))
+        };
+        let timers = [("Script", "Script_Coins"), ("Physics", "worldStep")];
+        let answer = |runs, whose| {
+            let question = Question {
+                whose,
+                every: false,
+                ..question(None)
+            };
+            let mut study = Study::new();
+            study.whose = whose;
+            let threads = ["RBX Worker 1", "RBX Worker 2"];
+            study.segment(sample(&timers, &threads, &frames(runs)), &question);
+            study.summed().answer(&question, None).unwrap()
+        };
+        let little = answer(40, Whose::Server);
+        assert_eq!(little["frames"], 4);
+        assert!(little["leftOut"].is_null());
+        assert_eq!(
+            little["incomplete"],
+            "3 of the 4 frames lack up to 2.5% of what their threads did"
+        );
+        assert_eq!(little["splitMs"]["scripts"], 2.0);
+
+        let much = answer(5, Whose::SharedServer);
+        assert_eq!(
+            (&much["frames"], &much["incomplete"]),
+            (&json!(1), &json!(null))
+        );
+        assert_eq!(much["leftOut"]["frames"], 3);
     }
 
     #[test]
