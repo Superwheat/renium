@@ -414,13 +414,17 @@ impl LeftAlone {
                 else {
                     return Ok(None);
                 };
-                let Some(SnapshotEntry::File(studio)) = &held else {
+                let Some(SnapshotEntry::File(there)) = &held else {
                     return Ok(None);
                 };
-                let Some(after) = edits_beside_own_changes([was, &now, studio])? else {
+                let Some(after) = edits_beside_own_changes([was, &now, there])? else {
                     return Ok(None);
                 };
-                held = Some(SnapshotEntry::file(after));
+                let after = SnapshotEntry::file(after);
+                if !self.keep_their_files((project, studio), (path, &after))? {
+                    return Ok(None);
+                }
+                held = Some(after);
             }
             match held {
                 Some(held) => taken.entries.insert(path.clone(), held),
@@ -428,6 +432,32 @@ impl LeftAlone {
             };
         }
         Ok(Some(taken))
+    }
+
+    /// Whether the scripts that Studio alone has stand in `store`, the one at
+    /// `path` with the files' edits, where Studio has their files: one of these
+    /// may move or rename what holds such a script.
+    fn keep_their_files(
+        &self,
+        (project, studio): (&ProjectSnapshot, &ProjectSnapshot),
+        (path, store): (&Path, &SnapshotEntry),
+    ) -> Result<bool> {
+        let folder = super::merge::script_folder_in_project(path)?;
+        let own = (self.changed.iter())
+            .filter(|path| is_source_path(path) && path.starts_with(&folder))
+            .filter(|path| studio.entries.contains_key(*path))
+            .filter(|path| !project.entries.contains_key(*path))
+            .collect::<Vec<_>>();
+        if own.is_empty() {
+            return Ok(true);
+        }
+        let scripts = super::merge::scripts_document(Some(store))?;
+        let files = super::merge::script_paths_of(&scripts, path)?;
+        let files = files.into_values().collect::<HashSet<_>>();
+        Ok((own.into_iter()).all(|path| {
+            files.contains(path)
+                || other_file_form(path).is_some_and(|other| files.contains(&other))
+        }))
     }
 
     /// Whether Studio held at `path` the last sync, `files`, written another
@@ -1145,6 +1175,8 @@ pub(super) fn remember_beside_edits(
 
 /// Both sides hold `project` at `paths` now, but for what is `unsent` and for
 /// the stores that they hold as they were `settled`, with the `scripts` of these.
+/// No push takes a store out of Studio, so of one that the project lost, and of
+/// what is gone with it, the last sync stays.
 pub(super) fn remember_sent(
     context: &BoundContext,
     bridge: &BridgeServer,
@@ -1157,7 +1189,19 @@ pub(super) fn remember_sent(
     let mut both = (settled.iter())
         .map(|(path, store)| Ok((path.clone(), Some(files.keep(path, store)?))))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let (named, unnamed) = (ScopeSet::new(paths), ScopeSet::new(unsent));
+    let named = ScopeSet::new(paths);
+    let has_file = |path: &Path| project.entries.contains_key(path);
+    let lost = files.hashes.keys();
+    let lost = lost.filter(|path| is_store_path(path) && named.contains(path) && !has_file(path));
+    let lost = lost.cloned().collect::<Vec<_>>();
+    let mut unsent = unsent.to_vec();
+    if !lost.is_empty() {
+        let gone = super::lost_stores::gone_with_stores(&lost, files.hashes.keys(), &has_file);
+        unsent.extend(gone.cloned());
+        unsent.extend(lost);
+    }
+    let unsent = &unsent[..];
+    let unnamed = ScopeSet::new(unsent);
     let left = |path: &Path| !named.contains(path) || unnamed.contains(path);
     let scripts = unsent.iter().any(|path| is_source_path(path));
     if scripts || (files.hashes.keys()).any(|path| is_store_path(path) && left(path)) {
@@ -2740,6 +2784,8 @@ pub(crate) struct MergedEntry {
     pub(crate) studio_changed: bool,
     pub(crate) aligned_studio: Option<SettingsBytecode>,
     pub(crate) editor_script_paths: Option<HashMap<String, PathBuf>>,
+    /// What the files name by another path than the last sync or Studio.
+    pub(crate) named_otherwise: Vec<NamedOtherwise>,
 }
 
 pub(crate) struct SnapshotSides<'a> {

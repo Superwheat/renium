@@ -43,10 +43,10 @@ use crate::settings::bytecode::{
     encode_settings_bytecode,
 };
 use crate::settings::equivalence::{
-    align_equivalent_values, align_reconciliation_protected_workspace_cameras,
+    NamedOtherwise, align_equivalent_values, align_reconciliation_protected_workspace_cameras,
     align_settings_ids_to_reference, canonicalize_settings_property_names, drop_settings_document,
     drop_settings_documents, follow_moved_targets, is_reconciliation_protected_workspace_camera,
-    persistent_identity, persistent_identity_index, reconciliation_maps_equal,
+    named_otherwise, persistent_identity, persistent_identity_index, reconciliation_maps_equal,
     reconciliation_property_is_derived, reconciliation_property_value,
     reconciliation_property_values_equal, reconciliation_store_maps_equal,
     reconciliation_store_values_map_equal, reconciliation_values_equal,

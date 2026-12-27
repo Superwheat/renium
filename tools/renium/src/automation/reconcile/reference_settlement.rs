@@ -23,6 +23,7 @@ use crate::settings::bytecode::{
     strict_reference_path,
 };
 use crate::settings::instance::rows_by_id;
+use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 
 fn is_store_path(path: &Path) -> bool {
     path.file_name()
@@ -381,10 +382,14 @@ fn broken_references(
         if needles.is_empty() {
             continue;
         }
-        let Some(document) = SettingsBytecode::decode_if_contains_any_string_set(bytes, &needles)?
+        let Some(mut document) =
+            SettingsBytecode::decode_if_contains_any_string_set(bytes, &needles)?
         else {
             continue;
         };
+        if restored.contains_key(path) {
+            stabilize_settings_reference_ids(&mut document);
+        }
         let Some(holder_service) = store_service(&document).map(str::to_string) else {
             continue;
         };
@@ -619,8 +624,13 @@ fn lost_targets(
 
 /// A side that removed an instance refers to it in no other store either,
 /// which is no change of its own. Where the merge keeps the instance, those
-/// references come back as the other side has them.
-fn refer_to_what_stayed(outcome: &mut MergeOutcome<'_>, baseline: &ProjectSnapshot) -> Result<()> {
+/// references come back as the other side has them. A store's own merge has
+/// done so for its own references, except to what is `restored` since.
+fn refer_to_what_stayed(
+    outcome: &mut MergeOutcome<'_>,
+    baseline: &ProjectSnapshot,
+    restored: &BTreeMap<PathBuf, HashMap<String, ConflictSide>>,
+) -> Result<()> {
     let sides = outcome.sides;
     let changed = outcome.changes.editor.union(&outcome.changes.studio);
     let changed = changed.filter(|path| is_store_path(path)).cloned();
@@ -658,8 +668,15 @@ fn refer_to_what_stayed(outcome: &mut MergeOutcome<'_>, baseline: &ProjectSnapsh
             continue;
         }
         let mut holders = BTreeMap::new();
-        let none = BTreeMap::new();
-        let references = broken_references(&baseline.entries, &stayed, &none, &mut holders)?;
+        let own = (stayed.values())
+            .filter(|removed| restored.contains_key(&removed.store))
+            .map(|removed| {
+                let ids = (removed.base.instances.iter())
+                    .map(|instance| (instance.settings_id.clone(), ConflictSide::Editor));
+                (removed.store.clone(), ids.collect())
+            })
+            .collect();
+        let references = broken_references(&baseline.entries, &stayed, &own, &mut holders)?;
         let mut removed_there = Side::new(side);
         let mut cleared = BTreeMap::<PathBuf, Vec<BrokenReference>>::new();
         for reference in references {
@@ -844,27 +861,21 @@ pub(super) fn settle_references_between_stores(
     };
     let mut outcome = MergeOutcome {
         sides,
-        merged: &mut *merged,
-        changes: &mut *changes,
+        merged,
+        changes,
     };
-    refer_to_what_stayed(&mut outcome, baseline)?;
     let mut restored = BTreeMap::<PathBuf, HashMap<String, ConflictSide>>::new();
     loop {
-        let lost = lost_targets(baseline, merged, changes)?;
+        let lost = lost_targets(baseline, outcome.merged, outcome.changes)?;
         if lost.is_empty() {
-            return Ok(());
+            break;
         }
         let mut holders = BTreeMap::new();
-        let broken = broken_references(merged, &lost, &restored, &mut holders)?;
+        let broken = broken_references(outcome.merged, &lost, &restored, &mut holders)?;
         if broken.is_empty() {
-            return Ok(());
+            break;
         }
         let settlement = decide(broken, &lost, &holders, sides, conflicts)?;
-        let mut outcome = MergeOutcome {
-            sides,
-            merged,
-            changes,
-        };
         for (store, cleared) in settlement.clears {
             if let Some(document) = holders.remove(&store) {
                 outcome.clear_references(&store, document, cleared)?;
@@ -885,7 +896,115 @@ pub(super) fn settle_references_between_stores(
                 .extend(added.into_iter().map(|id| (id, side)));
         }
         if !gained {
-            return Ok(());
+            break;
         }
     }
+    refer_to_what_stayed(&mut outcome, baseline, &restored)
+}
+
+/// A store of the files can be from another time, as one that Git brought back,
+/// or have been away while a target moved, and then names it where nothing
+/// stands any more. It takes the path of the last sync or of Studio, where one
+/// of these leads to something, and to the target where the files know its id.
+pub(super) fn refer_to_where_it_stands(
+    merged: &mut BTreeMap<PathBuf, SnapshotEntry>,
+    otherwise: Vec<(PathBuf, Vec<NamedOtherwise>)>,
+    changes: &mut MergeChanges,
+) -> Result<()> {
+    const PATH: [&str; 2] = ["pathSegments", "pathOrdinals"];
+    let mut trees = HashMap::new();
+    for (path, names) in otherwise {
+        let mut leading = Vec::new();
+        for named in names {
+            let id = named.held.as_object().and_then(reference_id);
+            let mut leads = |reference: &Value| {
+                let there = standing_at(reference, merged, &mut trees)?;
+                Ok::<_, anyhow::Error>(there.is_some_and(|there| id.is_none_or(|id| id == there)))
+            };
+            if leads(&named.held)? {
+                continue;
+            }
+            for other in &named.others {
+                if leads(other)? {
+                    leading.push((PATH.map(|key| (key, other.get(key).cloned())), named));
+                    break;
+                }
+            }
+        }
+        if leading.is_empty() {
+            continue;
+        }
+        let mut document = settings_document(merged.get(&path))?;
+        let rows = document.rows_of_ids();
+        let mut renamed = false;
+        for (place, named) in leading {
+            let held = (rows.get(&named.settings_id))
+                .and_then(|row| document.instances[*row].properties.get_mut(&named.property))
+                .filter(|held| PATH.iter().all(|key| held.get(key) == named.held.get(key)))
+                .and_then(Value::as_object_mut);
+            let Some(held) = held else {
+                continue;
+            };
+            for (key, value) in place {
+                match value {
+                    Some(value) => held.insert(key.to_string(), value),
+                    None => held.remove(key),
+                };
+            }
+            renamed = true;
+        }
+        if renamed {
+            let store = SnapshotEntry::file(encode_settings_bytecode(&document)?);
+            merged.insert(path.clone(), store);
+            changes.editor.insert(path);
+        }
+    }
+    Ok(())
+}
+
+/// A store with the children of each of its instances.
+type StoreTree = (Arc<SettingsBytecode>, Vec<Vec<usize>>);
+
+/// The id of the instance that `merged` has at the path of `reference`, with
+/// the `trees` of the services read so far.
+fn standing_at<'a>(
+    reference: &Value,
+    merged: &BTreeMap<PathBuf, SnapshotEntry>,
+    trees: &'a mut HashMap<String, Option<StoreTree>>,
+) -> Result<Option<&'a str>> {
+    let reference = reference.as_object().context("A reference is an object")?;
+    let Some((segments, ordinals)) = strict_reference_path(reference)? else {
+        return Ok(None);
+    };
+    let Some((service, below)) = segments.split_first() else {
+        return Ok(None);
+    };
+    if !trees.contains_key(service) {
+        let is_its = |path: &Path| {
+            is_store_path(path)
+                && crate::project::storage::store_service_name(path).as_ref() == Some(service)
+        };
+        let tree = match merged.iter().find(|(path, _)| is_its(path)) {
+            Some((_, SnapshotEntry::File(store))) => {
+                let store = SettingsBytecode::held_structure(store)?;
+                let children = settings_children_by_parent(&store);
+                Some((store, children))
+            }
+            _ => None,
+        };
+        trees.insert(service.clone(), tree);
+    }
+    let Some((store, children)) = &trees[service] else {
+        return Ok(None);
+    };
+    let mut row = editor_service_root_index(store, service);
+    for (index, name) in below.iter().enumerate() {
+        let nth = ordinals.as_ref().map_or(1, |ordinals| ordinals[index + 1]);
+        row = row.and_then(|row| {
+            let mut named =
+                (children[row].iter()).filter(|row| store.instances[**row].name == *name);
+            named.nth(nth - 1).copied()
+        });
+    }
+    Ok(row.map(|row| store.instances[row].settings_id.as_str()))
 }

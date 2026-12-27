@@ -10288,6 +10288,58 @@ pub(crate) fn align_equivalent_values(
     }
 }
 
+/// A property of the files that names an instance by another path than the last
+/// sync or Studio, which have the `others`.
+pub(crate) struct NamedOtherwise {
+    pub(crate) settings_id: String,
+    pub(crate) property: String,
+    pub(crate) held: Value,
+    pub(crate) others: Vec<Value>,
+}
+
+fn reference_path(value: &Value) -> Option<[Option<&Value>; 2]> {
+    let reference = value.as_object()?;
+    (reference.get("_type")? == "Ref")
+        .then(|| ["pathSegments", "pathOrdinals"].map(|key| reference.get(key)))
+}
+
+/// The references of `files` that one of the `others` has by another path.
+pub(crate) fn named_otherwise(
+    files: &SettingsBytecode,
+    others: &[&SettingsBytecode],
+) -> Vec<NamedOtherwise> {
+    let rows = (others.iter())
+        .map(|other| crate::settings::instance::rows_by_id(&files.instances, &other.instances))
+        .collect::<Vec<_>>();
+    let mut named = Vec::new();
+    for (row, instance) in files.instances.iter().enumerate() {
+        for (property, held) in &instance.properties {
+            let path = reference_path(held);
+            if !path.is_some_and(|[names, _]| names.is_some()) {
+                continue;
+            }
+            let there = others
+                .iter()
+                .zip(&rows)
+                .filter_map(|(other, rows)| other.instances[rows[row]?].properties.get(property));
+            let there = there.filter(|other| {
+                let other = reference_path(other);
+                other != path && other.is_some_and(|[names, _]| names.is_some())
+            });
+            let others = there.cloned().collect::<Vec<_>>();
+            if !others.is_empty() {
+                named.push(NamedOtherwise {
+                    settings_id: instance.settings_id.clone(),
+                    property: property.clone(),
+                    held: held.clone(),
+                    others,
+                });
+            }
+        }
+    }
+    named
+}
+
 /// Has the last sync name the target of a reference by the path of the side
 /// that moved the target since, the files' before Studio's, and with it each
 /// side that still names the target as the last sync did.
@@ -10295,11 +10347,6 @@ pub(crate) fn follow_moved_targets(
     synced: &mut SettingsBytecode,
     sides: [&mut SettingsBytecode; 2],
 ) {
-    fn path(value: &Value) -> Option<[Option<&Value>; 2]> {
-        let reference = value.as_object()?;
-        (reference.get("_type")? == "Ref")
-            .then(|| ["pathSegments", "pathOrdinals"].map(|key| reference.get(key)))
-    }
     let mut moves = Vec::new();
     {
         let rows = sides.each_ref().map(|side| {
@@ -10311,7 +10358,7 @@ pub(crate) fn follow_moved_targets(
         for (row, instance) in synced.instances.iter().enumerate() {
             let rows = (rows.each_ref()).map(|rows| rows.get(instance.settings_id.as_str()));
             for (name, value) in &instance.properties {
-                let Some(synced) = path(value) else {
+                let Some(synced) = reference_path(value) else {
                     continue;
                 };
                 let same = [0, 1].map(|side| {
@@ -10320,7 +10367,8 @@ pub(crate) fn follow_moved_targets(
                         reconciliation_store_values_equal(service, value, held, false)
                     })
                 });
-                let is_moved = |held: &&&Value| path(held).is_some_and(|path| path != synced);
+                let is_moved =
+                    |held: &&&Value| reference_path(held).is_some_and(|path| path != synced);
                 if let Some(moved) = same.iter().flatten().find(is_moved) {
                     let sides = [0, 1].map(|side| same[side].and(rows[side].copied()));
                     moves.push((row, sides, name.clone(), (*moved).clone()));
