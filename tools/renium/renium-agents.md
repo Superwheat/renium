@@ -53,7 +53,7 @@ Do what was asked and nothing more. See each asked thing work once, then stop: o
 ## Play
 
 - **One start.** With two players it takes 20 s, a check in it one or two. See everything in that Play: the other cases, the phone and the PC (`dev set "Samsung Galaxy A06" off --shot`), what is saved (`saved(me)`, after `play --leave -p 2` also `saved("Player2")`: the next join loads just that). Then put right what was wrong:
-  - The interface: values you give elements of StarterGui with `bs` or `ba - --push`, and elements you add there, show in the running Play at once, also in the cards and rows its scripts cloned from a template. `play` in the reply says so, `sc -p 1` in the same message shows it. No new start.
+  - The interface: values you give elements of StarterGui with `bs` or `ba - --push`, and elements you add there, show at once in the Play you started, also in the cards and rows its scripts cloned from a template. `play` in the reply says so, `sc -p 1` in the same message shows it. No new start.
   - A number in a script (camera, distance, speed, time, color): try it in that Play with `lc` or `l --server` and a picture, several values in one message, and write the one that fits into the file. You have seen it: no new start.
   - Other code, and elements you remove or rename: read all replies and pictures first, put everything right in one message, then one `play -r --push`, with `-p 1` where one player is enough, and only the checks that failed.
 - **Saves:** when joining, playing or leaving can change player data, start every test with `--saves copy` (on a Mac use a place that is not published). The game reads its real saves, writes go to a copy, and the next start goes on with it. Badges are held back too; messages to other servers stay real.

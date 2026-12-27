@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::sessions;
 use crate::editor::types::EditedValues;
 use crate::studio::bridge::{BridgeServer, BridgeTarget};
 
@@ -12,7 +13,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Gives the values that `edited` names in StarterGui of the Edit window
 /// `edit`, and the elements `added` there, to the windows of its Play, and
-/// tells what these show of them.
+/// tells what these show of them. A Play that the user or another agent
+/// started stays as it is.
 pub(crate) fn show(
     bridge: &BridgeServer,
     edit: &str,
@@ -27,6 +29,10 @@ pub(crate) fn show(
     if clients.is_empty() {
         return None;
     }
+    let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
+    if !(servers.iter()).any(|server| sessions::is_own(edit, &server.id)) {
+        return Some("you did not start the running Play, so it keeps its look".to_string());
+    }
     let named = json!({ "edited": edited, "added": added });
     let read = call("editedInterface", named, BridgeTarget::Edit, edit).ok()?;
     let given = json!({ "edits": read["edits"], "added": read["added"] });
@@ -39,7 +45,7 @@ pub(crate) fn show(
         .collect::<Vec<_>>();
     // Its values reach the clients, which tell by the ones before what a
     // script has changed: so the server comes last.
-    for server in bridge.play_runtimes(BridgeTarget::Server, Some(edit)) {
+    for server in servers {
         let shows = "showEditedInterface";
         let _ = call(shows, given.clone(), BridgeTarget::Server, &server.id);
     }
