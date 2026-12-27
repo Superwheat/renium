@@ -135,7 +135,7 @@ impl<'p> Created<'p> {
             let mut stores = created.stores.iter();
             !stores.any(|store| store.service == *service)
         };
-        if of_service.keys().any(|service| unprepared(service)) {
+        if of_service.keys().any(unprepared) {
             for (path, entry) in stores_of(desired) {
                 if let SnapshotEntry::File(bytes) = entry
                     && !prepared.contains_key(path)

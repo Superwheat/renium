@@ -406,10 +406,27 @@ fn as_opened(
     for row in &opened.instances {
         left.remove(row.settings_id.as_str());
     }
+    let mut renamed = HashMap::new();
+    // One that alone has the name of one the files have elsewhere is that one,
+    // and not what stands in its place now.
+    if assumed == Assumed::All {
+        let is_known = |row: &&SettingsBytecodeInstance| ids.contains(row.settings_id.as_str());
+        let is_left = |row: &&SettingsBytecodeInstance| left.contains_key(&*row.settings_id);
+        let was = ids_by_name(known.instances.iter().filter(is_left));
+        let is = ids_by_name(opened.instances.iter().filter(|row| !is_known(row)));
+        let moved = (is.into_iter())
+            .filter_map(|(name, id)| Some((id?.to_string(), was.get(&name).copied()??)))
+            .collect::<HashMap<_, _>>();
+        for row in &mut opened.instances {
+            if let Some(id) = moved.get(&row.settings_id) {
+                left.remove(id);
+                renamed.extend([give(row, Some((*id).to_string()))]);
+            }
+        }
+    }
     // The import tells an instance that has another name now, where the
     // alignment leaves it alone. Studio may still have it where the files had
     // not all.
-    let mut renamed = HashMap::new();
     for (row, given) in opened.instances.iter_mut().zip(given) {
         if ids.contains(row.settings_id.as_str()) {
             continue;
@@ -440,6 +457,20 @@ fn as_opened(
         }
     }
     Ok(Some(opened))
+}
+
+/// The ids of the `rows` by their names and classes, none for those that more
+/// than one has.
+fn ids_by_name<'a>(
+    rows: impl Iterator<Item = &'a SettingsBytecodeInstance>,
+) -> HashMap<(&'a str, &'a str), Option<&'a str>> {
+    let mut ids = HashMap::new();
+    for row in rows {
+        (ids.entry((row.name.as_str(), row.class_name.as_str())))
+            .and_modify(|id| *id = None)
+            .or_insert(Some(row.settings_id.as_str()));
+    }
+    ids
 }
 
 fn refer_by_new_ids(store: &mut SettingsBytecode, renamed: &HashMap<String, String>) {
@@ -1516,6 +1547,40 @@ mod tests {
                 assert_eq!(ids, ["debug:2", "editor:7", "debug:4"]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_file_tells_what_unsaved_work_moved_from_what_it_replaced() -> Result<()> {
+        let store = |below: &[(&str, &str, usize)]| {
+            let root = SettingsBytecodeInstance::new(
+                "1".into(),
+                "ServerStorage".into(),
+                "ServerStorage".into(),
+                None,
+            );
+            let below = below.iter().map(|(id, name, parent)| {
+                let (id, name) = ((*id).into(), (*name).into());
+                SettingsBytecodeInstance::new(id, name, "Folder".into(), Some(*parent))
+            });
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances: std::iter::once(root).chain(below).collect(),
+            }
+        };
+        let known = store(&[("2", "Shop", 0), ("3", "Price", 0)]);
+        // The import takes the one new child for the one that is gone.
+        let place = store(&[("2", "Shop", 0), ("3", "Deleted", 0), ("4", "Price", 1)]);
+        let place = encode_settings_bytecode(&place)?;
+        let now = ["1", "2", "3"].map(str::to_string).into();
+        let opened = as_opened(&known, (&place, &now), Assumed::All)?.unwrap();
+        let id = |name: &str| {
+            let mut rows = opened.instances.iter();
+            rows.find(|row| row.name == name)
+                .map(|row| row.settings_id.as_str())
+        };
+        assert_eq!(id("Price"), Some("3"));
+        assert!(id("Deleted").is_some_and(|id| id.starts_with(OPENED_ID)));
         Ok(())
     }
 }
