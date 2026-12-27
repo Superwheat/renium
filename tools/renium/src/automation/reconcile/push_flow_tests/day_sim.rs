@@ -2490,7 +2490,11 @@ fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
         day.write_older_stores()?;
         match known {
             true => _ = day.pull(&[])?,
-            false => fs::remove_dir_all(day.root.join(".renium"))?,
+            false => {
+                // A pull deletes its stage in there in the background.
+                crate::system::files::wait_for_discards();
+                fs::remove_dir_all(day.root.join(".renium"))?;
+            }
         }
         let mut added = day.studio.borrow().nodes["rest"].clone();
         added.name = "Added".into();
@@ -2605,6 +2609,37 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
         let told = day.run(command);
         let source = day.studio.borrow().nodes["rest"].source.clone();
         assert_eq!(source, edited, "{command}: {answer}, {told:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("box", "Box", "Folder", "root"),
+                ("part", "Part", "ModuleScript", "box"),
+                ("tool", "Tool", "ModuleScript", "root2"),
+            ],
+        )?;
+        day.move_row("box", ["ReplicatedStorage", "ServerStorage"], "root2")?;
+        day.move_row("tool", ["ServerStorage"; 2], "box")?;
+        let file = "src/ServerStorage/Box/Tool.luau";
+        fs::write(day.root.join(file), "return 1\n")?;
+        let edited = Some("return 2\n".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("tool").unwrap()).source = edited.clone();
+        let answer = day.run("pl")?;
+        assert!(
+            answer.contains(&format!("\"conflicts\":[\"{file}\"]")),
+            "{answer}"
+        );
+        let told = day.run(command);
+        let source = day.studio.borrow().nodes["tool"].source.clone();
+        assert_eq!(source, edited, "{command}: {told:?}");
+        assert_eq!(fs::read_to_string(day.root.join(file))?, "return 1\n");
     }
     Ok(())
 }
