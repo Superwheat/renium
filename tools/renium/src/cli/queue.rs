@@ -137,6 +137,8 @@ pub(crate) enum Ground {
     Needs,
     /// Asks a Play that runs, whatever state it is in.
     Asks,
+    /// Ends it for a player or for all, and with it what is still to be seen.
+    Ends,
     /// Shows it as it is, or has nothing to do with it.
     Leaves,
 }
@@ -155,6 +157,7 @@ pub(crate) fn ground(args: &[String]) -> Ground {
         {
             Ground::Lays
         }
+        Ok(Commands::StartStopPlay(play)) if play.stop || play.leave => Ground::Ends,
         Ok(Commands::ExecuteLuau(luau)) if !luau.edit => Ground::Asks,
         Ok(Commands::ExecuteClientLuau(_)) => Ground::Asks,
         Ok(Commands::Shot(shot)) if shot.run.is_some() && !shot.studio => Ground::Needs,

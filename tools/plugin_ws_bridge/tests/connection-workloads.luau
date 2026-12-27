@@ -31,6 +31,16 @@ local function signal()
 end
 
 local timers = {}
+local waiting = {}
+local function framesOf(seconds, count)
+	for _ = 1, count do
+		local threads = waiting
+		waiting = {}
+		for _, thread in threads do
+			scheduler.spawn(thread, seconds)
+		end
+	end
+end
 local destroyedSignals = 0
 local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnection.module.luau"), {
 	environment = {
@@ -38,6 +48,10 @@ local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnectio
 			spawn = scheduler.spawn,
 			delay = function(seconds, callback)
 				timers[#timers + 1] = { seconds = seconds, callback = callback }
+			end,
+			wait = function()
+				table.insert(waiting, coroutine.running())
+				return coroutine.yield()
 			end,
 		},
 		Instance = { new = function(className)
@@ -200,6 +214,21 @@ assert(reconnect.seconds == 2, "tries without an answer become rarer")
 reconnect.callback()
 sockets[#sockets].Opened:Fire()
 assert(config.hasOpenChannel())
+for _, seconds in { 1, 0.05 } do
+	table.clear(timers)
+	sockets[#sockets].Closed:Fire()
+	reconnectTimer().callback()
+	local slow = sockets[#sockets]
+	table.clear(timers)
+	framesOf(seconds, if seconds < 0.1 then 159 else 79)
+	assert(slow.closes == 0, "few frames went by, however long they took")
+	framesOf(seconds, 3)
+	assert(slow.closes == 1, "a connection that never opens is given up")
+	reconnectTimer().callback()
+	sockets[#sockets].Opened:Fire()
+	framesOf(seconds, 200)
+	assert(config.hasOpenChannel(), "one that opened stays")
+end
 failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
@@ -240,8 +269,8 @@ do
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
 	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tfunction Config%.endPush.-\n\tend\n"))
-	luau.load(`local Config, editorSync, commitPush = ... {ends} {source}`)(methods, {
-		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
+	luau.load(`local Config, leases, editorSync, commitPush = ... {ends} {source}`)(methods, {
+		with = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
 	local answer = methods.handleMethod("give", following("give"), nil, "lease")
@@ -322,6 +351,20 @@ do
 		assert(not change(left) and applied.commitResult == nil, "Renium has something to do before the commit")
 	end
 	assert(not change({}, { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }) and applied.commitResult == nil)
+end
+do
+	local loaded = 0
+	local source = assert(runtimeSource:match("local function whenNeeded%b().-\n\tend\n"))
+	local view = luau.load(`local requireChildModule = ... {source} return whenNeeded("BridgeView", "seen ")`)(function(name)
+		assert(name == "BridgeView")
+		loaded += 1
+		return { create = function(seen)
+			return { release = function() return 2 end, look = function(at) return seen .. at end }
+		end }
+	end)
+	local look = view.look
+	assert(view.release() == 0 and loaded == 0, "letting go of nothing must load nothing")
+	assert(look("A") == "seen A" and view.look("B") == "seen B" and view.release() == 2 and loaded == 1)
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end

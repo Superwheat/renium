@@ -4,13 +4,14 @@ local QUIET_SECONDS = 0.3
 local LOOK_SECONDS = 0.25
 local SPAWN_SECONDS = 5
 local JOIN_SECONDS = 60
-local LONGEST_FRAME = 0.1
+local LONGEST_FRAME = 0.15
 local FLOOR_REACH = Vector3.new(0, -20, 0)
 local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
 local FALL_SPEED = -20
+local NO_CHARACTER = "has no character"
 
 local OFF_THE_FLOOR_ON_PURPOSE = {
 	Swimming = true,
@@ -242,7 +243,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		end
 	end
 
-	function api.playerState(params)
+	local function stateNow(params)
 		if hasLeft() then
 			return { ok = true, waiting = "has left the game", hasLeft = true }
 		end
@@ -262,7 +263,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				waiting = nil
 			end
 		elseif quiet < (if spawns then SPAWN_SECONDS else QUIET_SECONDS) then
-			waiting = "has no character"
+			waiting = NO_CHARACTER
 		end
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
@@ -288,6 +289,21 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 				state.waiting = `is behind {cover}, which covers the screen; \`rbx wait -p 1 'not {cover}'\` waits for the end of it`
 				state.isCovered = true
 			end
+		end
+		return state
+	end
+
+	-- Answers in the frame that ends the wait, or after `within` seconds, and at
+	-- once when only the server can say whether a character comes at all.
+	local function goesOn(params, state)
+		local asksBack = params.spawns == nil and state.waiting == NO_CHARACTER and played - latestAt >= QUIET_SECONDS
+		return state.waiting and not state.hasLeft and not asksBack
+	end
+	function api.playerState(params)
+		local asked, state = os.clock(), stateNow(params)
+		while goesOn(params, state) and os.clock() - asked < (params.within or 0) do
+			task.wait()
+			state = stateNow(params)
 		end
 		return state
 	end

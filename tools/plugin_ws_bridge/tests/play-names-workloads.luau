@@ -1034,6 +1034,8 @@ local report = held(player)
 assert(report["Players/Player_7"].Coins == 3 and report["Top/7"] == 12, "each key of the player")
 assert(report["Players/Player_77"] == nil and report["Settings/all"] == nil, "no key of anybody else")
 has(held((join("Bob", -1))), "no key with Bob or -1 in it; its keys: ", "a player without a key")
+has(held("Player2"), "no key with Player2 or -2 in it", "a player who has left the test")
+has(whyOf((get({ "p2" })), "p2").why, 'saved("Player2") has the saves', "what tells of a player who left")
 
 studio("client")
 player = join("Ann", 7)
