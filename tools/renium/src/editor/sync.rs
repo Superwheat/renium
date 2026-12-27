@@ -3806,6 +3806,10 @@ const TARGETED_STORE_MIN_BYTES: usize = if cfg!(test) { 1 } else { 256 * 1024 };
 /// the import that brings them; fewer are read with the others.
 const LEFT_NEW_ROWS_MIN: usize = if cfg!(test) { 1 } else { 1024 };
 
+/// That import converts the whole store, so the new ones are at least one in
+/// this many of its instances.
+const LEFT_NEW_ROWS_SHARE: usize = if cfg!(test) { usize::MAX } else { 8 };
+
 /// The stores a push of chosen instances names, each read for those
 /// instances and for what the collection reads beside them: what stands
 /// under them where the push takes it along, their ancestors, the namesakes
@@ -3970,7 +3974,7 @@ pub(crate) fn document_of_targets(
     }
     let mut new = HashSet::new();
     let below = |index: &usize| read[*index] && !chosen(&document.instances[*index]);
-    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN
+    if (0..count).filter(below).count() >= LEFT_NEW_ROWS_MIN.max(count / LEFT_NEW_ROWS_SHARE)
         && let Some(synced) = synced()
     {
         let synced = (synced.instances.iter())

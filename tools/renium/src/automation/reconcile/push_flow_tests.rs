@@ -5271,6 +5271,54 @@ fn a_push_by_id_takes_what_moved_to_another_service_from_its_old_one() -> Result
     Ok(())
 }
 
+/// What a request reads early and what it asks meanwhile share one result, and
+/// neither waits for a thread that waits for it.
+#[test]
+fn an_edit_read_ahead_answers_the_request_that_asks_meanwhile() -> Result<()> {
+    use crate::tests::support::settings_instance;
+
+    let fixture = Fixture::new()?;
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = PathBuf::from(&context.root);
+    let stores = [PathBuf::from("instances/ReplicatedStorage.renium")];
+    let mut document = SettingsBytecode::read_file(&root.join(&stores[0]))?;
+    document.instances.truncate(1);
+    for row in 0..5000 {
+        let (id, name) = (format!("id{row}"), format!("Part{row}"));
+        let row = settings_instance(&id, &name, "Folder", Some(0));
+        document.instances.push(row);
+    }
+    let write = |document: &SettingsBytecode| -> Result<()> {
+        let bytes = encode_settings_bytecode(document)?;
+        crate::system::files::atomic_write_file(&root.join(&stores[0]), &bytes)
+    };
+    let paths = stores.iter().cloned().collect();
+    write(&document)?;
+    let before = capture_snapshot(&root, &stores)?;
+    remember_pushed(context, bridge, &stores, &before)?;
+    let mut edit = history::SyncHistory::begin(&root, Path::new("src"), &before, &paths)?;
+    document.instances.pop();
+    write(&document)?;
+    let after = capture_snapshot(&root, &stores)?;
+    let edit = edit.commit(&after, &ProjectSnapshot::default())?;
+    let edit = json!({"entry": edit, "later": [], "taken_in": []});
+    let synced = synced_files(context, bridge)?;
+    let (done, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..300 {
+            let edit = serde_json::from_value::<SentEdit>(edit.clone())?;
+            edit.read_ahead(&root, synced.clone());
+            done.send(edit.names_untold(&root, &synced, |_| None)?)?;
+        }
+        anyhow::Ok(())
+    });
+    for round in 0..300 {
+        let answer = answers.recv_timeout(Duration::from_secs(20));
+        assert_eq!(answer, Ok(false), "round {round}");
+    }
+    Ok(())
+}
+
 /// An edit of one of same-named siblings goes by a merge only below a parent
 /// whose children Studio may have in another order, or where a sync sent it
 /// before.
