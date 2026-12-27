@@ -224,9 +224,10 @@ pub(crate) fn rows_by_id(
 /// Studio puts an instance that gets a new parent after the children that
 /// parent already has, and a store counts same-named siblings in document
 /// order. This gives `document` the order Studio ends up with: the instances
-/// that have the parent they have in `before` come first and the ones whose
-/// parent changed follow, both in the order `before` holds them, and the
-/// ones `before` does not hold come last. An instance that would then sit
+/// that have the parent they have in `before` come first, in the order `before`
+/// holds them, the ones whose parent changed follow, and the ones `before` does
+/// not hold come last, both as `document` holds them: `before` may hold the
+/// children of two parents in any order. An instance that would then sit
 /// before its parent follows the parent instead, ahead of the parent's later
 /// children. Returns the new index of every old index when the order changed.
 pub(crate) fn order_reparented_instances_last(
@@ -252,8 +253,10 @@ pub(crate) fn order_reparented_instances_last(
             let key = match was {
                 Some(was) => {
                     let parent = instance.parent_index.map(|parent| stood[parent]);
-                    let same = parent == before.instances[*was].parent_index.map(Some);
-                    (usize::from(!same), *was)
+                    match parent == before.instances[*was].parent_index.map(Some) {
+                        true => (0, *was),
+                        false => (1, index),
+                    }
                 }
                 None => (2, index),
             };

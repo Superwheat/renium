@@ -2111,9 +2111,12 @@ fn store_after(
     took: Option<(&Path, &studio_order::Took)>,
 ) -> Result<Vec<u8>> {
     let after = with_change(held, sides, (None, unsent))?;
+    if same_structure_frame(&held.bytes, &after.bytes) {
+        return Ok(after.bytes.to_vec());
+    }
     let took = took.unwrap_or((Path::new(""), studio_order::Took::PUSH));
-    let stores = [held, &after, sides[1]].map(|store| store.bytes.as_slice());
-    let ordered = studio_order::stood_behind(stores, took)?;
+    let stores = [held, &after].map(|store| store.bytes.as_slice());
+    let ordered = studio_order::stood_behind(stores, Some(&sides[1].rows()?.at), took)?;
     Ok(ordered.unwrap_or_else(|| after.bytes.to_vec()))
 }
 
