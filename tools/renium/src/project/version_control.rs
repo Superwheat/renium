@@ -3394,11 +3394,23 @@ pub(crate) fn rows_placed_apart(
         return Ok(None);
     };
     let apart = |sides: [&StoreSide; 2], at: &[Option<usize>]| {
+        let [mine, theirs] = sides.map(|side| &side.structure.instances);
+        let one = Arc::ptr_eq(&sides[0].structure, &sides[1].structure);
+        let same_place = |row: usize, at: usize| {
+            let parents = [mine[row].parent_index, theirs[at].parent_index];
+            mine[row].name == theirs[at].name
+                && mine[row].class_name == theirs[at].class_name
+                && match parents {
+                    [Some(row), Some(at)] => mine[row].settings_id == theirs[at].settings_id,
+                    parents => parents == [None, None],
+                }
+        };
         let same = |row: usize, at: usize| {
             sides[0].digests[row] == sides[1].digests[at]
                 && sides[0].unique_ids[row] == sides[1].unique_ids[at]
+                && (one || same_place(row, at))
         };
-        (at.iter().enumerate())
+        (at.par_iter().enumerate())
             .filter(|(row, at)| at.is_none_or(|at| !same(*row, at)))
             .map(|(row, _)| row)
             .collect::<Vec<_>>()

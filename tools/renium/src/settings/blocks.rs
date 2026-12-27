@@ -2664,7 +2664,8 @@ impl<'a> BlockStore<'a> {
 
     /// `blocks_held_by`, or where not `by_name` whether the rows have the same
     /// digests in both: those tell a reference by an id or a path as it is
-    /// written, whatever it names.
+    /// written, whatever it names. Where each instance stands at its row in
+    /// both then, only the values are said to be the same.
     pub(crate) fn blocks_beside(&self, other: &BlockStore<'_>, by_name: bool) -> Result<Vec<bool>> {
         let framed = (self.blocks.iter().enumerate())
             .map(|(index, mine)| {
@@ -2696,11 +2697,11 @@ impl<'a> BlockStore<'a> {
         let root = root.map(|root| root.name.as_str());
         (framed.into_par_iter().enumerate())
             .map(|(index, framed)| {
-                if !framed || !self.blocks[index].rows().all(same) {
-                    return Ok(false);
+                if !framed || in_place {
+                    return Ok(framed);
                 }
-                if in_place {
-                    return Ok(true);
+                if !self.blocks[index].rows().all(same) {
+                    return Ok(false);
                 }
                 let open = self.open_block(index)?;
                 let (named, alike) = self.block_references((&open, index), root)?;
