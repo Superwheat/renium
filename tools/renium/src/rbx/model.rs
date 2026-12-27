@@ -1100,7 +1100,7 @@ pub(crate) fn source_only_settings_document(
     service_dir: &Path,
     service: &str,
 ) -> Result<SettingsBytecode> {
-    let (mut document, files) = source_settings_document(service_dir, service, None, &[])?;
+    let (mut document, files) = source_settings_document(service_dir, service, None, &[], None)?;
     for (instance, file) in document.instances.iter_mut().zip(files) {
         if let Some(file) = file {
             let text = fs::read_to_string(&file)
@@ -1113,7 +1113,7 @@ pub(crate) fn source_only_settings_document(
 
 /// `source_only_settings_document` without the texts of the scripts.
 pub(crate) fn source_rows_document(service_dir: &Path, service: &str) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, None, &[]).map(|(document, _)| document)
+    source_settings_document(service_dir, service, None, &[], None).map(|(document, _)| document)
 }
 
 pub(crate) fn source_structure_settings_document(
@@ -1122,7 +1122,23 @@ pub(crate) fn source_structure_settings_document(
     naming: &config::ProjectScriptNaming,
     excluded_sources: &[PathBuf],
 ) -> Result<SettingsBytecode> {
-    source_settings_document(service_dir, service, Some(naming), excluded_sources)
+    source_settings_document(service_dir, service, Some(naming), excluded_sources, None)
+        .map(|(document, _)| document)
+}
+
+/// `source_structure_settings_document` with no other folders than those on
+/// the way to `targets`, for a look at what stands there.
+pub(crate) fn source_structure_along(
+    service_dir: &Path,
+    service: &str,
+    naming: &config::ProjectScriptNaming,
+    excluded_sources: &[PathBuf],
+    targets: &[Vec<String>],
+) -> Result<SettingsBytecode> {
+    let targets = targets.iter().map(|target| target.join("/"));
+    let targets = targets.collect::<Vec<_>>();
+    let excluded = excluded_sources;
+    source_settings_document(service_dir, service, Some(naming), excluded, Some(&targets))
         .map(|(document, _)| document)
 }
 
@@ -1135,6 +1151,7 @@ fn source_settings_document(
     service: &str,
     naming: Option<&config::ProjectScriptNaming>,
     excluded_sources: &[PathBuf],
+    along: Option<&[String]>,
 ) -> Result<SourceRows> {
     let root_class = if DEFAULT_SYNC_SERVICES.contains(&service) || is_service_class(service) {
         service
@@ -1165,6 +1182,7 @@ fn source_settings_document(
     let options = SourceSettingsOptions {
         naming,
         excluded_source_keys: &excluded_source_keys,
+        along,
     };
     if service_dir.is_dir() {
         let entries = directory_entries(service_dir)?;
@@ -1183,6 +1201,9 @@ fn source_settings_document(
 struct SourceSettingsOptions<'a> {
     naming: Option<&'a config::ProjectScriptNaming>,
     excluded_source_keys: &'a [String],
+    /// The paths whose folders are looked into, from the service on; all of
+    /// them where it is none.
+    along: Option<&'a [String]>,
 }
 
 fn directory_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
@@ -1290,6 +1311,16 @@ fn append_source_only_children(
         }
         if file_type.is_dir() {
             let child_path_key = format!("{path_key}/{file_name}");
+            let leads_to = |target: &String| {
+                let below = target.strip_prefix(&child_path_key);
+                below.is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            };
+            if options
+                .along
+                .is_some_and(|along| !along.iter().any(leads_to))
+            {
+                continue;
+            }
             let entries = directory_entries(&path)?;
             let parent_class = &rows.0.instances[parent_index].class_name;
             let (class_name, properties, file) =
@@ -1389,10 +1420,10 @@ pub(crate) fn bytecode_export_model(mut args: BytecodeExportModelArgs) -> Result
     print_json_output(&result, args.pretty)
 }
 
-/// Writes the instance `target` names in the stores under `src_root` as a
-/// model, as `write_model` does.
+/// Writes the instance `target` names in the `stores` as a model, as
+/// `write_model` does.
 pub(crate) fn build_project_model(
-    src_root: &Path,
+    stores: ServiceFolders<'_>,
     target: &config::ProjectTarget,
     output: &Path,
 ) -> Result<(usize, Option<String>)> {
@@ -1404,7 +1435,7 @@ pub(crate) fn build_project_model(
     let names = Route::of(&path).names();
     let service =
         (names.iter().find(|name| *name != "game")).context("The build target is empty")?;
-    let service_dir = src_root.join(service);
+    let service_dir = stores.folder(service);
     let settings_file = service_settings_path(&service_dir);
     let store = match (settings_file.exists(), service_dir.is_dir()) {
         (true, _) => crate::bytecode::read_store_with_files(&settings_file)?,
@@ -1895,8 +1926,32 @@ fn take_place_row_values(
     )
 }
 
-pub(crate) fn build_rbx_place(
-    src_root: &Path,
+/// Where the services of a project stand: below its root, but for those that
+/// stand elsewhere.
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceFolders<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) elsewhere: Option<&'a HashMap<String, PathBuf>>,
+}
+
+impl ServiceFolders<'_> {
+    pub(crate) fn folder(&self, service: &str) -> PathBuf {
+        let elsewhere = self.elsewhere.and_then(|folders| folders.get(service));
+        elsewhere.map_or_else(|| self.root.join(service), Clone::clone)
+    }
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for ServiceFolders<'a> {
+    fn from(root: &'a P) -> Self {
+        Self {
+            root: root.as_ref(),
+            elsewhere: None,
+        }
+    }
+}
+
+pub(crate) fn build_rbx_place<'a>(
+    stores: impl Into<ServiceFolders<'a>>,
     services: Vec<String>,
     document_overrides: Option<&HashMap<String, &SettingsBytecode>>,
     allow_unrepresentable_properties: bool,
@@ -1909,7 +1964,7 @@ pub(crate) fn build_rbx_place(
         .map(|(service, document)| (service.clone(), RbxPlaceDocument::Borrowed(document)))
         .collect();
     build_rbx_place_with_documents(
-        src_root,
+        stores,
         services,
         documents,
         allow_unrepresentable_properties,
@@ -1918,8 +1973,8 @@ pub(crate) fn build_rbx_place(
     )
 }
 
-pub(crate) fn build_rbx_place_with_documents(
-    src_root: &Path,
+pub(crate) fn build_rbx_place_with_documents<'a>(
+    stores: impl Into<ServiceFolders<'a>>,
     services: Vec<String>,
     documents: HashMap<String, RbxPlaceDocument<'_>>,
     allow_unrepresentable_properties: bool,
@@ -1927,7 +1982,7 @@ pub(crate) fn build_rbx_place_with_documents(
     merge_source_files: bool,
 ) -> Result<RbxPlaceBuild> {
     build_rbx_place_with_tuning(
-        src_root,
+        stores,
         services,
         documents,
         allow_unrepresentable_properties,
@@ -2020,8 +2075,8 @@ impl Default for PlaceBuildTuning {
 
 /// The row limit is only a working-set choice. It never partitions identity,
 /// hierarchy, reference resolution, or the final binary's class columns.
-pub(crate) fn build_rbx_place_with_tuning(
-    src_root: &Path,
+pub(crate) fn build_rbx_place_with_tuning<'a>(
+    stores: impl Into<ServiceFolders<'a>>,
     services: Vec<String>,
     documents: HashMap<String, RbxPlaceDocument<'_>>,
     allow_unrepresentable_properties: bool,
@@ -2030,7 +2085,7 @@ pub(crate) fn build_rbx_place_with_tuning(
     tuning: PlaceBuildTuning,
 ) -> Result<RbxPlaceBuild> {
     prepare_rbx_place(
-        src_root,
+        stores.into(),
         services,
         documents,
         allow_unrepresentable_properties,
@@ -2043,13 +2098,14 @@ pub(crate) fn build_rbx_place_with_tuning(
 /// to the caller, so it can overlap preparation with preflight without blocking
 /// a Rayon worker on another job in the same pool.
 pub(crate) fn prepare_rbx_place<'a>(
-    src_root: &Path,
+    stores: ServiceFolders<'_>,
     services: Vec<String>,
     mut documents: HashMap<String, RbxPlaceDocument<'a>>,
     allow_unrepresentable_properties: bool,
     merge_source_files: bool,
     tuning: PlaceBuildTuning,
 ) -> Result<impl FnOnce(PlaceImportProperties) -> Result<RbxPlaceBuild> + Send + use<'a>> {
+    let src_root = stores.root;
     let database = rbx_reflection_database::get().context("Failed to load Roblox reflection DB")?;
     let phase_started = Instant::now();
     let requested = services.join(", ");
@@ -2067,7 +2123,7 @@ pub(crate) fn prepare_rbx_place<'a>(
     let export_inputs = inputs
         .into_par_iter()
         .map(|(service, prepared)| {
-            let service_dir = src_root.join(&service);
+            let service_dir = stores.folder(&service);
             let settings_file = service_settings_path(&service_dir);
             if !settings_file.exists() && !service_dir.is_dir() {
                 return Ok(None);
@@ -2085,7 +2141,7 @@ pub(crate) fn prepare_rbx_place<'a>(
                 document
             } else if !settings_file.exists() {
                 let (mut document, source_paths) =
-                    source_settings_document(&service_dir, &service, None, &[])?;
+                    source_settings_document(&service_dir, &service, None, &[], None)?;
                 for (instance, file) in document.instances.iter_mut().zip(&source_paths) {
                     let source = ("Source".to_string(), json!(EXTERNAL_SOURCE_MARKER));
                     instance.properties.extend(file.is_some().then_some(source));
@@ -3269,12 +3325,12 @@ pub(crate) struct ProjectPlace {
 }
 
 impl ProjectPlace {
-    /// Builds `services` of the stores under `src_root` into the place at
+    /// Builds `services` of the project's `stores` into the place at
     /// `given`, or else into the one the project was imported from, or into
     /// what the project keeps of that.
     pub(crate) fn build(
         project_root: &Path,
-        src_root: &Path,
+        stores: ServiceFolders<'_>,
         services: Vec<String>,
         given: Option<&Path>,
     ) -> Result<Self> {
@@ -3284,7 +3340,7 @@ impl ProjectPlace {
         };
         let others = other_services(project_root);
         let brought = (services.iter())
-            .filter(|service| service_settings_path(&src_root.join(service)).exists())
+            .filter(|service| service_settings_path(&stores.folder(service)).exists())
             .cloned()
             .collect::<HashSet<_>>();
         let mut notes = Vec::new();
@@ -3334,7 +3390,7 @@ impl ProjectPlace {
             Ok(Some((read, changed?)))
         };
         let (read, build) = rayon::join(read_base, || {
-            build_rbx_place(src_root, services, None, false, false, true)
+            build_rbx_place(stores, services, None, false, false, true)
         });
         let mut build = build?;
         let mut dom = std::mem::replace(
@@ -3419,10 +3475,11 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let src_root = absolutize_under(&project_root, &args.project.src_root);
     let loaded = config::try_load_project(None, Some(&project_root))?
         .filter(|loaded| absolutize_under(&loaded.root, &loaded.project.source_root) == src_root);
-    let projection = loaded.as_ref().map(config::stage_project).transpose()?;
-    let active_root = projection
-        .as_ref()
-        .map_or(src_root.as_path(), config::ProjectionStage::root);
+    let projection = loaded.as_ref().map(config::stage_to_read).transpose()?;
+    let stores = match &projection {
+        Some(projection) => projection.stores(),
+        None => ServiceFolders::from(&src_root),
+    };
     let format = match args.format.as_deref() {
         Some(raw) => RbxPlaceFormat::parse(raw)?,
         None => RbxPlaceFormat::from_path(&args.output)?,
@@ -3436,10 +3493,15 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
     let services = if named {
         crate::snapshot::import::parse_services(&args.services)?
     } else {
-        if crate::project::storage::service_directories(active_root)?.is_empty() {
+        let elsewhere = (stores.elsewhere.into_iter().flatten())
+            .map(|(service, _)| service.clone())
+            .collect::<Vec<_>>();
+        if elsewhere.is_empty()
+            && crate::project::storage::service_directories(stores.root)?.is_empty()
+        {
             bail!(config::nothing_to_build(&src_root, unbuilt()?));
         }
-        explorer_daemon_services(active_root, &[])?
+        explorer_daemon_services(stores.root, &elsewhere)?
     };
     let finding = crate::app::profile::span("project files found");
     let scopes = crate::snapshot::export::service_publish_paths(
@@ -3457,8 +3519,7 @@ pub(crate) fn bytecode_export_place(mut args: BytecodeExportPlaceArgs) -> Result
         .transpose()?;
     drop(finding);
     let build = || {
-        let place =
-            || ProjectPlace::build(&project_root, active_root, services, args.base.as_deref());
+        let place = || ProjectPlace::build(&project_root, stores, services, args.base.as_deref());
         rayon::join(
             crate::studio::bridge::for_request(place),
             crate::studio::bridge::for_request(unbuilt),

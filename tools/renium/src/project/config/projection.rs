@@ -28,7 +28,7 @@ use crate::settings::tree::{editor_child_stems, settings_children_by_parent};
 use crate::system::files::{
     atomic_write_file, canonical_path, create_unique_directory, exact_path_key, hex,
     normalized_child_stem_key, path_extension_is, sanitize_name, service_settings_path, sha256_hex,
-    symlink_refusal, unless_gone,
+    symlink_refusal, unless_gone, validate_filesystem_instance_name,
 };
 use crate::system::listing::{Listing, held_once, list_again};
 use crate::system::text::few;
@@ -344,6 +344,7 @@ fn unstaged_project(loaded: &LoadedProject) -> ProjectionStage {
         root,
         copy: None,
         services: BTreeMap::new(),
+        own: HashMap::new(),
         dated: BTreeMap::new(),
     }
 }
@@ -369,27 +370,65 @@ pub fn stage_project(loaded: &LoadedProject) -> Result<ProjectionStage> {
     Ok(ProjectionStage::of_copy(copy, services))
 }
 
-/// `stage_project` for what reads this service alone: it stands as in the
-/// whole project, and nothing is composed for it that it does not name. One
-/// that has its instances in its own folder and store is read there.
-pub fn stage_one_service(loaded: &LoadedProject, service: &str) -> Result<ProjectionStage> {
-    let _span = crate::app::profile::span("project stage");
-    /// The files of the project, which its reads look into together.
+/// Which services of the project have their instances in their own folder and
+/// store alone; none where all do. The reads of a command look into the files
+/// for it together (`ListedOnce`).
+pub(crate) fn own_files(loaded: &LoadedProject) -> Result<Rc<Option<OwnFiles>>> {
     #[derive(PartialEq)]
     struct AskedOwn(PathBuf);
-    let own = held_once(
+    held_once(
         AskedOwn(loaded.path.clone()),
         |_| true,
         || {
+            let validating = crate::app::profile::span("project validate");
             validate_project(loaded)?;
+            drop(validating);
+            let _span = crate::app::profile::span("services without mapped files found");
             let own = match project_requires_temporary_stage(loaded)? {
-                true => Some((OwnFiles::of(loaded)?, staged_services(loaded)?)),
+                true => Some(OwnFiles::of(loaded)?),
                 false => None,
             };
             Ok(Rc::new(own))
         },
-    )?;
-    let Some((own, filled)) = own.as_ref().as_ref().filter(|(own, _)| !own.hold(service)) else {
+    )
+}
+
+/// `stage_project` for what asks the stage where each service stands
+/// (`service_folders`): those with their instances in their own folders and
+/// stores are read there.
+pub(crate) fn stage_to_read(loaded: &LoadedProject) -> Result<ProjectionStage> {
+    let _span = crate::app::profile::span("project stage");
+    let own = own_files(loaded)?;
+    let Some(own) = own.as_ref() else {
+        return Ok(unstaged_project(loaded));
+    };
+    let services = staged_services(loaded)?.into_iter();
+    let (held, composed) = services.partition::<Vec<_>, _>(|service| own.hold(service));
+    let composed = composed.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut stage = stage_some(loaded, Some(own), &composed)?;
+    if stage.is_temporary() {
+        let folder = |service: String| (service.clone(), own.source_root.join(service));
+        stage.own = held.into_iter().map(folder).collect();
+    }
+    Ok(stage)
+}
+
+/// `stage_project` for what reads this service alone.
+pub fn stage_one_service(loaded: &LoadedProject, service: &str) -> Result<ProjectionStage> {
+    let _span = crate::app::profile::span("project stage");
+    stage_some(loaded, own_files(loaded)?.as_ref().as_ref(), &[service])
+}
+
+/// `stage_project` for what reads these services alone: they stand as in the
+/// whole project, and nothing is composed for them that they do not name.
+/// Where they have their instances in their own folders and stores, they are
+/// read there.
+pub(crate) fn stage_some(
+    loaded: &LoadedProject,
+    own: Option<&OwnFiles>,
+    services: &[&str],
+) -> Result<ProjectionStage> {
+    let Some(own) = own.filter(|own| !services.iter().all(|service| own.hold(service))) else {
         return Ok(unstaged_project(loaded));
     };
     let copy = StageRoot(fresh_projection_stage(
@@ -399,19 +438,19 @@ pub fn stage_one_service(loaded: &LoadedProject, service: &str) -> Result<Projec
     let composed = |services: BTreeSet<&str>| {
         let services = services
             .into_iter()
-            .filter(|service| filled.contains(*service));
+            .filter(|service| validate_filesystem_instance_name(service, "service").is_ok());
         stage_services(loaded, &copy.0, services.map(str::to_string).collect())
     };
-    let mut services = composed(BTreeSet::from([service]))?;
-    let named = services.values().flat_map(|record| &record.outward);
+    let mut staged = composed(services.iter().copied().collect())?;
+    let named = staged.values().flat_map(|record| &record.outward);
     let named = named
         .map(String::as_str)
-        .filter(|named| *named != service && !own.hold(named));
+        .filter(|named| !services.contains(named) && !own.hold(named));
     let named = composed(named.collect())?;
     let whole = !has_some_services(&loaded.root);
-    complete_outward_references(&services, (&copy.0, &own.source_root), whole)?;
-    services.extend(named);
-    Ok(ProjectionStage::of_copy(copy, services))
+    complete_outward_references(&staged, (&copy.0, &own.source_root), whole)?;
+    staged.extend(named);
+    Ok(ProjectionStage::of_copy(copy, staged))
 }
 
 /// The services the project fills, by a folder or a store of their own or by
@@ -458,14 +497,30 @@ fn service_of_root_file(loaded: &LoadedProject, path: &Path) -> Result<Option<St
     }
 }
 
+/// The services that hold what the project makes of the file or folder at
+/// `source`.
+pub(super) fn services_of_source(loaded: &LoadedProject, source: &Path) -> Result<Vec<String>> {
+    let mut services = BTreeSet::new();
+    for relative in project_source_to_staged_relatives(loaded, source)? {
+        let of_file = match relative.components().count() {
+            1 => service_of_root_file(loaded, source)?,
+            _ => None,
+        };
+        let folder = || path_segments(&relative).into_iter().next();
+        services.extend(of_file.or_else(folder));
+    }
+    Ok(services.into_iter().collect())
+}
+
 pub(super) fn stage_services(
     loaded: &LoadedProject,
     stage: &Path,
     services: BTreeSet<String>,
 ) -> Result<BTreeMap<String, Arc<StageRecord>>> {
     cache_script_naming(stage, &loaded.project);
+    let root = SourceRoot::of(loaded)?;
     let staged = |service: String| {
-        let record = stage_service(loaded, stage, &service)
+        let record = stage_service(loaded, stage, &root, &service)
             .with_context(|| format!("Failed to stage {service}"))?;
         Ok((service, Arc::new(record)))
     };
@@ -478,21 +533,24 @@ pub(super) fn stage_services(
 /// Stages one service. Each store of the project is read once, and the staged
 /// store is changed in memory; a service the project maps nothing into keeps
 /// the bytes of its store.
-fn stage_service(loaded: &LoadedProject, stage: &Path, service: &str) -> Result<StageRecord> {
+fn stage_service(
+    loaded: &LoadedProject,
+    stage: &Path,
+    root: &SourceRoot,
+    service: &str,
+) -> Result<StageRecord> {
+    let _span = crate::app::profile::span("service composed");
     let ((), mut record) = recording_stage(|| {
         let target = std::slice::from_ref(&service.to_string()).to_vec();
         let of_service = |target: &ProjectTarget| -> Result<bool> {
             Ok(target_segments(target)?.first().map(String::as_str) == Some(service))
         };
-        let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
-        let folder = source_root.join(service);
+        let folder = root.folder.join(service);
         let store = crate::project::storage::service_store(&folder);
         if store.is_file() && crate::project::storage::source_directory(&store) == folder {
             merge_settings_document_at_target(stage, &target, &store)?;
         }
-        if source_root.is_dir() {
-            stage_source_directory(loaded, stage, &source_root, &[], false, Some(service))?;
-        }
+        root.stage(loaded, stage, service)?;
         for mount in &loaded.project.mounts {
             if of_service(&mount.target)? {
                 note_stage(|record| record.composed = true);
@@ -657,6 +715,7 @@ pub fn stage_project_cached(
         root: kept.copy.0.clone(),
         copy: Some(kept.copy.clone()),
         services: kept.services.clone(),
+        own: HashMap::new(),
         dated: BTreeMap::new(),
     };
     *cache = Some(kept);
@@ -871,7 +930,7 @@ fn stage_tree_node(
     if let Some(source) = node.path.as_deref() {
         let source = loaded.root.join(source);
         if crate::project::storage::source_directory_exists(&source) {
-            stage_source_directory(loaded, stage, &source, target, true, None)?;
+            stage_source_directory(loaded, stage, &source, target, true)?;
         } else if source.is_file() {
             if is_nested_project_path(&source) {
                 let nested = load_nested_project(&source)?;
@@ -971,7 +1030,7 @@ fn stage_mount_target(
         return Ok(());
     }
     if directory {
-        stage_source_directory(loaded, stage, &source, target, true, None)?;
+        stage_source_directory(loaded, stage, &source, target, true)?;
         if !service_settings_path(&source).is_file() {
             update_stage_instance(
                 stage,
@@ -1905,7 +1964,7 @@ fn stage_nested_project_at_target(
             )?;
         }
         if source.is_dir() {
-            stage_source_directory(nested, stage, &source, target, false, None)?;
+            stage_source_directory(nested, stage, &source, target, false)?;
             if !service_settings_path(&source).is_file() && nested.project.root.class_name.is_none()
             {
                 // The root was made a Folder before its files were staged.
@@ -2363,7 +2422,7 @@ fn contains_metadata_sidecars(root: &Path) -> Result<bool> {
 
 /// Copies one file into the stage; one deleted since its folder was listed is
 /// left out.
-fn copy_source_file((source, target): &(PathBuf, PathBuf)) -> Result<()> {
+fn copy_source_file(source: &Path, target: &Path) -> Result<()> {
     unless_gone(fs::copy(source, target))
         .map(drop)
         .with_context(|| format!("Failed to read {}", source.display()))
@@ -2375,149 +2434,225 @@ fn staged_unless_gone(source: &Path, staged: Result<()>) -> Result<()> {
     staged.or_else(|error| if source.exists() { Err(error) } else { Ok(()) })
 }
 
+/// What stands in a folder of sources, each kind in the order of the paths.
+struct Standing<'a> {
+    folders: &'a [PathBuf],
+    files: Vec<&'a PathBuf>,
+    links: Vec<&'a PathBuf>,
+}
+
 /// Copies the files of a source folder into the stage as `target`, merges its
 /// store and applies the files that describe instances, whose values count
-/// over those of the store. Of the source root, staged as the stage itself,
-/// only what belongs to `service` is taken.
+/// over those of the store.
 fn stage_source_directory(
     loaded: &LoadedProject,
     stage: &Path,
     source: &Path,
     target: &[String],
     owns_source: bool,
-    service: Option<&str>,
 ) -> Result<()> {
-    let destination = &target_fs_path(stage, target);
-    let merge_store = || {
-        let store = service_settings_path(source);
-        if target.is_empty() || !store.is_file() {
-            return Ok(());
-        }
-        merge_settings_document_at_target(stage, target, &store)
-    };
-    if !target.is_empty()
-        && let Some(nested) = folder_project(loaded, source)?
-    {
+    if let Some(nested) = folder_project(loaded, source)? {
         stage_nested_project_at_target(&nested, stage, target)?;
-        return merge_store();
+        return merge_source_store(stage, source, target);
     }
-    if !target.is_empty() && !owns_source {
-        crate::project::storage::copy_stores_to_stage(source, destination)?;
+    let destination = target_fs_path(stage, target);
+    if !owns_source {
+        crate::project::storage::copy_stores_to_stage(source, &destination)?;
     }
-    fs::create_dir_all(destination)?;
+    fs::create_dir_all(&destination)?;
     if !source.is_dir() {
-        return merge_store();
+        return merge_source_store(stage, source, target);
     }
     let source = absolute_path(source);
-    let (key, project_file) = (walked_path_key(&source), projection_path_key(&loaded.path));
-    let listing = crate::app::profile::span("source folder listed");
-    let (mut copied, mut folders) = (Vec::new(), HashSet::new());
-    let mut transformed = Vec::new();
-    let mut sidecars = Vec::new();
-    let mut folder_projects = Vec::new();
-    let mut entries = walkdir::WalkDir::new(&source)
-        .into_iter()
-        .filter_entry(unclaimed_entries(loaded, &source, owns_source));
-    while let Some(entry) = entries.next() {
-        let Some(entry) = unless_gone(entry.map_err(Into::into))? else {
-            continue;
-        };
-        let relative = entry.path().strip_prefix(&source)?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        if path_is_ignored(loaded, entry.path())? {
-            continue;
-        }
-        if entry.file_type().is_symlink() {
-            return Err(symlink_refusal(entry.path()));
-        }
-        if target.is_empty() && entry.depth() == 1 {
-            let folder = entry.file_type().is_dir();
-            let taken = if folder {
-                entry.file_name().to_str() == service
-                    && crate::project::storage::holds_service(entry.path())
-            } else {
-                service_of_root_file(loaded, entry.path())?.as_deref() == service
-            };
-            if !taken {
-                if folder {
-                    entries.skip_current_dir();
-                }
-                continue;
-            }
-        }
-        let target = destination.join(relative);
-        if entry.file_type().is_dir() {
-            let folder = entry
-                .path()
-                .strip_prefix(&loaded.root)
-                .unwrap_or(entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
-            if path_is_ignored(
-                loaded,
-                Path::new(&format!("{}/", folder.trim_end_matches('/'))),
-            )? {
-                continue;
-            }
-            if let Some(nested) = folder_project(loaded, entry.path())? {
-                entries.skip_current_dir();
-                folder_projects.push((target.with_file_name(nested_project_name(&nested)), nested));
-                continue;
-            }
-            fs::create_dir_all(&target)?;
-            continue;
-        }
-        if !entry.file_type().is_file() || key(&entry) == project_file {
-            continue;
-        }
-        if is_metadata_sidecar(entry.path()) {
-            sidecars.push((entry.path().to_path_buf(), target));
-            continue;
-        }
-        if let Some(rule) = matching_sync_rule(loaded, relative)? {
-            transformed.push((
-                entry.path().to_path_buf(),
-                relative.to_path_buf(),
-                target,
-                rule,
-            ));
-            continue;
-        }
-        if let Some(folder) = target.parent()
-            && !folders.contains(folder)
-        {
-            fs::create_dir_all(folder)?;
-            folders.insert(folder.to_path_buf());
-        }
-        copied.push((entry.into_path(), target));
+    let listing = Listing::anew(&source);
+    let standing = Standing {
+        files: listing.all_under(&source)?.iter().collect(),
+        folders: listing.folders_under(&source),
+        links: listing.links_under(&source).iter().collect(),
+    };
+    let claims = Claims::below(loaded, &source, owns_source);
+    stage_standing(loaded, stage, &claims, target, standing)
+}
+
+fn merge_source_store(stage: &Path, source: &Path, target: &[String]) -> Result<()> {
+    let store = service_settings_path(source);
+    if target.is_empty() || !store.is_file() {
+        return Ok(());
     }
-    drop(listing);
+    merge_settings_document_at_target(stage, target, &store)
+}
+
+/// The source root of a project, whose folders are its services.
+struct SourceRoot {
+    folder: PathBuf,
+    level: Listing,
+    /// The service that each file beside the folders describes or makes.
+    files: Vec<(PathBuf, Option<String>)>,
+}
+
+impl SourceRoot {
+    fn of(loaded: &LoadedProject) -> Result<Self> {
+        let folder = absolute_path(&loaded.root.join(&loaded.project.source_root));
+        let level = Listing::level(&folder)?;
+        let files = (level.under(&folder).iter())
+            .map(|file| Ok((file.clone(), service_of_root_file(loaded, file)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            folder,
+            level,
+            files,
+        })
+    }
+
+    /// Copies what belongs to `service` into the stage, where its store is.
+    fn stage(&self, loaded: &LoadedProject, stage: &Path, service: &str) -> Result<()> {
+        let folder = self.folder.join(service);
+        let listing =
+            match self.level.lists(&folder) && crate::project::storage::holds_service(&folder) {
+                true => Listing::anew(&folder),
+                false => Listing::default(),
+            };
+        let beside = (self.files.iter()).filter(|(_, of)| of.as_deref() == Some(service));
+        let links = self.level.links_under(&self.folder).iter();
+        let standing = Standing {
+            folders: listing.folders_under(&folder),
+            files: (beside.map(|(file, _)| file))
+                .chain(listing.all_under(&folder)?)
+                .collect(),
+            links: links.chain(listing.links_under(&folder)).collect(),
+        };
+        let claims = Claims::below(loaded, &self.folder, false);
+        stage_standing(loaded, stage, &claims, &[], standing)
+    }
+}
+
+/// Copies what stands in the source of `claims` into the stage as `target`,
+/// or as the stage itself where that is empty.
+fn stage_standing(
+    loaded: &LoadedProject,
+    stage: &Path,
+    claims: &Claims,
+    target: &[String],
+    standing: Standing,
+) -> Result<()> {
+    let source = claims.source.as_path();
+    let destination = target_fs_path(stage, target);
+    let sorting = crate::app::profile::span("source files sorted");
+    let nests = maps_folder_projects(loaded)?;
+    let mut folder_projects = Vec::new();
+    let mut made = HashSet::new();
+    // The folders whose files another owner or project of theirs takes.
+    let mut passed = HashSet::new();
+    if claims.hold(source, false) {
+        passed.insert(source);
+    }
+    let is_passed = |passed: &HashSet<&Path>, path: &Path| {
+        !passed.is_empty() && (path.parent()).is_some_and(|above| passed.contains(above))
+    };
+    for folder in standing.folders {
+        if is_passed(&passed, folder) || folder != source && claims.hold(folder, false) {
+            passed.insert(folder);
+            continue;
+        }
+        if folder == source || folder_is_ignored(loaded, folder)? {
+            continue;
+        }
+        let staged = destination.join(folder.strip_prefix(source)?);
+        if nests && let Some(nested) = folder_project(loaded, folder)? {
+            passed.insert(folder);
+            folder_projects.push((staged.with_file_name(nested_project_name(&nested)), nested));
+            continue;
+        }
+        made.insert(staged);
+    }
+    for link in standing.links {
+        if !is_passed(&passed, link) && !claims.hold(link, true) && !path_is_ignored(loaded, link)?
+        {
+            return Err(symlink_refusal(link));
+        }
+    }
+    let project_file = projection_path_key(&loaded.path);
+    let project_name = OsStr::new(project_file.rsplit('/').next().unwrap_or_default());
+    let (mut copied, mut transformed, mut sidecars) = (Vec::new(), Vec::new(), Vec::new());
+    for file in standing.files {
+        let is_project = (file.file_name())
+            .is_some_and(|name| name.eq_ignore_ascii_case(project_name))
+            && claims.key(file, false) == project_file;
+        if is_project
+            || is_passed(&passed, file)
+            || claims.hold(file, false)
+            || path_is_ignored(loaded, file)?
+        {
+            continue;
+        }
+        let relative = file.strip_prefix(source)?;
+        let staged = destination.join(relative);
+        if is_metadata_sidecar(file) {
+            sidecars.push((file, staged));
+        } else if let Some(rule) = matching_sync_rule(loaded, relative)? {
+            transformed.push((file, relative, staged, rule));
+        } else {
+            if let Some(folder) = staged.parent().filter(|folder| !made.contains(*folder)) {
+                made.insert(folder.to_path_buf());
+            }
+            copied.push((file, staged));
+        }
+    }
+    drop(sorting);
     let copying = crate::app::profile::span("source files copied");
-    copied.par_iter().try_for_each(copy_source_file)?;
+    create_folders(made)?;
+    (copied.par_iter()).try_for_each(|(file, staged)| copy_source_file(file, staged))?;
     drop(copying);
     let _describing = crate::app::profile::span("described files staged");
-    for (source_file, relative, target, rule) in transformed {
-        let staged = stage_sync_rule(loaded, stage, &source_file, &relative, &target, rule);
-        staged_unless_gone(&source_file, staged)?;
+    for (file, relative, staged, rule) in transformed {
+        let staged = stage_sync_rule(loaded, stage, file, relative, &staged, rule);
+        staged_unless_gone(file, staged)?;
     }
-    for (target, nested) in folder_projects {
-        stage_nested_project_at_target(&nested, stage, &stage_target(stage, &target)?)?;
+    for (staged, nested) in folder_projects {
+        stage_nested_project_at_target(&nested, stage, &stage_target(stage, &staged)?)?;
     }
     let mut described = BTreeSet::new();
-    for (_, target) in &sidecars {
-        described.extend(stage_target(stage, target)?.into_iter().next());
+    for (_, staged) in &sidecars {
+        described.extend(stage_target(stage, staged)?.into_iter().next());
     }
     for service in described.iter().map(|service| stage.join(service)) {
         if service.is_dir() {
             refresh_stage_service_settings(&service)?;
         }
     }
-    merge_store()?;
-    for (source_file, target) in sidecars {
-        let applied = apply_metadata_sidecar(loaded, stage, &source_file, &target);
-        staged_unless_gone(&source_file, applied)?;
+    merge_source_store(stage, source, target)?;
+    for (file, staged) in sidecars {
+        let applied = apply_metadata_sidecar(loaded, stage, file, &staged);
+        staged_unless_gone(file, applied)?;
+    }
+    Ok(())
+}
+
+/// Whether the project ignores what stands in a folder: a pattern can say it
+/// of the folder alone, with a slash at its end.
+fn folder_is_ignored(loaded: &LoadedProject, folder: &Path) -> Result<bool> {
+    if path_is_ignored(loaded, folder)? {
+        return Ok(true);
+    }
+    if loaded.project.glob_ignore_paths.is_empty() {
+        return Ok(false);
+    }
+    let relative = folder.strip_prefix(&loaded.root).unwrap_or(folder);
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let named = format!("{}/", relative.trim_end_matches('/'));
+    path_is_ignored(loaded, Path::new(&named))
+}
+
+/// Makes folders, those of one depth together: each then finds the one it
+/// stands in.
+fn create_folders(folders: HashSet<PathBuf>) -> Result<()> {
+    let mut depths = BTreeMap::<usize, Vec<PathBuf>>::new();
+    for folder in folders {
+        let depth = folder.components().count();
+        depths.entry(depth).or_default().push(folder);
+    }
+    for folders in depths.into_values() {
+        folders.par_iter().try_for_each(fs::create_dir_all)?;
     }
     Ok(())
 }
@@ -2708,7 +2843,7 @@ fn files_without_a_rule(loaded: &LoadedProject) -> Result<(Vec<String>, Vec<Sync
     let mut lacking = BTreeSet::new();
     for source in mapped_sources(loaded) {
         let holds_services = source == source_root && !source_root_mapped;
-        let mut unclaimed = unclaimed_entries(loaded, &source, true);
+        let claims = Claims::below(loaded, &source, true);
         let entries = walkdir::WalkDir::new(&source)
             .into_iter()
             .filter_entry(|entry| {
@@ -2723,7 +2858,8 @@ fn files_without_a_rule(loaded: &LoadedProject) -> Result<(Vec<String>, Vec<Sync
                 let in_no_service = holds_services
                     && entry.depth() == 1
                     && !crate::project::storage::holds_service(path);
-                entry.depth() == 0 || wanted && !in_no_service && unclaimed(entry)
+                let is_claimed = || claims.hold(path, entry.path_is_symlink());
+                entry.depth() == 0 || wanted && !in_no_service && !is_claimed()
             });
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2817,37 +2953,42 @@ pub fn nothing_to_build(source_root: &Path, unbuilt: Option<String>) -> String {
     })
 }
 
-/// The `projection_path_key` of what a walk of `source` that follows no links
-/// comes to, without asking the disk for each.
-fn walked_path_key(source: &Path) -> impl Fn(&walkdir::DirEntry) -> String + use<> {
-    let (source, source_key) = (source.to_path_buf(), projection_path_key(source));
-    move |entry| match entry.path().strip_prefix(&source) {
-        Ok(below) if below.as_os_str().is_empty() => source_key.clone(),
-        Ok(below) if !entry.path_is_symlink() => format!("{source_key}/{}", path_key(below)),
-        _ => projection_path_key(entry.path()),
-    }
+/// What of a source other owners of the project map elsewhere.
+struct Claims {
+    source: PathBuf,
+    source_key: String,
+    owners: HashSet<String>,
 }
 
-/// Passes over what other owners of the project map below `source`.
-fn unclaimed_entries(
-    loaded: &LoadedProject,
-    source: &Path,
-    owns_source: bool,
-) -> impl FnMut(&walkdir::DirEntry) -> bool + use<> {
-    let key = walked_path_key(source);
-    let source_key = projection_path_key(source);
-    let claimed_sources = projection_source_owner_paths(loaded)
-        .into_iter()
-        .map(|path| projection_path_key(&path))
-        .collect::<Vec<_>>();
-    move |entry| {
-        if claimed_sources.is_empty() {
-            return true;
+impl Claims {
+    fn below(loaded: &LoadedProject, source: &Path, owns_source: bool) -> Self {
+        let source_key = projection_path_key(source);
+        let owners = projection_source_owner_paths(loaded).into_iter();
+        let mut owners = owners
+            .map(|path| projection_path_key(&path))
+            .collect::<HashSet<_>>();
+        if owns_source {
+            owners.remove(&source_key);
         }
-        let entry_key = key(entry);
-        !claimed_sources
-            .iter()
-            .any(|claim| entry_key == *claim && (!owns_source || entry_key != source_key))
+        Self {
+            source: source.to_path_buf(),
+            source_key,
+            owners,
+        }
+    }
+
+    /// The `projection_path_key` of what stands in the source, without asking
+    /// the disk for one that is no link.
+    fn key(&self, path: &Path, is_link: bool) -> String {
+        match path.strip_prefix(&self.source) {
+            Ok(below) if below.as_os_str().is_empty() => self.source_key.clone(),
+            Ok(below) if !is_link => format!("{}/{}", self.source_key, path_key(below)),
+            _ => projection_path_key(path),
+        }
+    }
+
+    fn hold(&self, path: &Path, is_link: bool) -> bool {
+        !self.owners.is_empty() && self.owners.contains(&self.key(path, is_link))
     }
 }
 
@@ -2863,17 +3004,19 @@ pub(super) fn folder_projects_below(
         return Ok(projects);
     }
     let source = absolute_path(source);
-    let mut entries = walkdir::WalkDir::new(&source)
-        .into_iter()
-        .filter_entry(unclaimed_entries(loaded, &source, owns_source));
-    while let Some(entry) = entries.next() {
-        let entry = entry?;
-        if entry.depth() > 0
-            && entry.file_type().is_dir()
-            && let Some(nested) = folder_project(loaded, entry.path())?
+    let claims = Claims::below(loaded, &source, owns_source);
+    let listing = Listing::anew(&source);
+    listing.all_under(&source)?;
+    let mut passed = HashSet::new();
+    for folder in listing.folders_under(&source) {
+        let above = folder.parent().filter(|above| passed.contains(above));
+        if above.is_some() || claims.hold(folder, false) {
+            passed.insert(folder.as_path());
+        } else if *folder != source
+            && let Some(nested) = folder_project(loaded, folder)?
         {
-            entries.skip_current_dir();
-            let mut target = path_segments(entry.path().strip_prefix(&source)?);
+            passed.insert(folder);
+            let mut target = path_segments(folder.strip_prefix(&source)?);
             target.pop();
             target.push(nested_project_name(&nested));
             projects.push((target, nested));

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -224,8 +226,9 @@ pub(crate) fn discard_directory(path: &Path) {
     let spawned = std::thread::Builder::new()
         .name("renium-discard".to_string())
         .spawn(move || {
-            let _ = fs::remove_dir_all(&background_target);
+            remove_folder(&background_target);
             sweep_abandoned_trash(&parent);
+            remove_empty_staging(&parent);
         });
     match spawned {
         Ok(handle) => {
@@ -233,9 +236,42 @@ pub(crate) fn discard_directory(path: &Path) {
             pending.retain(|running| !running.is_finished());
             pending.push(handle);
         }
-        Err(_) => {
-            let _ = fs::remove_dir_all(&target);
+        Err(_) => remove_folder(&target),
+    }
+}
+
+/// Removes a folder, those in it on several threads: the disk answers for one
+/// file at a time, and most of the time goes into waiting for it.
+fn remove_folder(folder: &Path) {
+    fn remove(folder: &Path) -> io::Result<()> {
+        let (mut folders, mut others) = (Vec::new(), Vec::new());
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            match entry.file_type()?.is_dir() {
+                true => folders.push(entry.path()),
+                false => others.push(entry.path()),
+            }
         }
+        folders
+            .into_par_iter()
+            .try_for_each(|folder| remove(&folder))?;
+        others.into_par_iter().try_for_each(fs::remove_file)?;
+        fs::remove_dir(folder)
+    }
+    if remove(folder).is_err() {
+        let _ = fs::remove_dir_all(folder);
+    }
+}
+
+/// Removes the folder of staged copies in a project's `.renium` once it holds
+/// none, and that one where nothing else is in it.
+fn remove_empty_staging(folder: &Path) {
+    let is_staging = |name: &OsStr| name == "build-staging" || name == "nested-syncback";
+    if folder.file_name().is_some_and(is_staging)
+        && fs::remove_dir(folder).is_ok()
+        && let Some(metadata) = folder.parent()
+    {
+        let _ = fs::remove_dir(metadata);
     }
 }
 
@@ -253,6 +289,7 @@ fn sweep_abandoned_trash(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
+    let is_own = parent.ends_with(".renium");
     let current_pid = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -262,7 +299,7 @@ fn sweep_abandoned_trash(parent: &Path) {
                 value.strip_prefix(TRASH_PREFIX).or_else(|| {
                     value
                         .strip_prefix(EXPORT_STAGE_PREFIX)
-                        .filter(|_| !entry.path().join("previous").exists())
+                        .filter(|_| is_own && !entry.path().join("previous").exists())
                 })
             })
             .and_then(|value| value.split_once('-'))

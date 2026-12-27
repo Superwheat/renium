@@ -168,7 +168,7 @@ pub(crate) fn standing_at<'a>(
         let kinds = [
             (files, Kind::File),
             (listing.folders_under(folder), Kind::Folder),
-            (below(&listing.links, folder), Kind::Link),
+            (listing.links_under(folder), Kind::Link),
         ];
         anyhow::Ok(kinds)
     });
@@ -221,6 +221,27 @@ impl Listing {
         read
     }
 
+    /// The listing of a folder as it stands now, whatever this thread holds.
+    pub(crate) fn anew(folder: &Path) -> Self {
+        Self::read(&[folder.to_path_buf()])
+    }
+
+    /// What stands in `folder` itself.
+    pub(crate) fn level(folder: &Path) -> Result<Self> {
+        let entries =
+            entries_of(folder).with_context(|| format!("Failed to read {}", folder.display()))?;
+        let mut listing = Self::default();
+        for (name, kind) in entries {
+            let paths = match kind {
+                Kind::Folder => &mut listing.folders,
+                Kind::File => &mut listing.files,
+                Kind::Link => &mut listing.links,
+            };
+            paths.push(folder.join(name));
+        }
+        Ok(listing)
+    }
+
     /// The listing this thread holds of `folders` (`ListedOnce`).
     fn held(folders: &[impl AsRef<Path>]) -> Option<Arc<Self>> {
         HELD.with_borrow(|held| {
@@ -254,11 +275,16 @@ impl Listing {
         below(&self.files, folder)
     }
 
+    /// The links below `folder`, which no listing follows.
+    pub(crate) fn links_under(&self, folder: &Path) -> &[PathBuf] {
+        below(&self.links, folder)
+    }
+
     pub(crate) fn has(&self, file: &Path) -> bool {
         among(&self.files, file)
     }
 
-    fn lists(&self, folder: &Path) -> bool {
+    pub(crate) fn lists(&self, folder: &Path) -> bool {
         among(&self.folders, folder)
     }
 

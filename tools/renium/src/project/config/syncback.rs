@@ -30,7 +30,8 @@ use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::export::SyncedFiles;
 use crate::snapshot::refs::{remap_record_reference_ids, store_service};
 use crate::system::files::{
-    atomic_write_file, path_extension_is, read_file_if_present, service_settings_path, sha256_hex,
+    atomic_write_file, discard_directory, path_extension_is, read_file_if_present,
+    service_settings_path, sha256_hex,
 };
 use crate::system::watch::FileWatcher;
 
@@ -59,8 +60,8 @@ use super::{
     cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
     load_nested_project, load_project, parse_jsonc_value, path_slash, project_part,
     project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
-    remove_empty_stage_parents, scripts_of_folder, target_is_within, targets_are_equal,
-    with_project_target, with_target_parts, write_project_parts,
+    scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
+    write_project_parts,
 };
 
 fn adapter_key(adapter: &AdapterSpec) -> String {
@@ -1589,14 +1590,7 @@ fn syncback_nested_owner(
             }
             Ok(())
         })();
-        let cleanup = fs::remove_dir_all(&root);
-        remove_empty_stage_parents(&root);
-        if let Err(error) = cleanup {
-            eprintln!(
-                "[renium] warning: failed to remove nested syncback stage {}: {error}",
-                root.display()
-            );
-        }
+        discard_directory(&root);
         adapter_result?;
     }
     Ok(())

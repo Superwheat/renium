@@ -506,7 +506,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             if maps {
                 plan.mapped = config::map_sources(&mut loaded)?;
             }
-            config::stage_project(&loaded).map(|stage| (loaded, stage))
+            config::stage_to_read(&loaded).map(|stage| (loaded, stage))
         });
         plan.warning = match loaded {
             Ok((loaded, stage)) => match config::unbuilt_sources_note(&loaded, &stage)? {
@@ -3616,15 +3616,14 @@ pub(super) fn build_once(
         if let Some(changed_sources) = changed_sources {
             config::stage_project_cached(loaded, changed_sources)?
         } else {
-            config::stage_project(loaded)?
+            config::stage_to_read(loaded)?
         }
     } else {
-        config::stage_project(loaded)?
+        config::stage_to_read(loaded)?
     };
     if args.sourcemap || loaded.root.join("sourcemap.json").exists() {
         crate::project::sourcemap::generate_project_sourcemap_for_projection(loaded, &projection)?;
     }
-    let source_root = projection.root().to_path_buf();
     let extension = output
         .extension()
         .and_then(OsStr::to_str)
@@ -3651,7 +3650,8 @@ pub(super) fn build_once(
         true => None,
         false => config::unbuilt_sources_note(loaded, &projection)?,
     };
-    if service_directories(&source_root)?.is_empty() {
+    let folders = projection.service_folders()?;
+    if folders.is_empty() {
         bail!(config::nothing_to_build(
             &loaded.root.join(&loaded.project.source_root),
             unbuilt
@@ -3660,16 +3660,16 @@ pub(super) fn build_once(
     let (instances, warning) = match extension.as_str() {
         "rbxm" | "rbxmx" => {
             let target = build_target.context("The build target is missing")?;
-            crate::rbx::model::build_project_model(&source_root, target, output)?
+            crate::rbx::model::build_project_model(projection.stores(), target, output)?
         }
         "rbxl" | "rbxlx" => {
             let format = RbxPlaceFormat::from_path(output)?;
-            let services = service_directories(&source_root)?
+            let services = folders
                 .iter()
                 .filter_map(|folder| folder.file_name()?.to_str().map(str::to_string))
                 .filter(|name| !name.starts_with('.'))
                 .collect();
-            let mut place = ProjectPlace::build(&loaded.root, &source_root, services, None)?;
+            let mut place = ProjectPlace::build(&loaded.root, projection.stores(), services, None)?;
             place.notes.extend(unbuilt);
             place.notes.extend(behind_shared_note(&loaded.root)?);
             let instances = place.write(&loaded.root, output, format)?;

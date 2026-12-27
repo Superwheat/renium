@@ -3326,7 +3326,7 @@ fn build_editor_binary_import_for_services(
             }
         }
         let prepared = crate::rbx::model::prepare_rbx_place(
-            &src_root,
+            (&src_root).into(),
             ordered_services.clone(),
             document_overrides,
             true,

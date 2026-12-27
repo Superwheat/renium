@@ -640,7 +640,7 @@ pub(crate) fn build_project_sourcemap_with_loaded(
     project_root: &Path,
     loaded: Option<&config::LoadedProject>,
 ) -> Result<SourcemapNode> {
-    let projection = loaded.map(config::stage_project).transpose()?;
+    let projection = loaded.map(config::stage_to_read).transpose()?;
     let src_root = projection.as_ref().map_or_else(
         || project_root.join("src"),
         |projection| projection.root().to_path_buf(),
@@ -656,11 +656,6 @@ fn build_project_sourcemap_from_source(
     src_root: &Path,
     projected: Option<(&config::LoadedProject, &config::ProjectionStage)>,
 ) -> Result<SourcemapNode> {
-    let sourcemap_base = if projected.is_some() {
-        src_root
-    } else {
-        project_root
-    };
     if !src_root.is_dir()
         && !super::storage::instances_root(src_root).is_some_and(|path| path.is_dir())
     {
@@ -685,7 +680,10 @@ fn build_project_sourcemap_from_source(
         children: Vec::new(),
     };
 
-    let service_entries = super::storage::service_directories(src_root)?;
+    let service_entries = match projected {
+        Some((_, projection)) => projection.service_folders()?,
+        None => super::storage::service_directories(src_root)?,
+    };
 
     let built_children = service_entries
         .par_iter()
@@ -697,6 +695,10 @@ fn build_project_sourcemap_from_source(
                 .to_string_lossy()
                 .into_owned();
             let service_path = entry.clone();
+            let sourcemap_base = match projected {
+                Some(_) => entry.parent().unwrap_or(src_root),
+                None => project_root,
+            };
             let settings_path = service_settings_path(&service_path);
             let node = if settings_path.is_file() {
                 let (document, _) = crate::bytecode::read_whole_store(&settings_path)?;

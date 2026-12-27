@@ -21,10 +21,11 @@ use crate::project::experience::{
     resolve_experience_place,
 };
 use crate::rbx::encode::stored_property_values;
+use crate::rbx::model::ServiceFolders;
 use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::PropertyScope;
 use crate::system::files::{
-    absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path,
+    absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
     ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
     path_extension_is, path_word, service_settings_path, write_utf8_file,
 };
@@ -55,13 +56,13 @@ pub(crate) use write_back::{
 };
 
 pub(crate) use projection::{
-    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
-    projection_source_owner_paths, rewrite_staged_stores,
+    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in, own_files,
+    projection_source_owner_paths, rewrite_staged_stores, stage_some, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
-    metadata_sidecar_target, nested_project_targets, path_is_ignored, sync_rule_instance_name,
-    target_segments,
+    metadata_sidecar_target, nested_project_targets, path_is_ignored, services_of_source,
+    sync_rule_instance_name, target_segments,
 };
 pub use projection::{
     compiled_files_to_studio_filters, compiled_files_to_studio_ignore_unknown_targets, map_sources,
@@ -927,6 +928,9 @@ pub struct ProjectionStage {
     /// The copy the project is staged in; none where its source root serves.
     copy: Option<Arc<StageRoot>>,
     services: BTreeMap<String, Arc<StageRecord>>,
+    /// The services that are read in the project's own folders and stores, as
+    /// nothing is composed for them.
+    own: HashMap<String, PathBuf>,
     /// How many files each service had as `dated` found them; none of a stage
     /// that is not written back.
     dated: BTreeMap<String, usize>,
@@ -960,8 +964,7 @@ struct StageRoot(PathBuf);
 impl Drop for StageRoot {
     fn drop(&mut self) {
         remove_cached_script_naming(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
-        remove_empty_stage_parents(&self.0);
+        discard_directory(&self.0);
     }
 }
 
@@ -999,12 +1002,28 @@ impl ProjectionStage {
             root: copy.0.clone(),
             copy: Some(Arc::new(copy)),
             services,
+            own: HashMap::new(),
             dated: BTreeMap::new(),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn stores(&self) -> ServiceFolders<'_> {
+        ServiceFolders {
+            root: &self.root,
+            elsewhere: Some(&self.own),
+        }
+    }
+
+    /// The folders of all services, in the order of their names.
+    pub(crate) fn service_folders(&self) -> Result<Vec<PathBuf>> {
+        let mut folders = super::storage::service_directories(&self.root)?;
+        folders.extend(self.own.values().cloned());
+        folders.sort_by(|one, other| one.file_name().cmp(&other.file_name()));
+        Ok(folders)
     }
 
     pub fn is_temporary(&self) -> bool {
@@ -1141,19 +1160,6 @@ fn record_projection_identity(staged_id: &str, source: &Path, settings_id: &str)
             },
         )
     });
-}
-
-fn remove_empty_stage_parents(path: &Path) {
-    if let Some(parent) = path.parent()
-        && fs::remove_dir(parent).is_ok()
-        && parent
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| matches!(name, "build-staging" | "nested-syncback"))
-        && let Some(metadata) = parent.parent()
-    {
-        let _ = fs::remove_dir(metadata);
-    }
 }
 
 pub struct FilterCandidate<'a> {
@@ -2397,25 +2403,22 @@ fn explain_filter_candidate(
 
 fn explain_staged_filter_candidates(
     loaded: &LoadedProject,
-    projection: &ProjectionStage,
+    (projection, services): (&ProjectionStage, &[String]),
     staged_absolute: &HashSet<PathBuf>,
     sidecar_target: Option<&[String]>,
     requested_absolute: &Path,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut candidates = Vec::new();
     let mut matching_filters = Vec::new();
-    for service in super::storage::service_directories(projection.root())? {
-        let service_name = service.file_name().unwrap().to_string_lossy().into_owned();
+    for name in services {
+        let service = projection.root().join(name);
         let settings = service_settings_path(&service);
         if !settings.is_file() {
             continue;
         }
         let (mut document, mut rows) = crate::bytecode::read_whole_store(&settings)?;
-        let source_paths = crate::editor::paths::build_editor_source_paths_by_index(
-            &document,
-            &service_name,
-            &service,
-        );
+        let source_paths =
+            crate::editor::paths::build_editor_source_paths_by_index(&document, name, &service);
         let paths = projection_instance_paths(&document);
         let named = |(index, source_path): (usize, &Option<PathBuf>)| {
             let source_matches = source_path
@@ -2453,7 +2456,7 @@ fn explain_staged_filter_candidates(
 
 pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) -> Result<()> {
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
-    validate_project(&loaded)?;
+    let own = own_files(&loaded)?;
     let path = project_path(&loaded.root, &args.path.to_string_lossy());
     let absolute = loaded.root.join(path);
     let relative = absolute
@@ -2561,7 +2564,9 @@ pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) ->
         matches.push(Value::Object(entry));
     }
     let ignored_by_path = path_is_ignored(&loaded, &absolute)?;
-    let projection = stage_project(&loaded)?;
+    let services = services_of_source(&loaded, &absolute)?;
+    let named = services.iter().map(String::as_str).collect::<Vec<_>>();
+    let projection = stage_some(&loaded, own.as_ref().as_ref(), &named)?;
     let staged_absolute = project_source_to_staged_paths(&loaded, &absolute, projection.root())?;
     let staged_paths = staged_absolute
         .iter()
@@ -2584,7 +2589,7 @@ pub fn run_explain_path(args: ExplainPathArgs, global_project: Option<&Path>) ->
     let requested_absolute = absolute_path(&absolute);
     let (filter_candidates, matching_filters) = explain_staged_filter_candidates(
         &loaded,
-        &projection,
+        (&projection, &services),
         &staged_absolute,
         sidecar_target.as_deref(),
         &requested_absolute,
@@ -2813,7 +2818,7 @@ pub fn run_config(args: ConfigArgs) -> Result<()> {
 
 pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Path>) -> Result<()> {
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
-    let stage = stage_project(&loaded)?;
+    let stage = stage_to_read(&loaded)?;
     let projection = compile_projection(&loaded);
     crate::app::output::emit_with_warning(
         json!({
@@ -4723,6 +4728,123 @@ mod tests {
             assert_eq!(found.join(" "), more, "{project} {file}");
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
+    }
+
+    /// With what it names in another service, which its files name by path.
+    #[test]
+    fn a_service_composed_alone_is_as_in_the_whole_project() -> Result<()> {
+        use crate::tests::support::{settings_document, settings_instance, temp_dir};
+        let root = temp_dir("composed-alone");
+        let link = |name: &str, path: [&str; 2]| {
+            let target = json!({ "_type": "Ref", "pathSegments": path, "pathOrdinals": [1, 1] });
+            json!({ "Name": name, "ClassName": "ObjectValue", "Properties": { "Value": target } })
+        };
+        let links = [
+            link("Own", ["Lighting", "Sun"]),
+            link("Composed", ["StarterGui", "Ui"]),
+        ];
+        let project = json!({
+            "schemaVersion": 1,
+            "mounts": [
+                { "source": "lib", "target": "ReplicatedStorage.Lib" },
+                { "source": "ui", "target": "StarterGui.Ui" },
+            ],
+            "syncRules": [
+                { "pattern": "**/*.model.json", "suffix": ".model.json", "use": "model-json" },
+            ],
+        });
+        let files = [
+            (PROJECT_FILE_NAME, project.to_string()),
+            ("ui/Panel.client.luau", "return 1".into()),
+            ("src/ServerStorage/Kit.luau", "return 2".into()),
+            (
+                "lib/Links.model.json",
+                json!({ "ClassName": "Folder", "Children": links }).to_string(),
+            ),
+        ];
+        for (file, text) in files {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        fs::create_dir_all(root.join("instances"))?;
+        settings_document(vec![
+            settings_instance("l", "Lighting", "Lighting", None),
+            settings_instance("sun", "Sun", "Folder", Some(0)),
+        ])
+        .write_file(&root.join("instances/Lighting.renium"))?;
+
+        let loaded = load_project(None, Some(&root))?;
+        let whole = stage_project(&loaded)?;
+        let store = |stage: &ProjectionStage, service: &str| {
+            let store = service_settings_path(&stage.root().join(service));
+            let there = store.is_file().then(|| SettingsBytecode::read_file(&store));
+            anyhow::Ok(there.transpose()?.map(|document| document.instances))
+        };
+        for service in [
+            "Lighting",
+            "ReplicatedStorage",
+            "ServerStorage",
+            "StarterGui",
+        ] {
+            let alone = stage_one_service(&loaded, service)?;
+            assert_eq!(
+                store(&alone, service)?,
+                store(&whole, service)?,
+                "{service}"
+            );
+            assert!(!alone.root().join("ServerStorage").is_dir() || alone.copy.is_none());
+        }
+        let links = store(
+            &stage_one_service(&loaded, "ReplicatedStorage")?,
+            "ReplicatedStorage",
+        )?;
+        let named = links.context("no store")?.into_iter();
+        let named = named.filter(|link| link.class_name == "ObjectValue");
+        let named = named.map(|link| link.properties["Value"]["settingsId"].is_string());
+        assert_eq!(named.collect::<Vec<_>>(), [true, true]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_of_what_the_source_root_holds_is_refused() -> Result<()> {
+        let root = crate::tests::support::temp_dir("owner-overlap");
+        for file in [
+            "src/ReplicatedStorage/Shared/Kit/init.luau",
+            "src/ReplicatedStorage/Other/Kit.luau",
+            "lib/A.luau",
+        ] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, "")?;
+        }
+        let refusal = |target: &str| -> Result<Option<String>> {
+            let mounts = json!([{ "source": "lib", "target": target }]);
+            let project = json!({ "schemaVersion": 1, "sourceRoot": "src", "mounts": mounts });
+            fs::write(root.join(PROJECT_FILE_NAME), project.to_string())?;
+            let checked = validate_project(&load_project(None, Some(&root))?);
+            Ok(checked.err().map(|error| error.to_string()))
+        };
+        for (target, is_taken) in [
+            ("ReplicatedStorage.Shared", true),
+            ("ReplicatedStorage.Shared.Kit", true),
+            ("ReplicatedStorage.Other.Kit", true),
+            ("ReplicatedStorage.Kit", false),
+            ("ReplicatedStorage.Shared.Kits", false),
+            ("ReplicatedStorage.Other.Kit.Deep", false),
+        ] {
+            let refusal = refusal(target)?;
+            let told = refusal.as_deref().unwrap_or_default();
+            assert_eq!(
+                told.contains("overlaps content"),
+                is_taken,
+                "{target}: {told}"
+            );
+            assert_eq!(refusal.is_some(), is_taken, "{target}: {told}");
+        }
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

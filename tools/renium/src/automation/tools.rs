@@ -1712,19 +1712,19 @@ impl<'a> ScriptMapping<'a> {
         }
     }
 
-    /// Whether the project places files in the tree itself (tree nodes with
-    /// a path, or mounts), which can put a script at the top of the place
-    /// under a name its file does not have.
-    fn maps_its_own_tree(&self) -> bool {
+    /// Whether the project itself maps a file to the service `requested`, the
+    /// only way for a script to stand at the top of the place.
+    fn maps_service(&self, requested: &str) -> bool {
+        let service = requested.split('[').next().unwrap_or(requested);
         config::try_load_project(None, Some(self.root))
             .ok()
             .flatten()
             .filter(|loaded| loaded.root == self.root)
             .is_some_and(|loaded| {
-                !loaded.project.mounts.is_empty()
-                    || config::project_tree_nodes(&loaded.project.tree)
-                        .iter()
-                        .any(|(_, node)| node.path.is_some())
+                let node = loaded.project.tree.get(service);
+                node.is_some_and(|node| node.path.is_some())
+                    || (loaded.project.mounts.iter())
+                        .any(|mount| mount.target.segments() == [service])
             })
     }
 
@@ -1784,7 +1784,7 @@ impl<'a> ScriptMapping<'a> {
 /// mapping leads to a file, and what one script alone goes by (`Main`,
 /// `Ui/Main`, `Main.server.luau`). A request without a dot could only be an
 /// instance at the top of the place. No script is there unless the project
-/// maps its tree itself, so without such a mapping the name is looked up first
+/// maps a whole service, so without such a mapping the name is looked up first
 /// and the script mapping is not loaded for it.
 pub(super) fn resolve_read_target(
     mapping: &ScriptMapping,
@@ -1802,7 +1802,7 @@ pub(super) fn resolve_read_target(
     };
     let is_script = has_script_extension(Path::new(requested));
     let is_path = is_script || requested.contains(['/', '\\']);
-    let name_first = is_path || !requested.contains('.') && !mapping.maps_its_own_tree();
+    let name_first = is_path || !requested.contains('.') && !mapping.maps_service(requested);
     if name_first && let Some(path) = named()? {
         return Ok(path);
     }

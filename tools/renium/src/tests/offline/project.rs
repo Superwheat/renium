@@ -309,7 +309,7 @@ fn a_script_and_a_script_folder_of_its_name_are_built_each_with_its_own_text() {
     fx.text(&["bep", "-r", &fx.path(""), "-o", &place]).ok();
     let teams = crate::project::config::ProjectTarget::Shorthand("Teams".into());
     let root = fx.root.join("src");
-    crate::rbx::model::build_project_model(&root, &teams, Path::new(&model)).unwrap();
+    crate::rbx::model::build_project_model((&root).into(), &teams, Path::new(&model)).unwrap();
     for built in [place, model] {
         let built = fs::read_to_string(built).unwrap();
         assert_eq!(texts.map(|text| built.matches(text.trim()).count()), [1, 1]);

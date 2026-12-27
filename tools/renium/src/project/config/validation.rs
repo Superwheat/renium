@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -416,31 +416,28 @@ fn validate_explicit_source_owners(
             claimed_sources.push(absolute_path(&output));
         }
     }
-    let mut source_documents = HashMap::new();
-    for target in explicit_targets {
-        let Some(service) = target.first() else {
+    for targets in explicit_targets.chunk_by(|one, other| one.first() == other.first()) {
+        let Some(service) = targets[0].first() else {
             continue;
         };
         let service_dir = source_root.join(service);
         if !crate::project::storage::source_directory_exists(&service_dir) {
             continue;
         }
-        if !source_documents.contains_key(service) {
-            source_documents.insert(
-                service.clone(),
-                crate::rbx::model::source_structure_settings_document(
-                    &service_dir,
-                    service,
-                    &source_naming,
-                    &claimed_sources,
-                )?,
-            );
-        }
-        if find_document_target_optional(&source_documents[service], &target)?.is_some() {
-            bail!(
-                "Explicit project owner '{}' overlaps content already projected from sourceRoot; move or remove one owner",
-                target.join(".")
-            );
+        let document = crate::rbx::model::source_structure_along(
+            &service_dir,
+            service,
+            &source_naming,
+            &claimed_sources,
+            targets,
+        )?;
+        for target in targets {
+            if find_document_target_optional(&document, target)?.is_some() {
+                bail!(
+                    "Explicit project owner '{}' overlaps content already projected from sourceRoot; move or remove one owner",
+                    target.join(".")
+                );
+            }
         }
     }
     Ok(())
