@@ -10,13 +10,14 @@ use serde_json::{Value, json};
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
 use super::target::{Route, Shared, Target, last_on_the_way};
-use super::{FolderSpellings, SourcePathsBefore};
+use super::{FolderSpellings, SettingsFileLock, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
 };
 use crate::project::config;
 use crate::roblox::services::container_class;
 use crate::settings::bytecode::SettingsBytecode;
+use crate::settings::bytecode::property_edit::{RetainedPropertyColumns, read_for_structural_edit};
 use crate::settings::instance::{self as instance_api, AddInstanceSpec};
 use crate::system::files::is_gone;
 
@@ -76,6 +77,12 @@ local ok, refused = pcall(function()
 end)
 return if ok then out else { refused = refused }";
 
+/// A store under its lock, as an edit of its instances reads it.
+pub(crate) type OpenStore = (
+    SettingsFileLock,
+    (SettingsBytecode, RetainedPropertyColumns),
+);
+
 /// `add_missing` of the parents an edit names, which tells what came in.
 pub(crate) fn add_missing_parents(
     settings_file: &Path,
@@ -86,6 +93,37 @@ pub(crate) fn add_missing_parents(
         eprintln!("[renium] only Studio had {added}");
     }
     Ok(())
+}
+
+/// Locks the store that gets an instance under `parent`, and reads it as
+/// `read_store_for_structure` does. A parent it lacks is made before.
+pub(crate) fn open_for_child(
+    settings_file: &Path,
+    service_hint: &str,
+    parent: Option<&str>,
+    pushes: bool,
+) -> Result<OpenStore> {
+    let open = || -> Result<OpenStore> {
+        let lock = super::lock_or_create_service_store(settings_file, service_hint)?;
+        Ok((lock, read_for_structural_edit(settings_file)?))
+    };
+    let mut store = match parent {
+        Some(_) if is_gone(settings_file) => None,
+        _ => Some(open()?),
+    };
+    let lacks = |(_, (document, _)): &OpenStore, parent: &str| {
+        let found = Target::id(parent.trim()).matches(document, Shared::Refused);
+        found.map_or(true, |found| found.is_empty())
+    };
+    if let Some(parent) = parent
+        && store.as_ref().is_none_or(|store| lacks(store, parent))
+    {
+        drop(store.take());
+        add_missing_parents(settings_file, &[parent], pushes)?;
+        super::edit::make_parent_folders(settings_file, parent)?;
+    }
+    let (lock, read) = store.map_or_else(open, Ok)?;
+    Ok((lock, super::read_store_for_edit(settings_file, read)?))
 }
 
 /// Whether every place has what `raw` leads to in `service`: the service
@@ -221,7 +259,7 @@ fn add_missing(settings_file: &Path, paths: &[&str], pushes: bool) -> Result<Opt
 
     let _lock = super::lock_or_create_service_store(settings_file, service)?;
     // What the script files alone name comes from Studio whole here.
-    let read = crate::settings::bytecode::property_edit::read_for_structural_edit(settings_file)?;
+    let read = read_for_structural_edit(settings_file)?;
     let (mut document, stored) = super::with_script_contexts(read)?;
     let held = stored.unique_ids(&document)?;
     let service_dir = crate::project::storage::source_directory(settings_file);

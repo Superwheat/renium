@@ -32,7 +32,7 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::{
     FolderSpellings, SourcePathsBefore, bytecode_input_looks_like_settings_file,
-    collect_source_path_updates, lock_or_create_service_store, resolve_bytecode_cli_settings_file,
+    collect_source_path_updates, resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
     BytecodeExportModelArgs, BytecodeExportPlaceArgs, BytecodeImportModelArgs, BytecodeRepackArgs,
@@ -41,7 +41,7 @@ use crate::editor::paths::{
     ServiceScripts, build_editor_instance_paths, build_editor_instance_paths_for_indices,
     build_editor_instance_paths_with_children, build_editor_source_paths_by_index,
     build_editor_source_paths_by_index_with_children, editor_run_context_value,
-    infer_source_script,
+    infer_source_script, selected_editor_source_paths,
 };
 use crate::editor::sync::is_lua_source_class;
 use crate::project::config;
@@ -1448,17 +1448,12 @@ fn write_model(
     crate::bytecode::fill_rows(&mut document, rows.as_mut(), &read)?;
     let service_dir = crate::project::storage::source_directory(settings_file);
     // Without a store the scripts hold their texts.
-    let mut source_paths = match settings_file.exists() {
-        true => build_editor_source_paths_by_index(&document, service, &service_dir),
-        false => Vec::new(),
+    let source_paths = match settings_file.exists() {
+        true => selected_editor_source_paths(&document, service, &service_dir, &subtree),
+        false => vec![None; subtree.len()],
     };
     let moved = (moved.into_iter().map(|(file, place)| (place, file))).collect::<HashMap<_, _>>();
-    for path in source_paths.iter_mut().flatten() {
-        if let Some(file) = moved.get(path) {
-            path.clone_from(file);
-        }
-    }
-    let instance_paths_by_index = build_editor_instance_paths(&document, service);
+    let mut instance_paths = build_editor_instance_paths_for_indices(&document, service, &subtree);
 
     let mut export_refs = BytecodeModelExportRefs {
         service: Some(service),
@@ -1476,7 +1471,7 @@ fn write_model(
                 .by_settings_id
                 .insert(instance.settings_id.as_str(), referent);
         }
-        if let Some(Some(path)) = instance_paths_by_index.get(index) {
+        if let Some(path) = instance_paths.remove(&index) {
             insert_unique_rbx_path(
                 &mut export_refs.by_path_segments_key,
                 instance_path_key(&path.path_segments),
@@ -1493,7 +1488,7 @@ fn write_model(
     let mut metadata = BytecodeExportMetadata::new();
     let mut encoder = BytecodeRbxEncoder::new(&document, database, &mut metadata, &export_refs);
     let mut outside = Vec::new();
-    for index in subtree.iter().copied() {
+    for (index, source_path) in subtree.iter().copied().zip(&source_paths) {
         let parent_ref = if index == root_index {
             dom.root_ref()
         } else {
@@ -1508,7 +1503,9 @@ fn write_model(
         let builder = encoder.build(
             index,
             BytecodeRbxBuildOptions {
-                source_path: source_paths.get(index).and_then(Option::as_deref),
+                source_path: source_path
+                    .as_ref()
+                    .map(|path| moved.get(path).unwrap_or(path).as_path()),
                 outside_references: Some(&mut outside),
                 ..Default::default()
             },
@@ -3598,14 +3595,11 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
         args.input.service_or_file.as_deref(),
         Some(args.service.as_str()),
     )?;
-    if let Some(parent) = args.parent.typed() {
-        crate::bytecode::missing::add_missing_parents(&settings_file, &[parent], args.push)?;
-        crate::bytecode::edit::make_parent_folders(&settings_file, parent)?;
-    }
-    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
-    let (mut document, stored) = crate::bytecode::read_store_for_structure(
+    let (lock, (mut document, stored)) = crate::bytecode::missing::open_for_child(
         &settings_file,
-        crate::bytecode::ScriptFiles::TakenIn,
+        &service_hint,
+        args.parent.typed(),
+        args.push,
     )?;
     let instances_before = document.instances.len();
     let service = bytecode_service_name(&document, &settings_file, &service_hint);

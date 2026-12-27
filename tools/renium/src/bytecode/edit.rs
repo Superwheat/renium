@@ -17,7 +17,9 @@ use crate::bytecode::assign::{
     Assigned, assign, carriers, is_assignment, place_in_world, world_place,
 };
 use crate::bytecode::described::{DescribedMoves, Named};
-use crate::bytecode::missing::{add_missing_parents, reject_second_container};
+use crate::bytecode::missing::{
+    OpenStore, add_missing_parents, open_for_child, reject_second_container,
+};
 use crate::bytecode::query::parse_property_assignments;
 use crate::bytecode::references::{Holder, ReferencedStores, Unresolved, WrittenReferences};
 use crate::bytecode::search::unknown_class;
@@ -27,7 +29,7 @@ use crate::bytecode::target::{
 };
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
-    FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore, collect_source_path_updates,
+    FolderSpellings, ScriptFiles, SourcePathsBefore, collect_source_path_updates,
     lock_existing_service_store, lock_or_create_service_store, preserve_source_path_extension,
     resolve_bytecode_cli_settings_file,
 };
@@ -624,11 +626,8 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
     let property_names = (property_names.iter())
         .map(|name| name.split('.').next().unwrap_or(name).to_string())
         .collect::<Vec<_>>();
-    if let Some(parent) = args.parent.typed() {
-        add_missing_parents(&settings_file, &[parent], args.push)?;
-        make_parent_folders(&settings_file, parent)?;
-    }
-    let lock = lock_or_create_service_store(&settings_file, &service_hint)?;
+    let parent = args.parent.typed();
+    let store = open_for_child(&settings_file, &service_hint, parent, args.push)?;
     let request = StoreInstanceRequest {
         settings_file,
         service_hint,
@@ -641,7 +640,7 @@ pub(crate) fn bytecode_add_instance(mut args: BytecodeAddInstanceArgs) -> Result
         attributes: args.attributes,
         override_packages: args.override_packages,
     };
-    let (mut result, document) = add_store_instance(lock, request)?;
+    let (mut result, document) = add_store_instance(store, request)?;
     if args.push {
         let read = ReadBack {
             properties: property_names,
@@ -1472,7 +1471,8 @@ pub(crate) fn register_script_file(
         // any added instance is.
         override_packages: source.is_none(),
     };
-    let (result, document) = add_store_instance(lock, request)?;
+    let store = super::read_store_for_structure(&request.settings_file, ScriptFiles::TakenIn)?;
+    let (result, document) = add_store_instance((lock, store), request)?;
     rayon::spawn(move || drop(document));
     Ok(Some(result))
 }
@@ -1602,14 +1602,15 @@ pub(crate) fn make_parent_folders(settings_file: &Path, path: &str) -> Result<()
         attributes: Vec::new(),
         override_packages: false,
     };
-    add_store_instance(lock, request)?;
+    let store = super::read_store_for_structure(settings_file, ScriptFiles::TakenIn)?;
+    add_store_instance((lock, store), request)?;
     eprintln!("[renium] made the folder {path}, which was missing");
     Ok(())
 }
 
 /// Adds the instance to its store, and gives the store as that wrote it.
 fn add_store_instance(
-    _lock: SettingsFileLock,
+    (_lock, (mut document, mut stored)): OpenStore,
     request: StoreInstanceRequest,
 ) -> Result<(Value, SettingsBytecode)> {
     let StoreInstanceRequest {
@@ -1636,8 +1637,6 @@ fn add_store_instance(
                 .map(|(name, value)| (format!("@{name}"), value)),
         ),
     )?;
-    let (mut document, mut stored) =
-        super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);
     let service_dir = service_directory.as_path();
