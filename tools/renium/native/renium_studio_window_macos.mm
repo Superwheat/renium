@@ -17,6 +17,7 @@
 #include <vector>
 #include <atomic>
 #include <dlfcn.h>
+#include "renium_studio_plugins.h"
 
 namespace {
 // Laid out like QtPrivate::QSlotObjectBase, which Qt frees after its call.
@@ -210,6 +211,12 @@ void ReniumStudioAction(const std::string& payload, std::vector<unsigned char>& 
         }
     });
     output.resize(sizeof(*r)); std::memcpy(output.data(), r.get(), sizeof(*r));
+}
+
+void ReniumStudioPluginsRequest(const std::string& payload, std::vector<unsigned char>& output) {
+    auto answer = std::make_shared<std::string>();
+    RunOnUiThread([answer, payload] { *answer = renium_plugins::ReniumStudioPlugins(payload); });
+    output.assign(answer->begin(), answer->end());
 }
 
 namespace {

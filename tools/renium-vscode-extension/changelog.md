@@ -8,6 +8,9 @@
 - **A test that Renium cannot reach can still be ended.** `rbx play -x`, `rbx play -r`, the next `rbx play -s`, and `rbx test` now use Studio's own Stop when the test has no plugin to ask, for example because Studio ended it. Before, they failed until someone stopped the test by hand.
 - **A lost sign-in is named at once.** When the windows of a test with players show the Roblox sign-in instead of the place, `rbx play -s` says so as soon as the first one asks. Before, it waited 100 s and then advised to start again.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
+### Improvements
+
+- **Use Studio's plugins from the command line.** `rbx sp` lists the buttons, menus, and panels of every plugin in Studio. `rbx sp "Tag Editor"` presses a button, `rbx sp "Tag Editor" click Search text Lava --shot` clicks and types in a panel and takes its picture, and `rbx sp view click Workspace.Wall` uses a plugin's tool in the 3D view. It also answers questions and gives files to the file dialogs a plugin opens (`--file`).
 
 ## 0.7.8 - 2026-12-27
 

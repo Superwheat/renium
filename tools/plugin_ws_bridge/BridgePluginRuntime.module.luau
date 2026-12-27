@@ -513,6 +513,9 @@ function BridgePluginRuntime.start(context)
 		closedIn = function(screen, window)
 			return Config.looks.closed(screen, window)
 		end,
+		copyOfPanel = function(name)
+			return Config.plugins.copy(name)
+		end,
 	})
 	if RunService:IsEdit() then
 		BridgePace.watchRests(RuntimeApi.isPlayModeRunning)
@@ -4951,6 +4954,12 @@ function BridgePluginRuntime.start(context)
 			Config.bridgeMethodHandlers[method] = ownPlayer.whileHere(Config.bridgeMethodHandlers[method])
 		end
 	end
+	Config.plugins = requireChildModule("BridgePlugins").create(setmetatable({
+		world = RuntimeApi.resolveWorldInstance,
+		move = Config.moveQuietly,
+	}, { __index = RuntimeApi.gui }))
+	Config.bridgeMethodHandlers.pluginPanels = Config.plugins.panels
+	Config.bridgeMethodHandlers.pluginPanel = Config.plugins.panel
 	Config.bridgeMethodHandlers.collectLuauRunner = RuntimeApi.collectLuauRunner
 	Config.bridgeMethodHandlers.startStopPlay = RuntimeApi.startStopPlay
 	Config.bridgeMethodHandlers.getStudioState = RuntimeApi.studioState
@@ -5101,6 +5110,7 @@ function BridgePluginRuntime.start(context)
 		renderQuality = true,
 		captureViewportProbe = true,
 		sendVirtualInput = true,
+		pluginPanel = true,
 		walkCharacter = true,
 		executeLuau = true,
 		startStopPlay = true,
@@ -5158,6 +5168,7 @@ function BridgePluginRuntime.start(context)
 		getGuiBounds = true,
 		getMouseLocation = true,
 		sendVirtualInput = true,
+		pluginPanel = true,
 		walkCharacter = true,
 		deviceSimulator = true,
 		networkSimulation = true,

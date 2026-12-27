@@ -631,7 +631,7 @@ fn folder() -> Result<PathBuf> {
 }
 
 /// A path as the engine names it, which runs in Wine on Linux.
-pub(super) fn engine_path(path: &Path) -> String {
+pub(crate) fn engine_path(path: &Path) -> String {
     #[cfg(target_os = "linux")]
     let path = crate::project::workflows::vinegar::wine_path(path.as_os_str());
     #[cfg(not(target_os = "linux"))]
@@ -895,6 +895,11 @@ impl Session {
             bail!("{error}");
         }
         Ok(answer["result"].take())
+    }
+
+    /// Its answer about the plugins in it.
+    pub(crate) fn plugins(&self, method: &str, parameters: Value) -> Result<Value> {
+        self.call(method, parameters, CAPTURE_LIMIT)
     }
 
     /// Whether its engine has no window that shows it.

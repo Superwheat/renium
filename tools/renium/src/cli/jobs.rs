@@ -93,6 +93,10 @@ const JOBS: &[(&str, &str)] = &[
         "inp",
         "click tap press button drag key keyboard mouse touch finger pinch gamepad controller",
     ),
+    (
+        "sp",
+        "plugin plugins toolbar button panel widget menu dialog",
+    ),
     ("go", "walk jump point"),
     ("do", "check kept again"),
     ("dev", "phone tablet mobile device switch"),

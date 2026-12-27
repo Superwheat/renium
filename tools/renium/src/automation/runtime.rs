@@ -3085,6 +3085,9 @@ fn automation_dispatch_operation(
             }
             ui_result(&parsed, bridge)
         }
+        op::STUDIO_PLUGINS => {
+            crate::studio::automation::plugins::plugins_result(parameters, bridge)
+        }
         op::PRESS => {
             if parameters.get("player").is_none() {
                 wait_for_play_target(bridge, bridge_wait_seconds, BridgeTarget::Client)?;
@@ -5175,6 +5178,7 @@ fn works_in_studio_alone(operation: u16) -> bool {
                 | op::PERFORMANCE_MONITOR
                 | op::STUDIO_AUDIO
                 | op::STUDIO_FPS
+                | op::STUDIO_PLUGINS
                 | op::GROUND_MOVES
                 | op::PACKAGE_DESYNC
                 | op::PACKAGE_PUBLISH
