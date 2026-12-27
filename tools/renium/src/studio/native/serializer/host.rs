@@ -33,6 +33,7 @@ use super::{
     GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCaptureRoot,
     NativeInput, PackageAction, PackageActionResult, PackageTarget, StudioActionOutcome,
 };
+use crate::app::profile;
 use crate::daemon::memory;
 use crate::editor::types::{EditorNativeBatch, EditorNativePlan, EditorNativeReplacement};
 use crate::project::workflows::windows_launch;
@@ -62,6 +63,9 @@ pub(crate) fn asked() -> Option<Result<()>> {
 /// Serves the Studio whose Wine library lies in `library` until its Studio
 /// ends or nobody asks any more.
 fn serve(library: &str) -> Result<()> {
+    if std::env::args().nth(3).as_deref() == Some(wire::LOGS) {
+        crate::app::output::log_everything();
+    }
     // SAFETY: the two handles are this process's own, and what it prints by
     // itself goes to its log from here on.
     let (input, output) = unsafe {
@@ -345,9 +349,16 @@ impl Desk {
     fn answer_all(mut self, requests: mpsc::Receiver<Parts>, line: u32, output: &Mutex<File>) {
         for parts in requests {
             let started = Instant::now();
+            let request = profile::request(started);
             if self.answer_one(parts, line, output).is_err() {
                 return;
             }
+            if let Some(profile) = profile::report("helper", started) {
+                for step in profile.lines() {
+                    eprintln!("[renium] {step}");
+                }
+            }
+            drop(request);
             if started.elapsed() >= memory::HEAVY_REQUEST {
                 memory::after_background_work();
             }
