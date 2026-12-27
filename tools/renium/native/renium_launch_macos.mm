@@ -352,6 +352,12 @@ static int launchSpawn(pid_t* pid, const char* path, const posix_spawn_file_acti
     return posix_spawn(pid, childExecutable(path), actions, attributes, args, environment);
 }
 
+static FILE* playerFile(const char* path, const char* mode)
+{
+    renium_players::onFile(path);
+    return fopen(path, mode);
+}
+
 static int playerSocket(int family, int kind, int protocol)
 {
     renium_players::onSocket(family, kind);
@@ -378,6 +384,7 @@ static const struct { const void* replacement; const void* original; } spawnInte
     { reinterpret_cast<const void*>(launchSpawn), reinterpret_cast<const void*>(posix_spawn) },
     { reinterpret_cast<const void*>(renium_players::bindTo), reinterpret_cast<const void*>(bind) },
     { reinterpret_cast<const void*>(playerSocket), reinterpret_cast<const void*>(socket) },
+    { reinterpret_cast<const void*>(playerFile), reinterpret_cast<const void*>(fopen) },
     { reinterpret_cast<const void*>(playerConnect), reinterpret_cast<const void*>(studioConnect) },
     { reinterpret_cast<const void*>(playerRead), reinterpret_cast<const void*>(studioRead) },
     { reinterpret_cast<const void*>(pointerWarp), reinterpret_cast<const void*>(CGWarpMouseCursorPosition) },

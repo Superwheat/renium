@@ -1023,7 +1023,7 @@ pub(crate) fn syncback_project_projection(
         parts = plan_composed_services((loaded, stage), documents, (last_sync, unkept), &mut plan)?;
     }
     if let Some(last) = last_sync.filter(|_| !composed.is_empty()) {
-        keep_aside(last, &loaded.root, &composed, &plan.unheld)?;
+        keep_aside(last, &loaded.root, &composed, &mut plan.unheld)?;
     }
     let unheld = std::mem::take(&mut plan.unheld);
     plan.apply()?;

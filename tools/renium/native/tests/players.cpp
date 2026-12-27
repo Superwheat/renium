@@ -14,6 +14,11 @@
 using namespace renium_players;
 
 constexpr int kPlayers = 2, kFailed = 100, kSeconds = 60;
+#ifdef _WIN32
+constexpr const wchar_t *kScript = L"C:\\Studio\\scripts/PlayerScripts\\Loader.lua", *kOther = L"C:\\Studio\\scripts\\Loader.lua";
+#else
+constexpr const char *kScript = "/Studio/scripts/PlayerScripts/Loader.lua", *kOther = "/Studio/scripts/Loader.lua";
+#endif
 
 #ifdef _WIN32
 using Process = HANDLE;
@@ -165,8 +170,8 @@ static std::string opens()
     return std::to_string(ntohs(address.sin_port));
 }
 
-// Answers how many of its players had started before it launched them, once
-// none of them waits for it any more.
+// Answers how many of its players had started before it launched them, and
+// adds those that had joined by then, once none of them waits for it any more.
 static int plays(const Arguments& server)
 {
     begins(server);
@@ -175,13 +180,27 @@ static int plays(const Arguments& server)
         return static_cast<int>(before);
     if (before && !allPassed(server, "opened"))
         return kFailed;
+#ifdef _WIN32
+    finishLaunches();
+#endif
     asks(parent);
     onRead(false);
+    takesTo(server, "answers");
     onRead(value(server, "-answers") != "unseen");
-    takesTo(server, "listens");
+    // One without the scripts of its own opens them before it listens.
+    onFile(kScript);
     const std::string port = opens(), transport = opens();
-    takesTo(server, "launches");
-    int early = 0;
+    onFile(kOther);
+    takesTo(server, "joins");
+    if (value(server, "-scripts") != "unseen")
+        onFile(kScript);
+    int early = 0, joined = 0;
+    for (int tries = 0; before && joined < kPlayers && tries < 200; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
+    {
+        joined = 0;
+        for (int number = 0; number < kPlayers; ++number)
+            joined += std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number) + "joined").c_str()));
+    }
     for (int number = 0; number < kPlayers; ++number)
     {
         const auto left = players;
@@ -202,7 +221,35 @@ static int plays(const Arguments& server)
         if (!early && !number && std::filesystem::exists(mark(server, "StudioPlayer_1joined")))
             return kFailed;
     }
-    return allPassed(server, "joined") ? early : kFailed;
+    return allPassed(server, "joined") ? early + joined : kFailed;
+}
+
+// The place as Studio saves it for the server, with what its players emulate:
+// a short value, and a long one, which packing changes.
+static void save(const Arguments& server)
+{
+    if (value(server, "-place") == "old")
+        return std::filesystem::last_write_time(place(), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    const std::string told = value(server, "-told"), emulated = told.empty() ? value(server, "-emulated") : told;
+    std::filesystem::create_directories(place().parent_path());
+    std::ofstream file(place(), std::ios::binary);
+    file << std::string(32, 'h');
+    const auto part = [&](const char* kind, std::string text, uint32_t size) {
+        const uint32_t sizes[] = {static_cast<uint32_t>(text.size()), size, 0};
+        file.write(kind, 4).write(reinterpret_cast<const char*>(sizes), sizeof(sizes)) << text;
+    };
+    const auto kept = [&](const char* kind, char type, const std::string& name, const std::string& text) {
+        const std::string content = std::string{type, 0, 0, 0, static_cast<char>(name.size()), 0, 0, 0} + name + text;
+        part(kind, "packed" + content, static_cast<uint32_t>(content.size()));
+    };
+    kept("INST", 1, "Part", "");
+    kept("INST", 2, "PlayerEmulatorService", "");
+    part("PROP", std::string(5000, 'p'), 9000);
+    kept("PROP", 1, "Token", value(server, "-token"));
+    kept("PROP", 2, "EmulatedCountryCode", emulated.substr(0, 1));
+    part("PROP", "packed" + emulated.substr(1), 900);
+    kept("PROP", 2, "Tags", "");
+    kept("PROP", 3, "Token", value(server, "-token"));
 }
 
 struct Case
@@ -214,18 +261,22 @@ struct Case
 };
 
 static const Case cases[] = {
-    {"a Studio that reads its answers in another way", {"-token", "0", "-emulated", "1", "-answers", "unseen"}, true, 0},
-    {"the first ever", {"-token", "1", "-emulated", "1"}, true, 0},
-    {"like the one before", {"-token", "2", "-emulated", "1"}, true, 2},
-    {"not while Renium starts a test", {"-token", "3", "-emulated", "1"}, false, 0},
-    {"another emulated player", {"-token", "4", "-emulated", "2"}, true, 0},
-    {"the same emulated player again", {"-token", "5", "-emulated", "2"}, true, 2},
-    {"a server that ends before it launches any", {"-token", "6", "-emulated", "2", "-ends", "early"}, true, 2},
-    {"one change", {"-token", "7", "-emulated", "3"}, true, 0},
-    {"and another at once", {"-token", "8", "-emulated", "4"}, true, 0},
-    {"none early any more", {"-token", "9", "-emulated", "4"}, true, 0},
-    {"the first of an updated Studio", {"-token", "10", "-emulated", "4", "-updated", "now"}, true, 0},
-    {"the next of an updated Studio", {"-token", "11", "-emulated", "4"}, true, 2},
+    {"a Studio that reads its answers in another way", {"-token", "0", "-emulated", "10", "-answers", "unseen"}, true, 0},
+    {"the first ever", {"-token", "1", "-emulated", "10"}, true, 0},
+    {"like the one before", {"-token", "2", "-emulated", "10"}, true, 2},
+    {"like the two before", {"-token", "3", "-emulated", "10"}, true, 4},
+    {"not while Renium starts a test", {"-token", "4", "-emulated", "10"}, false, 0},
+    {"another emulated player", {"-token", "5", "-emulated", "20"}, true, 0},
+    {"the same emulated player again", {"-token", "6", "-emulated", "20"}, true, 2},
+    {"and once more", {"-token", "7", "-emulated", "20"}, true, 4},
+    {"a server that ends before it launches any", {"-token", "8", "-emulated", "20", "-ends", "early"}, true, 2},
+    {"another one with a long value", {"-token", "9", "-emulated", "21"}, true, 0},
+    {"a change that the place does not tell", {"-token", "10", "-emulated", "22", "-told", "21"}, true, 0},
+    {"none early any more", {"-token", "11", "-emulated", "22", "-told", "21"}, true, 0},
+    {"the first of an updated Studio", {"-token", "12", "-emulated", "22", "-updated", "now"}, true, 0},
+    {"the next of an updated Studio", {"-token", "13", "-emulated", "22"}, true, 2},
+    {"a Studio with the scripts in another place", {"-token", "14", "-emulated", "22", "-scripts", "unseen"}, true, 2},
+    {"a Studio that saves the place elsewhere", {"-token", "15", "-emulated", "22", "-place", "old"}, true, 0},
 };
 
 int main(int count, char** texts)
@@ -239,10 +290,10 @@ int main(int count, char** texts)
         onSocket(AF_INET, SOCK_DGRAM);
         passes("opened");
         asks(parent);
-        const bool listened = std::filesystem::exists(mark(own, "listens"));
+        const bool answers = std::filesystem::exists(mark(own, "answers"));
         onRead(true);
         onSocket(AF_INET, SOCK_DGRAM);
-        if (!listened || !std::filesystem::exists(mark(own, "launches")))
+        if (!answers || !std::filesystem::exists(mark(own, "joins")))
             return 1;
         passes("joined");
         while (serverRuns(std::atoi(value(own, "-parentPid").c_str()))) {}
@@ -267,6 +318,7 @@ int main(int count, char** texts)
         server.insert(server.end(), test.server.begin(), test.server.end());
         if (!value(server, "-updated").empty())
             std::filesystem::last_write_time(texts[0], std::filesystem::file_time_type::clock::now() + std::chrono::minutes(1));
+        save(server);
         const int early = wait(run(server, &group));
         bool left = true;
         for (int tries = 0; left && tries < 500; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))

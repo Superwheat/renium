@@ -1512,6 +1512,7 @@ do
 	assert(string.find(read("Main.HUD.List"), "Nearby: Main.HUD.UIListLayout,", 1, true), read("Main.HUD.List"))
 	layout:Destroy()
 	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
+	assert(read("Main.Buy") == read("Main.Window.Buy") and read("Main.Shop.Text") == "Shop", "a path may leave out the frames in between")
 	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
 	new("Folder", hud, { Name = "Rewards" })
 	assert(string.find(read("Rewards"), "Path segment 'Rewards' matched nothing under PlayerGui", 1, true), "only what can be seen is meant")

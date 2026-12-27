@@ -60,6 +60,9 @@ pub(crate) enum UnheldKind {
     /// The project maps the file only since the last sync, and Studio has yet
     /// to get what it makes.
     Unsent,
+    /// The file was edited after a sync told of the change, which that edit
+    /// replaces.
+    Edited,
 }
 
 /// What all of `unheld` tell.

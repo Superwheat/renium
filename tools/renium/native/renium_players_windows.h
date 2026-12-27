@@ -13,12 +13,16 @@ struct Player
 };
 
 static std::vector<Player> players;
+// Windows answers a launch once the new process has loaded all of its program,
+// so each player has a thread of its own for it and the server goes on.
+static std::vector<HANDLE> launches;
 // What stood in the program's place before. With separate saves that gives each
 // process of a test its own.
 static decltype(&CreateProcessW) create = nullptr;
 static decltype(&::socket) realSocket = nullptr;
 static void (*realConnect)(void*, const void*, int) = nullptr;
 static bool (*realRead)(void*) = nullptr;
+static decltype(&CreateFileW) realFile = nullptr;
 static HANDLE stages[kLaunched]{};
 
 static std::string narrow(std::wstring_view text)
@@ -112,12 +116,29 @@ static void stop(const Player& player)
     CloseHandle(player.process.hProcess);
 }
 
+static HANDLE WINAPI onFileOpen(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security, DWORD creation, DWORD flags, HANDLE like)
+{
+    onFile(path);
+    return realFile(path, access, share, security, creation, flags, like);
+}
+
+static void finishLaunches()
+{
+    for (const HANDLE launch : std::exchange(launches, {}))
+    {
+        WaitForSingleObject(launch, INFINITE);
+        CloseHandle(launch);
+    }
+    std::erase_if(players, [](const Player& player) { return !player.process.hProcess; });
+}
+
 static int WINAPI onBind(SOCKET socket, const sockaddr* address, int size) { return bindTo(socket, address, size); }
 
 static BOOL WINAPI onCreate(LPCWSTR image, LPWSTR text, LPSECURITY_ATTRIBUTES processSecurity,
     LPSECURITY_ATTRIBUTES threadSecurity, BOOL inherit, DWORD flags, LPVOID environment, LPCWSTR directory,
     LPSTARTUPINFOW startup, LPPROCESS_INFORMATION process)
 {
+    finishLaunches();
     if (Player player; take(players, text ? parse(text) : Arguments(), player))
     {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION free{};
@@ -133,20 +154,26 @@ static BOOL WINAPI onCreate(LPCWSTR image, LPWSTR text, LPSECURITY_ATTRIBUTES pr
     return create(image, text, processSecurity, threadSecurity, inherit, flags, environment, directory, startup, process);
 }
 
-static void begin(Arguments arguments)
+static DWORD WINAPI begin(void* own)
 {
-    STARTUPINFOW startup{sizeof(startup)};
-    Player player{std::move(arguments)};
-    std::wstring text = join(player.arguments);
-    if (!create(widen(program).c_str(), text.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &player.process))
-        return;
-    // It ends with a server that ends before it launched its players.
+    auto& player = *static_cast<Player*>(own);
+    // It ends with a server that ends before it launched its players, also
+    // while this one is still being created.
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION bound{};
     bound.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     player.job = CreateJobObjectW(nullptr, nullptr);
     SetInformationJobObject(player.job, JobObjectExtendedLimitInformation, &bound, sizeof(bound));
-    AssignProcessToJobObject(player.job, player.process.hProcess);
-    players.push_back(std::move(player));
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> room(size);
+    STARTUPINFOEXW startup{{sizeof(startup)}, reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(room.data())};
+    InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size);
+    UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &player.job, sizeof(player.job), nullptr, nullptr);
+    std::wstring text = join(player.arguments);
+    if (!create(widen(program).c_str(), text.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &player.process))
+        CloseHandle(player.job);
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    return 0;
 }
 
 static std::filesystem::path file()
@@ -155,6 +182,8 @@ static std::filesystem::path file()
     GetEnvironmentVariableW(L"LOCALAPPDATA", folder, ARRAYSIZE(folder));
     return std::filesystem::path(folder) / L"Renium" / L"test-player.txt";
 }
+
+static std::filesystem::path place() { return file().parent_path().parent_path() / L"Roblox" / L"server.rbxl"; }
 
 static bool allowed(const Arguments& server)
 {
@@ -179,10 +208,13 @@ static void serve(const Arguments& server)
     WSADATA sockets{};
     if (!allowed(server) || !recall() || WSAStartup(MAKEWORD(2, 2), &sockets) || !hook("bind", realBind, onBind) || !hook("CreateProcessW", create, onCreate))
         return;
-    for (const Stage stage : {kListens, kLaunches})
+    for (const Stage stage : {kAnswers, kJoins})
         stages[stage] = CreateEventA(nullptr, TRUE, FALSE, stageName(stage, std::to_string(self())).c_str());
-    for (auto& player : early(server))
-        begin(std::move(player));
+    hook("CreateFileW", realFile, onFileOpen);
+    for (auto& arguments : early(server))
+        players.push_back({std::move(arguments)});
+    for (auto& player : players)
+        launches.push_back(CreateThread(nullptr, 0, begin, &player, 0, nullptr));
 }
 
 static void start()

@@ -2480,7 +2480,7 @@ pub(crate) fn push_project(
     guard: Option<&StudioChangeGuard>,
     (replace, lost): (bool, &[PathBuf]),
 ) -> Result<Map<String, Value>> {
-    let (mut unheld, mut learned) = (None, super::open_place::Learned::default());
+    let (mut unheld, mut learned) = (Vec::new(), super::open_place::Learned::default());
     let root = Path::new(&context.root);
     let key = PairIdentity::from_context(context, bridge)?.pair_key();
     let state = pull_state_path(root, &key);
@@ -2504,8 +2504,10 @@ pub(crate) fn push_project(
     if let Some(unkept) = unkept {
         unkept::after_push(unkept, services, &mut summary)?;
     }
-    if let Some(unheld) = unheld {
-        super::open_place::add_note(&mut summary, unheld);
+    if let Some(note) = config::unheld_note(&unheld) {
+        super::open_place::add_note(&mut summary, note);
+        super::common_state::wait_until_settled(&state);
+        told_aside(&state, root, &unheld)?;
     }
     Ok(summary)
 }
@@ -2568,7 +2570,7 @@ fn push_compared_project(
     mut push_args: PushEditorChangesArgs,
     guard: Option<&StudioChangeGuard>,
     (replace, lost, sent_again): (bool, &[PathBuf], bool),
-    (unheld, learned): (&mut Option<String>, &mut super::open_place::Learned),
+    (unheld, learned): (&mut Vec<config::Unheld>, &mut super::open_place::Learned),
 ) -> Result<Map<String, Value>> {
     let keeps_studio_changes = guard.is_none() && !push_args.replace_studio;
     let all_services = sync_services();
@@ -2782,9 +2784,9 @@ fn push_compared_project(
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     let mut cache_input = cache_input;
     if keeps_studio_changes {
-        *unheld = stage.unheld_note();
+        *unheld = stage.unheld();
         // A later push would take an edit of these files for one to send.
-        cache_input = cache_input.filter(|_| stage.unheld().is_empty());
+        cache_input = cache_input.filter(|_| unheld.is_empty());
     } else {
         sent_aside(&pair_state(context, bridge)?.state, |_| true)?;
     }
