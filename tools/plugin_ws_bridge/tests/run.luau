@@ -363,6 +363,9 @@ do
 	tracking = true
 	local jobs = #session.serializationJobs
 	assert(native.captureGenerations(session, { "Workspace" }) == nil)
+	session.chosen = true
+	assert(native.captureGenerations(session, { "ServerStorage" }) == nil)
+	session.chosen = nil
 	assert(native.captureGenerations(session, { "ServerStorage", "Workspace" }) == nil)
 	native.appendJob(session, "Workspace", { "Workspace" }, {}, {}, 1)
 	equal(#session.serializationJobs, jobs + 1, "Terrain voxels require fresh export without property events")

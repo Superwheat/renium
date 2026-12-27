@@ -4484,7 +4484,9 @@ impl PlayLaunchPlan {
             Self::Multi(_) => multiplayer_start_deadline(started, last_progress),
             // A large place can spend most of startup loading before either
             // bridge connects. start_was_ignored handles a missing engine.
-            Self::Play | Self::Run => started + Duration::from_secs(40),
+            Self::Play | Self::Run if last_progress == started => started + Duration::from_secs(60),
+            Self::Play | Self::Run => (last_progress + (last_progress - started) * 2)
+                .max(started + Duration::from_secs(40)),
         }
     }
 
@@ -8716,13 +8718,16 @@ mod play_state_tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn a_running_place_can_take_thirty_seconds_to_load_its_first_bridge() {
+    fn a_start_on_a_busy_computer_waits_as_long_as_its_server_needed() {
         let start = Instant::now();
         let load = Duration::from_secs(30);
         let plan = PlayLaunchPlan::Play;
         assert!(plan.start_was_ignored(load, false));
         assert!(!plan.start_was_ignored(load, true));
-        assert!(plan.start_deadline(start, start) > start + load);
+        for (server, gives_up) in [(0, 60), (5, 40), (39, 117)] {
+            let after = |seconds| start + Duration::from_secs(seconds);
+            assert_eq!(plan.start_deadline(start, after(server)), after(gives_up));
+        }
     }
 
     #[test]

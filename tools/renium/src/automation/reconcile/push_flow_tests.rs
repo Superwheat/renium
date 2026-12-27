@@ -772,7 +772,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         fs::write(root.join(&store), &now)?;
         let know = |held: &[u8]| {
             let synced = synced_files(context, bridge)?;
-            let digest = synced.keep(&store, held, None)?;
+            let digest = synced.keep(&store, held)?;
             let settled = BTreeMap::from([(store.clone(), Some(digest))]);
             synced.advance(&[], &[], std::iter::empty(), settled)
         };
@@ -1093,6 +1093,64 @@ fn a_value_studio_did_not_take_is_sent_and_named_by_every_push_until_it_does() -
     assert_eq!(push((0.5, true), (0.5, true))?, (false, Value::Null));
     // Studio's own change since is Studio's.
     assert_eq!(push((0.0, true), (0.0, true))?, (false, Value::Null));
+    Ok(())
+}
+
+#[test]
+fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.context.experience.clone_from(&fixture.context.root);
+    let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+    let root = Path::new(&context.root);
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let mut document = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+    let mut part =
+        SettingsBytecodeInstance::new("part".into(), "Part".into(), "Part".into(), Some(0));
+    part.properties.insert("Transparency".into(), json!(0.5));
+    document.instances.push(part);
+    let project = ProjectSnapshot {
+        entries: BTreeMap::from([
+            (store, encode_settings_bytecode(&document)?),
+            (
+                "renium.project.jsonc/ReplicatedStorage".into(),
+                b"{}".to_vec(),
+            ),
+        ])
+        .into_iter()
+        .map(|(path, bytes)| (path, SnapshotEntry::File(bytes)))
+        .collect(),
+    };
+    let key = PairIdentity::from_context(context, bridge)?.pair_key();
+    let stored = json!({
+        "pathSegments": ["ReplicatedStorage", "Part"], "className": "Part",
+        "name": "Transparency", "value": 0.5, "holds": 0.0, "differs": true,
+    });
+    let described = json!({
+        "pathSegments": ["ReplicatedStorage", "Kit", "Lamp"], "className": "Sound",
+        "name": "Volume", "value": 50, "holds": 10, "differs": true,
+    });
+    for (rows, stays) in [(json!([stored]), true), (json!([stored, described]), false)] {
+        atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&rows)?)?;
+        bridge.verified_full_pushes.lock_recover().insert(
+            "push-fixture".into(),
+            VerifiedFullPush {
+                connections: bridge.runtime_connection_signature("push-fixture"),
+                input: json!({"root": context.root}),
+                project: project.clone(),
+                paths: Vec::new(),
+                proof: json!({"id": 1}),
+                expires: Instant::now() + Duration::from_secs(60),
+                sourcemap: None,
+                pulled: None,
+                left: LeftAlone::default(),
+                relay: None,
+            },
+        );
+        let services = std::slice::from_ref(&fixture.service);
+        super::unkept::before_push(context, bridge, (&key, services))?;
+        let held = bridge.verified_full_pushes.lock_recover();
+        assert_eq!(held.contains_key("push-fixture"), stays, "{rows}");
+    }
     Ok(())
 }
 
@@ -6545,7 +6603,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
         SnapshotEntry::File(store) => store.clone(),
         _ => unreachable!(),
     };
-    let digest = synced.keep(&paths[0], &store(&was), None)?;
+    let digest = synced.keep(&paths[0], &store(&was))?;
     let synced = SyncedFiles {
         hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
         ..synced
