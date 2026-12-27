@@ -230,7 +230,8 @@ static int plays(const Arguments& server)
 }
 
 // The place as Studio saves it for the server, with what its players emulate:
-// a short value, and a long one, which packing changes.
+// a short value, and a long one, which packing changes. The number of a service
+// is another one in every place, and packing changes one of its ids.
 static void save(const Arguments& server, const std::filesystem::path& home)
 {
     if (value(server, "-place") == "old")
@@ -255,15 +256,16 @@ static void save(const Arguments& server, const std::filesystem::path& home)
         part(kind, "packed" + content, static_cast<uint32_t>(content.size()));
     };
     kept("INST", 1, "Part", "");
-    kept("INST", 2, "PlayerEmulatorService", "");
+    const char own = static_cast<char>(10 + std::atoi(value(server, "-token").c_str()));
+    kept("INST", own, "PlayerEmulatorService", "");
     part("PROP", std::string(5000, 'p'), 9000);
     kept("PROP", 1, "Token", value(server, "-token"));
-    kept("PROP", 2, "EmulatedCountryCode", emulated.substr(0, 1));
+    kept("PROP", own, "EmulatedCountryCode", emulated.substr(0, 1));
     part("PROP", "packed" + emulated.substr(1), 900);
-    kept("PROP", 2, "HistoryId", "\x1f" + value(server, "-token"));
-    kept("PROP", 2, "Tags", "");
-    kept("PROP", 2, "UniqueId", "\x1f" + value(server, "-token"));
-    kept("PROP", 3, "Token", value(server, "-token"));
+    part("PROP", std::string("packed") + own + "HistoryId\x1f", 900);
+    kept("PROP", own, "Tags", "");
+    kept("PROP", own, "UniqueId", "\x1f" + value(server, "-token"));
+    kept("PROP", own + 1, "Token", value(server, "-token"));
 }
 
 struct Case
