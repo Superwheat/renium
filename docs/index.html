@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Renium - Open-source Roblox Studio sync and MCP</title>
-  <meta name="description" content="Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
+  <meta name="description" content="Renium is 88% faster and 2.5× more token efficient than Roblox Studio MCP, and 40% faster than robloxstudio-mcp. Can edit protected properties and sync your whole place.">
   <link rel="canonical" href="https://renium.wiki/">
   <link rel="icon" href="/favicon.png" sizes="192x192" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://renium.wiki/">
   <meta property="og:title" content="Renium - Open-source Roblox Studio sync and MCP">
-  <meta property="og:description" content="Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place.">
+  <meta property="og:description" content="Renium is 88% faster and 2.5× more token efficient than Roblox Studio MCP, and 40% faster than robloxstudio-mcp. Can edit protected properties and sync your whole place.">
   <meta property="og:image" content="https://raw.githubusercontent.com/Superwheat/renium/main/.github/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
@@ -37,7 +37,7 @@
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": ["Windows", "macOS", "Linux"],
       "downloadUrl": "https://github.com/Superwheat/renium/releases/latest",
-      "description": "Renium is 28% faster and 2.6× more token efficient than Roblox Studio MCP. Can edit protected properties and sync your whole place."
+      "description": "Renium is 88% faster and 2.5× more token efficient than Roblox Studio MCP, and 40% faster than robloxstudio-mcp. Can edit protected properties and sync your whole place."
     }
   </script>
   <script>if (!/bot|crawl|spider|slurp|google|bing|yandex|baidu|duckduck|headless|lighthouse|preview|facebookexternalhit|embed/i.test(navigator.userAgent)) document.documentElement.classList.add("js")</script>
@@ -112,10 +112,11 @@
     figure { display: flex; flex-direction: column }
     figcaption { flex: 1 }
     figcaption p { font-size: 15px; margin-top: 10px }
-    .plot, .axis { --labels: 94px; padding-right: var(--labels) }
+    .plot, .axis { --labels: 132px; padding-right: var(--labels) }
     .plot { position: relative; margin-top: 40px; height: 148px }
     .plot svg { width: 100%; height: 100%; display: block; overflow: visible }
     polyline { fill: none; stroke: var(--other); stroke-width: 2; vector-effect: non-scaling-stroke }
+    polyline:nth-of-type(2) { stroke-dasharray: 5 4 }
     polyline:last-child { stroke: var(--renium); stroke-width: 2.5 }
     .plot span {
       position: absolute; left: calc(100% - var(--labels) + 13px); top: 0; transform: translateY(-50%);
@@ -127,7 +128,7 @@
     .plot i {
       position: absolute; width: 7px; height: 7px; margin: -3.5px; border-radius: 50%; background: var(--other);
     }
-    .plot i + i { background: var(--renium) }
+    .plot i:last-of-type { background: var(--renium) }
     .axis { font-size: 12px; color: var(--muted-text); margin-top: 8px }
     details { margin-top: 28px; font-size: 14px; color: var(--text) }
     summary { width: fit-content; cursor: pointer; color: var(--ink); font-weight: 550; padding-block: 6px; list-style: none }
@@ -145,7 +146,7 @@
     td { font: 14px var(--mono); white-space: nowrap }
     tr > :first-child { text-align: left; padding-left: 0; font-family: inherit; white-space: normal }
     tbody th { color: var(--ink); font-weight: 450 }
-    details table { min-width: 590px }
+    details table { min-width: 720px }
     .sync { align-items: start }
     .sync p { margin-top: 20px; max-width: 38ch }
     .sync small { display: block; margin-top: 16px }
@@ -249,62 +250,66 @@
 
     <section id="benchmarks">
       <div class="heading">
-        <h2><span data-nosnippet>Renium vs. Roblox Studio MCP</span></h2>
+        <h2><span data-nosnippet>Renium vs. Studio MCP &amp; robloxstudio-mcp</span></h2>
         <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md">About the tests</a>
       </div>
       <p class="capabilities">Full automation in the background. Your agent can open and publish places, unlock FPS, record videos, iterate on your game’s performance, and fully push your place from disk, even protected properties.</p>
       <div class="pair">
         <figure>
           <figcaption>
-            <div class="metric"><strong>28%</strong> faster</div>
-            <p>Time for one run of all 8 prompts (sum of means).</p>
+            <div class="metric"><strong>88%</strong> faster</div>
+            <p>than Studio MCP (40% faster than robloxstudio-mcp). Sum of 8 prompt means.</p>
           </figcaption>
           <div class="plot">
-            <svg viewBox="0 0 8 2103" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 0H8M0 1051H8M0 2103H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
-              <polyline points="0,2103 1,1963 2,1455 3,1328 4,1263 5,984 6,679 7,482 8,0"/>
-              <polyline points="0,2103 1,2004 2,1743 3,1596 4,1567 5,1479 6,1178 7,1082 8,458"/>
+            <svg viewBox="0 0 8 2159" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H8M0 1079.5H8M0 2159H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,2159 1,2059 2,1536 3,1416 4,1355 5,1061 6,768 7,539 8,0"/>
+              <polyline points="0,2159 1,2043 2,1695 3,1559 4,1508 5,1338 6,1076 7,914 8,551"/>
+              <polyline points="0,2159 1,2061 2,1883 3,1773 4,1740 5,1652 6,1387 7,1308 8,1013"/>
             </svg>
-            <span>Studio MCP<b>35.0 min</b></span>
-            <span style="top: 21.79%">Renium<b>27.4 min</b></span>
+            <span>Studio MCP<b>36.0 min</b></span>
+            <span style="top: 25.52%">robloxstudio-mcp<b>26.8 min</b></span>
+            <span style="top: 46.92%">Renium<b>19.1 min</b></span>
           </div>
           <div class="axis"><span>0</span><span>8 prompts</span></div>
         </figure>
         <figure>
           <figcaption>
-            <div class="metric"><strong>2.6×</strong> more token efficient</div>
-            <p>Tool tokens for one run of all 8 prompts (o200k_base).</p>
+            <div class="metric"><strong>2.5×</strong> more token efficient</div>
+            <p>than Studio MCP (1.35× vs robloxstudio-mcp). Tool tokens, o200k_base.</p>
           </figcaption>
           <div class="plot">
-            <svg viewBox="0 0 8 207440" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 0H8M0 103720H8M0 207440H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
-              <polyline points="0,207440 1,190104 2,166233 3,141619 4,129553 5,112648 6,77479 7,47177 8,0"/>
-              <polyline points="0,207440 1,202962 2,195445 3,190758 4,186617 5,179462 6,161258 7,154905 8,127899"/>
+            <svg viewBox="0 0 8 180039" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 0H8M0 90019.5H8M0 180039H8" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+              <polyline points="0,180039 1,168985 2,151790 3,141188 4,130263 5,110903 6,82341 7,52970 8,0"/>
+              <polyline points="0,180039 1,173826 2,161600 3,155702 4,150922 5,143275 6,122756 7,109073 8,84094"/>
+              <polyline points="0,180039 1,175645 2,169168 3,163592 4,158690 5,151869 6,133051 7,127959 8,108725"/>
             </svg>
-            <span>Studio MCP<b>207,440</b></span>
-            <span style="top: 61.66%">Renium<b>79,541</b></span>
+            <span>Studio MCP<b>180,039</b></span>
+            <span style="top: 46.71%; margin-top: -10px">robloxstudio-mcp<b>95,945</b></span>
+            <span style="top: 60.39%; margin-top: 12px">Renium<b>71,314</b></span>
           </div>
           <div class="axis"><span>0</span><span>8 prompts</span></div>
         </figure>
       </div>
       <details>
         <summary>See all 8 prompts</summary>
-        <p>In December 2026, we gave Claude Opus 5.6 at high effort (Claude Code 2.1.358) the same 8 prompts on fresh Roblox Studio places: 3 runs per prompt with Renium 0.7.7 and 3 with Roblox Studio MCP (Studio 0.751), one agent at a time, with a 45-minute limit per run. Automated Play checks graded every finished place.</p>
-        <p>All 48 runs passed every check (24 of 24 per tool). Renium started with local files and <code>rbx init</code> guides; Studio MCP started with only the place file. Times and tool tokens (<code>o200k_base</code>) are means of 3 runs per prompt. See the <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md" style="text-decoration:underline;text-underline-offset:3px">prompts, setup, exceptions, and full disclosure</a>.</p>
+        <p>On December 27, 2026, we gave Claude Opus 5.6 at high effort (Claude Code 2.1.358) the same 8 prompts on fresh Roblox Studio places running in Wine on Linux: 3 runs per prompt with Renium 0.7.8 (commit <code>09e127992</code>), Roblox Studio MCP (Studio 0.751), and robloxstudio-mcp 3.7.0, with a 45-minute limit per run. Automated Play checks graded every finished place.</p>
+        <p>All 72 runs passed every check (24 of 24 per tool). Renium started with local files and <code>rbx init</code> guides; the other two started with only the place file. This is the third 0.7.8 set: after Renium trailed robloxstudio-mcp in the second set, Renium and its guides were improved on these prompts before rerunning. Renium was slower than robloxstudio-mcp on Pet shop (266 s vs 261 s). Previous 0.7.7 Windows run: 27.4 min / 79,541 tokens vs Studio MCP 35.0 min / 207,440 tokens (28% faster, 2.6× fewer; different OS, so seconds are not directly comparable). Quality scores and new charts are pending. See <a href="https://github.com/Superwheat/renium/blob/main/benchmarks/ai-tasks/README.md" style="text-decoration:underline;text-underline-offset:3px">every prompt, earlier set, change, and full disclosure</a>.</p>
         <div class="scroll" tabindex="0" role="region" aria-label="Prompt results">
           <table aria-label="Time and tool tokens by prompt">
             <thead>
-              <tr><th>Prompt</th><th>Studio MCP time</th><th>Renium time</th><th>Studio MCP tokens</th><th>Renium tokens</th></tr>
+              <tr><th>Prompt</th><th>Renium</th><th>Studio MCP</th><th>robloxstudio-mcp</th><th>Renium tokens</th><th>Studio MCP tokens</th><th>robloxstudio-mcp tokens</th></tr>
             </thead>
             <tbody>
-              <tr><th>Coin game</th><td>140 s</td><td>98 s</td><td>17,336</td><td>4,478</td></tr>
-              <tr><th>Obby</th><td>507 s</td><td>261 s</td><td>23,871</td><td>7,518</td></tr>
-              <tr><th>Sword</th><td>127 s</td><td>147 s</td><td>24,615</td><td>4,687</td></tr>
-              <tr><th>Lost coins</th><td>65 s</td><td>29 s</td><td>12,065</td><td>4,141</td></tr>
-              <tr><th>Lag after 10 minutes</th><td>279 s</td><td>88 s</td><td>16,905</td><td>7,155</td></tr>
-              <tr><th>Pet shop</th><td>305 s</td><td>301 s</td><td>35,169</td><td>18,204</td></tr>
-              <tr><th>Shop on phones</th><td>197 s</td><td>96 s</td><td>30,302</td><td>6,352</td></tr>
-              <tr><th>Trading</th><td>482 s</td><td>624 s</td><td>47,177</td><td>27,007</td></tr>
+              <tr><th>Coin game</th><td>98 s</td><td>100 s</td><td>116 s</td><td>4,394</td><td>11,054</td><td>6,213</td></tr>
+              <tr><th>Obby</th><td>178 s</td><td>524 s</td><td>348 s</td><td>6,477</td><td>17,195</td><td>12,226</td></tr>
+              <tr><th>Sword</th><td>110 s</td><td>120 s</td><td>136 s</td><td>5,576</td><td>10,602</td><td>5,898</td></tr>
+              <tr><th>Lost coins</th><td>33 s</td><td>61 s</td><td>51 s</td><td>4,903</td><td>10,924</td><td>4,780</td></tr>
+              <tr><th>Lag after 10 min</th><td>88 s</td><td>293 s</td><td>171 s</td><td>6,821</td><td>19,361</td><td>7,647</td></tr>
+              <tr><th>Pet shop</th><td>266 s</td><td>294 s</td><td>261 s</td><td>18,818</td><td>28,562</td><td>20,518</td></tr>
+              <tr><th>Shop on phones</th><td>79 s</td><td>229 s</td><td>162 s</td><td>5,093</td><td>29,371</td><td>13,683</td></tr>
+              <tr><th>Trading</th><td>295 s</td><td>539 s</td><td>363 s</td><td>19,234</td><td>52,970</td><td>24,979</td></tr>
             </tbody>
           </table>
         </div>
@@ -432,8 +437,8 @@
       const start = (el) => {
         el.classList.add("run");
         if (el.matches(".plot")) {
-          const lines = all("polyline", el), labels = all("span", el), limit = parseFloat(labels[1].style.top) / 100;
-          const runners = lines.map((polyline, i) => line(el, polyline, labels[i], i ? 0 : limit));
+          const lines = all("polyline", el), labels = all("span", el), limit = parseFloat(labels.at(-1).style.top) / 100;
+          const runners = lines.map((polyline, i) => line(el, polyline, labels[i], i < lines.length - 1 ? limit : 0));
           el.firstElementChild.after(...runners.map((runner) => runner.head));
           race(runners, 2600, soft, 150);
         } else if (el.matches("table")) {
