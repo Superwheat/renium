@@ -1033,11 +1033,54 @@ impl<'a> Paired<'a> {
                 by_digest.entry(digest).or_default().push(file);
             }
         }
-        let scripts = self.scripts;
-        self.likest(scripts.iter().enumerate().flat_map(|(script, gone)| {
-            let same = by_digest.get(&gone.digest).into_iter().flatten();
-            same.map(move |file| (1, script, *file))
-        }));
+        let scripts = self.scripts.iter().enumerate();
+        let same =
+            scripts.filter_map(|(script, gone)| Some((script, by_digest.get(&gone.digest)?)));
+        let same = same.collect::<Vec<_>>();
+        self.likest(self.edited_beside_copies(&same).into_iter());
+        self.likest(
+            (same.into_iter())
+                .flat_map(|(script, files)| files.iter().map(move |file| (1, script, *file))),
+        );
+    }
+
+    /// Of the scripts whose old text the `same` files hold under other names
+    /// alone, as copies do, the files of their own name that hold much of it.
+    fn edited_beside_copies(&self, same: &[(usize, &Vec<usize>)]) -> Vec<(usize, usize, usize)> {
+        let name = |at: &Place| place_key(&at[at.len() - 1..]);
+        let named = |script: usize| name(&self.scripts[script].at);
+        let mut whole = HashSet::<usize>::new();
+        let mut copied = Vec::new();
+        for (script, files) in same {
+            let own = named(*script);
+            let own = files
+                .iter()
+                .filter(|file| name(&self.files[**file].at) == own);
+            let own = own.copied().collect::<Vec<_>>();
+            if own.is_empty() {
+                copied.push((*script, files[0]));
+            }
+            whole.extend(own);
+        }
+        let mut by_name = HashMap::<_, Vec<_>>::new();
+        for (file, new) in self.files.iter().enumerate() {
+            if !copied.is_empty() && !whole.contains(&file) {
+                by_name.entry(name(&new.at)).or_default().push(file);
+            }
+        }
+        let mut edited = Vec::new();
+        for (script, copy) in copied {
+            let old = String::from_utf8_lossy(&self.texts[copy]);
+            let old = line_counts(&old);
+            for file in by_name.get(&named(script)).into_iter().flatten() {
+                let text = String::from_utf8_lossy(&self.texts[*file]);
+                let shared = shared_percent(&old, &line_counts(&text));
+                if shared >= 50 {
+                    edited.push((shared, script, *file));
+                }
+            }
+        }
+        edited
     }
 
     /// The rest of a folder that moved with one of its scripts.
