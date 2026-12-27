@@ -1,6 +1,7 @@
 //! Read-only structural probes and previously confirmed process-scoped answers.
 use super::super::host;
 use super::*;
+use crate::studio::renium::Kind;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -87,6 +88,9 @@ fn check_locators(
         NativeOperation::PackageNotices => return package_notice::probe(memory, studio),
         NativeOperation::TextureMemory => return texture_memory::probe(memory, studio),
         NativeOperation::AudioGate => return audio_probe(memory, loaded),
+        NativeOperation::FpsUnlock if Kind::of(pid) == Kind::Headless => {
+            return Ok(json!({ "contract": crate::studio::fps::NEVER_HELD }));
+        }
         NativeOperation::FpsUnlock => return fps::probe(memory, studio),
         NativeOperation::Recording => return film::probe(loaded, from_file),
         NativeOperation::Pace => return pace::probe(studio),
