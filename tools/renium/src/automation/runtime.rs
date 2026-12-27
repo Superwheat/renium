@@ -3133,7 +3133,17 @@ fn automation_dispatch_operation(
         }
         op::PLAY_START | op::PLAY_STOP => {
             let parsed = studio_args::play(operation, parameters)?;
-            start_stop_play_result(parsed, bridge, &std::thread::sleep)
+            #[cfg(windows)]
+            let old = (operation == op::PLAY_START).then(|| restaged(context, bridge));
+            let result = start_stop_play_result(parsed, bridge, &std::thread::sleep);
+            #[cfg(windows)]
+            let result = result.map(|mut result| {
+                if let Some(old) = old.filter(|old| !old.is_empty()) {
+                    result["staged"] = json!(old);
+                }
+                result
+            });
+            result
         }
         op::SHOT => {
             let parsed = studio_args::shot(Path::new(&context.root), parameters)?;
@@ -3772,6 +3782,19 @@ fn automation_dispatch_managed(
         result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
     }
     Ok(result)
+}
+
+/// Puts the staged files of the project where the Studio of `context` looks
+/// for them and names those that are old. Only Studio on Windows takes them.
+#[cfg(windows)]
+fn restaged(context: &automation::BoundContext, bridge: &BridgeServer) -> Vec<String> {
+    let program = || {
+        let runtime = context.runtime_id.as_deref().unwrap_or_default();
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
+        crate::studio::input::process_executable_path(pid)
+    };
+    crate::cloud::assets::restage(Path::new(&context.root), program)
+        .unwrap_or_else(|error| vec![format!("{error:#}")])
 }
 
 /// A `prop` or `del` changes Studio without touching the files, and the

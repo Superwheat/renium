@@ -499,6 +499,27 @@ impl Heard {
             (false, false) => None,
         }
     }
+
+    /// What a player will hear as wrong in the file `name`, which takes the
+    /// place of one that was `before` LUFS loud.
+    pub(crate) fn faults(&self, name: &str, before: Option<f64>) -> Vec<String> {
+        const APART: f64 = 8.0;
+        let apart = before.map_or(0.0, |before| self.lufs - before);
+        let louder = if apart > 0.0 { "louder" } else { "quieter" };
+        let even = 10f64.powf(-apart / 20.0);
+        let even = if even < 1.0 {
+            hundredth(even)
+        } else {
+            tenth(even)
+        };
+        let apart = (apart.abs() >= APART).then(|| {
+            let far = apart.abs().round();
+            format!("{far} dB {louder} than the file before it; its Volume times {even} evens it")
+        });
+        let clicks = self.clicks().map(str::to_string);
+        let faults = clicks.into_iter().chain(apart);
+        faults.map(|fault| format!("{name}: {fault}")).collect()
+    }
 }
 
 /// Decodes a sound file, or the sound of a video, and gives `hear` its sample
@@ -762,5 +783,9 @@ pub(crate) mod tests {
         assert_eq!(clicks(12, 36), None, "a loop that goes on where it began");
         let quiet = listen(wav(&tone(0.5, -30.0)[..23_988])).unwrap();
         assert_eq!(quiet.clicks(), None);
+        assert!(quiet.faults("hum.ogg", Some(quiet.lufs + 5.0)).is_empty());
+        let quieter = quiet.faults("hum.ogg", Some(quiet.lufs + 20.0));
+        let line = "hum.ogg: 20 dB quieter than the file before it; its Volume times 10 evens it";
+        assert_eq!(quieter, [line]);
     }
 }

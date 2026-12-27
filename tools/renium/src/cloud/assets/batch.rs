@@ -1,3 +1,4 @@
+use super::staged::{clean, preview_name, stage, tracked};
 use super::*;
 use crate::project::{config, storage};
 use crate::studio::sound::listen;
@@ -78,18 +79,18 @@ pub(super) struct Batch {
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Item {
-    source: String,
+pub(super) struct Item {
+    pub(super) source: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
-    asset_type: String,
+    pub(super) asset_type: String,
     #[serde(default)]
     description: String,
     group_id: Option<u64>,
     user_id: Option<u64>,
     #[serde(default)]
-    sha256: String,
+    pub(super) sha256: String,
     asset_id: Option<String>,
 }
 
@@ -104,7 +105,7 @@ fn same_upload(row: &Value, file: &Item) -> bool {
         && item["userId"] == json!(file.user_id)
 }
 
-fn read_map(path: &Path) -> Result<Map<String, Value>> {
+pub(super) fn read_map(path: &Path) -> Result<Map<String, Value>> {
     if path.try_exists()? {
         read_json_file(path)
     } else {
@@ -126,7 +127,7 @@ pub(crate) fn prepare_batch(
         return audit(project, &journal, options.replace).map(Some);
     }
     if options.clean {
-        return stage(root, &[], true).map(Some);
+        return clean(root).map(Some);
     }
     let mut files: Vec<Item> = if let Some(path) = &options.manifest {
         read_json_file(&root.join(path))?
@@ -201,7 +202,7 @@ pub(crate) fn prepare_batch(
         }
     }
     if options.stage {
-        return stage(root, &files, false).map(Some);
+        return stage(root, &files).map(Some);
     }
     parameters["batch"] = json!(Batch {
         files,
@@ -214,7 +215,7 @@ pub(crate) fn prepare_batch(
     Ok(None)
 }
 
-fn media(file: &Item, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
+pub(super) fn media(file: &Item, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= MAX_UPLOAD_BYTES,
         "Check size of {} (1 byte through 20 MiB)",
@@ -300,7 +301,7 @@ impl Batch {
         route: &UploadRoute<'_>,
         file: &Item,
         records: &mut Map<String, Value>,
-    ) -> Result<Option<&'static str>> {
+    ) -> Result<Vec<String>> {
         if let Some(row) = records.get(&file.source)
             && same_upload(row, file)
             && !(self.resubmit && row["state"] == "submitting")
@@ -310,8 +311,11 @@ impl Batch {
                 "The earlier upload of {} got no answer, so it may exist. Check the creator's inventory: pass its id as assetId in the manifest, or upload it again with `rbx iu --resubmit` and the same flags",
                 file.source
             );
-            return Ok(None);
+            return Ok(Vec::new());
         }
+        let before = records
+            .get(&file.source)
+            .and_then(|row| row["lufs"].as_f64());
         let bytes = fs::read(root.join(&file.source))?;
         ensure!(
             sha256_hex(&bytes) == file.sha256,
@@ -326,11 +330,11 @@ impl Batch {
             json!({"item":file,"state":"submitting"}),
         );
         write_json_file(&self.journal, records, true)?;
-        let (created, wrong) = thread::scope(|scope| {
+        let (created, heard) = thread::scope(|scope| {
             let sound = (file.asset_type == "Audio").then(|| scope.spawn(move || listen(bytes)));
             let created = route.create(&boundary, &body);
             let heard = sound.and_then(|sound| sound.join().ok()?.ok());
-            (created, heard.and_then(|heard| heard.clicks()))
+            (created, heard)
         });
         let created = match created {
             Ok(created) => created,
@@ -345,9 +349,9 @@ impl Batch {
         let id = operation_path(&created)
             .map(|p| p.trim_start_matches("operations/"))
             .or_else(|| created["operationId"].as_str());
-        records.insert(file.source.clone(),json!({"item":file,"state":"submitted","operationId":id,"assetId":asset_id(&created),"operation":created}));
+        records.insert(file.source.clone(),json!({"item":file,"state":"submitted","operationId":id,"assetId":asset_id(&created),"operation":created,"lufs":heard.as_ref().map(|heard| heard.lufs)}));
         write_json_file(&self.journal, records, true)?;
-        Ok(wrong)
+        Ok(heard.map_or_else(Vec::new, |heard| heard.faults(&file.source, before)))
     }
 
     pub(super) fn run(&self, root: &Path, route: &UploadRoute<'_>, wait: f64) -> Result<Value> {
@@ -372,7 +376,7 @@ impl Batch {
         let mut wrong = Vec::new();
         for file in self.files.iter().filter(|_| !self.verify) {
             match self.submit(root, route, file, &mut records) {
-                Ok(heard) => wrong.extend(heard.map(|heard| format!("{}: {heard}", file.source))),
+                Ok(faults) => wrong.extend(faults),
                 Err(error) => {
                     errors.insert(file.source.clone(), json!(format!("{error:#}")));
                 }
@@ -478,104 +482,6 @@ impl Batch {
     }
 }
 
-fn preview_name(root: &Path) -> String {
-    format!(
-        "Renium-{}",
-        &sha256_hex(root.to_string_lossy().as_bytes())[..16]
-    )
-}
-
-fn stage(root: &Path, files: &[Item], clean: bool) -> Result<Value> {
-    use std::io::Write;
-    ensure!(
-        cfg!(windows),
-        "Local staging requires a Windows Studio content directory. Check `rbx iu --help`"
-    );
-    let exe = crate::project::workflows::studio_executable()?;
-    let version = exe
-        .parent()
-        .context("Studio version folder is unavailable")?;
-    let versions = version
-        .parent()
-        .context("Studio versions folder is unavailable")?;
-    let folder = preview_name(root);
-    let path = root.join(".renium/staged-assets.json");
-    let mut tracked = read_map(&path)?;
-    if clean {
-        let mut removed = Vec::new();
-        tracked.retain(|_, entry| {
-            let (Some(file), Some(hash)) = (entry["file"].as_str(), entry["sha256"].as_str())
-            else {
-                return true;
-            };
-            let file = Path::new(file);
-            let Some(directory) = file.parent() else {
-                return true;
-            };
-            let Some(version) = directory.parent().and_then(Path::parent) else {
-                return true;
-            };
-            if version.parent() != Some(versions)
-                || directory != version.join("content").join(&folder)
-                || file.file_stem().is_none_or(|s| s != hash)
-                || directory.is_symlink()
-                || version.is_symlink()
-                || version.join("content").is_symlink()
-            {
-                return true;
-            }
-            if fs::read(file).is_ok_and(|bytes| sha256_hex(&bytes) == hash)
-                && fs::remove_file(file).is_ok()
-            {
-                removed.push(file.to_owned());
-                let _ = fs::remove_dir(directory);
-                false
-            } else {
-                file.exists()
-            }
-        });
-        write_json_file(&path, &tracked, true)?;
-        return Ok(json!({"removed":removed,"kept":tracked.len()}));
-    }
-    let dir = version.join("content").join(&folder);
-    ensure!(
-        version.join("content").is_dir()
-            && !dir.is_symlink()
-            && !version.join("content").is_symlink(),
-        "Missing or redirected Studio content. Check `rbx iu --help`"
-    );
-    fs::create_dir_all(&dir)?;
-    let mut uris = Map::new();
-    for file in files {
-        let bytes = fs::read(root.join(&file.source))?;
-        ensure!(
-            sha256_hex(&bytes) == file.sha256,
-            "Source changed. Rerun `rbx iu --stage --manifest FILE`"
-        );
-        let (_, ext) = media(file, &bytes)?;
-        let name = format!("{}.{ext}", file.sha256);
-        let target = dir.join(&name);
-        let uri = format!("rbxasset://{folder}/{name}");
-        let key = target.display().to_string();
-        if target.try_exists()? {
-            ensure!(
-                tracked.contains_key(&key) && !target.is_symlink() && fs::read(&target)? == bytes,
-                "Unowned or edited local asset {}. Inspect `rbx iu --audit`",
-                target.display()
-            );
-        } else {
-            fs::File::create_new(&target)?.write_all(&bytes)?;
-        }
-        tracked.insert(
-            key,
-            json!({"file":target,"sha256":file.sha256,"uri":uri,"source":file.source}),
-        );
-        write_json_file(&path, &tracked, true)?;
-        uris.insert(file.source.clone(), json!(uri));
-    }
-    Ok(json!({"uris":uris,"manifest":path}))
-}
-
 fn visit_refs(value: &mut Value, visit: &mut impl FnMut(&mut String)) {
     match value {
         Value::String(s) if s.starts_with("rbxasset://") => visit(s),
@@ -596,7 +502,7 @@ fn visit_refs(value: &mut Value, visit: &mut impl FnMut(&mut String)) {
 fn audit(project: &config::LoadedProject, journal: &Path, replace: bool) -> Result<Value> {
     use crate::settings::bytecode::{SettingsBytecode, encode_settings_bytecode};
     let root = &project.root;
-    let tracked = read_map(&root.join(".renium/staged-assets.json"))?;
+    let tracked = tracked(root)?;
     let records = if replace {
         read_map(journal)?
     } else {
