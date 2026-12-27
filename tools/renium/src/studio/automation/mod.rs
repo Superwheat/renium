@@ -3951,15 +3951,15 @@ const PLAYERS_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first player a check cannot use yet, why, and how long that is waited
 /// for: he has no character, does not stand, still gets stats, tools,
 /// attributes or UI, or for `cover_seconds` sees nothing but a loading screen.
-/// `spawns` says whether the game gives him a character, once that is known.
-/// From then on he answers as soon as he can be used.
+/// `spawns` says whether the game gives him a character, once that is known. He
+/// answers as soon as he can be used.
 fn unusable_player(
     bridge: &BridgeServer,
     edit_runtime_id: &str,
     spawns: Option<bool>,
     cover_seconds: u64,
 ) -> Option<(String, Duration)> {
-    let within = spawns.map(|_| PLAY_POLL.as_secs_f64() * 10.0);
+    let within = PLAY_POLL.as_secs_f64() * 10.0;
     studio_play_clients(bridge, edit_runtime_id)
         .iter()
         .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
