@@ -30,7 +30,7 @@ use crate::bytecode::target::{
 use crate::bytecode::value_text::rounded_degrees;
 use crate::bytecode::{
     FolderSpellings, ScriptFiles, SourcePathsBefore, collect_source_path_updates,
-    lock_existing_service_store, lock_or_create_service_store, preserve_source_path_extension,
+    lock_existing_service_stores, lock_or_create_service_store, preserve_source_path_extension,
     resolve_bytecode_cli_settings_file,
 };
 use crate::cli::{
@@ -1880,7 +1880,7 @@ pub(crate) fn clone_stored_instance(
     if across {
         project_stores.insert(source_file.to_path_buf());
     }
-    let locks = super::lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?;
+    let locks = lock_existing_service_stores(project_stores.iter().map(PathBuf::as_path))?;
     let (mut document, mut stored) =
         super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
@@ -2016,7 +2016,7 @@ pub(crate) fn clone_stored_instance(
         let changed_paths = folders.changed_paths(&writes, &removals);
         let source_copies = folders.landed(source_copies);
         folders.apply(&writes, &removals)?;
-        super::release_settings_file_locks(locks);
+        locks.release();
         let result = answer(&document, cloned.root_index, changed_paths, source_copies);
         rayon::spawn(move || drop(stored));
         return Ok((result, document));
@@ -2063,7 +2063,7 @@ pub(crate) fn clone_stored_instance(
     let changed_paths = folders.changed_paths(&writes, &removals);
     let source_copies = folders.landed(source_copies);
     folders.apply(&writes, &removals)?;
-    super::release_settings_file_locks(locks);
+    locks.release();
     let result = answer(&document, root_index, changed_paths, source_copies);
     rayon::spawn(move || drop((copied, stored)));
     Ok((result, document))
@@ -2913,7 +2913,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
         None,
     )?;
     let store_files = super::project_store_files(&settings_file)?;
-    let locks = super::lock_existing_service_stores(store_files.iter().map(PathBuf::as_path))?;
+    let locks = lock_existing_service_stores(store_files.iter().map(PathBuf::as_path))?;
     let (mut document, mut stored) =
         super::read_store_for_structure(&settings_file, ScriptFiles::TakenIn)?;
     let keeping = crate::app::profile::span("removal before kept");
@@ -3056,7 +3056,7 @@ pub(crate) fn bytecode_remove_instance(mut args: BytecodeRemoveInstanceArgs) -> 
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
     let changed_paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
-    super::release_settings_file_locks(locks);
+    locks.release();
     let mut own = cleared.iter_mut();
     if let Some(own) = own.find(|store| store.settings_file == settings_file) {
         own.document = std::mem::take(&mut document);
@@ -3311,7 +3311,7 @@ pub(crate) fn bytecode_desync_package_link(mut args: BytecodeDesyncPackageLinkAr
         args.input.service_or_file.as_deref(),
         explicit_service,
     )?;
-    let _lock = lock_existing_service_store(&settings_file)?;
+    let _lock = lock_existing_service_stores([settings_file.as_path()])?;
     let mut document = super::read_decoded_store(&settings_file)?;
     let service = bytecode_service_name(&document, &settings_file, &service_hint);
     let service_directory = crate::project::storage::source_directory(&settings_file);

@@ -33,7 +33,7 @@ pub(crate) mod value_text;
 use crate::app::mcp::checks::quoted;
 use crate::app::output::{OutputMode, ReportedFailure, print_json_output};
 use crate::automation::reconcile::history::{KeptFiles, keep_files, record_published_files};
-use crate::automation::reconcile::{InLine, follow_moves_offline};
+use crate::automation::reconcile::{InLine, locked_in_line};
 use crate::automation::requires::{note_requires, placed_path};
 use crate::automation::tools::{has_script_extension, script_named};
 use crate::bytecode::answer::{EXAMPLES, Refusals, listed, listed_paths, unshared};
@@ -3888,7 +3888,7 @@ struct EditedStores {
     /// The edited store, and every other of the project where it renames or
     /// moves instances.
     locked: BTreeSet<PathBuf>,
-    locks: Vec<SettingsFileLock>,
+    locks: HeldStores,
     structural: bool,
 }
 
@@ -4103,7 +4103,7 @@ fn set_store_properties(
     refusals.check_first(10)?;
     drop(assigning);
     let finished = edit.finish(applied);
-    release_settings_file_locks(locks);
+    locks.release();
     finished
 }
 
@@ -5218,7 +5218,7 @@ pub(super) fn bytecode_set_source(mut args: BytecodeSetSourceArgs) -> Result<()>
     );
     let _lock = settings_file
         .exists()
-        .then(|| lock_existing_service_store(&settings_file))
+        .then(|| lock_existing_service_stores([settings_file.as_path()]))
         .transpose()?;
     let direct = read_bytecode_document_if_present(&settings_file, &service_hint)?;
     let target = Target::of(&args.selector)?;
@@ -5741,12 +5741,14 @@ impl FolderSpellings {
             let service_dir = crate::project::storage::source_directory(store);
             crate::bytecode::edit::prune_removed_source_dirs(&service_dir, removals);
         }
+        list_again();
         Ok(())
     }
 
     /// `written`, the outcome of writing the edit's files, with the folders
     /// that took its spelling renamed back where it failed.
     fn applied(&self, written: Result<()>) -> Result<()> {
+        list_again();
         let Err(error) = written else {
             return Ok(());
         };
@@ -6176,12 +6178,32 @@ impl Drop for SettingsFileLock {
     }
 }
 
-/// Releases `locks` all at once: each is a file of its own to delete, and
-/// a delete waits on the disk.
-pub(super) fn release_settings_file_locks(locks: Vec<SettingsFileLock>) {
-    use rayon::prelude::*;
-    let _span = crate::app::profile::span("store locks released");
-    locks.into_par_iter().for_each(drop);
+/// The locks of the stores an edit reads and writes. While it holds them it
+/// lists each folder of the project once.
+pub(super) struct HeldStores {
+    locks: Vec<SettingsFileLock>,
+    _listed: ListedOnce,
+}
+
+impl HeldStores {
+    pub(super) fn lock<'a>(settings_files: impl IntoIterator<Item = &'a Path>) -> Result<Self> {
+        let _span = crate::app::profile::span("store locks");
+        let locks = acquire_settings_file_locks(settings_files)?;
+        // Another command may have moved files until it gave the locks back.
+        list_again();
+        Ok(Self {
+            locks,
+            _listed: ListedOnce::begin(),
+        })
+    }
+
+    /// Releases the locks all at once: each is a file of its own to delete,
+    /// and a delete waits on the disk.
+    pub(super) fn release(self) {
+        use rayon::prelude::*;
+        let _span = crate::app::profile::span("store locks released");
+        self.locks.into_par_iter().for_each(drop);
+    }
 }
 
 /// Brings in a missing service store before a command reads or edits it, so
@@ -6302,25 +6324,20 @@ pub(crate) fn remove_unused_stores() {
 pub(super) fn lock_or_create_service_store(
     settings_file: &Path,
     service_hint: &str,
-) -> Result<SettingsFileLock> {
+) -> Result<HeldStores> {
     pull_missing_service_store(settings_file)?;
-    follow_moves_offline(settings_file)?;
     let service = service_hint.trim();
     let is_service = crate::project::storage::names_above(settings_file).is_empty();
     if is_service && !service.is_empty() && !settings_file.exists() {
         check_service(service)?;
     }
-    let lock = acquire_settings_file_lock(settings_file)?;
+    let held = locked_in_line(settings_file, || HeldStores::lock([settings_file]))?;
     if is_gone(settings_file) {
         make_store(settings_file, service)
             .with_context(|| format!("Failed to create {}", settings_file.display()))?;
+        list_again();
     }
-    Ok(lock)
-}
-
-pub(super) fn lock_existing_service_store(settings_file: &Path) -> Result<SettingsFileLock> {
-    let mut locks = lock_existing_service_stores([settings_file])?;
-    locks.pop().context("A store has a lock")
+    Ok(held)
 }
 
 /// Gets a service the store its instances are changed in: Studio's, or a new
@@ -6340,18 +6357,17 @@ pub(crate) fn find_service_store(settings_file: &Path) -> Result<()> {
     Err(missing_service_store_error(settings_file))
 }
 
-/// `lock_existing_service_store` for several stores at once, locked in the
+/// Locks stores that are there (`find_service_store`) for an edit, in the
 /// order `acquire_settings_file_locks` gives them.
 pub(super) fn lock_existing_service_stores<'a>(
     settings_files: impl IntoIterator<Item = &'a Path>,
-) -> Result<Vec<SettingsFileLock>> {
-    let _span = crate::app::profile::span("store locks");
+) -> Result<HeldStores> {
     let settings_files = settings_files.into_iter().collect::<Vec<_>>();
     for settings_file in &settings_files {
         find_service_store(settings_file)?;
     }
-    (settings_files.first()).map_or(Ok(()), |file| follow_moves_offline(file))?;
-    acquire_settings_file_locks(settings_files)
+    let lock = || HeldStores::lock(settings_files.iter().copied());
+    (settings_files.first()).map_or_else(lock, |file| locked_in_line(file, lock))
 }
 
 /// Where a store's lock stands in the order every command takes store locks

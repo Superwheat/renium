@@ -2,7 +2,7 @@
 //! a project asks about them.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::marker::PhantomData;
@@ -167,12 +167,7 @@ impl Listing {
         let mut folders = folders.collect::<Vec<_>>();
         folders.sort_unstable();
         folders.dedup_by(|folder, above| folder.starts_with(above));
-        let held = HELD.with_borrow(|held| {
-            let mut held = held.iter().flatten();
-            held.find(|listing| folders.iter().all(|folder| listing.lists(folder)))
-                .cloned()
-        });
-        if let Some(held) = held {
+        if let Some(held) = Self::held(&folders) {
             return held;
         }
         let _span = crate::app::profile::span("folders listed");
@@ -186,6 +181,28 @@ impl Listing {
             }
         });
         read
+    }
+
+    /// The listing this thread holds of `folders` (`ListedOnce`).
+    fn held(folders: &[impl AsRef<Path>]) -> Option<Arc<Self>> {
+        HELD.with_borrow(|held| {
+            let mut held = held.iter().flatten();
+            let lists = |listing: &&Arc<Self>| folders.iter().all(|at| listing.lists(at.as_ref()));
+            held.find(lists).cloned()
+        })
+    }
+
+    /// The names of the files in `folder`, where this thread holds a listing
+    /// of it.
+    pub(crate) fn held_names(folder: &Path) -> Option<HashSet<OsString>> {
+        let listing = Self::held(&[folder])?;
+        let files = listing.under(folder).iter();
+        let files = files.filter(|file| file.parent() == Some(folder));
+        Some(
+            files
+                .filter_map(|file| Some(file.file_name()?.to_owned()))
+                .collect(),
+        )
     }
 
     /// The files below `folder`, where every folder there could be read.

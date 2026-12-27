@@ -1433,7 +1433,7 @@ impl<'a> Day<'a> {
     /// nothing that moved on disk before.
     fn edit_by_command(&mut self, service: &str, store: &Path, fresh: u64) -> Result<String> {
         let before = self.file_marks(None)?;
-        crate::automation::reconcile::follow_moves_offline(store)?;
+        crate::automation::reconcile::locked_in_line(store, || Ok(()))?;
         self.moved.clear();
         if !store.is_file() {
             return Ok("files: the moves left no store".into());

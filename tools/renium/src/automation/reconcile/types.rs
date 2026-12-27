@@ -1068,6 +1068,22 @@ pub(crate) fn import_guard(root: &Path) -> Result<PullGuard> {
 /// What the latest sync of the project left, with whichever place that was.
 /// What a place file holds counts only where there was no sync.
 pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
+    let Some(name) = latest_record(root) else {
+        return Ok(None);
+    };
+    let key = name.split('.').next().unwrap_or_default();
+    if let Some(files) = saved_synced_files(root, key)? {
+        return Ok(Some(files));
+    }
+    // A push that settles the pair meanwhile leaves its record alone.
+    let record = root.join(".renium").join(RECORD_DIR);
+    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
+    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
+    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
+}
+
+/// The name of the record `latest_sync` reads.
+pub(super) fn latest_record(root: &Path) -> Option<String> {
     let states = fs::read_dir(root.join(".renium").join(RECORD_DIR));
     let latest = (states.into_iter().flatten().flatten())
         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "rmp"))
@@ -1082,18 +1098,7 @@ pub(super) fn latest_sync(root: &Path) -> Result<Option<SyncedFiles>> {
                 entry.metadata().and_then(|state| state.modified()).ok(),
             )
         });
-    let Some(name) = latest.map(|state| state.file_name().to_string_lossy().into_owned()) else {
-        return Ok(None);
-    };
-    let key = name.split('.').next().unwrap_or_default();
-    if let Some(files) = saved_synced_files(root, key)? {
-        return Ok(Some(files));
-    }
-    // A push that settles the pair meanwhile leaves its record alone.
-    let record = root.join(".renium").join(RECORD_DIR);
-    let record = unless_gone(fs::read(record.join(format!("{key}.rmp"))))?;
-    let record = record.and_then(|record| rmp_serde::from_slice::<PairRecord>(&record).ok());
-    Ok(record.and_then(|record| super::open_place::recorded_sync(root, key, &record)))
+    latest.map(|state| state.file_name().to_string_lossy().into_owned())
 }
 
 pub(crate) fn synced_files(context: &BoundContext, bridge: &BridgeServer) -> Result<SyncedFiles> {

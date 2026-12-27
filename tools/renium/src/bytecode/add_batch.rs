@@ -37,12 +37,12 @@ use crate::bytecode::target::{
     reject_mapped_root, split_number,
 };
 use crate::bytecode::{
-    FileIsBack, FolderSpellings, ScriptFiles, SettingsFileLock, SourcePathsBefore,
+    FileIsBack, FolderSpellings, HeldStores, ScriptFiles, SourcePathsBefore,
     acquire_settings_file_locks, check_link_path, check_new_source_file,
     collect_source_path_updates, locked_store_key, missing_service_store_error,
     preserve_source_path_extension, read_decoded_store, read_store_for_structure,
-    reject_owned_instance, release_settings_file_locks, resolve_bytecode_settings_file,
-    settings_lock_order_key, source_folders_by_index, store_link_enforcement,
+    reject_owned_instance, resolve_bytecode_settings_file, settings_lock_order_key,
+    source_folders_by_index, store_link_enforcement,
 };
 use crate::cloud::assets::named::{Assets, note_settled};
 use crate::editor::document::is_protected_engine_container;
@@ -789,7 +789,7 @@ fn collect_dotted_path_services(value: &Value, services: &mut BTreeSet<String>) 
 /// folders spell in two ways is loaded and written once.
 struct BatchLocks {
     keys: HashMap<String, String>,
-    _held: Vec<SettingsFileLock>,
+    held: Option<HeldStores>,
 }
 
 impl BatchLocks {
@@ -827,9 +827,6 @@ impl BatchLocks {
             let _ = crate::bytecode::find_service_store(file);
             source_roots.extend(crate::project::storage::source_root_of(file));
         }
-        if let (ScriptFiles::TakenIn, Some(file)) = (script_files, files.first()) {
-            crate::automation::reconcile::follow_moves_offline(file)?;
-        }
         let mut services = BTreeSet::new();
         let mut every_store = ops.iter().any(BatchOp::restructures);
         for value in ops.iter().flat_map(BatchOp::written_values) {
@@ -838,22 +835,35 @@ impl BatchLocks {
             services.extend(written.path_services().map(str::to_string));
             collect_dotted_path_services(value, &mut services);
         }
-        for source_root in &source_roots {
-            let mut stores = crate::project::storage::stores_beside(source_root)?;
-            stores.retain(|store| {
-                every_store
-                    || crate::project::storage::service_of_store(store)
-                        .is_some_and(|service| services.contains(&service))
-            });
-            files.extend(stores);
-        }
-        let held = acquire_settings_file_locks(files.iter().map(PathBuf::as_path))?;
+        let lock = || {
+            let mut files = files.clone();
+            for source_root in &source_roots {
+                let mut stores = crate::project::storage::stores_beside(source_root)?;
+                stores.retain(|store| {
+                    every_store
+                        || crate::project::storage::service_of_store(store)
+                            .is_some_and(|service| services.contains(&service))
+                });
+                files.extend(stores);
+            }
+            let held = HeldStores::lock(files.iter().map(PathBuf::as_path))?;
+            anyhow::Ok((files, held))
+        };
+        let (files, held) = match (script_files, files.first()) {
+            (ScriptFiles::TakenIn, Some(file)) => {
+                crate::automation::reconcile::locked_in_line(file, lock)?
+            }
+            _ => lock()?,
+        };
         let mut keys = HashMap::new();
         for file in &files {
             let store = keys.entry(settings_lock_order_key(file));
             store.or_insert_with(|| locked_store_key(file));
         }
-        Ok(Self { keys, _held: held })
+        Ok(Self {
+            keys,
+            held: Some(held),
+        })
     }
 
     /// The store the locked path `settings_file` stands for.
@@ -2241,7 +2251,9 @@ impl BatchState<'_> {
             store.edits.note_cut(&mut store.document, lost);
         }
         studio.write_files(&folders, writes, &removals)?;
-        release_settings_file_locks(std::mem::take(&mut self.locks._held));
+        if let Some(held) = self.locks.held.take() {
+            held.release();
+        }
         let _span = crate::app::profile::span("batch receipts");
         let mut placed = Vec::new();
         let mut receipts = self.receipt_values(&script_files, &folders, &mut placed);

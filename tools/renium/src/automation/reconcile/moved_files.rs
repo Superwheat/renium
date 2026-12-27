@@ -329,27 +329,56 @@ pub(crate) fn place_script_files(
     Ok(gone)
 }
 
-/// `follow_moved_files` before a command edits a store, `settings_file` or
-/// another of its project: the edit would drop the instances whose files are
-/// gone.
-pub(crate) fn follow_moves_offline(settings_file: &Path) -> Result<()> {
-    let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
-        return Ok(());
+/// What `lock` takes for an edit of the store at `settings_file` or another
+/// of its project, after `follow_moved_files`: the edit would drop the
+/// instances whose files are gone. The files are looked at under the locks, so
+/// what was listed for that still stands for the edit. Where some may have
+/// moved the locks are given back first: what follows them takes its own.
+pub(crate) fn locked_in_line<T>(settings_file: &Path, lock: impl Fn() -> Result<T>) -> Result<T> {
+    let locked = lock()?;
+    let Some(files) = OutOfLine::of(settings_file)? else {
+        return Ok(locked);
     };
-    let source = absolutize_under(&loaded.root, &loaded.project.source_root);
-    let now = InLine::now(&loaded.root, &source)?;
-    if now.is_kept() {
-        IN_LINE.set(Some(now));
-        return Ok(());
+    drop(locked);
+    files.follow()?;
+    lock()
+}
+
+/// A project whose script files may have moved since the last command.
+struct OutOfLine {
+    root: PathBuf,
+    source: PathBuf,
+    now: InLine,
+}
+
+impl OutOfLine {
+    /// None where the files stand as the last command left them, and where the
+    /// project was never synced.
+    fn of(settings_file: &Path) -> Result<Option<Self>> {
+        let Some(loaded) = config::try_load_project(None, settings_file.parent())? else {
+            return Ok(None);
+        };
+        let source = absolutize_under(&loaded.root, &loaded.project.source_root);
+        let now = InLine::now(&loaded.root, &source)?;
+        if now.is_kept() {
+            IN_LINE.set(Some(now));
+            return Ok(None);
+        }
+        let root = loaded.root;
+        Ok(latest_record(&root).map(|_| Self { root, source, now }))
     }
-    if let Some(synced) = latest_sync(&loaded.root)? {
-        IN_LINE.set(Some(now.clone()));
+
+    fn follow(self) -> Result<()> {
+        let Some(synced) = latest_sync(&self.root)? else {
+            return Ok(());
+        };
+        IN_LINE.set(Some(self.now.clone()));
         // What the running command sends is all that its own entry holds.
         let _command = crate::app::context::run_as("mv");
-        follow_moves((&loaded.root, &source), &synced, None, Reach::Moves)?;
-        IN_LINE.take().unwrap_or(now).keep();
+        follow_moves((&self.root, &self.source), &synced, None, Reach::Moves)?;
+        IN_LINE.take().unwrap_or(self.now).keep();
+        Ok(())
     }
-    Ok(())
 }
 
 /// The script files and the stores of a project after a check for moved

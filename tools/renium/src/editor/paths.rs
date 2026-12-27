@@ -294,8 +294,10 @@ impl ListedFiles {
         };
         let mut folders = self.0.borrow_mut();
         let Some(files) = folders.get_mut(folder) else {
-            folders.insert(folder.to_path_buf(), None);
-            return path.is_file();
+            let held = Listing::held_names(folder);
+            let found = held.as_ref().is_some_and(|files| files.contains(name));
+            folders.insert(folder.to_path_buf(), held);
+            return found || path.is_file();
         };
         let files = files.get_or_insert_with(|| {
             let entries = fs::read_dir(folder).into_iter().flatten().flatten();

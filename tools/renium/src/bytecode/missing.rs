@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::edit::{luau_string_list, store_index_at_segments};
 use super::query::document_root_service_name;
 use super::target::{Route, Shared, Target, last_on_the_way};
-use super::{FolderSpellings, SettingsFileLock, SourcePathsBefore};
+use super::{FolderSpellings, HeldStores, SourcePathsBefore};
 use crate::editor::paths::{
     build_editor_instance_paths_for_indices, build_editor_source_paths_by_index,
 };
@@ -78,10 +78,7 @@ end)
 return if ok then out else { refused = refused }";
 
 /// A store under its lock, as an edit of its instances reads it.
-pub(crate) type OpenStore = (
-    SettingsFileLock,
-    (SettingsBytecode, RetainedPropertyColumns),
-);
+pub(crate) type OpenStore = (HeldStores, (SettingsBytecode, RetainedPropertyColumns));
 
 /// `add_missing` of the parents an edit names, which tells what came in.
 pub(crate) fn add_missing_parents(
