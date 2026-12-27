@@ -108,14 +108,12 @@ local function isStudioEditableProperty(propertyData)
 	return (throughMethods or not hasBlockedStudioPropertyTag(propertyData)) and isRbxDomPropertySerializable(propertyData)
 end
 
--- The name Studio saves a content id under where scripts can set that too.
--- Studio hides some (a Sound's AudioContent).
-local function savedContentName(properties, propertyData)
+-- The name Studio saves a content id under. Some are hidden or read-only (a
+-- Sound's AudioContent, a MeshPart's MeshContent).
+local function savedContentName(propertyData)
 	local serialization = propertyData.Kind.Canonical.Serialization
 	local migration = type(serialization) == "table" and serialization.Migrate
-	local name = migration and migration.Migration == "ContentIdToContent" and migration.To
-	local saved = name and properties[name]
-	return if saved and saved.Scriptability == "ReadWrite" then name else nil
+	return if migration and migration.Migration == "ContentIdToContent" then migration.To else nil
 end
 
 local function rbxDomPropertyValueType(propertyData)
@@ -391,7 +389,7 @@ function BridgePropertySchema.buildSchemasFromRbxDom(database, compactTypeIds, g
 						then
 							local typeId, enumType = rbxDomPropertyTypeInfo(propertyData, compactTypeIds)
 							if typeId ~= nil then
-								for _, name in { propertyName, savedContentName(properties, propertyData) } do
+								for _, name in { propertyName, savedContentName(propertyData) } do
 									local schemaName = schemaPropertyNameForClass(className, name)
 									local schemaKey = string.lower(schemaName)
 									if not seen[schemaKey] then
