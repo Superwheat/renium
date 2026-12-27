@@ -2122,24 +2122,24 @@ fn day_of<'a>(fixture: &'a Fixture, below: &[(&str, &str, &str, &str)]) -> Resul
         nodes.insert((*id).into(), node);
     }
     day.studio.borrow_mut().nodes = nodes;
-    day.pull()?;
+    day.pull(&[])?;
     Ok(day)
 }
 
 impl Day<'_> {
-    fn pull(&self) -> Result<String> {
+    fn pull(&self, services: &[&str]) -> Result<String> {
         self.arm();
         let (answer, _) = crate::automation::runtime::pull_into_files(
             self.context,
-            &json!({}),
+            &json!({"services": services}),
             self.bridge,
             false,
         )?;
         Ok(answer.to_string())
     }
 
-    /// Runs `pl`, `ps`, that with the paths it names or `lon`, which takes
-    /// Studio's side where only that may stand.
+    /// Runs `pl` with the services it names, `ps` with the paths it names or
+    /// `lon`, which takes Studio's side where only that may stand.
     fn run(&mut self, command: &str) -> Result<String> {
         let _lease = self.bridge.activate_request_lease(Arc::new(
             crate::studio::bridge::BridgeRequestLease::new("push-fixture".into()),
@@ -2148,7 +2148,7 @@ impl Day<'_> {
         self.arm();
         let mut words = command.split(' ');
         match words.next().unwrap_or_default() {
-            "pl" => self.pull(),
+            "pl" => self.pull(&words.collect::<Vec<_>>()),
             "ps" => {
                 let mut args = automation_push_args(self.context, &json!({}), false)?;
                 args.changed_paths = words.map(|path| self.root.join(path)).collect();
@@ -2400,6 +2400,54 @@ fn a_pull_leaves_no_old_file_of_a_script_that_studio_moved_from_a_lost_store() -
             "{answer}"
         );
         assert_eq!(has, text, "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
+    let crate_there = ["ReplicatedStorage", "Rest", "Crate"];
+    for (pull, target, place) in [
+        // A store names its own instances by their rows.
+        ("pl ServerStorage", "tool", Value::Null),
+        ("pl ServerStorage", "crate", json!(crate_there)),
+        ("pl", "grip", json!([&crate_there[..], &["Grip"]].concat())),
+    ] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("crate", "Crate", "Folder", "root"),
+                ("rest", "Rest", "Folder", "root"),
+                ("holder", "Holder", "ObjectValue", "root2"),
+            ],
+        )?;
+        let [from, to] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join("src").join(service).join("Tool.luau"));
+        fs::create_dir_all(to.parent().unwrap())?;
+        fs::rename(from, to)?;
+        day.move_row("crate", ["ReplicatedStorage"; 2], "rest")?;
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            let grip = Node {
+                name: "Grip".into(),
+                parent: Some("crate".into()),
+                ..nodes["rest"].clone()
+            };
+            nodes.insert("grip".into(), grip);
+            nodes.get_mut("holder").unwrap().value = Some(target.into());
+        }
+        let answer = day.run(pull)?;
+        let store = fs::read(day.root.join(&day.scopes["ServerStorage"][0]))?;
+        let rows = decode_settings_bytecode(&store)?.instances;
+        let holder = rows.iter().find(|row| row.name == "Holder").unwrap();
+        let named = &holder.properties["Value"]["pathSegments"];
+        assert_eq!(named, &place, "{pull}, {target}: {answer}");
+        day.run("lon")?;
+        let studio = laid_out(day.context, &day.studio.borrow().snapshot(None))?;
+        let unsettled = super::super::sim::unsettled(&day.files()?, &studio)?;
+        assert_eq!(unsettled, None, "{pull}, {target}");
     }
     Ok(())
 }
