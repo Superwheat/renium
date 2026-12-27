@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::cli::DoArgs;
-use crate::cli::queue::{StepKind, meant, step_kind, uses_files};
+use crate::cli::queue::{self, Ground, StepKind, meant, step_kind, uses_files};
 use crate::studio::automation::{MAX_RUN_SECONDS, sessions::STUDIO_CLOSED};
 use crate::studio::bridge::ENDED;
 use crate::studio::diagnosis::NOT_OPEN;
@@ -151,7 +151,7 @@ se src/ServerScriptService/Pay.server.luau --new <<'EOF'
 print(\"paid\")
 EOF
 l --server 'return #workspace:GetChildren()'
-After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
+After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait, walk or start also holds back what acts in that Play or measures it; pictures, reads and `play -x` still run. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
 
 fn tool(base: &Path) -> Value {
     let mut place = String::from(
@@ -594,7 +594,8 @@ impl Server {
             };
             let meant_to_write = call.is_err() && meant_to_write(&params["arguments"]);
             let steps = call.as_ref().map(|call| call.steps.as_slice());
-            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), began);
+            let writing = turns::begun(began, &params["arguments"]);
+            let (turn, earlier) = server.turns.arrive(steps.unwrap_or_default(), writing);
             let key = id.to_string();
             server
                 .calls
@@ -606,7 +607,7 @@ impl Server {
             for earlier in earlier {
                 let left = earlier.owned.lock_recover().clone();
                 let answered = resumed.as_ref().is_some_and(|t| left.tokens.contains(t));
-                if !answered && earlier.unread_at(began) {
+                if !answered && earlier.unread_at(writing) {
                     owned.follow(left);
                 }
             }
@@ -765,7 +766,7 @@ impl Server {
         let opened = self.memory.open();
         let mut as_sent = steps;
         let steps = with_values(&as_sent, keep.as_ref());
-        let held = owned.cause.clone();
+        let held = owned.told_before();
         let mut worker = None;
         let mut refused = self.refused(&mut worker, &steps, cancelled);
         let mut content = Vec::new();
@@ -797,7 +798,7 @@ impl Server {
             let runs = if cancelled_now {
                 owned_cleanup
             } else {
-                !owned.holds(kind)
+                !owned.holds(kind, &args)
             };
             if !runs {
                 unmade.add(kind, step);
@@ -1655,6 +1656,9 @@ struct OwnedSteps {
     hold: Hold,
     /// What set the hold, as a later call tells it.
     cause: String,
+    /// The places whose Play is not as the steps after a failed click, wait,
+    /// walk or start need it, each with that step.
+    ground: HashMap<String, String>,
     tokens: Vec<String>,
     play: HashMap<String, PlayCleanup>,
     recording: HashMap<String, String>,
@@ -1723,6 +1727,7 @@ impl OwnedSteps {
             self.hold = earlier.hold;
             self.cause = earlier.cause;
         }
+        self.ground.extend(earlier.ground);
         self.tokens.extend(earlier.tokens);
         self.play.extend(earlier.play);
         self.recording.extend(earlier.recording);
@@ -1739,24 +1744,48 @@ impl OwnedSteps {
         ends
     }
 
-    fn holds(&self, kind: StepKind) -> bool {
-        match kind {
-            StepKind::Push => self.hold != Hold::Nothing,
-            StepKind::Start => self.hold == Hold::PushesAndStarts,
-            _ => false,
+    /// What an earlier call left undone.
+    fn told_before(&self) -> String {
+        let lost = self.ground.values().next().cloned();
+        match self.cause.as_str() {
+            "" => lost.unwrap_or_default(),
+            cause => cause.to_owned(),
         }
     }
 
+    fn holds(&self, kind: StepKind, args: &[String]) -> bool {
+        match kind {
+            StepKind::Push => self.hold != Hold::Nothing,
+            StepKind::Start => self.hold == Hold::PushesAndStarts,
+            _ => self.lost_ground(kind, args).is_some(),
+        }
+    }
+
+    fn lost_ground(&self, kind: StepKind, args: &[String]) -> Option<&String> {
+        let lost = self.ground.get(&option_value(args, &["--place"]))?;
+        let needs = kind != StepKind::Start && queue::ground(args) != Ground::Leaves;
+        needs.then_some(lost)
+    }
+
     fn failed(&mut self, kind: StepKind, args: &[String]) {
-        self.missed(kind, format!("`{}` failed", shown(args)));
+        self.lacks(kind, args, format!("`{}` failed", shown(args)));
     }
 
     fn skipped(&mut self, kind: StepKind, args: &[String]) {
-        let why = match self.cause.as_str() {
+        let cause = self.lost_ground(kind, args).unwrap_or(&self.cause);
+        let why = match cause.as_str() {
             "" => String::new(),
             cause => format!("{cause}, so "),
         };
-        self.missed(kind, format!("{why}`{}` did not run", shown(args)));
+        self.lacks(kind, args, format!("{why}`{}` did not run", shown(args)));
+    }
+
+    fn lacks(&mut self, kind: StepKind, args: &[String], cause: String) {
+        if queue::ground(args) == Ground::Lays {
+            let place = option_value(args, &["--place"]);
+            self.ground.entry(place).or_insert_with(|| cause.clone());
+        }
+        self.missed(kind, cause);
     }
 
     fn missed(&mut self, kind: StepKind, cause: String) {
@@ -1789,6 +1818,9 @@ impl OwnedSteps {
         let studio_closed = [NOT_OPEN, STUDIO_CLOSED, ENDED]
             .iter()
             .any(|said| step.text.contains(said));
+        if !step.failed && (start || is_play_stop_step(args)) {
+            self.ground.remove(&option_value(args, &["--place"]));
+        }
         if studio_closed || start && (answer["stopped"] == true || step.failed && !launched) {
             self.play.remove(&option_value(args, &["--place"]));
         }
@@ -2337,7 +2369,7 @@ mod tests {
                 let words = command.trim_start_matches('!').split_whitespace();
                 let args = meant(words.map(str::to_string).collect());
                 let kind = step_kind(&args);
-                let held = owned.holds(kind);
+                let held = owned.holds(kind, &args);
                 ran.push(if held { '-' } else { 'x' });
                 if held {
                     owned.skipped(kind, &args);
@@ -2412,10 +2444,60 @@ mod tests {
                     "play -r",
                     "ps",
                 ],
-                "xxxx-",
-                "xxxxx",
+                "xx-x-",
+                "xx-xx",
                 1,
                 "`inp -p 1 click Shop` failed, so `ps` did not run",
+            ),
+            (
+                &[
+                    "play -s",
+                    "!wait -p 1 Shop",
+                    "sc -p 1",
+                    "inp -p 1 click Shop",
+                    "l return(1)",
+                    "rs -p 1",
+                    "co",
+                    "play -r",
+                    "inp -p 1 click Shop",
+                ],
+                "xxx---xxx",
+                "xxx---xxx",
+                1,
+                "`wait -p 1 Shop` failed",
+            ),
+            (
+                &[
+                    "play -s",
+                    "!inp -p 1 click Shop --shot-before",
+                    "lc return(1)",
+                    "--place 5 inp -p 1 click Shop",
+                    "ui",
+                    "play -x",
+                    "play -s",
+                    "!l error(1)",
+                    "inp -p 1 click Shop",
+                ],
+                "xx-xxxxxx",
+                "xx-xxxxxx",
+                1,
+                "`inp -p 1 click Shop --shot-before` failed",
+            ),
+            (
+                &[
+                    "play -s",
+                    "!se A.luau a b",
+                    "play -r",
+                    "inp -p 1 click Shop",
+                    "sc -p 1",
+                    "l return(1)",
+                    "play -s",
+                    "play -x",
+                ],
+                "xx--x--x",
+                "xx--x--x",
+                0,
+                "`se A.luau a b` failed",
             ),
             (
                 &[
