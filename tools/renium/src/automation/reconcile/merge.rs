@@ -435,7 +435,8 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     }
     given.retain(|path| files.entries.contains_key(path));
     let of = |store: &PathBuf| lost.contains(store);
-    given.extend(with_what_may_have_moved(&mut files, &baseline, &lost, &of)?.paths);
+    let known = [&*baseline, sides.studio];
+    given.extend(with_what_may_have_moved(&mut files, known, &lost, &of)?.paths);
     let known = [sides.studio, &*baseline];
     for [from, to] in scripts_in_other_form(&files, &lost, &known, true) {
         let text = files.entries.remove(&from);
