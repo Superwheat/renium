@@ -56,25 +56,56 @@ local function isTemplate(instance): boolean
 		or instance:IsA("GuiObject") and not instance.Visible
 end
 
--- Whether a script cloned `made` from `template`. One of the template's
--- siblings that fits better is the more likely one.
-local function isClone(template, made): boolean
+-- How likely a script cloned `made` from `template`: nil where it did not. A
+-- visible element is one only where more than its class speaks for it.
+local function likeness(template, made): number?
 	local shared = sharedChildren(template, made)
-	if shared == nil or shared == 0 and template.Name ~= made.Name and not isTemplate(template) then
-		return false
+	local isNamesake = template.Name == made.Name
+	if shared == nil or not isTemplate(template) and (shared == 0 or shared == 1 and not isNamesake) then
+		return nil
 	end
-	for _, sibling in template.Parent:GetChildren() do
-		local other = if sibling == template then nil else sharedChildren(sibling, made)
-		if other ~= nil and (other > shared or other == shared and sibling.Name == made.Name) then
-			return false
-		end
-	end
-	return true
+	return 2 * shared + (if isNamesake then 1 else 0)
 end
 
--- Where the client shows each original of `wanted`: `follow` goes through
--- `shown` beside the `original` it comes from and calls `found` for each.
-local function follow(shown, original, templates, found, isMade: boolean)
+-- Finds the original of what a script made: the likeliest one of its own
+-- ScreenGui, else one of the edited `templates` of another.
+local function finder(templates)
+	local byClass = {}
+	return function(made, screen)
+		local likeliest, most = nil, -1
+		if screen ~= nil then
+			local classes = byClass[screen]
+			if classes == nil then
+				classes = {}
+				byClass[screen] = classes
+				for _, original in screen:GetDescendants() do
+					local alike = classes[original.ClassName] or {}
+					classes[original.ClassName] = alike
+					table.insert(alike, original)
+				end
+			end
+			for _, original in classes[made.ClassName] or {} do
+				local likely = likeness(original, made)
+				if likely ~= nil and likely > most then
+					likeliest, most = original, likely
+				end
+			end
+		end
+		if likeliest == nil then
+			for _, template in templates do
+				if isTemplate(template) and (sharedChildren(template, made) or 0) > 0 then
+					return template
+				end
+			end
+		end
+		return likeliest
+	end
+end
+
+-- Where the client shows each original: goes through `shown` beside the
+-- `original` it comes from and calls `found` for each pair. `screen` is the
+-- original of the ScreenGui around it.
+local function follow(shown, original, screen, find, found, isMade: boolean)
 	if original ~= nil then
 		found(original, shown, isMade)
 	end
@@ -92,14 +123,10 @@ local function follow(shown, original, templates, found, isMade: boolean)
 		local source = if alike then table.remove(alike, 1) else nil
 		local made = isMade
 		if source == nil then
-			for _, template in templates do
-				if isClone(template, child) then
-					source, made = template, true
-					break
-				end
-			end
+			source = find(child, screen)
+			made = isMade or source ~= nil
 		end
-		follow(child, source, templates, found, made)
+		follow(child, source, screen or source, find, found, made)
 	end
 end
 
@@ -223,7 +250,7 @@ function BridgePlayEdits.create(context)
 			table.insert(order, original)
 		end
 		if gui then
-			follow(gui, starter, templates, function(original, shown, isMade)
+			follow(gui, starter, nil, finder(templates), function(original, shown, isMade)
 				if wanted[original] then
 					table.insert(wanted[original].places, { shown = shown, isMade = isMade })
 				end

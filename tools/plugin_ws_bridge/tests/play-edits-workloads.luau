@@ -13,6 +13,16 @@ Element.__index = Element
 function Element:GetChildren()
 	return table.clone(self.children)
 end
+function Element:GetDescendants()
+	local found = {}
+	for _, child in self.children do
+		table.insert(found, child)
+		for _, below in child:GetDescendants() do
+			table.insert(found, below)
+		end
+	end
+	return found
+end
 function Element:FindFirstChild(name)
 	for _, child in self.children do
 		if child.Name == name then
@@ -43,7 +53,7 @@ end
 
 local NARROW, WIDE = UDim2.new(1, 0, 0, 20), UDim2.new(1, 0, 0, 34)
 local function slot(name, shown)
-	return build("TextButton", name, { Visible = shown }, build("ImageLabel", "Icon", {}), build("TextLabel", "Label", { TextSize = 18, Size = NARROW }))
+	return build("TextButton", name, { Visible = shown }, build("Frame", "Icon", { Size = NARROW }, build("UICorner", "Corner", {})), build("TextLabel", "Label", { TextSize = 18, Size = NARROW }))
 end
 local function trade()
 	return build("ScreenGui", "Trade", {},
@@ -54,8 +64,13 @@ local function trade()
 			build("Frame", "Theirs", {}, build("TextLabel", "Ready", { TextSize = 18 }))))
 end
 
-local starter = build("StarterGui", "StarterGui", {}, trade())
-local shown = build("PlayerGui", "PlayerGui", {}, trade())
+local function shop()
+	return build("ScreenGui", "Shop", {}, build("Frame", "Grid", {}, slot("Card", false)))
+end
+
+local starter = build("StarterGui", "StarterGui", {}, trade(), shop())
+local shown = build("PlayerGui", "PlayerGui", {}, trade(), shop())
+shown:FindFirstChild("Shop"):FindFirstChild("Grid"):add(slot("PartyHat", true))
 local window = shown:FindFirstChild("Trade"):FindFirstChild("Window")
 local mine = window:FindFirstChild("Mine")
 for index = 1, 3 do
@@ -96,6 +111,11 @@ for index = 1, 3 do
 end
 assert(mine:FindFirstChild("Row").TextSize == 18, "an element a script made by itself stays")
 assert(starter:FindFirstChild("Trade"):FindFirstChild("Window"):FindFirstChild("Template"):FindFirstChild("Label").TextSize == 11, "the next respawn has it")
+
+local icon = give("Window.Template.Icon", { Size = WIDE })
+assert(icon.shown == 4 and #icon.kept == 0 and icon.clones[1] == "3 of Trade.Window.Template.Icon")
+local card = shown:FindFirstChild("Shop"):FindFirstChild("Grid"):FindFirstChild("PartyHat")
+assert(card:FindFirstChild("Icon").Size == NARROW, "the clone of another window's template stays")
 
 local function add(path)
 	local segments = string.split(`StarterGui.Trade.{path}`, ".")

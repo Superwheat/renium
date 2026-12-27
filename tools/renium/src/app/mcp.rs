@@ -152,7 +152,7 @@ se src/ServerScriptService/Pay.server.luau --new <<'EOF'
 print(\"paid\")
 EOF
 l --server 'return #workspace:GetChildren()'
-After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait or walk also holds back the later ones in that Play, recordings, perf and what would end it (play -x, --leave); Luau, pictures and reads still run. Without its start nothing runs in a Play. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
+After a failed step the later ones run, except pushes, saves and publishes, and a Play start after a failed edit or push. A failed click, wait or walk also holds back the later ones in that Play, recordings, perf and what would end it (play -x, --leave, and play -r where a step was held back); Luau, pictures and reads still run. Without its start nothing runs in a Play. A failed lookup or picture holds nothing back. Each answer starts with its step's number";
 
 fn tool(base: &Path) -> Value {
     let mut place = String::from(
@@ -1734,8 +1734,8 @@ struct LostGround {
     cause: String,
     /// Whether there is no Play at all, or an older one.
     no_play: bool,
-    /// Whether the step that was to end that Play waits, so that it stays open.
-    stays: bool,
+    /// Whether steps that act in that Play or end it wait, so that it stays.
+    waits: bool,
     /// Whether the agent may have read of it.
     known: bool,
 }
@@ -1871,10 +1871,12 @@ impl OwnedSteps {
     fn lost_ground(&self, kind: StepKind, args: &[String]) -> Option<&String> {
         let lost = self.ground.get(&option_value(args, &["--place"]))?;
         let needs = match queue::ground(args) {
-            Ground::Lays if kind == StepKind::Start => lost.stays && !restarts_play(args),
+            Ground::Lays if kind == StepKind::Start => {
+                lost.waits && !(lost.known && restarts_play(args))
+            }
             Ground::Lays | Ground::Needs => true,
             Ground::Asks => lost.no_play,
-            Ground::Ends => (lost.stays || !lost.no_play) && !lost.known,
+            Ground::Ends => (lost.waits || !lost.no_play) && !lost.known,
             Ground::Leaves => false,
         };
         needs.then_some(&lost.cause)
@@ -1891,10 +1893,10 @@ impl OwnedSteps {
             cause => format!("{cause}, so "),
         };
         self.lacks(kind, args, format!("{why}`{}` did not run", shown(args)));
-        if queue::ground(args) == Ground::Ends
+        if queue::ground(args) != Ground::Leaves
             && let Some(lost) = self.ground.get_mut(&option_value(args, &["--place"]))
         {
-            lost.stays = true;
+            lost.waits = true;
         }
     }
 
@@ -1907,7 +1909,7 @@ impl OwnedSteps {
                 let lost = LostGround {
                     cause: cause.clone(),
                     no_play,
-                    stays: before.is_some_and(|lost| lost.stays),
+                    waits: before.is_some_and(|lost| lost.waits),
                     known: false,
                 };
                 self.ground.insert(place, lost);
@@ -2741,8 +2743,8 @@ mod tests {
                     "play -r",
                     "inp -p 1 click Shop",
                 ],
-                "xxx-x-xxx",
-                "xxx-x-xxx",
+                "xxx-x-x--",
+                "xxx-x-x--",
                 1,
                 "`wait -p 1 Shop` failed",
             ),
@@ -2761,9 +2763,9 @@ mod tests {
                     "play -x",
                     "ps",
                 ],
-                "xx-x----xxx-",
-                "xx-x----xxxx",
-                0,
+                "xx-x--------",
+                "xx-x--------",
+                1,
                 "`inp -p 1 click Shop` failed, so `ps` did not run",
             ),
             (
@@ -2778,8 +2780,8 @@ mod tests {
                     "!l error(1)",
                     "inp -p 1 click Shop",
                 ],
-                "xx-xx-xxx",
-                "xx-xx-xxx",
+                "xx-xx----",
+                "xx-xx----",
                 1,
                 "`inp -p 1 click Shop --shot-before` failed",
             ),
