@@ -2951,8 +2951,17 @@ fn pushed_edits_reach_the_same_named_sibling_the_store_names() {
         renames: vec![(0, "Edge".to_string()), (1, "Mid".to_string())],
         ..Default::default()
     };
-    let renamed = run_chunk(&place, renames.luau());
+    let mut now = border(1);
+    now.path_segments[2] = "Mid".to_string();
+    let renames = StudioChunk {
+        read_back: Some(read_back_luau(&[now], &which)),
+        ..renames.luau()
+    };
+    let renamed = run_chunk(&place, renames);
     assert_eq!(renamed["renamed"].as_f64(), Some(2.0), "{renamed}");
+    let read = &renamed["readBack"][0];
+    assert_eq!(read["path"], json!("Workspace.Borders.Mid"), "{renamed}");
+    assert_eq!(read["@Which"], json!("second"), "{renamed}");
     assert_eq!(
         children_in(&place, "Workspace.Borders"),
         "Edge:first,Mid:second,Border:third"

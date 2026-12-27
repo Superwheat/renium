@@ -1013,7 +1013,7 @@ pub(crate) fn execute_luau_result(args: ExecuteLuauArgs, bridge: &BridgeServer) 
     }
     if args.own_edit {
         request["nativeHistorySuppress"] = json!(crate::editor::sync::keeps_out_of_undo(bridge));
-        request["expected"] = json!(args.expected);
+        request["tracking"] = json!(args.tracking);
     }
     let kept = request.get("keepAliveSeconds").is_some();
     let limit = timeout + 10.0;

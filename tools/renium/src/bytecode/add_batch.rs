@@ -524,7 +524,7 @@ pub(crate) fn run_batch(
             removed = studio.removed();
             let pushed = pushes.iter().filter(|store| !store.is_placed());
             let pushed = pushed.map(|store| store.settings_file.as_path());
-            let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>())?;
+            let applied = studio.apply_in_studio(&pushed.collect::<Vec<_>>(), None)?;
             if applied["missing"] == json!([]) {
                 pushes.retain(|store| !store.is_placed());
             } else {
@@ -3301,6 +3301,7 @@ impl StudioPrep {
             code: "for _, slot in (...) do local was = _G.reniumRemoved[slot] if was then ownEdit.move(was[1], was[2]) end end".into(),
             given: json!([slots]),
             placed: Standing::AsFound,
+            read_back: None,
         }
     }
 
@@ -3362,6 +3363,7 @@ impl StudioPrep {
             code,
             given,
             placed: Standing::AsFound,
+            read_back: None,
         }
     }
 
@@ -3391,12 +3393,21 @@ impl StudioPrep {
     }
 
     /// Runs the chunk in the open place, before the stores `pushed` go
-    /// there, and returns its counts with the paths it did not find.
-    pub(crate) fn apply_in_studio(self, pushed: &[&Path]) -> Result<Value> {
+    /// there, and returns its counts with the paths it did not find, and what
+    /// `read_back` reads then.
+    pub(crate) fn apply_in_studio(
+        self,
+        pushed: &[&Path],
+        read_back: Option<String>,
+    ) -> Result<Value> {
         let store = self.store.as_deref();
         let edit = store.and_then(|store| SentEdit::of(store, pushed));
         crate::project::workflows::map_meanwhile();
-        let applied = change_in_studio(self.luau(), store, edit)
+        let chunk = StudioChunk {
+            read_back,
+            ..self.luau()
+        };
+        let applied = change_in_studio(chunk, store, edit)
             .context("The files are written, but Studio did not say whether it renamed, moved and removed the instances; `rbx ps` sends it what it still lacks")?;
         self.accept(applied)
     }

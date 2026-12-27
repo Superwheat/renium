@@ -4258,7 +4258,9 @@ impl TakenFiles {
 /// A held baseline while Studio takes something from Renium.
 pub(crate) struct LeasedBaseline<'a> {
     followed: FollowedBaseline,
+    /// Until Studio was asked for it, that it changed nothing itself.
     pub(super) lease: Lease<'a>,
+    is_asked: bool,
 }
 
 /// The tracking lease, by which Studio tells what Renium changes meanwhile
@@ -4282,10 +4284,82 @@ impl<'a> LeasedBaseline<'a> {
         };
         let _span = crate::app::profile::span("held state: lease");
         match baseline_lease(context, bridge, &followed.held) {
-            Ok(lease) => return Ok(Some(Self { followed, lease })),
+            Ok(lease) => {
+                return Ok(Some(Self {
+                    followed,
+                    lease,
+                    is_asked: true,
+                }));
+            }
             Err(error) => baseline_not_kept(&error),
         }
         Ok(None)
+    }
+
+    /// The same one for an edit that asks for the lease itself (`run`).
+    pub(crate) fn unasked(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        args: &PushEditorChangesArgs,
+    ) -> Result<Option<Self>> {
+        let input = plain_push_input(args)?;
+        let followed = take_followed_baseline(context, bridge, &input);
+        Ok(followed.map(|followed| Self {
+            followed,
+            lease: Err(ProofScope::nowhere()),
+            is_asked: false,
+        }))
+    }
+
+    /// Has `run` make an edit in Studio, which takes the lease in the same
+    /// request and gives it back once Studio has the edit: each request takes a
+    /// frame of Studio. `run` gets what `executeLuau` needs for that. `None`
+    /// where Studio changed something itself since the baseline: nothing ran.
+    pub(crate) fn run(
+        &mut self,
+        context: &BoundContext,
+        bridge: &'a BridgeServer,
+        run: &dyn Fn(Option<Value>) -> Result<Value>,
+    ) -> Result<Option<Value>> {
+        let runtime_id = edit_runtime(context)?;
+        let was = std::mem::replace(&mut self.lease, Err(ProofScope::nowhere()));
+        let (guard, release, request) = match was {
+            Ok((guard, release)) => (Some(guard), release, Value::Null),
+            Err(_) if !self.is_asked => {
+                pin_edit_runtime(context, bridge)?;
+                let (release, request) = lease_request(bridge, runtime_id, &self.followed.held);
+                (None, release, request)
+            }
+            moved => {
+                self.lease = moved;
+                return Ok(None);
+            }
+        };
+        self.is_asked = true;
+        let end = release.request(json!({"retainPushProof": true, "attachTerrainRelay": true}));
+        let mut answer = run(Some(json!({"lease": request, "release": end})))?;
+        let mut take = |key: &str| answer.as_object_mut()?.remove(key);
+        let (granted, ended) = (take("lease").unwrap_or_default(), take("releaseResult"));
+        let lease = match guard {
+            Some(guard) => Ok((guard, release)),
+            None => lease_granted(context, &granted, release)?,
+        };
+        self.lease = lease;
+        let Ok((guard, release)) = &mut self.lease else {
+            // The plugin of an older Renium runs it without a lease.
+            return Ok(answer["results"].is_array().then_some(answer));
+        };
+        if let Some(ended) = ended {
+            apply_release_tracking_result(guard, release, &ended);
+            observe_offered_terrain(bridge, runtime_id, &ended);
+        }
+        Ok(Some(answer))
+    }
+
+    /// The proof that `run` left of the place with the edit.
+    pub(crate) fn proof_left(&self) -> Option<Value> {
+        let (_, release) = self.lease.as_ref().ok()?;
+        release.retained_proof.clone()
     }
 
     pub(crate) fn guard(&self) -> Option<&StudioChangeGuard> {
@@ -4556,41 +4630,64 @@ pub(super) fn baseline_not_kept(reason: &dyn std::fmt::Display) {
     );
 }
 
-/// A tracking lease that continues the held baseline's observation, which
-/// Studio grants only while the baseline's proof holds and tracking runs.
+fn edit_runtime(context: &BoundContext) -> Result<&str> {
+    (context.runtime_id.as_deref()).context("Studio context has no edit-mode runtime")
+}
+
+/// A tracking lease that continues the held baseline's observation.
 fn baseline_lease<'a>(
     context: &BoundContext,
     bridge: &'a BridgeServer,
     held: &VerifiedFullPush,
 ) -> Result<Lease<'a>> {
-    let runtime_id = context
-        .runtime_id
-        .as_deref()
-        .context("Studio context has no edit-mode runtime")?;
+    let runtime_id = edit_runtime(context)?;
     pin_edit_runtime(context, bridge)?;
+    let (mut release, request) = lease_request(bridge, runtime_id, held);
+    let guard_id = release.guard_id.take();
+    let state = studio_change_state(bridge, runtime_id, request)?;
+    release.guard_id = guard_id;
+    lease_granted(context, &state, release)
+}
+
+/// What asks Studio for a lease that continues the observation of the `held`
+/// baseline, which it grants only while the baseline's proof holds and
+/// tracking runs, with what gives the lease back.
+fn lease_request<'a>(
+    bridge: &'a BridgeServer,
+    runtime_id: &str,
+    held: &VerifiedFullPush,
+) -> (StudioTrackingGuardRelease<'a>, Value) {
     let guard_id = format!(
         "push-{}-{}-{}",
         std::process::id(),
         runtime_id,
         crate::app::timing::current_millis()
     );
-    let state = studio_change_state(
-        bridge,
-        runtime_id,
-        json!({
-            "start": true,
-            "trackingGuardId": guard_id,
-            "includeGenerations": true,
-            "services": sync_services(),
-            "lazyTracking": true,
-            "captureLocalPushProof": true,
-            "verifyPushProof": held.proof,
-            "pulledPushProof": held.pulled_proof(),
-            "requirePushProof": true,
-            "scopePushProof": true,
-        }),
-    )?;
+    let request = json!({
+        "start": true,
+        "trackingGuardId": guard_id,
+        "includeGenerations": true,
+        "services": sync_services(),
+        "lazyTracking": true,
+        "captureLocalPushProof": true,
+        "verifyPushProof": held.proof,
+        "pulledPushProof": held.pulled_proof(),
+        "requirePushProof": true,
+        "scopePushProof": true,
+    });
+    let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id));
+    release.continues = Some(held.proof.clone());
+    (release, request)
+}
+
+/// The lease that Studio's answer `state` grants, which `release` gives back.
+fn lease_granted<'a>(
+    context: &BoundContext,
+    state: &Value,
+    mut release: StudioTrackingGuardRelease<'a>,
+) -> Result<Lease<'a>> {
     if state["pushProofMatches"] != true {
+        release.guard_id = None;
         log_global(
             5,
             format_args!(
@@ -4602,10 +4699,8 @@ fn baseline_lease<'a>(
         );
         return Ok(Err(ProofScope::parse(&state["pushProofScope"])));
     }
-    let mut release = StudioTrackingGuardRelease::new(bridge, runtime_id, Some(guard_id.clone()));
-    let mut guard = studio_change_guard_from_state(context, &state)?;
-    guard.tracking_guard_id = Some(guard_id);
-    release.continues = Some(held.proof.clone());
+    let mut guard = studio_change_guard_from_state(context, state)?;
+    guard.tracking_guard_id.clone_from(&release.guard_id);
     Ok(Ok((guard, release)))
 }
 

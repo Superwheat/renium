@@ -5138,7 +5138,8 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
 }
 
 /// A push of files that Studio held already changes nothing, so the place is as
-/// known after it as before.
+/// known after it as before. So it is after an edit whose request took the lease
+/// and gave it back, which nothing makes under one where Studio changed itself.
 #[test]
 fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -5157,7 +5158,7 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     (args.yes, args.replace_studio) = (true, false);
     let nothing = ["instanceQueued", "sourceQueued", "propertyQueued"];
     let nothing = Map::from_iter(nothing.map(|key| (key.into(), json!(0))));
-    for (summary, is_known) in [(&nothing, true), (&nothing, true), (&Map::new(), false)] {
+    let hold = || -> Result<()> {
         let known = VerifiedFullPush {
             connections: bridge.runtime_connection_signature("push-fixture"),
             input: full_push_cache_input(&args, &services)?,
@@ -5171,19 +5172,72 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
             relay: None,
         };
         (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
-        let leased = LeasedBaseline::take(context, bridge, &args)?.context("nothing is held")?;
+        Ok(())
+    };
+    let unasked = || LeasedBaseline::unasked(context, bridge, &args)?.context("nothing is held");
+    let reply = |params: &Value| {
+        let tracker = fixture.tracker.lock().unwrap();
+        tracker_reply(&tracker, params, "push-fixture")
+    };
+    let done = json!({"results": [{"renamed": 1}]});
+    for (summary, is_known) in [
+        (Some(&nothing), true),
+        (Some(&nothing), true),
+        (Some(&Map::new()), false),
+        (None, true),
+    ] {
+        hold()?;
+        let (leased, proof) = if summary.is_some() {
+            let leased = LeasedBaseline::take(context, bridge, &args)?;
+            (leased.context("nothing is held")?, None)
+        } else {
+            let mut leased = unasked()?;
+            let answer = leased.run(context, bridge, &|tracking| {
+                let mut tracking = tracking.context("no lease is asked for")?;
+                let left = std::mem::replace(
+                    &mut tracking["release"]["retainPushProof"],
+                    json!({"test": true}),
+                );
+                assert_eq!(left, true);
+                let mut answer = done.clone();
+                answer["lease"] = reply(&tracking["lease"]);
+                answer["releaseResult"] = reply(&tracking["release"]);
+                Ok(answer)
+            })?;
+            assert_eq!(answer.as_ref(), Some(&done));
+            let proof = leased.proof_left();
+            assert_eq!(proof, Some(json!({"test": true})));
+            (leased, proof)
+        };
         assert!(leased.guard().is_some());
+        let summary = summary.unwrap_or(&nothing);
         let paths = [store.clone()].into();
         let mut edit = history::SyncHistory::begin(root, Path::new("src"), &project, &paths)?;
         let edit = edit.commit(&project, &ProjectSnapshot::default())?;
         let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
         let synced = synced_files(context, bridge)?;
         let taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
-        leased.follow(context, bridge, (None, summary), Some(taken));
+        leased.follow(context, bridge, (proof, summary), Some(taken));
         let next = LeasedBaseline::take(context, bridge, &args)?;
         let is_held = next.is_some_and(|next| next.guard().is_some());
         assert_eq!(is_held, is_known, "{summary:?}");
     }
+    fixture.tracker.lock().unwrap().committed = true;
+    hold()?;
+    let mut leased = unasked()?;
+    let refused = leased.run(context, bridge, &|tracking| {
+        let lease = reply(&tracking.context("no lease is asked for")?["lease"]);
+        Ok(json!({"ok": true, "lease": lease}))
+    })?;
+    assert_eq!(refused, None);
+    let again = leased.run(context, bridge, &|_| bail!("a refused lease is asked for"))?;
+    assert_eq!(again, None);
+    // An older plugin knows of no lease.
+    hold()?;
+    let mut leased = unasked()?;
+    let answer = leased.run(context, bridge, &|_| Ok(done.clone()))?;
+    assert_eq!(answer, Some(done.clone()));
+    assert!(leased.guard().is_none());
     Ok(())
 }
 

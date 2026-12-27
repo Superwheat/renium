@@ -1809,9 +1809,10 @@ pub(super) struct ExecuteLuauArgs {
     /// An edit of Renium's own, which stays out of Studio's undo.
     #[arg(skip)]
     pub(super) own_edit: bool,
-    /// Whether Studio's change tracking is to expect what that changes.
+    /// The tracking lease under which Studio takes that for no change of its
+    /// own, as `LeasedBaseline::run` gives it.
     #[arg(skip)]
-    pub(super) expected: bool,
+    pub(super) tracking: Option<serde_json::Value>,
     #[arg(
         help = "Seconds before the run is cancelled, up to 3600; what it printed so far comes back [default: 10, more for code that sleeps or waits in a loop]",
         short,
@@ -2012,7 +2013,7 @@ impl ExecuteClientLuauArgs {
             server: false,
             edit: false,
             own_edit: false,
-            expected: false,
+            tracking: None,
             timeout: self.timeout,
             arg: self.arg,
             at_once: self.at_once,

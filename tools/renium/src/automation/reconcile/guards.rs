@@ -302,13 +302,12 @@ pub(crate) fn apply_release_tracking_result(
         .filter(|value| !value.is_null())
         .cloned();
     release.retained_proof_local = result["retainedPushProofLocal"] == true;
-    if release.proof.is_some() && release.retained_proof.is_none() {
+    if release.retained_proof.is_none()
+        && let Some(reason) = result["pushProofMismatch"].as_str()
+    {
         log_global(
             5,
-            format_args!(
-                "[renium] tracking lease: its proof is not kept: {}",
-                result["pushProofMismatch"]
-            ),
+            format_args!("[renium] tracking lease: its proof is not kept: {reason}"),
         );
     }
     release.proof_continues = result["pushProofContinues"] == true;

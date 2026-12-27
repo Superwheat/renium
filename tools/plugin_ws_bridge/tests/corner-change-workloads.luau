@@ -2566,10 +2566,10 @@ do
 				if mode == "terrain" then digest = "pushed voxels"
 				elseif mode == "document" then documents = { { instance = localScript, source = "typed" } }
 				elseif mode == "camera-attribute" then camera.AttributeChanged:Fire("Probe") end
-				local proof = if mode == "nothing" then held else assert(observer.capturePushProof())
-				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = proof,
+				local released = observer.getState({ start = false, releaseTrackingGuardId = "lease", retainPushProof = if mode == "nothing" then held else true,
 					continuesPushProof = if mode == "wrong-id" then held + 1 else held, retainSeconds = 90 })
-				assert(released.retainedPushProof == proof and released.pushProofContinues == (mode == "stable" or mode == "nothing" or mode == "live"),
+				local kept = released.retainedPushProof
+				assert(kept ~= nil and (kept == held) == (mode == "nothing") and released.pushProofContinues == (mode == "stable" or mode == "nothing" or mode == "live"),
 					`{observation} {mode}: continuation misjudged ({released.pushProofMismatch})`)
 				fire(100)
 				assert(observer.getState({ start = false }).tracking, "the replaced proof's guard ended the new one's tracking")

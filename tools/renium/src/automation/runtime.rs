@@ -2681,6 +2681,45 @@ pub(crate) fn select_bridge_context_for_request(
     selection
 }
 
+/// Whether only a merge can have Studio take `edit`.
+fn needs_a_merge(
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+    edit: &SentEdit,
+    leased: Option<&reconcile::LeasedBaseline<'_>>,
+) -> Result<bool> {
+    let goes = leased.map(|leased| leased.studio_changed_what_goes(context, edit));
+    let synced = synced_files(context, bridge)?;
+    let reordered = |path: &Path| leased?.reordered(path);
+    let root = Path::new(&context.root);
+    Ok(goes.transpose()? == Some(true)
+        || edit.names_untold(root, &synced, reordered)?
+        || edit.moved_from_elsewhere(root, &synced)?.is_some())
+}
+
+/// Has `run` make an edit in Studio, under a lease where a baseline is held.
+/// `None` where only a merge can have Studio take the edit.
+fn run_edit<'a>(
+    context: &automation::BoundContext,
+    bridge: &'a BridgeServer,
+    (edit, leased): (
+        Option<&SentEdit>,
+        Option<&mut reconcile::LeasedBaseline<'a>>,
+    ),
+    run: &dyn Fn(Option<Value>) -> Result<Value>,
+) -> Result<Option<Value>> {
+    if let Some((edit, leased)) = edit.zip(leased) {
+        let answer = leased.run(context, bridge, run)?;
+        if answer.is_some() {
+            return Ok(answer);
+        }
+        if needs_a_merge(context, bridge, edit, Some(&*leased))? {
+            return Ok(None);
+        }
+    }
+    run(None).map(Some)
+}
+
 fn luau_operation(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2711,28 +2750,19 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    let mut leased = match &edit {
-        Some(edit) => {
-            edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
-            let args = automation_push_args(context, &json!({}), false)?;
-            reconcile::LeasedBaseline::take(context, bridge, &args)?
+    let by_merge = |leased: Option<reconcile::LeasedBaseline<'_>>| {
+        if let Some(leased) = leased {
+            leased.follow(context, bridge, (None, &Map::new()), None);
         }
-        None => None,
+        Ok(answer_by_merge())
     };
+    let mut leased = None;
     if let Some(edit) = &edit {
-        let held = leased.as_ref();
-        let goes = held.map(|held| held.studio_changed_what_goes(context, edit));
-        let synced = synced_files(context, bridge)?;
-        let reordered = |path: &Path| held?.reordered(path);
-        let root = Path::new(&context.root);
-        if goes.transpose()? == Some(true)
-            || edit.names_untold(root, &synced, reordered)?
-            || edit.moved_from_elsewhere(root, &synced)?.is_some()
-        {
-            if let Some(held) = leased.take() {
-                held.follow(context, bridge, (None, &Map::new()), None);
-            }
-            return Ok(answer_by_merge());
+        edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
+        let args = automation_push_args(context, &json!({}), false)?;
+        leased = reconcile::LeasedBaseline::unasked(context, bridge, &args)?;
+        if needs_a_merge(context, bridge, edit, leased.as_ref())? {
+            return by_merge(leased);
         }
     }
     let mut chunk = StudioChunk::of(parameters);
@@ -2741,20 +2771,25 @@ fn luau_operation(
         reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
         chunk.placed = Standing::All;
     }
-    let expected = (leased.as_ref()).is_some_and(|leased| leased.guard().is_some());
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
-    let run = |chunk: Option<&StudioChunk>| {
+    let run = |chunk: Option<&StudioChunk>, tracking: Option<Value>| {
         let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
         let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
         let parsed = crate::cli::ExecuteLuauArgs {
-            expected,
+            tracking,
             code,
             ..parsed
         };
         execute_luau_result(parsed, bridge)
     };
-    let mut answer = run(chunk.as_ref())?;
+    let sent = (edit.as_ref(), leased.as_mut());
+    let ran = run_edit(context, bridge, sent, &|tracking| {
+        run(chunk.as_ref(), tracking)
+    });
+    let Some(mut answer) = ran? else {
+        return by_merge(leased);
+    };
     if let Some(chunk) = &mut chunk
         && let Some(lost) = answer["results"][0]["lost"].as_array()
     {
@@ -2765,12 +2800,13 @@ fn luau_operation(
         let synced = synced_files(context, bridge)?;
         let known = reconcile::place_targets(&mut chunk.given, &synced, &services)?;
         chunk.placed = Standing::Of(known);
-        answer = run(Some(chunk))?;
-        if answer["results"][0]["lost"].is_array() {
-            if let Some(leased) = leased.take() {
-                leased.follow(context, bridge, (None, &Map::new()), None);
-            }
-            return Ok(answer_by_merge());
+        let sent = (edit.as_ref(), leased.as_mut());
+        let ran = run_edit(context, bridge, sent, &|tracking| {
+            run(Some(&*chunk), tracking)
+        });
+        match ran?.filter(|answer| !answer["results"][0]["lost"].is_array()) {
+            Some(ran) => answer = ran,
+            None => return by_merge(leased),
         }
     }
     let outcome = answer.pointer_mut("/results/0");
@@ -2782,9 +2818,7 @@ fn luau_operation(
         let synced = synced_files(context, bridge)?;
         let taken = reconcile::TakenFiles::by_edit(context, synced, (edit, took));
         if let Some(leased) = leased.take() {
-            let proof = leased.guard();
-            let proof = proof.map(|guard| reconcile::capture_push_proof(bridge, guard));
-            let proof = proof.transpose()?.flatten();
+            let proof = leased.proof_left();
             leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
         }
     }

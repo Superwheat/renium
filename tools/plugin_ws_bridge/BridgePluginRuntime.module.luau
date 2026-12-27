@@ -63,6 +63,26 @@ function BridgePluginRuntime.withSuppression(studioChanges, callback, params, sc
 	return result
 end
 
+-- Runs an edit of Renium's own under a tracking lease, which it takes first
+-- unless an earlier run left it open, and gives back once Studio has the edit:
+-- each request takes a frame of Studio. Without the lease, where Studio changed
+-- something itself, nothing runs.
+function BridgePluginRuntime.runEdit(studioChanges, run, params)
+	local tracking = params.tracking
+	local lease = if tracking.lease then studioChanges.getState(tracking.lease) else nil
+	if lease ~= nil and lease.pushProofMatches ~= true then
+		return { ok = true, lease = lease }
+	end
+	local result = BridgePluginRuntime.withSuppression(studioChanges, run, params)
+	result.lease = lease
+	local outcome = if result.ok and result.results then result.results[1] else nil
+	if type(outcome) == "table" and outcome.lost == nil and outcome.refused == nil and #(outcome.missing or {}) == 0 then
+		local released, state = pcall(studioChanges.getState, tracking.release)
+		result.releaseResult = if released then state else nil
+	end
+	return result
+end
+
 function BridgePluginRuntime.start(context)
 	local RunService = game:GetService("RunService")
 	-- Published places can still be streaming when plugins start. Local files
@@ -1057,12 +1077,16 @@ function BridgePluginRuntime.start(context)
 		nativeContentGenerationByService.Workspace += 1
 		nativeLastChangeByService.Workspace = "SmoothGrid"
 	end
-	local scopedTerrainProof: string? = nil
+	-- The Terrain of a push that ends, whose proof is taken and then kept.
+	local endingTerrain: { digest: string? }? = nil
 	Config.captureTerrainProof = function(): string
-		if scopedTerrainProof ~= nil then
-			return scopedTerrainProof
+		local ending = endingTerrain
+		if ending == nil then
+			return Config.terrainProof.capture()
 		end
-		return Config.terrainProof.capture()
+		local digest = ending.digest or Config.terrainProof.capture()
+		ending.digest = digest
+		return digest
 	end
 	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
 		local editor = game:GetService("ScriptEditorService")
@@ -4676,7 +4700,7 @@ function BridgePluginRuntime.start(context)
 		then
 			return
 		end
-		scopedTerrainProof = terrain
+		endingTerrain = { digest = terrain }
 		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
 			transactionId = p.transactionId,
 		})
@@ -4691,7 +4715,7 @@ function BridgePluginRuntime.start(context)
 				end
 			end
 		end
-		scopedTerrainProof = nil
+		endingTerrain = nil
 	end
 
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
@@ -4914,8 +4938,8 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
-		if p.expected then
-			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
+		if p.tracking then
+			return BridgePluginRuntime.runEdit(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
 		local moved = if Config.startedInPlayMode then nil
 			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))

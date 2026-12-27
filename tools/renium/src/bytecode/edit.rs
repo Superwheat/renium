@@ -727,7 +727,9 @@ impl EditPush {
         let mut args = stored_instances_push(file, Some(document), whole, self.edited);
         if !self.studio.is_empty() {
             let pushed = (!places).then_some(settings_file);
-            let mut applied = self.studio.apply_in_studio(pushed.as_slice())?;
+            let read_with = places.then(|| read_back_luau(paths, read));
+            let mut applied = (self.studio).apply_in_studio(pushed.as_slice(), read_with)?;
+            let read = (applied.as_object_mut()).and_then(|applied| applied.remove("readBack"));
             if let Some(taken) = applied["ok"].as_bool() {
                 crate::app::output::drop_empty(&mut applied, &["missing"]);
                 result["push"] = applied;
@@ -736,7 +738,7 @@ impl EditPush {
             }
             result["studioApplied"] = applied;
             if places && result["studioApplied"]["missing"] == json!([]) {
-                return Ok(read_back());
+                return Ok(read.or_else(read_back));
             }
             settles_changed_paths(&mut args, result);
         }
@@ -1066,6 +1068,8 @@ pub(crate) struct StudioChunk {
     pub(crate) code: String,
     pub(crate) given: Value,
     pub(crate) placed: Standing,
+    /// Luau whose result the answer has as `readBack`.
+    pub(crate) read_back: Option<String>,
 }
 
 impl StudioChunk {
@@ -1075,6 +1079,7 @@ impl StudioChunk {
             code: parameters["code"].as_str()?.to_owned(),
             given: parameters.get("given")?.clone(),
             placed: Standing::AsFound,
+            read_back: parameters["readBack"].as_str().map(str::to_owned),
         })
     }
 
@@ -1093,13 +1098,17 @@ impl StudioChunk {
                 format!("{{{}}}", ids.collect::<Vec<_>>().join(", "))
             }
         };
+        let read_back = (self.read_back.as_ref()).map(|code| {
+            format!("if type(answer) == 'table' and not (answer.lost or answer.refused) then local was, held = pcall(function() {code} end) answer.readBack = if was then held else nil end ")
+        });
         format!(
             "local ownEdit = ownEdit or {{ rename = function(inst, name) inst.Name = name end, move = function(inst, parent) inst.Parent = parent end, destroy = function(inst) inst:Destroy() end }} \
              local placed, made = {placed}, {{}} local function run(...) {} end \
              local answer = run(table.unpack(game:GetService('HttpService'):JSONDecode([=[{given}]=]))) \
              if ownEdit.jumped and type(answer) == 'table' then answer.jumped = ownEdit.jumped(made) end \
-             return answer",
-            self.code
+             {}return answer",
+            self.code,
+            read_back.unwrap_or_default()
         )
     }
 }
@@ -3202,6 +3211,7 @@ pub(crate) fn destroy_luau(
         code,
         given: json!([targets, moves.collect::<Vec<_>>()]),
         placed: Standing::AsFound,
+        read_back: None,
     }
 }
 
@@ -3264,7 +3274,7 @@ pub(crate) fn change_in_studio(
         crate::daemon::daemon_control_request(
             crate::automation::op::LUAU,
             project.as_deref(),
-            json!({ "code": chunk.code, "given": chunk.given, "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
+            json!({ "code": chunk.code, "given": chunk.given, "readBack": chunk.read_back, "edit": true, "changesPlace": true, "timeout": super::add_batch::LONGEST_PUSH_SECONDS, "sentEdit": edit, "bridgeWaitSeconds": 8.0, "bridgePorts": "8781,8782" }),
             false,
         )
         .map(|result| result["results"][0].clone()),
