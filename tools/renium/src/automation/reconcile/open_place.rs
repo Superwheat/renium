@@ -1212,40 +1212,42 @@ fn unless_saved(
         .then_some(assumed)
 }
 
-/// The instances that the `last` sync had in the stores of the project at
-/// `root` and that a pull took out of these.
-pub(crate) fn taken_out(
-    root: &Path,
+/// The stores that a pull changes in the `last` sync, as this had them. Their
+/// copies go once the pull is remembered.
+pub(crate) fn stores_before(
     last: &SyncedFiles,
     pulled: &crate::snapshot::export::PublishedProjectChanges,
-) -> Result<HashSet<String>> {
+) -> Vec<(PathBuf, FileBytes)> {
     let read = ScopeSet::new(&pulled.publish_paths);
-    let mut gone = HashSet::new();
-    for (path, digest) in &*last.hashes {
-        if is_store_path(path)
+    let changed = (last.hashes.iter()).filter(|(path, digest)| {
+        is_store_path(path)
             && read.contains(path)
-            && publish_digest(pulled.settled.get(path)) != Some(digest)
-            && let Some(was) = last.kept(path)
-            && let Some(now) = unless_gone(fs::read(root.join(path)))?
-        {
-            gone.extend(gone_between([was, now.into()])?);
-        }
-    }
-    Ok(gone)
+            && publish_digest(pulled.settled.get(*path)) != Some(digest)
+    });
+    changed
+        .filter_map(|(path, _)| Some((path.clone(), last.kept(path)?)))
+        .collect()
 }
 
 /// Takes what a pull changed in the last sync, which was `last`, for what the
-/// place file holds. What is `gone` with it may be in a service it did not read.
+/// place file holds. What Studio no longer had in the stores that were `before`
+/// may be in a service that the pull did not read.
 pub(crate) fn learn_pulled(
     context: &BoundContext,
     bridge: &BridgeServer,
     last: &SyncedFiles,
     pulled: &crate::snapshot::export::PublishedProjectChanges,
-    gone: HashSet<String>,
+    before: Vec<(PathBuf, FileBytes)>,
 ) -> Result<()> {
     let identity = PairIdentity::from_context(context, bridge)?;
     let now = saved_synced_files(Path::new(&context.root), &identity.pair_key())?;
-    let now = now.unwrap_or_default().hashes;
+    let now = now.unwrap_or_default();
+    let mut gone = HashSet::new();
+    for (path, was) in before {
+        if let Some(now) = now.kept(&path) {
+            gone.extend(gone_between([was, now])?);
+        }
+    }
     if !gone.is_empty()
         && let Some(state) = state_of(context, &identity)?
         && let Some(open) = &state.known
@@ -1259,7 +1261,7 @@ pub(crate) fn learn_pulled(
         true => pulled.publish_paths.clone(),
         false => Vec::new(),
     };
-    let changed = changed_digests(&last.hashes, &now);
+    let changed = changed_digests(&last.hashes, &now.hashes);
     let taken = (changed, compared, &pulled.conflicts[..]);
     learn_taken(context, bridge, &identity, taken)
 }

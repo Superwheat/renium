@@ -3792,6 +3792,23 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
         assert_eq!(files, BTreeSet::from(["ServerStorage/Box".into()]));
         assert_eq!(files, studio, "{command}");
     }
+    // What the files deleted was in Studio during the pull.
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &below)?;
+        day.save()?;
+        fs::remove_dir_all(day.root.join("src/ServerStorage/Box"))?;
+        (day.studio.borrow_mut().nodes.get_mut("box").unwrap()).name = "Crate".into();
+        day.run("pl ServerStorage")?;
+        day.reopen()?;
+        day.run(command)?;
+        let [files, studio] = day.stand()?;
+        assert!(
+            !files.iter().any(|path| path.contains("Tool")),
+            "{command}: {files:?}"
+        );
+        assert_eq!(files, studio, "{command}");
+    }
     Ok(())
 }
 
