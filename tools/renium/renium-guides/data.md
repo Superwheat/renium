@@ -95,6 +95,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 - `se` replaces, checks the syntax and pushes in one call. Each OLD must occur exactly once (`--all`: at least once); an empty NEW deletes it. Nothing is written unless every pair fits and every file parses. `--no-push` only writes the files.
 - FILE may be a folder or a pattern (`src/**/*Service.luau`). With `-E`, `$1` in NEW is the first group.
 - `not pushed: Live Sync delivers it` needs no push. `not pushed: the place is not open in Studio` means only the files changed.
+- Long edits, or several in one file, can stand below the command (`se FILE <<'EOF'`) as blocks: `<<<<<<< SEARCH`, OLD, `=======`, NEW, `>>>>>>> REPLACE`, each mark on a line of its own. In a terminal write `se FILE - <<'EOF'`.
 - `se --new` takes the source from a file or from below the command (`--new <<'EOF'`). The file name gives the class: `.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript. In Windows PowerShell name a file, because its pipe breaks letters outside ASCII.
 - `se --to` takes along what only that code uses, and FILE keeps aliases for what others still call.
 - `se --modernize src` replaces old Roblox names where the new one certainly does the same and lists the rest as `oldApi`: change those with `se` and run it again.

@@ -2940,10 +2940,11 @@ pub(super) struct BackInFiles {
 /// Puts back into the stores of `files` what those `of` the `last` sync had and
 /// none has now: nothing tells whether it was deleted or moved into one that
 /// is `lost`. The scripts of a lost one have their text back too, and are
-/// scripts again where another store has a folder in the place of one.
+/// scripts again where another store has a folder in the place of one. Not
+/// where nothing tells the text and `studio` has the script no more.
 pub(super) fn with_what_may_have_moved(
     files: &mut ProjectSnapshot,
-    last: &ProjectSnapshot,
+    [last, studio]: [&ProjectSnapshot; 2],
     lost: &[PathBuf],
     of: &dyn Fn(&PathBuf) -> bool,
 ) -> Result<BackInFiles> {
@@ -3002,6 +3003,22 @@ pub(super) fn with_what_may_have_moved(
             now.insert(path, store);
         }
     }
+    let mut texts = HashMap::new();
+    for store in lost {
+        texts.extend(script_paths_by_settings_id(&last.entries, store)?);
+    }
+    let unread = |path: &PathBuf| last.entries.get(path).is_some_and(is_lost_text);
+    let mut unread = (texts.iter().filter(|(_, path)| unread(path)))
+        .map(|(id, _)| id.clone())
+        .collect::<HashSet<_>>();
+    if !unread.is_empty() {
+        for path in studio.entries.keys().filter(|path| is_store_path(path)) {
+            for id in script_paths_by_settings_id(&studio.entries, path)?.keys() {
+                unread.remove(id);
+            }
+        }
+    }
+    texts.retain(|id, _| !unread.contains(id));
     for store in lost.iter().filter_map(|path| was.get(path)) {
         let mut folders = BTreeMap::<_, AHashSet<_>>::new();
         for script in &store.rows()?.document.instances {
@@ -3012,7 +3029,8 @@ pub(super) fn with_what_may_have_moved(
             let folder = now[path].rows()?.get(id);
             let had =
                 (was.get(path).map(|was| was.rows()).transpose()?).and_then(|was| was.get(id));
-            if folder.is_some_and(|folder| stands_for_script(folder, script))
+            if !unread.contains(id)
+                && folder.is_some_and(|folder| stands_for_script(folder, script))
                 && had.is_none_or(|had| is_lua_source_class(&had.class_name))
             {
                 (folders.entry(path.clone()).or_default()).insert(id.clone());
@@ -3080,10 +3098,6 @@ pub(super) fn with_what_may_have_moved(
         }
     }
     back.paths.extend(all.keys().cloned());
-    let mut texts = HashMap::new();
-    for store in lost.iter().filter(|_| !all.is_empty()) {
-        texts.extend(script_paths_by_settings_id(&last.entries, store)?);
-    }
     for (path, ids) in &all {
         for (id, script) in script_paths_by_settings_id(&files.entries, path)? {
             let forms = [Some(script.clone()), other_file_form(&script)];
@@ -3145,7 +3159,8 @@ pub(crate) fn pulled_edits(
     (baseline.entries).extend(went.iter().filter_map(|path| unknown.remove_entry(path)));
     let sides = [&mut project, &mut baseline];
     super::lost_stores::leave_what_a_push_moved(sides, studio, &stores, lost)?;
-    let put_back = with_what_may_have_moved(&mut project, &baseline, &stores, &|_| true)?;
+    let sides = [&baseline, studio];
+    let put_back = with_what_may_have_moved(&mut project, sides, &stores, &|_| true)?;
     differences.extend(put_back.paths);
     for [from, to] in scripts_in_other_form(&project, &stores, &[&baseline], false) {
         let text = project.entries.remove(&from);
