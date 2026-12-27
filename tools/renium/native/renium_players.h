@@ -79,11 +79,13 @@ static std::atomic<bool> answered = false, listens = false;
 // The file with the arguments of that player, a line each, and what it held.
 // They begin with the Studio they are from: its program, when that was written,
 // and what its Player Emulator was set to. An empty line stands before them
-// until a player started with them was handed over. If the first one cannot be,
-// only the Studio is left, and it starts none early any more.
+// until a player started with them was handed over, and they count as such
+// where it cannot be told what the Player Emulator is set to. If the first one
+// cannot be, only the Studio is left, and it starts none early any more.
 static std::filesystem::path file();
-// The place that Studio saves for the server of a test right before it.
-static std::filesystem::path place();
+// The folders where Studio saves the place for the server of a test right
+// before it, numbered where another test has it open.
+static std::vector<std::filesystem::path> places();
 static std::string program, studio;
 static Arguments last;
 static bool proven = false;
@@ -109,9 +111,23 @@ static std::string emulated()
     constexpr std::string_view service = "PlayerEmulatorService";
     constexpr uint32_t head = 32, longest = 4096, name = 8;
     std::error_code error;
-    if (std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(place(), error) > std::chrono::minutes(1) || error)
+    std::filesystem::path place;
+    auto newest = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(1);
+    for (const auto& folder : places())
+        for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+        {
+            const auto name = entry.path().filename().u8string();
+            if (!name.starts_with(u8"server") || !name.ends_with(u8".rbxl") || name.find_first_not_of(u8"0123456789", 6) != name.size() - 5)
+                continue;
+            if (const auto written = entry.last_write_time(error); !error && written > newest)
+            {
+                place = entry.path();
+                newest = written;
+            }
+        }
+    if (place.empty())
         return "";
-    std::ifstream file(place(), std::ios::binary);
+    std::ifstream file(place, std::ios::binary);
     struct
     {
         char kind[4];
@@ -167,8 +183,9 @@ static bool recall()
     proven = !last.empty() && !last[0].empty();
     if (!last.empty() && !proven)
         last.erase(last.begin());
-    if (last.empty() || last[0] != studio || studio.ends_with(' '))
+    if (last.empty() || last[0] != studio)
         last.clear();
+    proven = proven && !studio.ends_with(' ');
     return last.size() != 1;
 }
 
