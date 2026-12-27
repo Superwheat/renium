@@ -1,7 +1,8 @@
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
@@ -34,18 +35,29 @@ pub(crate) fn store_paths(src_root: &Path) -> Result<BTreeMap<String, PathBuf>> 
     stores.into_iter().map(keyed).collect()
 }
 
+/// Whether a reference to the place that an instance left is one to it: it does
+/// not have the id of another one of the `stores`, which can stand there now.
+pub(crate) fn is_to_moved(
+    stores: &BTreeMap<String, SettingsBytecode>,
+) -> impl Fn(&Map<String, Value>, &MovedReference) -> bool {
+    let ids = LazyCell::new(|| {
+        let rows = stores.values().flat_map(|store| &store.instances);
+        rows.map(|row| row.settings_id.as_str())
+            .collect::<AHashSet<_>>()
+    });
+    move |reference, moved| {
+        let id = reference.get("settingsId").and_then(Value::as_str);
+        id.is_none_or(|id| id == moved.settings_id || !ids.contains(id))
+    }
+}
+
 /// Has the references of `record` to a place that an instance left name where
-/// it `moved`, but for one by the id of another instance of the `stores`, which
-/// can stand there now.
+/// it `moved`.
 pub(crate) fn rewrite_moved_references(
     record: &mut Map<String, Value>,
     moved: &HashMap<String, MovedReference>,
-    stores: &BTreeMap<String, SettingsBytecode>,
+    is_it: impl Fn(&Map<String, Value>, &MovedReference) -> bool,
 ) -> bool {
-    let is_held = |id: &str| {
-        let mut rows = stores.values().flat_map(|store| &store.instances);
-        rows.any(|row| row.settings_id == id)
-    };
     let mut changed = false;
     visit_reference_objects_mut(record, |object| {
         let Some(path_segments) = object
@@ -60,14 +72,10 @@ pub(crate) fn rewrite_moved_references(
         else {
             return;
         };
-        let Some(target) = moved.get(&instance_path_parts_key(&path_segments, &path_ordinals))
-        else {
+        let target = moved.get(&instance_path_parts_key(&path_segments, &path_ordinals));
+        let Some(target) = target.filter(|target| is_it(object, target)) else {
             return;
         };
-        let id = object.get("settingsId").and_then(Value::as_str);
-        if id.is_some_and(|id| id != target.settings_id && is_held(id)) {
-            return;
-        }
         changed = true;
         for selector in SETTINGS_REFERENCE_SELECTOR_KEYS {
             object.remove(selector);

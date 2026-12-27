@@ -27,7 +27,8 @@ use crate::editor::types::{
 };
 use crate::project::storage;
 use crate::project::structural::{
-    MovedReference, NamedById, moved_references_between_documents, rewrite_moved_references,
+    MovedReference, NamedById, is_to_moved, moved_references_between_documents,
+    rewrite_moved_references,
 };
 use crate::project::version_control::rows_apart;
 use crate::rbx::encode::rbx_logical_property_name;
@@ -1202,10 +1203,15 @@ pub(super) fn refer_to_moved(
     Ok(())
 }
 
-/// The places, once Studio and the files took a merge, of the instances that
-/// one side moved, and of those of a lost store that Studio gives back.
+/// Stores as Studio has them and as the files do, which has instances of them
+/// elsewhere.
+pub(crate) type StoresApart = Vec<(PathBuf, [SettingsBytecode; 2])>;
+
+/// The places in the files of the instances that they have elsewhere than
+/// Studio, or once both took a merge, of those that one of them moved and of
+/// those of a lost store that Studio gives back.
 #[derive(Default)]
-pub(super) struct PlacesTaken {
+pub(crate) struct PlacesTaken {
     moved: HashMap<String, MovedReference>,
     services: HashSet<String>,
     taken: BTreeMap<String, SettingsBytecode>,
@@ -1304,44 +1310,75 @@ impl PlacesTaken {
         })
     }
 
+    pub(crate) fn between(apart: StoresApart) -> Result<Self> {
+        let Some((beside, _)) = apart.first() else {
+            return Ok(Self::default());
+        };
+        let placed = PlacedStores::beside(beside);
+        let mut services = HashSet::new();
+        let (mut studio, mut taken) = (BTreeMap::new(), BTreeMap::new());
+        for (file, [was, is]) in apart {
+            let key = storage::store_key(&file).context("A store has no service name")?;
+            services.extend(storage::store_service_name(&file));
+            studio.insert(key.clone(), was);
+            taken.insert(key, is);
+        }
+        let moved = moved_references_between_documents(&studio, &taken, &placed);
+        if moved.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            moved,
+            services,
+            taken,
+            placed,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.taken.is_empty()
+    }
+
     /// Has the stores of `project` name those instances so, and answers which
     /// that changes.
     pub(super) fn name_in(&self, project: &mut ProjectSnapshot) -> Result<HashSet<PathBuf>> {
         let mut named = HashSet::new();
-        if self.taken.is_empty() {
+        if self.is_empty() {
             return Ok(named);
         }
-        let any = self.services.iter().map(|service| vec![service.clone()]);
-        let any = any.collect::<Vec<_>>();
-        let mut referring = Vec::new();
-        for (path, entry) in &project.entries {
+        for (path, entry) in &mut project.entries {
             if let SnapshotEntry::File(store) = entry
                 && is_store_path(path)
-                && holds_any_string_set(store, &any)
+                && self.name_in_store(store)?
             {
-                let (mut document, mut stored) = decode_for_property_edit(store)?;
-                materialize_referrers(&mut document, &mut stored, &self.services)?;
-                referring.push((path.clone(), document, stored));
-            }
-        }
-        // The files can name one where they moved it after the last sync.
-        let holders = referring.iter().map(|(_, document, _)| document);
-        let by_id = NamedById::of(holders, &self.taken, &self.placed);
-        for (path, mut document, stored) in referring {
-            let mut renamed = false;
-            for instance in &mut document.instances {
-                for values in [&mut instance.properties, &mut instance.attributes] {
-                    renamed |= by_id.refer(values);
-                    renamed |= rewrite_moved_references(values, &self.moved, &self.taken);
-                }
-            }
-            if renamed {
-                let store = SnapshotEntry::File(stored.encode(&document)?);
-                project.entries.insert(path.clone(), store);
-                named.insert(path);
+                named.insert(path.clone());
             }
         }
         Ok(named)
+    }
+
+    /// Has `store` name those instances so, and answers whether it did not.
+    pub(crate) fn name_in_store(&self, store: &mut Vec<u8>) -> Result<bool> {
+        let any = self.services.iter().map(|service| vec![service.clone()]);
+        if !holds_any_string_set(store, &any.collect::<Vec<_>>()) {
+            return Ok(false);
+        }
+        let (mut document, mut stored) = decode_for_property_edit(store)?;
+        materialize_referrers(&mut document, &mut stored, &self.services)?;
+        // The files can name one where they moved it after the last sync.
+        let by_id = NamedById::of([&document], &self.taken, &self.placed);
+        let is_it = is_to_moved(&self.taken);
+        let mut renamed = false;
+        for row in &mut document.instances {
+            for values in [&mut row.properties, &mut row.attributes] {
+                renamed |= by_id.refer(values);
+                renamed |= rewrite_moved_references(values, &self.moved, &is_it);
+            }
+        }
+        if renamed {
+            *store = stored.encode(&document)?;
+        }
+        Ok(renamed)
     }
 }
 
