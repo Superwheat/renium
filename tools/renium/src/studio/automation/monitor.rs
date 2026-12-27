@@ -2,10 +2,13 @@ mod repeat;
 
 use super::*;
 use crate::studio::native::serializer::with_texture_memory;
+use crate::system::LockRecover;
 use anyhow::ensure;
 use clap::Args;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use crate::studio::{fps, headless};
 
@@ -111,7 +114,14 @@ struct Parameters {
     /// Whether `start` only times scripts and makes no recording.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     scripts_only: bool,
+    /// The process that stops the recording itself. Once it has ended, the next
+    /// recording takes the place of this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_by: Option<u32>,
 }
+
+/// Which process stops the recording of a runtime.
+static STOPPED_BY: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 
 /// How long the plugin records when `start` names no `--seconds`.
 const DEFAULT_SECONDS: f64 = 10.0;
@@ -266,6 +276,7 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         server: args.server,
         target: heap.then(|| if args.server { "server" } else { "client" }.to_string()),
         output_path: out.clone().filter(|_| measured.is_none()),
+        stopped_by: measured.map(|_| std::process::id()),
         ..Default::default()
     };
     parameters.validate()?;
@@ -316,6 +327,7 @@ pub(super) fn record_join(bridge: &BridgeConnectionArgs) -> Result<()> {
         action: "start".into(),
         seconds: Some(120.0),
         draw: Some(false),
+        stopped_by: Some(std::process::id()),
         ..Default::default()
     };
     ask(bridge, &parameters).map(|_| ())
@@ -500,6 +512,7 @@ fn scene(args: &MonitorArgs, top: usize) -> Result<Value> {
             player: args.player.clone(),
             output_path,
             draw: Some(true),
+            stopped_by: Some(std::process::id()),
             ..Default::default()
         };
         ask(&args.bridge, &parameters)
@@ -544,6 +557,7 @@ pub(crate) fn result(
     // Save in the local daemon, so large captures never enter the bounded CLI
     // response line. A host path is not part of the Studio request.
     let output_path = parameters.output_path.take();
+    let stopped_by = parameters.stopped_by.take();
     let target = if parameters.player.is_some() {
         BridgeTarget::Client
     } else if parameters.server {
@@ -569,6 +583,13 @@ pub(crate) fn result(
                 .runtime_id
         }
     };
+    let starts = parameters.action == "start";
+    let left = STOPPED_BY.lock_recover().get(&runtime_id).copied();
+    if starts && left.is_some_and(|pid| !crate::daemon::is_process_alive(pid)) {
+        let stop =
+            json!({"action": "stop", "player": parameters.player, "server": parameters.server});
+        let _ = result(&stop, bridge, wait_seconds, edit_runtime);
+    }
     // Studio tells the memory of textures at the next frame of the window, and
     // that of Edit draws none until the Play in it ends.
     let never_drawn = target == BridgeTarget::Server
@@ -651,8 +672,12 @@ pub(crate) fn result(
     };
     if parameters.action == "stop" {
         fps::put_back(&recording);
+        STOPPED_BY.lock_recover().remove(&runtime_id);
     }
     let mut result = result?;
+    if let Some(pid) = stopped_by.filter(|_| starts) {
+        STOPPED_BY.lock_recover().insert(runtime_id.clone(), pid);
+    }
     match parameters.action.as_str() {
         "start" => {
             let seconds = parameters.seconds.unwrap_or(DEFAULT_SECONDS);

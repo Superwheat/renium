@@ -3483,12 +3483,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_matches_fresh_import_bytes_and_paths() -> Result<()> {
-        let parent = crate::tests::support::source_dir().join("target/projection-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "projection-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
+        let root = crate::tests::support::temp_dir("projection");
         let source = root.join("src");
         let mut instances = vec![SnapshotInstance {
             name: "ReplicatedStorage".into(),
@@ -3581,12 +3576,7 @@ mod projection_tests {
 
     #[test]
     fn import_keeps_existing_script_files_and_forms() -> Result<()> {
-        let parent = crate::tests::support::source_dir().join("target/projection-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "layout-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
+        let root = crate::tests::support::temp_dir("layout");
         let source = root.join("src");
         let service_dir = source.join("ReplicatedStorage");
         let (promise, init) = write_packages_layout(&service_dir)?;
@@ -3605,12 +3595,7 @@ mod projection_tests {
 
     #[test]
     fn memory_projection_follows_the_layout_of_another_root() -> Result<()> {
-        let parent = crate::tests::support::source_dir().join("target/projection-tests");
-        fs::create_dir_all(&parent)?;
-        let root = crate::system::files::create_unique_directory(&parent, "layout-memory-")?;
-        let _cleanup = OnDrop::new(|| {
-            let _ = fs::remove_dir_all(&root);
-        });
+        let root = crate::tests::support::temp_dir("layout-memory");
         let project_source = root.join("project").join("src");
         write_packages_layout(&project_source.join("ReplicatedStorage"))?;
         let stage_source = root.join("stage").join("src");
