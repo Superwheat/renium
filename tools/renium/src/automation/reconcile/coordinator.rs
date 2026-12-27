@@ -2356,7 +2356,8 @@ impl Coordinator {
             left = baseline.replace_pushed(root, key, &scopes, &current)?;
         }
         if is_push && let Some(baseline) = record.baseline.as_mut() {
-            // A push of named files can have sent all that changed.
+            // A push of named files can have sent all that changed. Live Sync
+            // sends what is back since, also as it was.
             left.extend(baseline.catch_up(root, key, super::merge::is_source_path)?);
         }
         // The advanced paths now agree on both sides, so their recorded

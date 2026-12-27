@@ -255,7 +255,7 @@ impl StoredSnapshot {
 
     /// Takes what a command brought to both sides `within` the project since
     /// Live Sync did: where the last sync has a record of its own, that is the
-    /// newer one. Gives which of those files hold something else now.
+    /// newer one. Gives those files.
     pub(super) fn catch_up(
         &mut self,
         root: &Path,
@@ -278,7 +278,8 @@ impl StoredSnapshot {
         since.sort();
         since.dedup();
         let current = super::capture_snapshot(root, &since)?;
-        self.replace_pushed(root, key, &since, &current)
+        self.replace_pushed(root, key, &since, &current)?;
+        Ok(since)
     }
 
     /// `replace_scopes` after a push, whose record says what Studio has of the
