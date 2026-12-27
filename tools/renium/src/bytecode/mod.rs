@@ -4432,21 +4432,26 @@ impl StorePropertyEdit<'_> {
                 .context("The edited store left the reference update")?;
             rayon::spawn(move || drop((documents, stores)));
         }
-        if self.store_edited || followed {
+        let (document, stored) = (&self.document, &self.stored);
+        let encode = || {
             let _span = crate::app::profile::span("edited store encode");
-            let document = &self.document;
-            let encoded = match self.by_instances {
-                true => self.stored.encode_restructured(document)?,
-                false => self.stored.encode(document)?,
-            };
+            match self.by_instances {
+                true => stored.encode_restructured(document),
+                false => stored.encode(document),
+            }
+        };
+        let changed = (self.before.as_ref()).map(|(before, _)| {
+            add_batch::ChangedStore::alone(self.settings_file, before, document)
+        });
+        let prepare = || {
+            let _span = crate::app::profile::span("studio prep");
+            add_batch::StudioPrep::between(changed.as_slice())
+        };
+        let is_edited = self.store_edited || followed;
+        let (encoded, mut studio) = rayon::join(|| is_edited.then(encode).transpose(), prepare);
+        if let Some(encoded) = encoded? {
             writes.insert(self.settings_file.to_path_buf(), encoded);
         }
-        let preparing = crate::app::profile::span("studio prep");
-        let changed = self.before.as_ref().map(|(before, _)| {
-            add_batch::ChangedStore::alone(self.settings_file, before, &self.document)
-        });
-        let mut studio = add_batch::StudioPrep::between(changed.as_slice());
-        drop(preparing);
         let folders = FolderSpellings::respell(&writes, &removals, &[]);
         let changed_paths = folders.changed_paths(&writes, &removals);
         studio.write_files(&folders, writes, &removals)?;
@@ -5435,12 +5440,16 @@ impl SourcePathsBefore {
         folder: &Path,
         paths: &[Option<PathBuf>],
     ) -> Result<Self> {
-        let [was, now] = [before, after].map(|store| described::Named::new(store, folder));
-        let mut described = described::DescribedMoves::default();
-        described.between(&was, &now, &HashSet::new())?;
+        let describe = || {
+            let [was, now] = [before, after].map(|store| described::Named::new(store, folder));
+            let mut described = described::DescribedMoves::default();
+            described.between(&was, &now, &HashSet::new())?;
+            anyhow::Ok(described)
+        };
+        let (described, captured) = rayon::join(describe, || Self::capture(before, paths));
         Ok(Self {
-            described,
-            ..Self::capture(before, paths)
+            described: described?,
+            ..captured
         })
     }
 

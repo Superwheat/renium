@@ -37,6 +37,13 @@ impl ProjectSnapshot {
             };
         }
     }
+
+    pub(super) fn without(mut self, paths: &[PathBuf]) -> Self {
+        for path in paths {
+            self.entries.remove(path);
+        }
+        self
+    }
 }
 
 /// Paths inside any of a set of scopes, each scope as its names with an end

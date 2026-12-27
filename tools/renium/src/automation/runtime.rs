@@ -2684,8 +2684,9 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    let mut leased = match edit {
-        Some(_) => {
+    let mut leased = match &edit {
+        Some(edit) => {
+            edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
             let args = automation_push_args(context, &json!({}), false)?;
             reconcile::LeasedBaseline::take(context, bridge, &args)?
         }
@@ -2794,6 +2795,7 @@ fn push_operation(
     let root = Path::new(&context.root);
     let mut by_id = None;
     if let Some(edit) = &args.sent_edit {
+        edit.read_ahead(root, synced_files(context, bridge)?);
         by_id = edit.moved_from_elsewhere(root, &synced_files(context, bridge)?)?;
     }
     let is_by_id = by_id.is_some();

@@ -304,26 +304,29 @@ pub(crate) fn follow_before_pull(
     synced: &SyncedFiles,
 ) -> Result<(Vec<Followed>, bool)> {
     let folders = (Path::new(&context.root), Path::new(&context.source));
-    follow_all_moves(folders, synced, Some(bridge), Reach::Moves)
+    follow_all_moves(folders, synced, Some(bridge), Reach::Moves, &mut Vec::new())
 }
 
 /// `follow_moved_files` before the files are compared with Studio as a whole.
 /// The stores gain an instance for each script file another tool added too and
 /// lose that of each it removed, or have a folder in its place where it holds
 /// instances, so all go along with what either side did to the folders above.
+/// Answers which files of the last sync were gone, from the project's root.
 pub(crate) fn place_script_files(
     context: &BoundContext,
     bridge: &BridgeServer,
     synced: &SyncedFiles,
     replaces: bool,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let folders = (Path::new(&context.root), Path::new(&context.source));
     let reach = if replaces {
         Reach::Replacing
     } else {
         Reach::Whole
     };
-    follow_moves(folders, synced, Some(bridge), reach).map(drop)
+    let mut gone = Vec::new();
+    follow_all_moves(folders, synced, Some(bridge), reach, &mut gone)?;
+    Ok(gone)
 }
 
 /// `follow_moved_files` before a command edits a store, `settings_file` or
@@ -431,7 +434,7 @@ fn follow_moves(
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
 ) -> Result<Vec<Followed>> {
-    follow_all_moves(folders, synced, bridge, reach).map(|(followed, _)| followed)
+    follow_all_moves(folders, synced, bridge, reach, &mut Vec::new()).map(|(followed, _)| followed)
 }
 
 fn follow_all_moves(
@@ -439,17 +442,25 @@ fn follow_all_moves(
     synced: &SyncedFiles,
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
+    gone: &mut Vec<PathBuf>,
 ) -> Result<(Vec<Followed>, bool)> {
-    let mut followed = Vec::new();
+    let (mut followed, mut back) = (Vec::new(), Vec::new());
     let mut looks = 0;
     loop {
         looks += 1;
-        match follow_as_found(folders, synced, bridge, reach, &mut followed) {
+        match follow_as_found(folders, synced, bridge, reach, (&mut followed, gone)) {
             Err(error) if looks < 20 && error.is::<FileIsBack>() => list_again(),
             Err(error) => return Err(error),
             Ok(apart) => {
-                let apart = apart || !followed.is_empty();
-                return Ok((followed, apart));
+                // One that is there again is back, or another script took its name.
+                let there = gone.extract_if(.., |path| folders.0.join(path).exists());
+                let there = there.collect::<Vec<_>>();
+                if there.is_empty() || there == back || looks == 20 {
+                    let apart = apart || !followed.is_empty();
+                    return Ok((followed, apart));
+                }
+                back = there;
+                list_again();
             }
         }
     }
@@ -460,8 +471,9 @@ fn follow_as_found(
     synced: &SyncedFiles,
     bridge: Option<&BridgeServer>,
     reach: Reach<'_>,
-    followed: &mut Vec<Followed>,
+    (followed, went): (&mut Vec<Followed>, &mut Vec<PathBuf>),
 ) -> Result<bool> {
+    went.clear();
     let new = |path: &PathBuf| {
         (path.strip_prefix(root)).is_ok_and(|path| !synced.hashes.contains_key(path))
     };
@@ -550,6 +562,9 @@ fn follow_as_found(
         files = by_name;
     } else {
         links = packed_link_enforcement(source)?;
+    }
+    if whole {
+        went.extend(gone.iter().map(|(path, _)| (*path).clone()));
     }
     let mut stores = Stores {
         root,
@@ -736,7 +751,8 @@ pub(crate) fn follow_before_push(
     };
     let chosen = crate::editor::sync::expand_editor_changed_paths(args)?;
     if chosen.is_empty() {
-        return place_script_files(context, bridge, &synced, args.replace_studio);
+        args.gone = place_script_files(context, bridge, &synced, args.replace_studio)?;
+        return Ok(());
     }
     let unknown = |path: &&PathBuf| {
         let path = absolutize_under(root, path);
@@ -758,12 +774,23 @@ pub(crate) fn follow_before_push(
         false => return Ok(()),
     };
     let folders = (root, Path::new(&context.source));
-    let followed = follow_moves(folders, &synced, Some(bridge), reach)?;
+    let gone = &mut args.gone;
+    let (followed, _) = follow_all_moves(folders, &synced, Some(bridge), reach, gone)?;
+    let left_by = (followed.iter().filter(|script| script.from != script.to))
+        .map(|script| place_key(&script.from))
+        .collect::<HashSet<_>>();
     let too = with_moved(context, &synced, followed, &some)?;
+    let (back, left) = (too.iter())
+        .filter(|path| script_place(root, path).is_some_and(|at| left_by.contains(&place_key(&at))))
+        .filter_map(|path| path.strip_prefix(root).ok())
+        .filter(|path| synced.hashes.contains_key(*path))
+        .map(Path::to_path_buf)
+        .partition::<Vec<_>, _>(|path| root.join(path).exists());
     // A file that came back meanwhile is a new script's, which has no instance.
-    if too.iter().any(|path| is_source_path(path) && !moved(path)) {
-        follow_moves(folders, &synced, Some(bridge), reach)?;
+    if !back.is_empty() {
+        follow_all_moves(folders, &synced, Some(bridge), reach, gone)?;
     }
+    gone.extend(left);
     args.only_named |= !sends_store && !too.is_empty();
     args.changed_paths.extend(too);
     Ok(())

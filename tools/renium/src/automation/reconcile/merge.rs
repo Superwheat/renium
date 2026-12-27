@@ -619,12 +619,12 @@ pub(super) fn paths_as_held(
 /// their paths are read from, where it is a store in blocks.
 pub(super) fn scripts_document(entry: Option<&SnapshotEntry>) -> Result<SettingsBytecode> {
     use crate::settings::bytecode::blocks::{
-        BlockStore, decode_rows_with_structure, is_block_store,
+        BlockStore, decode_rows_with_structure, reads_in_blocks,
     };
     let Some(SnapshotEntry::File(bytes)) = entry else {
         return settings_document(entry);
     };
-    if !is_block_store(bytes) {
+    if !reads_in_blocks(bytes) {
         return settings_document(entry);
     }
     let structure = BlockStore::open(bytes.as_slice())?.held_structure()?;
@@ -665,10 +665,10 @@ pub(crate) fn hold_same_scripts(left: &[u8], right: &[u8]) -> bool {
 /// structure, read in place: no instance is built where it does not hold
 /// the class's name.
 pub(crate) fn holds_package_link(entry: Option<&SnapshotEntry>) -> Result<bool> {
-    use crate::settings::bytecode::blocks::{BlockStore, is_block_store};
+    use crate::settings::bytecode::blocks::{BlockStore, reads_in_blocks};
     const CLASS: &str = "PackageLink";
     let document = match entry {
-        Some(SnapshotEntry::File(bytes)) if is_block_store(bytes) => {
+        Some(SnapshotEntry::File(bytes)) if reads_in_blocks(bytes) => {
             let store = BlockStore::open(bytes.as_slice())?;
             if !store.structure_holds(CLASS)? {
                 return Ok(false);

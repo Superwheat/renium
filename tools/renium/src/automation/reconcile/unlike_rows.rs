@@ -8,7 +8,7 @@ use crate::project::version_control::{
 };
 use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
 use crate::settings::bytecode::blocks::{
-    BlockStore, EditedStore, decode_rows_with_structure, instance_count, is_block_store,
+    BlockStore, EditedStore, decode_rows_with_structure, instance_count, reads_in_blocks,
     rows_referring, same_structure_frame,
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
@@ -73,7 +73,7 @@ pub(super) fn unlike_rows(
     let mut studio_told = in_place(studio) || pair_off(base, studio);
     if ![base, files, studio]
         .iter()
-        .all(|bytes| is_block_store(bytes))
+        .all(|bytes| reads_in_blocks(bytes))
         || !files_in_place && reuses_an_id(base, files)?
     {
         return Ok(None);
@@ -721,7 +721,7 @@ pub(super) fn with_the_files_ids(
         else {
             return None;
         };
-        if held == files || !is_block_store(held) || !is_block_store(files) {
+        if held == files || !reads_in_blocks(held) || !reads_in_blocks(files) {
             return None;
         }
         let (store, theirs) = (
@@ -760,7 +760,7 @@ pub(crate) fn instances_at(
     instances: &[SettingsBytecodeInstance],
     rows: &[usize],
 ) -> Result<Vec<SettingsBytecodeInstance>> {
-    if is_block_store(store) {
+    if reads_in_blocks(store) {
         return decode_rows_with_structure(store, instances, rows);
     }
     let document = decode_settings_bytecode(store)?;
@@ -785,7 +785,7 @@ pub(super) fn instances_apart(
         parents.collect::<Vec<_>>()
     };
     if let (Some(SnapshotEntry::File(files)), SnapshotEntry::File(other)) = (files, other)
-        && [files, other].iter().all(|store| is_block_store(store))
+        && [files, other].iter().all(|store| reads_in_blocks(store))
         && let Some([of_files, of_other]) = rows_apart(files, other)?
     {
         let read = |store, (structure, rows): (Arc<SettingsBytecode>, Vec<usize>)| {
@@ -817,7 +817,7 @@ pub(super) fn rows_changed(
 /// `store` with what `synced` holds of each instance that both have, or `None`
 /// where that is what it holds.
 pub(super) fn with_values_of(synced: &[u8], store: &[u8]) -> Result<Option<Vec<u8>>> {
-    if synced == store || ![synced, store].iter().all(|store| is_block_store(store)) {
+    if synced == store || ![synced, store].iter().all(|store| reads_in_blocks(store)) {
         return Ok(None);
     }
     if same_structure_frame(synced, store) {
@@ -877,7 +877,7 @@ pub(super) fn store_changed(
     rows: &[usize],
     change: impl FnOnce(&mut SettingsBytecode) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    if !is_block_store(store) {
+    if !reads_in_blocks(store) {
         let mut document = decode_settings_bytecode(store)?;
         change(&mut document)?;
         return encode_settings_bytecode(&document);

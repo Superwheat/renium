@@ -2222,6 +2222,18 @@ fn day_of<'a>(fixture: &'a Fixture, below: &[(&str, &str, &str, &str)]) -> Resul
 }
 
 impl Day<'_> {
+    /// Has the stores be as Renium wrote them before it cut them in blocks,
+    /// which a project keeps until something in them changes.
+    fn write_older_stores(&self) -> Result<()> {
+        let stores = self.scopes.values().map(|[store, _]| self.root.join(store));
+        for path in stores.filter(|path| path.is_file()) {
+            let document = decode_settings_bytecode(&fs::read(&path)?)?;
+            let older = crate::settings::bytecode::encode_settings_bytecode_v11(&document)?;
+            fs::write(&path, older)?;
+        }
+        Ok(())
+    }
+
     fn pull(&self, services: &[&str]) -> Result<String> {
         self.arm();
         let (answer, _) = crate::automation::runtime::pull_into_files(
@@ -2548,6 +2560,57 @@ fn a_pull_names_what_the_files_moved_by_its_place_there() -> Result<()> {
 }
 
 #[test]
+fn stores_of_an_older_renium_go_through_every_command() -> Result<()> {
+    let known = ["pl", "ps", "lon"].map(|command| (command, true));
+    for (command, known) in known.into_iter().chain([("pl", false), ("ps", false)]) {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("rest", "Rest", "Folder", "root2"),
+            ],
+        )?;
+        day.write_older_stores()?;
+        match known {
+            true => _ = day.pull(&[])?,
+            false => fs::remove_dir_all(day.root.join(".renium"))?,
+        }
+        let mut added = day.studio.borrow().nodes["rest"].clone();
+        added.name = "Added".into();
+        (day.studio.borrow_mut().nodes).insert("added".into(), added);
+        day.run(command)
+            .with_context(|| format!("{command}, known {known}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn what_studio_deletes_from_a_store_that_a_pull_wrote_again_stays_deleted() -> Result<()> {
+    for command in ["lon", "ps"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("tool", "Tool", "ModuleScript", "root"),
+                ("holder", "Holder", "ObjectValue", "root2"),
+                ("rest", "Rest", "Folder", "root2"),
+            ],
+        )?;
+        let tool = day.root.join("src/ReplicatedStorage/Tool.luau");
+        fs::rename(&tool, tool.with_file_name("Moved.luau"))?;
+        fs::remove_file(day.root.join(&day.scopes["ServerStorage"][0]))?;
+        let named = Some("tool".to_string());
+        (day.studio.borrow_mut().nodes.get_mut("holder").unwrap()).value = named;
+        day.run("pl")?;
+        day.studio.borrow_mut().nodes.remove("rest");
+        let answer = day.run(command)?;
+        assert!(!day.studio.borrow().nodes.contains_key("rest"), "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_below_it()
 -> Result<()> {
     for edit in ["", "return 'edited'\n"] {
@@ -2589,6 +2652,35 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
 }
 
 #[test]
+fn a_pull_brings_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("rest", "Rest", "Folder", "root"),
+            ("tool", "Tool", "ModuleScript", "rest"),
+        ],
+    )?;
+    let [store, folder] = &day.scopes["ReplicatedStorage"];
+    let below = day.root.join(folder).join("Rest");
+    fs::remove_file(day.root.join(store))?;
+    fs::remove_dir_all(&below)?;
+    fs::write(below.with_extension("luau"), "return 1\n")?;
+    day.run("ps")?;
+    let edited = Some("return 2\n".to_string());
+    day.studio
+        .borrow_mut()
+        .nodes
+        .get_mut("rest")
+        .unwrap()
+        .source = edited;
+    let answer = day.run("pl")?;
+    let text = fs::read_to_string(below.join("init.luau"))?;
+    assert_eq!(text, "return 2\n", "{answer}");
+    Ok(())
+}
+
+#[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -2624,8 +2716,9 @@ fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<
     Ok(())
 }
 
-/// A day whose first pull finds Studio as it saved its place, or `ahead` of it.
-fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
+/// A day whose first pull finds Studio as it saved its place, or `ahead` of
+/// it, and whose stores are at times those of an `older` Renium.
+fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Result<()> {
     let fixture = day_fixture()?;
     let mut day = Day::begin(&fixture, seed)?;
     for _ in 0..if ahead { 6 } else { 0 } {
@@ -2643,6 +2736,10 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
     (day.saved_own).retain(|mark| !day.synced.contains(mark) && !edited(mark));
     for (id, node) in &day.studio.borrow().nodes {
         log.push(format!("{id}: {node:?}"));
+    }
+    if older {
+        day.write_older_stores()?;
+        day.pull(&[])?;
     }
     for _ in 0..STEPS {
         for _ in 0..day.rng.below(3) {
@@ -2684,13 +2781,13 @@ fn run_day(seed: u64, ahead: bool, log: &mut Vec<String>) -> Result<()> {
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 29] = [
+    const FAILED: [u64; 30] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
-        1001000539, 1002000305, 1002000701, 1003002896,
+        1001000539, 1002000305, 1002000701, 1003002896, 1006005260,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
-        run_day(seed, false, log).map_err(|error| format!("{error:#}"))
+        run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))
     });
     let counts = WITHOUT_A_CAPTURE.each_ref();
     let counts = counts.map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
@@ -2706,8 +2803,15 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489,
+            1003002802, 1006000935, 1006003489, 1006005375,
         ],
-        |seed, log| run_day(seed, true, log).map_err(|error| format!("{error:#}")),
+        |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
+}
+
+#[test]
+fn seeded_days_with_stores_of_an_older_renium_lose_nothing_without_a_word() {
+    run_seeds_and(6, &[], |seed, log| {
+        run_day(seed, [false, true], log).map_err(|error| format!("{error:#}"))
+    });
 }

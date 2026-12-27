@@ -2212,7 +2212,7 @@ fn referenced_settings_ids_outside_files(
         }
         let bytes =
             fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-        if crate::settings::bytecode::blocks::is_block_store(&bytes) {
+        if crate::settings::bytecode::blocks::reads_in_blocks(&bytes) {
             let (_, refs) = crate::settings::bytecode::blocks::external_reference_targets(
                 &bytes,
                 excluded_service,
