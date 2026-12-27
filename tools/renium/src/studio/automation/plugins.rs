@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -366,14 +367,16 @@ impl Shown {
 /// Where the buttons of the plugins are.
 enum Host {
     Window(u32, String),
-    Engine(Session),
+    /// And whether a plugin asked for a file that nobody had given: without a
+    /// window it hears so at once.
+    Engine(Session, AtomicBool),
 }
 
 impl Host {
     fn of(bridge: &BridgeServer, target: BridgeTarget, player: Option<&str>) -> Result<Self> {
         let pid = bridge.studio_pid_for_selector(target, player)?;
         Ok(match headless::of(pid) {
-            Some(session) => Self::Engine(session),
+            Some(session) => Self::Engine(session, AtomicBool::new(false)),
             None => Self::Window(pid, serializer::target_name(pid, "")?),
         })
     }
@@ -382,16 +385,29 @@ impl Host {
     fn window(&self, request: &str) -> Result<String> {
         match self {
             Self::Window(pid, title) => serializer::studio_plugins(*pid, title, request),
-            Self::Engine(_) => Ok(String::new()),
+            Self::Engine(..) => Ok(String::new()),
         }
+    }
+
+    /// Has the engine do this request.
+    fn engine(&self, method: &str, parameters: Value) -> Result<Value> {
+        let Self::Engine(session, in_vain) = self else {
+            return Ok(Value::Null);
+        };
+        let answer = session.plugins(method, parameters)?;
+        let mut said = answer["output"].as_array().into_iter().flatten();
+        if said.any(|line| {
+            (line["text"].as_str()).is_some_and(|text| text.contains("asked for a file"))
+        }) {
+            in_vain.store(true, Ordering::Relaxed);
+        }
+        Ok(answer)
     }
 
     fn shown(&self) -> Result<Shown> {
         let shown: Shown = match self {
             Self::Window(..) => serde_json::from_str(&self.window("list")?)?,
-            Self::Engine(session) => {
-                serde_json::from_value(session.plugins("plugins", json!({}))?)?
-            }
+            Self::Engine(..) => serde_json::from_value(self.engine("plugins", json!({}))?)?,
         };
         Ok(shown.made_plain())
     }
@@ -412,13 +428,13 @@ impl Host {
     /// Does `act` and gives `files` to the file dialog that comes of it. In a
     /// window it is Qt's own dialog, which takes them from here.
     fn with_files<T>(&self, files: &[String], act: impl FnOnce() -> Result<T>) -> Result<T> {
-        if let Self::Engine(session) = self {
+        if matches!(self, Self::Engine(..)) {
             if files.is_empty() {
                 return act();
             }
-            session.plugins("run", json!({ "code": "return", "files": files }))?;
+            self.engine("run", json!({ "code": "return", "files": files }))?;
             let done = act();
-            session.plugins("run", json!({ "code": "return" }))?;
+            self.engine("run", json!({ "code": "return" }))?;
             return done;
         }
         self.window("files\nown")?;
@@ -655,9 +671,13 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
         (Some(name), _) => name,
         (None, true) => return Ok(listing(&before, problem, asked.all)),
         (None, false) => {
+            ensure!(
+                matches!(host, Host::Window(..)),
+                "Nothing asks for a file. Name the button that does: `rbx sp BUTTON --file PATH`"
+            );
             host.with_files(&files, || Ok(()))?;
-            let done = json!({ "ok": true, "gave": files });
-            return told_after(&side, &before, &side.settled(&host)?, done);
+            let done = json!({ "ok": true, "gave": asked.files });
+            return told_after(&side, &host, (&before, &side.settled(&host)?), done);
         }
     };
     if asked.actions.is_empty() {
@@ -692,7 +712,7 @@ pub(crate) fn plugins_result(parameters: &Value, bridge: &BridgeServer) -> Resul
     } else {
         side.settled(&host)?
     };
-    told_after(&side, &before, &after, done)
+    told_after(&side, &host, (&before, &after), done)
 }
 
 fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]) -> Result<Value> {
@@ -702,16 +722,17 @@ fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]
         item.named()
     );
     let after = match host {
-        Host::Engine(session) => {
+        Host::Engine(..) if item.id == CANCEL => {
+            let on = side.player.map_or("edit", |_| "client");
+            host.engine("input", json!({ "events": [], "on": on }))?;
+            side.settled(host)?
+        }
+        Host::Engine(..) => {
             let mut press = json!({ "id": item.id });
             if !files.is_empty() {
                 press["files"] = json!(files);
             }
-            if item.id == CANCEL {
-                session.plugins("input", json!({ "events": [] }))?;
-            } else {
-                session.plugins("press", press)?;
-            }
+            host.engine("press", press)?;
             side.settled(host)?
         }
         Host::Window(..) => {
@@ -727,7 +748,7 @@ fn press(side: &Side, host: &Host, before: &State, item: &Item, files: &[String]
         }
     };
     let done = json!({ "ok": true, "pressed": item.named() });
-    told_after(side, before, &after, done)
+    told_after(side, host, (before, &after), done)
 }
 
 fn ensure_known(state: &State, problem: Option<anyhow::Error>, name: &str) -> Result<()> {
@@ -759,7 +780,12 @@ fn ensure_known(state: &State, problem: Option<anyhow::Error>, name: &str) -> Re
 
 /// `done` with what came of it: what the panels show now, the menu and question,
 /// and the buttons that look different.
-fn told_after(side: &Side, before: &State, after: &State, mut done: Value) -> Result<Value> {
+fn told_after(
+    side: &Side,
+    host: &Host,
+    (before, after): (&State, &State),
+    mut done: Value,
+) -> Result<Value> {
     let (mut others, mut opened) = (Vec::new(), Vec::new());
     for panel in after.panels.iter().filter(|panel| panel.open) {
         let Some(was) = before.open(&panel.name) else {
@@ -798,7 +824,9 @@ fn told_after(side: &Side, before: &State, after: &State, mut done: Value) -> Re
     }
     add_open(&mut done, is);
     let told = ["others", "opened", "nowClosed", "now", "menu", "question"];
-    if !done["pressed"].is_null() && told.iter().all(|key| done[*key].is_null()) {
+    if matches!(host, Host::Engine(_, in_vain) if in_vain.load(Ordering::Relaxed)) {
+        done["note"] = json!("It asked for a file and got none: do it again with --file PATH");
+    } else if !done["pressed"].is_null() && told.iter().all(|key| done[*key].is_null()) {
         done["note"] = json!("It changed no panel, button, menu or question");
     }
     Ok(done)

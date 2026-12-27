@@ -21,6 +21,7 @@ local STUDIOS_OWN = {
 }
 local APPEAR_SECONDS = 5
 local HEAR_SECONDS = 0.5
+local LEAST_FRAMES = 20
 local MOST_LINES = 200
 local MOST_NAMED = 15
 local TEXT_CHARS = 120
@@ -33,11 +34,13 @@ local function takesInput(object): boolean
 	return object:IsA("GuiButton") or object:IsA("TextBox")
 end
 
+-- A slow Studio gets some frames beyond `seconds`: input comes with the frames.
 local function within(seconds: number, ready: () -> any): any
-	local till = os.clock() + seconds
+	local till, frames = os.clock() + seconds, 0
 	local found = ready()
-	while not found and os.clock() < till do
+	while not found and (os.clock() < till or frames < LEAST_FRAMES) do
 		task.wait()
+		frames += 1
 		found = ready()
 	end
 	return found
