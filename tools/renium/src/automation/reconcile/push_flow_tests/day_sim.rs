@@ -2064,6 +2064,46 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
+    /// What the sides may have again after a command: `was` in the files before
+    /// it, and what the `files` and `studio` have now.
+    fn note_coming_back(
+        &mut self,
+        [was, files, studio]: [&Marks; 3],
+        answer: &Answer,
+    ) -> Result<()> {
+        // A pull that names what it keeps says of what Studio removed that
+        // the files still have it.
+        if !answer.live {
+            let kept = files.keys().filter(|mark| self.dropped[1].contains(*mark));
+            for mark in kept.cloned().collect::<Vec<_>>() {
+                if self.names(&mark, &answer.text)? {
+                    self.revived.insert(mark);
+                }
+            }
+        }
+        // A removal that a command for one service took is over: what the files
+        // had moved to another service is new there.
+        if let Some(one) = answer.one {
+            let there = self.file_marks(Some(one))?;
+            let elsewhere = files.keys().filter(|mark| !there.contains_key(*mark));
+            self.revived.extend(elsewhere.cloned());
+        }
+        let pulled = answer.text.contains("\"services\":");
+        if answer.one.is_some() && pulled {
+            let gone = was.keys().filter(|mark| !files.contains_key(*mark));
+            self.taken_out.extend(gone.cloned());
+        } else if answer.one.is_none() && (pulled || answer.live && !answer.held) {
+            self.taken_out.clear();
+        }
+        // What a place has again when it opens, a push leaves in Studio while a
+        // store that may have held it is away.
+        if answer.lost && !self.away.is_empty() {
+            let left = studio.keys().filter(|mark| self.dropped[0].contains(*mark));
+            self.revived.extend(left.cloned());
+        }
+        Ok(())
+    }
+
     fn check(&mut self, before: &[Marks; 2], stood: &Tree, answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
@@ -2227,42 +2267,7 @@ impl<'a> Day<'a> {
         if !answer.held && answer.one.is_none() && self.away.is_empty() {
             self.leaving.clear();
         }
-        // A pull that names what it keeps says of what Studio removed that
-        // the files still have it.
-        if !live {
-            let kept = after[0]
-                .keys()
-                .filter(|mark| self.dropped[1].contains(*mark));
-            for mark in kept.cloned().collect::<Vec<_>>() {
-                if self.names(&mark, &answer.text)? {
-                    self.revived.insert(mark);
-                }
-            }
-        }
-        // A removal that a command for one service took is over: what the files
-        // had moved to another service is new there.
-        if let Some(one) = answer.one {
-            let there = self.file_marks(Some(one))?;
-            let elsewhere = after[0].keys().filter(|mark| !there.contains_key(*mark));
-            self.revived.extend(elsewhere.cloned());
-        }
-        let pulled = answer.text.contains("\"services\":");
-        if answer.one.is_some() && pulled {
-            let gone = before[0]
-                .keys()
-                .filter(|mark| !after[0].contains_key(*mark));
-            self.taken_out.extend(gone.cloned());
-        } else if answer.one.is_none() && (pulled || answer.live && !answer.held) {
-            self.taken_out.clear();
-        }
-        // What a place has again when it opens, a push leaves in Studio while a
-        // store that may have held it is away.
-        if answer.lost && !self.away.is_empty() {
-            let left = after[1]
-                .keys()
-                .filter(|mark| self.dropped[0].contains(*mark));
-            self.revived.extend(left.cloned());
-        }
+        self.note_coming_back([&before[0], &after[0], &after[1]], answer)?;
         self.leaving.extend(self.fileless_marks()?);
         self.leaving
             .retain(|mark| after[0].contains_key(mark) || away.contains_key(mark));
