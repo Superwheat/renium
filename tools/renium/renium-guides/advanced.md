@@ -16,7 +16,7 @@ rbx ro                             # the place this project belongs to; --check 
 
 ## Renium Studio, with and without a window
 
-Renium Studio is Studio's own engine with another window, or without one, on Windows and Linux. It does not come with Renium. Commands work on it as on Roblox Studio.
+Renium Studio is Studio's own engine with another window, or without one, on Windows and Linux; on a Mac it has none. It does not come with Renium. Commands work on it as on Roblox Studio.
 
 ```powershell
 rbx cfg set studioProgram renium              # open places in Renium Studio; `roblox` for Roblox Studio
