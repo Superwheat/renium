@@ -1923,6 +1923,15 @@ impl Stores<'_> {
                 if std::iter::successors(above(row), above).any(|row| rows.contains_key(&row)) {
                     continue;
                 }
+                // The folder moved with the one above it, which stays for what
+                // it is itself.
+                if let Some(above) = folder.parent().filter(|above| folders.contains(*above)) {
+                    let above = names_of(above.strip_prefix(self.root)?);
+                    let mut moved = self.followed.iter().filter(|moved| moved.from != moved.to);
+                    if moved.any(|moved| stands_in(&moved.from, &above)) {
+                        continue;
+                    }
+                }
                 ops.push(json!({ "op": "remove", "service": name, "path": store.id(*row) }));
                 let at = names_of(folder.strip_prefix(self.root)?);
                 self.followed.push(Followed {

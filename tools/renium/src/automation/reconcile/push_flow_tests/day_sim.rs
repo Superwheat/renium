@@ -1752,9 +1752,17 @@ impl<'a> Day<'a> {
         Ok(())
     }
 
-    fn check(&mut self, before: &[Marks; 2], answer: &Answer) -> Result<()> {
+    fn check(&mut self, before: &[Marks; 2], stood: &Tree, answer: &Answer) -> Result<()> {
         let live = answer.live;
         let after = self.marks()?;
+        // Another one of that name may be away.
+        let named_anew = (stood.nodes.iter())
+            .filter(|(id, node)| {
+                let studio = self.studio.borrow();
+                (studio.nodes.get(*id)).is_some_and(|now| now.name != node.name)
+            })
+            .map(|(_, node)| node.name.clone())
+            .collect::<BTreeSet<_>>();
         let on = |marks: &[Marks; 2], mark: &str| [0, 1].map(|side| marks[side].contains_key(mark));
         let named =
             answer.held || answer.yields.contains(&true) || answer.text.contains("conflict");
@@ -1782,6 +1790,7 @@ impl<'a> Day<'a> {
                 && !is[1]
                 && !dropped.contains(&true)
                 && away.contains_key(mark)
+                && !named_anew.contains(mark)
                 && answer.yields == [false; 2]
             {
                 failures.push(format!("{mark} left Studio while it is away"));
@@ -2595,12 +2604,18 @@ fn a_script_the_store_does_not_have_stays_one_file_when_studio_puts_something_be
 
 #[test]
 fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Result<()> {
-    for both_edit_then in [None, Some("lon"), Some("ps")] {
+    let folder_or_script = [
+        ("Folder", None),
+        ("ModuleScript", None),
+        ("Folder", Some("lon")),
+        ("Folder", Some("ps")),
+    ];
+    for (class, both_edit_then) in folder_or_script {
         let fixture = day_fixture()?;
         let mut day = day_of(
             &fixture,
             &[
-                ("rest", "Rest", "Folder", "root"),
+                ("rest", "Rest", class, "root"),
                 ("tool", "Tool", "ModuleScript", "rest"),
             ],
         )?;
@@ -2619,7 +2634,7 @@ fn a_pull_keeps_studios_edit_of_a_script_sent_while_its_store_was_gone() -> Resu
         let answer = day.run("pl")?;
         let Some(command) = both_edit_then else {
             let text = fs::read_to_string(below.join("init.luau"))?;
-            assert_eq!(Some(text), edited, "{answer}");
+            assert_eq!(Some(text), edited, "{class}: {answer}");
             continue;
         };
         let told = day.run(command);
@@ -2656,6 +2671,74 @@ fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Resu
         let source = day.studio.borrow().nodes["tool"].source.clone();
         assert_eq!(source, edited, "{command}: {told:?}");
         assert_eq!(fs::read_to_string(day.root.join(file))?, "return 1\n");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_pull_keeps_a_rename_below_what_studio_took_out_of_a_moved_script() -> Result<()> {
+    for group in [false, true] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("moved", "Moved", "ModuleScript", "root"),
+                ("kept", "Kept", "ModuleScript", "moved"),
+                ("named", "Named", "ModuleScript", "kept"),
+                ("both", "Both", "ModuleScript", "root"),
+            ],
+        )?;
+        let [here, there] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][1]));
+        let named = here.join("Moved/Kept/Named.luau");
+        fs::rename(&named, named.with_file_name("Renamed.luau"))?;
+        fs::create_dir_all(&there)?;
+        fs::rename(here.join("Moved"), there.join("Moved"))?;
+        fs::write(here.join("Both.luau"), "return 1\n")?;
+        let mut studio = day.studio.borrow_mut();
+        let into = if group { "group" } else { "root" };
+        if group {
+            let mut folder = studio.nodes["kept"].clone();
+            folder.name = "Group".into();
+            folder.class = "Folder".into();
+            folder.parent = Some("root".into());
+            folder.source = None;
+            studio.nodes.insert("group".into(), folder);
+        }
+        studio.nodes.get_mut("kept").unwrap().parent = Some(into.into());
+        studio.nodes.get_mut("both").unwrap().source = Some("return 2\n".into());
+        drop(studio);
+        let renamed = here.join(if group { "Group/Kept" } else { "Kept" });
+        for _ in 0..2 {
+            let answer = day.run("pl")?;
+            assert!(renamed.join("Renamed.luau").is_file(), "{into}: {answer}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_folder_without_its_script_stays_when_the_folder_of_what_holds_it_moves() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(
+            &fixture,
+            &[
+                ("value", "Value", "StringValue", "root"),
+                ("folder", "Folder", "Folder", "value"),
+                ("gone", "Gone", "ModuleScript", "folder"),
+                ("other", "Other", "ModuleScript", "value"),
+            ],
+        )?;
+        let [here, there] = ["ReplicatedStorage", "ServerStorage"]
+            .map(|service| day.root.join(&day.scopes[service][1]));
+        fs::remove_file(here.join("Value/Folder/Gone.luau"))?;
+        fs::create_dir_all(&there)?;
+        fs::rename(here.join("Value"), there.join("Moved"))?;
+        let answer = day.run(command)?;
+        let studio = day.studio.borrow();
+        assert!(!studio.nodes.contains_key("gone"), "{command}: {answer}");
+        assert!(studio.nodes.contains_key("folder"), "{command}: {answer}");
     }
     Ok(())
 }
@@ -2746,14 +2829,14 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
             }
             _ => {}
         }
-        let before = day.marks()?;
+        let (before, stood) = (day.marks()?, day.studio.borrow().clone());
         let answer = day.command(log)?;
         day.moved.clear();
         log.push(format!("  answered {}", answer.text));
         if std::env::var_os("RENIUM_SIM_DUMP").is_some() {
             log.push(day.dump()?);
         }
-        day.check(&before, &answer)?;
+        day.check(&before, &stood, &answer)?;
         day.note_written_again(&answer)?;
     }
     Ok(())
@@ -2780,7 +2863,7 @@ fn seeded_days_that_began_with_unsaved_work_lose_nothing_without_a_word() {
             6000589, 6000594, 6000769, 6000891, 6000900, 6000934, 6001033, 6001276, 6001414,
             6001976, 997100011, 998000001, 999000325, 999000677, 999000819, 1000001130, 1002000999,
             1002001047, 1003001062, 1003001801, 1003002068, 1003002188, 1003002538, 1003002719,
-            1003002802, 1006000935, 1006003489, 1006005375,
+            1003002802, 1006000935, 1006003489, 1006005375, 1006006869,
         ],
         |seed, log| run_day(seed, [true, false], log).map_err(|error| format!("{error:#}")),
     );
