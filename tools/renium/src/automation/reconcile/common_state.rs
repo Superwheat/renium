@@ -2215,6 +2215,47 @@ fn parents_first(store: &SettingsBytecode) -> impl Iterator<Item = &SettingsByte
     rows.into_iter().map(|row| &store.instances[row])
 }
 
+/// The files of the scripts that a push has to leave out with what the files
+/// changed in `store` since the `last` sync: what holds them has another place
+/// or name in Studio, or is not there, and so has the script itself. Where one
+/// had its file elsewhere, that one too.
+pub(super) fn scripts_placed_by(
+    store: &Path,
+    [last, files]: [&ProjectSnapshot; 2],
+) -> Result<Vec<PathBuf>> {
+    let held = |side: &ProjectSnapshot| match side.entries.get(store) {
+        Some(SnapshotEntry::File(bytes)) => Some(Store::of(bytes.clone())),
+        _ => None,
+    };
+    let (Some(was), Some(now)) = (held(last), held(files)) else {
+        return Ok(Vec::new());
+    };
+    let (was, now) = (was.rows()?, now.rows()?);
+    // A new script goes to Studio by its file, and what is new below it.
+    let stands = |id: &String| {
+        let above = std::iter::successors(Some(id), |id| now.parent(id));
+        let new = |id: &&String| {
+            was.get(id).is_none()
+                && now
+                    .get(id)
+                    .is_some_and(|row| is_lua_source_class(&row.class_name))
+        };
+        let mut known = above.skip_while(new);
+        known.next().is_none_or(|id| was.names(id) == now.names(id))
+    };
+    let mut before = script_paths_by_settings_id(&last.entries, store)?;
+    let mut placed = Vec::new();
+    for (id, file) in script_paths_by_settings_id(&files.entries, store)? {
+        if !stands(&id) {
+            placed.push(file);
+            placed.extend(before.remove(&id));
+        }
+    }
+    placed.sort();
+    placed.dedup();
+    Ok(placed)
+}
+
 /// A store as its file holds it, read once.
 pub(super) struct Store {
     pub(super) bytes: FileBytes,
