@@ -1,5 +1,7 @@
 local BridgeConnection = {}
 
+local LONGEST_FRAME = 0.1
+
 -- Request-local clocks: yielding overlay workers must never share a timeline.
 -- These measurements authorize nothing and are sent only to an opted-in host.
 local profiles = setmetatable({}, { __mode = "k" })
@@ -1283,9 +1285,15 @@ function BridgeConnection.create(context)
 			recoverClient(channel, client, false)
 		end)
 
-		task.delay(context.connectSessionTimeoutSeconds, function()
-			if pluginUnloading or channel.client ~= client or channel.open then
-				return
+		-- A connection opens within a few frames, which come seconds apart on a
+		-- computer with too much to do: so each counts for LONGEST_FRAME at most.
+		task.spawn(function()
+			local waited = 0
+			while waited < context.connectSessionTimeoutSeconds do
+				waited += math.min(task.wait(), LONGEST_FRAME)
+				if pluginUnloading or channel.client ~= client or channel.open then
+					return
+				end
 			end
 			releaseClient(channel, client, true)
 			recordReconnectFailure(channel)
