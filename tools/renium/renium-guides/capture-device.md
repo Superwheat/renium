@@ -57,7 +57,7 @@ rbx rf BEFORE.mp4 AFTER.mp4 --at-ms 0,200,400 --crop 0.25,0.25,0.5,0.5    # film
 ```
 
 - For one input `rbx inp -p 1 key E --frames-ms 0,100,200,400` does it all in one call.
-- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump.
+- `jumps` names each place where a picture does not fit the ones around it: something shows, vanishes or moves for a frame, or changes at once and stays. Each line has the frame, the second, the area in the picture (`X,Y,WIDTH,HEIGHT`) and what happens, and `jumpsPicture` shows it before, at and after. A cut you meant is named too. So you need no script and no reading of all pages to find a flash or a pop. What fades within some frames is not a jump. On a slow computer Roblox changes the detail of textures and shadows by itself, which is named as a change that stays: `--level 3` keeps that out.
 - `re` takes the same `--page`, `--frame`, `--frames`, `--at-ms` and `--crop` as `rf`. Call it also after the time limit (60 s, `--max-seconds` up to 300). `re --no-review` saves the video alone.
 - `--crop` takes pixels of the film, pixels of a smaller copy (`240,135,480,270@960`) or shares of it, and shows that part larger. `jumps` gives the area to use.
 - Up to four films stand side by side, each row one moment of all of them. Without `--at-ms` it takes four moments that all of them have.

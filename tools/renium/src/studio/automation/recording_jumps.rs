@@ -315,17 +315,25 @@ impl Jumps {
             });
             moved.count() * 5 >= blocks.len() * 2
         };
-        // What moves changes what is beside it a picture earlier or later.
-        let beside = beside(&blocks);
-        let passes = |other: Option<&&Seen>| {
-            let change = other.map_or(0.0, |other| mean(&beside, |block| other.change[block]));
-            change >= PASSES * strength
+        let is_camera = blocks.len() > BLOCKS / 4;
+        let sides = [before.first(), after.first()];
+        // What moves changes what is beside it a picture earlier or later, much or,
+        // unless it is the camera, more than on the other side of this moment.
+        let passes = |blocks: &[usize]| {
+            let beside = beside(blocks);
+            let [one, two] = sides
+                .map(|other| other.map_or(0.0, |other| mean(&beside, |block| other.change[block])));
+            let (less, more) = (one.min(two), one.max(two));
+            more >= PASSES * strength || !is_camera && more > LEAST + STANDS_OUT * less
         };
-        let beside_it = [before.first(), after.first()];
-        if beside_it
-            .iter()
-            .any(|other| goes_on(*other) || passes(*other))
-        {
+        // Also beside all that changes there, though too little to stand out.
+        let whole = || {
+            let mut held = vec![0.0; BLOCKS];
+            blocks.iter().for_each(|block| held[*block] = 1.0);
+            let changed = this.change.iter().map(|change| *change > LEAST);
+            heaviest(&changed.collect::<Vec<_>>(), &held).0
+        };
+        if passes(&blocks) || sides.into_iter().any(goes_on) || passes(&whole()) {
             return;
         }
 
@@ -342,7 +350,7 @@ impl Jumps {
             return self.add(at, &blocks, weight, shown);
         }
         let stays = after.iter().take(3).enumerate().next_back();
-        let stood = before.iter().skip(1).take(3).enumerate().next_back();
+        let stood = before.iter().skip(1).enumerate().next_back();
         let [_, _, width, height] = area(&blocks);
         if blocks.len() >= LARGE
             && (width * ACROSS as f32).min(height * DOWN as f32) >= THICK as f32
@@ -539,6 +547,16 @@ mod tests {
             vec![([left as usize, 100, 80, 90], 230)]
         });
         assert_eq!(eases, none, "fast first, then slower");
+        // Its first pictures change the bright sky far more than the dark wall.
+        let slides = film(40, 0, |picture| {
+            let gone = picture.saturating_sub(19) as i32;
+            let bottom = (330.0 * (1.0 - 0.75f64.powi(gone))) as usize;
+            let top = bottom.saturating_sub(160);
+            let sky = ([0, 0, SIZE.0, 60], 230);
+            let wall = ([0, 60, SIZE.0, 300], 60);
+            vec![sky, wall, ([200, top, 240, bottom - top], 30)]
+        });
+        assert_eq!(slides, none, "a window that comes in from above");
         let fades = film(40, 0, |picture| {
             let bright = 60 + 12 * picture.saturating_sub(15).min(14) as u8;
             vec![([200, 80, 240, 200], bright)]
