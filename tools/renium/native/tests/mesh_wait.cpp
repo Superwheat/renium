@@ -1,21 +1,22 @@
 // Plays Studio, which looks for a mesh until it is there, in and outside of a
 // task of a test.
 #include <cstdio>
-#ifdef _WIN32
+#ifdef _M_X64
 #include "../renium_mesh_wait_windows.h"
 #define STUDIO __declspec(noinline)
 static bool holdsForeground() { return false; }
-#elif defined(__aarch64__)
+#elif defined(__APPLE__) && defined(__aarch64__)
 #include <mach-o/dyld.h>
 
 #include "../renium_mesh_wait_macos.h"
 #define STUDIO __attribute__((optnone, noinline))
 #endif
 
-#if defined(_WIN32) || defined(__aarch64__)
+#ifdef STUDIO
 using namespace renium_mesh_wait;
 
 static int failures = 0, looks = 0, comesAfter = 0;
+static std::string_view asked;
 
 static void check(bool holds, const char* what)
 {
@@ -29,8 +30,8 @@ static int look() { return ++looks == comesAfter ? 1 : kPending; }
 static STUDIO void* studioFetches(void* provider, void* found, const Content* content, double priority,
     void* a, void* b, int* status, void* c, void* d, void* e, void* f, void* g)
 {
-    check(provider == &failures && content && priority == 0.5 && !a && b == &looks && c == found && !d && e == provider
-            && !f && g == &comesAfter,
+    check(provider == &failures && view(content->uri) == asked && priority == 0.5 && !a && b == &looks && c == found
+            && !d && e == provider && !f && g == &comesAfter,
         "an argument is lost");
     *status = look();
     return found;
@@ -55,8 +56,8 @@ static void name(Content& content, const char* const& uri)
 static STUDIO Found studioFetches(void* provider, const Content* content, void* a, void* b, int* status, void* c, void* d,
     void* e, double priority, void* f, void* g)
 {
-    check(provider == &failures && content && priority == 0.5 && !a && b == &looks && c == status && !d && e == provider
-            && !f && g == &comesAfter,
+    check(provider == &failures && content->uri == asked && priority == 0.5 && !a && b == &looks && c == status && !d
+            && e == provider && !f && g == &comesAfter,
         "an argument is lost");
     *status = look();
     return {provider, status};
@@ -78,6 +79,7 @@ static STUDIO int studioWaits(const char* uri, int& status)
     constexpr int kForGood = 50;
     Content content{};
     name(content, uri);
+    asked = uri;
     looks = 0;
     do
         check(fetches(content, status), "what the fetch returns is lost");
