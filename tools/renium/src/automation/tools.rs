@@ -1743,6 +1743,25 @@ pub(crate) struct ScriptMapping<'a> {
     built: OnceCell<SourcemapNode>,
     tree: OnceCell<(Vec<PathBuf>, Vec<PathBuf>)>,
     naming: OnceCell<config::ProjectScriptNaming>,
+    placed: OnceCell<Placed>,
+}
+
+/// What the project says of its script files, read once for every instance path
+/// that is asked for.
+struct Placed {
+    loaded: Option<config::LoadedProject>,
+    files: Vec<PlacedFile>,
+}
+
+struct PlacedFile {
+    file: PathBuf,
+    /// The file or folder of the project's tree that it belongs to.
+    source: PathBuf,
+    /// None for what the tree names itself, whatever its file is called.
+    name: Option<String>,
+    /// At each of its places in the project's tree, the names of the instances
+    /// that lead to it.
+    places: OnceCell<Vec<Vec<String>>>,
 }
 
 /// Nobody waits until the tree of a big place is freed.
@@ -1778,7 +1797,32 @@ impl<'a> ScriptMapping<'a> {
             built: OnceCell::new(),
             tree: OnceCell::new(),
             naming: OnceCell::new(),
+            placed: OnceCell::new(),
         }
+    }
+
+    fn placed(&self) -> anyhow::Result<&Placed> {
+        if let Some(placed) = self.placed.get() {
+            return Ok(placed);
+        }
+        let mapped = self.mapped_sources()?;
+        let loaded = config::try_load_project(None, Some(self.root))?;
+        let files = self.tree().0.iter().map(|file| {
+            let above = mapped.iter().filter(|source| file.starts_with(source));
+            let source = above.max_by_key(|source| source.components().count());
+            let source = source.map_or(self.source, PathBuf::as_path);
+            let named_there = file == source || file.parent() == Some(source);
+            let name = || script_name(file, self.naming()).unwrap_or_default();
+            PlacedFile {
+                file: file.clone(),
+                source: source.to_path_buf(),
+                name: (!named_there).then(name),
+                places: OnceCell::new(),
+            }
+        });
+        let files = files.collect();
+        let loaded = loaded.filter(|loaded| loaded.root == self.root);
+        Ok(self.placed.get_or_init(|| Placed { loaded, files }))
     }
 
     /// Whether the project itself maps a file to the service `requested`, the
@@ -1812,18 +1856,16 @@ impl<'a> ScriptMapping<'a> {
     /// of several.
     pub(crate) fn first_file(&self, named: &str) -> Option<String> {
         let mut filed = self.filed_at(named).ok()?;
-        if filed.len() == 1 && filed[0].same {
-            return Some(filed.remove(0).file);
+        if let Some(first) = filed.iter().position(|filed| filed.same) {
+            return Some(filed.swap_remove(first).file);
+        } else if filed.is_empty() {
+            return None;
         }
-        let first = filed.iter().position(|filed| filed.same);
         let mut instances = Vec::new();
-        if !filed.is_empty() {
-            mapped_instances(self.built().ok()?, named, &mut instances);
-        }
+        mapped_instances(self.built().ok()?, named, &mut instances);
         let mut files = instances.iter().flat_map(|instance| &instance.file_paths);
         let file = files.find(|file| has_script_extension(Path::new(file)));
         file.cloned()
-            .or_else(|| first.map(|at| filed.swap_remove(at).file))
     }
 
     /// The script files whose names could be those of an instance path.
@@ -1832,36 +1874,20 @@ impl<'a> ScriptMapping<'a> {
         let ends = requested.match_indices(PATH_SEPARATORS);
         let ends = ends.map(|(at, _)| &requested[at + 1..]).chain([requested]);
         let ends = ends.map(sanitized_name).collect::<Vec<_>>();
-        let mapped = self.mapped_sources()?;
-        let above = |file: &Path| {
-            let above = mapped.iter().filter(|source| file.starts_with(source));
-            above.max_by_key(|source| source.components().count())
-        };
-        let loaded = config::try_load_project(None, Some(self.root))?;
-        let loaded = loaded.filter(|loaded| loaded.root == self.root);
+        let Placed { loaded, files } = self.placed()?;
         let mut filed = Vec::new();
-        for file in &self.tree().0 {
-            let source = above(file).map_or(self.source, PathBuf::as_path);
-            let name = script_name(file, self.naming()).unwrap_or_default();
-            // The tree names what it maps itself, whatever its file is called.
-            let named_there = file == source || file.parent() == Some(source);
-            if !named_there && !ends.iter().any(|end| is_numbered(end, &name)) {
+        for placed in files {
+            let ends = |name: &String| ends.iter().any(|end| is_numbered(end, name));
+            if !placed.name.as_ref().is_none_or(ends) {
                 continue;
             }
-            let places = match &loaded {
-                Some(loaded) => config::project_source_to_staged_relatives(loaded, file)?,
-                None => (file.strip_prefix(self.source).iter())
-                    .map(|place| place.to_path_buf())
-                    .collect(),
-            };
-            let places = places.iter().filter_map(|place| self.names_of(place));
-            let Some(same) = places
-                .filter_map(|place| names_place(requested, &place))
-                .max()
-            else {
+            let places = self.places_of(loaded.as_ref(), placed)?.iter();
+            let named = places.filter_map(|place| names_place(requested, place));
+            let Some(same) = named.max() else {
                 continue;
             };
-            let by_name = match &loaded {
+            let PlacedFile { file, source, .. } = placed;
+            let by_name = match loaded {
                 Some(loaded) => config::goes_by_its_name(loaded, source, file)?,
                 None => true,
             };
@@ -1871,6 +1897,25 @@ impl<'a> ScriptMapping<'a> {
             });
         }
         Ok(filed)
+    }
+
+    fn places_of<'p>(
+        &self,
+        loaded: Option<&config::LoadedProject>,
+        placed: &'p PlacedFile,
+    ) -> anyhow::Result<&'p [Vec<String>]> {
+        if let Some(places) = placed.places.get() {
+            return Ok(places);
+        }
+        let places = match loaded {
+            Some(loaded) => config::project_source_to_staged_relatives(loaded, &placed.file)?,
+            None => (placed.file.strip_prefix(self.source).iter())
+                .map(|place| place.to_path_buf())
+                .collect(),
+        };
+        let places = places.iter().filter_map(|place| self.names_of(place));
+        let places = places.collect();
+        Ok(placed.places.get_or_init(|| places))
     }
 
     /// The names of the instances that lead to the script at a `place` of the
@@ -3625,6 +3670,8 @@ mod tests {
             assert_eq!(found.unwrap(), file);
             assert_eq!(mapping.first_file(named).unwrap(), file);
         }
+        let twin = mapping.first_file("ReplicatedStorage.Twin").unwrap();
+        assert_eq!(twin, "src/ReplicatedStorage/Twin.luau");
         assert_eq!(mapping.first_file("ReplicatedStorage.Lib.Main"), None);
         assert_eq!(mapping.first_file("CorePackages.Shop"), None);
         assert!(mapping.built.get().is_none(), "The names were enough");

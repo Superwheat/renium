@@ -57,9 +57,6 @@ local MENU_CLOSE_LABELS = { "x", "\u{D7}", "\u{2715}", "\u{2716}", "\u{274C}", "
 local BUTTON_WORDS = { "button", "btn", "image", "text", "icon" }
 -- The part of the screen from which on an element counts as covering it.
 local COVER_SHARE = 0.9
--- A loading screen has fewer elements than a game that is drawn on the
--- interface, which stays.
-local DRAWN_GAME = 50
 local HUD_WORDS = { "gui", "frame", "screen", "main", "game", "player" }
 local ENGINE_NAMES = {
 	"SeatWeld",
@@ -1632,7 +1629,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 
 	-- The menu that is open over the game with what closes it, a hidden HUD, and
 	-- as further results the element the menu stands in and whether that is a
-	-- cover without a button.
+	-- cover without a button before it.
 	local function guiScreenNote(playerGui): (string?, any, boolean?)
 		local canvas = canvasOf(nil)
 		local shown, buttons, closers, backs, hud, hudShown = {}, {}, {}, {}, nil, false
@@ -1676,6 +1673,19 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			end
 			return paths
 		end
+		-- Whether a button stands before `cover`, or is it. The icons in the top
+		-- bar stand before a loading screen as well.
+		local function isAnswerable(cover): boolean
+			for _, button in shown do
+				local center = button.AbsolutePosition + button.AbsoluteSize / 2
+				local hits = if center.Y < 0 then {} else playerGui:GetGuiObjectsAtPosition(center.X, center.Y)
+				local at = table.find(hits, button)
+				if at and at <= (table.find(hits, cover) or at) then
+					return true
+				end
+			end
+			return false
+		end
 		local function openMenu(): (string?, any, boolean?)
 			local covered, cover, bare
 			for _, hit in shownAtCenter(playerGui, canvas) do
@@ -1707,7 +1717,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 				elseif covered == nil and hiding then
 					local path = guiOrdinalPath(playerGui, hit)
 					covered, cover = `{path} covers the screen`, hit
-					bare = #hit:QueryDescendants("GuiObject") < DRAWN_GAME and #reachable(shown, layerOf(hit), 1) == 0
+					bare = not isAnswerable(hit)
 					if bare then
 						covered ..= `; \`rbx wait -p 1 'not {path}'\` waits for the end of it`
 						break
@@ -1724,7 +1734,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return if #notes > 0 then table.concat(notes, "; ") else nil, scope, bare
 	end
 
-	-- The path of what lies over the whole screen with no button on it.
+	-- The path of what lies over the whole screen with no button before it.
 	function api.coveredBy(): string?
 		local playerGui = api.gui.root()
 		local _, cover, bare = guiScreenNote(playerGui)
@@ -2724,14 +2734,18 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		local function spells(text): boolean
 			return string.find(place.text, text, 1, true) ~= nil
 		end
+		if place.loads == nil then
+			place.loads = spells("loadasset") or string.find(place.text, "require%s*%(%s*%d") ~= nil
+			place.fetches = spells("getasync") or spells("jsondecode")
+			place.quoted = string.gsub(place.text, "getpropertychangedsignal%s*%b()", "")
+		end
 		if
 			place.unread
 			or place.names[name] ~= nil
 			or table.find(ENGINE_NAMES, name) ~= nil
 			or parent == players
-			or spells("loadasset")
-			or string.find(place.text, "require%s*%(%s*%d") ~= nil
-			or (seconds < OUTSIDE_NAMES_SECONDS and not (parent and parent:IsA("PlayerGui")) and (spells("getasync") or spells("jsondecode")))
+			or place.loads
+			or (seconds < OUTSIDE_NAMES_SECONDS and not (parent and parent:IsA("PlayerGui")) and place.fetches)
 		then
 			return true
 		end
@@ -2748,8 +2762,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			if pcall(function()
 				return instance[name]
 			end) then
-				local quoted = string.gsub(place.text, "getpropertychangedsignal%s*%b()", "")
-				return string.find(quoted, `["'\`]{string.lower(name)}["'\`]`) ~= nil
+				return string.find(place.quoted, `["'\`]{string.lower(name)}["'\`]`) ~= nil
 			end
 		end
 		local words = string.gsub(string.gsub(name, "(%l)(%u)", "%1 %2"), "(%u)(%u%l)", "%1 %2")
@@ -2761,7 +2774,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		return true
 	end
 
-	local function missingOnClient(found)
+	local function missingOnClient(found, wholePlace)
 		local workspaceService = game:GetService("Workspace")
 		local path = found:GetFullName()
 		if found:IsA("PlayerGui") then
@@ -2805,7 +2818,7 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		end
 		local at = center.Position
 		return `{path} exists on the server but is not streamed in on this client; bring the player near it with rbx go --pos {math.round(at.X)},{math.round(at.Y)},{math.round(at.Z)} --tp, or read it on the server`,
-			standing and distance > workspaceService.StreamingTargetRadius and not placeText().moves
+			standing and distance > workspaceService.StreamingTargetRadius and not wholePlace().moves
 	end
 
 	-- Where the place has ModuleScripts called `params.name`, or the names of all
@@ -2840,26 +2853,25 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 		}
 	end
 
-	function api.explainMissing(params)
-		local name = params.name
+	local function whyMissing(path, name, params, wholePlace)
 		local parent = game
-		for _, segment in string.split(params.parent, ".") do
+		for _, segment in string.split(path, ".") do
 			local matches = if parent then sameNameChildren(parent, segment) else {}
 			parent = if #matches == 1 then matches[1] else nil
 		end
 		local attribute = string.match(name, "^@(.+)$")
 		if attribute then
-			return { ok = true, reason = if parent then noAttribute(parent, attribute) else nil, lasting = false }
+			return { reason = if parent then noAttribute(parent, attribute) else nil, lasting = false }
 		end
 		local found = if parent then parent:FindFirstChild(name) else nil
 		if found ~= nil then
 			if not params.client then
-				return { ok = true }
+				return {}
 			end
-			local reason, lasting = missingOnClient(found)
-			return { ok = true, found = true, reason = reason, lasting = lasting }
+			local reason, lasting = missingOnClient(found, wholePlace)
+			return { found = true, reason = reason, lasting = lasting }
 		end
-		local place = placeText(params.awaited)
+		local place = wholePlace()
 		local children = {}
 		for _, child in if parent then parent:GetChildren() else {} do
 			if #children == 8 then
@@ -2869,13 +2881,27 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 			children[#children + 1] = child.Name
 		end
 		return {
-			ok = true,
 			reason = if parent
 				then `{parent:GetFullName()} has {if #children > 0 then table.concat(children, ", ") else "nothing"}, no {name}`
 				else nil,
 			elsewhere = if place.names[name] then place.names[name]:GetFullName() else nil,
 			lasting = not nameMayAppear(place, name, parent, params.seconds),
 		}
+	end
+
+	-- Why each child in `params.asked`, its parent's path and its name, is
+	-- missing. The place is read once for all of them.
+	function api.explainMissing(params)
+		local place
+		local function wholePlace()
+			place = place or placeText(params.awaited)
+			return place
+		end
+		local answers = {}
+		for index, asked in params.asked do
+			answers[index] = whyMissing(asked[1], asked[2], params, wholePlace)
+		end
+		return { ok = true, answers = answers }
 	end
 
 	local function imageState(image): string

@@ -29,6 +29,7 @@ local first = assert(source:find("local function changedPropertyNames(", 1, true
 local last = assert(source:find("local function isMeshGeometryProperty(", first, true))
 local retained, assigned = "old", 0
 local functions = luau.load(source:sub(first, last - 1) .. "\nreturn { changedPropertyNames, writeDecodedProperty }", { environment = {
+	BridgeFollowers = { leads = function(name) return name == "MeshId" or name == "MeshContent" end },
 	readProperty = function() return true, retained end,
 	exactValuesEqual = function(a, b) return a == b end,
 	writePropertyForSync = function(_, _, value) assigned += 1; retained = value; return true end,
@@ -115,6 +116,30 @@ for _, failure in { false, true } do
 	})
 	assert(ok ~= failure and cancelled == (if failure then 9 else 0))
 	assert(target.Size == "original size" and target.TextureContent == "original texture")
+end
+
+do
+	local kinds = { Uri = "Uri", None = "None", Object = "Object" }
+	local cook = luau.load(source:sub(first, last - 1) .. "\nreturn cookMeshParts", { environment = {
+		BridgeEditorSync = { _undoHistory = { withSuppressed = function(_, work) work() end } },
+		Enum = { ContentSourceType = kinds },
+		Instance = { new = function(class) return { shape = `empty {class}`, Destroy = function() end } end },
+		game = { GetService = function()
+			return { CreateMeshPartAsync = function(_, content) return { shape = content.Uri, Destroy = function() end } end }
+		end },
+		task = { spawn = function(work, ...) work(...) end },
+		cancelExpectedEvent = function() end,
+		writePropertyForSync = function() return true end,
+	} })()
+	local parts, meshes = {}, {}
+	for index, content in { { SourceType = kinds.Uri, Uri = "arm" }, { SourceType = kinds.None }, { SourceType = kinds.Object } } do
+		parts[index] = { MeshContent = content, shape = "old", IsDescendantOf = function() return true end,
+			ApplyMesh = function(part, donor) part.shape = donor.shape end }
+		meshes[index] = { index = index, instance = parts[index] }
+	end
+	assert(#cook(meshes, { expectPropertyEvent = function() return {} end }) == 0)
+	assert(parts[1].shape == "arm" and parts[2].shape == "empty MeshPart" and parts[3].shape == "old",
+		"a part whose mesh was taken away must lose its shape")
 end
 
 do

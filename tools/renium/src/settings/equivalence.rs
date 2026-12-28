@@ -29,7 +29,7 @@ use crate::rbx::decode::{nonfinite_float_from_json, rbx_variant_to_settings_json
 use crate::rbx::encode::{
     content_uri_conflict, document_instance_path, json_to_rbx_color3, json_to_rbx_property_variant,
     modern_content_uri_alias, rbx_logical_property_name, rbx_model_property_descriptor,
-    rbx_property_descriptor,
+    rbx_property_descriptor, strip_enum_prefix,
 };
 use crate::rbx::model::{BytecodeModelExportRefs, BytecodeModelImportRefs};
 use crate::roblox::services::values_of_new_service;
@@ -8294,11 +8294,6 @@ pub(crate) fn serialized_only_logical_name(
         "InitialSize" if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") => {
             Some("MeshSize")
         }
-        "FluidFidelityInternal"
-            if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") =>
-        {
-            Some("FluidFidelity")
-        }
         _ => None,
     }
 }
@@ -8506,6 +8501,20 @@ pub(crate) fn canonicalize_settings_property_names_recording(
     Ok(chunks.into_iter().flatten().collect())
 }
 
+/// Gives `properties` a value held under `name`, whose logical name is another
+/// one where it is `renamed`. Stores of older versions hold some values under
+/// both, and every command shows and sets the logical one.
+fn give_logical(
+    properties: &mut Map<String, Value>,
+    (renamed, name): (Option<&str>, String),
+    value: Value,
+) {
+    match renamed {
+        Some(logical) => drop(properties.entry(logical).or_insert(value)),
+        None => drop(properties.insert(name, value)),
+    }
+}
+
 fn canonicalize_instances_recording(
     base_index: usize,
     instances: &mut [SettingsBytecodeInstance],
@@ -8570,16 +8579,7 @@ fn canonicalize_instances_recording(
             }
             let mut canonical = Map::new();
             for (name, value) in std::mem::take(&mut instance.properties) {
-                let name = renamed_property(&name).map_or(name, str::to_string);
-                if let Some(existing) = canonical.get(&name)
-                    && !reconciliation_values_equal(existing, &value, false)
-                {
-                    bail!(
-                        "{} contains conflicting values for property {name}",
-                        instance.name
-                    );
-                }
-                canonical.insert(name, value);
+                give_logical(&mut canonical, (renamed_property(&name), name), value);
             }
             let legacy = canonical
                 .keys()
@@ -8658,16 +8658,7 @@ pub(crate) fn canonicalize_instances(instances: &mut [SettingsBytecodeInstance])
                 }
                 let mut canonical = Map::new();
                 for (name, value) in std::mem::take(&mut instance.properties) {
-                    let name = renamed_property(&name).map_or(name, str::to_string);
-                    if let Some(existing) = canonical.get(&name)
-                        && !reconciliation_values_equal(existing, &value, false)
-                    {
-                        bail!(
-                            "{} contains conflicting values for property {name}",
-                            instance.name
-                        );
-                    }
-                    canonical.insert(name, value);
+                    give_logical(&mut canonical, (renamed_property(&name), name), value);
                 }
                 let legacy = canonical
                     .keys()
@@ -9281,7 +9272,7 @@ fn studio_recomputed_values_match(
 
 /// Values Studio rewrites while loading a place, so that the saved form and
 /// Studio's are one value: no edit can be told apart from the rewrite.
-fn studio_rewritten_values_match(
+pub(crate) fn studio_rewritten_values_match(
     class_name: &str,
     name: &str,
     left: &Value,
@@ -9297,6 +9288,12 @@ fn studio_rewritten_values_match(
             (Some(left), Some(right)) => left == right,
             _ => false,
         },
+        // It holds the angle of a half turn as -180 degrees.
+        ("DragDetector", "Orientation") => ["x", "y", "z"].iter().all(|axis| {
+            let turns = [left, right].map(|value| Some(value.get(axis)?.as_f64()? / 360.0));
+            matches!(turns, [Some(one), Some(other)]
+                if (one - other - (one - other).round()).abs() < 1e-6)
+        }),
         ("AnimationRigData", _) => rig_tables_match(left, right),
         ("LocalizationTable", "Contents") => {
             crate::project::localization::same_entries(left, right)
@@ -9916,6 +9913,14 @@ fn reconciliation_values_equal_with_ids(
         (Value::Number(left), Value::Number(right)) => {
             reconciliation_numbers_equal(left, right, approximate)
         }
+        // A capture has the text of a property newer than the reflection data
+        // as its bytes.
+        (Value::String(text), Value::Object(bytes))
+        | (Value::Object(bytes), Value::String(text)) => {
+            bytes.get("_type").and_then(Value::as_str) == Some("BinaryString")
+                && bytes.get("base64").and_then(Value::as_str)
+                    == Some(base64::encode(text).as_str())
+        }
         (Value::Array(left), Value::Array(right)) => {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(left, right)| {
@@ -9967,7 +9972,9 @@ fn reconciliation_values_equal_with_ids(
                     left.get("enumType").and_then(Value::as_str),
                     right.get("enumType").and_then(Value::as_str),
                 ) {
-                    (Some(left), Some(right)) => left == right,
+                    (Some(left), Some(right)) => {
+                        strip_enum_prefix(left) == strip_enum_prefix(right)
+                    }
                     _ => true,
                 };
                 // A store written before the reflection database knew an enum
@@ -10410,7 +10417,7 @@ pub(crate) fn reconciliation_property_value_is_default(
         value,
         &default,
         reconciliation_property_uses_f32(class_name, name, value, &default),
-    )
+    ) || studio_rewritten_values_match(class_name, name, value, &default)
 }
 
 /// Whether the instance has no value that a new one of its class lacks.
@@ -11631,19 +11638,41 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_property_aliases_are_rejected() {
-        let mut document = string_value_with_properties(Map::from_iter([
-            ("Archivable".to_string(), json!(true)),
-            ("archivable".to_string(), json!(false)),
-        ]));
-
-        let error = canonicalize_settings_property_names(&mut document).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("conflicting values for property Archivable")
-        );
+    fn a_value_saved_under_another_name_is_one_with_the_one_scripts_know() {
+        let database = rbx_reflection_database::get().unwrap();
+        for (class, name, saved) in [
+            ("StringValue", "Archivable", "archivable"),
+            ("Humanoid", "Health", "Health_XML"),
+            ("IntConstrainedValue", "Value", "value"),
+            ("DoubleConstrainedValue", "Value", "value"),
+            ("TrussPart", "Style", "style"),
+            ("MeshPart", "FluidFidelity", "FluidFidelityInternal"),
+            (
+                "BallSocketConstraint",
+                "MaxFrictionTorque",
+                "MaxFrictionTorqueXml",
+            ),
+        ] {
+            assert!(!reconciliation_property_is_unknown_when_absent(
+                Some(database),
+                class,
+                name
+            ));
+            for held in [vec![(saved, 2)], vec![(saved, 1), (name, 2)]] {
+                let held = held
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), json!(value)));
+                let mut document = string_value_with_properties(held.collect());
+                document.instances[0].class_name = class.to_string();
+                let mut recorded = document.clone();
+                canonicalize_settings_property_names(&mut document).unwrap();
+                canonicalize_settings_property_names_recording(&mut recorded).unwrap();
+                for document in [document, recorded] {
+                    let one = Map::from_iter([(name.to_string(), json!(2))]);
+                    assert_eq!(document.instances[0].properties, one, "{class}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -12326,6 +12355,19 @@ mod never_serialized_properties {
     use super::*;
 
     #[test]
+    fn text_is_the_bytes_a_capture_gives_for_it() {
+        let bytes = serde_json::json!({"_type": "BinaryString", "base64": "eA=="});
+        for (text, same) in [("x", true), ("xx", false), ("eA==", false)] {
+            let text = serde_json::json!(text);
+            for [left, right] in [[&text, &bytes], [&bytes, &text]] {
+                let equal = reconciliation_property_values_equal;
+                let equal = equal("PlayerRole", "Text", Some(left), Some(right));
+                assert_eq!(equal, same, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn values_studio_rewrites_while_loading_a_place_are_one_value() {
         let equal = |class: &str, name: &str, left: serde_json::Value, right: serde_json::Value| {
             reconciliation_property_values_equal(class, name, Some(&left), Some(&right))
@@ -12358,6 +12400,12 @@ mod never_serialized_properties {
             Some("14:00:00")
         );
         assert_eq!(canonical_time_of_day("noon"), None);
+        let turned = |x: f64, z: f64| {
+            let angles = serde_json::json!({"_type": "Vector3", "x": x, "y": -179.999_984, "z": z});
+            let half = serde_json::json!({"_type": "Vector3", "x": 0.0, "y": 180.0, "z": 90.0});
+            equal("DragDetector", "Orientation", angles, half)
+        };
+        assert!(turned(-0.0, 90.0) && !turned(1.0, 90.0) && !turned(0.0, -90.0));
 
         let table = |base64: &str| serde_json::json!({"_type": "BinaryString", "base64": base64});
         assert!(equal(

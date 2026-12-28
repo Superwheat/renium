@@ -2078,6 +2078,7 @@ impl Coordinator {
                     args,
                     expected_project: Some(&editor),
                     kept_stores: changes.editor.clone(),
+                    merged: None,
                 },
             )?;
             let took = Took::told(false, Some(&mut pushed.summary));
@@ -2961,6 +2962,7 @@ impl Coordinator {
                 args,
                 expected_project: None,
                 kept_stores: kept_stores.clone(),
+                merged: None,
             },
         )?;
         keep_order(&Took::told(false, Some(&mut summary)))?;

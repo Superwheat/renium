@@ -14,6 +14,26 @@ assert(contentAliases("MeshPart").meshid == "MeshContent")
 assert(contentAliases("ImageLabel").image == "ImageContent")
 assert(contentAliases("Beam") == contentAliases("Beam"), "content metadata must be cached by class")
 assert(contentAliases("Part").texture == nil and next(contentAliases("UnknownClass")) == nil)
+do
+	local findStart = assert(rbxDomSource:find("local function describeProperty(", 1, true))
+	local findEnd = assert(rbxDomSource:find("local function readProperty(", findStart, true))
+	local described = 0
+	local findDescriptor = luau.load(rbxDomSource:sub(findStart, findEnd - 1) .. "\nreturn findCanonicalPropertyDescriptor", {
+		environment = {
+			database = serde.decode("json", fs.readFile("tools/vendor/rbx-dom/rbx_dom_lua/src/database.json")),
+			PropertyDescriptor = { fromRaw = function(_, class, name)
+				described += 1
+				return { className = class, name = name }
+			end },
+		},
+	})()
+	for _ = 1, 2 do
+		assert(findDescriptor("Part", "Transparency").className == "BasePart")
+		assert(findDescriptor("Part", "size").name == "Size")
+		assert(findDescriptor("Part", "NoSuchProperty") == nil and findDescriptor("NoSuchClass", "Size") == nil)
+	end
+	assert(described == 2, "a property is described once for each class")
+end
 local contentTypes = { None = { Name = "None" }, Uri = { Name = "Uri" }, Object = { Name = "Object" } }
 local function content(uri)
 	return { __type = "Content", SourceType = if uri == "" then contentTypes.None else contentTypes.Uri, Uri = uri }
@@ -151,10 +171,14 @@ local dependencies = { BridgeScriptDocuments = { readSource = function(instance)
 	RbxDom = { getContentPropertyAliases = contentAliases,
 		getReferencePropertyNames = function(className) return if className == "SpringConstraint" then { "Attachment0", "Attachment1" } else {} end,
 		findCanonicalPropertyDescriptor = function(_, property)
-			return { dataType = "UDim", serialization = if property == "AbsoluteSize" then "DoesNotSerialize" else nil }
+			local saved = { AbsoluteSize = "DoesNotSerialize", MeshId = { Migrate = { To = "MeshContent" } }, Size = { SerializesAs = "size" } }
+			return { dataType = "UDim", serialization = saved[property] }
 		end } }
 dependencies.BridgeFollowers = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeFollowers.module.luau"),
 	{ environment = { game = testGame, workspace = workspace, script = { Parent = dependencies }, require = function(module) return module end } })()
+for name, isView in { AbsoluteSize = true, MeshId = true, Size = false, Transparency = false } do
+	assert(dependencies.BridgeFollowers.isView("Part", name) == isView, name)
+end
 local deferred = nil
 local capturedDelays = nil
 local function flushDeferred()
@@ -251,6 +275,9 @@ assert(tracker.serviceGeneration("ReplicatedStorage") == generation,
 assert(#tracker.drainChangeJournal("corner") == 0)
 for _ = 1, 100 do tracker.samplePropertyChange(terrain, "Decoration") end
 assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "failed synthetic reads must not invent edits")
+gui.CurrentAngle = 1
+gui.Changed:Fire("CurrentAngle")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation, "Studio turns a motor by itself, which it never saves")
 assert(#tracker.drainChangeJournal("corner") == 0)
 tracker.expectPropertyEvent(terrain, "Decoration", true)
 terrain.Changed:Fire("Decoration")
@@ -438,6 +465,39 @@ local colorJournal = tracker.drainChangeJournal("corner")
 assert(#colorJournal == 1 and colorJournal[1].properties.Color.value == mesh.Color)
 assert(colorJournal[1].properties.BrickColor == nil, "Replay must preserve exact Color, not the quantized BrickColor")
 generation += 1
+for _, defers in { false, true } do
+	deferred = {}
+	local edits = tracker.serviceGeneration("ReplicatedStorage")
+	local function write(target, beside, name, value)
+		if beside then
+			tracker.noteWriting(target, beside)
+		else
+			tracker.expectPropertyEvent(target, "Enabled", true)
+		end
+		target[name] = value
+		if defers then
+			table.insert(deferred, function() target.Changed:Fire(name) end)
+		else
+			target.Changed:Fire(name)
+		end
+	end
+	write(mesh, "Color", "Color", roblox.Color3.new(0.5, 0.25, if defers then 0.75 else 0.125))
+	write(gui, nil, if defers then "ResetOnSpawn" else "DisplayOrder", 3) -- nobody had read it
+	flushDeferred()
+	write(mesh, "Color", "Color", roblox.Color3.new(0.75, 0.25, if defers then 0.75 else 0.125)) -- the only one of a push
+	flushDeferred()
+	assert(tracker.serviceGeneration("ReplicatedStorage") == edits, "What a setter changed along became an edit")
+	write(mesh, "Transparency", "Color", roblox.Color3.new(0.125, 0.25, if defers then 0.75 else 0.5))
+	flushDeferred()
+	assert(tracker.serviceGeneration("ReplicatedStorage") == edits + 1, "No setter changes this value along")
+end
+deferred = nil
+generation += 1
+mesh.Color = roblox.Color3.new(0.25, 0.5, 0.125)
+mesh.Changed:Fire("Color")
+assert(tracker.serviceGeneration("ReplicatedStorage") == generation + 2, "An edit after the setter must still conflict")
+tracker.drainChangeJournal("corner")
+generation += 2
 for _, requested in { "FieldOfView", "MaxAxisFieldOfView", "DiagonalFieldOfView" } do
 	tracker.expectPropertyEvent(camera, requested, 85)
 	camera.FieldOfView += 1
@@ -710,9 +770,49 @@ print("Corner property tracking: 200 coupled writes, legacy writes, cancellation
 -- Keep the fallback workload above, then verify shared observation separately.
 testGame.ItemChanged = signal()
 tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
-tracker.configurePropertyCandidates({ Part = { "Transparency" }, StringValue = { "Value" }, MeshPart = { "CollisionFidelity" } })
+tracker.configurePropertyCandidates({ Part = { "Transparency" }, StringValue = { "Value" }, MeshPart = { "CollisionFidelity", "FluidFidelity" } })
 tracker.getState({})
 assert(testGame.ItemChanged:Count() == 1)
+do
+	-- Studio tells of a FluidFidelity through ItemChanged before it takes it.
+	local function take(value, token)
+		testGame.ItemChanged:Fire(mesh, "FluidFidelity")
+		if token then
+			token.writing = nil -- the setter ends here
+		end
+		assert(mesh.Changed:Count() == 1)
+		mesh.FluidFidelity = value
+		mesh.Changed:Fire("FluidFidelity")
+		assert(mesh.Changed:Count() == 0, "one signal tells what it became")
+	end
+	mesh.FluidFidelity = "Automatic"
+	take("UseCollisionGeometry")
+	resetPending()
+	take("Automatic")
+	local own = tracker.getState({})
+	assert(own.changeCount == 1, "Studio's own change is seen")
+	tracker.beginSuppress()
+	local token = tracker.expectPropertyEvent(mesh, "FluidFidelity", "UseCollisionGeometry")
+	token.writing = true
+	take("UseCollisionGeometry", token)
+	assert(tracker.serviceGeneration("ReplicatedStorage") == own.seq, "a push that takes it back is no change of Studio's")
+	tracker.endSuppress(0)
+	resetPending()
+	-- A push writes while nothing is tracked, and what the value was before it
+	-- tells nothing of a later signal.
+	tracker.stop()
+	sibling.Transparency = 0.5
+	tracker.expectPropertyEvent(sibling, "Transparency", 0)
+	sibling.Transparency = 0
+	tracker.getState({})
+	local before = tracker.serviceGeneration("ReplicatedStorage")
+	deferred = {}
+	tracker.noteWriting(sibling)
+	testGame.ItemChanged:Fire(sibling, "Transparency")
+	assert(tracker.serviceGeneration("ReplicatedStorage") == before, "a signal beside a write is no change where none is known")
+	flushDeferred()
+	deferred = nil
+end
 assert(moving.Changed:Count() == 0 and moving.AttributeChanged:Count() == 1)
 assert(value:GetPropertyChangedSignal("Parent"):Count() == 0)
 tracker.beginChangeJournal("shared", { "ReplicatedStorage" })
@@ -1352,9 +1452,15 @@ do
 	tracker.configurePropertyCandidates({ Part = {
 		"CFrame", "Position", "Orientation", "Rotation", "Color", "BrickColor", "Color3uint8",
 		"AssemblyLinearVelocity", "CurrentPhysicalProperties", "Flag", "Unset",
-	}, Beam = { "Texture", "TextureContent" } })
+	}, Beam = { "Texture", "TextureContent" }, DragDetector = { "Axis", "Orientation" }, AlignOrientation = { "CFrame", "PrimaryAxis" },
+		Attachment = { "CFrame", "WorldAxis" } })
 	tracker.getState({ reset = true })
 	local root = instance("Folder", "CanonicalBaselines")
+	local views = { DragDetector = { "Axis", "Orientation" }, AlignOrientation = { "PrimaryAxis", "CFrame" }, Attachment = { "WorldAxis", "CFrame" } }
+	for class, view in views do
+		view.instance = instance(class, `Viewed{class}`, root)
+		view.instance[view[1]], view.instance[view[2]] = "axis", "saved"
+	end
 	local parts, valuesByPart, readsByPart = {}, {}, {}
 	for i = 1, 100 do
 		local values = { CFrame = roblox.CFrame.new(i, 0, 0), Color = roblox.Color3.new(0.1, 0.2, 0.3), Flag = false }
@@ -1377,6 +1483,15 @@ do
 	add(root, storage, true)
 	tracker.endSuppress(0)
 	tracker.beginChangeJournal("canonical-baselines", { "ReplicatedStorage" })
+	for class, view in views do
+		testGame.ItemChanged:Fire(view.instance, view[1])
+		assert(#tracker.drainChangeJournal("canonical-baselines") == 0, class)
+		view.instance[view[1]], view.instance[view[2]] = "turned", "other"
+		testGame.ItemChanged:Fire(view.instance, view[1])
+		local records = tracker.drainChangeJournal("canonical-baselines")
+		assert(#records == 1 and records[1].properties[view[1]] == nil and records[1].properties[view[2]].value == "other",
+			`{class}.{view[1]} is only another view of {view[2]}`)
+	end
 	for _, part in parts do
 		local propertyReads = readsByPart[part]
 		assert(propertyReads.CFrame == 1 and propertyReads.Color == 1, "canonical baseline read more than once")
@@ -2968,10 +3083,16 @@ do
 
 	local many = made("Folder", "Many", storage)
 	for index = 1, 2049 do made("Part", `P{index}`, many) end
+	function many:GetChildren()
+		self.scans = (self.scans or 0) + 1
+		return self.children
+	end
 	for _, limit in { 2048, 2049 } do
 		context = start()
 		for index = 1, limit do testGame.ItemChanged:Fire(many.children[index], "Transparency") end
+		many.scans = 0
 		answer = scope(context)
+		assert(many.scans < 2, `naming {limit} siblings walked them {many.scans} times`)
 		assert(if limit == 2048 then #answer.touched.ReplicatedStorage == 2048 else answer.touched.ReplicatedStorage == "whole",
 			`{limit} touched instances`)
 		context.observer.stop()

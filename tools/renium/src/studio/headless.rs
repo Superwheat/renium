@@ -80,7 +80,7 @@ pub(crate) struct View {
 type Picture = (u32, u32, Vec<u8>);
 
 fn connect(port: u16, limit: Duration) -> std::io::Result<TcpStream> {
-    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), limit)
+    crate::daemon::transport::connect_here(&(Ipv4Addr::LOCALHOST, port).into(), limit)
 }
 
 /// How many seconds the renderer stays after a picture that came `gap` after
@@ -781,6 +781,7 @@ impl Session {
         sessions: &Path,
         place: &StudioReopenTarget,
     ) -> Result<Self> {
+        let _profile = crate::app::profile::span("headless Studio starts");
         fs::create_dir_all(sessions)?;
         let left = fs::read_dir(sessions)?.flatten().map(|left| left.path());
         let left = left.collect::<Vec<_>>();

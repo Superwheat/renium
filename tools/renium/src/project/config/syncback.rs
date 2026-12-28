@@ -1605,11 +1605,7 @@ fn syncback_nested_owner(
 }
 
 fn prefixed_nested_filter_project(loaded: &LoadedProject, prefix: &[String]) -> LoadedProject {
-    let mut filtered = LoadedProject {
-        path: loaded.path.clone(),
-        root: loaded.root.clone(),
-        project: loaded.project.clone(),
-    };
+    let mut filtered = loaded.clone();
     let escaped_prefix = escape_glob(&filter_path_segments(prefix));
     filtered.project.filters = loaded
         .project
@@ -2883,13 +2879,9 @@ pub fn syncback_project_adapters(loaded: &LoadedProject, check: bool) -> Result<
 }
 
 pub(super) fn stage_adapter_syncback_projection(loaded: &LoadedProject) -> Result<ProjectionStage> {
-    let mut project = loaded.project.clone();
-    project.adapters.clear();
-    stage_project(&LoadedProject {
-        path: loaded.path.clone(),
-        root: loaded.root.clone(),
-        project,
-    })
+    let mut loaded = loaded.clone();
+    loaded.project.adapters.clear();
+    stage_project(&loaded)
 }
 
 pub fn syncback_project_adapters_from_root(

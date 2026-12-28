@@ -1026,7 +1026,7 @@ impl MergedEdits {
         let staged = (staged, &*plan.changed_paths);
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
-            mut generated,
+            generated,
             read,
             mut summary,
         } = push_staged_project(
@@ -1042,6 +1042,7 @@ impl MergedEdits {
                 args,
                 expected_project: Some(project),
                 kept_stores: changes.editor.clone(),
+                merged: Some(&mut merged),
             },
         )?;
         if push_applied_nothing(&summary) {
@@ -1049,13 +1050,16 @@ impl MergedEdits {
         }
         let took = Took::told(false, Some(&mut summary));
         let order = studio_order::keep_order_taken(&state, order, [&merged, aligned], &took)?;
-        merged.entries.extend(generated.entries.clone());
+        let mut held = project.clone();
+        for (path, now) in &generated.entries {
+            held.entries.insert(path.clone(), now.clone());
+            if !changes.editor.contains(path) {
+                merged.entries.insert(path.clone(), now.clone());
+            }
+        }
         let written = generated.entries.keys().cloned().collect();
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;
-        generated
-            .entries
-            .retain(|path, _| !changes.editor.contains(path));
-        history.note_studio(&changes.editor, [project, &merged])?;
+        history.note_studio(&changes.editor, [&held, &merged])?;
         history.commit_push(project, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
@@ -1114,8 +1118,6 @@ impl MergedEdits {
             summary.insert("verified".into(), json!(false));
             return Ok((summary, None));
         }
-        let mut held = project.clone();
-        held.entries.extend(generated.entries);
         let paths = (stage.publish_paths(), &*unsent);
         remember_sent(context, bridge, paths, &held, (&settled, scripts))?;
         studio_order::stand_in_order(&mut merged, &order)?;

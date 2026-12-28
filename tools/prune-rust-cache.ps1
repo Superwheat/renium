@@ -11,6 +11,18 @@ if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) {
     exit 0
 }
 
+# Cargo does not see when the flags for C++ change, and would keep a Luau compiled
+# with the old ones.
+$flags = @(Select-String -Path ".cargo/config.toml" -Pattern "^CXXFLAGS").Line -join ""
+$record = Join-Path $TargetDir ".luau-flags"
+$recorded = if (Test-Path -LiteralPath $record) { (Get-Content -LiteralPath $record -Raw).Trim() } else { "" }
+if ($recorded -ne $flags) {
+    Get-ChildItem -Path "$TargetDir/*/*/mlua-sys-*", "$TargetDir/*/*/*/mlua-sys-*" -Directory -Force |
+        Remove-Item -Recurse -Force
+    Set-Content -LiteralPath $record -Value $flags
+    "Luau is compiled anew: $flags"
+}
+
 function Get-DirectoryBytes([string]$Path) {
     $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
     if ($null -eq $sum) { return [int64]0 }

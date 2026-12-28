@@ -812,6 +812,7 @@ fn compact_push_summary(
         "next",
         "note",
         "movedAlong",
+        "changedAlong",
         "collisionGroups",
         "sourceVerified",
         "sourceVerifyFailed",
@@ -889,6 +890,20 @@ fn compact_push_summary(
                 .iter()
                 .any(|key| summary.get(*key).is_some_and(automation_value_is_non_empty)));
     result.insert("verified".to_string(), Value::Bool(verified));
+    let unproven = summary.get(crate::studio::native::editor::UNPROVEN);
+    if let Some(Value::Array(named)) = unproven.filter(|_| !verified) {
+        let mut names = (named.iter().filter_map(Value::as_str))
+            .take(NAMED_UNWRITTEN)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if named.len() > NAMED_UNWRITTEN {
+            names = format!("{names} and {} more", named.len() - NAMED_UNWRITTEN);
+        }
+        let note = format!(
+            "Not verified: the open place does not show {names}; `rbx cmp studio` compares all of it"
+        );
+        crate::automation::reconcile::add_note(&mut result, note);
+    }
     result
 }
 
@@ -2439,7 +2454,7 @@ fn log_status_overrun(
 fn reconnect_wait(bridge: &BridgeServer) -> Duration {
     let started = crate::daemon::memory::uptime() < Duration::from_secs(3)
         && bridge.list_bridge_clients().is_empty()
-        && !crate::studio::diagnosis::studio_process_ids().is_empty();
+        && workflows::a_studio_may_connect();
     Duration::from_secs(if started { 2 } else { 0 })
 }
 
@@ -4705,7 +4720,11 @@ fn automation_live_operation_result(
     let _transition = transition
         .as_ref()
         .map(|transition| transition.lock_recover());
-    let restore_failed = |failure: automation::Failure| {
+    let restore_failed = |mut failure: automation::Failure| {
+        failure.0.m = format!(
+            "Live Sync is off, `rbx lon` starts it again: {}",
+            failure.0.m
+        );
         state
             .live_sync()
             .note_restore_failure(context, failure.0.m.clone());
@@ -4789,9 +4808,7 @@ fn automation_live_operation_result(
     if operation == op::LIVE_STATUS
         && let Some(message) = state.live_sync().restore_failure(context)
     {
-        daemon["error"] = json!(format!(
-            "Live Sync is off, `rbx lon` starts it again: {message}"
-        ));
+        daemon["error"] = json!(message);
     }
     Ok(merge_live_status(plugin, daemon, options.compact))
 }

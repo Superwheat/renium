@@ -8,7 +8,6 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use rayon::iter::{IntoParallelRefMutIterator as _, ParallelIterator as _};
 use rbx_dom_weak::types::VariantType as RbxVariantType;
 use rbx_reflection::DataType as RbxDataType;
 use serde::Deserialize;
@@ -756,23 +755,19 @@ fn high_level_context(
     if let (Some(loaded), Some(projection)) = (loaded.as_ref(), projection.as_ref()) {
         let listing = Listing::of(&src_root);
         let real_root = canonical_path(&src_root).unwrap_or_else(|_| src_root.clone());
-        let resolve = |source: &mut Option<PathBuf>| -> Result<()> {
+        let mut sources = config::StagedSources::of(loaded)?;
+        for source in &mut source_paths_by_index {
             let staged = source.take();
             let staged = staged
                 .as_ref()
                 .map(|path| path.strip_prefix(projection.root()));
             if let Some(Ok(relative)) = staged {
-                let path = config::staged_path_to_project_source(loaded, relative)?;
+                let path = sources.source_of(relative)?;
                 *source = Some(match path.strip_prefix(&src_root) {
                     Ok(below) if listing.has(&path) => real_root.join(below),
                     _ => canonical_path(&path).unwrap_or(path),
                 });
             }
-            Ok(())
-        };
-        match source_paths_by_index.len() {
-            0..256 => source_paths_by_index.iter_mut().try_for_each(resolve)?,
-            _ => (source_paths_by_index.par_iter_mut()).try_for_each(resolve)?,
         }
     }
 
@@ -4575,6 +4570,7 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
         if let (Some(stage_loaded), Some(stage_projection)) =
             (stage.loaded.as_ref(), stage.projection.as_ref())
         {
+            let mut sources = config::StagedSources::of(stage_loaded)?;
             for (_, source_path) in &mut result.source_paths {
                 let relative = source_path
                     .strip_prefix(stage_projection.root())
@@ -4585,7 +4581,7 @@ pub(super) fn bytecode_apply_property_batch(args: BytecodeApplyPropertyBatchArgs
                             stage_projection.root().display()
                         )
                     })?;
-                let canonical = config::staged_path_to_project_source(stage_loaded, relative)?;
+                let canonical = sources.source_of(relative)?;
                 let canonical_relative = canonical.strip_prefix(&stage.project_root)?;
                 *source_path = loaded.root.join(canonical_relative);
             }

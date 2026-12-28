@@ -214,6 +214,10 @@ impl Tree {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
                 instance.properties.insert("UniqueId".into(), unique_id(id));
+                if node.source.is_some() {
+                    let marker = json!(crate::settings::EXTERNAL_SOURCE_MARKER);
+                    instance.properties.insert("Source".into(), marker);
+                }
                 instance
             })
             .collect();
@@ -3128,11 +3132,16 @@ fn mapped_pull(
         ..sent
     };
     let held = with_unique_ids(&held)?;
-    let nodes = [&target[..1], target].map(|target| (target.to_vec(), Default::default()));
+    let places = [&target[..1], target].map(|target| config::ToldPlace {
+        target: target.to_vec(),
+        with_values: target.len() == 1,
+        with_below: false,
+        ignores_unknown: false,
+    });
     let mut moved = moved.clone();
     let of_service = moved.touched.get_mut(&target[0]).unwrap();
-    *of_service =
-        (of_service.take()).filter(|entries| entries.iter().all(|entry| in_a_store(entry, &nodes)));
+    *of_service = (of_service.take())
+        .filter(|entries| entries.iter().all(|entry| in_a_store(entry, &places)));
     for service in sent.files.iter().filter_map(|path| service_of(path)) {
         moved.touched.insert(service, None);
     }

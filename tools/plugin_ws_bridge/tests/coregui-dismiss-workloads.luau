@@ -1072,12 +1072,14 @@ do
 	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
 	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
 	assert(api.coveredBy() == "Effects.Poster", screen())
-	local world = gui("Frame", poster, "World", 0, -58, 1280, 720)
-	for index = 1, 50 do
-		gui("Frame", world, `Ball{index}`, index * 20, 100, 10, 10, { BackgroundTransparency = 0 })
-	end
-	assert(api.coveredBy() == nil and screen() == "Effects.Poster covers the screen", "a game drawn on it does not go by itself")
-	world:Destroy()
+	local before = new("ScreenGui", playerGui, { Name = "Before", DisplayOrder = 10 })
+	local icon = gui("TextButton", before, "Icon", 100, -50, 44, 44, { Text = "" })
+	assert(api.coveredBy() == "Effects.Poster", "an icon in the top bar stands before a loading screen as well")
+	icon.AbsolutePosition = Vector2.new(541, 299)
+	assert(api.coveredBy() == nil and screen() == "Effects.Poster covers the screen", "a game drawn behind its menu does not go by itself")
+	before.DisplayOrder = 8
+	assert(api.coveredBy() == "Effects.Poster", "a button behind a loading screen is not seen")
+	before:Destroy()
 	poster.ImageTransparency = 0.8
 	assert(screen() == nil, "it is fading out")
 	progress:Destroy()
@@ -1566,7 +1568,7 @@ do
 	local lacking = readScreen({ wait = "me@Coins>=1", seconds = 0 })
 	assert(string.find(lacking.state, "has no attribute Coins. Nearby: LocalPlayer.leaderstats.💰 Coins", 1, true), lacking.state)
 	assert(string.find(read("me.Coins"), "Nearby: LocalPlayer.leaderstats.💰 Coins, LocalPlayer@Gems", 1, true), read("me.Coins"))
-	local asked = api.explainMissing({ parent = "Players.Player1", name = "@gem", seconds = 5 })
+	local asked = api.explainMissing({ asked = { { "Players.Player1", "@gem" } }, seconds = 5 }).answers[1]
 	assert(string.find(asked.reason, "LocalPlayer has no attribute gem. Nearby: LocalPlayer@Gems", 1, true) and not asked.lasting)
 	coins.Name = "Coins"
 

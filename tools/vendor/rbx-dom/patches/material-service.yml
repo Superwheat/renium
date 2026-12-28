@@ -4,3 +4,5 @@ Change:
       Serialization:
         Type: SerializesAs
         As: Use2022MaterialsXml
+    Use2022MaterialsXml:
+      AliasFor: Use2022Materials

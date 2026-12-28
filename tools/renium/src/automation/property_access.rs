@@ -88,29 +88,24 @@ pub(crate) fn property_text_matches(
     else {
         return false;
     };
+    // The engine has NaN for the measures of a part without a mesh.
+    let same = |a: f64, b: f64| a.is_finite() && a == b || a.is_nan() && b.is_nan();
+    let single = |text: &str| text.trim().parse::<f32>().ok();
     match descriptor.data_type {
         DataType::Value(VariantType::Float32) => {
-            matches!((expected.parse::<f32>(), actual.parse::<f32>()), (Ok(a), Ok(b)) if a.is_finite() && a == b)
+            matches!((single(expected), single(actual)), (Some(a), Some(b)) if same(a.into(), b.into()))
         }
         DataType::Value(VariantType::Float64) => {
-            matches!((expected.parse::<f64>(), actual.parse::<f64>()), (Ok(a), Ok(b)) if a.is_finite() && a == b)
+            matches!((expected.parse::<f64>(), actual.parse::<f64>()), (Ok(a), Ok(b)) if same(a, b))
         }
         DataType::Value(VariantType::Int32 | VariantType::Int64) => {
             matches!((expected.parse::<i64>(), actual.parse::<i64>()), (Ok(a), Ok(b)) if a == b)
         }
         DataType::Value(VariantType::Vector3) => {
-            let vector = |text: &str| -> Option<[f32; 3]> {
-                let mut parts = text.split(',');
-                let mut values = [0.0; 3];
-                for value in &mut values {
-                    *value = parts.next()?.trim().parse::<f32>().ok()?;
-                    if !value.is_finite() {
-                        return None;
-                    }
-                }
-                parts.next().is_none().then_some(values)
-            };
-            matches!((vector(expected), vector(actual)), (Some(a), Some(b)) if a == b)
+            let vector = |text: &str| text.split(',').map(single).collect::<Option<Vec<_>>>();
+            let is_same = |(a, b): (&f32, &f32)| same((*a).into(), (*b).into());
+            matches!((vector(expected), vector(actual)), (Some(a), Some(b))
+                if a.len() == 3 && b.len() == 3 && a.iter().zip(&b).all(is_same))
         }
         _ => false,
     }

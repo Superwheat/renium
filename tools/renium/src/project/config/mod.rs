@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -59,9 +59,9 @@ pub(crate) use write_back::{
 };
 
 pub(crate) use projection::{
-    OwnFiles, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in, own_files,
-    projection_source_owner_paths, rewrite_staged_stores, services_of_source, services_of_sources,
-    stage_pushed, stage_some, stage_to_read,
+    OwnFiles, ToldPlace, files_of_service, goes_by_its_name, maps_into_service, metadata_files_in,
+    own_files, projection_source_owner_paths, rewrite_staged_stores, services_of_source,
+    services_of_sources, stage_pushed, stage_some, stage_to_read,
 };
 use projection::{
     adapter_target_script_path, compile_projection, file_target_destination, is_metadata_sidecar,
@@ -953,6 +953,18 @@ pub struct LoadedProject {
     pub path: PathBuf,
     pub root: PathBuf,
     pub project: ReniumProject,
+    owners: projection::KnownOwners,
+}
+
+impl LoadedProject {
+    pub(crate) fn new(path: PathBuf, root: PathBuf, project: ReniumProject) -> Self {
+        Self {
+            path,
+            root,
+            project,
+            owners: Default::default(),
+        }
+    }
 }
 
 pub struct ProjectionStage {
@@ -991,6 +1003,9 @@ struct StageRecord {
     /// The staged stores, changed here until the service is complete.
     #[serde(skip)]
     documents: BTreeMap<PathBuf, SettingsBytecode>,
+    /// The scripts that stand in the copy already.
+    #[serde(skip)]
+    standing: HashSet<PathBuf>,
 }
 
 impl StageRecord {
@@ -1075,6 +1090,9 @@ struct CachedProjection {
     project_hash: String,
     inputs: Arc<ProjectionInputs>,
     services: BTreeMap<String, Arc<StageRecord>>,
+    /// The scripts of services to compose anew that stand in the copy as at
+    /// their sources already.
+    standing: BTreeMap<String, HashSet<PathBuf>>,
 }
 
 impl ProjectionStage {
@@ -1647,12 +1665,24 @@ fn folder_project_along(
     owner: &Path,
     segments: &[String],
 ) -> Result<Option<(LoadedProject, usize)>> {
+    folder_project_among(loaded, owner, segments, |folder| {
+        folder_project(loaded, folder)
+    })
+}
+
+/// `folder_project_along` with what `project_in` says a folder is.
+fn folder_project_among<P: std::borrow::Borrow<LoadedProject>>(
+    loaded: &LoadedProject,
+    owner: &Path,
+    segments: &[String],
+    mut project_in: impl FnMut(&Path) -> Result<Option<P>>,
+) -> Result<Option<(P, usize)>> {
     if !maps_folder_projects(loaded)? {
         return Ok(None);
     }
     let mut folder = owner.to_path_buf();
     for (depth, segment) in segments.iter().enumerate() {
-        if let Some(project) = folder_project(loaded, &folder)? {
+        if let Some(project) = project_in(&folder)? {
             return Ok(Some((project, depth)));
         }
         let below = folder.join(segment);
@@ -1667,22 +1697,22 @@ fn folder_project_along(
         let name = script.and_then(|(_, stem, _)| stem);
         let name = name.as_deref().unwrap_or(segment);
         for entry in fs::read_dir(&folder)? {
-            if let Some(project) = folder_project(loaded, &entry?.path())?
-                && nested_project_name(&project) == name
+            if let Some(project) = project_in(&entry?.path())?
+                && nested_project_name(project.borrow()) == name
             {
                 return Ok(Some((project, depth + 1)));
             }
         }
         return Ok(None);
     }
-    Ok(folder_project(loaded, &folder)?.map(|project| (project, segments.len())))
+    Ok(project_in(&folder)?.map(|project| (project, segments.len())))
 }
 
 pub fn staged_path_to_project_source(
     loaded: &LoadedProject,
     staged_relative: &Path,
 ) -> Result<PathBuf> {
-    staged_segments_to_source(loaded, &path_segments(staged_relative), false)
+    StagedSources::of(loaded)?.source_of(staged_relative)
 }
 
 /// The file of the project that one in a staged copy is made from, for a
@@ -1701,43 +1731,86 @@ pub(crate) fn project_file_of(path: &Path) -> PathBuf {
     staged().unwrap_or_else(|| path.to_path_buf())
 }
 
-fn staged_segments_to_source(
-    loaded: &LoadedProject,
-    segments: &[String],
-    mounted: bool,
-) -> Result<PathBuf> {
-    let mut mappings = project_target_source_mappings(loaded, mounted)?;
-    mappings.sort_by_key(|mapping| std::cmp::Reverse(mapping.target.len()));
-    let mut owner = loaded.root.join(&loaded.project.source_root);
-    let mut rest = segments;
-    for mapping in mappings {
-        let mut target_segments = segments.to_vec();
-        if let Some((_, leaf, _)) = target_segments
-            .last()
-            .and_then(|file_name| infer_source_script(file_name, &mapping.naming))
+/// Leads the paths of a staged copy back to the files of its project, whose
+/// files are read once for all of them.
+pub(crate) struct StagedSources<'a> {
+    loaded: Cow<'a, LoadedProject>,
+    /// What the project maps, the longest target first.
+    mappings: Vec<ProjectTargetSourceMapping>,
+    /// The folders it came by, with those that are projects of their own.
+    folders: HashMap<PathBuf, Option<Arc<LoadedProject>>>,
+    nested: HashMap<PathBuf, StagedSources<'static>>,
+}
+
+impl<'a> StagedSources<'a> {
+    pub(crate) fn of(loaded: &'a LoadedProject) -> Result<Self> {
+        Self::mounted(Cow::Borrowed(loaded), false)
+    }
+
+    fn mounted(loaded: Cow<'a, LoadedProject>, mounted: bool) -> Result<Self> {
+        let mut mappings = project_target_source_mappings(&loaded, mounted)?;
+        mappings.sort_by_key(|mapping| std::cmp::Reverse(mapping.target.len()));
+        Ok(Self {
+            loaded,
+            mappings,
+            folders: HashMap::new(),
+            nested: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn source_of(&mut self, staged_relative: &Path) -> Result<PathBuf> {
+        self.of_segments(&path_segments(staged_relative))
+    }
+
+    fn of_segments(&mut self, segments: &[String]) -> Result<PathBuf> {
+        let mut owner = self.loaded.root.join(&self.loaded.project.source_root);
+        let mut rest = segments;
+        let above = segments.len().saturating_sub(1);
+        for ProjectTargetSourceMapping {
+            target,
+            source,
+            naming,
+        } in &self.mappings
         {
-            target_segments.pop();
-            if let Some(leaf) = leaf {
-                target_segments.push(leaf);
-            }
-        }
-        let target = mapping.target;
-        let source = mapping.source;
-        if target_segments.starts_with(&target) {
-            if source.is_file() {
-                if target_segments == target {
-                    return Ok(source);
-                }
+            if !segments[..above].starts_with(&target[..target.len().min(above)]) {
                 continue;
             }
-            owner = source;
-            rest = &segments[target.len()..];
-            break;
+            let script = (segments.last()).and_then(|name| infer_source_script(name, naming));
+            let instance = match script {
+                Some((_, leaf, _)) => [&segments[..above], leaf.as_slice()].concat(),
+                None => segments.to_vec(),
+            };
+            if instance.starts_with(target) {
+                if source.is_file() {
+                    if instance == *target {
+                        return Ok(source.clone());
+                    }
+                    continue;
+                }
+                owner.clone_from(source);
+                rest = &segments[target.len()..];
+                break;
+            }
         }
-    }
-    match folder_project_along(loaded, &owner, rest)? {
-        Some((nested, depth)) => staged_segments_to_source(&nested, &rest[depth..], true),
-        None => Ok(owner.join(rest.iter().collect::<PathBuf>())),
+        let (loaded, folders) = (&self.loaded, &mut self.folders);
+        let found = folder_project_among(loaded, &owner, rest, |folder| {
+            if let Some(known) = folders.get(folder) {
+                return Ok(known.clone());
+            }
+            let project = folder_project(loaded, folder)?.map(Arc::new);
+            folders.insert(folder.to_path_buf(), project.clone());
+            Ok(project)
+        })?;
+        let Some((nested, depth)) = found else {
+            return Ok(owner.join(rest.iter().collect::<PathBuf>()));
+        };
+        let nested = match self.nested.entry(nested.path.clone()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                new.insert(StagedSources::mounted(Cow::Owned((*nested).clone()), true)?)
+            }
+        };
+        nested.of_segments(&rest[depth..])
     }
 }
 
@@ -2067,20 +2140,27 @@ pub(crate) fn scripts_of_folder<T>(
     mut files: Vec<(PathBuf, T)>,
 ) -> Result<Vec<(PathBuf, T)>> {
     let project = &loaded.project;
-    let mut inner = projection::projection_source_owner_paths(loaded);
-    inner.retain(|owner| {
-        projection_path_contains(folder, owner) && !projection_path_contains(owner, folder)
-    });
+    let owners = projection::source_owners(loaded);
+    let at = projection_path_key(folder);
+    let inner = (owners.keys())
+        .filter(|owner| **owner != at && key_contains(&at, owner))
+        .collect::<Vec<_>>();
+    let staged = match project.sync_rules.is_empty() {
+        true => Vec::new(),
+        false => project_source_to_staged_relatives(loaded, folder)?,
+    };
     let mut kept = Vec::with_capacity(files.len());
     for (path, file) in files.drain(..) {
         let mut taken = (!project.glob_ignore_paths.is_empty()
             && projection::path_is_ignored(loaded, &path)?)
-            || (inner.iter()).any(|owner| projection_path_contains(owner, &path));
-        if !taken && !project.sync_rules.is_empty() {
-            for staged in project_source_to_staged_relatives(loaded, &path)? {
-                for rule in &project.sync_rules {
-                    taken |= projection::sync_rule_matches(rule, &staged)?;
-                }
+            || !inner.is_empty() && {
+                let key = projection_path_key(&path);
+                inner.iter().any(|owner| key_contains(owner, &key))
+            };
+        for staged in &staged {
+            let staged = staged.join(path.strip_prefix(folder)?);
+            for rule in &project.sync_rules {
+                taken = taken || projection::sync_rule_matches(rule, &staged)?;
             }
         }
         if !taken {
@@ -3202,11 +3282,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let loaded = LoadedProject {
-        path,
-        root,
-        project,
-    };
+    let loaded = LoadedProject::new(path, root, project);
     super::storage::prepare(&loaded, false)?;
     Ok(Some(loaded))
 }
@@ -3286,12 +3362,7 @@ pub(crate) fn is_mapped_from_around(loaded: &LoadedProject) -> bool {
     loaded.root.ancestors().skip(1).any(|folder| {
         let outer = own_project_file(folder).ok().flatten().and_then(|path| {
             let project = load_project_schema(&path, convert_rojo_project).ok()?;
-            let root = folder.to_path_buf();
-            Some(LoadedProject {
-                path,
-                root,
-                project,
-            })
+            Some(LoadedProject::new(path, folder.to_path_buf(), project))
         });
         outer.is_some_and(|outer| maps_project(&outer, &loaded.path))
     })
@@ -3303,11 +3374,7 @@ pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let loaded = LoadedProject {
-        path: path.to_path_buf(),
-        root,
-        project,
-    };
+    let loaded = LoadedProject::new(path.to_path_buf(), root, project);
     super::storage::prepare(&loaded, true)?;
     Ok(loaded)
 }
@@ -4517,13 +4584,12 @@ fn path_key(path: &Path) -> String {
     }
 }
 
-fn projection_path_contains(parent: &Path, child: &Path) -> bool {
-    let parent = projection_path_key(parent);
-    let child = projection_path_key(child);
-    child == parent
-        || child
-            .strip_prefix(&parent)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+/// Whether the path with the `projection_path_key` `child` is `parent` or in
+/// it.
+fn key_contains(parent: &str, child: &str) -> bool {
+    child
+        .strip_prefix(parent)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 fn ensure_writable_scope(scope: ConfigScope) -> Result<()> {
@@ -4941,6 +5007,63 @@ mod tests {
             assert_eq!(found.join(" "), more, "{project} {file}");
             let _ = fs::remove_dir_all(&root);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn many_staged_paths_are_led_to_the_files_each_is_led_to_alone() -> Result<()> {
+        let root = crate::tests::support::temp_dir("staged-sources");
+        let shared = json!({ "Shared": { "$path": "shared" }, "One": { "$path": "One.luau" } });
+        let place = json!({ "name": "Place", "tree": {
+            "$className": "DataModel",
+            "ReplicatedStorage": shared,
+            "ServerStorage": { "Lib": { "$path": "lib" } },
+        }});
+        let library = json!({ "name": "Named", "tree": { "$path": "src" } });
+        for (file, text) in [
+            ("default.project.json", place.to_string()),
+            ("lib/default.project.json", library.to_string()),
+            ("shared/Kit/default.project.json", library.to_string()),
+            ("lib/src/Main.luau", String::new()),
+            ("shared/Kit/src/Main.luau", String::new()),
+            ("shared/Main/init.luau", String::new()),
+            ("One.luau", String::new()),
+        ] {
+            let file = root.join(file);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, text)?;
+        }
+        let loaded = load_project(None, Some(&root))?;
+        let mut sources = StagedSources::of(&loaded)?;
+        for (staged, file) in [
+            ("ReplicatedStorage/One.luau", "One.luau"),
+            (
+                "ReplicatedStorage/Shared/Main/init.luau",
+                "shared/Main/init.luau",
+            ),
+            ("ReplicatedStorage/Shared/New.luau", "shared/New.luau"),
+            (
+                "ReplicatedStorage/Shared/Named/Main.luau",
+                "shared/Kit/src/Main.luau",
+            ),
+            (
+                "ReplicatedStorage/Shared/Named/In/New.luau",
+                "shared/Kit/src/In/New.luau",
+            ),
+            (
+                "ReplicatedStorage/Beside.luau",
+                "src/ReplicatedStorage/Beside.luau",
+            ),
+            ("ServerStorage/Lib/Main.luau", "lib/src/Main.luau"),
+            ("ServerStorage/Lib/New.luau", "lib/src/New.luau"),
+        ] {
+            let staged = Path::new(staged);
+            let found = sources.source_of(staged)?;
+            assert_eq!(found, staged_path_to_project_source(&loaded, staged)?);
+            let found = found.strip_prefix(&loaded.root)?;
+            assert_eq!(path_slash(found), file, "{}", staged.display());
+        }
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

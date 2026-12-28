@@ -1452,6 +1452,9 @@ pub(crate) fn verification_values_equal(
             name,
             "Velocity" | "RotVelocity" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity"
         ) && right.is_some()
+            && rbx_reflection_database::get().is_ok_and(|database| {
+                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BasePart")
+            })
         {
             return true;
         }

@@ -17,7 +17,7 @@ local function extract(first, after, environment, returned)
 	local finish = assert(source:find(after, start, true))
 	return luau.load(source:sub(start, finish - 1) .. "\nreturn " .. returned, { environment = environment })()
 end
-local writes, tokens = 0, 0
+local writes, tokens, written = 0, 0, nil
 local instance = { IsA = function() return false end }
 local write = extract("local function writePropertyForSync(", "local function setAttributeForSync(", {
 	typeof = function(value) return if type(value) == "table" then value.kind else typeof(value) end,
@@ -26,14 +26,16 @@ local write = extract("local function writePropertyForSync(", "local function se
 	readProperty = function() return true, current end,
 	valuesEqual = equal,
 	propertyValuesEqual = function(_, _, a, b) return equal(a, b) end,
-	writeProperty = function(_, _, value)
+	writeProperty = function(_, name, value)
 		writes += 1
+		written = name
 		if not equal(current, value) then current = value end
 		return true
 	end,
 	markLiveMutation = function() end,
+	BridgeFollowers = { beside = function() end },
 }, "writePropertyForSync")
-local ctx = { expectPropertyEvent = function() tokens += 1 end }
+local ctx = { expectPropertyEvent = function() tokens += 1 end, noteWriting = function() end }
 for _ = 1, 100 do
 	local before = current
 	assert(write(instance, "FontFace", desired, ctx))
@@ -42,6 +44,10 @@ for _ = 1, 100 do
 	assert(current.cache == "old", "rollback must restore the original cached face")
 end
 assert(writes == 400 and tokens == writes, "both synchronous writes need exact event expectations")
+for class, name in { Decal = "TextureContent", SurfaceAppearance = "ColorMapContent" } do
+	assert(write({ IsA = function(_, kind) return kind == class end }, "ColorMapContent", desired, ctx))
+	assert(written == name, `A {class} takes its picture as {written}`)
+end
 
 local destroyed = 0
 local roots

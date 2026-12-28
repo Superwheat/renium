@@ -51,6 +51,22 @@ Change:
     shape:
       AliasFor: Shape
 
+  TrussPart:
+    Style:
+      Serialization:
+        Type: SerializesAs
+        As: style
+    style:
+      AliasFor: Style
+
+  TriangleMeshPart:
+    FluidFidelity:
+      Serialization:
+        Type: SerializesAs
+        As: FluidFidelityInternal
+    FluidFidelityInternal:
+      AliasFor: FluidFidelity
+
   MeshPart:
     MeshId:
       Serialization:

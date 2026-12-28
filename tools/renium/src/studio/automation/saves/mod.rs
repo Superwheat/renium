@@ -11,6 +11,7 @@ use super::*;
 use crate::app::update::process_start_identity;
 use crate::automation::authorization::random_id;
 use crate::cli::Seed;
+use crate::daemon::transport::connect_here;
 use crate::studio::native::serializer::{restore_saves, separate_saves, separate_saves_port};
 use crate::system::LockRecover;
 use copy::{NumberKey, Object, ObjectKey, Real, Reply, Stores, Version};
@@ -322,14 +323,16 @@ fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
     Ok(())
 }
 
+/// The downloads of a place just opened hold up a request of Studio to its
+/// stores: in a big place by 1.5 s at 3 MB a second, and by 51 s at 0.5 MB.
 fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
     let result = bridge.call_for_runtime_with_timeout(
         "executeLuau",
-        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 25.0)?,
+        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 60.0)?,
         BridgeTarget::Edit,
         &edit,
-        Some(Duration::from_secs(27)),
+        Some(Duration::from_secs(62)),
     )?;
     ensure_luau_api_ok(&result)?;
     result["results"]
@@ -360,7 +363,7 @@ pub(crate) fn adopt(pid: u32) -> Result<()> {
         return Ok(());
     };
     let daemon = SocketAddr::from(([127, 0, 0, 1], port));
-    if TcpStream::connect_timeout(&daemon, Duration::from_millis(250)).is_ok() {
+    if connect_here(&daemon, Duration::from_millis(250)).is_ok() {
         return Ok(());
     }
     let session = session(pid, Default::default(), port, true)?;
@@ -516,7 +519,13 @@ impl Session {
             .probe
             .take()
             .map_or_else(Vec::new, |(_, arrived)| arrived);
-        let answers = answers?;
+        let answers = answers.map_err(|error| {
+            if format!("{error:#}").contains("timed out") {
+                anyhow!("Studio got no answer from its stores within a minute. Over a slow connection, the downloads of a place that still loads hold up these requests; start again when it has loaded")
+            } else {
+                error
+            }
+        })?;
         for (index, (kind, path)) in [
             ("Data store", "/v2/persistence/"),
             ("Ordered data store", "/v1/persistence/"),

@@ -11503,7 +11503,9 @@
           "Tags": [],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "MaxFrictionTorqueXml"
+              }
             }
           }
         },
@@ -11519,8 +11521,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "MaxFrictionTorque"
             }
           }
         },
@@ -11625,7 +11627,7 @@
         "LimitsEnabled": {
           "Bool": false
         },
-        "MaxFrictionTorqueXml": {
+        "MaxFrictionTorque": {
           "Float32": 0.0
         },
         "Radius": {
@@ -26847,7 +26849,9 @@
           ],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "value"
+              }
             }
           }
         },
@@ -26862,8 +26866,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Value"
             }
           }
         }
@@ -26902,7 +26906,7 @@
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "value": {
+        "Value": {
           "Float64": 0.0
         }
       }
@@ -36482,7 +36486,9 @@
           ],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "Health_XML"
+              }
             }
           }
         },
@@ -36523,8 +36529,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Health"
             }
           }
         },
@@ -37127,14 +37133,14 @@
         "EvaluateStateMachine": {
           "Bool": true
         },
+        "Health": {
+          "Float32": 100.0
+        },
         "HealthDisplayDistance": {
           "Float32": 100.0
         },
         "HealthDisplayType": {
           "Enum": 0
-        },
-        "Health_XML": {
-          "Float32": 100.0
         },
         "HipHeight": {
           "Float32": 0.0
@@ -43561,7 +43567,9 @@
           ],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "value"
+              }
             }
           }
         },
@@ -43576,8 +43584,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Value"
             }
           }
         }
@@ -43616,7 +43624,7 @@
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "value": {
+        "Value": {
           "Int64": 0
         }
       }
@@ -43954,7 +43962,7 @@
         "EnableFluidForces": {
           "Bool": true
         },
-        "FluidFidelityInternal": {
+        "FluidFidelity": {
           "Enum": 0
         },
         "FormFactor": {
@@ -48110,8 +48118,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Use2022Materials"
             }
           }
         },
@@ -48288,7 +48296,7 @@
         "UniqueId": {
           "UniqueId": "00000000000000000000000000000000"
         },
-        "Use2022MaterialsXml": {
+        "Use2022Materials": {
           "Bool": false
         },
         "WoodName": {
@@ -49556,7 +49564,7 @@
         "EnableFluidForces": {
           "Bool": true
         },
-        "FluidFidelityInternal": {
+        "FluidFidelity": {
           "Enum": 0
         },
         "FrontParamA": {
@@ -51501,7 +51509,7 @@
         "EnableFluidForces": {
           "Bool": true
         },
-        "FluidFidelityInternal": {
+        "FluidFidelity": {
           "Enum": 0
         },
         "FormFactor": {
@@ -54172,7 +54180,7 @@
         "EnableFluidForces": {
           "Bool": true
         },
-        "FluidFidelityInternal": {
+        "FluidFidelity": {
           "Enum": 0
         },
         "FormFactor": {
@@ -87485,7 +87493,9 @@
           ],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "FluidFidelityInternal"
+              }
             }
           }
         },
@@ -87500,8 +87510,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "FluidFidelity"
             }
           }
         },
@@ -87659,7 +87669,9 @@
           ],
           "Kind": {
             "Canonical": {
-              "Serialization": "DoesNotSerialize"
+              "Serialization": {
+                "SerializesAs": "style"
+              }
             }
           }
         },
@@ -87674,8 +87686,8 @@
             "NotScriptable"
           ],
           "Kind": {
-            "Canonical": {
-              "Serialization": "Serializes"
+            "Alias": {
+              "AliasFor": "Style"
             }
           }
         }
@@ -87883,6 +87895,9 @@
         "SourceAssetId": {
           "Int64": -1
         },
+        "Style": {
+          "Enum": 0
+        },
         "Tags": {
           "Tags": []
         },
@@ -87910,9 +87925,6 @@
             0.0,
             0.0
           ]
-        },
-        "style": {
-          "Enum": 0
         }
       }
     },
@@ -90868,7 +90880,7 @@
         "EnableFluidForces": {
           "Bool": true
         },
-        "FluidFidelityInternal": {
+        "FluidFidelity": {
           "Enum": 0
         },
         "FormFactor": {

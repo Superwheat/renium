@@ -79,7 +79,7 @@ expression: "DomViewer::new().view_children(&decoded)"
       PhysicalProperties: Default
     EnableFluidForces:
       Bool: true
-    FluidFidelityInternal:
+    FluidFidelity:
       Enum: 0
     FormFactor:
       Enum: 3
@@ -289,7 +289,7 @@ expression: "DomViewer::new().view_children(&decoded)"
       PhysicalProperties: Default
     EnableFluidForces:
       Bool: true
-    FluidFidelityInternal:
+    FluidFidelity:
       Enum: 0
     FormFactor:
       Enum: 3

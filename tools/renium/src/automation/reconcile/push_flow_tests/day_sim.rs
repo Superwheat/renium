@@ -482,7 +482,7 @@ fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Resul
 fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
-    input: &MutationInput<'_>,
+    input: &mut MutationInput<'_>,
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
@@ -655,23 +655,7 @@ fn take_push(
         }
     }
     clear_dangling_references(studio);
-    let generated = crate::automation::reconcile::redirect_staged_settings_writes(
-        &mut changes,
-        stage,
-        input
-            .args
-            .link_project_root
-            .as_deref()
-            .context("no project")?,
-        input.expected_project,
-        input.kept_stores,
-    )?;
-    for write in &changes.settings_writes {
-        if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
-            crate::system::files::atomic_write_file(&write.path, write.store_bytes()?)?;
-        }
-    }
-    Ok(generated)
+    input.written(&mut changes)
 }
 
 impl<'a> Day<'a> {
@@ -1086,11 +1070,11 @@ impl<'a> Day<'a> {
         let proved = !self.counter.is_multiple_of(4);
         let receipts = self.counter.is_multiple_of(2);
         MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 sent.set(true);
                 let imports = !input.plan.initial_native_services.is_empty();
                 IMPORTED.set(imports.then(capture_requests));
-                let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &input)?;
+                let (generated, read) = take_push(&scopes, &mut studio.borrow_mut(), &mut input)?;
                 note_studio(&tracker, &studio.borrow());
                 let mut summary = summary(false);
                 if proved {

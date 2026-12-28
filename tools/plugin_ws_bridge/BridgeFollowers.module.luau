@@ -2,9 +2,42 @@ local RbxDomModule = require(script.Parent.RbxDom)
 local BridgeFollowers = {}
 
 -- What Studio changes along with a value a push writes: the parts joined to a
--- moved part, for which it raises no event, and what a scaled model holds. A
--- push keeps what they held before its writes.
-export type Followers = { instances: { Instance }, before: { [Instance]: { [string]: any } } }
+-- moved part, for which it raises no event, what a scaled model holds, and
+-- another saved value of the same instance, which `beside` names. A push keeps
+-- what they held before its writes.
+export type Followers = {
+	instances: { Instance },
+	before: { [Instance]: { [string]: any } },
+	beside: { [Instance]: { [string]: boolean } },
+}
+
+-- By the name and class of a value, the one that its setter changes too, or
+-- that it sets the bounds of.
+local BESIDE: { [string]: { [string]: string } } = {
+	AcousticSimulationEnabled = { AudioEmitter = "SimulationFidelity", AudioListener = "SimulationFidelity" },
+	BinType = { HopperBin = "TextureContent" },
+	LimitEnabled = { TorsionSpringConstraint = "LimitsEnabled" },
+	LimitsEnabled = { TorsionSpringConstraint = "LimitEnabled" },
+	MaxHealth = { Humanoid = "Health" },
+	MaxValue = { DoubleConstrainedValue = "Value", IntConstrainedValue = "Value" },
+	MeshContent = { SpecialMesh = "MeshType" },
+	MeshId = { SpecialMesh = "MeshType" },
+	MinValue = { DoubleConstrainedValue = "Value", IntConstrainedValue = "Value" },
+	OverlayTextureContent = { CharacterMesh = "OverlayTextureId" },
+	OverlayTextureId = { CharacterMesh = "OverlayTextureContent" },
+	PressedThreshold = { InputBinding = "ReleasedThreshold" },
+	PrimaryAxisOnly = { AlignOrientation = "AlignType" },
+	PrimaryTangentAxis = { LinearVelocity = "SecondaryTangentAxis" },
+	SimulationFidelity = { AudioEmitter = "AcousticSimulationEnabled", AudioListener = "AcousticSimulationEnabled" },
+	Steer = { VehicleSeat = "SteerFloat" },
+	SteerFloat = { VehicleSeat = "Steer" },
+	TextureContent = { SpecialMesh = "MeshType" },
+	TextureId = { SpecialMesh = "MeshType" },
+	Throttle = { VehicleSeat = "ThrottleFloat" },
+	ThrottleFloat = { VehicleSeat = "Throttle" },
+	VRTiltAndRollEnabled = { Camera = "CFrame" },
+	VelocityConstraintMode = { LinearVelocity = "ForceLimitMode" },
+}
 
 local PLACE = { "CFrame" }
 local JOINT = { "C0", "C1" }
@@ -24,7 +57,49 @@ local SCALED_TYPES = {
 }
 
 function BridgeFollowers.new(): Followers
-	return { instances = {}, before = {} }
+	return { instances = {}, before = {}, beside = {} }
+end
+
+-- Whether a value is only another view of what is saved, as the axes of an
+-- attachment are. Enabled is saved under other names.
+function BridgeFollowers.isView(className: string, name: string): boolean
+	local descriptor = RbxDomModule.findCanonicalPropertyDescriptor(className, name)
+	local saved = descriptor and descriptor.serialization
+	return name ~= "Enabled" and (saved == "DoesNotSerialize" or type(saved) == "table" and saved.Migrate ~= nil)
+end
+
+-- The value that a write of `name` can change too, and what it holds now.
+function BridgeFollowers.beside(instance: Instance, name: string, read): (string?, any)
+	local classes = BESIDE[name]
+	local beside = if classes ~= nil then classes[instance.ClassName] else nil
+	if beside == nil then
+		return nil, nil
+	end
+	return beside, select(2, read(instance, beside))
+end
+
+-- Whether the value `name` goes ahead of those that it can change.
+function BridgeFollowers.leads(name: string): boolean
+	return BESIDE[name] ~= nil
+end
+
+-- Called after a write that could change the value `name` of `instance` too,
+-- which was `old`.
+function BridgeFollowers.noteBeside(followers: Followers, instance: Instance, name: string, old: any, read)
+	if select(2, read(instance, name)) == old then
+		return
+	end
+	local before = followers.before[instance]
+	if before == nil then
+		before = {}
+		followers.before[instance] = before
+		table.insert(followers.instances, instance)
+	end
+	if before[name] == nil then
+		before[name] = old
+		followers.beside[instance] = followers.beside[instance] or {}
+		followers.beside[instance][name] = true
+	end
 end
 
 function BridgeFollowers.mayLead(name: string): boolean

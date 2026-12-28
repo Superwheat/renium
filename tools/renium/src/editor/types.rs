@@ -666,6 +666,14 @@ impl EditorPropertyChange {
         }
     }
 
+    /// Whether it gives and takes no value by its name.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.properties.is_empty()
+            && self.reset_properties.is_empty()
+            && self.attributes.is_empty()
+            && self.deleted_attributes.is_empty()
+    }
+
     /// Drops the values `names` lists, but what a mesh is cooked into anew
     /// when another value of the row cooks it.
     fn leave_out(&mut self, names: &[String]) {
@@ -740,12 +748,7 @@ impl EditorChangeSet {
     }
 
     pub(crate) fn drop_empty_rows(&mut self) {
-        self.property_changes.retain(|change| {
-            !change.properties.is_empty()
-                || !change.reset_properties.is_empty()
-                || !change.attributes.is_empty()
-                || !change.deleted_attributes.is_empty()
-        });
+        self.property_changes.retain(|change| !change.is_empty());
     }
 
     /// Leaves of the rows of `edited` instances the values the edit gave
@@ -798,7 +801,8 @@ impl EditorChangeSet {
                 }
             }
         }
-        self.drop_empty_rows();
+        // A whole row takes Studio's attributes away, also without a value.
+        (self.property_changes).retain(|change| change.attributes_complete || !change.is_empty());
     }
 
     /// Makes each `edited` instance a mere lookup.
@@ -872,31 +876,32 @@ impl EditorChangeSet {
         }
     }
 
-    /// Gives a few instances of the store at `path`, in what this push writes
-    /// there, values read from Studio: `edit` reads each instance it changes
-    /// whole first,
-    /// and says whether it changed any. The store is never whole in memory.
+    /// Gives a few instances of the store at `path` values read from Studio, in
+    /// what this push writes there, or as it is `held` where it writes nothing:
+    /// `edit` reads each instance it changes whole first, and says whether it
+    /// changed any. The store is never whole in memory.
     pub(crate) fn edit_store_values(
         &mut self,
         path: PathBuf,
+        held: &Path,
         edit: impl FnOnce(&mut SettingsBytecode, &mut ReadRows<'_>) -> Result<bool>,
     ) -> Result<()> {
         use crate::settings::bytecode::property_edit::{
             decode_for_property_edit, read_for_property_edit,
         };
         let at = (self.settings_writes.iter()).position(|write| write.path == path);
-        let held = at.map(|at| self.settings_writes.swap_remove(at));
-        let written = held.is_some();
-        let read_before = held.as_ref().is_some_and(|write| write.reads_studio);
-        let (expected_hash, mut document, mut rows) = match held {
+        let write = at.map(|at| self.settings_writes.swap_remove(at));
+        let written = write.is_some();
+        let read_before = write.as_ref().is_some_and(|write| write.reads_studio);
+        let (expected_hash, mut document, mut rows) = match write {
             Some(write) if !write.is_partial => (write.expected_hash, write.document, None),
             Some(write) => {
                 let (document, rows) = decode_for_property_edit(write.store_bytes()?)?;
                 (write.expected_hash, document.into(), Some(rows))
             }
             None => {
-                let expected_hash = super::sync::settings_file_hash(&path)?;
-                let (document, rows) = read_for_property_edit(&path)?;
+                let expected_hash = super::sync::settings_file_hash(held)?;
+                let (document, rows) = read_for_property_edit(held)?;
                 (expected_hash, document.into(), Some(rows))
             }
         };
@@ -1538,6 +1543,16 @@ pub(crate) struct FoundValues {
     pub(crate) reordered: HashMap<String, Option<Vec<Vec<String>>>>,
     pub(crate) store: Option<Vec<u8>>,
     pub(crate) values: HashMap<(String, String), Option<Value>>,
+    /// The ids of what told that, also where none of it could be read.
+    pub(crate) told: HashSet<String>,
+}
+
+impl FoundValues {
+    /// Whether Studio is known to have changed nothing of the instance at
+    /// `path` since the last sync.
+    pub(crate) fn leaves(&self, path: &[String]) -> bool {
+        (self.own_places.as_ref()).is_some_and(|places| !places.contains(path))
+    }
 }
 
 pub(crate) struct StoreWrite {
@@ -1585,6 +1600,12 @@ impl EditorSettingsWrite {
             reads_studio: false,
             bytes: OnceLock::new(),
         }
+    }
+
+    /// Writes `store` instead, which is more than the `document` says.
+    pub(crate) fn take_store(&mut self, store: Vec<u8>) {
+        self.is_partial = true;
+        self.bytes = store.into();
     }
 
     /// The bytes of the store this write publishes.

@@ -82,7 +82,7 @@ fn is_worker(command_line: &str) -> bool {
     subcommand(command_line).is_some_and(|command| WORKERS.contains(&command))
 }
 
-pub(super) fn subcommand(command_line: &str) -> Option<&str> {
+pub(crate) fn subcommand(command_line: &str) -> Option<&str> {
     let line = command_line.trim_start();
     let arguments = match line.strip_prefix('"') {
         Some(quoted) => quoted.split_once('"').map(|(_, rest)| rest),
@@ -95,7 +95,7 @@ pub(super) fn subcommand(command_line: &str) -> Option<&str> {
 
 /// Every other Renium process on the machine, with its command line.
 #[cfg(windows)]
-fn other_processes() -> Vec<(u32, String)> {
+pub(crate) fn other_processes() -> Vec<(u32, String)> {
     super::renium_processes()
         .into_iter()
         .map(|(pid, image)| {
@@ -108,7 +108,7 @@ fn other_processes() -> Vec<(u32, String)> {
 /// Every other Renium process on the machine, with its command line. A list
 /// that `ps` does not give counts as one: nothing is known to be idle.
 #[cfg(unix)]
-fn other_processes() -> Vec<(u32, String)> {
+pub(crate) fn other_processes() -> Vec<(u32, String)> {
     let listed = Command::new("ps")
         .args(["-axww", "-o", "pid=,args="])
         .output()

@@ -261,7 +261,9 @@ impl HeldValues {
         });
         let values = values.chain(self.none.into_iter().map(|name| (name, None)));
         let values = values.map(|(name, value)| ((id.to_string(), name), value));
-        found.lock_recover().values.extend(values);
+        let mut found = found.lock_recover();
+        found.values.extend(values);
+        found.told.insert(id.to_string());
     }
 }
 
@@ -1730,12 +1732,24 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Whether a push of `args` gives instances that somebody chose all that the
+/// files have of them, defaults too.
+fn sends_whole_instances(args: &PushEditorChangesArgs, changes: &EditorChangeSet) -> bool {
+    args.found.is_some()
+        && args.chooses_by_id()
+        && !args.exact_target_ids
+        && args.edited_values.is_empty()
+        && !changes.files_to_studio_filters_active
+}
+
 /// Has Studio tell with the `targets` what it holds where `changes` give values,
-/// at the `places` alone if there are such.
+/// and what is no default where they are `whole`, at the `places` alone if there
+/// are such.
 fn ask_for_values(
     targets: &mut [Value],
     changes: &EditorChangeSet,
     places: Option<&HashSet<Vec<String>>>,
+    whole: bool,
 ) {
     let is_asked = |target: &Value| {
         let path = Vec::deserialize(&target["pathSegments"]);
@@ -1749,7 +1763,8 @@ fn ask_for_values(
         let row = row.filter(|_| target["kind"] == "property" && is_asked(target));
         if let Some(row) = row {
             let attributes = row.attributes.keys().chain(&row.deleted_attributes);
-            let all = row.attributes_complete.then(|| "@".to_string());
+            let all = (row.attributes_complete).then(|| ["@", "*"].map(str::to_string));
+            let all = all.into_iter().flatten().take(1 + usize::from(whole));
             let names = (row.properties.keys().chain(&row.reset_properties).cloned())
                 .chain(attributes.map(|name| format!("@{name}")))
                 .chain(all);
@@ -1777,7 +1792,12 @@ fn complete_targets(
         && args.sends_parts_of_stores()
         && let Some(found) = &args.found
     {
-        ask_for_values(targets, changes, found.lock_recover().own_places.as_ref());
+        ask_for_values(
+            targets,
+            changes,
+            found.lock_recover().own_places.as_ref(),
+            sends_whole_instances(args, changes),
+        );
     }
     let tells = sends_an_edit(args) || names_files(args);
     for change in changes.instance_changes.iter().filter(|_| tells) {
@@ -6226,9 +6246,13 @@ pub(crate) fn take_unretained_writes(
 /// makes, so that the plugin got it only where that part was out of reach.
 fn waits_for_native(row: &Value) -> bool {
     let [class, name] = ["className", "name"].map(|key| row[key].as_str().unwrap_or_default());
-    row["kind"] != "attribute"
-        && (super::native_roots::is_property(class, name)
-            || super::native_geometry::is_mesh_geometry_property(class, name))
+    row["kind"] != "attribute" && is_native_property(class, name)
+}
+
+/// Whether Renium's native part writes the property `name` of a `class`.
+pub(crate) fn is_native_property(class: &str, name: &str) -> bool {
+    super::native_roots::is_property(class, name)
+        || super::native_geometry::is_mesh_geometry_property(class, name)
 }
 
 /// Leaves fields to the next push, which finds them changed: neither the last
@@ -6561,6 +6585,20 @@ fn push_with_root_availability(
     )
 }
 
+/// Leaves out of a push of files what Studio holds already, by the last sync
+/// and by what the push found.
+fn leave_held_values(changes: &mut EditorChangeSet, args: &PushEditorChangesArgs) -> Result<()> {
+    if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
+        && args.edited_values.is_empty()
+    {
+        let whole = sends_whole_instances(args, changes);
+        let leave = crate::automation::reconcile::leave_held_values;
+        leave(changes, &last.state, &mut found.lock_recover(), whole)?;
+        super::native_roots::normalize_resets(changes)?;
+    }
+    Ok(())
+}
+
 /// Sends the `changes` of a push, the first of them with what begins its
 /// `transaction` in Studio. What is left unchecked goes with its commit.
 fn send_changes(
@@ -6707,6 +6745,7 @@ fn push_with_reader_platform(
             filtered,
         });
     }
+    leave_held_values(&mut changes, &args)?;
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
     } else {
@@ -6991,14 +7030,13 @@ fn push_with_reader_platform(
         let phase_started = Instant::now();
         {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-            let src_root = &args.project.src_root;
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
-                src_root,
+                &args.project.src_root,
                 transaction_id,
             )?;
-            super::followers::adopt(bridge, &mut changes, src_root, transaction_id, &mut summary)?;
+            super::followers::adopt(bridge, &mut changes, &args, transaction_id, &mut summary)?;
             if let Some(finalize_settings) = finalize_settings {
                 finalize_settings(&mut changes)?;
             }
@@ -13153,7 +13191,10 @@ mod saved_field_review_tests {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .map(|row| row["properties"].as_object().map_or(0, Map::len))
+                            .map(|row| {
+                                let reset = row["resetProperties"].as_array().map_or(0, Vec::len);
+                                row["properties"].as_object().map_or(0, Map::len) + reset
+                            })
                             .sum();
                         json!({"ok":true,"verifyOnly":true,"errors":0,"verified":count,"verifyMismatches":[]})
                     }
@@ -14102,6 +14143,8 @@ mod saved_field_review_tests {
                 path_segments: vec!["ReplicatedStorage".into(), "Points".into()],
                 path_ordinals: vec![1, 1],
                 properties: Map::from_iter([("Value".into(), named)]),
+                // No reflection knows the default of these.
+                reset_properties: vec!["Tags".into(), "TextureContent".into()],
                 ..Default::default()
             }],
             ..Default::default()
