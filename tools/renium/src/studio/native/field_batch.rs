@@ -186,10 +186,12 @@ impl<E: Copy> Targets<E> {
         Ok(Self { nodes, ends })
     }
 
-    /// Adds an instance right below the DataModel and gives its place.
-    #[cfg(windows)]
-    pub(super) fn add_root(&mut self, entry: E) -> usize {
-        self.nodes.push((entry, 0));
+    /// Adds an instance below a target, or right below the DataModel, and gives
+    /// its place.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn add(&mut self, above: Option<usize>, entry: E) -> usize {
+        let above = above.map_or(0, |target| self.ends[target]);
+        self.nodes.push((entry, above));
         self.ends.push(self.nodes.len());
         self.ends.len() - 1
     }

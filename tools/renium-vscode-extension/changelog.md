@@ -73,6 +73,9 @@
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 - **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
 - **Tests with separate saves on a Mac.** `--saves copy`, `--saves fresh`, `--seed`, and `--block-http` of `rbx play` and `rbx test` work on Macs with an Apple chip too: the game reads its real saves, and what it writes stays in a throwaway copy. Before, Renium refused them there.
+- **Packages on a Mac.** `rbx pd`, `rbx pp`, and `rbx pu` work there too, and a push can change what is inside a linked package.
+- **Requests under Studio's login on a Mac.** Uploads work there without an API key, `rbx publish` takes `--as new` and, in a Studio with a window, `--as ID`, and `rbx access call HttpRbxApiService` sends requests.
+- **Updating packages of other owners.** `rbx pu` also updates packages that somebody else owns, such as those from the Creator Store. It refused them.
 
 ### Bug fixes
 
@@ -153,7 +156,16 @@
 - **Files of a package that its project file does not map.** A pull that changed a script beside a package with its own `default.project.json` deleted the scripts in it that this file leaves out, such as its tests. They stay now, and the package gets no store of its own unless something in it needs one.
 - **Model files that the project tree names.** `rbx pi` stopped with "Projected model no longer contains its canonical root" when the tree names a `.rbxm` or `.rbxmx` file by its `$path`. A model with references could also fail to build where its instance has another name in the tree. A model file whose instances did not change stays byte for byte as it is.
 - **`--project` with one of several project files.** `rbx bep --project test.project.json` built `default.project.json` when both stood in one folder, and said nothing. Every command goes by the file you name now.
+- **Updating Roblox packages on Windows.** `rbx pu` failed with an error inside Studio since Studio changed in October. It puts the newest version of the package in place again, and `rbx pp`, which called Studio the same way, is repaired along with it. When Roblox refuses, both say why, and `rbx pd` no longer calls a package changed that nobody touched.
 - **Several commands right after an update on Windows.** When several commands needed Studio at the same moment for the first time, some failed with "Access is denied".
+- **Slow calls of `rbx access`.** It gave up after 5 s while the call went on in Studio, so the answer to a slow web request was lost. It now waits as long as Studio does. `GetAsync`, `PostAsync`, and `GetDocumentationUrl` of `HttpRbxApiService`, which Studio no longer answers, are gone from its list.
+- **Places under `/tmp` and `/var` on a Mac.** `--place` and `rbx so` did not find an open place whose path leads through a link, as these two folders do.
+- **Games drawn on the interface.** `rbx play -s` and `rbx test` took a game drawn on a full-screen interface, or a menu whose buttons stand in another `ScreenGui`, for a loading screen and waited up to 30 s. They start at once.
+- **Players who fall out of the map.** A game with a character of its own can let the player's first one fall. `rbx play -s` no longer waits 10 s for it.
+- **Published places after a crash.** In a folder without a place of its own, `rbx ro` opened a local place built from the files after Studio had crashed. It opens the published place again.
+- **Escape in a test.** `rbx inp key Escape` said that nothing changed when it closed the Roblox menu, as it looked before the menu was gone.
+- **Parts below an instance with an empty name.** They can be read and edited. One such mesh also kept all others of a place from being loaded.
+- **A Studio beside another background process.** When a background process with a data folder of its own ran on the computer, a Studio could connect to that one, and `rbx so` ended after two minutes with "has not connected". It goes to the one that opened it.
 - **Ready for the next Studio on Windows.** In Studio 0.752, which Roblox hands out early so far, calls under Studio's login (`rbx access call HttpRbxApiService`) and uploads with it ended with 0xE413, every test loaded all of Studio's own panels first, and a test that ended while its game made a mesh could leave Studio hanging. Renium now finds what it needs for these in 0.752 as well.
 
 ## 0.7.8 - 2026-12-28

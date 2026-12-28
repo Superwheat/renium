@@ -5294,7 +5294,8 @@ fn package_action_result(
         let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &runtime.runtime_id)?;
         (runtime.runtime_id, pid)
     };
-    let title = crate::studio::input::studio_window_title(pid)?;
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &runtime_id)?;
+    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
     let action = match operation {
         op::PACKAGE_DESYNC => crate::studio::native::serializer::PackageAction::Desync,
         op::PACKAGE_PUBLISH => crate::studio::native::serializer::PackageAction::Publish,
@@ -5308,6 +5309,7 @@ fn package_action_result(
         bridge,
         &path_segments,
         &path_ordinals,
+        action,
         &runtime_id,
         remaining,
     )?;

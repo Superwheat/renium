@@ -66,7 +66,7 @@ fn response_limit(request: &super::Request) -> Duration {
         op::PERFORMANCE_MONITOR => Duration::from_secs(60),
         op::STUDIOS if request.p["killOrphans"] == true => Duration::from_secs(60),
         op::STUDIOS => status_response_limit(request.p["waitSeconds"].as_f64().unwrap_or(1.0)),
-        op::CAP | op::PROPERTY_ACCESS => Duration::from_secs(5),
+        op::CAP => Duration::from_secs(5),
         // It reads and notes files, which can take seconds on a busy computer.
         op::BIND => Duration::from_secs(30),
         op::STUDIO_STATUS => status_response_limit(
@@ -108,6 +108,9 @@ fn the_client_outwaits_the_longest_run_and_the_wait_for_a_studio() {
         json!({ "v": 1, "id": 1, "op": op::STUDIOS, "p": { "waitSeconds": 8 } }),
     );
     assert!(response_limit(&studios.unwrap()) > Duration::from_secs(8));
+    let access = json!({ "v": 1, "id": 1, "op": op::PROPERTY_ACCESS, "p": { "action": "call" } });
+    let access = serde_json::from_value(access).unwrap();
+    assert!(response_limit(&access) > crate::studio::native::field_batch::NATIVE_LIMIT);
 }
 
 // Status waits for a Studio that is still launching for up to the Studio

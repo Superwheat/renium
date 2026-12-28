@@ -20,9 +20,8 @@ pub(super) struct PostPlan {
 }
 
 impl FunctionInput {
-    // Public RTTI and callable storage alone cannot authorize hidden callbacks.
-    // Windows runs the structural detector for each image; macOS has no
-    // qualified continuation adapter and refuses here.
+    // Public RTTI and callable storage alone cannot authorize hidden callbacks:
+    // the structural detector runs for each image.
     #[cfg(windows)]
     pub(super) fn qualify_yield(&mut self, qualify: impl FnOnce() -> Result<u32>) -> Result<()> {
         self.bytes[52..56].fill(0);
@@ -86,15 +85,6 @@ impl FunctionInput {
         }
         Ok(())
     }
-
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) fn validate_call_contract(&self, name: &str) -> Result<()> {
-        ensure!(
-            !matches!(self.mode, 1 | 2 | 5 | 10),
-            "yield-call-contract: HttpRbxApiService.{name} answers later; hidden success/error continuation ABI, ownership and execution context unverified; no call executed"
-        );
-        Ok(())
-    }
 }
 
 fn roblox_https(url: &url::Url) -> bool {
@@ -122,30 +112,17 @@ fn roblox_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-// GetAsync and PostAsync send the signed-in session to a host the engine
-// derives from its own base address, so that address has to be Roblox's.
-pub(super) fn validate_api_base(name: &str, items: &Value) -> Result<()> {
-    if !matches!(name, "GetAsync" | "PostAsync") {
-        return Ok(());
-    }
-    let base = items["BaseUrl"].as_str().unwrap_or_default();
-    ensure!(
-        url::Url::parse(base).is_ok_and(|url| roblox_https(&url)),
-        "http-relative-base detector: the engine's base address {base:?} is not an HTTPS Roblox address; use {name}FullUrl with an explicit HTTPS Roblox URL"
-    );
-    Ok(())
-}
-
 pub(super) fn input(class: &str, name: &str, arguments: &[Value]) -> Result<FunctionInput> {
     ensure!(
         class == "HttpRbxApiService",
         "Native function access does not yet support class {class}"
     );
     let (mode, required, maximum) = match name {
-        "GetAsync" | "GetAsyncFullUrl" => (1u32, 1, 3),
-        "PostAsync" | "PostAsyncFullUrl" => (2, 2, 5),
-        "GetDocumentationUrl" => (3, 1, 1),
-        _ => anyhow::bail!("Native function access does not yet support {class}.{name}"),
+        "GetAsyncFullUrl" => (1u32, 1, 3),
+        "PostAsyncFullUrl" => (2, 2, 5),
+        _ => anyhow::bail!(
+            "Native function access supports GetAsyncFullUrl and PostAsyncFullUrl of {class}, not {name}"
+        ),
     };
     ensure!(
         (required..=maximum).contains(&arguments.len()),
@@ -159,30 +136,10 @@ pub(super) fn input(class: &str, name: &str, arguments: &[Value]) -> Result<Func
     } else {
         ""
     };
+    let first = roblox_url(first)?;
     ensure!(
         first.len() + second.len() <= 60 * 1024,
         "Function arguments exceed 60 KiB"
-    );
-    let normalized;
-    let first = if name.ends_with("FullUrl") {
-        normalized = roblox_url(first)?;
-        normalized.as_str()
-    } else {
-        first
-    };
-    if matches!(name, "GetAsync" | "PostAsync") {
-        ensure!(
-            first.starts_with('/')
-                && !first.starts_with("//")
-                && !first
-                    .bytes()
-                    .any(|byte| byte == b'\\' || byte <= b' ' || byte == 127 || byte == b'#'),
-            "http-relative-path detector: expected /path on the engine's API host; authority, backslashes, fragments and whitespace are forbidden"
-        );
-    }
-    ensure!(
-        first.len() + second.len() <= 60 * 1024,
-        "Normalized function arguments exceed 60 KiB"
     );
     let mut bytes = vec![0; 56];
     bytes[20..24].copy_from_slice(&mode.to_le_bytes());
@@ -216,7 +173,7 @@ pub(super) fn package_flag_input() -> FunctionInput {
 // Internal-only as well: DataModel.HttpPostAsync / Http::post, the one engine request
 // that takes its content type as text, for the uploads Renium makes under the
 // Studio login. The body travels beside the request.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput> {
     let url = roblox_url(url)?;
     ensure!(
@@ -234,6 +191,17 @@ pub(super) fn post_input(url: &str, content_type: &str) -> Result<FunctionInput>
     bytes.extend_from_slice(url.as_bytes());
     bytes.extend_from_slice(content_type.as_bytes());
     Ok(FunctionInput { mode, bytes })
+}
+
+/// A function PackageUIService has for the target, called on that service.
+#[cfg(target_os = "macos")]
+pub(super) fn package_input(name: &str, service: u64) -> FunctionInput {
+    let mode = if name == "PublishPackage" { 14 } else { 15u32 };
+    let mut bytes = vec![0; 56];
+    bytes[20..24].copy_from_slice(&mode.to_le_bytes());
+    bytes[44..48].copy_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&service.to_le_bytes());
+    FunctionInput { mode, bytes }
 }
 
 #[cfg(windows)]
@@ -282,7 +250,7 @@ pub(super) fn mouse_button_input(button: i32, x: i32, y: i32, down: bool) -> Fun
     played_input(13, [x, y, button * 2 + i32::from(down)])
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(super) fn publish_as_input(
     universe_id: i64,
     place_id: i64,
@@ -377,34 +345,6 @@ mod tests {
                 request.bytes.len() - 56
             );
         }
-    }
-
-    #[test]
-    fn relative_paths_cannot_replace_the_engine_host() {
-        for name in ["GetAsync", "PostAsync"] {
-            for path in [
-                "https://apis.roblox.com/x",
-                "//evil.test/x",
-                "/\\evil.test",
-                " /x",
-                "/x\n",
-                "/x#fragment",
-                "x",
-            ] {
-                let args = if name == "PostAsync" {
-                    vec![json!(path), json!("")]
-                } else {
-                    vec![json!(path)]
-                };
-                assert!(input("HttpRbxApiService", name, &args).is_err(), "{path:?}");
-            }
-        }
-        input(
-            "HttpRbxApiService",
-            "GetAsync",
-            &[json!("/v1/items?q=a%20b")],
-        )
-        .unwrap();
     }
 
     // The request the daemon encodes is the request the helper reads: the
@@ -533,35 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_calls_need_a_roblox_base_address() {
-        for name in ["GetAsync", "PostAsync"] {
-            for base in [
-                json!(null),
-                json!(""),
-                json!("http://www.roblox.com/"),
-                json!("https://www.roblox.com.example.test/"),
-                json!("https://example.test/"),
-                json!("https://www.roblox.com:8443/"),
-            ] {
-                let error = validate_api_base(name, &json!({ "BaseUrl": base })).unwrap_err();
-                assert!(error.to_string().contains("http-relative-base detector"));
-            }
-            validate_api_base(name, &json!({"BaseUrl":"https://www.roblox.com/"})).unwrap();
-        }
-        validate_api_base("GetAsyncFullUrl", &json!({})).unwrap();
-        // The check every call path runs before a request is prepared.
-        let items = json!({"ThrottlingPriority":[0],"HttpContentType":[0],"HttpRequestType":[0]});
-        let error = super::super::validate_function_arguments(
-            "HttpRbxApiService",
-            "GetAsync",
-            &[json!("/x")],
-            &items,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("http-relative-base detector"));
-    }
-
-    #[test]
     fn a_post_takes_a_roblox_address_and_a_plain_content_type() {
         let multipart = "multipart/form-data; boundary=renium-1f";
         for (url, content_type) in [
@@ -590,12 +501,11 @@ mod tests {
         let declared = |items: Value| request.validate_enums(&json!({ "HttpRequestType": items }));
         declared(json!([0, 2])).unwrap();
         assert!(declared(json!([2])).is_err());
-        assert!(request.validate_call_contract("HttpPostAsync").is_err());
     }
 
     #[cfg(windows)]
     #[test]
-    fn native_string_returns_preserve_receiver_across_a_batch() {
+    fn native_calls_keep_their_receiver_and_refuse_a_replaced_function() {
         assert!(
             crate::system::tools::hidden_command(concat!(
                 env!("OUT_DIR"),
@@ -605,45 +515,5 @@ mod tests {
             .expect("run native function ABI regression")
             .success()
         );
-    }
-
-    #[test]
-    fn macos_yield_calls_refuse_without_a_continuation_adapter() {
-        for name in [
-            "GetAsync",
-            "GetAsyncFullUrl",
-            "PostAsync",
-            "PostAsyncFullUrl",
-        ] {
-            let args = if name.starts_with("Post") {
-                vec![
-                    json!(if name.ends_with("FullUrl") {
-                        "https://apis.roblox.com/x"
-                    } else {
-                        "/x"
-                    }),
-                    json!("{}"),
-                ]
-            } else {
-                vec![json!(if name.ends_with("FullUrl") {
-                    "https://apis.roblox.com/x"
-                } else {
-                    "/x"
-                })]
-            };
-            let input = input("HttpRbxApiService", name, &args).unwrap();
-            let error = input.validate_call_contract(name).unwrap_err().to_string();
-            assert!(error.contains("yield-call-contract"));
-            assert!(error.contains(name));
-            assert!(error.contains("no call executed"));
-        }
-        input(
-            "HttpRbxApiService",
-            "GetDocumentationUrl",
-            &[json!("reference/engine")],
-        )
-        .unwrap()
-        .validate_call_contract("GetDocumentationUrl")
-        .unwrap();
     }
 }
