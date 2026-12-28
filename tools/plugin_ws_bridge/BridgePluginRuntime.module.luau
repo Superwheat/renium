@@ -50,7 +50,19 @@ type ServiceState = {
 
 local BridgePluginRuntime = {}
 
-local NEVER_SERIALIZED_CLASSES = { TouchTransmitter = true, Status = true }
+-- Studio leaves instances of these out of every place and model it saves.
+local NEVER_SERIALIZED_CLASSES = {
+	Annotation = true,
+	AudioSearchParams = true,
+	DataStoreGetOptions = true,
+	DataStoreIncrementOptions = true,
+	DataStoreOptions = true,
+	DataStoreSetOptions = true,
+	ExperienceInviteOptions = true,
+	Status = true,
+	TouchTransmitter = true,
+	WorkspaceAnnotation = true,
+}
 
 local function isNeverSerialized(instance: Instance): boolean
 	return NEVER_SERIALIZED_CLASSES[instance.ClassName] == true
@@ -1207,7 +1219,7 @@ function BridgePluginRuntime.start(context)
 		-- ItemChanged covers ignored camera edits, but does not cover every
 		-- attribute event. The tracker covers those without another listener set.
 		return nativeContentGenerationByService[serviceName] + Config.studioChanges.serviceGeneration(serviceName)
-			+ Config.studioChanges.tagGeneration()
+			+ Config.studioChanges.tagGeneration() + Config.studioChanges.attributeGeneration(serviceName)
 	end
 	editorSync = forEditing("BridgeEditorSync", {
 		leases = leases,
@@ -1393,6 +1405,7 @@ function BridgePluginRuntime.start(context)
 		expectParentChange = Config.studioChanges.expectParentChange,
 		expectPropertyEvent = Config.studioChanges.expectPropertyEvent,
 		samplePropertyChange = Config.studioChanges.samplePropertyChange,
+		noteWriting = Config.studioChanges.noteWriting,
 		noteCollisionGroups = Config.studioChanges.noteCollisionGroups,
 		expectAttributeEvent = Config.studioChanges.expectAttributeEvent,
 		expectTagChange = Config.studioChanges.expectTagChange,
@@ -1652,7 +1665,11 @@ function BridgePluginRuntime.start(context)
 				maxY = components[4],
 			}
 		elseif valueType == "EnumItem" then
-			return { _type = "EnumItem", enumType = tostring(value.EnumType), name = value.Name }
+			-- A place file takes an item that the reflection data lacks by its number.
+			local enumType = tostring(value.EnumType)
+			local enum = RbxDomDatabase.Enums[enumType]
+			local isKnown = enum ~= nil and enum.items[value.Name] ~= nil
+			return { _type = "EnumItem", enumType = enumType, name = if isKnown then value.Name else tostring(value.Value) }
 		elseif valueType == "Font" then
 			return {
 				_type = "Font",
@@ -1813,7 +1830,6 @@ function BridgePluginRuntime.start(context)
 		receiveage = true,
 		rotvelocity = true,
 		timelength = true,
-		velocity = true,
 	}
 
 	local function shouldSkipStructuralTransportProperty(className: string, propertyName: string): boolean

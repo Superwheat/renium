@@ -22,6 +22,7 @@ local BridgeValueEquality = require(script.Parent.BridgeValueEquality)
 local BridgeValueCodec = require(script.Parent.BridgeValueCodec)
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local CollectionService = game:GetService("CollectionService")
+local ReflectionService = game:GetService("ReflectionService")
 local EncodingService = game:GetService("EncodingService")
 local RunService = game:GetService("RunService")
 local Selection = game:GetService("Selection")
@@ -1825,6 +1826,11 @@ local function propertyValuesEqual(instance: Instance, name: string, current: an
 		local ok, same = pcall(BridgeValueEquality.localizationsEqual, current, expected)
 		return ok and same
 	end
+	-- A DragDetector holds the angle of a half turn as -180 degrees.
+	if name == "Orientation" and typeof(current) == "Vector3" and typeof(expected) == "Vector3" then
+		local turns = (current - expected) / 360
+		return (turns - Vector3.new(math.round(turns.X), math.round(turns.Y), math.round(turns.Z))).Magnitude < 1e-6
+	end
 	if name == "TimeOfDay" and type(current) == "string" and type(expected) == "string" then
 		local currentSeconds = timeOfDaySeconds(current)
 		if currentSeconds ~= nil and currentSeconds == timeOfDaySeconds(expected) then
@@ -1852,17 +1858,21 @@ end
 BridgeEditorSync.decodeValue = decodeValue
 
 local function readProperty(instance: Instance, propertyName: string): (boolean, any)
-	if instance == Workspace and propertyName == "CollisionGroupData" then
+	if propertyName == "CollisionGroupData" and instance == Workspace then
 		return true, BridgeCollisionGroups.read()
 	end
-	if instance:IsA("Model") or instance:IsA("WorldModel") then
-		if propertyName == "Scale" then
-			return true, (instance :: any):GetScale()
-		elseif propertyName == "WorldPivot" or propertyName == "WorldPivotData" then
+	if propertyName == "Tags" then
+		return true, CollectionService:GetTags(instance)
+	end
+	local isSavedPivot = propertyName == "WorldPivot" or propertyName == "WorldPivotData"
+	if (isSavedPivot or propertyName == "Scale" or propertyName == "Origin")
+		and (instance:IsA("Model") or instance:IsA("WorldModel")) then
+		if isSavedPivot then
 			return true, (instance :: any).WorldPivot
-		elseif propertyName == "Origin" then
-			return true, (instance :: any):GetPivot()
+		elseif propertyName == "Scale" then
+			return true, (instance :: any):GetScale()
 		end
+		return true, (instance :: any):GetPivot()
 	end
 	local isMaterialOverride, materialOverride = BridgeMaterialService.readOverride(instance, propertyName)
 	if isMaterialOverride then
@@ -2276,6 +2286,9 @@ local function writePropertyForSync(
 	if instance:IsA("PackageLink") then
 		return false, "PackageLink properties are read-only"
 	end
+	if propertyName == "ColorMapContent" and instance:IsA("Decal") then
+		propertyName = "TextureContent" -- the name Studio saves it under
+	end
 	if typeof(value) == "Font" then
 		local okRead, current = readProperty(instance, propertyName)
 		if okRead and valuesEqual(current, value) then
@@ -2288,6 +2301,17 @@ local function writePropertyForSync(
 				return false, err
 			end
 		end
+	end
+	if propertyName == "LineDirection" and (instance :: any).RelativeTo ~= Enum.ActuatorRelativeTo.World then
+		-- Studio takes no other LineDirection while it is not one in the world.
+		local relativeTo = (instance :: any).RelativeTo
+		local ok, result = writePropertyForSync(instance, "RelativeTo", Enum.ActuatorRelativeTo.World, ctx)
+		if ok then
+			ok, result = writePropertyForSync(instance, propertyName, value, ctx)
+			local isBack, err = writePropertyForSync(instance, "RelativeTo", relativeTo, ctx)
+			return ok and isBack, if ok then err else result
+		end
+		return false, result
 	end
 	local okBefore, before = false, nil
 	if propertyName == "CFrame" then
@@ -2303,11 +2327,21 @@ local function writePropertyForSync(
 		-- Studio keeps another value than the wanted one.
 		token.writing = true
 	end
+	local beside, besideOld = nil, nil
+	if ctx ~= nil then
+		beside, besideOld = BridgeFollowers.beside(instance, propertyName, readProperty)
+	end
+	if beside ~= nil then
+		ctx.noteWriting(instance, beside)
+	end
 	local ok, result
 	if alone then
 		ok, result = pcall(BridgeFollowers.place, instance, value)
 	else
 		ok, result = writeProperty(instance, propertyName, value)
+	end
+	if beside ~= nil and followers ~= nil then
+		BridgeFollowers.noteBeside(followers, instance, beside, besideOld, readProperty)
 	end
 	if ctx ~= nil and propertyName == "CollisionGroupData" then
 		ctx.noteCollisionGroups()
@@ -2324,7 +2358,9 @@ local function writePropertyForSync(
 	end
 	markLiveMutation(ctx, instance)
 	local okRead, current = readProperty(instance, propertyName)
-	if propertyName == "CollisionFidelity" and instance:IsA("TriangleMeshPart") then
+	local isCooked = (propertyName == "CollisionFidelity" or propertyName == "FluidFidelity")
+		and instance:IsA("TriangleMeshPart")
+	if isCooked then
 		-- Collision geometry is cooked asynchronously for MeshParts and Unions,
 		-- even when assignment succeeds, and a Union recook queues behind the
 		-- other cooks of a large push. Keep its expected event alive until the
@@ -2369,12 +2405,30 @@ local function writePropertyForSync(
 		end
 		return false, `Roblox did not retain {propertyName} ({detail})`
 	end
-	if propertyName == "CollisionFidelity" and instance:IsA("TriangleMeshPart") and ctx ~= nil then
+	if isCooked and ctx ~= nil then
 		-- Cooking may finish after the deferred pre-write signal, with no final
 		-- signal. Consume our exact expectation before its settle window expires.
 		ctx.samplePropertyChange(instance, propertyName)
 	end
 	return true, result
+end
+
+-- Sets one value of a column, or sets it back, and notes in `followers` what
+-- Studio changes beside it.
+local function setColumnValue(instance: any, propName: string, value: any, followers: any, ctx: { [string]: any })
+	local beside, besideOld = BridgeFollowers.beside(instance, propName, readProperty)
+	ctx.noteWriting(instance, beside)
+	if propName == "LineDirection" then
+		local ok, err = writePropertyForSync(instance, propName, value, ctx)
+		if not ok then
+			error(err, 0)
+		end
+	else
+		instance[propName] = value
+	end
+	if beside ~= nil and followers ~= nil then
+		BridgeFollowers.noteBeside(followers, instance, beside, besideOld, readProperty)
+	end
 end
 
 local function setAttributeForSync(
@@ -2434,13 +2488,14 @@ end
 -- imported without the size of its mesh takes its own for it. Either one
 -- renders at the asset's native scale. Loading the asset through AssetService
 -- and applying it cooks the mesh like a file load, once for all parts that
--- share it. Gives what could not be loaded.
+-- share it. A part that lost its mesh so still has the shape of it, until it is
+-- given that of an empty one. Gives what could not be loaded.
 local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: any } }
 	local assets, order = {}, {}
 	for _, mesh in meshes do
 		local part = mesh.instance :: MeshPart
 		local content = part.MeshContent
-		if content.SourceType == Enum.ContentSourceType.Uri and content.Uri ~= nil and content.Uri ~= "" then
+		if content.SourceType ~= Enum.ContentSourceType.Object then
 			local options = {
 				CollisionFidelity = if mesh.fidelity then (Enum.CollisionFidelity :: any)[mesh.fidelity] else part.CollisionFidelity,
 				RenderFidelity = part.RenderFidelity,
@@ -2457,6 +2512,9 @@ local function cookMeshParts(meshes: { { [string]: any } }, ctx): { { [string]: 
 	local loading = #order
 	local function load(asset)
 		asset.ok, asset.donor = pcall(function()
+			if (asset.content.Uri or "") == "" then
+				return Instance.new("MeshPart")
+			end
 			return game:GetService("AssetService"):CreateMeshPartAsync(asset.content, asset.options)
 		end)
 		loading -= 1
@@ -3487,9 +3545,10 @@ local PROTECTED_WRITE_ERRORS = {
 }
 
 -- A value Studio keeps another one for does not end the push, which names it
--- as `notKept`; neither does one a script cannot set.
+-- as `notKept`; neither does one a script cannot set, nor one without a
+-- `detail`, which the class does not have.
 local function recordRefusedWrite(stats, change, kind, name, value, detail, message)
-	local kept = string.find(tostring(detail), "did not retain", 1, true) == nil
+	local kept = detail ~= nil and string.find(tostring(detail), "did not retain", 1, true) == nil
 	if kept and not errorContains(detail, PROTECTED_WRITE_ERRORS[kind]) then
 		error(message)
 	end
@@ -3504,8 +3563,15 @@ end
 -- `forVerification` to also get the names a write leaves to the engine.
 local function changedPropertyNames(properties, forVerification)
 	local names = {}
+	for propertyName in pairs(properties) do
+		if propertyName ~= "MeshId" and propertyName ~= "MeshContent" and BridgeFollowers.leads(propertyName) then
+			names[#names + 1] = propertyName
+		end
+	end
+	-- Of two that change each other the finer one comes last: Steer, SteerFloat.
+	table.sort(names)
 	if properties.MeshId ~= nil then
-		names[1] = "MeshId"
+		names[#names + 1] = "MeshId"
 	end
 	if properties.MeshContent ~= nil then
 		names[#names + 1] = "MeshContent"
@@ -3520,7 +3586,7 @@ local function changedPropertyNames(properties, forVerification)
 	end
 	for propertyName in pairs(properties) do
 		propertyName = tostring(propertyName)
-		if propertyName ~= "MeshId" and propertyName ~= "MeshContent" and propertyName ~= "MeshSize"
+		if not BridgeFollowers.leads(propertyName) and propertyName ~= "MeshSize"
 			and propertyName ~= "Anchored"
 			and (propertyName ~= "TextScaled" or properties.TextWrapped == nil)
 			and (propertyName ~= "TextWrapped" or properties.TextScaled ~= true or forVerification) then
@@ -3697,7 +3763,9 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 			stats.noops += 1
 			return
 		end
-		error(`{propertyName} is not a property of {instance.ClassName}`)
+		recordRefusedWrite(stats, change, "property", propertyName, rawValue, nil,
+			`{propertyName} is not a property of {instance.ClassName}`)
+		return
 	end
 	if instance:IsA("MeshPart") and isMeshGeometryProperty(propertyName) then
 		if ctx.editorTransaction == nil then
@@ -3770,6 +3838,27 @@ local function applyChangedProperty(instance, propertyName, rawValue, change, ct
 		`Failed to write {propertyName} on {instance:GetFullName()}: {err}`)
 end
 
+local resetValues: { [string]: { [string]: { value: any } } } = {}
+
+-- What a new instance of the class holds under the name, or why nothing tells.
+local function newInstanceValue(className: string, propertyName: string): (boolean, any)
+	local ofClass = resetValues[className] or {}
+	resetValues[className] = ofClass
+	if ofClass[propertyName] == nil then
+		local okCreate, made = pcall(Instance.new, className)
+		if not okCreate or made == nil then
+			return false, `Cannot determine the default value of {propertyName} on {className}`
+		end
+		local okDefault, value = readProperty(made, propertyName)
+		made:Destroy()
+		if not okDefault then
+			return false, `Cannot read the default value of {propertyName} on {className}`
+		end
+		ofClass[propertyName] = { value = value }
+	end
+	return true, ofClass[propertyName].value
+end
+
 local function resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
 	if propertyName == "Parent" then
 		error("Parent is not a property a push resets; " .. instance:GetFullName() .. " is removed by its path")
@@ -3783,20 +3872,21 @@ local function resetProperty(instance, propertyName, change, ctx, stats, unreada
 	then
 		error(`Property {propertyName} cannot be reset`)
 	end
+	local function refuse(message: string)
+		recordRefusedWrite(stats, change, "property", propertyName, nil, nil, message)
+	end
 	if not classHasProperty(instance, propertyName) then
-		error(`{propertyName} is not a property of {instance.ClassName}`)
+		refuse(`{propertyName} is not a property of {instance.ClassName}`)
+		return
 	end
 	if type(unreadableNames) == "table" and unreadableNames[propertyName] then
-		error(`Cannot reset unreadable property {propertyName} on {instance:GetFullName()}`)
+		refuse(`Cannot reset unreadable property {propertyName} on {instance:GetFullName()}`)
+		return
 	end
-	local okCreate, defaultInstance = pcall(Instance.new, instance.ClassName)
-	if not okCreate or defaultInstance == nil then
-		error(`Cannot determine the default value of {propertyName} on {instance.ClassName}`)
-	end
-	local okDefault, defaultValue = readProperty(defaultInstance, propertyName)
-	defaultInstance:Destroy()
-	if not okDefault then
-		error(`Cannot read the default value of {propertyName} on {instance.ClassName}`)
+	local isKnown, defaultValue = newInstanceValue(instance.ClassName, propertyName)
+	if not isKnown then
+		refuse(defaultValue)
+		return
 	end
 	if isNativeRootProperty(instance, propertyName) then
 		queueNativeRootWrite(instance, propertyName, ctx.serializeValue(defaultValue), change, ctx, stats)
@@ -3857,7 +3947,8 @@ local function recordVerifyMismatch(stats, change, name: string, detail: string)
 		`{table.concat(change.pathSegments, ".")}.{name}{detail}`
 end
 
-local function verifyChangedProperty(instance, propertyName, rawValue, change, ctx, stats, unreadableNames, serviceName)
+-- `isReset` asks for the value of a new instance in place of `rawValue`.
+local function verifyChangedProperty(instance, propertyName, rawValue, change, ctx, stats, unreadableNames, serviceName, isReset)
 	if propertyName == "Source" or instance == Workspace and propertyName == "CurrentCamera" then
 		return
 	end
@@ -3903,12 +3994,22 @@ local function verifyChangedProperty(instance, propertyName, rawValue, change, c
 		return
 	end
 	if not classHasProperty(instance, propertyName) then
-		recordVerifyMismatch(stats, change, propertyName, " is not a property")
+		if not isReset then
+			recordVerifyMismatch(stats, change, propertyName, " is not a property")
+		end
 		return
 	end
-	local okDecode, decoded = decodePropertyValue(instance, propertyName, rawValue, ctx, serviceName)
-	if not okDecode then
-		error(`Failed to decode {propertyName}: {decoded}`)
+	local okDecode, decoded
+	if isReset then
+		okDecode, decoded = newInstanceValue(instance.ClassName, propertyName)
+		if not okDecode then
+			return
+		end
+	else
+		okDecode, decoded = decodePropertyValue(instance, propertyName, rawValue, ctx, serviceName)
+		if not okDecode then
+			error(`Failed to decode {propertyName}: {decoded}`)
+		end
 	end
 	local okRead, current = readProperty(instance, propertyName)
 	if not okRead then
@@ -3923,9 +4024,14 @@ local function verifyChangedProperty(instance, propertyName, rawValue, change, c
 end
 
 local function verifyPropertyChange(instance, change, ctx, stats, unreadableNames, serviceName)
-	for _, propertyName in ipairs(changedPropertyNames(change.properties or {}, true)) do
+	local names, resets = changedPropertyNames(change.properties or {}, true), change.resetProperties or {}
+	local sent = #names
+	table.move(resets, 1, #resets, sent + 1, names)
+	for index, propertyName in ipairs(names) do
 		local before, mismatches = stats.verified, #stats.verifyMismatches
-		verifyChangedProperty(instance, propertyName, change.properties[propertyName], change, ctx, stats, unreadableNames, serviceName)
+		local isReset = index > sent
+		local wanted = if isReset then nil else change.properties[propertyName]
+		verifyChangedProperty(instance, propertyName, wanted, change, ctx, stats, unreadableNames, serviceName, isReset)
 		if stats.verified == before and #stats.verifyMismatches == mismatches then
 			stats.unverifiedProperties[#stats.unverifiedProperties + 1] = { row = stats.verificationRow, name = propertyName }
 		end
@@ -4046,6 +4152,14 @@ local function applyPropertyChange(
 	local properties = change.properties
 	local heldAnchored = if ctx.editorTransaction then ctx.editorTransaction.heldAnchored else nil
 	local placesHeld = heldAnchored ~= nil and heldAnchored[instance] == true
+	local function reset(leads: boolean)
+		for _, propertyName in ipairs(change.resetProperties or {}) do
+			if BridgeFollowers.leads(propertyName) == leads and not (placesHeld and propertyName == "Anchored") then
+				resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
+			end
+		end
+	end
+	reset(true)
 	if type(properties) == "table" then
 		if instance:IsA("Terrain") and (properties.SmoothGrid ~= nil or properties.PhysicsGrid ~= nil) then
 			queueNativeRootWrite(instance, "SmoothGrid", {
@@ -4082,12 +4196,7 @@ local function applyPropertyChange(
 		end
 	end
 
-	local resetProperties = change.resetProperties
-	if type(resetProperties) == "table" then
-		for _, propertyName in ipairs(resetProperties) do
-			resetProperty(instance, propertyName, change, ctx, stats, unreadableNames)
-		end
-	end
+	reset(false)
 
 	local deletedAttributes = change.deletedAttributes
 	if type(deletedAttributes) == "table" then
@@ -4806,17 +4915,85 @@ function BridgeEditorSync._lookUp(targets: { any }, ctx: { [string]: any }): { [
 	return found
 end
 
+TransactionState.defaultsByClass = {}
+
+-- What a new instance of a class holds, by the names its properties are saved
+-- under: nothing for a class that has no new ones. A `direct` one is read as it
+-- is, without `readProperty`.
+function TransactionState.classDefaults(className: string, ctx: { [string]: any }): { any }
+	local defaults = TransactionState.defaultsByClass[className]
+	if defaults == nil then
+		local isMade, new = pcall(Instance.new, className)
+		defaults = { { name = "Tags", value = {} } }
+		local function add(name: string)
+			local value = if isMade then select(2, readProperty(new, name)) else nil
+			local isRead, direct = pcall(function()
+				return new[name]
+			end)
+			defaults[#defaults + 1] = { name = name, value = value, direct = isMade and isRead and direct == value }
+		end
+		for _, entry in ipairs(ctx.getPropertySchema(className)) do
+			if not BridgeFollowers.isView(className, entry[1]) then
+				add(entry[1])
+			end
+		end
+		-- Those that Studio is ahead of the reflection data with.
+		for _, property in ipairs(ReflectionService:GetPropertiesOfClass(className) or {}) do
+			if property.Serialized and RbxDomModule.findCanonicalPropertyDescriptor(className, property.Name) == nil then
+				add(property.Name)
+			end
+		end
+		if isMade then
+			new:Destroy()
+		end
+		TransactionState.defaultsByClass[className] = defaults
+	end
+	return defaults
+end
+
+-- The `defaults` that `instance` may hold something else than.
+function TransactionState.unlikeDefaults(instance: any, defaults: { any }): { any }
+	local unlike = {}
+	for _, default in ipairs(defaults) do
+		if not default.direct or instance[default.name] ~= default.value then
+			unlike[#unlike + 1] = default
+		end
+	end
+	return unlike
+end
+
 -- What `instance` holds under `names`, an attribute's with `@` before it and all
--- of them for `@` alone, and those it holds nothing under. One that cannot be
--- read is in neither.
+-- of them for `@` alone, and those it holds nothing under. For `*` it is also
+-- what else a new instance does not hold. One that cannot be read is in neither.
 function TransactionState.heldValues(instance: any, names: { string }, ctx: { [string]: any }): { [string]: any }
 	local values, none = {}, {}
+	-- The files have no type for an enum item under a name the reflection data
+	-- lacks, only its number.
+	local function saved(name: string, value: any): any
+		if type(value) == "table" then
+			return value
+		elseif typeof(value) == "EnumItem" and string.sub(name, 1, 1) ~= "@"
+			and RbxDomModule.findCanonicalPropertyDescriptor(instance.ClassName, name) == nil then
+			return { _type = "EnumItem", name = tostring(value.Value) }
+		end
+		return ctx.serializeValue(value)
+	end
 	for _, name in ipairs(names) do
 		local okRead, value = true, nil
 		if name == "@" then
 			for attribute, held in pairs(instance:GetAttributes()) do
 				if string.sub(attribute, 1, 4) ~= "RBX_" then
 					values["@" .. attribute] = ctx.serializeValue(held)
+				end
+			end
+			continue
+		elseif name == "*" then
+			local defaults = TransactionState.classDefaults(instance.ClassName, ctx)
+			local isTold, unlike = pcall(TransactionState.unlikeDefaults, instance, defaults)
+			for _, default in ipairs(if isTold then unlike else defaults) do
+				local isRead, other = readProperty(instance, default.name)
+				if isRead and other ~= nil and values[default.name] == nil and not exactValuesEqual(other, default.value) then
+					values[default.name] = saved(default.name, other)
 				end
 			end
 			continue
@@ -4828,7 +5005,7 @@ function TransactionState.heldValues(instance: any, names: { string }, ctx: { [s
 		if okRead and (value == nil or type(value) == "table" and next(value) == nil) then
 			none[#none + 1] = name
 		elseif okRead then
-			values[name] = if type(value) == "table" then value else ctx.serializeValue(value)
+			values[name] = saved(name, value)
 		end
 	end
 	return { values = if next(values) ~= nil then values else nil, none = none }
@@ -5016,13 +5193,17 @@ function TransactionState.followerRows(session: { [string]: any }, first: number
 		if pathSegments == nil then
 			continue
 		end
-		local before, after = {}, {}
+		local before, after, beside = {}, {}, {}
+		local isBeside = session.snapshot.followers.beside[entry.instance] or {}
 		for name, value in pairs(entry.after) do
 			before[name], after[name] = ctx.serializeValue(entry.before[name]), ctx.serializeValue(value)
+			if isBeside[name] then
+				table.insert(beside, name)
+			end
 		end
 		rows[#rows + 1] = {
 			className = entry.instance.ClassName, pathSegments = pathSegments, pathOrdinals = pathOrdinals,
-			before = before, after = after,
+			before = before, after = after, beside = beside,
 		}
 	end
 	return rows, nextFollower
@@ -5116,7 +5297,15 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
+	local entries, following = {}, {}
 	for _, entry in ipairs(snapshot.properties) do
+		table.insert(if BridgeFollowers.leads(entry.name) then entries else following, entry)
+	end
+	table.sort(entries, function(a, b)
+		return a.name < b.name
+	end)
+	table.move(following, 1, #following, #entries + 1, entries)
+	for _, entry in ipairs(entries) do
 		local instance = replacements[entry.instance] or entry.instance
 		local value = if typeof(entry.value) == "Instance"
 			then replacements[entry.value] or entry.value
@@ -5135,16 +5324,24 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
-	local bulkProps = snapshot.bulkProperties
-	if type(bulkProps) == "table" and #bulkProps > 0 then
+	-- The bounds of a value come back before it, or it would not fit between them.
+	local held = snapshot.bulkProperties or {}
+	local bulkProps = {}
+	for _, leads in { true, false } do
+		for entryIndex = #held, 1, -1 do
+			if BridgeFollowers.leads(held[entryIndex].propertyName) == leads then
+				table.insert(bulkProps, held[entryIndex])
+			end
+		end
+	end
+	if #bulkProps > 0 then
 		local bulkExpected: { [string]: any } = {}
 		local activeBulkWrite: { any } = { nil, nil, nil, nil }
 		if ctx.setBulkExpectedProperties then
 			ctx.setBulkExpectedProperties(bulkExpected, activeBulkWrite)
 		end
 		local okBulkRestore, bulkRestoreErr = pcall(function()
-			for entryIndex = #bulkProps, 1, -1 do
-				local entry = bulkProps[entryIndex]
+			for _, entry in ipairs(bulkProps) do
 				local entryKind = entry.kind or "property"
 				local propName = entry.propertyName
 				local instances = entry.instances
@@ -5288,9 +5485,7 @@ function TransactionState.restoreMetadata(
 								if string.find(instance.ClassName, "Description", 1, true) then
 									ctx.expectPropertyEvent(instance, propName, oldValue)
 								end
-								local okWrite, writeError = pcall(function()
-									(instance :: any)[propName] = oldValue
-								end)
+								local okWrite, writeError = pcall(setColumnValue, instance, propName, oldValue, nil, ctx)
 								activeBulkWrite[1] = nil
 								if not okWrite then
 									expectedForProp[instance] = nil
@@ -12204,7 +12399,8 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					)
 				end
 				local isCFrame = isProperty and encoding == "cframe"
-				local followers = if isProperty and BridgeFollowers.mayLead(propName) then session.snapshot.followers else nil
+				local followers = session.snapshot.followers
+				local mayLead = isProperty and BridgeFollowers.mayLead(propName)
 				local describes = false
 				for _, className in { "HumanoidDescription", "BodyPartDescription", "AccessoryDescription" } do
 					describes = describes or isProperty and RbxDomModule.findCanonicalPropertyDescriptor(className, propName) ~= nil
@@ -12214,22 +12410,22 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					if describes and string.find(instance.ClassName, "Description", 1, true) then
 						ctx.expectPropertyEvent(instance, propName, desired)
 					end
-					local alone = followers ~= nil
+					local alone = mayLead
 						and BridgeFollowers.beforeWrite(followers, instance, propName, desired, readProperty, ctx.getPropertySchema)
 					activeBulkWrite[1] = instance
 					activeBulkWrite[2] = propName
 					activeBulkWrite[3] = desired
 					if alone then
+						ctx.noteWriting(instance)
 						BridgeFollowers.place(instance, desired)
 					else
-						instance[propName] = desired
+						setColumnValue(instance, propName, desired, followers, ctx)
 					end
 					activeBulkWrite[1] = nil
 					if propName == "CollisionGroup" then
 						BridgeCollisionGroups.noteWrite(stats, desired)
 					end
 				end
-				local mayBeByteColor = isProperty and encoding == "color3" and propName == "Color"
 				local yields = last > first
 				local rollbackInstances = col.rollbackInstances
 				local rollbackOldValues = col.rollbackOldValues
@@ -12324,7 +12520,7 @@ function BridgeEditorSync.create(ctx: { [string]: any })
 					end
 					if after == desired or (same ~= nil and same(after, desired, instance)) then
 						verified += 1
-					elseif mayBeByteColor and instance:IsA("BasePart") and colorBytesEqual(after, desired) then
+					elseif isProperty and propertyValuesEqual(instance, propName, after, desired) then
 						stats.exactRetained = false
 						verified += 1
 					else

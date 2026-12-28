@@ -9566,7 +9566,7 @@ mod play_state_tests {
             } else {
                 ("sleep", ["60"].as_slice())
             };
-            let mut process = std::process::Command::new(program)
+            let mut process = crate::system::tools::hidden_command(program)
                 .args(words)
                 .stdout(std::process::Stdio::null())
                 .spawn()
@@ -9854,7 +9854,7 @@ mod play_state_tests {
     fn a_window_of_the_last_test_ends_only_once_it_may_go_on() {
         use std::io::Write;
         let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
-        let mut window = std::process::Command::new(shell)
+        let mut window = crate::system::tools::hidden_command(shell)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -10368,6 +10368,15 @@ mod wait_condition_tests {
     /// in a place with four modules.
     fn play_session(play: impl Fn(bool, &Value) -> Value + Clone + Send + 'static) -> BridgeServer {
         use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        // Reasons for several missing children are asked for at once.
+        let play = move |client: bool, request: &Value| {
+            let Some(asked) = request["asked"].as_array() else {
+                return play(client, request);
+            };
+            let one =
+                |asked: &Value| play(client, &json!({ "parent": asked[0], "name": asked[1] }));
+            json!({ "ok": true, "answers": asked.iter().map(one).collect::<Vec<_>>() })
+        };
         let bridge = fixture();
         play_state_tests::data_model(&bridge, edit_info("edit", 20), |request| {
             let path = match request["name"].as_str() {

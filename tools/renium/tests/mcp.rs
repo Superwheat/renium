@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 const RENIUM: &str = env!("CARGO_BIN_EXE_renium");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A scratch folder that is also the home of every process started in it,
 /// so the agent configs of the real home are never touched, the user's
@@ -29,6 +31,8 @@ impl Scratch {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(RENIUM);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         command
             .args(args)
             .current_dir(&self.0)
@@ -309,6 +313,8 @@ fn cost(process: u32) -> (usize, usize, usize) {
         CloseHandle(handle);
         assert_ne!(filled, 0);
         let (mut threads, mut children) = (0, 0);
+        // Windows runs the hidden console of a program beside it.
+        let console = Vec::from_iter("conhost.exe".encode_utf16());
         let processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of_val(&entry) as u32;
@@ -317,7 +323,8 @@ fn cost(process: u32) -> (usize, usize, usize) {
             if entry.th32ProcessID == process {
                 threads = entry.cntThreads as usize;
             }
-            children += usize::from(entry.th32ParentProcessID == process);
+            let works = !entry.szExeFile.starts_with(&console);
+            children += usize::from(entry.th32ParentProcessID == process && works);
             more = Process32NextW(processes, &raw mut entry);
         }
         CloseHandle(processes);

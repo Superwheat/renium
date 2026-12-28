@@ -650,18 +650,16 @@ fn settle_owners(
             continue;
         }
         let files = files_of(&owner.source);
-        // Its store holds the rest of what the files give there.
-        let store = service_settings_path(files);
-        let store = Some(store).filter(|store| store.is_file());
-        let mut lacks = |kind, note| {
-            let paths = std::iter::once(files.to_path_buf()).chain(store.clone());
-            plan.unheld
-                .extend(paths.zip([note, None]).map(|(path, note)| Unheld {
-                    service: service.to_string(),
-                    path,
-                    kind,
-                    note,
-                }));
+        // Its stores hold the rest of what the files give there.
+        let mut paths = crate::project::storage::stores_below(&loaded.root, &owner.target)?;
+        paths.insert(0, files.to_path_buf());
+        let mut lacks = |kind, mut note: Option<String>| {
+            plan.unheld.extend(paths.drain(..).map(|path| Unheld {
+                service: service.to_string(),
+                path,
+                kind,
+                note: note.take(),
+            }));
         };
         if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
             lacks(UnheldKind::Unsent, None);
@@ -1607,11 +1605,7 @@ fn syncback_nested_owner(
 }
 
 fn prefixed_nested_filter_project(loaded: &LoadedProject, prefix: &[String]) -> LoadedProject {
-    let mut filtered = LoadedProject {
-        path: loaded.path.clone(),
-        root: loaded.root.clone(),
-        project: loaded.project.clone(),
-    };
+    let mut filtered = loaded.clone();
     let escaped_prefix = escape_glob(&filter_path_segments(prefix));
     filtered.project.filters = loaded
         .project
@@ -2885,13 +2879,9 @@ pub fn syncback_project_adapters(loaded: &LoadedProject, check: bool) -> Result<
 }
 
 pub(super) fn stage_adapter_syncback_projection(loaded: &LoadedProject) -> Result<ProjectionStage> {
-    let mut project = loaded.project.clone();
-    project.adapters.clear();
-    stage_project(&LoadedProject {
-        path: loaded.path.clone(),
-        root: loaded.root.clone(),
-        project,
-    })
+    let mut loaded = loaded.clone();
+    loaded.project.adapters.clear();
+    stage_project(&loaded)
 }
 
 pub fn syncback_project_adapters_from_root(

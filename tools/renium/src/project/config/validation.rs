@@ -12,10 +12,10 @@ use crate::bytecode::target::check_service;
 
 use super::{
     AdapterDirection, LoadedProject, MountOwnership, PROJECT_SCHEMA_VERSION, ProjectNode,
-    ProjectTarget, absolute_path, compile_glob, instance_target_overlaps,
-    project_adapter_output_path, project_script_naming, project_tree_nodes,
-    projection_path_contains, projection_path_key, target_is_within, validate_direct_owner_source,
-    validate_filesystem_target, validate_instance_target, validate_relative_portable_path,
+    ProjectTarget, absolute_path, compile_glob, instance_target_overlaps, key_contains,
+    project_adapter_output_path, project_script_naming, project_tree_nodes, projection_path_key,
+    target_is_within, validate_direct_owner_source, validate_filesystem_target,
+    validate_instance_target, validate_relative_portable_path,
 };
 
 pub(crate) type MountTarget<'a> = (&'a ProjectTarget, &'a Path, MountOwnership);
@@ -480,15 +480,13 @@ fn validate_reverse_source_owners(loaded: &LoadedProject) -> Result<()> {
                     )
                 }),
         )
+        .map(|(name, path)| (projection_path_key(&path), name, path))
         .collect::<Vec<_>>();
-    reverse_sources.sort_by_key(|entry| projection_path_key(&entry.1));
-    for left in 0..reverse_sources.len() {
-        for right in left + 1..reverse_sources.len() {
-            let (left_name, left_path) = &reverse_sources[left];
-            let (right_name, right_path) = &reverse_sources[right];
-            if projection_path_contains(left_path, right_path)
-                || projection_path_contains(right_path, left_path)
-            {
+    reverse_sources.sort_by(|left, right| left.0.cmp(&right.0));
+    for (at, (left, left_name, left_path)) in reverse_sources.iter().enumerate() {
+        // One that holds another comes before it.
+        for (right, right_name, right_path) in &reverse_sources[at + 1..] {
+            if key_contains(left, right) {
                 bail!(
                     "{left_name} and {right_name} have overlapping writable source paths '{}' and '{}'",
                     left_path.display(),
@@ -526,11 +524,7 @@ pub(super) fn validate_nested_project(loaded: &LoadedProject) -> Result<()> {
             loaded.path.display()
         )
     })?;
-    let mut top_level = LoadedProject {
-        path: loaded.path.clone(),
-        root: loaded.root.clone(),
-        project: loaded.project.clone(),
-    };
+    let mut top_level = loaded.clone();
     top_level.project.root = ProjectNode::default();
     validate_header(&top_level)?;
     validate_project_contents(&top_level)

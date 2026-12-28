@@ -201,7 +201,7 @@ static DWORD WINAPI begin(void* own)
     InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size);
     UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &player.job, sizeof(player.job), nullptr, nullptr);
     std::wstring text = join(player.arguments);
-    if (!create(widen(program).c_str(), text.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &player.process))
+    if (!create(widen(program).c_str(), text.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &startup.StartupInfo, &player.process))
         CloseHandle(player.job);
     DeleteProcThreadAttributeList(startup.lpAttributeList);
     return 0;

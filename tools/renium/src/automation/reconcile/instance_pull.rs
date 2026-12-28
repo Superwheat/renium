@@ -195,7 +195,10 @@ impl StoreInstancePull {
                 .fields
                 .as_ref()
                 .ok_or("an instance changed that Studio named nothing of")?;
-            if !entry.path_segments.starts_with(target) || entry.path_segments.len() <= target.len()
+            let is_top = entry.path_segments.len() <= target.len();
+            // A mapped folder is an instance like any other, a service is not.
+            if !entry.path_segments.starts_with(target)
+                || is_top && (above == 0 || names_refused(entry, false).is_some())
             {
                 return Err("the instance of a store itself changed".into());
             }
@@ -1006,6 +1009,8 @@ pub(crate) struct StudioMoved {
     /// The services whose stores refer to that: a capture writes such a
     /// reference from where its target stands now.
     pub(crate) referring: BTreeSet<String>,
+    /// Where something other than the stores of a service tells of instances.
+    pub(crate) told: BTreeMap<String, Vec<config::ToldPlace>>,
 }
 
 impl StudioMoved {
@@ -1021,7 +1026,7 @@ impl StudioMoved {
                 paths_moved: paths_moved_in_with(&services, &touched, &values_only),
                 services,
                 touched,
-                referring: BTreeSet::new(),
+                ..Default::default()
             }),
         }
     }
@@ -1035,10 +1040,15 @@ impl StudioMoved {
             let touched = self.touched.iter_mut();
             let mapped = touched.filter(|(service, _)| !own.hold(service));
             for (service, touched) in mapped {
-                let nodes = own.nodes_in(service);
-                *touched = (touched.take()).filter(|entries| {
-                    nodes.is_some_and(|nodes| entries.iter().all(|entry| in_a_store(entry, nodes)))
-                });
+                if touched.is_some()
+                    && let Some(places) = own.places_in(&loaded, service)?
+                {
+                    let told = |entry: &TouchedInstance| in_a_store(entry, &places);
+                    *touched = touched.take().filter(|entries| entries.iter().all(told));
+                    self.told.insert(service.clone(), places);
+                } else {
+                    *touched = None;
+                }
             }
         }
         Ok(self)
@@ -1092,20 +1102,18 @@ impl StudioMoved {
 }
 
 /// Whether what Studio says of `entry` belongs in one of the stores of its
-/// service, which `nodes` of the project's tree fill too: these may hold an
-/// instance they name, and what one may stand under them.
-pub(crate) fn in_a_store(
-    entry: &TouchedInstance,
-    nodes: &[(Vec<String>, config::ProjectNode)],
-) -> bool {
+/// service, where something else tells of `places`.
+pub(crate) fn in_a_store(entry: &TouchedInstance, places: &[config::ToldPlace]) -> bool {
     let path = &entry.path_segments;
-    match entry.kind.as_str() {
-        "values" => !nodes.iter().any(|(target, _)| path == target),
-        kind => nodes.iter().all(|(target, node)| {
-            !(node.ignore_unknown_instances.unwrap_or(false)
-                || kind == "subtree" && target.starts_with(path))
-        }),
-    }
+    !places.iter().any(|place| {
+        place.with_below && path.starts_with(&place.target)
+            || match entry.kind.as_str() {
+                "values" => place.with_values && *path == place.target,
+                kind => {
+                    place.ignores_unknown || kind == "subtree" && place.target.starts_with(path)
+                }
+            }
+    })
 }
 
 /// A store or the file of a script Studio moved.
@@ -1174,6 +1182,41 @@ type Taken = std::result::Result<TouchedStores, Refused>;
 
 pub(super) fn refused<T>(reason: impl Into<Refused>) -> Result<std::result::Result<T, Refused>> {
     Ok(Err(reason.into()))
+}
+
+/// Whether one of the instances `told` of elsewhere, or one above it, stood in
+/// `store` as it was `before` and stands there no more: what tells of it has to
+/// follow.
+fn loses_told(
+    told: Option<&Vec<config::ToldPlace>>,
+    before: &[u8],
+    store: &TouchedStore,
+) -> Result<bool> {
+    let (Some(told), Some(now)) = (told, &store.restructured) else {
+        return Ok(false);
+    };
+    let target = crate::project::storage::store_target(&store.path).unwrap_or_default();
+    let above = target.len().saturating_sub(1);
+    let depths = |document: &SettingsBytecode| -> Result<Vec<usize>> {
+        let children = children_of(document).map_err(anyhow::Error::msg)?;
+        let tops = leading_to(document, &children, &target[above..]);
+        let depth = |place: &config::ToldPlace| {
+            let mut rows = tops.clone();
+            let names = place.target[target.len()..].iter();
+            names
+                .take_while(|name| {
+                    rows = (rows.iter().flat_map(|row| &children[*row]).copied())
+                        .filter(|row| document.instances[*row].name == **name)
+                        .collect();
+                    !rows.is_empty()
+                })
+                .count()
+        };
+        let inside = told.iter().filter(|told| told.target.starts_with(&target));
+        Ok(inside.map(depth).collect())
+    };
+    let was = depths(&SettingsBytecode::held_rows(before)?.0)?;
+    Ok(was.iter().zip(depths(now)?).any(|(was, now)| *was > now))
 }
 
 /// Names the State of the welds in `store` whose parts moved since `before`, as
@@ -1300,12 +1343,18 @@ pub(crate) fn taken_in_parts(
                 whole.append(&mut taken.whole);
                 let stores = (taken.stores.iter_mut()).filter(|store| is_store_path(&store.path));
                 for store in stores {
-                    if let Some(SnapshotEntry::File(before)) = held.entries.get(&store.path)
-                        && !settles_weld_states(before, store)?
-                    {
-                        log_not_taken(&format!("{}: the offset of a weld", store.service));
-                        whole.insert(store.service.clone());
-                    }
+                    let Some(SnapshotEntry::File(before)) = held.entries.get(&store.path) else {
+                        continue;
+                    };
+                    let reason = if loses_told(moved.told.get(&store.service), before, store)? {
+                        "an instance that a file tells of left"
+                    } else if !settles_weld_states(before, store)? {
+                        "the offset of a weld"
+                    } else {
+                        continue;
+                    };
+                    log_not_taken(&format!("{}: {reason}", store.service));
+                    whole.insert(store.service.clone());
                 }
                 whole = moved.with_referring(whole, held)?;
                 if !whole.is_empty() && taken.premise != ScopedPremise::Held {
@@ -1672,6 +1721,7 @@ pub(super) fn stage_instance_stores(
         fs::write(&staged, now)?;
     }
     stage.publish_beside(paths, current);
+    stage.note_placed(written.iter().map(|store| &store.path));
     Ok(())
 }
 

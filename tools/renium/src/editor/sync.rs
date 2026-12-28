@@ -261,7 +261,9 @@ impl HeldValues {
         });
         let values = values.chain(self.none.into_iter().map(|name| (name, None)));
         let values = values.map(|(name, value)| ((id.to_string(), name), value));
-        found.lock_recover().values.extend(values);
+        let mut found = found.lock_recover();
+        found.values.extend(values);
+        found.told.insert(id.to_string());
     }
 }
 
@@ -1730,12 +1732,24 @@ fn editor_mutation_package_targets(
     targets
 }
 
+/// Whether a push of `args` gives instances that somebody chose all that the
+/// files have of them, defaults too.
+fn sends_whole_instances(args: &PushEditorChangesArgs, changes: &EditorChangeSet) -> bool {
+    args.found.is_some()
+        && args.chooses_by_id()
+        && !args.exact_target_ids
+        && args.edited_values.is_empty()
+        && !changes.files_to_studio_filters_active
+}
+
 /// Has Studio tell with the `targets` what it holds where `changes` give values,
-/// at the `places` alone if there are such.
+/// and what is no default where they are `whole`, at the `places` alone if there
+/// are such.
 fn ask_for_values(
     targets: &mut [Value],
     changes: &EditorChangeSet,
     places: Option<&HashSet<Vec<String>>>,
+    whole: bool,
 ) {
     let is_asked = |target: &Value| {
         let path = Vec::deserialize(&target["pathSegments"]);
@@ -1749,7 +1763,8 @@ fn ask_for_values(
         let row = row.filter(|_| target["kind"] == "property" && is_asked(target));
         if let Some(row) = row {
             let attributes = row.attributes.keys().chain(&row.deleted_attributes);
-            let all = row.attributes_complete.then(|| "@".to_string());
+            let all = (row.attributes_complete).then(|| ["@", "*"].map(str::to_string));
+            let all = all.into_iter().flatten().take(1 + usize::from(whole));
             let names = (row.properties.keys().chain(&row.reset_properties).cloned())
                 .chain(attributes.map(|name| format!("@{name}")))
                 .chain(all);
@@ -1777,7 +1792,12 @@ fn complete_targets(
         && args.sends_parts_of_stores()
         && let Some(found) = &args.found
     {
-        ask_for_values(targets, changes, found.lock_recover().own_places.as_ref());
+        ask_for_values(
+            targets,
+            changes,
+            found.lock_recover().own_places.as_ref(),
+            sends_whole_instances(args, changes),
+        );
     }
     let tells = sends_an_edit(args) || names_files(args);
     for change in changes.instance_changes.iter().filter(|_| tells) {
@@ -4754,6 +4774,7 @@ fn collect_project_editor_changes_with_documents(
     projected_args.changed_paths = projected_paths;
     projected_args.changed_paths_files.clear();
     projected_args.link_cache_dir = None;
+    let (documents, created) = documents_of_copies(&loaded, &projection, prepared_documents);
     let (project_root, src_root) = editor_project_roots(&projected_args)?;
     let mut changes = collect_editor_changes_with_link_enforcement_and_documents(
         &projected_args,
@@ -4770,6 +4791,8 @@ fn collect_project_editor_changes_with_documents(
                 .map(|path| path_key(&canonical_editor_changed_path(&project_root, path)))
                 .collect(),
             adopted: projection.adopted(),
+            documents,
+            created,
             ..PreparedEditorDocuments::default()
         },
     )?;
@@ -4813,6 +4836,36 @@ fn collect_project_editor_changes_with_documents(
     }
     config::rewrite_staged_stores(&projection, rewritten)?;
     Ok((changes, Some(projection)))
+}
+
+/// Of the stores read for a push, with their new instances, those that the
+/// staged project has as they are. An import reads its services itself.
+#[allow(clippy::type_complexity)]
+fn documents_of_copies(
+    loaded: &config::LoadedProject,
+    projection: &config::ProjectionStage,
+    prepared: PreparedEditorDocuments,
+) -> (
+    HashMap<String, Arc<SettingsBytecode>>,
+    Arc<HashMap<String, HashSet<String>>>,
+) {
+    let is_copy = |service: &String| {
+        let store = config::mirrored_store(loaded, projection, service)?;
+        let staged = service_settings_path(&projection.root().join(service));
+        Some(fs::read(store).ok()? == fs::read(staged).ok()?)
+    };
+    let mut documents = prepared.documents;
+    documents.retain(|service, _| {
+        !prepared.native_services.contains(service) && is_copy(service) == Some(true)
+    });
+    let mut created = prepared.created;
+    if created
+        .keys()
+        .any(|service| !documents.contains_key(service))
+    {
+        Arc::make_mut(&mut created).retain(|service, _| documents.contains_key(service));
+    }
+    (documents, created)
 }
 
 /// The folders a push names, and the mapped sources inside them, sorted by
@@ -6193,9 +6246,13 @@ pub(crate) fn take_unretained_writes(
 /// makes, so that the plugin got it only where that part was out of reach.
 fn waits_for_native(row: &Value) -> bool {
     let [class, name] = ["className", "name"].map(|key| row[key].as_str().unwrap_or_default());
-    row["kind"] != "attribute"
-        && (super::native_roots::is_property(class, name)
-            || super::native_geometry::is_mesh_geometry_property(class, name))
+    row["kind"] != "attribute" && is_native_property(class, name)
+}
+
+/// Whether Renium's native part writes the property `name` of a `class`.
+pub(crate) fn is_native_property(class: &str, name: &str) -> bool {
+    super::native_roots::is_property(class, name)
+        || super::native_geometry::is_mesh_geometry_property(class, name)
 }
 
 /// Leaves fields to the next push, which finds them changed: neither the last
@@ -6528,6 +6585,20 @@ fn push_with_root_availability(
     )
 }
 
+/// Leaves out of a push of files what Studio holds already, by the last sync
+/// and by what the push found.
+fn leave_held_values(changes: &mut EditorChangeSet, args: &PushEditorChangesArgs) -> Result<()> {
+    if let (Some(last), Some(found)) = (&args.pair_state, &args.found)
+        && args.edited_values.is_empty()
+    {
+        let whole = sends_whole_instances(args, changes);
+        let leave = crate::automation::reconcile::leave_held_values;
+        leave(changes, &last.state, &mut found.lock_recover(), whole)?;
+        super::native_roots::normalize_resets(changes)?;
+    }
+    Ok(())
+}
+
 /// Sends the `changes` of a push, the first of them with what begins its
 /// `transaction` in Studio. What is left unchecked goes with its commit.
 fn send_changes(
@@ -6674,6 +6745,7 @@ fn push_with_reader_platform(
             filtered,
         });
     }
+    leave_held_values(&mut changes, &args)?;
     let edited_saved_fields = if args.edited_values.is_empty() {
         None
     } else {
@@ -6958,14 +7030,13 @@ fn push_with_reader_platform(
         let phase_started = Instant::now();
         {
             let transaction_id = transaction.as_ref().map(|value| value.id.as_str());
-            let src_root = &args.project.src_root;
             super::native_geometry::capture_generated(
                 bridge,
                 &mut changes,
-                src_root,
+                &args.project.src_root,
                 transaction_id,
             )?;
-            super::followers::adopt(bridge, &mut changes, src_root, transaction_id, &mut summary)?;
+            super::followers::adopt(bridge, &mut changes, &args, transaction_id, &mut summary)?;
             if let Some(finalize_settings) = finalize_settings {
                 finalize_settings(&mut changes)?;
             }
@@ -8588,10 +8659,11 @@ fn held_by_studio<'a>(
         let synced = args.last_sync.as_ref().and_then(|files| files.get(*file));
         let live = sources.get(index).and_then(|live| live.as_ref().ok());
         let texts = live.map(|live| [live.source.clone(), format!("{}\n", live.source)]);
-        let as_synced = texts
-            .iter()
-            .flatten()
-            .find(|text| synced.is_some_and(|synced| holds_digest(file, text.as_bytes(), synced)));
+        let had = |text: &[u8]| {
+            synced.is_some_and(|synced| holds_digest(file, text, synced))
+                || (args.pair_state.as_ref()).is_some_and(|last| last.had_text(file, text))
+        };
+        let as_synced = (texts.iter().flatten()).find(|text| had(text.as_bytes()));
         if synced.is_some() && as_synced.is_none() {
             changed.insert(file.to_string_lossy().replace('\\', "/"));
         }
@@ -11538,6 +11610,22 @@ pub(crate) mod sync_tests {
         Ok(())
     }
 
+    /// Whether the staged project is given what was read of the one store.
+    fn documents_passed_on(
+        args: &PushEditorChangesArgs,
+        prepared: &PreparedEditorDocuments,
+    ) -> Result<bool> {
+        let loaded = config::try_load_project(None, Some(&args.project.project_root))?.unwrap();
+        let stage = config::stage_project_cached(&loaded, &args.changed_paths)?;
+        assert!(stage.is_temporary());
+        let prepared = PreparedEditorDocuments {
+            documents: prepared.documents.clone(),
+            created: Arc::clone(&prepared.created),
+            ..PreparedEditorDocuments::default()
+        };
+        Ok(!documents_of_copies(&loaded, &stage, prepared).0.is_empty())
+    }
+
     /// A push of chosen instances reads its store for those instances and
     /// what tells them from their siblings. Whatever the store holds and
     /// whichever instances are chosen, it sends what the push that reads the
@@ -11633,8 +11721,23 @@ pub(crate) mod sync_tests {
             let root = crate::tests::support::temp_dir(&format!("chosen-instances-{seed}"));
             let store = root.join(format!("instances/{service}.renium"));
             fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
-            fs::write(root.join("renium.project.jsonc"), r#"{"schemaVersion":1}"#)
+            // A project may map a folder, into another service or this one.
+            let mapped = match seed % 3 {
+                0 => None,
+                1 => Some("StarterPack"),
+                _ => Some(service),
+            };
+            let mounts = mapped.map_or_else(String::new, |into| {
+                format!(r#","mounts":[{{"source":"lib","target":"{into}.Lib"}}]"#)
+            });
+            fs::create_dir_all(root.join("lib")).map_err(|error| error.to_string())?;
+            fs::write(root.join("lib/Mapped.luau"), "return 1")
                 .map_err(|error| error.to_string())?;
+            fs::write(
+                root.join("renium.project.jsonc"),
+                format!(r#"{{"schemaVersion":1{mounts}}}"#),
+            )
+            .map_err(|error| error.to_string())?;
             document
                 .write_file(&store)
                 .map_err(|error| format!("{error:#}"))?;
@@ -11678,6 +11781,15 @@ pub(crate) mod sync_tests {
             };
             let prepared = documents_of_targets(&args).map_err(|error| format!("{error:#}"))?;
             let partly = !prepared.documents.is_empty();
+            if partly && let Some(into) = mapped {
+                let passed =
+                    documents_passed_on(&args, &prepared).map_err(|error| format!("{error:#}"))?;
+                if passed != (into != service) {
+                    return Err(format!(
+                        "read for {service} beside a folder in {into}: {passed}"
+                    ));
+                }
+            }
             let in_part = collect_project_editor_changes_with_documents(&args, prepared)
                 .map(|(changes, _)| sent(&changes))
                 .map_err(|error| format!("{error:#}"));
@@ -13053,7 +13165,10 @@ mod saved_field_review_tests {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .map(|row| row["properties"].as_object().map_or(0, Map::len))
+                            .map(|row| {
+                                let reset = row["resetProperties"].as_array().map_or(0, Vec::len);
+                                row["properties"].as_object().map_or(0, Map::len) + reset
+                            })
                             .sum();
                         json!({"ok":true,"verifyOnly":true,"errors":0,"verified":count,"verifyMismatches":[]})
                     }
@@ -14002,6 +14117,8 @@ mod saved_field_review_tests {
                 path_segments: vec!["ReplicatedStorage".into(), "Points".into()],
                 path_ordinals: vec![1, 1],
                 properties: Map::from_iter([("Value".into(), named)]),
+                // No reflection knows the default of these.
+                reset_properties: vec!["Tags".into(), "TextureContent".into()],
                 ..Default::default()
             }],
             ..Default::default()

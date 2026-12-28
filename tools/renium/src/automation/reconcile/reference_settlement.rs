@@ -632,10 +632,12 @@ fn refer_to_what_stayed(
     restored: &BTreeMap<PathBuf, HashMap<String, ConflictSide>>,
 ) -> Result<()> {
     let sides = outcome.sides;
+    // An instance under another id in Studio's store is none it removed.
+    let studio = sides.aligned.unwrap_or(sides.studio);
     let changed = outcome.changes.editor.union(&outcome.changes.studio);
     let changed = changed.filter(|path| is_store_path(path)).cloned();
     let changed = changed.collect::<Vec<_>>();
-    for (side, other) in [(sides.editor, sides.studio), (sides.studio, sides.editor)] {
+    for (side, other) in [(sides.editor, studio), (studio, sides.editor)] {
         let (mut stayed, mut held) = (BTreeMap::new(), HashMap::new());
         for path in &changed {
             let entries = (

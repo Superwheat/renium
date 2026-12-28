@@ -395,7 +395,7 @@ pub(crate) fn settled_services(
     bridge: &BridgeServer,
     (services, written): (&[String], Vec<String>),
     held: &Value,
-    (before, project, generated): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
+    (before, project): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Vec<String> {
     let phase = Instant::now();
     let root = Path::new(&context.root);
@@ -423,8 +423,7 @@ pub(crate) fn settled_services(
                 if services.iter().all(|service| touched.contains(service)) {
                     return Err("the push and Studio's changes reached each of them");
                 }
-                let settled =
-                    services_settled_with(context, services, touched, (before, project, generated));
+                let settled = services_settled_with(context, services, touched, (before, project));
                 skips_pulled(context, &settled, before).map(|()| settled)
             })
     });
@@ -467,14 +466,11 @@ fn services_settled_with(
     context: &BoundContext,
     services: &[String],
     mut settled: HashSet<String>,
-    (before, project, generated): (&ProjectSnapshot, &ProjectSnapshot, &ProjectSnapshot),
+    (before, project): (&ProjectSnapshot, &ProjectSnapshot),
 ) -> Vec<String> {
     #[cfg(test)]
     SETTLED_COMPARISONS.with(|count| count.set(count.get() + 1));
-    let differing = together([before, project, generated].map(|files| &files.entries))
-        .filter(|(_, [before, project, generated])| *before != generated.or(*project))
-        .map(|(path, _)| path.clone())
-        .collect::<HashSet<_>>();
+    let differing = before.unlike(project).cloned().collect::<HashSet<_>>();
     settled.extend(services_for_snapshot_paths(context, &differing));
     let names = settled
         .iter()
@@ -1456,6 +1452,9 @@ pub(crate) fn verification_values_equal(
             name,
             "Velocity" | "RotVelocity" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity"
         ) && right.is_some()
+            && rbx_reflection_database::get().is_ok_and(|database| {
+                crate::rbx::decode::rbx_reflection_class_is_a(database, class_name, "BasePart")
+            })
         {
             return true;
         }

@@ -1,0 +1,8 @@
+Change:
+  BallSocketConstraint:
+    MaxFrictionTorque:
+      Serialization:
+        Type: SerializesAs
+        As: MaxFrictionTorqueXml
+    MaxFrictionTorqueXml:
+      AliasFor: MaxFrictionTorque

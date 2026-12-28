@@ -829,9 +829,7 @@ mod tests {
     use super::*;
 
     fn native_test_passes(name: &str) {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new(Path::new(env!("OUT_DIR")).join(name))
-            .creation_flags(CREATE_NO_WINDOW)
+        let output = crate::system::tools::hidden_command(Path::new(env!("OUT_DIR")).join(name))
             .output()
             .unwrap_or_else(|error| panic!("run {name}: {error}"));
         assert!(
@@ -871,7 +869,7 @@ mod tests {
             }
             _ => {
                 let place = crate::tests::support::temp_dir("detached-output");
-                let mut starter = std::process::Command::new(program);
+                let mut starter = crate::system::tools::hidden_command(program);
                 let starter = starter.args(["--exact", NAME, "starter"]);
                 let told = starter.env(PLACE, &place).output().unwrap();
                 assert!(told.status.success(), "{told:?}");

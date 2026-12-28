@@ -3,16 +3,20 @@
 //! analysis of both.
 use super::monitor::NO_CARD;
 use super::*;
+use anyhow::ensure;
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 
 mod compare;
 mod gprx;
 mod join;
 mod study;
-pub(super) use study::is_b;
+pub(super) use study::variant_of;
 
 /// Studio ends a recording at 128 MiB, after the frame that filled it.
 pub(super) const MAX_CAPTURE_BYTES: u64 = 160 * 1024 * 1024;
+/// Each may take several hundred megabytes while it is read.
+const CAPTURES_AT_ONCE: usize = 4;
 /// Studio ends a recording by itself at 128 MiB.
 const FULL_CAPTURE_BYTES: usize = 120 * 1024 * 1024;
 
@@ -44,6 +48,10 @@ impl Whose {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Question<'a> {
+    /// Whether the scopes of each turn of a comparison are wanted.
+    pub turns: bool,
+    /// How many seconds since an event are put together.
+    pub step: f64,
     pub whose: Whose,
     pub frame: Option<u32>,
     pub top: usize,
@@ -62,6 +70,12 @@ impl Question<'_> {
     /// Whether the whole answer is wanted, not one scope or counter of it.
     pub fn asks_all(&self) -> bool {
         self.frame.is_none() && self.scope.is_none() && self.counter.is_none()
+    }
+
+    /// The step in which so many seconds since an event are. The last one holds
+    /// all that comes later.
+    pub fn step_of(&self, since: f64) -> usize {
+        ((since / self.step) as usize).min(self.top - 1)
     }
 }
 
@@ -260,7 +274,7 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     let mut conditions = Vec::new();
     for path in paths {
         let (bytes, mut measured) = read_capture(path)?;
-        let frames = study::frames(&bytes, first(&measured), Whose::of(&measured))
+        let frames = study::frames(&bytes, first(&measured), Whose::of(&measured), false)
             .with_context(|| path.display().to_string())?;
         add_platform(&mut measured, &frames.platform);
         if frames.rows.is_empty() {
@@ -281,27 +295,58 @@ pub(super) fn compare(paths: &[PathBuf], budget: f64) -> Result<Value> {
     Ok(result)
 }
 
-/// Compares the two variants that took turns while one capture ran.
-pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
+/// Compares the variants that took turns while one capture ran: with names, each
+/// with the first, else A and B.
+pub(super) fn compare_variants(path: &Path, names: &[&str], budget: f64) -> Result<Value> {
     let (bytes, mut measured) = read_capture(path)?;
     let whose = Whose::of(&measured);
-    let frames = study::frames(&bytes, first(&measured), whose)?;
+    let frames = study::frames(&bytes, first(&measured), whose, true)?;
     if whose == Whose::Process {
         add_platform(&mut measured, &frames.platform);
     }
-    let turns = frames.turns();
-    if turns.len() < 2 {
+    let variants = names.len().max(2);
+    let rounds = frames.rounds(variants);
+    if rounds.len() < 2 {
         if let Some(left_out) = frames.left_out() {
             bail!(
-                "{} of the frames did more than Studio's recorder keeps, and the others show too few turns of A and B. Turn on one after the other and measure each with `rbx perf --seconds 5`: its limit and scripts do not need the recorder",
+                "{} of the frames did more than Studio's recorder keeps, and the others show too few turns of each variant. Turn on one after the other and measure each with `rbx perf --seconds 5`: its limit and scripts do not need the recorder",
                 left_out["frames"]
             );
         }
-        bail!("The capture holds too few turns of A and B; measure longer, as with --seconds 20");
+        bail!(
+            "The recording holds {} of the two rounds of {variants} variants that a comparison needs: give more --seconds, or fewer variants at once",
+            rounds.len()
+        );
     }
-    let mut result = compare::answer(turns, budget);
-    if measured["viewport"].is_string() {
-        result["viewport"] = measured["viewport"].clone();
+    let count = rounds.len();
+    let changed = frames.changed_by(variants);
+    let mut result = if names.is_empty() {
+        let turns = rounds.into_iter().filter_map(|round| {
+            let [a, b] = <[_; 2]>::try_from(round).ok()?;
+            Some((a, b))
+        });
+        let mut result = compare::answer(turns.collect(), budget);
+        if !changed[1].is_empty() {
+            result["changed"] = json!(changed[1]);
+        }
+        result
+    } else {
+        let (answer, lines) = compare::lines(names, &rounds, budget);
+        let lines = lines.into_iter().zip(changed).flat_map(|(line, changed)| {
+            let changed = changed.into_iter().map(|line| format!("  {line}"));
+            [line].into_iter().chain(changed)
+        });
+        json!({"answer": answer, "variants": Vec::from_iter(lines), "turns": count})
+    };
+    if bytes.len() >= FULL_CAPTURE_BYTES {
+        result["note"] = json!(format!(
+            "The recording was full before the end: {count} rounds are in it"
+        ));
+    }
+    for key in ["viewport", "errors", "others"] {
+        if measured[key].is_string() {
+            result[key] = measured[key].clone();
+        }
     }
     if whose == Whose::Undrawn {
         result["unavailable"] = measured["unavailable"].clone();
@@ -309,6 +354,35 @@ pub(super) fn compare_variants(path: &Path, budget: f64) -> Result<Value> {
     withhold_answer(&mut result, &[("this recording".to_owned(), measured)]);
     result["capture"] = json!(path);
     Ok(result)
+}
+
+/// Several captures, a line each.
+pub(super) fn overview(paths: &[PathBuf], question: Question) -> Result<Value> {
+    let line = |path: &PathBuf| -> Result<String> {
+        let (bytes, measured) = read_capture(path)?;
+        let question = Question {
+            whose: Whose::of(&measured),
+            first: first(&measured),
+            ..question
+        };
+        let mut line = study::overview(&bytes, &question)?;
+        for key in ["held", "others", "errors"] {
+            if let Some(told) = measured[key].as_str() {
+                let count = told.split(": ").next().unwrap_or(told);
+                line += &format!("; {key}: {count}");
+            }
+        }
+        Ok(line)
+    };
+    let mut lines = Vec::new();
+    for paths in paths.chunks(CAPTURES_AT_ONCE) {
+        let told = paths.par_iter().map(|path| {
+            let told = line(path).unwrap_or_else(|error| format!("{error:#}"));
+            format!("{}: {told}", path.display())
+        });
+        lines.par_extend(told);
+    }
+    Ok(json!({"captures": lines}))
 }
 
 /// Puts beside each thing of a scene what the frames took less without it,
@@ -364,8 +438,10 @@ pub(super) fn add_costs(path: Option<&Path>, drawing: &mut Value) -> Result<()> 
         drawing["turns"] = json!(turns.len());
         drawing["capture"] = json!(path);
     }
-    if measured["held"].is_string() {
-        drawing["held"] = measured["held"].clone();
+    for key in ["held", "others"] {
+        if measured[key].is_string() {
+            drawing[key] = measured[key].clone();
+        }
     }
     Ok(())
 }
@@ -438,17 +514,22 @@ fn limit_by_scripts(result: &Value, measured: &Value) -> String {
     )
 }
 
+/// What a question may ask.
+pub(super) fn validate(question: &Question) -> Result<()> {
+    ensure!((1..=1000).contains(&question.top), "--top takes 1–1000");
+    ensure!(
+        (0.01..=60.0).contains(&question.step),
+        "--step takes 0.01–60 seconds"
+    );
+    let words = [question.scope, question.thread, question.counter];
+    ensure!(
+        (words.iter().flatten()).all(|value| (1..=256).contains(&value.len())),
+        "--scope, --thread and --counter take 1–256 bytes"
+    );
+    Ok(())
+}
+
 pub(super) fn analyze(path: &Path, mut question: Question, output: Option<&Path>) -> Result<Value> {
-    if !(1..=50).contains(&question.top) {
-        bail!("--top takes 1–50");
-    }
-    if [question.scope, question.thread, question.counter]
-        .iter()
-        .flatten()
-        .any(|value| value.is_empty() || value.len() > 256)
-    {
-        bail!("--scope, --thread and --counter take 1–256 bytes");
-    }
     if let Some(output) = output {
         validate_output(path, output)?;
     }

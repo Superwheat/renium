@@ -82,20 +82,18 @@ jobs:
           path: tools/renium/target/x86_64-pc-windows-msvc/debug/renium.exe
   windows:
     needs: [newest, windows-build]
-    runs-on: [self-hosted, Windows, X64]
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-        with:
-          clean: false
       - uses: actions/download-artifact@v4
         with:
           name: native-canary-cli
           path: tools/renium/target/debug
-      - name: Probe the newest Studio deployment in a scratch installation
+      - name: Probe the files of the newest Studio deployment
         id: probe
         shell: pwsh
-        run: ./tools/renium/tests/native-canary.ps1
+        run: ./tools/renium/tests/native-canary.ps1 -FilesOnly
       - name: Keep the verdict
         if: always() && (steps.probe.outcome == 'success' || steps.probe.outcome == 'failure')
         shell: pwsh
@@ -119,16 +117,22 @@ jobs:
   mac:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == ''
-    runs-on: macos-latest
+    # The maintainer's Mac, which also runs the tests: GitHub's come late or not
+    # at all, and this one has most of the program compiled.
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/renium
+          clean: false
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: Build the candidate CLI
-        run: cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rm -f probes.json mac.txt
+          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
       - name: Probe the newest Studio executable
         id: probe
         run: bash tools/renium/tests/native-canary.sh tools/renium/target/fast/renium "${{ needs.newest.outputs.mac }}" "$RUNNER_TEMP/native-canary"

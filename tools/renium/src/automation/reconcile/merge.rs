@@ -451,6 +451,58 @@ fn with_lost_stores<'a>(sides: &SnapshotSides<'a>) -> Result<Option<WithLostStor
     }))
 }
 
+/// The most instances of stores that are merged at a time: a merge holds each
+/// that differs three times.
+const MERGED_AT_ONCE: usize = 100_000;
+
+/// Every store of the three sides but the ones `is_left` names, merged beside
+/// the others, with the conflicts met in it.
+fn merge_stores<'a>(
+    (sides, known): (&SnapshotSides<'a>, &'a PathMap<SnapshotEntry>),
+    is_left: impl Fn(&Path) -> bool,
+    conflicts: &ConflictLog,
+) -> HashMap<&'a Path, (Result<MergedEntry>, ConflictLog)> {
+    let count = |entry: Option<&SnapshotEntry>| match entry {
+        Some(SnapshotEntry::File(store)) => {
+            crate::settings::bytecode::blocks::instance_count(store).unwrap_or(MERGED_AT_ONCE)
+        }
+        _ => 0,
+    };
+    let stores = together([known, &sides.editor.entries, &sides.studio.entries])
+        .filter(|(path, _)| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.is_some_and(is_service_settings_file_name) && !is_left(path)
+        })
+        .map(|(path, [base, files, studio])| {
+            let held = match files == studio {
+                true => 0,
+                false => count(files).max(count(studio)),
+            };
+            (path.as_path(), base.is_none(), held)
+        })
+        .collect::<Vec<_>>();
+    let selected = crate::app::context::thread_selection();
+    let (mut merged, mut rest) = (HashMap::new(), &stores[..]);
+    while !rest.is_empty() {
+        let mut held = 0;
+        let fits = rest.iter().take_while(|(.., count)| {
+            held += count;
+            held <= MERGED_AT_ONCE
+        });
+        let (now, later) = rest.split_at(fits.count().max(1));
+        merged.par_extend(now.par_iter().map(|(path, first_pairing, _)| {
+            let _selected = crate::app::context::select_as(selected.clone());
+            let mut met = conflicts.apart();
+            let store = pass("store merge", || {
+                merge_settings_entry(path, sides, *first_pairing, &mut met)
+            });
+            (*path, (store, met))
+        }));
+        rest = later;
+    }
+    merged
+}
+
 fn merge_each_path(
     sides: &SnapshotSides<'_>,
     conflicts: &mut ConflictLog,
@@ -467,9 +519,11 @@ fn merge_each_path(
     let mut merged = PathMap::new();
     let mut changes = MergeChanges::default();
     let mut otherwise = Vec::new();
+    let is_left = |path: &Path| known_differences.is_some_and(|paths| !paths.contains(path));
+    let mut stores = merge_stores((sides, known), is_left, conflicts);
     for (path, sides_there) in together([known, &editor.entries, &studio.entries]) {
         let [base, editor_entry, studio_entry] = sides_there;
-        let result = if known_differences.is_some_and(|paths| !paths.contains(path)) {
+        let result = if is_left(path) {
             MergedEntry {
                 value: editor_entry.cloned(),
                 editor_changed: false,
@@ -478,14 +532,12 @@ fn merge_each_path(
                 editor_script_paths: None,
                 named_otherwise: Vec::new(),
             }
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_service_settings_file_name)
-        {
-            pass("store merge", || {
-                merge_settings_entry(path, sides, base.is_none(), conflicts)
-            })?
+        } else if let Some((store, met)) = stores.remove(path.as_path()) {
+            let store = store?;
+            match conflicts.take(met) {
+                true => store,
+                false => merge_settings_entry(path, sides, base.is_none(), conflicts)?,
+            }
         } else {
             merge_entry(
                 path,
@@ -1450,12 +1502,7 @@ fn merged_source(
     // A file that mixes line endings, or ends lines with a carriage return
     // alone, cannot get its own endings back after the merge; it keeps the
     // old handling.
-    let (returns, feeds) = (
-        editor.iter().filter(|byte| **byte == b'\r').count(),
-        editor.iter().filter(|byte| **byte == b'\n').count(),
-    );
-    let pairs = editor.windows(2).filter(|pair| pair == b"\r\n").count();
-    if returns != pairs || (pairs > 0 && feeds != pairs) {
+    if crate::system::text::has_mixed_line_ends(editor) {
         return None;
     }
     let (base, editor_text, studio) = (text(base)?, text(editor)?, text(studio)?);

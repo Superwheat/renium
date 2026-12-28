@@ -381,6 +381,34 @@ fn told_errors(heard: &[Runtime], belongs: impl Fn(&Runtime) -> bool) -> Vec<&It
         .collect()
 }
 
+/// The errors of the game itself since the Play that runs in `window` began, the
+/// most frequent of them by name.
+pub(super) fn errors(window: &str, runs: impl Fn(&str) -> bool) -> Option<String> {
+    let heard = HEARD.lock_recover();
+    let play = heard
+        .iter()
+        .filter(|runtime| runtime.window == window && runs(&runtime.id));
+    let of_game = |item: &&Item| item.kind == Kind::Error && item.sender("").is_none();
+    let mut errors = Vec::from_iter(play.flat_map(|runtime| {
+        let side = if runtime.server { "server" } else { "client" };
+        runtime
+            .items
+            .iter()
+            .filter(of_game)
+            .map(move |item| (side, item))
+    }));
+    errors.sort_by_key(|(_, item)| std::cmp::Reverse(item.count));
+    let names = errors.iter().take(TOLD_AGAIN);
+    let names = Vec::from_iter(names.map(|(side, item)| format!("{side}: {}", item.short())));
+    (!errors.is_empty()).then(|| {
+        let kinds = errors.len();
+        format!(
+            "{kinds} different since this Play began: {}",
+            names.join("; ")
+        )
+    })
+}
+
 /// Takes the errors in `told` out of the entries of a console.
 fn take_told(told: &[&Item], entries: &mut Vec<Value>) {
     let known = told

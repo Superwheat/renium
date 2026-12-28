@@ -2892,10 +2892,10 @@ function BridgeRuntimeApi.create(plugin, runtimeContext)
 	-- Why each child in `params.asked`, its parent's path and its name, is
 	-- missing. The place is read once for all of them.
 	function api.explainMissing(params)
-		local read
+		local place
 		local function wholePlace()
-			read = read or placeText(params.awaited)
-			return read
+			place = place or placeText(params.awaited)
+			return place
 		end
 		local answers = {}
 		for index, asked in params.asked do

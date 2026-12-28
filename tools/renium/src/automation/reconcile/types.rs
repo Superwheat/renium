@@ -211,17 +211,27 @@ impl Pulled {
         self
     }
 
-    /// Leaves out the stores that a pull of what Studio holds would leave as the
-    /// project `now` has them: a place opened again gives its instances other
-    /// ids and spells some values otherwise.
+    /// Leaves out what a pull of what Studio holds would leave as the project
+    /// `now` has it: a place opened again gives its instances other ids and
+    /// spells some values otherwise, a script may end its lines otherwise, and
+    /// what a folder holds has paths of its own.
     pub(super) fn leave_alike(&mut self, now: &ProjectSnapshot) {
+        let holds_nothing = |entry: Option<&SnapshotEntry>| {
+            entry.is_none_or(|entry| *entry == SnapshotEntry::Directory)
+        };
         let alike = (self.files.par_iter())
             .filter(|(path, was)| {
+                let sides = [was.as_ref(), now.entries.get(*path)];
+                if sides.iter().all(|side| holds_nothing(*side))
+                    || is_source_path(path) && entries_equivalent(path, sides[0], sides[1])
+                {
+                    return true;
+                }
                 let target = crate::project::storage::store_target(path);
                 let (
                     Some(SnapshotEntry::File(was)),
                     Some(SnapshotEntry::File(now)),
-                    Some([service]),
+                    Some([service, ..]),
                     true,
                 ) = (
                     was,
@@ -237,7 +247,10 @@ impl Pulled {
                     Ok(Some(what)) => {
                         log_global(
                             5,
-                            format_args!("[renium] baseline: Studio had {what} in {service}"),
+                            format_args!(
+                                "[renium] baseline: Studio had {what} in {}",
+                                path.display()
+                            ),
                         );
                         false
                     }
@@ -271,7 +284,7 @@ impl Pulled {
     }
 }
 
-/// What a pull of all that Studio holds in the store of `service` changes in the
+/// What a pull of all that Studio holds in a store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
     let counts = instance_count(files).zip(instance_count(studio));
@@ -634,6 +647,19 @@ impl VerifiedFullPush {
             left: LeftAlone::default(),
             relay: None,
         }
+    }
+
+    /// What `ask` says of it while its pull goes by `proof`, where there is one.
+    pub(super) fn going_by<T>(&mut self, proof: Option<Value>, ask: impl Fn(&Self) -> T) -> T {
+        let Some((proof, pulled)) = proof.zip(self.pulled.as_mut()) else {
+            return ask(self);
+        };
+        let own = std::mem::replace(&mut pulled.proof, proof);
+        let answer = ask(self);
+        if let Some(pulled) = &mut self.pulled {
+            pulled.proof = own;
+        }
+        answer
     }
 
     /// A baseline used again lasts as long as a new one.
@@ -1019,6 +1045,11 @@ impl LastSync {
     /// Whether it had the file at `path`.
     pub(super) fn knows(&self, path: &Path) -> bool {
         (self.files()).is_some_and(|files| files.hashes.contains_key(path))
+    }
+
+    /// `SyncedFiles::had_text` of it.
+    pub(crate) fn had_text(&self, path: &Path, text: &[u8]) -> bool {
+        (self.files()).is_some_and(|files| files.had_text(path, text))
     }
 
     /// The store at `path` as Studio still has it but for its own changes.

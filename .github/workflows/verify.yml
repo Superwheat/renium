@@ -113,11 +113,12 @@ jobs:
         run: ./tools/prune-rust-cache.ps1
 
       # The program and its tests compile at the same time otherwise, which takes
-      # almost all memory of a Mac with 16 GB.
+      # almost all memory of a Mac with 16 GB. What rustc keeps for the next build
+      # is over a gigabyte written to its disk each time.
       - name: Build the CLI for its tests
         if: matrix.os == 'macos-latest'
         env:
-          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
+          CARGO_INCREMENTAL: "0"
         run: |
           export CARGO_BUILD_JOBS=4
           echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
@@ -125,7 +126,7 @@ jobs:
 
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && matrix.os == 'macos-latest' && '1' || '0' }}
+          CARGO_INCREMENTAL: "0"
           RUST_TEST_THREADS: ${{ matrix.os == 'macos-latest' && '4' || '8' }}
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml

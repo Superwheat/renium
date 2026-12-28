@@ -511,7 +511,7 @@ local function editorSync(w: any, overrides: { [string]: any }): any
 	for name in string.gmatch("requests lastMs lastAtUnix propertyUpdated attributeUpdated noops errors sourceCreated sourceUpdated sourceDeleted instanceCreated instanceReplaced instanceDeleted", "%a+") do
 		ctx.stats[name] = 0
 	end
-	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
+	for name in string.gmatch("assertSessionOwnership beginStudioChangeJournal retireStudioChangeJournal expireStudioChangeJournal finishEditorTransactionExpectation invalidateService beginStudioChangeSuppression endStudioChangeSuppression expectParentChange expectPropertyEvent expectAttributeEvent cancelExpectedEvent samplePropertyChange noteWriting beginNativeImportObservations updateStatus noteBulkExportChange", "%a+") do
 		ctx[name] = noop
 	end
 	for name in string.gmatch("drainStudioChangeJournal finishStudioChangeJournal finishNativeImportObservations", "%a+") do
@@ -528,13 +528,16 @@ end
 
 local function sync(review: { [string]: any }?): any
 	local w = world({ roots = { Workspace = review and review.workspace }, recording = true })
-	local self: any = { world = w, notices = {}, generation = { Workspace = 0, ServerStorage = 0 } }
+	local self: any = { world = w, notices = {}, writings = 0, generation = { Workspace = 0, ServerStorage = 0 } }
 	local extra: { [string]: any } = {
 		setBulkExpectedProperties = function(expected)
 			self.expected = expected
 		end,
 		noteBulkExportChange = function(_, propertyName, instances)
 			table.insert(self.notices, { name = propertyName, instances = instances })
+		end,
+		noteWriting = function()
+			self.writings += 1
 		end,
 	}
 	if review then
@@ -586,6 +589,7 @@ do
 	assert(result.verified == 11, "verified mismatch: " .. tostring(result.verified))
 	assert(result.noops == 2, "expected 2 noops (Twin[5].Transparency and Twin[2].CanCollide), got " .. tostring(result.noops))
 	assert(result.propertyUpdated == 9, "expected 9 updates, got " .. tostring(result.propertyUpdated))
+	assert(h.writings == 9, "what a setter signals beside its value must be known as this push's own")
 	assert(h.expected ~= nil, "bulk expectations stay armed until commit drain")
 	assert(#h.notices == 4, "export invalidated once per column")
 	local sized = h.notices[3]
@@ -864,14 +868,20 @@ do
 		CFrame = roblox.CFrame.new(0, 0, 0),
 	}, nil, byteColor)
 	ws.children[2] = make("PointLight", nil, { Name = "FloatLight", Color = roblox.Color3.new(0.5, 0.5, 0.5) })
+	-- A half turn reads back as the opposite one.
+	ws.children[3] = fake({ Name = "Handle", ClassName = "DragDetector", Parent = ws, Orientation = roblox.Vector3.new(0, 0, 0) }, nil, function(props, key, value)
+		props[key] = roblox.Vector3.new(value.X, value.Y - 360, value.Z)
+	end)
 	local call = transaction(sync({ workspace = ws }).api, "tx-eq")
 	local c, s = math.cos(5e-5), math.sin(5e-5)
-	local result = bulk(call, tree({ "BytePart", "Part", "FloatLight", "PointLight" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 } }), {
+	local names = { "BytePart", "Part", "FloatLight", "PointLight", "Handle", "DragDetector" }
+	local result = bulk(call, tree(names, { { 0, 1, 0, 1 }, { 0, 1, 2, 3 }, { 0, 1, 4, 5 } }), {
+		column("Orientation", "vector3", { 3 }, { { 0, 180, 90 } }),
 		column("Color", "color3", { 1, 2 }, { { 0.5, 0.5, 0.5 }, { 0.50005, 0.5, 0.5 } }),
 		column("Size", "vector3", { 1 }, { { 4.00005, 1, 2 } }),
 		column("CFrame", "cframe", { 1 }, { 0, 0, 0, c, -s, 0, s, c, 0, 0, 0, 1 }),
 	})
-	assert(result.ok == true and result.verified == 4 and result.propertyUpdated == 4, "all 4 edits (byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
+	assert(result.ok == true and result.verified == 5 and result.propertyUpdated == 5, "all 5 edits (half turn, byte color, sub-1e-4 float color, sub-1e-4 size, sub-1e-4 rotation) must be written & verified")
 	assert(result.exactRetained == false, "byte-truncated BasePart.Color=0.5 must mark exactRetained=false")
 	call("commitTransaction")
 end
@@ -1044,9 +1054,20 @@ do
 end
 
 do
-	local w = world({ fakes = WS, names = { "Transparency", "Reflectance" }, dataType = "Float32" })
+	local w = world({ fakes = WS, names = { "Transparency", "Reflectance", "MaxHealth", "Health" }, dataType = "Float32" })
 	local ws = w.roots.Workspace
 	local coupled: any
+	local rider: any
+	local riding = tracked("dbg-rider")
+	riding.Changed = nil
+	rider = fake({ Name = "Rider", ClassName = "Humanoid", Parent = ws, MaxHealth = 100, Health = 100, Archivable = true }, riding, function(props, key, value)
+		props[key] = value
+		w.itemChanged.fire(rider, key)
+		if props.Health > props.MaxHealth then
+			props.Health = props.MaxHealth
+			w.itemChanged.fire(rider, "Health")
+		end
+	end)
 	local unsignalled = tracked("dbg-coupled")
 	unsignalled.Changed = nil
 	coupled = fake({
@@ -1073,7 +1094,7 @@ do
 		end
 	end))
 	local solid = fake({ Name = "Solid", ClassName = "UnionOperation", Parent = ws, Archivable = true, CollisionFidelity = roblox.Enum.CollisionFidelity.Box }, tracked("dbg-solid"))
-	ws.children[1], ws.children[2], ws.children[3] = coupled, attributed, solid
+	ws.children[1], ws.children[2], ws.children[3], ws.children[4] = coupled, attributed, solid, rider
 
 	local tracker = track(w, { Workspace = true }, EDITING)
 	relayed(w, tracker, "p3p5-guard", WS, LAZY_RELAY, { "lazyTracking" })
@@ -1091,6 +1112,7 @@ do
 		hasBulkSideEffectObserved = tracker.hasBulkSideEffectObserved,
 		isItemChangedActive = tracker.isItemChangedActive,
 		noteBulkExportChange = tracker.noteBulkExportChange,
+		noteWriting = tracker.noteWriting,
 		captureTerrainProof = function()
 			return "terrain-ok"
 		end,
@@ -1121,6 +1143,24 @@ do
 	ok, err = pcall(call, "commitTransaction")
 	assert(not ok and string.find(tostring(err), "Reflectance", 1, true), `P3b: commitTransaction after commit=true bulk write must reject coupled Reflectance conflict (got ok={ok}, err={tostring(err)})`)
 	call("rollbackTransaction")
+
+	-- A value that the push names as changed beside its own is no side effect.
+	call = transaction(api, "tx-p3-beside")
+	local later, defer = {}, w.env.task.defer
+	w.env.task.defer = function(fn)
+		table.insert(later, fn)
+	end
+	result = bulk(call, tree({ "Rider", "Humanoid" }, { { 0, 1, 0, 1 } }), { column("MaxHealth", "f32_const", { 1 }, 50) })
+	w.env.task.defer = defer
+	for _, fn in later do
+		fn()
+	end
+	assert(rider.Health == 50 and result.verified == 1 and result.followers == 1, `P3c: Health {rider.Health}, {result.verified} proven, {result.followers} beside`)
+	assert(
+		result.sideEffectObserved ~= true and result.exactRetained == true,
+		`P3c: Health named beside MaxHealth is no side effect ({result.sideEffectObserved}, {result.exactRetained})`
+	)
+	call("commitTransaction")
 
 	for _, case in { { "Default", true }, { "Hull", false } } do
 		before = tracker.serviceGeneration("Workspace")
@@ -1636,6 +1676,89 @@ for _, route in { "rows", "columns" } do
 			local off = parts[name].CFrame.Position - start(name).Position
 			assert(off.Magnitude < 1e-4, `{route}: {name} stays {off} off after the rollback`)
 		end
+	end
+end
+
+-- Studio changes the MeshType with a MeshId. The push says so unless it gives
+-- both, and a rollback puts both back.
+for _, case in {
+	{ push = { MeshId = "leg" }, ends = "FileMesh", beside = "MeshType" },
+	{ push = { MeshId = "leg", MeshType = "Brick" }, ends = "Brick", beside = "MeshType" },
+	{ push = { MeshId = "leg", MeshType = "Head" }, ends = "Head" },
+} do
+	local ws = root({})
+	ws.IsDescendantOf = always
+	local mesh = fake({ Name = "Mesh", ClassName = "SpecialMesh", Parent = ws, MeshId = "", MeshType = "Head" }, {
+		IsDescendantOf = always,
+		GetAttributes = empty,
+	}, function(props, key, value)
+		props[key] = value
+		if key == "MeshId" then
+			props.MeshType = "FileMesh"
+		end
+	end)
+	ws.children[1] = mesh
+	local changes = { change("Mesh", "SpecialMesh", case.push) }
+	local call = transaction(sync({ workspace = ws }).api, "tx-beside", nil, true, changes)
+	local result = call("applyChanges", { services = WS, propertyChanges = changes })
+	assert(result.ok, result.error)
+	assert(mesh.MeshId == "leg" and mesh.MeshType == case.ends, `MeshType is {mesh.MeshType}`)
+	local row = call("getTransactionState", { followers = 1 }).followers[1]
+	assert((if row then table.concat(row.beside) else nil) == case.beside)
+	assert(row == nil or row.before.MeshType == "Head" and row.after.MeshType == case.ends)
+	assert(call("rollbackTransaction").state == "rolledBack")
+	assert(mesh.MeshId == "" and mesh.MeshType == "Head", `the rollback leaves {mesh.MeshId} {mesh.MeshType}`)
+end
+
+-- Studio takes a LineDirection only next to the RelativeTo of the world, no
+-- Health above the MaxHealth and no Value below the MinValue. A push and its
+-- rollback give all of them all the same.
+for _, route in { "rows", "columns" } do
+	local ws = root({})
+	ws.IsDescendantOf = always
+	local relative = roblox.Enum.ActuatorRelativeTo
+	local methods = { IsDescendantOf = always, GetAttributes = empty }
+	local line = fake({ Name = "Line", ClassName = "LinearVelocity", Parent = ws, LineDirection = "x", RelativeTo = relative.Attachment0 }, methods,
+		function(props, key, value)
+			props[key] = if key ~= "LineDirection" or props.RelativeTo == relative.World then value else props[key]
+		end)
+	local humanoid = fake({ Name = "Humanoid", ClassName = "Humanoid", Parent = ws, Health = 100, MaxHealth = 100 }, methods,
+		function(props, key, value)
+			props[key] = if key == "Health" then math.min(value, props.MaxHealth) else value
+			props.Health = math.min(props.Health, props.MaxHealth)
+		end)
+	local bound = fake({ Name = "Bound", ClassName = "IntConstrainedValue", Parent = ws, MinValue = 0, Value = 0 }, methods,
+		function(props, key, value)
+			props[key] = if key == "Value" then math.max(value, props.MinValue) else value
+		end)
+	ws.children[1], ws.children[2], ws.children[3] = line, humanoid, bound
+	local api = sync({ workspace = ws }).api
+	for _, case in { { push = { Health = 500, MaxHealth = 500 }, ends = 500 }, { push = { MaxHealth = 50 }, ends = 50, beside = "Health" } } do
+		local where = `{route}, {case.ends}`
+		local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", case.push),
+			change("Bound", "IntConstrainedValue", { MinValue = 1, Value = 2 }) }
+		local byRows = route == "rows"
+		local call = transaction(api, `tx-bounds-{where}`, nil, byRows, if byRows then changes else nil)
+		local columns = { column("MaxHealth", "f32_const", { 2 }, case.push.MaxHealth), column("LineDirection", "indexed", { 1 }, "y"),
+			column("MinValue", "f32_const", { 3 }, 1), column("Value", "f32_const", { 3 }, 2) }
+		if case.push.Health then
+			table.insert(columns, 2, column("Health", "f32_const", { 2 }, case.push.Health))
+		end
+		local result = if byRows
+			then call("applyChanges", { services = WS, propertyChanges = changes })
+			else bulk(call, tree({ "Line", "LinearVelocity", "Humanoid", "Bound", "IntConstrainedValue" },
+				{ { 0, 1, 0, 1 }, { 0, 1, 2, 2 }, { 0, 1, 3, 4 } }), columns)
+		assert(result.ok, result.error)
+		assert(line.LineDirection == "y" and line.RelativeTo == relative.Attachment0, where)
+		assert(humanoid.Health == case.ends and humanoid.MaxHealth == case.ends, where)
+		assert(bound.MinValue == 1 and bound.Value == 2, where)
+		local row = call("getTransactionState", { followers = 1 }).followers[1]
+		assert((if row then table.concat(row.beside) else nil) == case.beside, where)
+		assert(row == nil or row.before.Health == 100 and row.after.Health == 50, where)
+		assert(call("rollbackTransaction").state == "rolledBack")
+		assert(line.LineDirection == "x" and line.RelativeTo == relative.Attachment0, where)
+		assert(humanoid.Health == 100 and humanoid.MaxHealth == 100, where)
+		assert(bound.MinValue == 0 and bound.Value == 0, `{where}: the rollback leaves {bound.MinValue} {bound.Value}`)
 	end
 end
 

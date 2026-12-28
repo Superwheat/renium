@@ -442,11 +442,6 @@ pub(crate) fn native_property_filter(
     if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart") {
         allowed.insert("InitialSize".to_string());
         renamed.insert("InitialSize".to_string(), "MeshSize".to_string());
-        allowed.insert("FluidFidelityInternal".to_string());
-        renamed.insert(
-            "FluidFidelityInternal".to_string(),
-            "FluidFidelity".to_string(),
-        );
     }
     if rbx_reflection_class_is_a(database, class_name, "Model") {
         allowed.insert("WorldPivotData".to_string());
@@ -482,11 +477,6 @@ fn native_overlay_property_is_reconstructed(
     {
         return true;
     }
-    if rbx_reflection_class_is_a(database, class_name, "TriangleMeshPart")
-        && property_name == "FluidFidelity"
-    {
-        return true;
-    }
     if rbx_reflection_class_is_a(database, class_name, "Attachment")
         && matches!(
             property_name,
@@ -500,6 +490,19 @@ fn native_overlay_property_is_reconstructed(
                 | "WorldSecondaryAxis"
                 | "WorldCFrame"
         )
+    {
+        return true;
+    }
+    if class_name == "DragDetector"
+        && matches!(
+            property_name,
+            "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
+        )
+        || class_name == "AlignOrientation"
+            && matches!(
+                property_name,
+                "PrimaryAxis" | "SecondaryAxis" | "LookAtPosition"
+            )
     {
         return true;
     }
@@ -639,6 +642,23 @@ mod tests {
         assert!(
             matches!(&native[0].value, NativeSettingsValue::UniqueId(value) if value == &id.to_string())
         );
+    }
+
+    #[test]
+    fn a_capture_takes_no_axis_of_a_turn_that_is_saved() {
+        let database = rbx_reflection_database::get().unwrap();
+        for (class, name, read) in [
+            ("Attachment", "WorldAxis", false),
+            ("DragDetector", "Axis", false),
+            ("DragDetector", "WorldSecondaryAxis", false),
+            ("DragDetector", "ReferenceInstance", true),
+            ("AlignOrientation", "PrimaryAxis", false),
+            ("AlignOrientation", "LookAtPosition", false),
+            ("Sound", "TimePosition", true),
+        ] {
+            let is_read = plugin_reads_captured_property(database, class, name, false, None);
+            assert_eq!(is_read, read, "{class}.{name}");
+        }
     }
 
     #[test]
