@@ -598,7 +598,19 @@ pub(super) fn edits_over_studio(
     let is_all = is_all && is_named && own.is_none() && settled.is_empty();
     // The files' edits of a store go beside what `left` says of it.
     let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));
-    if studio_unchanged && is_all && kept.is_empty() && told.is_empty() {
+    // A merge finds where the target of a reference stands that the files name
+    // by another path than Studio.
+    let is_named_otherwise = |path: &PathBuf| {
+        (prepared.get(path)).is_some_and(|change| {
+            !super::named_otherwise(&change.current, &[&change.previous]).is_empty()
+        })
+    };
+    if studio_unchanged
+        && is_all
+        && kept.is_empty()
+        && told.is_empty()
+        && !differences.iter().any(is_named_otherwise)
+    {
         if left.changed.is_empty() {
             return Ok(None);
         }
