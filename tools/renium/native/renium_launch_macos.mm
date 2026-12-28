@@ -12,6 +12,7 @@
 
 #if defined(__arm64__)
 #include "renium_panels_macos.h"
+#include "renium_settings_wait.h"
 #endif
 #include "renium_players_macos.h"
 
@@ -78,6 +79,7 @@ void startPanels()
             before = argument;
         }
         renium_panels::start(task);
+        renium_settings_wait::install();
     }
 #endif
 }
@@ -274,11 +276,12 @@ extern "C" bool ReniumLaunchGuardInstalled()
     return originalActivate && originalRunningActivate && originalOrder && originalKeyFront && originalFrontRegardless;
 }
 
-// For a Studio that began before it was known where its panels are loaded.
+// For a Studio that began before the calls in it were known.
 extern "C" bool ReniumFindPanels()
 {
 #if defined(__arm64__)
-    return renium_panels::install();
+    const bool goesOn = renium_settings_wait::install();
+    return renium_panels::install() && goesOn;
 #else
     return false;
 #endif

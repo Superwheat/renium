@@ -650,6 +650,7 @@ fn build_windows(out_dir: &Path, native_digest: &str) {
         "native/renium_panels_windows.h".to_string(),
         "native/renium_players.h".to_string(),
         "native/renium_players_windows.h".to_string(),
+        "native/renium_settings_wait.h".to_string(),
         "native/renium_sign_in_windows.h".to_string(),
         "native/renium_shader_cache_windows.h".to_string(),
         source.display().to_string(),
@@ -781,6 +782,7 @@ fn build_macos(out_dir: &Path, native_digest: &str) {
     println!("cargo:rerun-if-changed=native/renium_panels_macos.h");
     println!("cargo:rerun-if-changed=native/renium_mesh_wait.h");
     println!("cargo:rerun-if-changed=native/renium_mesh_wait_macos.h");
+    println!("cargo:rerun-if-changed=native/renium_settings_wait.h");
     println!("cargo:rerun-if-changed=native/renium_pace_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_sign_in_macos.mm");
     println!("cargo:rerun-if-changed=native/renium_studio_window_macos.mm");

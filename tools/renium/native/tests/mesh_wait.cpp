@@ -1,8 +1,9 @@
 // Plays Studio, which looks for a mesh until it is there, in and outside of a
-// task of a test.
+// task of a test, and waits before it lets a player into one.
 #include <cstdio>
 #ifdef _M_X64
 #include "../renium_mesh_wait_windows.h"
+#include "../renium_settings_wait.h"
 #define STUDIO __declspec(noinline)
 static bool holdsForeground() { return false; }
 #elif defined(__APPLE__) && defined(__aarch64__)
@@ -95,6 +96,15 @@ static STUDIO int studioRunsTask(const char* uri, int& status)
 }
 
 #ifdef _WIN32
+static STUDIO void studioWaitsForSettings(int* waits) { ++*waits; }
+
+static STUDIO int studioLetsPlayerIn()
+{
+    int waits = 0;
+    studioWaitsForSettings(&waits);
+    return waits;
+}
+
 static RUNTIME_FUNCTION rangeOf(const void* function)
 {
     DWORD64 base = 0;
@@ -109,13 +119,18 @@ static void leavePlaces(const BYTE* image)
     const auto place = std::filesystem::path(folder) / (L"renium-mesh-wait-" + std::to_wstring(GetCurrentProcessId()));
     SetEnvironmentVariableW(L"LOCALAPPDATA", place.c_str());
     std::filesystem::create_directories(place / L"Renium");
-    const auto waits = rangeOf(reinterpret_cast<void*>(studioWaits)), runs = rangeOf(reinterpret_cast<void*>(studioRunsTask));
-    const auto fetches = static_cast<std::uint32_t>(reinterpret_cast<const BYTE*>(studioFetches) - image);
+    const auto runs = rangeOf(reinterpret_cast<void*>(studioRunsTask));
     std::ofstream text(renium_panels::placesFile(image));
     text << std::hex << "track 1 2\n";
-    for (std::uint32_t at = waits.BeginAddress; at + 5 <= waits.EndAddress; ++at)
-        if (renium_panels::isAsKnown(image, {"fetch", at, fetches}))
-            text << "fetch " << at << ' ' << fetches << '\n';
+    const auto leave = [&](const char* name, void* by, void* function) {
+        const auto within = rangeOf(by);
+        const auto called = static_cast<std::uint32_t>(static_cast<const BYTE*>(function) - image);
+        for (std::uint32_t at = within.BeginAddress; at + 5 <= within.EndAddress; ++at)
+            if (renium_panels::isAsKnown(image, {name, at, called}))
+                text << name << ' ' << at << ' ' << called << '\n';
+    };
+    leave("fetch", reinterpret_cast<void*>(studioWaits), reinterpret_cast<void*>(studioFetches));
+    leave("settings", reinterpret_cast<void*>(studioLetsPlayerIn), reinterpret_cast<void*>(studioWaitsForSettings));
     text << "tasks " << runs.BeginAddress << ' ' << runs.EndAddress << '\n';
 }
 
@@ -123,10 +138,11 @@ static void change()
 {
     const auto* image = reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
     install();
-    check(!fetch, "calls were changed without a file");
+    check(!fetch && !renium_settings_wait::install() && studioLetsPlayerIn() == 1, "calls were changed without a file");
     leavePlaces(image);
     install();
-    check(fetch, "the calls of the file were not found");
+    check(fetch && renium_settings_wait::install(), "the calls of the file were not found");
+    check(studioLetsPlayerIn() == 0, "a test waits for the settings of the account");
     std::filesystem::remove_all(renium_panels::placesFile(image).parent_path().parent_path());
 }
 #else

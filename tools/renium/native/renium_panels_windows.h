@@ -119,9 +119,10 @@ struct Part
 
 // Changes the calls of these functions if every one of them is known.
 template<std::size_t kCount>
-static bool redirect(const std::vector<Call>& calls, const Part (&parts)[kCount])
+static bool redirect(const Part (&parts)[kCount])
 {
     auto* image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    const auto calls = read(image);
     bool known = true;
     for (const auto& part : parts)
     {
@@ -170,7 +171,7 @@ static bool install()
         {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<void*>(onBatch)},
         {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<void*>(onAllows)},
     };
-    return installed = installed || redirect(read(reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr))), parts);
+    return installed = installed || redirect(parts);
 }
 
 struct Look

@@ -14,7 +14,7 @@ use super::super::arm64_flow::{Call, Flow, Outcome, Root, Source, State, Value};
 use super::super::history_rule::{Asks, Hears, HistoryRule};
 use super::super::probes::{DOES_TASKS, FETCHES_CONTENT, NativeOperation, Unjudged};
 use super::image::{Image, Member, View, one, template};
-use super::panels;
+use super::{panels, settings_wait};
 use crate::system::LockRecover;
 
 type Found<T> = OnceLock<Result<T, String>>;
@@ -34,6 +34,7 @@ pub(super) struct Build {
     panels: Found<Vec<panels::Call>>,
     text: Found<Text>,
     mesh_wait: Found<MeshWait>,
+    settings_wait: Found<panels::Call>,
     members: OnceLock<Vec<Result<Arc<Member>, String>>>,
     properties: Mutex<HashMap<u64, Result<Property, String>>>,
 }
@@ -127,6 +128,7 @@ impl Build {
             panels: OnceLock::new(),
             text: OnceLock::new(),
             mesh_wait: OnceLock::new(),
+            settings_wait: OnceLock::new(),
             members: OnceLock::new(),
             properties: Mutex::default(),
         }
@@ -195,6 +197,11 @@ impl Build {
     }
     pub fn panels(&self) -> Result<Vec<panels::Call>> {
         kept(&self.panels, || panels::calls(&self.image))
+    }
+    pub fn settings_wait(&self) -> Result<panels::Call> {
+        kept(&self.settings_wait, || {
+            settings_wait::settings_wait(&self.image)
+        })
     }
 
     /// What an operation finds in this build, and the functions among it that a
@@ -308,8 +315,11 @@ impl Build {
             NativeOperation::PackageNotices => {
                 (json!({"flag": rva(self.package_flag()?)}), Vec::new())
             }
-            NativeOperation::TestPanels => {
-                let calls = self.panels()?;
+            NativeOperation::TestPanels | NativeOperation::SettingsWait => {
+                let calls = match operation {
+                    NativeOperation::TestPanels => self.panels()?,
+                    _ => vec![self.settings_wait()?],
+                };
                 let calls = calls.iter().map(|call| {
                     json!({"name": call.what, "callRva": rva(call.at), "functionRva": rva(call.function)})
                 });
