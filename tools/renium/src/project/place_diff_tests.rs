@@ -675,9 +675,6 @@ fn modern_content_uri_aliases_match_legacy_and_dual_serialized_properties() {
     assert_eq!(whole["changed"], 1, "a reference taken away: {whole}");
 }
 
-/// The answer in words names every difference on a line and prints the
-/// changed lines of scripts, so that nothing has to be asked again.
-
 /// Beside a project of scripts alone, the open place differs in what somebody
 /// changed there and not in what Studio makes itself.
 #[test]
@@ -733,6 +730,8 @@ Everything else is the same"
     );
 }
 
+/// The answer in words names every difference on a line and prints the
+/// changed lines of scripts, so that nothing has to be asked again.
 #[test]
 fn differences_in_words_hold_the_changed_lines_and_values() {
     let script = |name: &str, source: &str| {
