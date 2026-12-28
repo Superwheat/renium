@@ -119,18 +119,37 @@ fn end(image: &PeImage<'_>) -> Result<usize> {
 /// How many bytes a function copies from the start of what its fourth argument
 /// leads to, itself or by what it hands that to.
 fn takes(image: &PeImage<'_>, function: u64) -> Option<i64> {
-    const VALUES: Value = Value::Argument(3);
-    let handed =
-        |_, arguments: &[Value], _| arguments.iter().any(|value| value.split().0 == VALUES);
-    let trace = trace(image, function, &handed)?;
-    let taken = trace.events.iter().filter_map(|event| match &event.kind {
-        Kind::Write { size, value, .. } => match value.source()?.split() {
-            (VALUES, at) => Some((at, *size as i64)),
-            _ => None,
-        },
-        _ => None,
-    });
-    let copied = taken.collect::<BTreeSet<_>>();
+    let (mut copied, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    let mut pending = vec![(function, 3, 0)];
+    while let Some(part @ (function, argument, from)) = pending.pop() {
+        if !seen.insert(part) {
+            continue;
+        }
+        let place = |value: &Value| {
+            let (object, at) = value.split();
+            (object == Value::Argument(argument)).then_some(from + at)
+        };
+        let trace = trace(image, function, &not_followed);
+        for event in trace.iter().flat_map(|trace| &trace.events) {
+            match &event.kind {
+                Kind::Write { size, value, .. } => {
+                    let read = value.source().and_then(place);
+                    copied.extend(read.map(|at| (at, *size as i64)));
+                }
+                Kind::Call {
+                    target: Value::Const(target),
+                    arguments,
+                    ..
+                } => {
+                    let handed = arguments.iter().take(4).enumerate();
+                    let handed =
+                        handed.filter_map(|(to, value)| Some((*target, to, place(value)?)));
+                    pending.extend(handed);
+                }
+                _ => {}
+            }
+        }
+    }
     let copied = copied
         .into_iter()
         .try_fold(0, |end, (at, size)| (at <= end).then(|| end.max(at + size)));

@@ -168,7 +168,8 @@ fn answers(image: &PeImage<'_>, trace: &Trace) -> Vec<(usize, usize, usize)> {
 /// answers with: the response's size and bytes, and what the error is. It may
 /// hand the response on to who makes the text of it.
 fn reads_answer(image: &PeImage<'_>, callback: u64) -> Option<(usize, usize, usize)> {
-    let handed = |_, arguments: &[Value], _| arguments.contains(&Value::Argument(0));
+    let handed =
+        |_, arguments: &[Value], depth| depth == 0 && arguments.contains(&Value::Argument(0));
     let trace = trace(image, callback, &handed)?;
     let answered = |value: &Value, object: &Value| {
         value.choices().find_map(|value| {
