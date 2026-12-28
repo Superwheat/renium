@@ -6,15 +6,14 @@ use super::*;
 use crate::project::version_control::{
     RowsBeside, StoreSide, rows_apart, rows_beside, rows_placed_apart,
 };
-use crate::settings::bytecode::blocks::bulk_diff::ids_in_another_order;
+use crate::settings::bytecode::blocks::bulk_diff::ids_in_the_same_tree;
 use crate::settings::bytecode::blocks::{
     BlockStore, EditedStore, decode_rows_with_structure, instance_count, reads_in_blocks,
     rows_referring, same_structure_frame,
 };
 use crate::settings::bytecode::{for_each_reference, reindex_store_reference_indices};
 use crate::settings::equivalence::{
-    align_instance_values, canonicalize_instances, match_block_stores_compact,
-    settings_ids_told_alone_with_unique_ids,
+    align_instance_values, canonicalize_instances, ids_told_in_order, match_block_stores_compact,
 };
 use crate::settings::tree::settings_children_by_parent;
 use crate::snapshot::refs::store_service;
@@ -255,25 +254,10 @@ pub(crate) fn under_ids_of(base: &[u8], copy: &[u8]) -> Result<Option<Vec<u8>>> 
 
 /// Those ids, by the rows of `copy`.
 pub(super) fn ids_under(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
-    Ok(match ids_told_alone(base, copy)? {
+    Ok(match ids_told_in_order(base, copy)? {
         Some(ids) => Some(ids),
         None => match_block_stores_compact(base, copy)?.map(|(ids, _)| ids),
     })
-}
-
-/// Those ids, where an id, a UniqueId or its place under its parent tells
-/// every instance of `copy` by itself.
-fn ids_told_alone(base: &[u8], copy: &[u8]) -> Result<Option<Vec<String>>> {
-    let read = |bytes| {
-        let store = BlockStore::open(bytes)?;
-        let mut document = store.structure()?;
-        let unique_ids = store.extract_unique_ids_and_root_camera(&mut document.instances)?;
-        anyhow::Ok((document, unique_ids))
-    };
-    let (base, copy) = rayon::join(|| read(base), || read(copy));
-    let ((base, base_ids), (copy, copy_ids)) = (base?, copy?);
-    let told = settings_ids_told_alone_with_unique_ids(&base, &copy, &base_ids, &copy_ids);
-    Ok(told.map(|(ids, _)| ids))
 }
 
 /// Whether one of two copies of a store holds no id the other lacks.
@@ -704,9 +688,10 @@ fn reindex_references(document: &mut SettingsBytecode) {
 }
 
 /// `studio`, each store of it with the ids of the files' where the two hold
-/// the same instances at the same places (`BlockStore::with_ids_of`), or with
-/// siblings in another order, or else as `kept` says (`ids_in_kept_order`), or
-/// with those its instances had when the two were last `synced`.
+/// the same instances at the same places in the same blocks
+/// (`BlockStore::with_ids_of`), or the same tree (`ids_in_the_same_tree`), or
+/// else as `kept` says (`ids_in_kept_order`), or with those its instances had
+/// when the two were last `synced`.
 pub(super) fn with_the_files_ids(
     files: &ProjectSnapshot,
     studio: &ProjectSnapshot,
@@ -715,6 +700,7 @@ pub(super) fn with_the_files_ids(
         impl Fn(&Path) -> Option<FileBytes> + Sync,
     ),
 ) -> ProjectSnapshot {
+    let _span = crate::app::profile::span("Studio's stores under the files' ids");
     let aligned = |(path, [files, held]): (&PathBuf, [&FileBytes; 2])| {
         if !reads_in_blocks(held) || !reads_in_blocks(files) {
             return None;
@@ -727,18 +713,15 @@ pub(super) fn with_the_files_ids(
             return None;
         }
         let in_place = store.with_ids_of(&theirs).ok()?;
-        let in_another_order = || {
+        let in_the_same_tree = || {
             let service = super::replacement::settings_path_service_name(path)?;
-            with_ids(held, &ids_in_another_order(&theirs, &store, service).ok()??).ok()
+            with_ids(held, &ids_in_the_same_tree(&theirs, &store, service).ok()??).ok()
         };
         let as_kept = || with_ids(held, &kept(path)?).ok();
         in_place
-            .or_else(in_another_order)
+            .or_else(in_the_same_tree)
             .or_else(as_kept)
-            .or_else(|| {
-                let synced = synced(path).filter(|synced| files != synced)?;
-                under_ids_of(&synced, held).ok()?
-            })
+            .or_else(|| under_ids_of(&synced(path)?, held).ok()?)
             .map(|store| (path.clone(), SnapshotEntry::file(store)))
     };
     let stores = (files.unlike_stores(studio).into_par_iter())

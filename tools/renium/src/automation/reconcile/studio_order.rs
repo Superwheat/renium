@@ -3,6 +3,8 @@
 //! have it, and puts what comes behind it, so the state it holds of Studio
 //! has to stand in that order and not in the files'.
 
+use std::borrow::Cow;
+
 use super::merge::{script_paths_of, scripts_document};
 use super::unlike_rows::{
     ids_of, ids_under, store_changed, under_ids_of, with_ids, with_the_files_ids, with_values_of,
@@ -16,9 +18,7 @@ use crate::settings::bytecode::blocks::{
 use crate::settings::bytecode::{
     encode_service_settings_binary, for_each_reference, for_each_reference_mut,
 };
-use crate::settings::equivalence::{
-    canonicalize_instances, settings_documents_positionally_equivalent,
-};
+use crate::settings::equivalence::canonicalize_instances;
 use crate::settings::instance::{
     after_their_parents, arrange, order_reparented_instances_last, rows_by_id,
 };
@@ -358,6 +358,7 @@ pub(super) fn studios_order(
     studio: &ProjectSnapshot,
     prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
 ) -> Result<StudiosOrder> {
+    let _span = crate::app::profile::span("order of Studio's stores");
     (files.unlike_stores(studio).into_par_iter())
         .filter_map(|(path, [files, studio])| {
             let order = match prepared.get(path) {
@@ -398,13 +399,16 @@ pub(super) fn order_of_copies(files: &[u8], studio: &[u8]) -> Result<Option<InSt
     if alike && counts.contains(&paired) {
         return Ok(in_studios_order(&here, &there));
     }
-    let read = |store: &[u8]| settings_document(Some(&SnapshotEntry::file(store.to_vec())));
-    let (here, there) = rayon::join(|| read(files), || read(studio));
-    let (here, mut there) = (here?, there?);
-    if settings_documents_positionally_equivalent(&here, &there)
-        || !align_settings_ids_to_reference(&here, &mut there)
-    {
+    let in_blocks = |store| match reads_in_blocks(store) {
+        true => Ok(Cow::Borrowed(store)),
+        false => encode_settings_bytecode(&decode_settings_bytecode(store)?).map(Cow::Owned),
+    };
+    let Some(ids) = ids_under(&in_blocks(files)?, &in_blocks(studio)?)? else {
         return Ok(None);
+    };
+    let mut there = SettingsBytecode::clone(&there);
+    for (row, id) in there.instances.iter_mut().zip(ids) {
+        row.settings_id = id;
     }
     Ok(in_studios_order(&here, &there))
 }

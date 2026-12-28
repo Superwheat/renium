@@ -9101,6 +9101,19 @@ type PushScope = (Vec<String>, Vec<usize>);
 type PushScopes = HashMap<String, Vec<PushScope>>;
 
 impl EditorChangedServices {
+    /// The services of which more goes than the text of scripts, or whose
+    /// packages are checked.
+    fn beyond_scripts(&self) -> impl Iterator<Item = &String> {
+        let services = [
+            &self.settings,
+            &self.reconcile,
+            &self.target_upsert,
+            &self.dirty,
+            &self.read_only,
+        ];
+        services.into_iter().flatten()
+    }
+
     /// Records a pushed subtree; a full push records nothing.
     fn record_scope(
         &mut self,
@@ -10072,10 +10085,11 @@ fn collect_editor_changes_with_link_enforcement(
 }
 
 fn load_editor_service_document(
-    service: &str,
-    src_root: &Path,
+    (service, src_root): (&str, &Path),
     documents: &mut HashMap<String, Option<Arc<SettingsBytecode>>>,
     prepared_documents: &mut HashMap<String, Arc<SettingsBytecode>>,
+    read: &mut bulk::DocumentsRead,
+    (first, left): ((&Path, Option<ChangedPathKind>), &[bulk::InspectedPath]),
 ) -> Result<()> {
     if documents.contains_key(service) {
         return Ok(());
@@ -10083,7 +10097,7 @@ fn load_editor_service_document(
     let phase_started = Instant::now();
     let document = match prepared_documents.remove(service) {
         Some(document) => Some(document),
-        None => read_editor_service_settings_cached(src_root, service)?,
+        None => read.load((service, src_root), first, left)?,
     };
     documents.insert(service.to_string(), document);
     log_editor_collection_timing("settings decode", phase_started);
@@ -10406,7 +10420,7 @@ fn ensure_scripts_above(
     document: &mut SettingsBytecode,
     (src_root, path): (&Path, &Path),
     spec: &crate::editor::types::EditorSourcePathSpec,
-    reserved: &HashSet<String>,
+    reserved: &dyn Fn(&str) -> bool,
     index: &mut EditorDocumentIndex,
 ) -> Result<()> {
     if index.holds_parents(document, spec) {
@@ -10670,7 +10684,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut retired_ids: HashMap<String, HashSet<String>> = HashMap::new();
     // A staged push is undone by the entry of its sync.
     let mut snapshots = bulk::HistorySnapshots::kept(args.link_project_root.is_none());
-    let mut read_whole = HashSet::new();
+    let mut read = bulk::DocumentsRead::default();
     let mut store_references = HashMap::new();
     let mut store_referrers = HashMap::new();
 
@@ -10699,10 +10713,11 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
         };
 
         load_editor_service_document(
-            &service,
-            src_root,
+            (&service, src_root),
             &mut documents,
             &mut prepared_documents.documents,
+            &mut read,
+            ((&absolute_path, kind), &inspected_paths[next..]),
         )?;
         if collect_settings_file_change(
             args,
@@ -10730,6 +10745,13 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             continue;
         }
 
+        let left = inspected_paths[next..].iter().map(|(path, ..)| &**path);
+        read.give_contexts(
+            &documents,
+            &mut source_children,
+            (&service, src_root),
+            std::iter::once(&*absolute_path).chain(left),
+        )?;
         let mut mapped_target = documents
             .get(&service)
             .and_then(Option::as_ref)
@@ -10791,7 +10813,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             {
                 return Err(ScriptLeft.into());
             }
-            bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
+            read.for_edit(&mut documents, src_root, &service)?;
             let index = source_children
                 .get_mut(&service)
                 .expect("the service's index is built above");
@@ -10810,7 +10832,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     instances: Vec::new(),
                 })
             }));
-            let reserved = retired_ids.entry(service.clone()).or_default();
+            let retired = &*retired_ids.entry(service.clone()).or_default();
+            let reserved = &|id: &str| retired.contains(id);
             let added_from = document.instances.len();
             ensure_scripts_above(document, (src_root, &absolute_path), spec, reserved, index)?;
             let ensured = ensure_editor_source_target_with_index(document, spec, reserved, index)?;
@@ -10853,7 +10876,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     link_enforcement,
                     instance_paths: &prepared_documents.instance_paths,
                     documents: &mut documents,
-                    read_whole: &mut read_whole,
+                    read: &mut read,
                     references: &mut store_references,
                     referrers: &mut store_referrers,
                     indexes: &mut source_children,
@@ -10881,7 +10904,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                     )
                     .is_none()
             {
-                bulk::read_whole_once(&mut read_whole, &mut documents, src_root, &service)?;
+                read.for_edit(&mut documents, src_root, &service)?;
                 let document = Arc::make_mut(
                     (documents.get_mut(&service).and_then(Option::as_mut))
                         .expect("the service's document is loaded above"),
@@ -11067,6 +11090,9 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     }
     for (service, id) in changed_services.made.drain(..) {
         property_filter.add_service_ids(&service, [id]);
+    }
+    for service in changed_services.beyond_scripts() {
+        read.whole(&mut documents, service)?;
     }
     log_editor_collection_timing("target subtrees", phase_started);
     let mut changes = finish_editor_change_collection(
