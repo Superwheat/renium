@@ -5516,8 +5516,10 @@ fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
             tracker.script = Some("return 1\n");
         }
         fs::write(root.join(script), "return 2\n")?;
-        let summary = push_project(context, bridge, &services, args, None, (true, &[]))?;
-        assert_eq!(summary["sourceUpdated"].as_f64(), Some(1.0), "{summary:?}");
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_project(context, bridge, &services, args, None, (true, &[]));
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        assert_eq!(summary?["sourceUpdated"].as_f64(), Some(1.0));
         Ok(std::mem::take(&mut fixture.tracker.lock().unwrap().asked))
     });
     let [plain, mapped] = asked;
