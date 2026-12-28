@@ -703,6 +703,67 @@ mod tests {
     }
 
     #[test]
+    fn files_with_comments_are_read_under_either_ending() -> Result<()> {
+        let root = temp_dir("rojo-jsonc");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        put(
+            &root,
+            &[
+                (
+                    "default.project.jsonc",
+                    r#"{"name":"C","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+                ),
+                ("src/Prices.jsonc", "{\n // coins\n \"sword\": 5,\n}"),
+                (
+                    "src/Coin.model.jsonc",
+                    r#"{ "className": "Part", /* gold */ "children": [{ "name": "Shine", "className": "Sparkles" }] }"#,
+                ),
+                (
+                    "src/Kit/init.meta.jsonc",
+                    r#"{"className":"Configuration"}"#,
+                ),
+                (
+                    "src/lib/default.project.jsonc",
+                    r#"{"name":"lib","tree":{"$path":"in"}}"#,
+                ),
+                ("src/lib/in/init.luau", "return 1"),
+                (
+                    "src/other.project.jsonc",
+                    r#"{"name":"other","tree":{"$className":"Model"}}"#,
+                ),
+            ],
+        );
+        let loaded = config::load_project(Some(&root.join("default.project.jsonc")), None)?;
+        let place = root.join("game.rbxlx");
+        build_once(
+            &loaded,
+            &BuildArgs::of(&loaded, &place),
+            &place,
+            false,
+            None,
+        )?;
+        let text = fs::read_to_string(&place)?;
+        for (class, name) in [
+            ("ModuleScript", "Prices"),
+            ("Part", "Coin"),
+            ("Sparkles", "Shine"),
+            ("Configuration", "Kit"),
+            ("ModuleScript", "lib"),
+            ("Model", "other"),
+        ] {
+            let made = text.split("<Item ").any(|item| {
+                item.starts_with(&format!("class=\"{class}\""))
+                    && item.contains(&format!("<string name=\"Name\">{name}</string>"))
+            });
+            assert!(made, "{class} {name} in {text}");
+        }
+        assert!(text.contains("sword"));
+        Ok(())
+    }
+
+    #[test]
     fn sourcemap_means_sm_unless_it_is_written_as_rojos() {
         for line in [
             "sourcemap",

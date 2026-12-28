@@ -4736,18 +4736,21 @@ fn rojo_default_sync_rules() -> Vec<SyncRule> {
         ("**/*.txt", "txt", ".txt"),
         ("**/*.csv", "csv", ".csv"),
         ("**/*.json", "json", ".json"),
+        ("**/*.jsonc", "jsonc", ".jsonc"),
         ("**/*.toml", "toml", ".toml"),
         ("**/*.yaml", "yaml", ".yaml"),
         ("**/*.yml", "yaml", ".yml"),
         ("**/*.rbxm", "rbxm", ".rbxm"),
         ("**/*.rbxmx", "rbxmx", ".rbxmx"),
         ("**/*.model.json", "model-json", ".model.json"),
+        ("**/*.model.jsonc", "model-json", ".model.jsonc"),
         (
             "**/*.model.renium.jsonc",
             "model-json",
             ".model.renium.jsonc",
         ),
         ("**/*.project.json", "nested-project", ".project.json"),
+        ("**/*.project.jsonc", "nested-project", ".project.jsonc"),
     ]
     .into_iter()
     .map(|(pattern, middleware, suffix)| SyncRule {
