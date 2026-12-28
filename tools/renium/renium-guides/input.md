@@ -12,7 +12,7 @@ rbx inp -p 1 click-if-visible Popup::Close click Main.Play wait-for Main.Lobby 5
 ```
 
 - Write no `wait` before a click, a reading or a picture. A click waits up to 2 s for its target and scrolls it into view, and after the last action the call waits up to 1.5 s for a still screen (`--no-settle` does not).
-- `changed` tells the effect: windows that opened and closed, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
+- `changed` tells the effect: windows that opened and closed, also one that a later press of the same command put back, texts, stats and attributes of the player, position, health, tool, camera, sounds, the gamepad's selection. `nothing on screen or on the player` means the input did nothing there within 0.3 s. What it did to the world is not in it: read that with `--result` or on the server.
 - The first action that fails ends the list, and `--read`, `--result` and `--shot` do not run then. `--failure-shot` takes a picture of that moment.
 - `--read PATH...`, `--result LUAU` (on the same client) and `--shot` are options. They run once, after the last action.
 - A click that a button took needs no word. `hits` names what was under the pointer of any other. A button that replaces itself or opens a prompt reports no click: it is counted in `unconfirmedClicks`, and a list of clicks and waits alone fails there.
@@ -37,7 +37,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
 
-`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
+`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work in a Studio with a window on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
 
 ## Paths and conditions
 
@@ -60,7 +60,7 @@ rbx inp -p 1 key E --frames-ms 0,100,250,600
 ```
 
 - `--sample LUAU` reads the value every frame and gives its course, highest, lowest and end. The first run of the same call stands under it, so the same line after an edit is the comparison.
-- `--frames-ms` shows these moments side by side, counted in whole ms from the first input, and names the `video` ([capture-device](capture-device.md)). `--look-at PATH --no-ui` shows it from the side.
+- `--frames-ms` shows these moments side by side, counted in whole ms from the first input, and names the `video` ([capture-device](capture-device.md)). `--look-at PATH --no-ui` shows it from the side, `--crop 0.25,0.25,0.5,0.5` one part of the picture larger, and `jumps` names what flashes or pops in between.
 - When the list ends with a hold, `--read` and `--result` read before the key goes up (`readWhile`). Add `wait 100` for the value after it. For a picture with the key held use `kd W`, `--shot`, and `ku W` in the next call.
 - `--profile 1` measures frame times for 1 s before, during and after the input.
 
@@ -103,7 +103,7 @@ rbx inp -p 1 pinch 450,200 80 240 400
 
 ## Gamepad
 
-Not on a Mac.
+On a Mac only in a Studio without a window (`--headless`).
 
 ```powershell
 rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close
@@ -114,7 +114,7 @@ Buttons are keys: `ButtonA`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, 
 
 ## Roblox prompts, purchases and chat
 
-- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes too, except on a Mac: there press Escape in Studio's window, or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
+- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes too, except in a Studio with a window on a Mac: there press Escape in that window, or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
 - `rbx inp -p 1 press Buy` buys only where the dialog says "This is a test purchase", which needs Studio in English. Close the sheet after it with `press OK`. `coreGui.buttonsNow` lists the buttons there are.
 - Chat: `rbx inp -p 1 key Slash text "hello" key Return`.
 - `throughSystemUi` in a reply means that Roblox's own UI covers that point, so a player could not have clicked there.

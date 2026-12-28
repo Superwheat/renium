@@ -1,5 +1,7 @@
 //! Pictures at the size a reply shows them.
-use anyhow::{Context, Result};
+use std::borrow::Cow;
+
+use anyhow::{Context, Result, ensure};
 
 /// Claude pays one token for each square of this many pixels a side that a
 /// picture touches, and shrinks one with a longer side than `LONGEST`.
@@ -134,6 +136,72 @@ pub(crate) fn area_average(
     output
 }
 
+/// Left, top, width and height in pixels.
+pub(crate) type Region = [usize; 4];
+
+/// The part of a picture that `X,Y,WIDTH,HEIGHT` names, as shares of it: given
+/// in its pixels, in those of a copy that is so many wide with `@WIDTH`, or as
+/// shares already. None where it names something else.
+fn named_part(crop: &str, (width, height): (usize, usize)) -> Option<[f64; 4]> {
+    let (numbers, shown) = match crop.split_once('@') {
+        Some((numbers, shown)) => (numbers, shown.trim().parse::<f64>().ok()?),
+        None => (crop, width as f64),
+    };
+    let numbers = numbers.split(',').map(|number| number.trim().parse());
+    let numbers = numbers.collect::<Result<Vec<f64>, _>>().ok()?;
+    let [left, top, wide, high] = <[f64; 4]>::try_from(numbers).ok()?;
+    if [left, top, wide, high].iter().all(|number| *number <= 1.0) {
+        return Some([left, top, wide, high]);
+    }
+    let tall = shown * height as f64 / width as f64;
+    Some([left / shown, top / tall, wide / shown, high / tall])
+}
+
+/// Whether `--crop` names a part of the picture and not something on the screen.
+pub(crate) fn is_part(crop: &str) -> bool {
+    named_part(crop, (1, 1)).is_some()
+}
+
+pub(crate) fn shares(crop: &str, size: (usize, usize)) -> Result<[f64; 4]> {
+    let [left, top, wide, high] = named_part(crop, size).context(
+        "--crop takes X,Y,WIDTH,HEIGHT here, in pixels, in those of a smaller copy (100,50,300,200@1148) or as shares of the picture (0.25,0,0.5,1)",
+    )?;
+    ensure!(
+        left >= 0.0 && top >= 0.0 && left < 1.0 && top < 1.0 && wide > 0.0 && high > 0.0,
+        "--crop {crop} is not in the picture, which has {}x{}",
+        size.0,
+        size.1
+    );
+    Ok([left, top, wide.min(1.0 - left), high.min(1.0 - top)])
+}
+
+pub(crate) fn region([left, top, wide, high]: [f64; 4], (width, height): (usize, usize)) -> Region {
+    let along = |from: f64, length: f64, all: usize| {
+        let start = ((from * all as f64).round() as usize).min(all - 1);
+        let length = (length * all as f64).round() as usize;
+        (start, length.clamp(1, all - start))
+    };
+    let ((left, wide), (top, high)) = (along(left, wide, width), along(top, high, height));
+    [left, top, wide, high]
+}
+
+/// This part of a picture that is `width` wide.
+pub(crate) fn cut(
+    pixels: &[u8],
+    (width, channels): (usize, usize),
+    [left, top, wide, high]: Region,
+) -> Cow<'_, [u8]> {
+    if wide == width {
+        return Cow::Borrowed(&pixels[top * width * channels..(top + high) * width * channels]);
+    }
+    let row = |y: usize| &pixels[(y * width + left) * channels..][..wide * channels];
+    (top..top + high)
+        .map(row)
+        .collect::<Vec<_>>()
+        .concat()
+        .into()
+}
+
 /// The middle of a picture in the shape of `size` and at that size, and how
 /// many times larger than drawn it came out.
 pub(crate) fn cut_to(
@@ -145,10 +213,7 @@ pub(crate) fn cut_to(
     let side = |side: usize, most: usize| ((side as f64 * fits).round() as usize).clamp(1, most);
     let (across, down) = (side(size.0, width), side(size.1, height));
     let (left, top) = ((width - across) / 2, (height - down) / 2);
-    let cut = (top..top + down)
-        .flat_map(|row| &rgba[(row * width + left) * 4..][..across * 4])
-        .copied()
-        .collect::<Vec<_>>();
+    let cut = cut(rgba, (width, 4), [left, top, across, down]);
     (area_average(&cut, (across, down), size, 4), 1. / fits)
 }
 
@@ -190,6 +255,35 @@ pub(crate) fn write_number(
             }
         }
     }
+}
+
+#[test]
+fn a_part_is_named_in_pixels_of_the_picture_or_of_a_copy_or_in_shares() {
+    let size = (1920, 1080);
+    for crop in [
+        "480,270,960,540",
+        "240,135,480,270@960",
+        "0.25, 0.25, 0.5, 0.5",
+    ] {
+        assert_eq!(
+            region(shares(crop, size).unwrap(), size),
+            [480, 270, 960, 540],
+            "{crop}"
+        );
+    }
+    let past = shares("1800,1000,400,400", size).unwrap();
+    assert_eq!(region(past, size), [1800, 1000, 120, 80]);
+    assert_eq!(
+        region(shares("0,0,1,1", size).unwrap(), size),
+        [0, 0, 1920, 1080]
+    );
+    for crop in ["2000,0,10,10", "0,0,0,10", "-5,0,10,10"] {
+        assert!(shares(crop, size).is_err(), "{crop}");
+    }
+    assert!(!is_part("Main.Shop") && !is_part("1,2,3") && is_part("1,2,3,4"));
+    let pixels = (0..12).collect::<Vec<u8>>();
+    assert_eq!(*cut(&pixels, (4, 1), [1, 1, 2, 2]), [5, 6, 9, 10]);
+    assert_eq!(*cut(&pixels, (4, 1), [0, 1, 4, 1]), [4, 5, 6, 7]);
 }
 
 #[test]

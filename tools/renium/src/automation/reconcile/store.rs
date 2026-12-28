@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -9,10 +10,11 @@ use sha2::{Digest, Sha256};
 use super::{ProjectSnapshot, ScopeSet, SnapshotEntry};
 use crate::system::contents::FileBytes;
 use crate::system::files::{atomic_write_parts, hex, sha256_hex};
+use crate::system::path_map::PathMap;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredSnapshot {
-    entries: BTreeMap<PathBuf, StoredEntry>,
+    entries: Arc<PathMap<StoredEntry>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,11 +40,7 @@ impl StoredSnapshot {
         self.entries
             .iter()
             .filter(move |(p, _)| include(p))
-            .filter_map(|(p, e)| match e {
-                StoredEntry::File(f) => Some((p.clone(), hex(&f.digest))),
-                StoredEntry::Symlink { .. } => Some((p.clone(), "link".into())),
-                StoredEntry::Directory => None,
-            })
+            .filter_map(|(p, e)| Some((p.clone(), e.digest()?)))
     }
 
     pub(super) fn migrate_store_paths(&mut self, root: &Path) -> Result<bool> {
@@ -71,11 +69,10 @@ impl StoredSnapshot {
             }
         }
         for (old, new) in &moves {
-            let value = self
-                .entries
-                .remove(old)
-                .context("Migrated baseline entry disappeared")?;
-            self.entries.insert(new.clone(), value);
+            let entries = Arc::make_mut(&mut self.entries);
+            let value = entries.remove(old);
+            let value = value.context("Migrated baseline entry disappeared")?;
+            entries.insert(new.clone(), value);
         }
         Ok(!moves.is_empty())
     }
@@ -90,7 +87,7 @@ impl StoredSnapshot {
     ) -> Result<Self> {
         let _span = crate::app::profile::span("last-sync copy: write");
         Ok(Self {
-            entries: store_entries(directory, entries)?,
+            entries: Arc::new(store_entries(directory, entries)?),
         })
     }
 
@@ -101,70 +98,69 @@ impl StoredSnapshot {
     ) -> Self {
         use rayon::prelude::*;
         let entries = entries.collect::<Vec<_>>();
+        let entries = entries
+            .into_par_iter()
+            .map(|(path, entry)| {
+                let stored = match entry {
+                    SnapshotEntry::Directory => StoredEntry::Directory,
+                    SnapshotEntry::Symlink { target, directory } => StoredEntry::Symlink {
+                        target: target.clone(),
+                        directory: *directory,
+                    },
+                    SnapshotEntry::File(bytes) => StoredEntry::File(StoredFile {
+                        pack: String::new(),
+                        offset: 0,
+                        length: bytes.len() as u64,
+                        digest: bytes.digest(),
+                    }),
+                };
+                (path.clone(), stored)
+            })
+            .collect();
         Self {
-            entries: entries
-                .into_par_iter()
-                .map(|(path, entry)| {
-                    let stored = match entry {
-                        SnapshotEntry::Directory => StoredEntry::Directory,
-                        SnapshotEntry::Symlink { target, directory } => StoredEntry::Symlink {
-                            target: target.clone(),
-                            directory: *directory,
-                        },
-                        SnapshotEntry::File(bytes) => StoredEntry::File(StoredFile {
-                            pack: String::new(),
-                            offset: 0,
-                            length: bytes.len() as u64,
-                            digest: bytes.digest(),
-                        }),
-                    };
-                    (path.clone(), stored)
-                })
-                .collect(),
+            entries: Arc::new(entries),
         }
     }
 
     pub(super) fn matches(&self, snapshot: &ProjectSnapshot) -> bool {
-        use rayon::prelude::*;
         let _span = crate::app::profile::span("last-sync copy: compare with a snapshot");
         self.entries.len() == snapshot.entries.len()
-            && self.entries.par_iter().all(|(path, stored)| {
-                snapshot
-                    .entries
-                    .get(path)
-                    .is_some_and(|entry| stored.matches(entry))
-            })
+            && (self.beside(snapshot, |_| true).iter()).all(|(_, held)| *held)
+    }
+
+    /// Each path `within` that this copy or `snapshot` has, and whether both
+    /// hold the same there.
+    fn beside<'a>(
+        &'a self,
+        snapshot: &'a ProjectSnapshot,
+        within: impl Fn(&Path) -> bool,
+    ) -> Vec<(&'a PathBuf, bool)> {
+        use rayon::prelude::*;
+        let sides = self.entries.beside_of(&snapshot.entries);
+        let sides = sides
+            .filter(|(path, _, _)| within(path))
+            .collect::<Vec<_>>();
+        let held = sides.into_par_iter().map(|(path, stored, entry)| {
+            let held = (stored.zip(entry)).is_some_and(|(stored, entry)| stored.matches(entry));
+            (path, held)
+        });
+        held.collect()
     }
 
     /// Whether this copy holds what `snapshot` holds under `scopes`.
     pub(super) fn holds_within(&self, scopes: &[PathBuf], snapshot: &ProjectSnapshot) -> bool {
         let scopes = ScopeSet::new(scopes);
-        let within = |path: &&PathBuf| scopes.contains(path);
-        self.entries.keys().filter(within).count() == snapshot.entries.keys().filter(within).count()
-            && (self.entries.iter())
-                .filter(|(path, _)| within(path))
-                .all(|(path, stored)| {
-                    (snapshot.entries.get(path)).is_some_and(|entry| stored.matches(entry))
-                })
+        let beside = self.beside(snapshot, |path| scopes.contains(path));
+        beside.into_iter().all(|(_, held)| held)
     }
 
     /// The paths at which `snapshot` holds other than this copy, in order.
     pub(super) fn moved_paths(&self, snapshot: &ProjectSnapshot) -> Vec<PathBuf> {
-        use rayon::prelude::*;
         let _span = crate::app::profile::span("last-sync copy: paths moved from it");
-        let paths = (self.entries.keys().chain(snapshot.entries.keys()))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        paths
-            .into_par_iter()
-            .filter(
-                |path| match (self.entries.get(*path), snapshot.entries.get(*path)) {
-                    (Some(stored), Some(entry)) => !stored.matches(entry),
-                    (stored, entry) => stored.is_some() || entry.is_some(),
-                },
-            )
-            .cloned()
+        let beside = self.beside(snapshot, |_| true).into_iter();
+        beside
+            .filter(|(_, held)| !held)
+            .map(|(path, _)| path.clone())
             .collect()
     }
 
@@ -193,14 +189,9 @@ impl StoredSnapshot {
     }
 
     /// Whether `snapshot`, a read of `path` alone, holds what this holds at
-    /// `path` and under it: nothing where this holds nothing. Paths order by
-    /// their components, so those under one follow it.
+    /// `path` and under it: nothing where this holds nothing.
     pub(super) fn matches_at(&self, path: &Path, snapshot: &ProjectSnapshot) -> bool {
-        use std::ops::Bound;
-        let mut stored = self
-            .entries
-            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
-            .take_while(|(entry, _)| entry.starts_with(path));
+        let mut stored = self.entries.at_and_below(path);
         let mut held = 0;
         stored.all(|(entry, stored)| {
             held += 1;
@@ -238,17 +229,16 @@ impl StoredSnapshot {
     ) -> Result<()> {
         let _span = crate::app::profile::span("last-sync copy: replace part");
         let scope_set = ScopeSet::new(scopes);
-        self.entries.retain(|path, _| !scope_set.contains(path));
-        self.entries.extend(store_entries(
-            &pack_directory(root, key),
-            current.entries.iter(),
-        )?);
+        let taken = store_entries(&pack_directory(root, key), current.entries.iter())?;
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.retain(|path, _| !scope_set.contains(path));
+        entries.extend(taken);
         if let Some(synced) = super::saved_synced_files(root, key)? {
             synced.advance(
                 scopes,
                 &[],
                 self.file_digests(|p| scope_set.contains(p)),
-                BTreeMap::new(),
+                PathMap::new(),
             )?;
         }
         Ok(())
@@ -266,18 +256,14 @@ impl StoredSnapshot {
         let Some(synced) = super::saved_synced_files(root, key)? else {
             return Ok(Vec::new());
         };
-        let held = self.file_digests(&within);
-        let held = held.collect::<BTreeMap<_, _>>();
-        let since = synced.hashes.keys().filter(|path| within(path));
-        let mut since = (since.chain(held.keys()))
-            .filter(|path| held.get(*path) != synced.hashes.get(*path))
-            .cloned()
+        let since = (self.entries.beside_of(&synced.hashes))
+            .filter(|(path, _, _)| within(path))
+            .filter(|(_, held, synced)| held.and_then(StoredEntry::digest).as_ref() != *synced)
+            .map(|(path, _, _)| path.clone())
             .collect::<Vec<_>>();
         if since.is_empty() {
             return Ok(since);
         }
-        since.sort();
-        since.dedup();
         let current = super::capture_snapshot(root, &since)?;
         self.replace_pushed(root, key, &since, &current)?;
         Ok(since)
@@ -302,12 +288,11 @@ impl StoredSnapshot {
         let scopes = ScopeSet::new(scopes);
         let within = |path: &Path| scopes.contains(path) && !super::derived_project_path(path);
         let mut now = Self {
-            entries: store_entries(&directory, current.entries.iter())?,
+            entries: Arc::new(store_entries(&directory, current.entries.iter())?),
         };
-        let has = now.file_digests(within).collect::<BTreeMap<_, _>>();
-        let held = synced.hashes.keys().filter(|path| within(path));
-        let left = (has.keys().chain(held))
-            .filter(|path| has.get(*path) != synced.hashes.get(*path))
+        let has = now.file_digests(within).collect::<PathMap<_>>();
+        let left = (has.unlike(&synced.hashes))
+            .filter(|path| within(path))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
         if !left.is_empty() {
@@ -316,23 +301,25 @@ impl StoredSnapshot {
                 digests.map(|(path, digest)| (digest, files.entries[&path].clone()))
             });
             let texts = texts.collect::<HashMap<_, _>>();
-            now.entries.retain(|path, _| !left.contains(path));
+            let entries = Arc::make_mut(&mut now.entries);
+            entries.retain(|path, _| !left.contains(path));
             for (path, digest) in left
                 .iter()
                 .filter_map(|path| synced.hashes.get_key_value(path))
             {
                 let empty = || (*digest == sha256_hex(b"")).then(|| FileBytes::from(""));
                 if let Some(entry) = texts.get(digest) {
-                    now.entries.insert(path.clone(), entry.clone());
+                    entries.insert(path.clone(), entry.clone());
                 } else if let Some(bytes) = synced.kept(path).or_else(empty) {
                     let entry = SnapshotEntry::File(bytes);
-                    let entries = std::iter::once((path, &entry));
-                    now.entries.extend(store_entries(&directory, entries)?);
+                    let kept = std::iter::once((path, &entry));
+                    entries.extend(store_entries(&directory, kept)?);
                 }
             }
         }
-        self.entries.retain(|path, _| !scopes.contains(path));
-        self.entries.extend(now.entries);
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.retain(|path, _| !scopes.contains(path));
+        entries.extend(Arc::unwrap_or_clone(now.entries));
         Ok(left.into_iter().collect())
     }
 
@@ -448,6 +435,15 @@ impl StoredSnapshot {
 }
 
 impl StoredEntry {
+    /// What the last sync notes it by.
+    fn digest(&self) -> Option<String> {
+        match self {
+            Self::File(file) => Some(hex(&file.digest)),
+            Self::Symlink { .. } => Some("link".into()),
+            Self::Directory => None,
+        }
+    }
+
     fn matches(&self, entry: &SnapshotEntry) -> bool {
         match (self, entry) {
             (Self::Directory, SnapshotEntry::Directory) => true,
@@ -503,11 +499,11 @@ const LARGE_PACK_FILE_BYTES: usize = 256 * 1024;
 fn store_entries<'a>(
     directory: &Path,
     entries: impl Iterator<Item = (&'a PathBuf, &'a SnapshotEntry)>,
-) -> Result<BTreeMap<PathBuf, StoredEntry>> {
+) -> Result<PathMap<StoredEntry>> {
     use rayon::prelude::*;
     let mut small = Vec::new();
     let mut large = Vec::new();
-    let mut stored = BTreeMap::new();
+    let mut stored = PathMap::new();
     for (path, entry) in entries {
         match entry {
             SnapshotEntry::Directory => {
@@ -647,7 +643,7 @@ mod tests {
             &root,
             "pair",
             &ProjectSnapshot {
-                entries: BTreeMap::from([(old.clone(), SnapshotEntry::file(b"baseline"))]),
+                entries: PathMap::from([(old.clone(), SnapshotEntry::file(b"baseline"))]),
             },
         )?;
         assert!(stored.migrate_store_paths(&root)?);
@@ -745,7 +741,7 @@ mod tests {
         let root = temp_dir("reconcile-store-pack-name");
         for pack in ["ab".to_string(), "z".repeat(64), "../".repeat(21) + "x"] {
             let stored = StoredSnapshot {
-                entries: BTreeMap::from([(
+                entries: Arc::new(PathMap::from([(
                     PathBuf::from("src/A.luau"),
                     StoredEntry::File(StoredFile {
                         pack,
@@ -753,7 +749,7 @@ mod tests {
                         length: 0,
                         digest: [0; 32],
                     }),
-                )]),
+                )])),
             };
             let error = stored.load(&root, "pair").err().unwrap().to_string();
             assert_eq!(error, "Invalid snapshot pack name");
@@ -770,7 +766,7 @@ mod tests {
         let large_b = vec![b'B'; LARGE_PACK_FILE_BYTES + 456];
         let small = b"return 'small'".to_vec();
         let expected = ProjectSnapshot {
-            entries: BTreeMap::from([
+            entries: PathMap::from([
                 (PathBuf::from("src"), SnapshotEntry::Directory),
                 (
                     PathBuf::from("src/Small.luau"),
@@ -838,7 +834,7 @@ mod tests {
         let updated_a = vec![b'C'; LARGE_PACK_FILE_BYTES + 123];
         let scope = PathBuf::from("instances/Workspace.renium");
         let delta = ProjectSnapshot {
-            entries: BTreeMap::from([(scope.clone(), SnapshotEntry::file(updated_a.clone()))]),
+            entries: PathMap::from([(scope.clone(), SnapshotEntry::file(updated_a.clone()))]),
         };
         stored.replace_scopes(&root, "new", &[scope], &delta)?;
         stored.prune(&root, "new")?;

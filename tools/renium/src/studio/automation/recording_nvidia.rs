@@ -513,7 +513,8 @@ mod tests {
         }
     }
 
-    /// Needs an NVIDIA card: without one there is nothing to measure.
+    /// Needs an NVIDIA card: without one there is nothing to measure. What the
+    /// other tests hold would count too.
     #[test]
     fn recordings_on_a_card_leave_no_memory_behind() -> Result<()> {
         use crate::daemon::memory;
@@ -531,7 +532,11 @@ mod tests {
             Ok(())
         }
 
-        if Session::new().is_err() {
+        let test = concat!(
+            "studio::automation::recording_nvidia::tests::",
+            "recordings_on_a_card_leave_no_memory_behind"
+        );
+        if Session::new().is_err() || !crate::tests::support::runs_in_its_own_process(test) {
             return Ok(());
         }
         // Each on a thread of its own, as they come.

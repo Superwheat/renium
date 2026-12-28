@@ -186,7 +186,7 @@ mod tests {
                     .map(instance)
                     .collect(),
             })?;
-            let mut entries = BTreeMap::from([(STORE.into(), SnapshotEntry::file(store))]);
+            let mut entries = PathMap::from([(STORE.into(), SnapshotEntry::file(store))]);
             for file in files {
                 entries.insert(file.into(), SnapshotEntry::file(b"return 1"));
             }

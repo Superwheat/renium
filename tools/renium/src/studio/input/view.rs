@@ -490,6 +490,7 @@ mod tests {
         let _dpi = super::super::ThreadDpiAwareness::per_monitor_v2();
         let root = window(null_mut(), WS_POPUP | WS_VISIBLE, -30000, -30000, 300);
         let panel = window(root, WS_CHILD, 0, 150, 150);
+        let buttons = window(root, WS_CHILD, 0, -27, 30);
         let view = window(root, WS_CHILD | WS_VISIBLE, 0, 0, 300);
         let (pid, id) = (std::process::id(), view as i64);
         let height = || Some(platform::place_of(pid, id).unwrap()?.size.1);
@@ -499,6 +500,13 @@ mod tests {
         // Not every desktop gives a window outside of its screens a region.
         let drawn = region().is_some();
         assert!(!drawn || region() == Some(shown));
+        unsafe { ShowWindow(buttons, SW_SHOWNA) };
+        let below = platform::place_of(pid, id).unwrap().unwrap();
+        assert_eq!(below.size, (400, 300));
+        assert_eq!(below.shown, (shown.0, shown.1 + 3, 400, 297));
+        let (_, rows, pixels) = platform::rendered(&below).unwrap();
+        assert_eq!((rows, pixels.len()), (297, 400 * 297 * 4));
+        unsafe { ShowWindow(buttons, SW_HIDE) };
 
         let mut settled = View {
             find: |_, _| Ok(None),

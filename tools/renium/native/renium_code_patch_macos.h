@@ -13,7 +13,7 @@ namespace renium_code_patch
 // copy of the code page with the new instruction can run. Studio's own threads
 // run code of that page all along: the copy takes its place in one step, and
 // no moment is left in which the page cannot run.
-inline bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::string& error)
+inline bool Patch(std::uintptr_t address, const void* code, std::size_t length, std::string& error)
 {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -28,7 +28,7 @@ inline bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::s
         return false;
     }
     std::memcpy(reinterpret_cast<void*>(copy), reinterpret_cast<const void*>(page), size);
-    *reinterpret_cast<std::uint32_t*>(copy + offset) = value;
+    std::memcpy(reinterpret_cast<void*>(copy + offset), code, length);
     result = mach_vm_protect(self, copy, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (result == KERN_SUCCESS)
     {
@@ -44,12 +44,17 @@ inline bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::s
         error = "could not replace Studio code: " + std::to_string(result);
         return false;
     }
-    sys_icache_invalidate(reinterpret_cast<void*>(address), sizeof(value));
-    if (*reinterpret_cast<volatile std::uint32_t*>(address) != value)
+    sys_icache_invalidate(reinterpret_cast<void*>(address), length);
+    if (std::memcmp(reinterpret_cast<const void*>(address), code, length))
     {
         error = "Studio code patch was not retained";
         return false;
     }
     return true;
+}
+
+inline bool PatchInstruction(std::uintptr_t address, std::uint32_t value, std::string& error)
+{
+    return Patch(address, &value, sizeof(value), error);
 }
 } // namespace renium_code_patch

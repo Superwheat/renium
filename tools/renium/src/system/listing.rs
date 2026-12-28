@@ -1,6 +1,7 @@
 //! The files below a folder of sources, listed once for all that one read of
 //! a project asks about them.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -9,10 +10,11 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
-use crate::system::files::unless_gone;
+use crate::system::files::{is_kept_stage, unless_gone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -22,7 +24,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn of(kind: fs::FileType) -> Option<Self> {
+    pub(crate) fn of(kind: fs::FileType) -> Option<Self> {
         match kind {
             of if of.is_symlink() => Some(Self::Link),
             of if of.is_dir() => Some(Self::Folder),
@@ -43,13 +45,22 @@ pub(crate) struct Listing {
     unread: Vec<(PathBuf, String)>,
 }
 
-thread_local! {
-    static HELD: RefCell<Option<Vec<Arc<Listing>>>> = const { RefCell::new(None) };
+/// What was read while `ListedOnce` lives.
+#[derive(Default)]
+struct Held {
+    listings: Vec<Arc<Listing>>,
+    /// What `held_once` read, each with what was asked for.
+    answers: Vec<Box<dyn Any>>,
 }
 
-/// While it lives, this thread lists each folder once: for what reads the
-/// files of a project and changes none of them. The private copies it makes of
-/// them, which it does change, are not among them.
+thread_local! {
+    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+}
+
+/// While it lives, this thread lists each folder once and reads once what goes
+/// through `held_once`: for what reads the files of a project and changes none
+/// of them. The private copies it makes of them, which it does change, are not
+/// among them.
 pub(crate) struct ListedOnce {
     outermost: bool,
     of_this_thread: PhantomData<*const ()>,
@@ -85,7 +96,41 @@ pub(crate) fn stop_holding() {
 
 /// The folders are listed anew from here on: this thread changed files.
 pub(crate) fn list_again() {
-    HELD.with_borrow_mut(|held| held.iter_mut().for_each(Vec::clear));
+    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| *held = Held::default()));
+}
+
+/// What `held_once` gave is read again from here on: this thread wrote files
+/// that were there before. The listings stand.
+pub(crate) fn read_again() {
+    HELD.with_borrow_mut(|held| held.iter_mut().for_each(|held| held.answers.clear()));
+}
+
+/// What `read` gives for `asked`, read once while `ListedOnce` lives, unless
+/// it no longer `stands`.
+pub(crate) fn held_once<K: PartialEq + 'static, T: Clone + 'static>(
+    asked: K,
+    stands: impl Fn(&T) -> bool,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let found = HELD.with_borrow(|held| {
+        let answers = held.iter().flat_map(|held| held.answers.iter().rev());
+        let mut answers = answers.filter_map(|held| held.downcast_ref::<(K, T)>());
+        answers.find_map(|(known, answer)| (*known == asked).then(|| answer.clone()))
+    });
+    if let Some(found) = found.filter(stands) {
+        return Ok(found);
+    }
+    let answer = read()?;
+    HELD.with_borrow_mut(|held| {
+        if let Some(held) = held {
+            held.answers.push(Box::new((asked, answer.clone())));
+        }
+    });
+    Ok(answer)
+}
+
+pub(crate) fn is_private(path: &Path) -> bool {
+    path.iter().any(|part| part == ".renium")
 }
 
 /// What stands at and below `paths` of the folder `root`, each place once, by
@@ -106,7 +151,8 @@ pub(crate) fn standing_at<'a>(
             None => {}
         }
     }
-    let listing = Listing::of_all(&folders);
+    let held = |folder: &PathBuf| Listing::held(std::slice::from_ref(folder));
+    let listing = Listing::of_all(folders.iter().filter(|folder| held(folder).is_none()));
     let mut listed = Vec::<(PathBuf, Arc<Listing>)>::new();
     for folder in folders {
         let holds = |(above, listing): &(PathBuf, Arc<Listing>)| {
@@ -114,9 +160,10 @@ pub(crate) fn standing_at<'a>(
         };
         if !listed.iter().any(holds) {
             // One below a link is in no walk of the folder that holds the link.
-            let listing = match listing.lists(&folder) {
-                true => Arc::clone(&listing),
-                false => Listing::of(&folder),
+            let listing = match held(&folder) {
+                Some(held) => held,
+                None if listing.lists(&folder) => Arc::clone(&listing),
+                None => Listing::of(&folder),
             };
             listed.push((folder, listing));
         }
@@ -129,7 +176,7 @@ pub(crate) fn standing_at<'a>(
         let kinds = [
             (files, Kind::File),
             (listing.folders_under(folder), Kind::Folder),
-            (below(&listing.links, folder), Kind::Link),
+            (listing.links_under(folder), Kind::Link),
         ];
         anyhow::Ok(kinds)
     });
@@ -167,25 +214,55 @@ impl Listing {
         let mut folders = folders.collect::<Vec<_>>();
         folders.sort_unstable();
         folders.dedup_by(|folder, above| folder.starts_with(above));
-        let held = HELD.with_borrow(|held| {
-            let mut held = held.iter().flatten();
-            held.find(|listing| folders.iter().all(|folder| listing.lists(folder)))
-                .cloned()
-        });
-        if let Some(held) = held {
+        if let Some(held) = Self::held(&folders) {
             return held;
         }
         let _span = crate::app::profile::span("folders listed");
         let read = Arc::new(Self::read(&folders));
-        let is_private = |folder: &PathBuf| folder.iter().any(|part| part == ".renium");
         HELD.with_borrow_mut(|held| {
             if let Some(held) = held
-                && !folders.iter().any(is_private)
+                && !(folders.iter()).any(|folder| is_private(folder) || is_kept_stage(folder))
             {
-                held.push(Arc::clone(&read));
+                held.listings.push(Arc::clone(&read));
             }
         });
         read
+    }
+
+    /// The listing of a folder as it stands now, whatever this thread holds.
+    pub(crate) fn anew(folder: &Path) -> Self {
+        Self::read(&[folder.to_path_buf()])
+    }
+
+    /// What stands in `folder` itself.
+    pub(crate) fn level(folder: &Path) -> Result<Self> {
+        let entries =
+            entries_of(folder).with_context(|| format!("Failed to read {}", folder.display()))?;
+        let mut listing = Self::default();
+        for (name, kind) in entries {
+            let paths = match kind {
+                Kind::Folder => &mut listing.folders,
+                Kind::File => &mut listing.files,
+                Kind::Link => &mut listing.links,
+            };
+            paths.push(folder.join(name));
+        }
+        Ok(listing)
+    }
+
+    /// The listing this thread holds of `folders` (`ListedOnce`).
+    fn held(folders: &[impl AsRef<Path>]) -> Option<Arc<Self>> {
+        HELD.with_borrow(|held| {
+            let mut held = held.iter().flat_map(|held| &held.listings);
+            let lists = |listing: &&Arc<Self>| folders.iter().all(|at| listing.lists(at.as_ref()));
+            held.find(lists).cloned()
+        })
+    }
+
+    /// The files below `folder`, where this thread holds a listing of it.
+    pub(crate) fn held_files(folder: &Path) -> Option<AHashSet<PathBuf>> {
+        let listing = Self::held(&[folder])?;
+        Some(listing.under(folder).iter().cloned().collect())
     }
 
     /// The files below `folder`, where every folder there could be read.
@@ -206,11 +283,16 @@ impl Listing {
         below(&self.files, folder)
     }
 
+    /// The links below `folder`, which no listing follows.
+    pub(crate) fn links_under(&self, folder: &Path) -> &[PathBuf] {
+        below(&self.links, folder)
+    }
+
     pub(crate) fn has(&self, file: &Path) -> bool {
         among(&self.files, file)
     }
 
-    fn lists(&self, folder: &Path) -> bool {
+    pub(crate) fn lists(&self, folder: &Path) -> bool {
         among(&self.folders, folder)
     }
 
@@ -337,6 +419,14 @@ mod tests {
             assert!(Arc::ptr_eq(&held, &Listing::of(&root.join("a"))));
         }
         assert!(Arc::ptr_eq(&held, &Listing::of(&root)));
+        list_again();
+        Listing::of(&root.join("a"));
+        put("a/latest.luau");
+        put("c/latest.luau");
+        let folders = ["a", "c"].map(PathBuf::from);
+        let standing = standing_at(&root, &folders).unwrap();
+        let has = |file: &str| standing.iter().any(|(at, _)| at == Path::new(file));
+        assert!(has("a/later.luau") && !has("a/latest.luau") && has("c/latest.luau"));
         let copy = root.join(".renium/copy");
         fs::create_dir_all(&copy).unwrap();
         assert!(Listing::of(&copy).files.is_empty());

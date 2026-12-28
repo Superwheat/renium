@@ -18,7 +18,7 @@ impl std::error::Error for SkippedPushReview {}
 
 #[derive(Default)]
 pub(crate) struct AppliedEditorChanges {
-    pub(crate) accepted: BTreeMap<PathBuf, Option<PublishEntryState>>,
+    pub(crate) accepted: PathMap<Option<PublishEntryState>>,
     pub(crate) summary: Map<String, Value>,
     /// The project paths at which Studio holds other than the files after
     /// the push: it deferred fields of instances the push imported there.
@@ -32,19 +32,10 @@ pub(crate) fn accepted_editor_entries(
     previous: &ProjectSnapshot,
     current: &ProjectSnapshot,
     generated: &ProjectSnapshot,
-) -> BTreeMap<PathBuf, Option<PublishEntryState>> {
-    previous
-        .entries
-        .keys()
-        .chain(current.entries.keys())
-        .chain(generated.entries.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|path| {
-            let entry = generated
-                .entries
-                .get(path)
-                .or_else(|| current.entries.get(path));
+) -> PathMap<Option<PublishEntryState>> {
+    together([previous, current, generated].map(|files| &files.entries))
+        .map(|(path, [_, current, generated])| {
+            let entry = generated.or(current);
             (root.join(path), entry.map(entry_publish_state))
         })
         .collect()
@@ -55,22 +46,22 @@ fn editor_acknowledgment_uses_captured_and_generated_bytes_including_deletions()
     let path = PathBuf::from("src/Workspace/__roblox_sync_settings.renium");
     let removed = PathBuf::from("src/removed.luau");
     let previous = ProjectSnapshot {
-        entries: BTreeMap::from([
+        entries: PathMap::from([
             (path.clone(), SnapshotEntry::file(b"old")),
             (removed.clone(), SnapshotEntry::file(b"removed")),
         ]),
     };
     let current = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(b"captured"))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"captured"))]),
     };
     let generated = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(b"generated"))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(b"generated"))]),
     };
     let root = Path::new("project");
     let accepted = accepted_editor_entries(root, &previous, &current, &generated);
-    assert!(matches!(accepted.get(&root.join(removed)), Some(None)));
+    assert!(matches!(accepted.get(root.join(removed)), Some(None)));
     assert!(
-        matches!(accepted.get(&root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
+        matches!(accepted.get(root.join(path)), Some(Some(PublishEntryState::File { length: 9, sha256 })) if *sha256 == crate::system::files::sha256_hex(b"generated"))
     );
 }
 
@@ -289,9 +280,8 @@ fn new_folders(
     mapped.extend(services.iter().map(|service| source.join(service)));
     let is_new = |folder: &&Path| {
         let path = loaded.root.join(folder);
-        let held = held.entries.range(folder.to_path_buf()..).next();
         path.is_dir()
-            && !held.is_some_and(|(path, _)| path.starts_with(folder))
+            && held.entries.at_and_below(folder).next().is_none()
             && !mapped.iter().any(|source| source.starts_with(&path))
     };
     (described.iter())
@@ -803,111 +793,6 @@ fn moved_script_texts(
     };
     let unread = now.values().chain(was.values()).filter(is_unread).cloned();
     Ok((differ.chain(stay).collect(), unread.collect()))
-}
-
-pub(crate) fn append_recreated_reference_pushes(
-    desired: &ProjectSnapshot,
-    prepared_settings: &HashMap<PathBuf, PreparedEditorSettingsChange>,
-    plan: &mut ReconcilePushPlan,
-) -> Result<()> {
-    let _span = crate::app::profile::span("references to recreated instances");
-    let targeted = plan
-        .target_settings_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let mut recreated = plan
-        .recreated_settings_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let replaced = plan
-        .instance_deletes
-        .iter()
-        .flat_map(|change| change.instances.iter().map(|gone| (&*change.service, gone)))
-        .map(|(service, gone)| (service, gone.settings_id.as_str()))
-        .filter(|(service, id)| targeted.contains(format!("{service}/{id}").as_str()))
-        .collect::<HashSet<_>>();
-    recreated.extend(replaced.iter().map(|(_, id)| *id));
-    recreated.extend(
-        plan.previous_class_names
-            .keys()
-            .map(|(_, settings_id)| settings_id.as_str()),
-    );
-    if recreated.is_empty() {
-        return Ok(());
-    }
-    let stores = desired
-        .entries
-        .iter()
-        .filter(|(path, _)| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_service_settings_file_name)
-        })
-        .collect::<Vec<_>>();
-    // A store names another store's instance by its id, which its strings
-    // then hold: one that holds none of them is not decoded. The stores are
-    // looked through together and decoded one at a time.
-    let read = (stores.par_iter())
-        .map(|(path, entry)| {
-            prepared_settings.contains_key(*path)
-                || !matches!(entry, SnapshotEntry::File(bytes)
-                    if !crate::settings::bytecode::may_name_any(bytes, &recreated))
-        })
-        .collect::<Vec<_>>();
-    let mut referring = Vec::new();
-    for ((path, entry), _) in stores.into_iter().zip(read).filter(|(_, read)| *read) {
-        let mut decoded = None;
-        let document = match prepared_settings.get(path) {
-            Some(prepared) => &prepared.current,
-            None => &*decoded.insert(settings_document(Some(entry))?),
-        };
-        // Full-service payloads already carry every outgoing reference, including
-        // the serializer's post-apply exceptions. Only incremental services need
-        // additional referrer selections when an identity is recreated elsewhere.
-        let service = settings_service_name(path, document, document)?;
-        // A store that holds an id names its own instance by it, whatever is
-        // made anew under the same one in another.
-        let stays = |id: &&str| {
-            recreated.contains(id)
-                && !plan.recreates(&service, id)
-                && !replaced.contains(&(&*service, *id))
-                && !(plan.previous_class_names).contains_key(&(service.clone(), id.to_string()))
-        };
-        let mut meant = Cow::Borrowed(&recreated);
-        let own = (document.instances.iter()).map(|instance| &*instance.settings_id);
-        for id in own.filter(stays) {
-            meant.to_mut().remove(id);
-        }
-        if !(meant.is_empty() || plan.initial_native_services.contains(&service)) {
-            let ids = document
-                .instances
-                .par_iter()
-                .filter(|instance| {
-                    instance.class_name != "PackageLink"
-                        && instance
-                            .properties
-                            .values()
-                            .chain(instance.attributes.values())
-                            .any(|value| value_references_any(value, &meant))
-                })
-                .map(|instance| instance.settings_id.clone())
-                .collect::<Vec<_>>();
-            referring.push((path, service, ids));
-        }
-        if let Some(decoded) = decoded {
-            drop_settings_document(decoded);
-        }
-    }
-    for (path, service, ids) in referring {
-        for id in ids {
-            plan.changed_paths.push(path.clone());
-            plan.target_settings_ids.push(format!("{service}/{id}"));
-            plan.attribute_only_instances.remove(&(service.clone(), id));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn value_references_any<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
@@ -1693,7 +1578,7 @@ pub(super) fn unlike_on_disk(
     roots: &[PathBuf],
     expected: &ProjectSnapshot,
     in_scope: impl Fn(&Path) -> bool,
-) -> Result<BTreeMap<PathBuf, Option<Kind>>> {
+) -> Result<PathMap<Option<Kind>>> {
     let _span = crate::app::profile::span("files compared with a snapshot");
     let (parts, standing) = parts_and_places(root, roots)?;
     let as_expected = |(path, kind): &(PathBuf, Kind)| -> Result<bool> {
@@ -1738,9 +1623,9 @@ pub(super) fn unlike_on_disk(
 fn parts_and_places(
     root: &Path,
     roots: &[PathBuf],
-) -> Result<(BTreeMap<PathBuf, SnapshotEntry>, Vec<(PathBuf, Kind)>)> {
+) -> Result<(PathMap<SnapshotEntry>, Vec<(PathBuf, Kind)>)> {
     let mut read = config::ProjectParts::default();
-    let (mut parts, mut paths) = (BTreeMap::new(), Vec::new());
+    let (mut parts, mut paths) = (PathMap::new(), Vec::new());
     for path in roots.iter().filter(|path| !derived_project_path(path)) {
         match read.read(root, path)? {
             Some(part) => _ = parts.insert(path.clone(), SnapshotEntry::file(part)),
@@ -1823,7 +1708,7 @@ fn captured_as_listed(root: &Path, roots: &[PathBuf]) -> Result<(ProjectSnapshot
     };
     let read = (standing.into_par_iter().map(read)).collect::<Result<Vec<_>>>()?;
     let whole = read.iter().all(Option::is_some);
-    let mut entries = (read.into_iter().flatten()).collect::<BTreeMap<_, _>>();
+    let mut entries = (read.into_iter().flatten()).collect::<PathMap<_>>();
     entries.extend(parts);
     Ok((ProjectSnapshot { entries }, whole))
 }

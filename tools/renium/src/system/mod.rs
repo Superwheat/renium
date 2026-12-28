@@ -5,8 +5,11 @@ pub(crate) mod desktop;
 pub(crate) mod files;
 pub(crate) mod listing;
 pub(crate) mod net;
+pub(crate) mod path_map;
 pub(crate) mod picture;
 pub(crate) mod picture_diff;
+#[cfg(windows)]
+pub(crate) mod processes;
 pub(crate) mod project_access;
 pub(crate) mod text;
 pub(crate) mod tools;

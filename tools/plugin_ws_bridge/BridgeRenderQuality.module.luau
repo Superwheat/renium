@@ -7,9 +7,11 @@ local properties = {
 
 -- RenderSettings are Studio-wide and persist when the Edit window closes, so
 -- every override is remembered for restore and undone when the plugin unloads.
-function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
+-- `frames` has what fires before and after the player of a test draws one.
+function RenderQuality.create(getSettings, getGameSettings, qualityLevels, frames)
 	local baseline = {}
 	local written = {}
+	local lent = nil
 	local api = {}
 	local levelsByValue = {}
 	local maximum = 0
@@ -29,10 +31,42 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		if gameOk and type(game) == "number" then
 			result.game = game
 		end
+		if lent then
+			result.play = lent.level
+		end
 		return result
 	end
 
+	-- Draws the game at `level` though Studio's own level is automatic. Studio
+	-- copies a level that stays to the one its games save, and nothing makes that
+	-- automatic again, so this one is there only while a frame is drawn. 0 ends it.
+	local function lend(service, level)
+		if level ~= 0 and lent then
+			lent.level = level
+		elseif level ~= 0 then
+			local own = { level = level }
+			own.before = frames.before:Connect(function()
+				service.QualityLevel = levelsByValue[own.level]
+			end)
+			own.after = frames.after:Connect(function()
+				service.QualityLevel = levelsByValue[0]
+			end)
+			lent = own
+		else
+			if lent then
+				lent.before:Disconnect()
+				lent.after:Disconnect()
+				lent = nil
+			end
+			service.QualityLevel = levelsByValue[0]
+		end
+	end
+
 	local function write(service, name, value)
+		if name == "QualityLevel" and (lent or frames and service[name].Value == 0) then
+			lend(service, value)
+			return
+		end
 		service[name] = levelsByValue[value]
 		assert(service[name].Value == value, `Studio did not apply {name}`)
 	end
@@ -45,7 +79,7 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 		for _, property in properties do
 			local key, name = property[1], property[2]
 			if baseline[key] ~= nil then
-				if service[name].Value == written[key] then
+				if read(service)[key] == written[key] then
 					write(service, name, baseline[key])
 				end
 				baseline[key], written[key] = nil, nil
@@ -142,6 +176,16 @@ function RenderQuality.create(getSettings, getGameSettings, qualityLevels)
 			guard.settings = read(getSettings())
 		end
 		guard.given = #api.handle({ action = "restore", guard = guard }).restored > 0
+	end
+
+	-- The level of one picture or film where Studio's own is automatic.
+	function api.whileDrawn(undo, level)
+		local service = getSettings()
+		lend(service, level)
+		table.insert(undo, function()
+			lend(service, 0)
+		end)
+		return { changed = { "play" }, settings = { play = level }, before = { play = 0 } }
 	end
 	api.maximum = maximum
 	return api

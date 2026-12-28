@@ -1,26 +1,47 @@
+//! Which call goes when. The calls for one place run one after the other. One
+//! that takes long answers before it is done, so that nobody is stuck behind
+//! it: its client goes on waiting for it, or ends it with the next call.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::batch::Queued;
-use super::{OwnedSteps, option_value};
+use super::batch::{Queued, named};
+use super::replies::Image;
+use super::{
+    Outlet, OwnedSteps, Reply, checks, is_play_start_step, option_value, shown, text_content,
+    tool_result,
+};
+use crate::cli::queue::{StepKind, step_kind};
 use crate::project::config::try_resolve_project_path;
 use crate::project::experience::resolve_experience_place;
 use crate::system::LockRecover;
 use crate::system::files::canonical_path;
 
 /// No agent begins a call sooner than this after the answer it read.
-pub(super) const FASTEST_AGENT_TURN: Duration = Duration::from_millis(700);
+pub(super) const FASTEST_AGENT_TURN: Duration = Duration::from_millis(300);
 
-/// When the agent began to write a call that came in at `came`: the fastest
-/// write 1000 characters in a second.
+/// When the agent began to write a call that came in at `came`. In 72 games
+/// agents wrote 300 to 400 characters in a second: this tells 97 of 100 calls
+/// sent together from 93 of 100 sent after a look at the answer.
 pub(super) fn begun(came: Instant, arguments: &Value) -> Instant {
-    let written = Duration::from_millis(arguments.to_string().len() as u64);
-    came.checked_sub(written).unwrap_or(came)
+    let written = arguments.to_string().len() as f64 / 300.0;
+    came.checked_sub(Duration::from_secs_f64(written))
+        .unwrap_or(came)
 }
+
+/// A call answers when a command in it has run for this long, or when it has
+/// taken `WHOLE_CALL` times as long in all.
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
+const WHOLE_CALL: u32 = 5;
+/// How many times as long one that is asked for more waits.
+const ASKED_FOR_MORE: u32 = 2;
+/// The time between two looks at the clock while a call waits for another.
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+/// How many answers wait for a client that has not asked for them.
+const MAX_UNREAD: usize = 8;
 
 struct Place {
     folder: PathBuf,
@@ -51,22 +72,274 @@ impl Place {
     }
 }
 
+/// What a call has to tell and its client has not read.
+#[derive(Default)]
+pub(super) struct Said {
+    pub(super) content: Vec<Value>,
+    pub(super) images: Vec<Image>,
+    pub(super) reasons: Vec<String>,
+}
+
+/// The request that waits for the answer of a call.
+pub(super) struct Asked {
+    pub(super) id: Value,
+    pub(super) outlet: Outlet,
+    since: Instant,
+    for_more: bool,
+}
+
+#[derive(Default)]
+struct State {
+    asked: Option<Asked>,
+    /// By this the client asks for the rest, once it was told of it.
+    token: Option<String>,
+    let_go: Option<Instant>,
+    unread: Option<Reply>,
+    /// The call this one waits for before its first step.
+    behind: Option<Arc<Turn>>,
+    step: Option<usize>,
+    later: Vec<usize>,
+    command: String,
+    starts_play: bool,
+    since: Option<Instant>,
+}
+
+impl State {
+    fn at(&self) -> String {
+        match self.step {
+            Some(step) => format!("step {step} `{}`", self.command),
+            None => format!("`{}`", self.command),
+        }
+    }
+
+    fn runs(&self) -> String {
+        if let Some(earlier) = &self.behind {
+            let runs = earlier.state.lock_recover().runs();
+            return format!("this call has not begun: in an earlier one {runs}");
+        }
+        let time = self.since.map_or(0, |since| since.elapsed().as_secs());
+        match self.command.as_str() {
+            "" => format!("this call has got ready for {time} s"),
+            _ => format!("{} has run for {time} s", self.at()),
+        }
+    }
+}
+
+fn told(text: &str) -> Reply {
+    Ok(tool_result(vec![text_content(text.to_string())], false))
+}
+
 #[derive(Default)]
 pub(super) struct Turn {
     places: Vec<Place>,
+    /// Whether it only looks, beside a call that still runs.
+    beside: bool,
     settled: OnceLock<Instant>,
-    pub(super) cancelled: AtomicBool,
-    pub(super) owned: Mutex<OwnedSteps>,
+    cancelled: AtomicBool,
+    /// Whether a later call has taken its place.
+    ended: AtomicBool,
+    pub(super) said: Mutex<Said>,
+    state: Mutex<State>,
+    left: (Mutex<Option<OwnedSteps>>, Condvar),
+}
+
+/// What a call leaves to the ones behind it, however it ends.
+pub(super) struct Leaving<'a> {
+    turn: &'a Turn,
+    pub(super) owned: OwnedSteps,
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.turn.settle();
+        *self.turn.left.0.lock_recover() = Some(std::mem::take(&mut self.owned));
+        self.turn.left.1.notify_all();
+    }
+}
+
+/// What stops a command: the client that cancels its call, except where the
+/// command cleans up after that, or a later call that takes the place.
+#[derive(Clone, Copy)]
+pub(super) struct Stop<'a> {
+    pub(super) turn: &'a Turn,
+    pub(super) cleans_up: bool,
+}
+
+impl Stop<'_> {
+    pub(super) fn now(self) -> bool {
+        self.turn.is_ended() || !self.cleans_up && self.turn.is_cancelled()
+    }
 }
 
 impl Turn {
-    pub(super) fn settle(&self) {
+    pub(super) fn leaving(&self) -> Leaving<'_> {
+        Leaving {
+            turn: self,
+            owned: OwnedSteps::default(),
+        }
+    }
+
+    /// What this call left, once it is done. Meanwhile `gives_up` is asked
+    /// whether that still matters.
+    pub(super) fn left(&self, mut gives_up: impl FnMut() -> bool) -> Option<OwnedSteps> {
+        let (left, done) = &self.left;
+        loop {
+            let waiting =
+                done.wait_timeout_while(left.lock_recover(), LOOK_EVERY, |left| left.is_none());
+            let (left, _) = waiting.unwrap_or_else(std::sync::PoisonError::into_inner);
+            if left.is_some() {
+                return left.clone();
+            }
+            drop(left);
+            if gives_up() {
+                return None;
+            }
+        }
+    }
+
+    fn settle(&self) {
         let _ = self.settled.set(Instant::now());
     }
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.settle();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
+    /// Ends the call for one that takes its place, and tells where it was.
+    fn end(&self) -> String {
+        self.ended.store(true, Ordering::Relaxed);
+        let state = self.state.lock_recover();
+        if state.behind.is_some() || state.command.is_empty() {
+            return "Ended your earlier call before its first step".to_string();
+        }
+        let mut told = format!("Ended your earlier call in {}", state.at());
+        if !state.later.is_empty() {
+            let later = named(state.later.iter().copied());
+            told.push_str(&format!("; {later} did not run"));
+        }
+        if state.starts_play {
+            told.push_str("; the Play it started may still run");
+        }
+        told
+    }
+
+    pub(super) fn waits_for(&self, earlier: Option<&Arc<Self>>) {
+        self.state.lock_recover().behind = earlier.cloned();
+    }
+
+    pub(super) fn begins(&self, step: Option<usize>, later: Vec<usize>) {
+        let mut state = self.state.lock_recover();
+        (state.step, state.later) = (step, later);
+    }
+
+    pub(super) fn runs(&self, args: &[String]) {
+        let mut state = self.state.lock_recover();
+        state.command = shown(args);
+        state.starts_play = is_play_start_step(args);
+        state.since = Some(Instant::now());
+    }
+
+    /// Takes on a request that waits for the answer, or gives back what is
+    /// there to be told already with that request.
+    pub(super) fn ask(&self, id: Value, outlet: Outlet) -> Option<(Asked, Reply)> {
+        let mut state = self.state.lock_recover();
+        let now = Instant::now();
+        let asked = Asked {
+            id,
+            outlet,
+            since: now,
+            for_more: state.token.is_some(),
+        };
+        state.since.get_or_insert(now);
+        if let Some(answer) = state.unread.take() {
+            state.token = None;
+            return Some((asked, answer));
+        }
+        let before = state.asked.replace(asked)?;
+        Some((
+            before,
+            told("A later request waits for the rest of this answer"),
+        ))
+    }
+
+    /// The request whose client has waited long enough.
+    pub(super) fn due(&self, patience: Duration) -> Option<Asked> {
+        let mut state = self.state.lock_recover();
+        let asked = state.asked.as_ref().filter(|_| !self.is_cancelled())?;
+        let passed = |since: Instant, times: u32| since.elapsed() >= patience * times;
+        let due = match asked.for_more {
+            true => passed(asked.since, ASKED_FOR_MORE),
+            false => passed(asked.since, WHOLE_CALL) || state.since.is_some_and(|at| passed(at, 1)),
+        };
+        if !due {
+            return None;
+        }
+        state.let_go = Some(Instant::now());
+        state
+            .token
+            .get_or_insert_with(|| crate::app::output::automation_token("call"));
+        state.asked.take()
+    }
+
+    /// What a client reads that the call lets go. `said` are the last words of
+    /// the command that runs.
+    pub(super) fn goes_on(&self, said: &str) -> String {
+        let state = self.state.lock_recover();
+        let mut told = state.runs();
+        if state.behind.is_none() {
+            told.push_str(" and goes on");
+            if !state.later.is_empty() {
+                told.push_str(&format!(", then {}", named(state.later.iter().copied())));
+            }
+        }
+        if let Some(line) = said.lines().rfind(|line| !line.trim().is_empty()) {
+            told.push_str(&format!(". It says: {}", checks::cut(line, 300)));
+        }
+        format!(
+            "{told}. Continue with {} to wait for it. Calls that only look run beside it, any other call ends it first",
+            json!({ "more": state.token })
+        )
+    }
+
+    /// Gives the answer to the request that waits for it, or keeps it for the
+    /// one to come.
+    pub(super) fn finish(&self, answer: Reply) -> Option<(Asked, Reply)> {
+        let mut state = self.state.lock_recover();
+        let asked = state.asked.take();
+        if self.is_cancelled() {
+            return None;
+        }
+        if self.is_ended() {
+            state.token = None;
+            return Some((asked?, told("A later call ended this one")));
+        }
+        if asked.is_none() {
+            state.unread = Some(answer);
+            return None;
+        }
+        state.token = None;
+        asked.zip(Some(answer))
+    }
+
+    fn is_done(&self) -> bool {
+        self.left.0.lock_recover().is_some()
+    }
+
+    /// Whether its client knew that it still runs before it sent a call that
+    /// `began`, and waits for it no longer.
+    fn is_let_go(&self, began: Instant) -> bool {
+        let state = self.state.lock_recover();
+        let known = |at: Instant| at + FASTEST_AGENT_TURN <= began;
+        state.asked.is_none() && state.let_go.is_some_and(known) && !self.is_done()
     }
 
     pub(super) fn unread_at(&self, began: Instant) -> bool {
@@ -85,39 +358,94 @@ impl Turn {
     }
 }
 
+/// A call and what comes before it.
+pub(super) struct Arrival {
+    pub(super) turn: Arc<Turn>,
+    /// The latest calls for its places.
+    pub(super) latest: Vec<Arc<Turn>>,
+    /// The calls it has ended, and where each was.
+    pub(super) ended: Vec<(Arc<Turn>, String)>,
+}
+
+/// Whether one of the steps does more than to look.
+fn acts(steps: &[Queued]) -> bool {
+    steps.iter().any(|step| {
+        let kind = step_kind(&step.args);
+        !kind.reads() && kind != StepKind::Look
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Turns(Mutex<Vec<Arc<Turn>>>);
 
 impl Turns {
-    pub(super) fn arrive(&self, steps: &[Queued], began: Instant) -> (Arc<Turn>, Vec<Arc<Turn>>) {
+    pub(super) fn cancel(&self) {
+        for turn in self.0.lock_recover().iter() {
+            turn.cancel();
+        }
+    }
+
+    /// The call whose client was given this token.
+    pub(super) fn known_as(&self, token: &str) -> Option<Arc<Turn>> {
+        let turns = self.0.lock_recover();
+        let known = |turn: &&Arc<Turn>| turn.state.lock_recover().token.as_deref() == Some(token);
+        turns.iter().find(known).cloned()
+    }
+
+    pub(super) fn arrive(&self, steps: &[Queued], began: Instant) -> Arrival {
         let mut named = steps
             .iter()
             .map(|step| (option_value(&step.args, &["--place"]), &step.cwd))
             .collect::<Vec<_>>();
         named.sort();
         named.dedup();
-        let turn = Arc::new(Turn {
+        let mut turn = Turn {
             places: named
                 .iter()
                 .map(|(name, cwd)| Place::of(name, cwd))
                 .collect(),
             ..Turn::default()
-        });
+        };
         let mut turns = self.0.lock_recover();
-        turns.retain(|turn| Arc::strong_count(turn) > 1 || turn.unread_at(began));
+        let mut unread = 0;
+        let mut index = turns.len();
+        while index > 0 {
+            index -= 1;
+            let turn = &turns[index];
+            let kept = turn.state.lock_recover().unread.is_some() && unread < MAX_UNREAD;
+            unread += usize::from(kept);
+            if !kept && Arc::strong_count(turn) == 1 && !turn.unread_at(began) {
+                turns.remove(index);
+            }
+        }
         let mut sharing: Vec<&Arc<Turn>> = Vec::new();
-        let mut latest = Vec::new();
+        let (mut latest, mut ended) = (Vec::new(), Vec::new());
+        let mut does_more = None;
         for earlier in turns.iter().rev() {
             if !earlier.shares_place_with(&turn) {
+                continue;
+            }
+            if earlier.is_let_go(began) {
+                match *does_more.get_or_insert_with(|| acts(steps)) {
+                    true => ended.push((Arc::clone(earlier), earlier.end())),
+                    false => turn.beside = true,
+                }
                 continue;
             }
             if !sharing.iter().any(|later| later.shares_place_with(earlier)) {
                 latest.push(Arc::clone(earlier));
             }
-            sharing.push(earlier);
+            if !earlier.beside {
+                sharing.push(earlier);
+            }
         }
+        let turn = Arc::new(turn);
         turns.push(Arc::clone(&turn));
-        (turn, latest)
+        Arrival {
+            turn,
+            latest,
+            ended,
+        }
     }
 }
 
@@ -161,7 +489,7 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
                 cwd: root.join(folder),
             })
             .collect::<Vec<_>>();
-        let (turn, latest) = turns.arrive(&steps, now);
+        let Arrival { turn, latest, .. } = turns.arrive(&steps, now);
         let latest = latest
             .iter()
             .filter_map(|latest| arrived.iter().position(|turn| Arc::ptr_eq(turn, latest)))
@@ -172,7 +500,7 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
 
     let turns = Turns::default();
     let later = now + Duration::from_secs(60);
-    let (stopping, _) = turns.arrive(&[], now);
+    let stopping = turns.arrive(&[], now).turn;
     stopping.cancel();
     assert!(stopping.unread_at(now) && !stopping.unread_at(later));
     let came = Instant::now() + Duration::from_secs(1);
@@ -180,10 +508,10 @@ fn a_call_follows_the_latest_calls_for_its_own_places() {
         let call = serde_json::json!({"run": "x".repeat(length)});
         assert_eq!(stopping.unread_at(begun(came, &call)), unread, "{length}");
     }
-    let (next, latest) = turns.arrive(&[], later);
-    assert!(Arc::ptr_eq(&latest[0], &stopping));
-    next.settle();
-    drop((stopping, next, latest));
-    assert!(turns.arrive(&[], later).1.is_empty());
+    let next = turns.arrive(&[], later);
+    assert!(Arc::ptr_eq(&next.latest[0], &stopping));
+    next.turn.settle();
+    drop((stopping, next));
+    assert!(turns.arrive(&[], later).latest.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }

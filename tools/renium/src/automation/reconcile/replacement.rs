@@ -13,10 +13,19 @@ pub(crate) fn project_replacement_paths(
     desired: &ProjectSnapshot,
     observed: &ProjectSnapshot,
 ) -> HashSet<PathBuf> {
-    desired
-        .entries
-        .keys()
-        .chain(observed.entries.keys())
+    (desired.entries.beside(&observed.entries))
+        .map(|(path, _)| path)
+        .filter(|path| !derived_project_path(path))
+        .cloned()
+        .collect()
+}
+
+/// Those of them where the two do not hold the same.
+pub(crate) fn unlike_paths(
+    desired: &ProjectSnapshot,
+    observed: &ProjectSnapshot,
+) -> HashSet<PathBuf> {
+    (desired.unlike(observed))
         .filter(|path| !derived_project_path(path))
         .cloned()
         .collect()
@@ -2435,42 +2444,31 @@ pub(crate) fn snapshot_differences_prepared(
     mut prepared: Option<&mut HashMap<PathBuf, PreparedEditorSettingsChange>>,
     by_changed: bool,
 ) -> Result<HashSet<PathBuf>> {
-    let mut paths = left
-        .entries
-        .keys()
-        .chain(right.entries.keys())
-        .cloned()
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
     let prepare = prepared.is_some();
-    let compared = paths
+    let unlike = left.unlike(right).collect::<Vec<_>>();
+    let compared = unlike
         .into_par_iter()
         .map(|path| {
             let mut settings = None;
-            let (ours, theirs) = (left.entries.get(&path), right.entries.get(&path));
-            let is_store = ours != theirs
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(is_service_settings_file_name);
+            let (ours, theirs) = (left.entries.get(path), right.entries.get(path));
+            let is_store = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_service_settings_file_name);
             let told = if by_changed && is_store {
-                store_copies_by_changed((&path, ours, theirs), prepare.then_some(&mut settings))?
+                store_copies_by_changed((path, ours, theirs), prepare.then_some(&mut settings))?
             } else if !by_changed && prepare && is_store {
-                replaced_store_for_diff((&path, ours, theirs), Some(&mut settings))?
+                replaced_store_for_diff((path, ours, theirs), Some(&mut settings))?
             } else {
                 None
             };
             let equivalent = match told {
                 Some(equivalent) => equivalent,
-                None => snapshot_entry_equivalent(
-                    &path,
-                    ours,
-                    theirs,
-                    prepare.then_some(&mut settings),
-                )?,
+                None => {
+                    snapshot_entry_equivalent(path, ours, theirs, prepare.then_some(&mut settings))?
+                }
             };
-            Ok((!equivalent).then_some((path, settings)))
+            Ok((!equivalent).then(|| (path.clone(), settings)))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut differences = HashSet::new();
@@ -2570,8 +2568,8 @@ impl DeltaWeight {
 /// Every instance of a replaced service is a new object, so references from
 /// other services into it must be written again, as after any recreation.
 pub(crate) fn extend_replaced_service_references(
-    desired: &ProjectSnapshot,
-    prepared: &HashMap<PathBuf, PreparedEditorSettingsChange>,
+    (desired, observed): (&ProjectSnapshot, &ProjectSnapshot),
+    prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     promoted: &HashSet<String>,
     plan: &mut ReconcilePushPlan,
 ) -> Result<()> {
@@ -2579,7 +2577,7 @@ pub(crate) fn extend_replaced_service_references(
         return Ok(());
     }
     plan.replaced_services.clone_from(promoted);
-    for (path, change) in prepared {
+    for (path, change) in &*prepared {
         if promoted.contains(&settings_service_name(
             path,
             &change.current,
@@ -2596,6 +2594,12 @@ pub(crate) fn extend_replaced_service_references(
         }
     }
     append_recreated_reference_pushes(desired, prepared, plan)?;
+    for path in &plan.unread_referrers {
+        if let Some(change) = prepared.get_mut(path) {
+            let copies = (desired.entries.get(path), observed.entries.get(path));
+            super::unlike_rows::read_the_rest(change, copies)?;
+        }
+    }
     plan.changed_paths.sort();
     plan.changed_paths.dedup();
     plan.target_settings_ids.sort();

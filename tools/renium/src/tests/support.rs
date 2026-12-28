@@ -76,6 +76,7 @@ fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
 struct Made(RefCell<Vec<PathBuf>>);
 
 impl Drop for Made {
+    /// Waits for no other thread: on Windows none can start or end meanwhile.
     fn drop(&mut self) {
         for folder in self.0.get_mut() {
             let _ = fs::remove_dir_all(folder);
@@ -316,4 +317,21 @@ pub(crate) fn write_packed_link_project(root: &Path) -> PathBuf {
     )
     .unwrap();
     service_dir
+}
+
+/// Whether this is the process that runs only `test`, the full name of the
+/// calling test. If not, starts it, and the test passed there.
+pub(crate) fn runs_in_its_own_process(test: &str) -> bool {
+    const MARK: &str = "RENIUM_TEST_ALONE";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let ran = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(MARK, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains(" 1 passed;"), "{test} by itself: {said}");
+    false
 }

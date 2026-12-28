@@ -223,6 +223,10 @@ struct Tracker {
     /// What Studio held each time it changed, for one whose proofs tell the
     /// last of these; empty for the proofs above.
     studio: Vec<sim::Tree>,
+    /// The text of the one script a push asks for and changes.
+    script: Option<&'static str>,
+    /// The requests of such a push, each with those that went in it.
+    asked: Vec<String>,
 }
 
 impl Default for Tracker {
@@ -247,8 +251,41 @@ impl Default for Tracker {
             fail_requests: None,
             changed_at: None,
             studio: Vec::new(),
+            script: None,
+            asked: Vec::new(),
         }
     }
+}
+
+/// What Studio answers to one step of a push, and to the one that goes with it.
+fn step_reply(tracker: &mut Tracker, (method, params): (&str, &Value), runtime: &str) -> Value {
+    let mut reply = match method {
+        "recordSyncCompletion" => json!({}),
+        "getLiveSourceBatch" => json!({"rows": [
+            {"index": 0, "source": tracker.script, "className": "ModuleScript"}
+        ]}),
+        "beginEditorTransaction" => {
+            let mut release = params["first"]["params"]["commit"]["releaseTracking"].clone();
+            let released = release.is_object().then(|| {
+                release["retainPushProof"] = json!({"test": true});
+                tracker_reply(tracker, &release, runtime)
+            });
+            let committed = json!({
+                "ok": true, "state": "committed", "verifiedPushProof": {"test": true},
+                "releaseResult": released,
+            });
+            json!({"state": "open", "first": {"answer": {
+                "ok": true, "sourceUpdated": 1, "sourcesHeld": 1,
+                "commitResult": committed,
+            }}})
+        }
+        _ => tracker_reply(tracker, params, runtime),
+    };
+    if let Some(next) = params.get("next") {
+        let step = (next["method"].as_str().unwrap(), &next["params"]);
+        reply["next"] = step_reply(tracker, step, runtime);
+    }
+    reply
 }
 
 /// Studio's reply to `params`: a proof holds unless it expired or Studio
@@ -345,19 +382,22 @@ fn fixture_runtime(
                 continue;
             };
             let request: Value = serde_json::from_str(&text).unwrap();
-            let method = request["method"].as_str();
+            let method = request["method"].as_str().unwrap();
             let answered = [
                 "getStudioChangeState",
                 "getStudioState",
                 "recordSyncCompletion",
             ];
-            assert!(
-                method.is_some_and(|method| answered.contains(&method)),
-                "{request}"
-            );
             let params = &request["params"];
             let (fail_error, result) = {
                 let mut state = tracker.lock().unwrap();
+                assert!(
+                    state.script.is_some() || answered.contains(&method),
+                    "{request}"
+                );
+                let beside = params["next"]["method"].as_str();
+                let steps = std::iter::once(method).chain(beside).collect::<Vec<_>>();
+                state.asked.push(steps.join("+"));
                 if let Some(error) = state.fail_requests {
                     (Some(error), Value::Null)
                 } else {
@@ -381,12 +421,7 @@ fn fixture_runtime(
                     {
                         fs::write(path, bytes).unwrap();
                     }
-                    let result = if method == Some("recordSyncCompletion") {
-                        json!({})
-                    } else {
-                        tracker_reply(&state, params, runtime)
-                    };
-                    (None, result)
+                    (None, step_reply(&mut state, (method, params), runtime))
                 }
             };
             let reply = if let Some(error) = fail_error {
@@ -601,11 +636,11 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
     synced()?.remember(
         &[service],
         &[],
-        &BTreeMap::from([(file.clone(), file_publish_state(b"new"))]),
-        BTreeMap::new(),
+        &PathMap::from([(file.clone(), file_publish_state(b"new"))]),
+        PathMap::new(),
     )?;
     let snapshot = |bytes: &[u8]| ProjectSnapshot {
-        entries: BTreeMap::from([(store.clone(), SnapshotEntry::file(bytes.to_vec()))]),
+        entries: PathMap::from([(store.clone(), SnapshotEntry::file(bytes.to_vec()))]),
     };
     remember_pushed(
         context,
@@ -670,7 +705,7 @@ fn pull_protection_tracks_the_latest_sync_of_each_path() -> Result<()> {
         let hashes = synced()?.hashes;
         let held = crate::system::files::sha256_hex(b"held");
         assert_eq!(hashes.get(&unsent[0]), Some(&held), "{is:?}");
-        assert!(!hashes.contains_key(&file_of(was)), "{is:?}");
+        assert!(!hashes.contains_key(file_of(was)), "{is:?}");
     }
     Ok(())
 }
@@ -725,7 +760,7 @@ fn a_store_only_a_script_push_wrote_stays_synced_and_one_edited_before_does_not(
         assert!(!holds(&written)?);
         fs::write(root.join(&store), pushed)?;
         let synced = synced_files(context, bridge)?;
-        let mut settled = BTreeMap::new();
+        let mut settled = PathMap::new();
         let replaced = [(root.join(&store), Some(before))].into();
         let sent = crate::snapshot::export::collect_publish_hashes(
             root,
@@ -812,7 +847,7 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         let know = |held: &[u8]| {
             let synced = synced_files(context, bridge)?;
             let digest = synced.keep(&store, held)?;
-            let settled = BTreeMap::from([(store.clone(), Some(digest))]);
+            let settled = PathMap::from([(store.clone(), Some(digest))]);
             synced.advance(&[], &[], std::iter::empty(), settled)
         };
         if is_synced {
@@ -1553,7 +1588,7 @@ fn writing_pair() -> PairConfiguration {
 
 /// What a push sent to Studio: what its stage held at each path it planned,
 /// and the identities its plan targets, recreates and deletes.
-type Sent = (BTreeMap<PathBuf, Option<SnapshotEntry>>, String);
+type Sent = (PathMap<Option<SnapshotEntry>>, String);
 
 /// The seed whose edits also add 2,000 instances to a store.
 const HEAVY_SEED: u64 = 24;
@@ -4025,7 +4060,7 @@ fn imported_large_store_keeps_retained_previous_and_catches_unchanged_missing_fi
 
     let path = PathBuf::from("src/Workspace/Workspace.renium");
     let desired_snap = ProjectSnapshot {
-        entries: BTreeMap::from([(path.clone(), SnapshotEntry::file(desired_bytes.clone()))]),
+        entries: PathMap::from([(path.clone(), SnapshotEntry::file(desired_bytes.clone()))]),
     };
     let prepared_settings = HashMap::from([(
         path.clone(),
@@ -5130,15 +5165,92 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
         assert_eq!(kept.proof, json!({"held": true}), "{sent}: {answer:?}");
         let left = Some(SnapshotEntry::file(first.clone()));
         let expected = HeldEntries::from_iter((now != first).then_some((store.clone(), left)));
-        assert!(kept.files == expected, "{sent}: {:?}", kept.files.keys());
+        assert!(
+            kept.files == expected,
+            "{sent}: {:?}",
+            kept.files.keys().collect::<Vec<_>>()
+        );
         assert_eq!(held.left.files.contains_key(&store), own == "studio");
         assert!(held.sourcemap.is_none(), "{sent}");
     }
     takes_an_edit_beside_studios_own_back(&fixture, args, (&store, &first), &bytes)
 }
 
+/// A push of one service sends nothing of another that the files changed too, and
+/// what Studio holds stays known.
+#[test]
+fn a_push_by_name_keeps_the_place_known_beside_other_edits() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+
+    let fixture = Fixture::new()?;
+    let (context, services) = (&fixture.context, sync_services());
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let root = Path::new(&context.root);
+    let names = ["ReplicatedStorage", "ServerStorage"];
+    let stores = names.map(|name| PathBuf::from(format!("instances/{name}.renium")));
+    let write = |value: &str| {
+        (names.into_iter().zip(&stores)).try_for_each(|(name, store)| {
+            let mut row = settings_instance("sent", "Sent", "StringValue", Some(0));
+            row.properties.insert("Value".into(), json!(value));
+            settings_document(vec![settings_instance("root", name, name, None), row])
+                .write_file(&root.join(store))
+        })
+    };
+    write("first")?;
+    let stage = ExportProjectStage::create_for_comparison(root, Path::new("src"), &services)?;
+    let paths = stage.publish_paths().to_vec();
+    let project = capture_snapshot(root, &paths)?;
+    remember_pushed(context, bridge, &paths, &project)?;
+    let mut args = fixture.push_args();
+    (args.yes, args.replace_studio) = (true, false);
+    let known = VerifiedFullPush {
+        connections: bridge.runtime_connection_signature("push-fixture"),
+        input: full_push_cache_input(&args, &services)?,
+        project: project.clone(),
+        paths,
+        proof: json!({"held": true}),
+        expires: Instant::now() + Duration::from_secs(600),
+        sourcemap: None,
+        pulled: None,
+        left: LeftAlone::default(),
+        relay: None,
+    };
+    (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+    let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+    fixture.tracker.lock().unwrap().edits = unmoved.collect();
+    write("second")?;
+    let files = capture_snapshot(root, &stores)?;
+    let sent = Arc::new(Mutex::new(BTreeSet::new()));
+    let (seen, tracker) = (Arc::clone(&sent), Arc::clone(&fixture.tracker));
+    MUTATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            let ids = input.plan.target_settings_ids.iter();
+            let ids = ids.filter_map(|id| id.split('/').next().map(String::from));
+            let patches = input.plan.bulk_property_patches.iter();
+            let patches = patches.map(|patch| patch.service.clone());
+            seen.lock().unwrap().extend(ids.chain(patches));
+            tracker.lock().unwrap().committed = true;
+            Ok(StagedPushResult {
+                generated: ProjectSnapshot::default(),
+                summary: summary(true),
+            })
+        }));
+    });
+    args.changed_paths.push(root.join(&stores[0]));
+    push_project_delta(context, bridge, &[names[0].into()], args, None)?;
+    assert_eq!(*sent.lock().unwrap(), [names[0].into()].into());
+    let held = bridge.verified_full_pushes.lock_recover();
+    let held = held.get("push-fixture").context("no baseline is held")?;
+    for (store, side) in stores.iter().zip([&files, &project]) {
+        let is_as_sent = held.project.entries[store] == side.entries[store];
+        assert!(is_as_sent, "{}", store.display());
+    }
+    Ok(())
+}
+
 /// A push of files that Studio held already changes nothing, so the place is as
-/// known after it as before.
+/// known after it as before. So it is after an edit whose request took the lease
+/// and gave it back, which nothing makes under one where Studio changed itself.
 #[test]
 fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -5157,7 +5269,7 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
     (args.yes, args.replace_studio) = (true, false);
     let nothing = ["instanceQueued", "sourceQueued", "propertyQueued"];
     let nothing = Map::from_iter(nothing.map(|key| (key.into(), json!(0))));
-    for (summary, is_known) in [(&nothing, true), (&nothing, true), (&Map::new(), false)] {
+    let hold = || -> Result<()> {
         let known = VerifiedFullPush {
             connections: bridge.runtime_connection_signature("push-fixture"),
             input: full_push_cache_input(&args, &services)?,
@@ -5171,18 +5283,135 @@ fn a_push_of_what_studio_holds_keeps_the_place_known() -> Result<()> {
             relay: None,
         };
         (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
-        let leased = LeasedBaseline::take(context, bridge, &args)?.context("nothing is held")?;
+        Ok(())
+    };
+    let unasked = || LeasedBaseline::unasked(context, bridge, &args)?.context("nothing is held");
+    let reply = |params: &Value| {
+        let tracker = fixture.tracker.lock().unwrap();
+        tracker_reply(&tracker, params, "push-fixture")
+    };
+    let done = json!({"results": [{"renamed": 1}]});
+    for (summary, is_known) in [
+        (Some(&nothing), true),
+        (Some(&nothing), true),
+        (Some(&Map::new()), false),
+        (None, true),
+    ] {
+        hold()?;
+        let (leased, proof) = if summary.is_some() {
+            let leased = LeasedBaseline::take(context, bridge, &args)?;
+            (leased.context("nothing is held")?, None)
+        } else {
+            let mut leased = unasked()?;
+            let answer = leased.run(context, bridge, &|tracking| {
+                let mut tracking = tracking.context("no lease is asked for")?;
+                let left = std::mem::replace(
+                    &mut tracking["release"]["retainPushProof"],
+                    json!({"test": true}),
+                );
+                assert_eq!(left, true);
+                let mut answer = done.clone();
+                answer["lease"] = reply(&tracking["lease"]);
+                answer["releaseResult"] = reply(&tracking["release"]);
+                Ok(answer)
+            })?;
+            assert_eq!(answer.as_ref(), Some(&done));
+            let proof = leased.proof_left();
+            assert_eq!(proof, Some(json!({"test": true})));
+            (leased, proof)
+        };
         assert!(leased.guard().is_some());
+        let summary = summary.unwrap_or(&nothing);
         let paths = [store.clone()].into();
         let mut edit = history::SyncHistory::begin(root, Path::new("src"), &project, &paths)?;
         let edit = edit.commit(&project, &ProjectSnapshot::default())?;
         let edit = serde_json::from_value(json!({"entry": edit, "later": [], "taken_in": []}))?;
         let synced = synced_files(context, bridge)?;
         let taken = TakenFiles::by_edit(context, synced, (edit, Took::told(true, None)));
-        leased.follow(context, bridge, (None, summary), Some(taken));
+        leased.follow(context, bridge, (proof, summary), Some(taken));
         let next = LeasedBaseline::take(context, bridge, &args)?;
         let is_held = next.is_some_and(|next| next.guard().is_some());
         assert_eq!(is_held, is_known, "{summary:?}");
+    }
+    fixture.tracker.lock().unwrap().committed = true;
+    hold()?;
+    let mut leased = unasked()?;
+    let refused = leased.run(context, bridge, &|tracking| {
+        let lease = reply(&tracking.context("no lease is asked for")?["lease"]);
+        Ok(json!({"ok": true, "lease": lease}))
+    })?;
+    assert_eq!(refused, None);
+    let again = leased.run(context, bridge, &|_| bail!("a refused lease is asked for"))?;
+    assert_eq!(again, None);
+    // An older plugin knows of no lease.
+    hold()?;
+    let mut leased = unasked()?;
+    let answer = leased.run(context, bridge, &|_| Ok(done.clone()))?;
+    assert_eq!(answer, Some(done.clone()));
+    assert!(leased.guard().is_none());
+    Ok(())
+}
+
+/// The lease that keeps the place known goes with the first question of a push.
+/// One that Studio refuses, since it changed something itself, ends the push
+/// before it changes anything, which then goes on without a lease.
+#[test]
+fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    const TOGETHER: &str = "getStudioChangeState+getLiveSourceBatch";
+    for (changed, asked) in [
+        (false, &[TOGETHER, "beginEditorTransaction"][..]),
+        (
+            true,
+            &[TOGETHER, "getLiveSourceBatch", "beginEditorTransaction"],
+        ),
+    ] {
+        let fixture = Fixture::new()?;
+        let (context, services) = (&fixture.context, sync_services());
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let root = Path::new(&context.root);
+        let script = root.join("src/ReplicatedStorage/Main.luau");
+        settings_document(vec![
+            settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None),
+            settings_instance("main", "Main", "ModuleScript", Some(0)),
+        ])
+        .write_file(&root.join("instances/ReplicatedStorage.renium"))?;
+        fs::write(&script, "return 1\n")?;
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let project = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &project)?;
+        let mut args = fixture.push_args();
+        (args.yes, args.replace_studio) = (true, false);
+        let known = VerifiedFullPush {
+            connections: bridge.runtime_connection_signature("push-fixture"),
+            input: full_push_cache_input(&args, &services)?,
+            project,
+            paths: scopes.to_vec(),
+            proof: json!({"held": true}),
+            expires: Instant::now() + Duration::from_secs(600),
+            sourcemap: None,
+            pulled: None,
+            left: LeftAlone::default(),
+            relay: None,
+        };
+        (bridge.verified_full_pushes.lock_recover()).insert("push-fixture".into(), known);
+        {
+            let mut tracker = fixture.tracker.lock().unwrap();
+            let unmoved = services.iter().map(|service| (service.clone(), json!(0)));
+            tracker.edits = unmoved.collect();
+            (tracker.script, tracker.committed) = (Some("return 1\n"), changed);
+        }
+        fs::write(&script, "return 2\n")?;
+        let mut push = args.clone();
+        push.changed_paths = vec![script];
+        crate::editor::native_roots::RECORDED_WRITES.set(Some(Vec::new()));
+        let summary = push_targeted(context, bridge, push);
+        crate::editor::native_roots::RECORDED_WRITES.set(None);
+        assert_eq!(summary?["sourceUpdated"].as_f64(), Some(1.0));
+        assert_eq!(fixture.tracker.lock().unwrap().asked[..asked.len()], *asked);
+        let next = LeasedBaseline::take(context, bridge, &args)?;
+        let is_held = next.is_some_and(|next| next.guard().is_some());
+        assert_eq!(is_held, !changed);
     }
     Ok(())
 }
@@ -5934,7 +6163,7 @@ fn a_push_beside_an_unsent_rename_takes_each_script_for_its_own() -> Result<()> 
 
     let store = PathBuf::from("instances/ReplicatedStorage.renium");
     let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
-    let hold = |names: [&str; 4]| -> Result<(Vec<u8>, BTreeMap<PathBuf, String>)> {
+    let hold = |names: [&str; 4]| -> Result<(Vec<u8>, PathMap<String>)> {
         let service = "ReplicatedStorage";
         let mut rows = vec![settings_instance("root", service, service, None)];
         for (id, name) in ["a", "b", "c", "d"].into_iter().zip(names) {
@@ -6691,7 +6920,7 @@ fn an_opened_place_has_its_siblings_in_the_order_kept() -> Result<()> {
     };
     let digest = synced.keep(&paths[0], store(&was))?;
     let synced = SyncedFiles {
-        hashes: Arc::new(BTreeMap::from([(paths[0].clone(), digest)])),
+        hashes: Arc::new(PathMap::from([(paths[0].clone(), digest)])),
         ..synced
     };
     let align = |[was, files]: [&ProjectSnapshot; 2],

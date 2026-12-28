@@ -967,8 +967,8 @@ mod tests {
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (
-                &["sc", "--frames-ms", "0,90", "--crop", "Shop"],
-                "--frames-ms and --crop exclude each other; ",
+                &["sc", "--frames-ms", "0,90", "--annotate", "Shop"],
+                "--frames-ms and --annotate exclude each other; ",
             ),
             (&["co", "--level", "loud"], "--level LEVEL takes "),
             (&["wait", "''"], "an empty text is always true; "),

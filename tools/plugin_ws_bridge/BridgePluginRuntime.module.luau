@@ -28,6 +28,9 @@ type ServiceState = {
 	nativeStructureGeneration: number?,
 	nativeArchivableGeneration: number?,
 	nativeContentGeneration: number?,
+	nativeHierarchyGeneration: number?,
+	outsideReferences: { [Instance]: boolean },
+	siblingOrdinalsByParent: { [Instance]: { [Instance]: number } }?,
 	matchedSettingsIds: { { index: number, id: string } }?,
 	matchedSettingsIdVersion: number?,
 	scriptInstancesByIndex: { [number]: LuaSourceContainer }?,
@@ -59,6 +62,26 @@ function BridgePluginRuntime.withSuppression(studioChanges, callback, params, sc
 	task.defer(studioChanges.endSuppress)
 	if not ok then
 		error(result, 0)
+	end
+	return result
+end
+
+-- Runs an edit of Renium's own under a tracking lease, which it takes first
+-- unless an earlier run left it open, and gives back once Studio has the edit:
+-- each request takes a frame of Studio. Without the lease, where Studio changed
+-- something itself, nothing runs.
+function BridgePluginRuntime.runEdit(studioChanges, run, params)
+	local tracking = params.tracking
+	local lease = if tracking.lease then studioChanges.getState(tracking.lease) else nil
+	if lease ~= nil and lease.pushProofMatches ~= true then
+		return { ok = true, lease = lease }
+	end
+	local result = BridgePluginRuntime.withSuppression(studioChanges, run, params)
+	result.lease = lease
+	local outcome = if result.ok and result.results then result.results[1] else nil
+	if type(outcome) == "table" and outcome.lost == nil and outcome.refused == nil and #(outcome.missing or {}) == 0 then
+		local released, state = pcall(studioChanges.getState, tracking.release)
+		result.releaseResult = if released then state else nil
 	end
 	return result
 end
@@ -276,11 +299,42 @@ function BridgePluginRuntime.start(context)
 	local UiModule = requireChildModule("BridgeUi")
 	local PropertySchemaModule = requireChildModule("BridgePropertySchema")
 	local StudioApiSchemaModule = requireChildModule("BridgeStudioApiSchema")
-	local EditorSyncModule = requireChildModule("BridgeEditorSync")
 	local TransactionUploadModule = requireChildModule("BridgeTransactionUpload")
 	local initialRuntimeSettings = SettingsModule.loadRuntimeSettings(plugin, SETTINGS_PREFIX)
 	local activeExclusiveSessionGeneration = nil
+	-- Nothing syncs or edits a test, so its server and client leave out what does,
+	-- and every call of it does nothing there.
+	local function forEditing(name: string, ...): any
+		if Config.startedInPlayMode then
+			return setmetatable({}, { __index = function()
+				return function() end
+			end })
+		end
+		return requireChildModule(name).create(...)
+	end
+	-- What only some requests need is loaded for the first of them. Before that
+	-- it holds nothing it could let go.
+	local function whenNeeded(name: string, ...): any
+		local given = table.pack(...)
+		local made
+		return setmetatable({}, { __index = function(_, called)
+			if made then
+				return made[called]
+			end
+			return function(...)
+				if table.find({ "release", "unwatch", "cleanup", "cancelRequestLease" }, called) and not made then
+					return 0
+				end
+				if not made then
+					local module = requireChildModule(name)
+					made = if given.n > 0 then module.create(table.unpack(given, 1, given.n)) else module
+				end
+				return made[called](...)
+			end
+		end })
+	end
 	local editorSync
+	local leases = ConnectionModule.createRequestLeases()
 	local sessionLock
 	local transactionExpectations = {}
 	local RbxDomModule = requireChildModule("RbxDom")
@@ -431,7 +485,7 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.collisionGroups = CollisionGroupsModule
 	Config.terrainProof = requireChildModule("BridgeTerrainProof").create(ConnectionModule.profileStep)
-	Config.studioChanges = requireChildModule("BridgeStudioChanges").create(Config, ALLOWED_SERVICES)
+	Config.studioChanges = forEditing("BridgeStudioChanges", Config, ALLOWED_SERVICES)
 	pause()
 	local function beginEditorTransactionExpectation(transactionId: string, params: { [string]: any })
 		table.clear(transactionExpectations)
@@ -452,7 +506,9 @@ function BridgePluginRuntime.start(context)
 		return settings():GetService("RenderSettings")
 	end, function()
 		return UserSettings():GetService("UserGameSettings")
-	end, Enum.QualityLevel:GetEnumItems())
+	end, Enum.QualityLevel:GetEnumItems(), if RunService:IsClient() and not RunService:IsEdit()
+		then { before = RunService.RenderStepped, after = RunService.PreAnimation }
+		else nil)
 	local BridgePerformance = requireChildModule("BridgePerformance")
 	local BridgePace = requireChildModule("BridgePace")
 	local pace = if RunService:IsEdit() then nil else BridgePace.create()
@@ -498,13 +554,11 @@ function BridgePluginRuntime.start(context)
 		cancelExpectedEvent = Config.studioChanges.cancelExpectedEvent,
 		studioChangeGeneration = Config.studioChanges.editGeneration,
 		describeJournalChange = Config.studioChanges.describeJournalChange,
-		valuesEqual = EditorSyncModule.valuesEqual,
+		valuesEqual = ValueEqualityModule.valuesEqual,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value)
 		end,
-		assertRequestLeaseActive = function(requestThread)
-			editorSync.assertCurrentRequestLeaseActive(requestThread)
-		end,
+		assertRequestLeaseActive = leases.assertCurrentActive,
 		lookAt = function(scope)
 			return Config.looks.ui(scope)
 		end,
@@ -519,8 +573,8 @@ function BridgePluginRuntime.start(context)
 	if RunService:IsEdit() then
 		BridgePace.watchRests(RuntimeApi.isPlayModeRunning)
 	end
-	Config.units = requireChildModule("BridgeUnits")
-	local motion = requireChildModule("BridgeMotion").create({
+	Config.units = whenNeeded("BridgeUnits")
+	local motion = whenNeeded("BridgeMotion", {
 		followed = Config.units.followed,
 		markersOf = Config.units.markersOf,
 		find = function(path)
@@ -531,12 +585,13 @@ function BridgePluginRuntime.start(context)
 			Config.moveQuietly(instance, parent)
 		end,
 	})
-	Config.looks = requireChildModule("BridgeLooks").create({
-		effects = requireChildModule("BridgeEffects"),
+	local effects = whenNeeded("BridgeEffects")
+	Config.looks = whenNeeded("BridgeLooks", {
+		effects = effects,
 		rigFaults = motion.rigFaults,
-		jointFaults = requireChildModule("BridgeMachines").faults,
+		jointFaults = whenNeeded("BridgeMachines").faults,
 		followed = Config.units.followed,
-		rules = requireChildModule("BridgeUiFaults"),
+		rules = whenNeeded("BridgeUiFaults"),
 		screenArea = RuntimeApi.guiScreenArea,
 		pathOf = RuntimeApi.pathOf,
 		resolve = RuntimeApi.resolveWorldInstance,
@@ -562,7 +617,7 @@ function BridgePluginRuntime.start(context)
 	function Config.followSounds()
 		return requireChildModule("BridgeSounds").follow(RuntimeApi.pathOf)
 	end
-	Config.view = requireChildModule("BridgeView").create({
+	Config.view = whenNeeded("BridgeView", {
 		find = Config.looks.find,
 		box = Config.looks.box,
 		isPlace = Config.looks.isPlace,
@@ -574,27 +629,38 @@ function BridgePluginRuntime.start(context)
 		end,
 		sounds = Config.followSounds,
 		load = Config.looks.load,
-		effects = requireChildModule("BridgeEffects"),
-		ground = requireChildModule("BridgeWalk").ground,
+		inTheWay = Config.looks.inTheWay,
+		effects = effects,
+		ground = whenNeeded("BridgeWalk").ground,
 		move = Config.moveQuietly,
 		pathOf = RuntimeApi.pathOf,
-		enlarge = function(undo, size)
+		enlarge = function(undo, size, level)
 			-- Studio drops a level that was written right before the size changes, so
 			-- the level is read before the size and set after it.
 			local shown = if RunService:IsEdit() then "edit" else "play"
 			local own = renderQuality.handle({}).settings[shown]
-			local best = nil
+			if shown == "play" and own == 0 then
+				local device = if size then RuntimeApi.enlarge(undo, size) else nil
+				local lent = renderQuality.whileDrawn(undo, level or renderQuality.maximum)
+				if device then
+					device.quality = lent
+				end
+				return device
+			end
+			local set = nil
 			local function putBack()
-				if best then
-					renderQuality.putBack(best)
+				if set then
+					renderQuality.putBack(set)
 				end
 			end
 			table.insert(undo, putBack)
-			local device = RuntimeApi.enlarge(undo, size)
-			best = renderQuality.handle({ action = "set", values = { [shown] = renderQuality.maximum } })
-			best.before[shown] = own
-			table.insert(undo, putBack)
-			device.quality = best
+			local device = if size then RuntimeApi.enlarge(undo, size) else nil
+			set = renderQuality.handle({ action = "set", values = { [shown] = level or renderQuality.maximum } })
+			set.before[shown] = own
+			if device then
+				table.insert(undo, putBack)
+				device.quality = set
+			end
 			return device
 		end,
 		set = function(instance, property, value)
@@ -608,13 +674,10 @@ function BridgePluginRuntime.start(context)
 			end)
 		end,
 	})
-	Config.creatorApi = requireChildModule("BridgeCreatorApi").create({
-		assertRequestLeaseActive = function()
-			editorSync.assertCurrentRequestLeaseActive()
-		end,
+	Config.creatorApi = whenNeeded("BridgeCreatorApi", {
+		assertRequestLeaseActive = leases.assertCurrentActive,
 		withoutUndo = requireChildModule("BridgeRun").withoutUndo,
 	})
-	local Publish = requireChildModule("BridgePublish")
 	-- Roblox's version() global is available in Studio but absent from Selene's stdlib.
 	-- selene: allow(undefined_variable)
 	local studioVersion = version()
@@ -1056,17 +1119,16 @@ function BridgePluginRuntime.start(context)
 		nativeContentGenerationByService.Workspace += 1
 		nativeLastChangeByService.Workspace = "SmoothGrid"
 	end
-	local scopedTerrainProof: string? = nil
+	-- The Terrain of a push that ends, whose proof is taken and then kept.
+	local endingTerrain: { digest: string? }? = nil
 	Config.captureTerrainProof = function(): string
-		if scopedTerrainProof ~= nil then
-			return scopedTerrainProof
+		local ending = endingTerrain
+		if ending == nil then
+			return Config.terrainProof.capture()
 		end
-		return Config.terrainProof.capture()
-	end
-	Config.observeProofDocuments = function(changed): { RBXScriptConnection }
-		local editor = game:GetService("ScriptEditorService")
-		return { editor.TextDocumentDidChange:Connect(changed), editor.TextDocumentDidOpen:Connect(changed),
-			editor.TextDocumentDidClose:Connect(changed) }
+		local digest = ending.digest or Config.terrainProof.capture()
+		ending.digest = digest
+		return digest
 	end
 	local function markStructureChanged(serviceName: string, instance: Instance)
 		hierarchyGeneration += 1
@@ -1147,7 +1209,8 @@ function BridgePluginRuntime.start(context)
 		return nativeContentGenerationByService[serviceName] + Config.studioChanges.serviceGeneration(serviceName)
 			+ Config.studioChanges.tagGeneration()
 	end
-	editorSync = EditorSyncModule.create({
+	editorSync = forEditing("BridgeEditorSync", {
+		leases = leases,
 		stats = editorSyncStats,
 		serializeValue = function(value)
 			return Config.serializeEditorValue(value, nil)
@@ -1208,6 +1271,14 @@ function BridgePluginRuntime.start(context)
 					table.clear(cached.batchCacheByKey)
 					table.clear(cached.batchCacheKeys)
 				end
+				-- What its instances refer to in another service may have moved.
+				if (not hierarchyWatched or cached.nativeHierarchyGeneration ~= hierarchyGeneration)
+					and IdentityModule.followMovedPaths(cached, cached.outsideReferences)
+				then
+					table.clear(cached.batchCacheByKey)
+					table.clear(cached.batchCacheKeys)
+				end
+				cached.nativeHierarchyGeneration = hierarchyGeneration
 				table.clear(cached.sourceBatchCacheByKey)
 				table.clear(cached.sourceBatchCacheKeys)
 				table.clear(cached.scriptObjects)
@@ -1252,6 +1323,7 @@ function BridgePluginRuntime.start(context)
 			state.nativeStructureGeneration = structureGeneration
 			state.nativeArchivableGeneration = archivableGeneration
 			state.nativeContentGeneration = contentGeneration
+			state.nativeHierarchyGeneration = hierarchyGeneration
 			nativeStateByService[serviceName] = state
 			return state
 		end,
@@ -2379,6 +2451,7 @@ function BridgePluginRuntime.start(context)
 
 		local pathSegments, pathOrdinals
 		if state ~= nil then
+			state.outsideReferences[instance] = true
 			pathSegments, pathOrdinals = IdentityModule.getCachedRefPathParts(state, instance)
 		else
 			pathSegments, pathOrdinals = IdentityModule.getRefPathParts(instance)
@@ -3524,6 +3597,8 @@ function BridgePluginRuntime.start(context)
 			nativeNonArchivableIndices = nativeNonArchivableIndices,
 			nativeStructureGeneration = nil,
 			nativeArchivableGeneration = nil,
+			outsideReferences = {},
+			siblingOrdinalsByParent = nil,
 			matchedSettingsIds = nil,
 			matchedSettingsIdVersion = nil,
 			scriptInstancesByIndex = nil,
@@ -4105,6 +4180,8 @@ function BridgePluginRuntime.start(context)
 			local finishWork
 			observeWait, finishWork = ConnectionModule.profileWaitObserver(
 				`{serviceName}: overlay scheduler yield`, `{serviceName}: overlay row computation`)
+			-- The targets of its references often stand side by side.
+			state.siblingOrdinalsByParent = {}
 			local built = buildPayload()
 			if finishWork then
 				finishWork()
@@ -4112,6 +4189,7 @@ function BridgePluginRuntime.start(context)
 			ConnectionModule.profileStep(`{serviceName}: build overlay rows`, buildStarted, { instances = math.min(take, total - startPos + 1) })
 			return built
 		end, debug.traceback)
+		state.siblingOrdinalsByParent = nil
 		if acquired then
 			Config.releaseDemandSerializerSlot()
 		end
@@ -4410,17 +4488,18 @@ function BridgePluginRuntime.start(context)
 	end
 	local function cancelRequestLeaseResources(leaseId: string)
 		Config.studioChanges.cancelWait(leaseId)
-		local editorResult = editorSync.cancelRequestLease(leaseId)
+		local active = leases.cancel(leaseId)
+		editorSync.cancelRequestLease(leaseId)
 		local cancelledUploads = Config.editorTransactionUploads.cancelLease(leaseId)
 		local cancelledJobs = Config.creatorApi.cancelRequestLease(leaseId)
 		local cameras = Config.view.release(leaseId)
 		Config.afterBridgeExclusiveIdle(function()
 			local result = editorSync.finishRequestLeaseCancellation(leaseId)
-			for _, transactionId in ipairs(result.transactionIds) do
+			for _, transactionId in ipairs(if result then result.transactionIds else {}) do
 				transactionExpectations[transactionId] = nil
 			end
 		end)
-		return editorResult, cancelledUploads, cancelledJobs, cameras
+		return active, cancelledUploads, cancelledJobs, cameras
 	end
 	Config.bridgeMethodHandlers.cancelRequestLease = function(p)
 		local leaseId = p.leaseId
@@ -4428,10 +4507,10 @@ function BridgePluginRuntime.start(context)
 			error("Invalid request lease id")
 		end
 		local bridgeResult = Config.cancelBridgeRequestLease(leaseId)
-		local editorResult, cancelledUploads, cancelledJobs, cameras = cancelRequestLeaseResources(leaseId)
+		local active, cancelledUploads, cancelledJobs, cameras = cancelRequestLeaseResources(leaseId)
 		return {
 			ok = true,
-			active = bridgeResult.active or editorResult.active,
+			active = bridgeResult.active or active,
 			queued = bridgeResult.queued,
 			uploads = cancelledUploads,
 			creatorJobs = cancelledJobs,
@@ -4555,7 +4634,7 @@ function BridgePluginRuntime.start(context)
 			{
 				decodeValue = editorSync.decodeReviewValue,
 				readProperty = editorSync.readReviewProperty,
-				valuesEqual = EditorSyncModule.valuesEqual,
+				valuesEqual = ValueEqualityModule.valuesEqual,
 				resolveInstance = editorSync.resolveReviewInstance,
 				yieldForBudget = ParallelModule.newWorkBudget(),
 			}
@@ -4573,7 +4652,7 @@ function BridgePluginRuntime.start(context)
 		return ui.requestEditorPushReview(p, Config.getBridgeSettings(), {
 			decodeValue = editorSync.decodeReviewValue,
 			readProperty = editorSync.readReviewProperty,
-			valuesEqual = EditorSyncModule.valuesEqual,
+			valuesEqual = ValueEqualityModule.valuesEqual,
 			resolveInstance = editorSync.resolveReviewInstance,
 			yieldForBudget = ParallelModule.newWorkBudget(),
 		})
@@ -4583,7 +4662,7 @@ function BridgePluginRuntime.start(context)
 		return ui.requestProtectedWriteReview(p, {
 			decodeValue = editorSync.decodeReviewValue,
 			readProperty = editorSync.readReviewProperty,
-			valuesEqual = EditorSyncModule.valuesEqual,
+			valuesEqual = ValueEqualityModule.valuesEqual,
 			resolveInstance = editorSync.resolveReviewInstance,
 			yieldForBudget = ParallelModule.newWorkBudget(),
 		})
@@ -4598,14 +4677,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.awaitEditorBinaryExport = editorSync.awaitBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExport = editorSync.readBinaryExport
 	Config.bridgeMethodHandlers.readEditorBinaryExportBatch = editorSync.readBinaryExportBatch
-	Config.bridgeMethodHandlers.finishEditorBinaryExport = function(p)
-		local result = editorSync.finishBinaryExport(p)
-		if p.recordSyncCompletion == true then
-			Config.recordSyncCompletion()
-			result.syncCompletionRecorded = true
-		end
-		return result
-	end
+	Config.bridgeMethodHandlers.finishEditorBinaryExport = editorSync.finishBinaryExport
 	Config.bridgeMethodHandlers.beginEditorBinaryImport = editorSync.beginBinaryImport
 	Config.bridgeMethodHandlers.appendEditorBinaryImport = editorSync.appendBinaryImport
 	Config.bridgeMethodHandlers.cancelEditorBinaryImport = editorSync.cancelBinaryImport
@@ -4639,11 +4711,52 @@ function BridgePluginRuntime.start(context)
 		end
 		return result
 	end
-	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
-		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
-			return editorSync.commitTransaction(p)
+	-- Commits a push whose values Studio holds and gives its tracking lease
+	-- back: each request takes a frame of Studio.
+	local function commitPush(p: any, terrain: string?): any
+		local checked, released = nil, nil
+		if type(p.check) == "table" then
+			-- The push stays open where Studio holds other values than it wrote.
+			checked = editorSync.applyChanges(p.check)
+			if checked.ok ~= true or checked.errors > 0 or #checked.verifyMismatches > 0 then
+				return { ok = true, transactionId = p.transactionId, state = "open", checked = checked }
+			end
 		end
-		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.commitTransaction, p)
+		local ok, committed = nil, nil
+		local tracked = transactionExpectations[tostring(p.transactionId or "")] ~= nil
+		if tracked then
+			endingTerrain = if terrain or p.releaseTracking then { digest = terrain } else nil
+			ok, committed = pcall(editorSync.commitTransaction, p)
+		else
+			ok, committed = pcall(BridgePluginRuntime.withSuppression, Config.studioChanges, editorSync.commitTransaction, p)
+		end
+		if
+			ok
+			and tracked
+			and type(p.releaseTracking) == "table"
+			and type(committed) == "table"
+			and committed.state == "committed"
+		then
+			local release = table.clone(p.releaseTracking)
+			release.retainPushProof = committed.verifiedPushProof
+			local okRelease, state = pcall(Config.studioChanges.getState, release)
+			if okRelease and type(state) == "table" and state.ok == true then
+				released = state
+			end
+		end
+		endingTerrain = nil
+		if not ok then
+			error(committed, 0)
+		end
+		if checked ~= nil or released ~= nil then
+			committed = table.clone(committed)
+			committed.checked, committed.releaseResult = checked, released
+		end
+		return committed
+	end
+
+	Config.bridgeMethodHandlers.commitEditorTransaction = function(p)
+		return commitPush(p)
 	end
 	Config.bridgeMethodHandlers.rollbackEditorTransaction = function(p)
 		if transactionExpectations[tostring(p.transactionId or "")] ~= nil then
@@ -4659,38 +4772,47 @@ function BridgePluginRuntime.start(context)
 		return BridgePluginRuntime.withSuppression(Config.studioChanges, editorSync.finishBinaryImport, p)
 	end
 
-	-- Commits the push whose last request left nothing for Renium to do first,
-	-- and gives its tracking lease back: each request takes a frame of Studio.
+	-- What Renium still writes itself, or takes into the files, before the commit.
+	local LEFT_TO_RENIUM = { "followers", "nativeRootWrites", "nativeGeometryWrites", "protectedWrites" }
+
+	function Config.failed(result: any): boolean
+		return type(result) == "table" and (result.ok == false or (tonumber(result.errors) or 0) > 0)
+	end
+
+	-- Whether Renium has something to do about a change before its push is kept.
+	function Config.leavesWork(result: any): boolean
+		if type(result) ~= "table" or Config.failed(result) or result.fallbackFullCapture == true then
+			return true
+		end
+		for _, name in LEFT_TO_RENIUM do
+			local left = result[name]
+			if left ~= nil and (type(left) ~= "table" or next(left) ~= nil) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Commits the push whose last request left nothing for Renium to do first.
 	function Config.endPush(p: any, result: any, terrain: string?)
 		if
-			p.commit ~= true
-			or type(result) ~= "table"
-			or result.ok ~= true
-			or result.fallbackFullCapture == true
-			-- The files take in what moved along before the commit.
-			or result.followers ~= nil
-			or (tonumber(result.errors) or 0) > 0
-			or (type(result.protectedWrites) == "table" and #result.protectedWrites > 0)
+			type(p.commit) ~= "table"
+			or Config.leavesWork(result)
 			or (result.sourcesHeld ~= nil and result.sourcesHeld ~= #p.sourceChanges)
 		then
 			return
 		end
-		scopedTerrainProof = terrain
-		local okCommit, commitRes = pcall(editorSync.commitTransaction, {
-			transactionId = p.transactionId,
-		})
-		if okCommit and type(commitRes) == "table" then
-			result.commitResult = commitRes
-			if type(p.releaseTracking) == "table" and commitRes.state == "committed" then
-				local releaseParams = table.clone(p.releaseTracking)
-				releaseParams.retainPushProof = commitRes.verifiedPushProof
-				local okRelease, releaseRes = pcall(Config.studioChanges.getState, releaseParams)
-				if okRelease and type(releaseRes) == "table" and releaseRes.ok == true then
-					result.releaseResult = releaseRes
-				end
-			end
+		if terrain == nil then
+			-- What the changes made others in Studio do comes first.
+			task.defer(coroutine.running())
+			coroutine.yield()
 		end
-		scopedTerrainProof = nil
+		local ending = table.clone(p.commit)
+		ending.transactionId = p.transactionId
+		local ok, committed = pcall(commitPush, ending, terrain)
+		if ok and type(committed) == "table" and committed.state ~= "open" then
+			result.commitResult = committed
+		end
 	end
 
 	Config.bridgeMethodHandlers.applyEditorChanges = function(p)
@@ -4859,7 +4981,7 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.getGuiInventory = RuntimeApi.getGuiInventory
 	Config.bridgeMethodHandlers.explainMissing = RuntimeApi.explainMissing
 	Config.bridgeMethodHandlers.findModules = RuntimeApi.findModules
-	local walker = requireChildModule("BridgeWalk").create({
+	local walker = whenNeeded("BridgeWalk", {
 		guard = RuntimeApi.operationGuard,
 		resolve = RuntimeApi.resolveWorldInstance,
 		pathOf = RuntimeApi.pathOf,
@@ -4913,8 +5035,8 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.captureViewportProbe = RuntimeApi.captureViewportProbe
 	Config.bridgeMethodHandlers.executeLuau = function(p)
-		if p.expected then
-			return BridgePluginRuntime.withSuppression(Config.studioChanges, RuntimeApi.executeLuau, p)
+		if p.tracking then
+			return BridgePluginRuntime.runEdit(Config.studioChanges, RuntimeApi.executeLuau, p)
 		end
 		local moved = if Config.startedInPlayMode then nil
 			else requireChildModule("BridgeFollowers").watchPositions(tostring(p.code))
@@ -4956,6 +5078,7 @@ function BridgePluginRuntime.start(context)
 		local ownPlayer = requireChildModule("BridgePlayer").create(RuntimeApi.coveredBy, BridgePace.unixMillis)
 		ownPlayer.tellTo(RuntimeApi.news)
 		Config.looks.watchLight()
+		task.spawn(requireChildModule("BridgeSounds").watch, RuntimeApi.pathOf, RuntimeApi.news)
 		local readScreen, followScreen = requireChildModule("BridgeScreen").create(RuntimeApi.gui, Config.followSounds, Config.units.followed)
 		Config.bridgeMethodHandlers.playerState = ownPlayer.playerState
 		Config.bridgeMethodHandlers.readScreen = readScreen
@@ -4985,12 +5108,36 @@ function BridgePluginRuntime.start(context)
 	end
 	Config.bridgeMethodHandlers.getCreatorContext = Config.creatorApi.creatorContext
 	Config.bridgeMethodHandlers.cameraCapture = Config.view.cameraCapture
-	local picture = requireChildModule("BridgePicture").create(ChunkingModule, {
+	local picture = whenNeeded("BridgePicture", ChunkingModule, {
 		preview = RuntimeApi.previewOf,
 		move = Config.moveQuietly,
 	})
 	Config.bridgeMethodHandlers.takePicture = picture.takePicture
 	Config.bridgeMethodHandlers.readPicture = picture.readPicture
+	local playEdits = whenNeeded("BridgePlayEdits", {
+		pathOf = IdentityModule.getRefPathParts,
+		childOf = IdentityModule.resolveOrdinalChild,
+		storedInstance = function(serviceName, settingsId)
+			return editorSync.storedInstance(serviceName, settingsId)
+		end,
+		serializeValue = function(value)
+			return Config.serializeEditorValue(value)
+		end,
+		decodeValue = function(raw, name)
+			return requireChildModule("BridgeEditorSync").decodeValue(raw, name)
+		end,
+		valuesEqual = ValueEqualityModule.valuesEqual,
+		pack = function(instance)
+			local model = game:GetService("SerializationService"):SerializeInstancesAsync({ instance })
+			return buffer.tostring(EncodingService:Base64Encode(model))
+		end,
+		unpack = function(model)
+			local bytes = EncodingService:Base64Decode(buffer.fromstring(model))
+			return game:GetService("SerializationService"):DeserializeInstancesAsync(bytes)[1]
+		end,
+	})
+	Config.bridgeMethodHandlers.editedInterface = playEdits.editedInterface
+	Config.bridgeMethodHandlers.showEditedInterface = playEdits.showEditedInterface
 	Config.bridgeMethodHandlers.looks = Config.looks.looks
 	Config.bridgeMethodHandlers.groundMoves = Config.looks.ground
 	Config.bridgeMethodHandlers.insertAsset = Config.creatorApi.insertAsset
@@ -4999,10 +5146,10 @@ function BridgePluginRuntime.start(context)
 	Config.bridgeMethodHandlers.multiEdit = Config.creatorApi.multiEdit
 	Config.bridgeMethodHandlers.uploadImages = Config.creatorApi.uploadImages
 	Config.bridgeMethodHandlers.publishPlace = function(p, sessionGeneration)
-		return Publish.run(p, {
+		return requireChildModule("BridgePublish").run(p, {
 			runtimeId = Config.bridgeRuntimeId,
 			isPlayModeRunning = RuntimeApi.isPlayModeRunning,
-			assertRequestLeaseActive = editorSync.assertCurrentRequestLeaseActive,
+			assertRequestLeaseActive = leases.assertCurrentActive,
 			assertSessionOwnership = function()
 				assert(sessionLock.validate(sessionGeneration), "Renium session ownership was lost")
 			end,
@@ -5084,7 +5231,7 @@ function BridgePluginRuntime.start(context)
 			or method == "finishEditorBinaryExport"
 		Config.studioChanges.noteCollisionGroups()
 		local function run()
-			return editorSync.withRequestLease(
+			return leases.with(
 				leaseId,
 				allowCancelled,
 				handler,
@@ -5095,8 +5242,19 @@ function BridgePluginRuntime.start(context)
 		end
 		local aheadBefore = if pace then BridgePace.aheadMs() else 0
 		local answer = if pace then pace.during(run) else run()
+		local first = if method == "beginEditorTransaction" then params.first else nil
+		if first ~= nil and answer.ok == true and answer.packageMutation ~= true then
+			-- The push stays open where this fails, so that Renium takes it back.
+			local ok, result =
+				pcall(Config.handleMethod, first.method, first.params, sessionGeneration, leaseId)
+			answer = table.clone(answer)
+			answer.first = if ok then { answer = result } else { error = tostring(result) }
+		end
 		local following = params.next
-		if following ~= nil then
+		if following ~= nil and not Config.failed(answer) then
+			if following.params.commit ~= nil and Config.leavesWork(answer) then
+				following.params.commit = nil
+			end
 			answer = table.clone(answer)
 			answer.next = Config.handleMethod(following.method, following.params, sessionGeneration, leaseId)
 			answer.next.skippedMs = nil

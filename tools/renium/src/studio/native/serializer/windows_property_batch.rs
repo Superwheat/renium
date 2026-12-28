@@ -194,21 +194,8 @@ impl NativePropertyBatch {
         if crate::studio::native::serializer::history_token_registered(pid, token) {
             return Ok(true);
         }
-        let change_history = self
-            .model
-            .roots
-            .iter()
-            .copied()
-            .filter(|entry| {
-                read_instance_class(&self.memory, entry.instance, self.model.layout).as_deref()
-                    == Some("ChangeHistoryService")
-            })
-            .collect::<Vec<_>>();
-        anyhow::ensure!(
-            change_history.len() == 1,
-            "ChangeHistoryService could not be resolved uniquely"
-        );
-        let index = self.targets.add_root(change_history[0]);
+        let history = service_root(&self.memory, &self.model, "ChangeHistoryService")?;
+        let index = self.targets.add_root(history);
         let mut prepared = self.prepare(index, "Name", field_batch::NATIVE_LIMIT)?;
         let result = register_history_prepared(&mut prepared, pid, title, token);
         crate::studio::native::serializer::finish_register_history(pid, token, terrain, result)
@@ -425,6 +412,7 @@ mod tests {
                     owner: 0,
                 })
                 .collect(),
+            classes: Arc::default(),
             layout: InstanceLayout {
                 class_descriptor: 0,
                 name: 8,

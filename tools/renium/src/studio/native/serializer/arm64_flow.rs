@@ -606,17 +606,13 @@ impl<'a> Flow<'a> {
             let lost = |pointer: &Value, (at, _, value): &Written| {
                 at.root == Root::Stack
                     && at.offset >= pointer.offset
-                    && value.is_some_and(|value| value.root == Root::Constant)
+                    && value.is_none_or(|value| value.root == Root::Constant)
             };
             for pointer in call.arguments.iter().flatten() {
                 if pointer.root == Root::Stack
                     && state.memory.iter().any(|written| lost(pointer, written))
                 {
-                    for written in Rc::make_mut(&mut state.memory) {
-                        if lost(pointer, written) {
-                            written.2 = None;
-                        }
-                    }
+                    Rc::make_mut(&mut state.memory).retain(|written| !lost(pointer, written));
                 }
             }
         }

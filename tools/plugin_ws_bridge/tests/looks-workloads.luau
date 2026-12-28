@@ -8,7 +8,8 @@ local Vector2, Color3, Enum = roblox.Vector2, roblox.Color3, roblox.Enum
 -- Lune has no FromNormalId, and its lookAt gives no turn for a look along +Z.
 local Vector3 = setmetatable({
 	FromNormalId = function(side)
-		return if side == Enum.NormalId.Front then -roblox.Vector3.zAxis elseif side == Enum.NormalId.Top then roblox.Vector3.yAxis else error(side.Name)
+		local axis = roblox.Vector3[if side.Value % 3 == 0 then "xAxis" elseif side.Value % 3 == 1 then "yAxis" else "zAxis"]
+		return if side.Value < 3 then axis else -axis
 	end,
 }, { __index = roblox.Vector3 })
 local CFrame = setmetatable({
@@ -39,6 +40,8 @@ local PARENTS = {
 	HingeConstraint = { "Constraint" },
 }
 
+-- The parts in Workspace, until something is put elsewhere.
+local standing
 local Fake = {}
 Fake.__index = function(self, key)
 	return if key == "Parent" then rawget(self, "parent") else Fake[key]
@@ -48,6 +51,7 @@ Fake.__newindex = function(self, key, value)
 		rawset(self, key, value)
 		return
 	end
+	standing = nil
 	local old = rawget(self, "parent")
 	if old then
 		table.remove(old.children, table.find(old.children, self))
@@ -63,6 +67,7 @@ local function new(class, parent, props)
 		instance[key] = value
 	end
 	if parent then
+		standing = nil
 		table.insert(parent.children, instance)
 	end
 	return instance
@@ -207,7 +212,8 @@ end }
 
 local function solid(params)
 	local parts = {}
-	for _, part in Workspace:QueryDescendants("BasePart") do
+	standing = standing or Workspace:QueryDescendants("BasePart")
+	for _, part in standing do
 		local named = false
 		for _, one in params.list do
 			named = named or part == one or part:IsDescendantOf(one)
@@ -230,25 +236,26 @@ function Workspace.Raycast(_, from, way, params)
 	local nearest, found = 1, nil
 	for _, part in solid(params or { list = {} }) do
 		local enter, leave = 0, 1
-		local half, center = part.Size / 2, part.CFrame.Position
+		local half, start = part.Size / 2, from - part.CFrame.Position
 		local outside = false
-		for _, axis in { "X", "Y", "Z" } do
-			local start, along = from[axis] - center[axis], way[axis]
+		for _, axis in { { start.X, way.X, half.X }, { start.Z, way.Z, half.Z }, { start.Y, way.Y, half.Y } } do
+			local at, along, most = axis[1], axis[2], axis[3]
 			if math.abs(along) < 1e-9 then
-				if math.abs(start) >= half[axis] then
+				if math.abs(at) >= most then
 					enter = 2
+					break
 				end
 			else
-				local first, second = (-half[axis] - start) / along, (half[axis] - start) / along
+				local first, second = (-most - at) / along, (most - at) / along
 				enter, leave = math.max(enter, math.min(first, second)), math.min(leave, math.max(first, second))
 			end
-			outside = outside or math.abs(start) >= half[axis]
+			outside = outside or math.abs(at) >= most
 		end
 		if outside and enter < leave and enter < nearest then
 			nearest, found = enter, part
 		end
 	end
-	return if found then { Instance = found, Position = from + way * nearest } else nil
+	return if found then { Instance = found, Position = from + way * nearest, Distance = way.Magnitude * nearest } else nil
 end
 function Workspace.GetPartBoundsInBox(_, box, size, params)
 	local found = {}
@@ -259,6 +266,13 @@ function Workspace.GetPartBoundsInBox(_, box, size, params)
 		end
 	end
 	return found
+end
+
+function Workspace.GetServerTimeNow()
+	return 1000.25
+end
+function Workspace.GetPartBoundsInRadius(_, center, radius, params)
+	return Workspace:GetPartBoundsInBox(CFrame.new(center), Vector3.one * 2 * radius, params or { list = {} })
 end
 
 local Players = new("Players", nil, { GetPlayerFromCharacter = function() end })
@@ -475,6 +489,7 @@ view = View.create({
 		end, function() end
 	end,
 	load = looks.load,
+	inTheWay = looks.inTheWay,
 	isPlace = looks.isPlace,
 	effects = Effects,
 	move = function(instance, parent)
@@ -492,7 +507,7 @@ view = View.create({
 local GRAY = Color3.fromRGB(163, 162, 165)
 local function part(parent, name, position, size, props)
 	local fields = {
-		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, CanCollide = true, Anchored = true,
+		Name = name, CFrame = CFrame.new(position), Size = size, Transparency = 0, LocalTransparencyModifier = 0, CanCollide = true, Anchored = true,
 		Color = Color3.fromRGB(200, 120, 60), Material = Enum.Material.Plastic, MaterialVariant = "", TextureID = "", MeshId = "", Shape = Enum.PartType.Block,
 	}
 	for key, value in props or {} do
@@ -555,6 +570,21 @@ expect("a gem that hovers to be picked up", part(Workspace, "Gem", Vector3.new(1
 local ninja = dummy("Ninja", Vector3.new(-60, 0, 0), 180, Color3.new())
 new("Shirt", ninja)
 expect("a black skin under clothes", ninja, "")
+local board = part(Workspace, "Board", Vector3.new(-200, 5, 0), Vector3.new(10, 10, 1))
+local flush = part(Workspace, "Sign", Vector3.new(-200, 5, -0.5), Vector3.new(4, 4, 2), { Color = Color3.new(1, 0, 0) })
+local flickers = "Workspace.Sign: its Back side lies in the same plane as Workspace.Board over 4.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05"
+expect("a sign whose back is flush with that of its board", flush, flickers)
+flush.Color = board.Color
+expect("one that looks like its board", flush, "")
+flush.Color, flush.CFrame, flush.Size = Color3.new(1, 0, 0), board.CFrame, Vector3.new(12, 4, 1)
+expect("one through its board, flush on two sides", flush, "Workspace.Sign: its Back side lies in the same plane as Workspace.Board over 10.0 x 4.0 studs and looks different, so both flicker there; move one by 0.05")
+flush.CFrame, flush.Size = CFrame.new(-200, 5, -0.45), Vector3.new(4, 4, 2)
+expect("one that stands out by a little", flush, "")
+flush.CFrame = CFrame.new(-200, 5, -0.5)
+local cover = part(Workspace, "Cover", Vector3.new(-200, 5, 1), Vector3.new(10, 10, 1))
+expect("one behind another board", flush, "")
+cover.Parent = nil
+part(Workspace, "Pin", Vector3.new(-200, 5, -3), Vector3.new(1, 1, 1))
 voxel = { Enum.Material.Water, 1, math.huge }
 expect("a fish in the water", part(Workspace, "Fish", Vector3.new(140, 30, 140), Vector3.new(1, 1, 3), { CanCollide = false }), "")
 voxel = { Enum.Material.Grass, 1, math.huge }
@@ -579,6 +609,34 @@ local framed = part(Workspace, "Framed", Vector3.new(300, 2, 100), Vector3.new(6
 new("Frame", new("SurfaceGui", framed, { Enabled = true, Face = Enum.NormalId.Front }))
 part(Workspace, "Frame", Vector3.new(300, 2.5, 100), Vector3.new(8, 5, 2), { class = "UnionOperation" })
 expect("a board in a union that is open in front of it", framed, "")
+
+-- What a player should bump into.
+local shown = #Workspace.children
+local function relic(name, x, props)
+	local model = new("Model", Workspace, { Name = name })
+	for index = 0, 2 do
+		part(model, "Slab", Vector3.new(x, 1 + 2 * index, -200), Vector3.new(5, 2, 5), props or { CanCollide = false })
+	end
+	return model
+end
+local ghostly = "players walk through it: CanCollide is off on every part of it"
+expect("a relic that nothing stops at", relic("Relic", -220), `Workspace.Relic: {ghostly}`)
+expect("one of glass", relic("Vitrine", -200, { CanCollide = false, Material = Enum.Material.Glass }), "")
+part(relic("Boxed", -180), "Blocker", Vector3.new(-180, 3, -200), Vector3.new(5, 6, 5), { Transparency = 1 })
+expect("one with a clear block around it", Workspace:FindFirstChild("Boxed"), "")
+part(Workspace, "Border", Vector3.new(-160, 3, -200), Vector3.new(6, 6, 6), { Transparency = 1 })
+expect("one behind a clear block of its own", relic("Shut", -160), "")
+for index = 1, 4 do
+	relic(`Bush{index}`, -160 + 20 * index)
+end
+expect("one of many bushes", Workspace:FindFirstChild("Bush2"), "")
+expect("a small one", part(Workspace, "Twig", Vector3.new(200, 1, -200), Vector3.new(2, 2, 2), { CanCollide = false }), "")
+local function clear(from)
+	for index = #Workspace.children, from + 1, -1 do
+		Workspace.children[index].Parent = nil
+	end
+end
+clear(shown)
 
 -- Effects: what of them shows nothing, and how far what shows reaches.
 local NumberRange = roblox.NumberRange
@@ -651,6 +709,27 @@ squares.LightEmission = 1
 expect("the same in the light of its own", squares, "")
 squares.LightEmission, squares.Texture = 0.2, "rbxassetid://clear"
 expect("a texture with a clear background", squares, "")
+
+-- Particles that come out behind a wall, or fall through a roof into a room.
+shown = #Workspace.children
+local stove = part(Workspace, "Stove", Vector3.new(700, 2, 100), Vector3.new(2, 4, 2))
+local jet = emitter(stove, "Steam", { EmissionDirection = Enum.NormalId.Front, Speed = NumberRange.new(20) })
+expect("steam in the open", jet, "")
+local partition = part(Workspace, "Partition", Vector3.new(700, 5, 92), Vector3.new(20, 10, 1))
+expect("steam through a wall", jet, "Workspace.Stove.Steam: 100 % of its particles fly through Workspace.Partition and show up to 6 studs behind it")
+jet.Speed = NumberRange.new(11)
+expect("steam that is gone at the wall", jet, "")
+jet.Speed, partition.Transparency = NumberRange.new(20), 0.5
+expect("steam behind glass", jet, "")
+local cloud = part(Workspace, "RainCloud", Vector3.new(800, 40, 100), Vector3.new(60, 1, 60))
+part(Workspace, "Yard", Vector3.new(800, -1, 100), Vector3.new(90, 2, 90))
+local rain = emitter(cloud, "Rain", { Speed = NumberRange.new(0), Acceleration = Vector3.new(0, -400, 0) })
+expect("rain on the ground", rain, "")
+part(Workspace, "Roof", Vector3.new(800, 12, 100), Vector3.new(30, 1, 30))
+expect("rain in a house", rain, "Workspace.RainCloud.Rain: 36 % of its particles fly through Workspace.Roof and show up to 11 studs behind it")
+rain.LockedToPart = true
+expect("a glow that goes along with its part", rain, "")
+clear(shown)
 
 -- A folder is asked about for the things in it.
 local props = new("Folder", Workspace, { Name = "Props" })
@@ -849,6 +928,9 @@ assert(shut.hidden == "Roof" and shut.seen == 2, "Hidden from everywhere: the cl
 local function camera()
 	return new("Camera", nil, {
 		CameraType = Enum.CameraType.Custom, CFrame = CFrame.new(1, 2, 3), Focus = CFrame.new(4, 5, 6), FieldOfView = 70, ViewportSize = Vector2.new(1920, 1080),
+		WorldToViewportPoint = function(self, point)
+			return nil, self.CFrame:PointToObjectSpace(point).Z < 0
+		end,
 	})
 end
 local eye = camera()
@@ -879,6 +961,21 @@ for _, case in {
 	assert(haze.Density == 0.4, "and is put back")
 end
 ridge.Parent, haze.Parent = nil, nil
+
+for note, from in {
+	["Workspace.Board hides it from there"] = { -200, 5, 30 },
+	[""] = { -200, 5, -30 },
+} do
+	local seen = view.cameraCapture({ action = "prepare", path = "Workspace.Pin", position = from }, nil, "lease")
+	assert(seen.ok and (seen.note or "") == note, seen.error or seen.note)
+	view.release()
+end
+local close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, 10 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(close.note == nil, close.note)
+view.release()
+close = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(close.note == "Workspace.Board hides that point from there; the camera: Workspace.Board is right in front of it and fills 100 % of the picture", close.note)
+view.release()
 
 local wrong = view.cameraCapture({ action = "prepare", path = "Nobody", hideUi = true }, nil, "lease")
 assert(not wrong.ok and string.find(wrong.error, "Nobody") and StarterGui.ShowDevelopmentGui, "A wrong path leaves nothing hidden")
@@ -980,6 +1077,10 @@ delayed[#delayed]()
 assert(not flash.Enabled, "and is as it was afterwards")
 
 Run.running = true
+eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, 20), Vector3.new(-200, 5, 0))
+expect("what flickers in view of a player", nil, (string.gsub(flickers, "Sign(.-)Board", "Board%1Sign")))
+eye.CFrame = CFrame.lookAt(Vector3.new(-203, 6, -20), Vector3.new(-200, 5, 0))
+expect("and what flickers on the far side", nil, "")
 eye.CFrame = CFrame.new(0, 10, -300)
 local beast = dummy("Beast", Vector3.new(0, -1.5, -240), 180)
 expect("a rig of its own kind, whose box may reach lower than what is drawn", nil, "")
@@ -1002,6 +1103,7 @@ end)
 beats, beatsPerFrame = 0, 5
 local lent = view.cameraCapture({ action = "prepare", path = "Good", hideUi = true, seconds = 60, watch = true, sounds = true }, nil, "lease")
 assert(lent.ok and lent.held, lent.error or "The game's camera script does not win a frame")
+assert(lent.ahead, "A film knows the time of the server")
 beatsPerFrame = 1
 assert(eye.CFrame == CFrame.new(0, 50, 0) and eye.CameraType == Enum.CameraType.Custom, "Between frames the game has its own camera")
 assert(not hud.Enabled and not closed.Enabled)
@@ -1021,6 +1123,9 @@ assert(not watched, "Nothing is watched after its time")
 local told = view.cameraCapture({ action = "restore", token = lent.token, startedUnixMs = 5500 }, nil, nil)
 assert(told.ok and told.lines[1].t == "Workspace.Good slides" and told.motion.from == 0.5 and told.sounds[1] == 0.5, "What was seen is told after its time")
 assert(not view.cameraCapture({ action = "restore", token = lent.token }, nil, nil).ok, "And once")
+local tight = view.cameraCapture({ action = "prepare", lookAt = { -200, 5, -20 }, position = { -200, 5, 2 } }, nil, "lease")
+assert(string.find(tight.note, "the camera: Workspace.Board is right in front of it", 1, true), "The view counts, not the player's own camera")
+assert(view.release("lease") == 1)
 rival:Disconnect()
 assert(next(bound) == nil and Run.RenderStepped.count() == 0, "Nothing stays connected")
 
@@ -1031,7 +1136,7 @@ local function object(class, parent, name, x, y, w, h, props)
 		Name = name, AbsolutePosition = Vector2.new(x, y - 58), AbsoluteSize = Vector2.new(w, h), AbsoluteRotation = 0, ZIndex = 1, Visible = true,
 		BackgroundTransparency = 0, BackgroundColor3 = GRAY, ClipsDescendants = false, Interactable = true, AnchorPoint = Vector2.new(),
 		ContentText = "", TextTransparency = 0, TextColor3 = Color3.new(1, 1, 1), TextFits = true, TextWrapped = false, TextScaled = false, TextSize = 24, TextStrokeTransparency = 1, MaxVisibleGraphemes = -1,
-		TextTruncate = Enum.TextTruncate.None, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, FontFace = "", RichText = false,
+		TextTruncate = Enum.TextTruncate.None, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, FontFace = { Family = "" }, RichText = false,
 		Image = "", ImageTransparency = 0, ImageRectSize = Vector2.new(), ScaleType = Enum.ScaleType.Stretch, IsLoaded = true, Size = UDim2.new(),
 	}
 	for key, value in props or {} do
@@ -1082,6 +1187,7 @@ sliding:Disconnect()
 
 cutout = 46
 services.GuiService.TopbarInset = { Height = 58, Min = Vector2.new(164, 0), Max = Vector2.new(1874, 58) }
+object("TextLabel", hud, "Icon", 500, 600, 40, 40, { ContentText = "backpack", TextWrapped = true, TextBounds = Vector2.new(24, 48), FontFace = { Family = "rbxasset://BuilderIcons.json" } })
 object("TextButton", hud, "Pause", 1834, 10, 36, 36)
 object("TextButton", hud, "Menu", 100, 10, 36, 36)
 lines = screenTold("Hud.Pause") .. screenTold("Hud.Menu")
@@ -1107,6 +1213,17 @@ object("Frame", players, "Body", 1600, 80, 300, 40, { BackgroundTransparency = 0
 object("TextButton", hud, "Map", 1700, 60, 60, 30)
 object("TextButton", hud, "Bag", 1700, 90, 60, 30)
 assert(screenTold("Hud.Map") == "Hud.Map: under Roblox's player list", screenTold("Hud.Map"))
+local bag = object("Frame", new("ScreenGui", CoreGui, { Name = "RobloxGui", Enabled = true }), "Backpack", 0, 0, 1920, 1080, { BackgroundTransparency = 1 })
+local slots = object("Frame", bag, "Hotbar", 660, 1010, 600, 60, { BackgroundTransparency = 1 })
+for index = 1, 3 do
+	object("TextButton", slots, tostring(index), 590 + 70 * index, 1010, 60, 60, { BackgroundTransparency = 0.5, Visible = index < 3 })
+end
+object("TextButton", hud, "Sprint", 700, 1000, 90, 40)
+object("TextButton", hud, "Crouch", 850, 1000, 90, 40)
+assert(screenTold("Hud.Sprint") == "Hud.Sprint: under Roblox's tool slots", screenTold("Hud.Sprint"))
+assert(screenTold("Hud.Crouch") == "", screenTold("Hud.Crouch"))
+bag.Visible = false
+assert(screenTold("Hud.Sprint") == "", screenTold("Hud.Sprint"))
 
 -- A picture the plugin takes shows a preview, crosses the bridge in pieces and
 -- is let go of.
@@ -1176,9 +1293,25 @@ end)
 local fading = "the light: Ambient, ClockTime, ColorCorrectionEffect.Brightness still changing, so take the picture again once it has settled"
 assert(saidOfView() == fading, saidOfView())
 passes(1)
-near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8, LocalTransparencyModifier = 0 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one, { LocalTransparencyModifier = 0 }) }
+near = { part(Workspace, "Glass", eye.CFrame.Position, Vector3.one, { Transparency = 0.8 }), part(Workspace, "Wall", eye.CFrame.Position, Vector3.one) }
 assert(string.find(saidOfView(), "^the camera: it is inside [%w%.]*Wall$"), saidOfView())
 near[1].Parent, near[2].Parent = nil, nil
+-- What stops players on the server and not on their screens.
+near = {
+	part(Workspace, "Bed", Vector3.new(4, 2, 0), Vector3.new(6, 3, 8), { CanCollide = false }),
+	part(Workspace, "Sofa", Vector3.new(9, 2, 0), Vector3.new(6, 3, 2)),
+	part(Workspace, "Cable", Vector3.new(2, 2, 0), Vector3.new(0.2, 0.2, 8), { CanCollide = false }),
+	part(Workspace, "Steam", Vector3.new(1, 2, 0), Vector3.new(4, 4, 4), { CanCollide = false, Transparency = 0.8 }),
+}
+local soft = looks.looks({ world = true }).soft
+assert(#soft == 1 and soft[1][1] == 4 and soft[1][4] == "Workspace.Bed", "One can be walked through")
+assert(#looks.looks({ soft = soft }).solid == 0, "It is the same here")
+near[1].CanCollide = true
+assert(looks.looks({ soft = { { 4, 2, 9, "Elsewhere" }, soft[1] } }).solid[1] == 2, "The server has it solid")
+for _, one in near do
+	one.Parent = nil
+end
+near = {}
 
 services.StudioService = {}
 services.EncodingService = {

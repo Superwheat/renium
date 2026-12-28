@@ -32,8 +32,8 @@ use crate::project::stores_apart::{Stores, stores_apart};
 use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::rbx_property_descriptor;
 use crate::rbx::model::{
-    BytecodeModelImportRefs, PlaceImportProperties, RbxDomPaths, RbxPlaceFormat, build_rbx_place,
-    is_service_class, rbx_dom_instance_path_parts,
+    BytecodeModelImportRefs, PlaceImportProperties, RbxDomPaths, RbxPlaceFormat, ServiceFolders,
+    build_rbx_place, is_service_class, rbx_dom_instance_path_parts,
 };
 use crate::roblox::services::DEFAULT_SYNC_SERVICES;
 use crate::settings::bytecode::{
@@ -856,9 +856,9 @@ fn topmost(dom: &RbxWeakDom, mut found: Vec<RbxRef>, typed: &str) -> Vec<RbxRef>
     found
 }
 
-fn projected_services(root: &Path) -> Result<Vec<String>> {
+fn projected_services(projection: &config::ProjectionStage) -> Result<Vec<String>> {
     let mut services = Vec::new();
-    for entry in super::storage::service_directories(root)? {
+    for entry in projection.service_folders()? {
         if let Some(name) = entry.file_name().and_then(|name| name.to_str())
             && !name.starts_with('.')
         {
@@ -1026,10 +1026,10 @@ pub(super) fn project_dom(
     beside: Option<&Stores>,
 ) -> Result<RbxWeakDom> {
     let loaded = config::load_project(Some(root), None)?;
-    let projection = config::stage_project(&loaded)?;
-    let mut services = projected_services(projection.root())?;
+    let projection = config::stage_to_read(&loaded, only)?;
+    let mut services = projected_services(&projection)?;
     services.retain(|service| only.is_none_or(|only| only.contains(service)));
-    stores_dom(projection.root(), services, instead, beside)
+    stores_dom(projection.stores(), services, instead, beside)
 }
 
 pub(super) fn asked_service(path: &str) -> Option<&str> {
@@ -1079,14 +1079,14 @@ fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeS
         return Ok(None);
     };
     let stage = |root: &Path| -> Result<_> {
-        let project = config::stage_project(&config::load_project(Some(root), None)?)?;
-        let services = projected_services(project.root())?;
+        let project = config::stage_to_read(&config::load_project(Some(root), None)?, None)?;
+        let services = projected_services(&project)?;
         Ok((project, services))
     };
     let (one, other) = rayon::join(|| stage(roots[0]), || stage(roots[1]));
     let ((one, ours), (other, theirs)) = (one?, other?);
     let differs = |service: String| -> Result<Option<String>> {
-        let [folder, beside] = [&one, &other].map(|project| project.root().join(&service));
+        let [folder, beside] = [&one, &other].map(|project| project.stores().folder(&service));
         let [store, store_beside] = [&folder, &beside].map(|at| service_settings_path(at));
         let same = same_files(&folder, &beside)? && same_files(&store, &store_beside)?;
         Ok((!same).then_some(service))
@@ -1105,7 +1105,7 @@ fn services_to_read(roots: [&Path; 2], paths: &[String]) -> Result<Option<BTreeS
 /// what `stores_apart` says of both (`beside`) and gives each instance the
 /// members its store does, else as a place file holds them.
 fn stores_dom(
-    root: &Path,
+    stores: ServiceFolders<'_>,
     services: Vec<String>,
     instead: Option<String>,
     beside: Option<&Stores>,
@@ -1119,7 +1119,7 @@ fn stores_dom(
     let mut members = PlaceImportProperties::default();
     members.members_as_stored = beside.is_some();
     members.numbered = beside.map_or_else(Vec::new, |beside| beside.twins.clone());
-    let mut build = build_rbx_place(root, services.clone(), Some(&read), false, members, true)?;
+    let mut build = build_rbx_place(stores, services.clone(), Some(&read), false, members, true)?;
     for mut reference in std::mem::take(&mut build.outside_references) {
         let Some((names, ordinals)) = reference.path.take() else {
             continue;
@@ -1143,11 +1143,11 @@ fn stores_dom(
 /// The services of the project that `input` is compared with. A place file has
 /// services that a project never holds, so it is compared in these alone.
 fn compared_services(
-    root: &Path,
+    projection: &config::ProjectionStage,
     loaded: &config::LoadedProject,
     input: &Path,
 ) -> Result<Vec<String>> {
-    let services = projected_services(root)?;
+    let services = projected_services(projection)?;
     anyhow::ensure!(
         !services.is_empty() || input.is_dir(),
         "{} is still empty, so there is nothing to compare with; `rbx pi FILE` puts a place into it",
@@ -1733,8 +1733,8 @@ fn compare_places(
             };
             let of_project = || -> Result<_> {
                 let loaded = config::load_project(project, None)?;
-                let projection = config::stage_project(&loaded)?;
-                let services = compared_services(projection.root(), &loaded, &args.input)?;
+                let projection = config::stage_to_read(&loaded, only.as_ref())?;
+                let services = compared_services(&projection, &loaded, &args.input)?;
                 Ok((loaded, projection, services))
             };
             // A place that cannot be read is what the command says first.
@@ -1747,11 +1747,12 @@ fn compare_places(
             services.retain(|service| service_set.contains(service));
             let mut stores = <[Stores; 2]>::default();
             if beside_project {
-                let input = config::stage_project(&config::load_project(Some(&args.input), None)?)?;
-                let roots = [input.root(), projection.root()];
+                let input = config::load_project(Some(&args.input), None)?;
+                let input = config::stage_to_read(&input, only.as_ref())?;
+                let held = [input.stores(), projection.stores()];
                 let asked = only.is_some() && args.words && !args.bounds;
                 let asked = asked.then_some(&args.path[..]);
-                stores = stores_apart(roots, &service_set, asked).unwrap_or_default();
+                stores = stores_apart(held, &service_set, asked).unwrap_or_default();
             }
             let result = super::place_diff::compare(
                 &|| place(&stores[0]),
@@ -1759,7 +1760,7 @@ fn compare_places(
                     let services = services.clone();
                     let built = std::time::Instant::now();
                     let mut dom = stores_dom(
-                        projection.root(),
+                        projection.stores(),
                         services,
                         None,
                         beside_project.then_some(&stores[1]),
@@ -1943,10 +1944,10 @@ fn compare_scripts(
     } else {
         let of_project = || -> Result<_> {
             let loaded = config::load_project(project, None)?;
-            let projection = config::stage_project(&loaded)?;
-            let services = compared_services(projection.root(), &loaded, &args.input)?;
+            let projection = config::stage_to_read(&loaded, None)?;
+            let services = compared_services(&projection, &loaded, &args.input)?;
             let service_set = services.iter().cloned().collect::<BTreeSet<_>>();
-            let dom = stores_dom(projection.root(), services, None, None)?;
+            let dom = stores_dom(projection.stores(), services, None, None)?;
             Ok((PlaceScripts::of_dom(&dom), loaded.path, service_set))
         };
         // A place that cannot be read is what the command says first.

@@ -471,22 +471,9 @@ fn services_settled_with(
 ) -> Vec<String> {
     #[cfg(test)]
     SETTLED_COMPARISONS.with(|count| count.set(count.get() + 1));
-    let files = |path: &&PathBuf| {
-        generated
-            .entries
-            .get(*path)
-            .or_else(|| project.entries.get(*path))
-    };
-    let paths = before
-        .entries
-        .keys()
-        .chain(project.entries.keys())
-        .chain(generated.entries.keys())
-        .collect::<BTreeSet<_>>();
-    let differing = paths
-        .into_par_iter()
-        .filter(|path| files(path) != before.entries.get(*path))
-        .cloned()
+    let differing = together([before, project, generated].map(|files| &files.entries))
+        .filter(|(_, [before, project, generated])| *before != generated.or(*project))
+        .map(|(path, _)| path.clone())
         .collect::<HashSet<_>>();
     settled.extend(services_for_snapshot_paths(context, &differing));
     let names = settled

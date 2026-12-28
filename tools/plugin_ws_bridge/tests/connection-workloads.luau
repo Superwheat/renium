@@ -31,6 +31,16 @@ local function signal()
 end
 
 local timers = {}
+local waiting = {}
+local function framesOf(seconds, count)
+	for _ = 1, count do
+		local threads = waiting
+		waiting = {}
+		for _, thread in threads do
+			scheduler.spawn(thread, seconds)
+		end
+	end
+end
 local destroyedSignals = 0
 local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnection.module.luau"), {
 	environment = {
@@ -38,6 +48,10 @@ local Connection = luau.load(fs.readFile("tools/plugin_ws_bridge/BridgeConnectio
 			spawn = scheduler.spawn,
 			delay = function(seconds, callback)
 				timers[#timers + 1] = { seconds = seconds, callback = callback }
+			end,
+			wait = function()
+				table.insert(waiting, coroutine.running())
+				return coroutine.yield()
 			end,
 		},
 		Instance = { new = function(className)
@@ -185,9 +199,36 @@ sockets[#sockets].Closed:Fire()
 local reconnect = assert(reconnectTimer())
 awayTimers[1].callback()
 assert(liveSyncReleases == 1, "a daemon that stays away gives up its Live Sync claim")
+config.bridgeChannels[1].fastReconnectUntil = 0
+for _ = 1, 8 do
+	reconnect.callback()
+	table.clear(timers)
+	sockets[#sockets].Error:Fire(0, "nothing listens")
+	reconnect = nil
+	for _, timer in timers do
+		if timer.seconds < 30 then reconnect = timer end
+	end
+	assert(reconnect and reconnect.seconds <= 2, "a command that starts Renium waits at most two seconds for Studio")
+end
+assert(reconnect.seconds == 2, "tries without an answer become rarer")
 reconnect.callback()
 sockets[#sockets].Opened:Fire()
 assert(config.hasOpenChannel())
+for _, seconds in { 1, 0.05 } do
+	table.clear(timers)
+	sockets[#sockets].Closed:Fire()
+	reconnectTimer().callback()
+	local slow = sockets[#sockets]
+	table.clear(timers)
+	framesOf(seconds, if seconds < 0.1 then 159 else 79)
+	assert(slow.closes == 0, "few frames went by, however long they took")
+	framesOf(seconds, 3)
+	assert(slow.closes == 1, "a connection that never opens is given up")
+	reconnectTimer().callback()
+	sockets[#sockets].Opened:Fire()
+	framesOf(seconds, 200)
+	assert(config.hasOpenChannel(), "one that opened stays")
+end
 failMethod = false
 sockets[#sockets].MessageReceived:Fire('{"id":2,"method":"getBridgeInfo","params":{}}')
 assert(config.bridgeChannels[1].ready, "legacy daemons become ready after the successful handshake")
@@ -227,8 +268,9 @@ do
 		fail = function() error("refused", 0) end,
 	} }
 	local source = assert(runtimeSource:match("function Config%.handleMethod%b().-\n\tend\n"))
-	luau.load(`local Config, ParallelModule, editorSync = ... {source}`)(methods, { allowLongRun = function() end }, {
-		withRequestLease = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
+	local ends = assert(runtimeSource:match("\tlocal LEFT_TO_RENIUM = .-\n\tfunction Config%.endPush.-\n\tend\n"))
+	luau.load(`local Config, ParallelModule, leases, editorSync, commitPush = ... {ends} {source}`)(methods, { allowLongRun = function() end }, {
+		with = function(lease, _, handler, params) assert(lease == "lease"); return handler(params) end,
 	})
 	local function following(method) return { item = 1, next = { method = method, params = { item = 2 } } } end
 	local answer = methods.handleMethod("give", following("give"), nil, "lease")
@@ -236,6 +278,93 @@ do
 	assert(compared == 2, "each method must see the collision groups as they are")
 	assert(not pcall(methods.handleMethod, "fail", following("give"), nil, "lease") and #given == 2,
 		"nothing follows a method that failed")
+	local kept
+	methods.bridgeMethodHandlers.tell = function(params) return params end
+	methods.bridgeMethodHandlers.keep = function(params) kept = params.commit; return { ok = true } end
+	for _, case in {
+		{ told = { ok = true, errors = 0, followers = {} }, commit = true },
+		{ told = { ok = true, errors = 0, followers = { {} } }, commit = nil },
+	} do
+		kept = nil
+		case.told.next = { method = "keep", params = { commit = true } }
+		assert(methods.handleMethod("tell", case.told, nil, "lease").next.ok and kept == case.commit,
+			"a push stays open where Renium has something to do about one of its steps")
+	end
+	for _, failed in { { ok = false }, { ok = true, errors = 1 } } do
+		failed.next = { method = "give", params = { item = 9 } }
+		methods.handleMethod("tell", failed, nil, "lease")
+		assert(#given == 2, "nothing follows a step that was refused")
+	end
+	local began
+	methods.bridgeMethodHandlers.beginEditorTransaction = function() return began end
+	local function begin(answer, method)
+		began = answer
+		local first = { method = method, params = { item = 3 } }
+		return methods.handleMethod("beginEditorTransaction", { first = first }, nil, "lease")
+	end
+	assert(begin({ ok = true, packageMutation = false }, "give").first.answer.item == 3)
+	assert(begin({ ok = true }, "fail").first.error == "refused", "a push stays open where its first change fails")
+	assert(#given == 3)
+	assert(begin({ ok = true, packageMutation = true }, "give").first == nil)
+	assert(begin({ ok = false, studioChanged = true }, "give").first == nil)
+	assert(#given == 3, "a package leaves its sync before a push goes into it")
+
+	local checked, commits = nil, 0
+	source = assert(runtimeSource:match("(\tlocal function commitPush.-\n\tend\n)\tConfig%.bridgeMethodHandlers%.rollback"))
+	local applied = {}
+	local told = {}
+	methods.studioChanges.getState = function() return { ok = true, released = true } end
+	luau.load(`local Config, editorSync, transactionExpectations, task = ... local endingTerrain {source} {ends}`)(methods, {
+		applyChanges = function(check) assert(check.verifyOnly); return checked end,
+		commitTransaction = function() commits += 1; return { state = "committed" } end,
+	}, { push = true }, { defer = function(thread) table.insert(told, thread) end })
+	local function commit(answer)
+		checked = answer
+		return methods.bridgeMethodHandlers.commitEditorTransaction({ transactionId = "push", releaseTracking = {},
+			check = if answer then { verifyOnly = true } else nil })
+	end
+	local held = commit({ ok = true, errors = 0, verifyMismatches = {} })
+	assert(held.state == "committed" and held.checked == checked and held.releaseResult.released and commits == 1)
+	assert(commit(nil).state == "committed" and commits == 2)
+	for _, other in { { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }, { ok = false, errors = 1, verifyMismatches = {} } } do
+		local open = commit(other)
+		assert(open.state == "open" and open.checked == other and commits == 2, "a push that Studio does not hold stays open")
+	end
+
+	-- A change takes the commit of its push along where nothing is left to do.
+	local function change(result, answer)
+		checked = answer or { ok = true, errors = 0, verifyMismatches = {} }
+		applied = { ok = true, errors = 0, sourcesHeld = 0, protectedWrites = {} }
+		for name, value in result do applied[name] = value end
+		local push = coroutine.create(methods.endPush)
+		local before = commits
+		assert(coroutine.resume(push, { transactionId = "push", sourceChanges = {}, commit = { releaseTracking = {}, check = { verifyOnly = true } } }, applied))
+		if coroutine.status(push) == "suspended" then
+			assert(commits == before and table.remove(told) == push, "what others in Studio do about it comes first")
+			assert(coroutine.resume(push))
+		end
+		return commits > before
+	end
+	assert(change({}) and applied.commitResult.checked == checked and applied.commitResult.releaseResult.released)
+	for _, left in { { followers = 2 }, { protectedWrites = { {} } }, { nativeRootWrites = { {} } }, { nativeGeometryWrites = { {} } },
+		{ errors = 1 }, { ok = false }, { sourcesHeld = 1 }, { fallbackFullCapture = true } } do
+		assert(not change(left) and applied.commitResult == nil, "Renium has something to do before the commit")
+	end
+	assert(not change({}, { ok = true, errors = 0, verifyMismatches = { "Part.Size" } }) and applied.commitResult == nil)
+end
+do
+	local loaded = 0
+	local source = assert(runtimeSource:match("local function whenNeeded%b().-\n\tend\n"))
+	local view = luau.load(`local requireChildModule = ... {source} return whenNeeded("BridgeView", "seen ")`)(function(name)
+		assert(name == "BridgeView")
+		loaded += 1
+		return { create = function(seen)
+			return { release = function() return 2 end, look = function(at) return seen .. at end }
+		end }
+	end)
+	local look = view.look
+	assert(view.release() == 0 and loaded == 0, "letting go of nothing must load nothing")
+	assert(look("A") == "seen A" and view.look("B") == "seen B" and view.release() == 2 and loaded == 1)
 end
 context.isExclusiveMethod = function(method) return exclusiveMethods[method] == true end
 context.isSessionOwnedMethod = function(method) return ownedMethods[method] == true end

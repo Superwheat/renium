@@ -10,6 +10,9 @@
 #include <spawn.h>
 #include <unistd.h>
 
+#if defined(__arm64__)
+#include "renium_panels_macos.h"
+#endif
 #include "renium_players_macos.h"
 
 // Studio's calls of Qt, which this library is not linked with.
@@ -60,6 +63,23 @@ void startPlayers()
             server.emplace_back(argument.UTF8String);
     }
     renium_players::start(server, enginePath, launcherPath);
+}
+
+void startPanels()
+{
+#if defined(__arm64__)
+    @autoreleasepool {
+        std::string task;
+        NSString* before = nil;
+        for (NSString* argument in NSProcessInfo.processInfo.arguments)
+        {
+            if ([before isEqualToString:@"-task"] || [before isEqualToString:@"--task"])
+                task = argument.UTF8String;
+            before = argument;
+        }
+        renium_panels::start(task);
+    }
+#endif
 }
 
 const char* childExecutable(const char* path)
@@ -254,9 +274,37 @@ extern "C" bool ReniumLaunchGuardInstalled()
     return originalActivate && originalRunningActivate && originalOrder && originalKeyFront && originalFrontRegardless;
 }
 
+// For a Studio that began before it was known where its panels are loaded.
+extern "C" bool ReniumFindPanels()
+{
+#if defined(__arm64__)
+    return renium_panels::install();
+#else
+    return false;
+#endif
+}
+
+// Renium starts a test here from now on, until it closes this connection.
+extern "C" void ReniumHoldPanels()
+{
+#if defined(__arm64__)
+    renium_panels::hold();
+#endif
+}
+
+extern "C" void ReniumReleasePanelsAfter(int connection)
+{
+#if defined(__arm64__)
+    renium_panels::releaseAfter(connection);
+#else
+    close(connection);
+#endif
+}
+
 extern "C" void ReniumInitializeLaunchGuard()
 {
     configurePlayArguments();
+    startPanels();
     uint32_t size = sizeof(enginePath);
     if (_NSGetExecutablePath(enginePath, &size) == 0)
     {
@@ -306,6 +354,12 @@ static int launchSpawn(pid_t* pid, const char* path, const posix_spawn_file_acti
     return posix_spawn(pid, childExecutable(path), actions, attributes, args, environment);
 }
 
+static FILE* playerFile(const char* path, const char* mode)
+{
+    renium_players::onFile(path);
+    return fopen(path, mode);
+}
+
 static int playerSocket(int family, int kind, int protocol)
 {
     renium_players::onSocket(family, kind);
@@ -332,6 +386,7 @@ static const struct { const void* replacement; const void* original; } spawnInte
     { reinterpret_cast<const void*>(launchSpawn), reinterpret_cast<const void*>(posix_spawn) },
     { reinterpret_cast<const void*>(renium_players::bindTo), reinterpret_cast<const void*>(bind) },
     { reinterpret_cast<const void*>(playerSocket), reinterpret_cast<const void*>(socket) },
+    { reinterpret_cast<const void*>(playerFile), reinterpret_cast<const void*>(fopen) },
     { reinterpret_cast<const void*>(playerConnect), reinterpret_cast<const void*>(studioConnect) },
     { reinterpret_cast<const void*>(playerRead), reinterpret_cast<const void*>(studioRead) },
     { reinterpret_cast<const void*>(pointerWarp), reinterpret_cast<const void*>(CGWarpMouseCursorPosition) },

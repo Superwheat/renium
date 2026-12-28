@@ -44,6 +44,8 @@ pub(crate) struct StructurePull<'t> {
     /// The touched instances above very many others that Studio named values
     /// of, each with its row, which are read by themselves.
     pub(crate) alone: Vec<(&'t TouchedInstance, usize)>,
+    /// What Studio named of those after the pull's proof, by their rows.
+    since: Vec<(usize, TouchedFields)>,
     orders: Vec<ChildOrder>,
 }
 
@@ -203,6 +205,7 @@ impl<'t> StructurePull<'t> {
             moved: Vec::new(),
             roots: Vec::new(),
             alone: Vec::new(),
+            since: Vec::new(),
             orders: Vec::new(),
         };
         let mut touched = Vec::new();
@@ -383,6 +386,14 @@ impl<'t> StructurePull<'t> {
         names
     }
 
+    /// Where Studio finds the instance of `row`.
+    fn studio_place(&self, (bridge, runtime): (&BridgeServer, &str), row: usize) -> Value {
+        let (names, id) = self.place_of(row);
+        let known = &bridge.captured_identities;
+        let id = id.and_then(|id| known.debug_id(runtime, self.service, id));
+        json!({ "pathSegments": names, "debugId": id })
+    }
+
     /// Has the store take these orders.
     pub(crate) fn take_orders(&mut self, orders: Vec<ChildOrder>) {
         self.orders = orders;
@@ -405,9 +416,10 @@ impl<'t> StructurePull<'t> {
     }
 
     /// Whether `holds` is true of all Studio reports in `since` for the services
-    /// of `plans`, and it moved in no other.
+    /// of `plans`, and it moved in no other. What it names there of an instance
+    /// read by itself counts as named too: the copy may not hold it.
     pub(crate) fn all_hold<'p>(
-        plans: impl IntoIterator<Item = &'p Self> + Clone,
+        plans: impl IntoIterator<Item = &'p mut Self>,
         since: &ProofScope,
     ) -> bool
     where
@@ -416,10 +428,21 @@ impl<'t> StructurePull<'t> {
         let ProofScope::Services { touched, .. } = since else {
             return false;
         };
+        let mut plans = plans.into_iter().collect::<Vec<_>>();
         (touched.iter()).all(|(service, since)| {
-            let plan = (plans.clone().into_iter()).find(|plan| plan.service == service);
-            (plan.zip(since.as_ref()))
-                .is_some_and(|(plan, since)| since.iter().all(|e| plan.holds(e)))
+            let plan = plans.iter_mut().find(|plan| plan.service == service);
+            let Some((plan, since)) = plan.zip(since.as_ref()) else {
+                return false;
+            };
+            for entry in since {
+                let alone = plan.alone.iter().find(|(alone, _)| {
+                    alone.path_segments == entry.path_segments
+                        && alone.path_ordinals == entry.path_ordinals
+                });
+                let named = alone.map(|(_, row)| *row).zip(entry.fields.clone());
+                plan.since.extend(named);
+            }
+            since.iter().all(|entry| plan.holds(entry))
         })
     }
 
@@ -869,7 +892,15 @@ impl<'t> StructurePull<'t> {
             if let Some(pushed) = pushed.filter(|pushed| pushed.changed.contains(row)) {
                 sent.extend(self.names_pushed(pushed, *row)?);
             }
-            let fields = (entry.fields.as_ref(), Some(&sent));
+            let mut fields = entry.fields.clone();
+            for (_, since) in self.since.iter().filter(|(at, _)| at == row) {
+                if let Some(fields) = &mut fields {
+                    fields.properties.extend(since.properties.iter().cloned());
+                    fields.attributes |= since.attributes;
+                    fields.tags |= since.tags;
+                }
+            }
+            let fields = (fields.as_ref(), Some(&sent));
             let now = accepted_row((database, self.service), held, &copy.values, fields)?;
             if now == *held {
                 continue;
@@ -1434,12 +1465,13 @@ pub(super) fn restructured_stores(
                 .collect::<Result<Vec<_>>>()
         });
         let exported = match chosen.is_empty() {
-            true => Ok(HashMap::new()),
-            false => export_chosen_instances(bridge, &chosen),
+            true => Ok((HashMap::new(), None)),
+            false => export_chosen_instances(bridge, &chosen)
+                .map(|(exported, ending)| (exported, Some(ending))),
         };
         (exported, read.join().expect("Reading the stores panicked"))
     });
-    let (mut exported, read) = match (exported, read) {
+    let ((mut exported, _ending), read) = match (exported, read) {
         (Ok(exported), Ok(read)) => (exported, read),
         (Err(error), _) | (_, Err(error)) => {
             return refused(format!("the capture failed: {error:#}"));
@@ -1447,14 +1479,19 @@ pub(super) fn restructured_stores(
     };
     let captured_ms = elapsed_ms(started);
     drop(capturing);
-    for ((.., plan), (_, pushed)) in plans.iter_mut().zip(&read) {
-        let kept = sent.order.get(plan.service);
-        let kept = kept.map(|kept| (kept, pushed.as_ref().and_then(Option::as_ref)));
-        match child_orders((bridge, runtime), plan, kept) {
-            Ok(orders) => plan.take_orders(orders),
-            Err(reason) => return refused(Refused::of(plan.service, format!("{reason:#}"))),
-        }
-    }
+    let mut parents = Vec::new();
+    let unordered = (plans.iter().zip(&read))
+        .map(|((.., plan), (_, pushed))| {
+            let kept = sent.order.get(plan.service);
+            let kept = kept.map(|kept| (kept, pushed.as_ref().and_then(Option::as_ref)));
+            let rows = plan.unordered(kept);
+            parents.extend(
+                rows.iter()
+                    .map(|row| plan.studio_place((bridge, runtime), *row)),
+            );
+            rows
+        })
+        .collect::<Vec<_>>();
     let copies = (plans.iter())
         .flat_map(|(.., plan)| &plan.alone)
         .map(|(entry, _)| ChosenInstance {
@@ -1465,32 +1502,43 @@ pub(super) fn restructured_stores(
             debug_id: (entry.fields.as_ref()).map_or_else(String::new, |f| f.debug_id.clone()),
         })
         .collect::<Vec<_>>();
-    let mut premise = ScopedPremise::Held;
+    let (mut premise, mut kept) = (ScopedPremise::Held, None);
     let mut copied = Vec::new();
-    if proof.is_some() || !copies.is_empty() {
+    if proof.is_some() || !copies.is_empty() || !parents.is_empty() {
         let classes = (plans.iter())
             .flat_map(|(.., plan)| plan.classes_alone())
             .collect::<BTreeSet<_>>();
-        let state = studio_change_state(
-            bridge,
-            runtime,
-            json!({"start": false, "verifyPushProof": proof, "scopePushProof": proof.is_some(),
-                "propertySchemaClasses": (!classes.is_empty()).then_some(&classes),
-                "copies": (!copies.is_empty()).then_some(&copies)}),
-        )?;
+        let mut look = KeptProof::request(proof);
+        look["propertySchemaClasses"] = json!((!classes.is_empty()).then_some(&classes));
+        look["copies"] = json!((!copies.is_empty()).then_some(&copies));
+        let steps = (!parents.is_empty())
+            .then(|| ("getEditorNamesakes", json!({ "parents": parents })))
+            .into_iter();
+        let Ok((orders, state)) = studio_change_state_after(bridge, runtime, steps.collect(), look)
+        else {
+            return refused("Studio's state did not read");
+        };
+        let orders = match child_orders(orders.first(), unordered) {
+            Ok(orders) => orders,
+            Err(reason) => return refused(format!("{reason:#}")),
+        };
+        kept = KeptProof::told(&state, proof);
+        let read = conversions_in(&state, classes)
+            .and_then(|conversions| copies_in(&state, &copies, &conversions));
         if proof.is_some() && state["pushProofMatches"] != true {
             let since = ProofScope::parse(&state["pushProofScope"]);
-            if !StructurePull::all_hold(plans.iter().map(|(.., plan)| plan), &since) {
+            if !StructurePull::all_hold(plans.iter_mut().map(|(.., plan)| plan), &since) {
                 return refused("Studio moved outside the captured instances during the capture");
             }
             premise = ScopedPremise::Inside;
         }
-        let read = conversions_in(&state, classes)
-            .and_then(|conversions| copies_in(&state, &copies, &conversions));
         let Ok(read) = read else {
             return refused("the copies of the instances did not read");
         };
         copied = read;
+        for ((.., plan), orders) in plans.iter_mut().zip(orders) {
+            plan.take_orders(orders);
+        }
     }
     let mut copied = copied.into_iter();
     let mut stores = Vec::new();
@@ -1543,43 +1591,27 @@ pub(super) fn restructured_stores(
     Ok(Ok(TouchedStores {
         stores,
         premise,
+        kept,
         whole,
     }))
 }
 
-/// Studio's order of the children that `plan` does not tell (`unordered`).
+/// Studio's order of the children of each plan's `unordered` rows, as `answer`
+/// tells it for all of these after each other.
 fn child_orders(
-    (bridge, runtime): (&BridgeServer, &str),
-    plan: &StructurePull<'_>,
-    kept: Option<(&Apart, Option<&PushedStore<'_>>)>,
-) -> Result<Vec<ChildOrder>> {
-    let asked = plan.unordered(kept);
-    if asked.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parents = (asked.iter())
-        .map(|row| {
-            let (names, id) = plan.place_of(*row);
-            let id =
-                id.and_then(|id| (bridge.captured_identities).debug_id(runtime, plan.service, id));
-            json!({ "pathSegments": names, "debugId": id })
-        })
-        .collect::<Vec<_>>();
-    let answer = bridge.call_for_runtime_with_timeout(
-        "getEditorNamesakes",
-        json!({ "parents": parents }),
-        BridgeTarget::Edit,
-        runtime,
-        Some(Duration::from_secs(10)),
-    )?;
-    let told = answer["namesakes"].as_array();
-    let told = told.filter(|told| told.len() == asked.len());
-    let told = told.context("Studio does not tell the order of same-named instances")?;
-    (asked.into_iter().zip(told))
-        .map(|(parent, children)| {
-            let children = string_list(children).context("Studio has a parent elsewhere")?;
-            let children = debug_numbers(&children).map_err(anyhow::Error::msg)?;
-            Ok(ChildOrder { parent, children })
-        })
+    answer: Option<&Value>,
+    unordered: Vec<BTreeSet<usize>>,
+) -> Result<Vec<Vec<ChildOrder>>> {
+    let told = answer.and_then(|answer| answer["namesakes"].as_array());
+    let mut told = told.into_iter().flatten();
+    let mut order = |parent| {
+        let children =
+            (told.next()).context("Studio does not tell the order of same-named instances")?;
+        let children = string_list(children).context("Studio has a parent elsewhere")?;
+        let children = debug_numbers(&children).map_err(anyhow::Error::msg)?;
+        Ok(ChildOrder { parent, children })
+    };
+    (unordered.into_iter())
+        .map(|rows| rows.into_iter().map(&mut order).collect())
         .collect()
 }

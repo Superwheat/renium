@@ -125,17 +125,22 @@ pub(super) fn encode(
                     .classes
                     .get(name.as_str())
                     .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service));
+            let known = (service.then(|| service_roots(memory, model, name)))
+                .filter(|roots| !roots.is_empty());
             let mut count = 0;
             let mut selected = None;
             visit_children(memory, parent, model.layout, deadline, |sibling, entry| {
-                let label = if service {
-                    read_instance_class(memory, entry.instance, model.layout)
+                let wanted = if let Some(roots) = &known {
+                    roots.contains(&entry)
                 } else {
-                    read_instance_name(memory, entry.instance, model.layout)
+                    let label = if service {
+                        read_instance_class(memory, entry.instance, model.layout)
+                    } else {
+                        read_instance_name(memory, entry.instance, model.layout)
+                    };
+                    &label.context("capture-root-path detector: unreadable sibling label")? == name
                 };
-                let label =
-                    label.context("capture-root-path detector: unreadable sibling label")?;
-                if &label == name {
+                if wanted {
                     count += 1;
                     if root.ordinals.get(part).copied().unwrap_or(1) == count {
                         selected = Some((sibling, entry));

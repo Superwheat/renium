@@ -424,26 +424,41 @@ impl AudioRecorder {
         pending: mpsc::Receiver<Result<Box<dyn AudioSource>>>,
         started: Instant,
     ) -> Self {
-        let qpc_freq = qpc_frequency();
-        let mut mixer = AudioMixer::new(qpc_freq);
-        let delta = Instant::now()
-            .saturating_duration_since(started)
-            .as_secs_f64();
-        let delta_ticks = (delta * mixer.qpc_freq).round() as i64;
-        mixer.set_start_qpc(qpc_now().saturating_sub(delta_ticks));
         let mut recorder = Self {
             tap: None,
             pending: Some(pending),
             started,
             late_start_ms: None,
             tap_error: None,
-            mixer,
+            mixer: AudioMixer::new(qpc_frequency()),
             packets: Vec::new(),
             got_audio: false,
             tap_lost: false,
         };
+        recorder.begin(started);
         recorder.try_attach(false);
         recorder
+    }
+
+    /// Counts from `started` on, with what `idle` kept.
+    pub(super) fn begin(&mut self, started: Instant) {
+        self.started = started;
+        let ticks = (started.elapsed().as_secs_f64() * self.mixer.qpc_freq).round() as i64;
+        self.mixer.set_start_qpc(qpc_now().saturating_sub(ticks));
+        for packet in std::mem::take(&mut self.packets) {
+            self.got_audio = true;
+            self.mixer.ingest(&packet);
+        }
+    }
+
+    /// Takes what sounds before the recording begins and keeps the last second.
+    pub(super) fn idle(&mut self) {
+        self.try_attach(false);
+        if let Some(tap) = self.tap.as_mut().filter(|tap| !tap.comes_at_the_end()) {
+            tap.drain(&mut self.packets);
+            let since = qpc_now().saturating_sub(self.mixer.qpc_freq as i64);
+            self.packets.retain(|packet| packet.qpc_ticks >= since);
+        }
     }
 
     fn try_attach(&mut self, record_late: bool) {

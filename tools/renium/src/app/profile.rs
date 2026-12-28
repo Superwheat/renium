@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::thread::ThreadId;
 use std::time::Instant;
 
-use crate::app::output::global_log_enabled;
+use crate::app::output::{global_log_enabled, log_global};
 use crate::system::LockRecover;
 
 const PROFILE_LOG_LEVEL: u8 = 4;
@@ -242,6 +242,17 @@ struct Node {
     start: u64,
     end: u64,
     children: Vec<usize>,
+}
+
+/// What `work` gives, with its steps in the log as those of a request.
+pub(crate) fn logged<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let _request = request(started);
+    let done = work();
+    if let Some(profile) = report(name, started) {
+        log_global(PROFILE_LOG_LEVEL, format_args!("{}", profile.trim_end()));
+    }
+    done
 }
 
 /// The tree of every step recorded since `started`, as text; `None` when

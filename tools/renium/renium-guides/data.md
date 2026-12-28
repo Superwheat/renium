@@ -95,6 +95,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 - `se` replaces, checks the syntax and pushes in one call. Each OLD must occur exactly once (`--all`: at least once); an empty NEW deletes it. Nothing is written unless every pair fits and every file parses. `--no-push` only writes the files.
 - FILE may be a folder or a pattern (`src/**/*Service.luau`). With `-E`, `$1` in NEW is the first group.
 - `not pushed: Live Sync delivers it` needs no push. `not pushed: the place is not open in Studio` means only the files changed.
+- A long edit can stand below the command (`se FILE <<'EOF'`): OLD, a line `=======`, NEW. Several in one file each go between the lines `<<<<<<< SEARCH` and `>>>>>>> REPLACE`. In a terminal write `se FILE - <<'EOF'`.
 - `se --new` takes the source from a file or from below the command (`--new <<'EOF'`). The file name gives the class: `.server.luau` Script, `.client.luau` LocalScript, `.luau` ModuleScript. In Windows PowerShell name a file, because its pipe breaks letters outside ASCII.
 - `se --to` takes along what only that code uses, and FILE keeps aliases for what others still call.
 - `se --modernize src` replaces old Roblox names where the new one certainly does the same and lists the rest as `oldApi`: change those with `se` and run it again.
@@ -105,7 +106,7 @@ rbx se src/ServerScriptService/Rounds.server.luau --new draft.luau
 
 `rbx ck` parses the scripts Git reports as changed, or the files, folders and names you give; `rbx ck -` reads stdin. It fails on a syntax error and lists `brokenRequires` (requires that lead to no module) and `undefinedNames`. `se`, `ps` and `ba --batch` run the same check by themselves.
 
-`rbx ck --types src` adds `typeErrors`, lint `warnings` and `oldApi`, as Studio's Script Analysis would; `--strict` reads every script as `--!strict`. Name one script to see all of its errors. The first run downloads the checker (6 MB). On Linux it needs Ubuntu 22.04, Debian 12, Fedora 34 or newer; `rbx ck` without `--types` runs on older ones too.
+`rbx ck --types src` adds `typeErrors`, lint `warnings` and `oldApi`, as Studio's Script Analysis would; `--strict` reads every script as `--!strict`. While scripts are changed and not committed it lists only what the last commit does not have and counts the rest in `asBefore` (`--all` lists all). More than 40 errors are counted by message and script; name one script to see each of its own. The first run downloads the checker (6 MB). On Linux it needs Ubuntu 22.04, Debian 12, Fedora 34 or newer; `rbx ck` without `--types` runs on older ones too.
 
 A script that holds text other than Luau goes to Studio with `rbx ps FILE --no-check`.
 

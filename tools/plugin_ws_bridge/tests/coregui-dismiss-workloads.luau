@@ -1171,6 +1171,23 @@ do
 	result, waited = input({ type = "key", key = "E", down = true }, { type = "wait", ms = HELD * 1000 }, { type = "key", key = "E", down = false })
 	assert(result.changed == NOTHING and waited < 0.4 - HELD, `a key counts from when it went down: {waited}`)
 
+	-- What one press opens and the next one closes is no "nothing".
+	stage()
+	buy.MouseButton1Click:Connect(function()
+		shop.Visible = not shop.Visible
+	end)
+	shop:FindFirstChild("Close").MouseButton1Click:Connect(function()
+		shop.Visible = false
+	end)
+	local close = { type = "click", path = "Main.Window.Close", step = 2 }
+	result = input(click, close)
+	assert(lines(result) == "opened Main.Window and closed it again", lines(result))
+	shop.Visible = true
+	result = input(close, click)
+	assert(lines(result) == "closed Main.Window and opened it again", lines(result))
+	result = input(close)
+	assert(lines(result) == "closed Main.Window", lines(result))
+
 	-- What a gamepad selects and points at is told, also where nothing moved.
 	stage()
 	local function select(button)
@@ -1209,7 +1226,7 @@ do
 	result = input(click)
 	assert(
 		lines(result)
-			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, on a Mac only Escape in Studio's window|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
+			== "a Roblox menu opened over the game and has the keyboard; `inp dismiss` closes it, in a Studio with a window on a Mac only Escape there|Main.HUD.Timer.Text: '...1x rewards' -> '...5.6x rewards'",
 		lines(result)
 	)
 	readScreen({ watch = {} })
@@ -1512,6 +1529,7 @@ do
 	assert(string.find(read("Main.HUD.List"), "Nearby: Main.HUD.UIListLayout,", 1, true), read("Main.HUD.List"))
 	layout:Destroy()
 	assert(read("Buy") == read("Main.Window.Buy") and read("Shop.Text") == "Shop")
+	assert(read("Main.Buy") == read("Main.Window.Buy") and read("Main.Shop.Text") == "Shop", "a path may leave out the frames in between")
 	assert(string.find(read("HUD.Shop"), "Path segment 'HUD' matched nothing under PlayerGui", 1, true), "a path starts at a screen")
 	new("Folder", hud, { Name = "Rewards" })
 	assert(string.find(read("Rewards"), "Path segment 'Rewards' matched nothing under PlayerGui", 1, true), "only what can be seen is meant")
@@ -2000,7 +2018,7 @@ do
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", "Escape closes the menu")
 	engine.menuOpen = true
 	result = daemon({ { type = "click", path = "Hud.Backdrop" } })
-	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it, on a Mac", 1, true), result.error)
+	assert(not result.ok and result.clickable == nil and string.find(result.error, "Hud.Backdrop is covered by the Roblox menu; `inp dismiss` closes it", 1, true), result.error)
 	result = daemon({ { type = "dismiss" }, (press("E")) })
 	assert(result.ok and not engine.menuOpen and played() == "Escape down,Escape up", result.error or played())
 	assert(result.keysObserved.E and table.concat(result.heldKeys, ",") == "E", "a key after the dismissed menu reaches the game")

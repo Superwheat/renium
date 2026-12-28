@@ -437,7 +437,7 @@ impl MovedAcross {
             };
             let folders = (stands.ancestors().skip(1)).take_while(|path| holds(path, &folder));
             for path in folders {
-                (self.files.entries.entry(path.to_path_buf())).or_insert(SnapshotEntry::Directory);
+                (self.files.entries).or_insert(path.to_path_buf(), SnapshotEntry::Directory);
                 self.differences.iter_mut().for_each(|paths| {
                     paths.insert(path.to_path_buf());
                 });

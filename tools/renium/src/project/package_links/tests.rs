@@ -128,6 +128,10 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     .unwrap();
     write_package_link_manifest(&dir, "ReplicatedStorage", true, &["First", "Second"]);
     link_apply(test_link_apply_args(&dir)).unwrap();
+    let applied = fs::read(&store).unwrap();
+    let again = capture_json_output(|| link_apply(test_link_apply_args(&dir))).unwrap();
+    assert_eq!(again["changedPaths"], json!([]), "{again}");
+    assert_eq!(fs::read(&store).unwrap(), applied);
     let check = || {
         let mut args = test_link_apply_args(&dir);
         args.check = true;
@@ -146,7 +150,14 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
         })
     };
     assert_eq!(check()["differenceCount"], json!(0));
-    assert_eq!(test_link_status(&dir)["driftedTargets"], json!(0));
+    let status = test_link_status(&dir);
+    assert_eq!(status["driftedTargets"], json!(0));
+    assert_eq!(
+        commands::link_lines(&status),
+        [
+            "pkg from local:links/pkg.renium (read-only): ReplicatedStorage.First, ReplicatedStorage.Second"
+        ]
+    );
     push().unwrap();
     let source = service_dir.join("First/Code.luau");
     assert_eq!(fs::read_to_string(&source).unwrap(), "return 1");
@@ -174,7 +185,14 @@ fn package_check_status_and_push_agree_on_external_sources_and_references() {
     set_path_readonly(&source, false).unwrap();
     fs::write(&source, "return 2").unwrap();
     assert_eq!(check()["differenceCount"], json!(1));
-    assert_eq!(test_link_status(&dir)["driftedTargets"], json!(1));
+    let status = test_link_status(&dir);
+    assert_eq!(status["driftedTargets"], json!(1));
+    let line = commands::link_lines(&status).concat();
+    assert!(
+        line.contains("ReplicatedStorage.First (differs: 1 of 3 instances differ; first: ")
+            && line.ends_with("), ReplicatedStorage.Second"),
+        "{line}"
+    );
     assert!(push().is_err());
     link_apply(test_link_apply_args(&dir)).unwrap();
     assert_eq!(fs::read_to_string(&source).unwrap(), "return 1");

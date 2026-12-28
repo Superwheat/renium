@@ -1,5 +1,7 @@
 local BridgeConnection = {}
 
+local LONGEST_FRAME = 0.1
+
 -- Request-local clocks: yielding overlay workers must never share a timeline.
 -- These measurements authorize nothing and are sent only to an opted-in host.
 local profiles = setmetatable({}, { __mode = "k" })
@@ -67,6 +69,88 @@ function BridgeConnection.removeQueuedRequestsByLease(queue, leaseId: string): {
 		queue[index] = nil
 	end
 	return removed
+end
+
+local REQUEST_LEASE_CANCELLATION_TTL_SECONDS = 120
+
+-- What runs for a client carries its lease. One that is cancelled, or whose
+-- client is gone, stops what still runs for it.
+function BridgeConnection.createRequestLeases()
+	local currentByThread, cancelledAllowedByThread, activeCounts, cancelled = {}, {}, {}, {}
+	local leases = {}
+
+	local function prune()
+		local now = os.clock()
+		for leaseId, expiresAt in pairs(cancelled) do
+			if expiresAt <= now then
+				cancelled[leaseId] = nil
+			end
+		end
+	end
+
+	function leases.current(requestThread: thread?): string?
+		return currentByThread[requestThread or coroutine.running()]
+	end
+
+	function leases.assertActive(leaseId: string?)
+		prune()
+		if
+			leaseId ~= nil
+			and cancelled[leaseId] ~= nil
+			and cancelledAllowedByThread[coroutine.running()] ~= leaseId
+		then
+			error("Renium request lease was cancelled")
+		end
+	end
+
+	function leases.assertCurrentActive(requestThread: thread?)
+		leases.assertActive(leases.current(requestThread))
+	end
+
+	function leases.with(leaseId: string?, allowCancelled: boolean, operation, ...)
+		if leaseId ~= nil and (type(leaseId) ~= "string" or leaseId == "" or #leaseId > 128) then
+			error("Invalid request lease id")
+		end
+		local thread = coroutine.running()
+		local previousLeaseId = currentByThread[thread]
+		local previousCancelledLease = cancelledAllowedByThread[thread]
+		local arguments = table.pack(...)
+		currentByThread[thread] = leaseId
+		cancelledAllowedByThread[thread] = if allowCancelled and leaseId ~= nil then leaseId else nil
+		if leaseId ~= nil then
+			activeCounts[leaseId] = (activeCounts[leaseId] or 0) + 1
+		end
+		local results = table.pack(xpcall(function()
+			leases.assertActive(leaseId)
+			local operationResults = table.pack(operation(table.unpack(arguments, 1, arguments.n)))
+			if not allowCancelled then
+				leases.assertActive(leaseId)
+			end
+			return table.unpack(operationResults, 1, operationResults.n)
+		end, debug.traceback))
+		if leaseId ~= nil then
+			local remaining = activeCounts[leaseId] - 1
+			activeCounts[leaseId] = if remaining > 0 then remaining else nil
+		end
+		currentByThread[thread] = previousLeaseId
+		cancelledAllowedByThread[thread] = previousCancelledLease
+		if not results[1] then
+			error(results[2], 0)
+		end
+		return table.unpack(results, 2, results.n)
+	end
+
+	-- Whether something still runs for the lease.
+	function leases.cancel(leaseId: string): boolean
+		if leaseId == "" or #leaseId > 128 then
+			error("Invalid request lease id")
+		end
+		prune()
+		cancelled[leaseId] = os.clock() + REQUEST_LEASE_CANCELLATION_TTL_SECONDS
+		return activeCounts[leaseId] ~= nil
+	end
+
+	return leases
 end
 
 function BridgeConnection.createTransactionOutcomeStore(ttlSeconds: number, maxRecords: number, clock)
@@ -200,6 +284,7 @@ function BridgeConnection.create(context)
 	local recoverClient
 	local pluginUnloading = false
 	local stableConnectionSeconds = 1
+	local LONGEST_RECONNECT_SECONDS = 2
 	local maxQueuedExclusiveRequests = context.maxQueuedExclusiveRequests
 	local connectionSessionGeneration = nil
 	local exclusiveRequestBusy = false
@@ -959,16 +1044,10 @@ function BridgeConnection.create(context)
 		local failures = math.max(0, tonumber(channel.reconnectFailureCount) or 0)
 		local period = if channel.fastReconnectUntil > now
 			then context.fastReconnectSeconds
-			else math.min((tonumber(context.reconnectSeconds) or 0.5) * 2 ^ math.max(failures - 1, 0), 8)
-		local target = channel.forcedReconnectAt
-		if target ~= nil and target > 0 then
-			channel.forcedReconnectAt = 0
-		else
-			local phase = ((channel.id - 1) % channelCount) * (period / channelCount)
-			target = now + period + phase
-		end
+			else math.min((tonumber(context.reconnectSeconds) or 0.5) * 2 ^ math.max(failures - 1, 0), LONGEST_RECONNECT_SECONDS)
+		local phase = ((channel.id - 1) % channelCount) * (period / channelCount)
 		channel.reconnectScheduled = true
-		task.delay(math.max(0.005, target - now), function()
+		task.delay(period + phase, function()
 			if
 				pluginUnloading
 				or not Config.bridgeConnectRequested
@@ -1304,9 +1383,15 @@ function BridgeConnection.create(context)
 			recoverClient(channel, client, false)
 		end)
 
-		task.delay(context.connectSessionTimeoutSeconds, function()
-			if pluginUnloading or channel.client ~= client or channel.open then
-				return
+		-- A connection opens within a few frames, which come seconds apart on a
+		-- computer with too much to do: so each counts for LONGEST_FRAME at most.
+		task.spawn(function()
+			local waited = 0
+			while waited < context.connectSessionTimeoutSeconds do
+				waited += math.min(task.wait(), LONGEST_FRAME)
+				if pluginUnloading or channel.client ~= client or channel.open then
+					return
+				end
 			end
 			releaseClient(channel, client, true)
 			recordReconnectFailure(channel)
@@ -1406,7 +1491,6 @@ function BridgeConnection.create(context)
 				connectAttempt = 0,
 				reconnectFailureCount = 0,
 				fastReconnectUntil = 0,
-				forcedReconnectAt = 0,
 				openedAt = 0,
 			}
 		end

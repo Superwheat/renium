@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -647,19 +648,16 @@ impl PendingChanges<'_> {
         &mut self,
         bridge: &BridgeServer,
         runtime: &str,
-        mut params: Value,
+        params: Value,
     ) -> Result<Value> {
-        if self.state.is_some() {
-            return super::reconcile::studio_change_state(bridge, runtime, params);
-        }
-        let method = "getStudioChangeState";
-        params["attachTerrainRelay"] = json!(true);
         let pending = json!({ "services": self.services, "start": false });
-        let mut answers = bridge.call_in_turn(vec![(method, pending), (method, params)])?;
-        let answer = answers.pop().context("Studio left a request unanswered")?;
-        self.state = answers.pop();
-        ensure_plugin_api_ok(&answer)?;
-        super::reconcile::observe_offered_terrain(bridge, runtime, &answer);
+        let steps = match self.state {
+            Some(_) => Vec::new(),
+            None => vec![("getStudioChangeState", pending)],
+        };
+        let (mut before, answer) =
+            super::reconcile::studio_change_state_after(bridge, runtime, steps, params)?;
+        self.state = self.state.take().or_else(|| before.pop());
         Ok(answer)
     }
 
@@ -968,7 +966,6 @@ fn pull_publication(
     let synced = synced.is_some_and(|last| !last.hashes.is_empty());
     let mut baseline = baseline_of(&args)?
         .filter(|baseline| synced || matches!(baseline, PullBaseline::Capture(_)));
-    drop(listed);
     if let Some(PullBaseline::Unchanged(unsent)) = baseline {
         let mut published = PublishedProjectChanges::default();
         published.kept_beside(unsent);
@@ -987,6 +984,7 @@ fn pull_publication(
         // The held baseline is gone: this one captures the whole place.
         baseline = baseline_of(&args)?;
     }
+    drop(listed);
     // Another service's reference follows an instance that moved in Studio.
     let repair = !crate::automation::reconcile::pull_is_whole(&args)?;
     let purpose = ExportPurpose::Pull;
@@ -1023,7 +1021,7 @@ pub(crate) fn pull_into_files(
 ) -> Result<(Value, PublishedProjectChanges)> {
     use crate::automation::reconcile::{
         follow_before_pull, gone_with_their_stores, refuse_unmapped, remember_mapped,
-        with_edited_beside_lost,
+        stores_before, told_aside, with_edited_beside_lost,
     };
     let listed = ListedOnce::begin();
     let reading = crate::app::profile::span("pull arguments read");
@@ -1064,6 +1062,12 @@ pub(crate) fn pull_into_files(
     let _span = crate::app::profile::span("pull recorded");
     crate::automation::reconcile::list_where_moved(context, &followed, &mut published);
     let remembering = crate::app::profile::span("last sync remembered");
+    let all = !live && (sync_services().iter()).all(|service| parsed_services.contains(service));
+    // Live Sync reads every service that Studio changes.
+    let before = match live || all && published.took_all() {
+        true => Vec::new(),
+        false => stores_before(&synced, &published),
+    };
     synced.remember(
         &published.publish_paths,
         &[&published.preserved[..], &published.gone].concat(),
@@ -1072,9 +1076,12 @@ pub(crate) fn pull_into_files(
     )?;
     drop(remembering);
     remember_mapped(Path::new(&context.root), &last.path, &parsed_services)?;
+    if !live {
+        told_aside(&last.path, Path::new(&context.root), &published.unheld)?;
+    }
     let learning = crate::app::profile::span("place state learnt");
     forget_told_changes(&last.path, &published.publish_paths)?;
-    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published)?;
+    crate::automation::reconcile::learn_pulled(context, bridge, &last, &published, (all, before))?;
     drop(learning);
     let mut result = pull_summary(&parsed_services, &published);
     if let Some((seq, runtime_id)) = pending_ack {
@@ -2700,6 +2707,45 @@ pub(crate) fn select_bridge_context_for_request(
     selection
 }
 
+/// Whether only a merge can have Studio take `edit`.
+fn needs_a_merge(
+    context: &automation::BoundContext,
+    bridge: &BridgeServer,
+    edit: &SentEdit,
+    leased: Option<&reconcile::LeasedBaseline<'_>>,
+) -> Result<bool> {
+    let goes = leased.map(|leased| leased.studio_changed_what_goes(context, edit));
+    let synced = synced_files(context, bridge)?;
+    let reordered = |path: &Path| leased?.reordered(path);
+    let root = Path::new(&context.root);
+    Ok(goes.transpose()? == Some(true)
+        || edit.names_untold(root, &synced, reordered)?
+        || edit.moved_from_elsewhere(root, &synced)?.is_some())
+}
+
+/// Has `run` make an edit in Studio, under a lease where a baseline is held.
+/// `None` where only a merge can have Studio take the edit.
+fn run_edit<'a>(
+    context: &automation::BoundContext,
+    bridge: &'a BridgeServer,
+    (edit, leased): (
+        Option<&SentEdit>,
+        Option<&mut reconcile::LeasedBaseline<'a>>,
+    ),
+    run: &dyn Fn(Option<Value>) -> Result<Value>,
+) -> Result<Option<Value>> {
+    if let Some((edit, leased)) = edit.zip(leased) {
+        let answer = leased.run(context, bridge, run)?;
+        if answer.is_some() {
+            return Ok(answer);
+        }
+        if needs_a_merge(context, bridge, edit, Some(&*leased))? {
+            return Ok(None);
+        }
+    }
+    run(None).map(Some)
+}
+
 fn luau_operation(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -2730,28 +2776,19 @@ fn luau_operation(
         );
     }
     let edit = sent_edit(parameters)?;
-    let mut leased = match &edit {
-        Some(edit) => {
-            edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
-            let args = automation_push_args(context, &json!({}), false)?;
-            reconcile::LeasedBaseline::take(context, bridge, &args)?
+    let by_merge = |leased: Option<reconcile::LeasedBaseline<'_>>| {
+        if let Some(leased) = leased {
+            leased.follow(context, bridge, (None, &Map::new()), None);
         }
-        None => None,
+        Ok(answer_by_merge())
     };
+    let mut leased = None;
     if let Some(edit) = &edit {
-        let held = leased.as_ref();
-        let goes = held.map(|held| held.studio_changed_what_goes(context, edit));
-        let synced = synced_files(context, bridge)?;
-        let reordered = |path: &Path| held?.reordered(path);
-        let root = Path::new(&context.root);
-        if goes.transpose()? == Some(true)
-            || edit.names_untold(root, &synced, reordered)?
-            || edit.moved_from_elsewhere(root, &synced)?.is_some()
-        {
-            if let Some(held) = leased.take() {
-                held.follow(context, bridge, (None, &Map::new()), None);
-            }
-            return Ok(answer_by_merge());
+        edit.read_ahead(Path::new(&context.root), synced_files(context, bridge)?);
+        let args = automation_push_args(context, &json!({}), false)?;
+        leased = reconcile::LeasedBaseline::unasked(context, bridge, &args)?;
+        if needs_a_merge(context, bridge, edit, leased.as_ref())? {
+            return by_merge(leased);
         }
     }
     let mut chunk = StudioChunk::of(parameters);
@@ -2760,20 +2797,25 @@ fn luau_operation(
         reconcile::place_targets(&mut chunk.given, &synced, &Default::default())?;
         chunk.placed = Standing::All;
     }
-    let expected = (leased.as_ref()).is_some_and(|leased| leased.guard().is_some());
     let step =
         parsed.runner.keep_alive && (parsed.server || parsed.client || parsed.player.is_some());
-    let run = |chunk: Option<&StudioChunk>| {
+    let run = |chunk: Option<&StudioChunk>, tracking: Option<Value>| {
         let parsed = studio_args::luau(Path::new(&context.root), parameters)?;
         let code = chunk.map_or(parsed.code, |chunk| Some(chunk.text()));
         let parsed = crate::cli::ExecuteLuauArgs {
-            expected,
+            tracking,
             code,
             ..parsed
         };
         execute_luau_result(parsed, bridge)
     };
-    let mut answer = run(chunk.as_ref())?;
+    let sent = (edit.as_ref(), leased.as_mut());
+    let ran = run_edit(context, bridge, sent, &|tracking| {
+        run(chunk.as_ref(), tracking)
+    });
+    let Some(mut answer) = ran? else {
+        return by_merge(leased);
+    };
     if let Some(chunk) = &mut chunk
         && let Some(lost) = answer["results"][0]["lost"].as_array()
     {
@@ -2784,12 +2826,13 @@ fn luau_operation(
         let synced = synced_files(context, bridge)?;
         let known = reconcile::place_targets(&mut chunk.given, &synced, &services)?;
         chunk.placed = Standing::Of(known);
-        answer = run(Some(chunk))?;
-        if answer["results"][0]["lost"].is_array() {
-            if let Some(leased) = leased.take() {
-                leased.follow(context, bridge, (None, &Map::new()), None);
-            }
-            return Ok(answer_by_merge());
+        let sent = (edit.as_ref(), leased.as_mut());
+        let ran = run_edit(context, bridge, sent, &|tracking| {
+            run(Some(&*chunk), tracking)
+        });
+        match ran?.filter(|answer| !answer["results"][0]["lost"].is_array()) {
+            Some(ran) => answer = ran,
+            None => return by_merge(leased),
         }
     }
     let outcome = answer.pointer_mut("/results/0");
@@ -2801,9 +2844,7 @@ fn luau_operation(
         let synced = synced_files(context, bridge)?;
         let taken = reconcile::TakenFiles::by_edit(context, synced, (edit, took));
         if let Some(leased) = leased.take() {
-            let proof = leased.guard();
-            let proof = proof.map(|guard| reconcile::capture_push_proof(bridge, guard));
-            let proof = proof.transpose()?.flatten();
+            let proof = leased.proof_left();
             leased.follow(context, bridge, (proof, &Map::new()), Some(taken));
         }
     }
@@ -2815,6 +2856,9 @@ fn luau_operation(
     }
     Ok(answer)
 }
+
+/// The service whose edits a running Play shows.
+const INTERFACE: &str = "StarterGui";
 
 fn push_operation(
     context: &automation::BoundContext,
@@ -2832,6 +2876,16 @@ fn push_operation(
         let _span = crate::app::profile::span("push arguments");
         automation_push_args(context, parameters, reviewed)?
     };
+    let edited = args.edited_values.clone();
+    let named = edited.iter().flat_map(|edit| &edit.ids);
+    let named = named.collect::<HashSet<_>>();
+    let added = args
+        .target_settings_ids
+        .iter()
+        .filter(|id| !named.contains(id));
+    let added = added.cloned().collect::<Vec<_>>();
+    let of_interface = !args.target_settings_ids.is_empty()
+        && automation::reconcile::services_named(context, &args)? == [INTERFACE];
     let root = Path::new(&context.root);
     let mut by_id = None;
     if let Some(edit) = &args.sent_edit {
@@ -2927,9 +2981,16 @@ fn push_operation(
         );
     }
     crate::automation::reconcile::note_sent_again(context, bridge, &mut summary)?;
-    Ok(Value::Object(compact_push_summary(
-        &summary, parameters, read_back,
-    )))
+    let mut result = compact_push_summary(&summary, parameters, read_back);
+    if of_interface
+        && result.get("ok") == Some(&Value::Bool(true))
+        && let Some(edit) = context.runtime_id.as_deref()
+        && let Some(shown) =
+            crate::studio::automation::play_edits::show(bridge, edit, &edited, &added)
+    {
+        result.insert("play".into(), json!(shown));
+    }
+    Ok(Value::Object(result))
 }
 
 fn automation_dispatch_operation(
@@ -3097,7 +3158,17 @@ fn automation_dispatch_operation(
         }
         op::PLAY_START | op::PLAY_STOP => {
             let parsed = studio_args::play(operation, parameters)?;
-            start_stop_play_result(parsed, bridge, &std::thread::sleep)
+            #[cfg(windows)]
+            let old = parsed.start.then(|| restaged(context, bridge));
+            let result = start_stop_play_result(parsed, bridge, &std::thread::sleep);
+            #[cfg(windows)]
+            let result = result.map(|mut result| {
+                if let Some(old) = old.filter(|old| !old.is_empty()) {
+                    result["staged"] = json!(old);
+                }
+                result
+            });
+            result
         }
         op::SHOT => {
             let parsed = studio_args::shot(Path::new(&context.root), parameters)?;
@@ -3736,6 +3807,19 @@ fn automation_dispatch_managed(
         result["outdated"] = json!(sync.is_some_and(|sync| sync["pending"] != 0));
     }
     Ok(result)
+}
+
+/// Puts the staged files of the project where the Studio of `context` looks
+/// for them and names those that are old. Only Studio on Windows takes them.
+#[cfg(windows)]
+fn restaged(context: &automation::BoundContext, bridge: &BridgeServer) -> Vec<String> {
+    let program = || {
+        let runtime = context.runtime_id.as_deref().unwrap_or_default();
+        let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime)?;
+        crate::studio::input::process_executable_path(pid)
+    };
+    crate::cloud::assets::restage(Path::new(&context.root), program)
+        .unwrap_or_else(|error| vec![format!("{error:#}")])
 }
 
 /// A `prop` or `del` changes Studio without touching the files, and the
@@ -7443,17 +7527,8 @@ mod tests {
     /// Runs the calling test alone in a child process: its requests select
     /// their contexts for the whole process, which every other test shares.
     fn runs_in_its_own_process(test: &str) -> bool {
-        const MARK: &str = "RENIUM_TEST_PLAY_START_GATES";
-        if std::env::var_os(MARK).is_some() {
-            return true;
-        }
-        let status = crate::system::tools::hidden_command(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("automation::runtime::tests::{test}")])
-            .env(MARK, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        false
+        let test = format!("automation::runtime::tests::{test}");
+        crate::tests::support::runs_in_its_own_process(&test)
     }
 
     /// A fixture Studio window: it answers every plugin call, a Luau run with

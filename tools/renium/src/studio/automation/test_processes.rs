@@ -77,7 +77,7 @@ pub(crate) fn test_role_from_command_line(command_line: &str) -> Option<&'static
 
 #[cfg(windows)]
 pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
-    let Ok(entries) = crate::studio::performance::process_entries() else {
+    let Ok(entries) = crate::system::processes::running() else {
         return Vec::new();
     };
     let started = |pid| {
@@ -86,7 +86,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
     entries
         .into_iter()
         .map(|entry| {
-            let test_role = if entry.studio {
+            let test_role = if entry.is_studio() {
                 process_command_line(entry.pid)
                     .as_deref()
                     .and_then(test_role_from_command_line)
@@ -103,7 +103,7 @@ pub(crate) fn studio_process_table() -> Vec<StudioProcess> {
             StudioProcess {
                 pid: entry.pid,
                 parent: entry.parent,
-                studio: entry.studio,
+                studio: entry.is_studio(),
                 test_role,
                 parent_reused,
             }

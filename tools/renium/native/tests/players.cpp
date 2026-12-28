@@ -14,6 +14,11 @@
 using namespace renium_players;
 
 constexpr int kPlayers = 2, kFailed = 100, kSeconds = 60;
+#ifdef _WIN32
+constexpr const wchar_t *kScript = L"C:\\Studio\\scripts/PlayerScripts\\Loader.lua", *kOther = L"C:\\Studio\\scripts\\Loader.lua";
+#else
+constexpr const char *kScript = "/Studio/scripts/PlayerScripts/Loader.lua", *kOther = "/Studio/scripts/Loader.lua";
+#endif
 
 #ifdef _WIN32
 using Process = HANDLE;
@@ -50,6 +55,9 @@ static bool anyLeft(HANDLE group)
 static void end(HANDLE group) { TerminateJobObject(group, kFailed); }
 
 static bool serverRuns(int server) { return WaitForSingleObject(OpenProcess(SYNCHRONIZE, FALSE, server), 100) == WAIT_TIMEOUT; }
+
+// The home of Studio's user can have it where the variable does not lead.
+static std::filesystem::path saves(const Arguments& server) { return value(server, "-number").empty() ? "home/AppData/Local/Roblox" : "Roblox"; }
 
 static void begins(const Arguments& own)
 {
@@ -109,6 +117,8 @@ static bool serverRuns(int server)
     return getppid() == server;
 }
 
+static std::filesystem::path saves(const Arguments&) { return "Documents/Roblox"; }
+
 static void begins(const Arguments& own) { start(own, own[0].c_str(), own[0].c_str()); }
 #endif
 
@@ -130,11 +140,11 @@ static void asks(const std::string& process)
 
 static std::filesystem::path mark(const Arguments& own, const char* stage) { return file().parent_path() / (value(own, "-token") + stage); }
 
-static bool allPassed(const Arguments& server)
+static bool allPassed(const Arguments& server, const std::string& stage)
 {
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(kSeconds / 2);
     for (int number = 0; number < kPlayers; ++number)
-        while (!std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number)).c_str())))
+        while (!std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number) + stage).c_str())))
         {
             if (std::chrono::steady_clock::now() > until)
                 return false;
@@ -165,21 +175,37 @@ static std::string opens()
     return std::to_string(ntohs(address.sin_port));
 }
 
-// Answers how many of its players had started before it launched them, once
-// none of them waits for it any more.
+// Answers how many of its players had started before it launched them, and
+// adds those that had joined by then, once none of them waits for it any more.
 static int plays(const Arguments& server)
 {
     begins(server);
     const auto before = players.size();
     if (value(server, "-ends") == "early")
         return static_cast<int>(before);
+    if (before && !allPassed(server, "opened"))
+        return kFailed;
+#ifdef _WIN32
+    finishLaunches();
+#endif
     asks(parent);
     onRead(false);
-    takesTo(server, "arguments");
+    takesTo(server, "answers");
     onRead(value(server, "-answers") != "unseen");
-    takesTo(server, "listens");
+    // One without the scripts of its own opens them before it listens.
+    onFile(kScript);
     const std::string port = opens(), transport = opens();
-    int early = 0;
+    onFile(kOther);
+    takesTo(server, "joins");
+    if (value(server, "-scripts") != "unseen")
+        onFile(kScript);
+    int early = 0, joined = 0;
+    for (int tries = 0; before && joined < kPlayers && tries < 200; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
+    {
+        joined = 0;
+        for (int number = 0; number < kPlayers; ++number)
+            joined += std::filesystem::exists(mark(server, ("StudioPlayer_" + std::to_string(number) + "joined").c_str()));
+    }
     for (int number = 0; number < kPlayers; ++number)
     {
         const auto left = players;
@@ -195,8 +221,51 @@ static int plays(const Arguments& server)
             return started.process == player;
 #endif
         });
+        // One that started early with other arguments never joins.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!early && !number && std::filesystem::exists(mark(server, "StudioPlayer_1joined")))
+            return kFailed;
     }
-    return allPassed(server) ? early : kFailed;
+    return allPassed(server, "joined") ? early + joined : kFailed;
+}
+
+// The place as Studio saves it for the server, with what its players emulate:
+// a short value, and a long one, which packing changes. The number of a service
+// is another one in every place, and packing changes one of its ids.
+static void save(const Arguments& server, const std::filesystem::path& home)
+{
+    if (value(server, "-place") == "old")
+    {
+        for (const auto& saved : std::filesystem::recursive_directory_iterator(home))
+            if (saved.path().extension() == ".rbxl")
+                std::filesystem::last_write_time(saved, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+        return;
+    }
+    const auto folder = home / saves(server);
+    const std::string told = value(server, "-told"), emulated = told.empty() ? value(server, "-emulated") : told;
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "server-old.rbxl") << "of somebody else";
+    std::ofstream file(folder / ("server" + value(server, "-number") + ".rbxl"), std::ios::binary);
+    file << std::string(32, 'h');
+    const auto part = [&](const char* kind, std::string text, uint32_t size) {
+        const uint32_t sizes[] = {static_cast<uint32_t>(text.size()), size, 0};
+        file.write(kind, 4).write(reinterpret_cast<const char*>(sizes), sizeof(sizes)) << text;
+    };
+    const auto kept = [&](const char* kind, char type, const std::string& name, const std::string& text) {
+        const std::string content = std::string{type, 0, 0, 0, static_cast<char>(name.size()), 0, 0, 0} + name + text;
+        part(kind, "packed" + content, static_cast<uint32_t>(content.size()));
+    };
+    kept("INST", 1, "Part", "");
+    const char own = static_cast<char>(10 + std::atoi(value(server, "-token").c_str()));
+    kept("INST", own, "PlayerEmulatorService", "");
+    part("PROP", std::string(5000, 'p'), 9000);
+    kept("PROP", 1, "Token", value(server, "-token"));
+    kept("PROP", own, "EmulatedCountryCode", emulated.substr(0, 1));
+    part("PROP", "packed" + emulated.substr(1), 900);
+    part("PROP", std::string("packed") + own + "HistoryId\x1f", 900);
+    kept("PROP", own, "Tags", "");
+    kept("PROP", own, "UniqueId", "\x1f" + value(server, "-token"));
+    kept("PROP", own + 1, "Token", value(server, "-token"));
 }
 
 struct Case
@@ -208,18 +277,28 @@ struct Case
 };
 
 static const Case cases[] = {
-    {"a Studio that reads its answers in another way", {"-token", "0", "-emulated", "1", "-answers", "unseen"}, true, 0},
-    {"the first ever", {"-token", "1", "-emulated", "1"}, true, 0},
-    {"like the one before", {"-token", "2", "-emulated", "1"}, true, 2},
-    {"not while Renium starts a test", {"-token", "3", "-emulated", "1"}, false, 0},
-    {"another emulated player", {"-token", "4", "-emulated", "2"}, true, 0},
-    {"the same emulated player again", {"-token", "5", "-emulated", "2"}, true, 2},
-    {"a server that ends before it launches any", {"-token", "6", "-emulated", "2", "-ends", "early"}, true, 2},
-    {"one change", {"-token", "7", "-emulated", "3"}, true, 0},
-    {"and another at once", {"-token", "8", "-emulated", "4"}, true, 0},
-    {"none early any more", {"-token", "9", "-emulated", "4"}, true, 0},
-    {"the first of an updated Studio", {"-token", "10", "-emulated", "4", "-updated", "now"}, true, 0},
-    {"the next of an updated Studio", {"-token", "11", "-emulated", "4"}, true, 2},
+    {"a Studio that reads its answers in another way", {"-token", "0", "-emulated", "10", "-answers", "unseen"}, true, 0},
+    {"the first ever", {"-token", "1", "-emulated", "10"}, true, 0},
+    {"like the one before", {"-token", "2", "-emulated", "10"}, true, 2},
+    {"like the two before", {"-token", "3", "-emulated", "10"}, true, 4},
+    {"not while Renium starts a test", {"-token", "4", "-emulated", "10"}, false, 0},
+    {"another emulated player", {"-token", "5", "-emulated", "20"}, true, 0},
+    {"the same emulated player again", {"-token", "6", "-emulated", "20"}, true, 2},
+    {"and once more", {"-token", "7", "-emulated", "20"}, true, 4},
+    {"a server that ends before it launches any", {"-token", "8", "-emulated", "20", "-ends", "early"}, true, 2},
+    {"another one with a long value", {"-token", "9", "-emulated", "21"}, true, 0},
+    {"a change that the place does not tell", {"-token", "10", "-emulated", "22", "-told", "21"}, true, 0},
+    {"none early any more", {"-token", "11", "-emulated", "22", "-told", "21"}, true, 0},
+    {"the first of an updated Studio", {"-token", "12", "-emulated", "22", "-updated", "now"}, true, 0},
+    {"the next of an updated Studio", {"-token", "13", "-emulated", "22"}, true, 2},
+    {"a Studio with the scripts in another place", {"-token", "14", "-emulated", "22", "-scripts", "unseen"}, true, 2},
+    {"another one while a test of another Studio runs", {"-token", "15", "-emulated", "23", "-number", "12"}, true, 0},
+    {"the same while a test of another Studio runs", {"-token", "16", "-emulated", "23", "-number", "12"}, true, 2},
+    {"and once more meanwhile", {"-token", "17", "-emulated", "23", "-number", "12"}, true, 4},
+    {"a Studio that saves the place elsewhere", {"-token", "18", "-emulated", "23", "-place", "old"}, true, 0},
+    {"the next of that Studio", {"-token", "19", "-emulated", "23", "-place", "old"}, true, 2},
+    {"and one more of it", {"-token", "20", "-emulated", "23", "-place", "old"}, true, 2},
+    {"another emulated player of it", {"-token", "21", "-emulated", "24", "-place", "old"}, true, 0},
 };
 
 int main(int count, char** texts)
@@ -227,13 +306,18 @@ int main(int count, char** texts)
     const Arguments own(texts, texts + count);
     if (value(own, "-task") == "StartClient")
     {
+        const auto passes = [&](const char* stage) { std::ofstream(mark(own, (value(own, kInstance) + stage).c_str())) << stage; };
         begins(own);
-        asks(parent);
-        const bool answers = std::filesystem::exists(mark(own, "arguments"));
+        std::filesystem::create_directories(file().parent_path());
         onSocket(AF_INET, SOCK_DGRAM);
-        if (!answers || !std::filesystem::exists(mark(own, "listens")))
+        passes("opened");
+        asks(parent);
+        const bool answers = std::filesystem::exists(mark(own, "answers"));
+        onRead(true);
+        onSocket(AF_INET, SOCK_DGRAM);
+        if (!answers || !std::filesystem::exists(mark(own, "joins")))
             return 1;
-        std::ofstream(mark(own, value(own, kInstance).c_str())) << "passed";
+        passes("joined");
         while (serverRuns(std::atoi(value(own, "-parentPid").c_str()))) {}
         return 0;
     }
@@ -245,6 +329,7 @@ int main(int count, char** texts)
     {
 #ifdef _WIN32
         SetEnvironmentVariableW(L"LOCALAPPDATA", folder.c_str());
+        SetEnvironmentVariableW(L"USERPROFILE", (folder / "home").c_str());
         const HANDLE allows = test.allowed ? CreateEventA(nullptr, TRUE, FALSE, ("Local\\renium-early-players-" + std::to_string(self())).c_str()) : nullptr;
         HANDLE group = nullptr;
 #else
@@ -256,6 +341,7 @@ int main(int count, char** texts)
         server.insert(server.end(), test.server.begin(), test.server.end());
         if (!value(server, "-updated").empty())
             std::filesystem::last_write_time(texts[0], std::filesystem::file_time_type::clock::now() + std::chrono::minutes(1));
+        save(server, folder);
         const int early = wait(run(server, &group));
         bool left = true;
         for (int tries = 0; left && tries < 500; ++tries, std::this_thread::sleep_for(std::chrono::milliseconds(10)))

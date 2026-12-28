@@ -157,6 +157,7 @@ pub(crate) type Recorded = (Value, Vec<String>);
 pub(crate) struct Ear {
     frames_a_step: usize,
     filters: [[Filter; 2]; 2],
+    first: Option<[f32; 2]>,
     last: [f32; 2],
     open: Step,
     at: usize,
@@ -186,6 +187,7 @@ impl Ear {
         Self {
             frames_a_step: (rate as usize / STEPS_A_SECOND).max(JUMPS_A_STEP),
             filters: [weighting(f64::from(rate)); 2],
+            first: None,
             last: [0.0; 2],
             open: Step::default(),
             at: 0,
@@ -208,6 +210,7 @@ impl Ear {
 
     pub(crate) fn hear(&mut self, frames: impl IntoIterator<Item = [f32; 2]>) {
         for frame in frames {
+            self.first.get_or_insert(frame);
             let jump = &mut self.open.jumps[self.at * JUMPS_A_STEP / self.frames_a_step];
             for (side, sample) in frame.into_iter().enumerate() {
                 let sample = if sample.is_finite() { sample } else { 0.0 };
@@ -308,6 +311,27 @@ impl Ear {
         clicks
             .map(|(at, _)| at as f64 / (STEPS_A_SECOND * JUMPS_A_STEP) as f64)
             .collect()
+    }
+
+    /// Whether a file begins, and whether it ends, in the middle of its wave: not
+    /// where its end goes on at its beginning, as that of a loop does.
+    fn cut(&self) -> (bool, bool) {
+        let jumps = self.steps.iter().flat_map(|step| step.jumps);
+        let jumps = jumps.collect::<Vec<_>>();
+        let most = |near: &[f32]| near.iter().copied().fold(0.0, f32::max);
+        let start = most(&jumps[1.min(jumps.len())..21.min(jumps.len())]);
+        let end = most(&jumps[jumps.len().saturating_sub(20)..]);
+        let clicks = |[left, right]: [f32; 2], near: f32| {
+            let jump = left.abs().max(right.abs());
+            jump > 0.04 && jump > 5.0 * near
+        };
+        let first = self.first.unwrap_or_default();
+        let seam = [self.last[0] - first[0], self.last[1] - first[1]];
+        if clicks(seam, start.max(end)) {
+            (clicks(first, start), clicks(self.last, end))
+        } else {
+            (false, false)
+        }
     }
 
     /// The spans of steps that `found` holds for, those less than 200 ms apart
@@ -428,6 +452,8 @@ pub(crate) struct Heard {
     hits: Vec<f64>,
     /// How much louder it begins than it ends, in dB.
     fades: f64,
+    /// Whether it begins, and whether it ends, in the middle of its wave.
+    cut: (bool, bool),
 }
 
 impl Heard {
@@ -456,6 +482,43 @@ impl Heard {
             };
         }
         told
+    }
+
+    /// Why it clicks each time it plays.
+    pub(crate) fn clicks(&self) -> Option<&'static str> {
+        match self.cut {
+            (true, true) => Some(
+                "clicks as it begins and ends, both in the middle of its wave; fade 10 ms at each",
+            ),
+            (true, false) => {
+                Some("clicks as it begins, in the middle of its wave; fade its first 10 ms")
+            }
+            (false, true) => {
+                Some("clicks as it ends, in the middle of its wave; fade its last 10 ms")
+            }
+            (false, false) => None,
+        }
+    }
+
+    /// What a player will hear as wrong in the file `name`, which takes the
+    /// place of one that was `before` LUFS loud.
+    pub(crate) fn faults(&self, name: &str, before: Option<f64>) -> Vec<String> {
+        const APART: f64 = 8.0;
+        let apart = before.map_or(0.0, |before| self.lufs - before);
+        let louder = if apart > 0.0 { "louder" } else { "quieter" };
+        let even = 10f64.powf(-apart / 20.0);
+        let even = if even < 1.0 {
+            hundredth(even)
+        } else {
+            tenth(even)
+        };
+        let apart = (apart.abs() >= APART).then(|| {
+            let far = apart.abs().round();
+            format!("{far} dB {louder} than the file before it; its Volume times {even} evens it")
+        });
+        let clicks = self.clicks().map(str::to_string);
+        let faults = clicks.into_iter().chain(apart);
+        faults.map(|fault| format!("{name}: {fault}")).collect()
     }
 }
 
@@ -555,6 +618,7 @@ pub(crate) fn listen(file: Vec<u8>) -> Result<Heard> {
         silence: (seconds(first), seconds(ear.steps.len() - end)),
         hits: ear.hits().into_iter().map(seconds).collect(),
         fades: ear.loudness(first, edge) - ear.loudness(end - edge, edge),
+        cut: ear.cut(),
     })
 }
 
@@ -702,5 +766,26 @@ pub(crate) mod tests {
             assert_eq!(listen(wav(&sound)).unwrap().told(gain), told);
         }
         assert!(listen(b"no sound at all".to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_file_cut_in_its_wave_clicks_unless_it_loops_there() {
+        // 1 kHz: twelve frames are a quarter of its wave.
+        let whole = tone(0.5, -10.0);
+        let clicks = |from: usize, to: usize| {
+            let frames = whole[from..whole.len() - to].to_vec();
+            listen(wav(&frames)).unwrap().clicks()
+        };
+        assert_eq!(clicks(0, 0), None);
+        assert!(clicks(0, 12).unwrap().starts_with("clicks as it ends"));
+        assert!(clicks(12, 0).unwrap().starts_with("clicks as it begins, "));
+        assert!(clicks(12, 12).unwrap().contains("begins and ends"));
+        assert_eq!(clicks(12, 36), None, "a loop that goes on where it began");
+        let quiet = listen(wav(&tone(0.5, -30.0)[..23_988])).unwrap();
+        assert_eq!(quiet.clicks(), None);
+        assert!(quiet.faults("hum.ogg", Some(quiet.lufs + 5.0)).is_empty());
+        let quieter = quiet.faults("hum.ogg", Some(quiet.lufs + 20.0));
+        let line = "hum.ogg: 20 dB quieter than the file before it; its Volume times 10 evens it";
+        assert_eq!(quieter, [line]);
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::app::output::print_json_output;
 use crate::bytecode::find_records;
 use crate::cloud::assets::named::{Asset, asset_id, listed, not_public};
+use crate::cloud::assets::staged_files;
 use crate::cloud::{API_ROOT, CloudAuth, DEFAULT_KEY_ENV, agent, read_many, read_response};
 use crate::studio::sound::{Heard, listen};
 
@@ -80,7 +81,9 @@ impl LibrarySound {
     /// What it is like at `gain` dB, or what is known of one that Roblox gives
     /// no file of here.
     pub(crate) fn told(&self, gain: f64) -> Option<String> {
-        self.heard.as_ref().ok().map(|heard| heard.told(gain))
+        let heard = self.heard.as_ref().ok()?;
+        let clicks = heard.clicks().map(|clicks| format!(", {clicks}"));
+        Some(heard.told(gain) + &clicks.unwrap_or_default())
     }
 }
 
@@ -89,6 +92,8 @@ impl LibrarySound {
 struct Asked {
     title: String,
     id: Option<u64>,
+    /// The file of one that is staged for a test.
+    file: Option<PathBuf>,
     /// Whether a script names it, among other assets.
     written: bool,
     gain: f64,
@@ -129,13 +134,18 @@ fn saved(place: &str) -> Result<(Vec<Asked>, Vec<String>)> {
             .filter(|path| groups.contains_key(path))
             .collect::<Vec<_>>()
     };
+    let staged = std::cell::LazyCell::new(staged_files);
     let mut asked = Vec::new();
     let mut ungrouped = BTreeMap::<String, Vec<String>>::new();
     for record in &records {
         let (title, name) = (path(record), record["n"].as_str().unwrap_or_default());
         let content = record["props"]["AudioContent"].as_str().unwrap_or_default();
+        let mut file = None;
         if content.starts_with("rbxasset://") {
-            continue;
+            let Some((_, staged)) = staged.get(content) else {
+                continue;
+            };
+            file = Some(staged.clone());
         }
         let group = referred(&record["props"]["SoundGroup"]);
         if group.is_none()
@@ -150,6 +160,7 @@ fn saved(place: &str) -> Result<(Vec<Asked>, Vec<String>)> {
         asked.push(Asked {
             title,
             id: asset_id(content),
+            file,
             written: false,
             gain: decibels(volume * led),
             volume,
@@ -209,9 +220,12 @@ fn uneven<'a>(sounds: impl Iterator<Item = (&'a Asked, &'a Heard)>) -> Vec<Strin
     told.chain(more).collect()
 }
 
-/// The numbers in a script that may be IDs of sounds, each with the key it is
-/// written under.
-fn written(script: &str) -> Vec<Asked> {
+/// The numbers in a script that may be IDs of sounds and the uris of `staged`
+/// ones, each with the key it is written under.
+fn written(script: &str, staged: &HashMap<String, (String, PathBuf)>) -> Vec<Asked> {
+    static STAGED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"rbxasset://Renium-\w+/\w+\.\w+").expect("valid uri of a staged file")
+    });
     static NAMED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b\d{7,}\b").expect("valid asset numbers"));
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -230,6 +244,23 @@ fn written(script: &str) -> Vec<Asked> {
             sounds.push(Asked {
                 title: format!("{}{id}", key.as_deref().unwrap_or_default()),
                 id: Some(id),
+                file: None,
+                written: true,
+                gain: 0.0,
+                volume: 1.0,
+            });
+        }
+        for uri in STAGED.find_iter(line) {
+            let Some((source, file)) = staged.get(uri.as_str()) else {
+                continue;
+            };
+            if sounds.iter().any(|sound| sound.file.as_ref() == Some(file)) {
+                continue;
+            }
+            sounds.push(Asked {
+                title: format!("{}{source}", key.as_deref().unwrap_or_default()),
+                id: None,
+                file: Some(file.clone()),
                 written: true,
                 gain: 0.0,
                 volume: 1.0,
@@ -248,13 +279,15 @@ pub(crate) fn command(words: &[String]) -> Result<()> {
         let one = |id| Asked {
             title: word.clone(),
             id,
+            file: None,
             written: false,
             gain: 0.0,
             volume: 1.0,
         };
         if let Some("luau" | "lua") = Path::new(word).extension().and_then(OsStr::to_str) {
             let script = fs::read_to_string(word);
-            let sounds = written(&script.with_context(|| format!("Could not read {word}"))?);
+            let script = script.with_context(|| format!("Could not read {word}"))?;
+            let sounds = written(&script, &staged_files());
             if sounds.is_empty() {
                 bail!("{word} names no asset ID");
             }
@@ -274,6 +307,14 @@ pub(crate) fn command(words: &[String]) -> Result<()> {
             faults.extend(seen);
         }
     }
+    let staged = asked
+        .iter()
+        .filter_map(|sound| Some((&sound.title, sound.file.as_ref()?)))
+        .collect::<Vec<_>>();
+    let staged = read_many(FETCHED_AT_ONCE, &staged, |(_, file)| {
+        listen(fs::read(file)?)
+    });
+    files.extend(staged.filter_map(|((title, _), heard)| Some((title.to_string(), heard.ok()?))));
     let library = library(asked.iter().filter_map(|sound| sound.id));
     let mut lines = Vec::new();
     let mut heard = Vec::new();
@@ -300,13 +341,18 @@ pub(crate) fn command(words: &[String]) -> Result<()> {
         let error = match (known, found.map(|found| &found.heard)) {
             (Some(known), _) | (None, Some(Ok(known))) => {
                 lines.push(format!("{title}: {}", known.told(sound.gain)));
+                faults.extend(known.clicks().map(|clicks| format!("{title}: {clicks}")));
                 heard.push((sound, known));
                 continue;
             }
             (None, Some(Err(error))) => format!("{error:#}"),
+            (None, None) if sound.file.is_some() => {
+                "its staged file is gone; `rbx iu --stage` puts it back".to_string()
+            }
             (None, None) => "Roblox did not answer".to_string(),
         };
         let why = match (sound.id, asset) {
+            (None, _) if sound.file.is_some() => error,
             (None, _) => "names no sound of Roblox's library".to_string(),
             (Some(id), None) if found.is_some() => format!("Roblox has no asset {id}"),
             (_, Some(asset)) if !is_sound => format!("no sound but of type {}", asset.kind),
@@ -345,15 +391,20 @@ mod tests {
         let script = r#"local Theme = "rbxassetid://1837863083"
 	[Enum.Material.Grass] = { 9118685591, 9118686853 },
 	["Boss Roar"] = 9118685591,
-	{ Key = "Duck", SoundId = 99644023500630, Price = 3000 },"#;
-        let sounds = super::written(script).into_iter();
+	{ Key = "Duck", SoundId = 99644023500630, Price = 3000 },
+	Horn = "rbxasset://Renium-0a/1b.ogg",
+	Step = "rbxasset://sounds/step.mp3","#;
+        let horn = ("audio/horn.ogg".to_string(), "horn".into());
+        let staged = [("rbxasset://Renium-0a/1b.ogg".to_string(), horn)].into();
+        let sounds = super::written(script, &staged).into_iter();
         assert_eq!(
             Vec::from_iter(sounds.map(|sound| sound.title)),
             [
                 "Theme 1837863083",
                 "Enum.Material.Grass 9118685591",
                 "Enum.Material.Grass 9118686853",
-                "99644023500630"
+                "99644023500630",
+                "Horn audio/horn.ogg"
             ]
         );
     }

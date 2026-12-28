@@ -281,6 +281,9 @@ act("Fruit Panel", { { type = "click", path = "Fruit" } })
 act("Fruit Panel", { { type = "text", text = "s" } })
 same("text in a box clicked before", fruit.Text, "Kiwis")
 
+grown.Text = string.rep("é", 100)
+same("a long text, cut between two letters", plugins.panel({ panel = "Fruit Panel" }).shows[4], `Said "{string.rep("é", 59)}..."`)
+
 clock = 95
 act("Fruit Panel", { { type = "click", path = "Fruit" }, { type = "text", text = "Plum" }, { type = "wait-for", path = "Plum is ripe and not grew Kiwi", ms = 20000 } })
 assert(clock < 105, "a wait ends with its condition")

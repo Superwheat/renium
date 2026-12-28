@@ -362,6 +362,12 @@ pub(crate) fn configure(cli: &Cli) {
     }
 }
 
+/// For the helper in a Studio's Wine, whose log goes into that of Renium.
+#[cfg(windows)]
+pub(crate) fn log_everything() {
+    LOG_LEVEL.store(5, Ordering::Relaxed);
+}
+
 pub(crate) fn global_log_enabled(level: u8) -> bool {
     LOG_LEVEL.load(Ordering::Relaxed) >= level
 }

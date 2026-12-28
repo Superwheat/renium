@@ -236,7 +236,7 @@ fn begin_observation(
         is_studio_program(&studio.name),
         "Attribute observation target is not Studio"
     );
-    let window = capture_window(pid, title)?;
+    let window = memory.window(title)?;
     let layout = package_layout(&studio.path)?;
     verify_loaded_image(&memory, studio, layout.image_stamp)?;
     let mut model = active_data_model(pid, &memory, studio, &layout, title)?;
@@ -262,17 +262,6 @@ fn begin_observation(
         64,
     )?;
     let parent = properties::parent_offset(&memory, &model)?;
-    let roots = model
-        .roots
-        .iter()
-        .map(|entry| {
-            Ok((
-                *entry,
-                read_instance_class(&memory, entry.instance, model.layout)
-                    .context("Service class changed")?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let relay = relay_path
         .map(|path| -> Result<_> {
             anyhow::ensure!(
@@ -313,27 +302,12 @@ fn begin_observation(
             Ok((target, offset, studio.base + relay.fire))
         })
         .transpose()?;
-    model.roots = select_capture_roots(&roots, services)?;
+    model.roots = select_capture_roots(services, |class| service_roots(&memory, &model, class))?;
     let serializer = serializer_trace(&studio.path)?;
     drop(search);
     let helper = ensure_helper_loaded(&memory, &modules)?;
     let entry = helper.export("ReniumObserveAttributesLease")?;
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| anyhow::anyhow!("Cannot create observation nonce: {error}"))?;
-    let directory = std::env::temp_dir().join("renium-native");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!(
-        "attributes-{pid}-{:032x}.tmp",
-        u128::from_le_bytes(nonce)
-    ));
-    let transport = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .share_mode(7)
-        .custom_flags(0x04000000)
-        .open(&path)?;
+    let (path, transport) = transport_file("attributes", pid)?;
     let stop = event(true)?;
     let ready = event(true)?;
     let host = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, std::process::id()) };

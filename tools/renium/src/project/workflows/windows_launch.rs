@@ -15,8 +15,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -34,6 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::studio::native::serializer::host;
 use crate::system::LockRecover;
+use crate::system::processes::{self, Process};
 
 /// How a Studio that answers its messages is asked, and how long, in ms.
 const ANSWER: (u32, u32) = (SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000);
@@ -691,8 +691,8 @@ pub(crate) fn watch_and_protect_children(
         let mut known = baseline;
         known.insert(parent_pid);
         loop {
-            let entries = snapshot_process_entries();
-            for pid in new_child_studio_pids(&entries, &mut known) {
+            let running = processes::running().unwrap_or_default();
+            for pid in new_child_studio_pids(&running, &mut known) {
                 if let Some(guard) = guard.clone() {
                     std::thread::spawn(move || arm_started(pid, &guard));
                 }
@@ -751,9 +751,8 @@ pub(crate) fn without_panels(pid: u32) -> impl Sized + use<> {
 /// answers them, so a test loads that one then.
 fn note_tools() {
     static TOOLS: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
-    let runs = snapshot_process_entries()
-        .iter()
-        .any(|(_, _, name)| name.eq_ignore_ascii_case("StudioMCP.exe"));
+    let running = processes::running().unwrap_or_default();
+    let runs = (running.iter()).any(|one| one.name.eq_ignore_ascii_case("StudioMCP.exe"));
     let mut tools = TOOLS.lock_recover();
     if runs != tools.is_some() {
         *tools = runs.then(|| Box::new(named_event("studio-tools")) as _);
@@ -777,50 +776,19 @@ pub(crate) fn protect_children(pid: u32, starts: bool, early_players: bool) -> R
     static GUARD: Mutex<Option<ChildLaunchGuard>> = Mutex::new(None);
     *GUARD.lock_recover() = starts.then(|| {
         let mut known = HashSet::from([pid]);
-        new_child_studio_pids(&snapshot_process_entries(), &mut known);
+        new_child_studio_pids(&processes::running().unwrap_or_default(), &mut known);
         watch_and_protect_children(pid, known, early_players)
     });
     Ok(())
 }
 
-fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return Vec::new();
-    }
-    let _close = crate::system::files::OnDrop::new(|| unsafe {
-        CloseHandle(snapshot);
-    });
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut out = Vec::new();
-    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
-        loop {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            out.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
-            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn new_child_studio_pids(entries: &[(u32, u32, String)], known: &mut HashSet<u32>) -> Vec<u32> {
+fn new_child_studio_pids(running: &[Process], known: &mut HashSet<u32>) -> Vec<u32> {
     let mut discovered = Vec::new();
     loop {
         let mut added = false;
-        for (pid, parent_pid, name) in entries {
-            if known.contains(parent_pid)
-                && crate::studio::is_studio_program(name)
-                && known.insert(*pid)
-            {
-                discovered.push(*pid);
+        for process in running {
+            if known.contains(&process.parent) && process.is_studio() && known.insert(process.pid) {
+                discovered.push(process.pid);
                 added = true;
             }
         }
@@ -896,6 +864,11 @@ mod tests {
     #[test]
     fn panels_for_people_wait_until_one_comes() {
         native_test_passes("renium-panels-test.exe");
+    }
+
+    #[test]
+    fn a_task_of_a_test_does_not_wait_for_good_for_a_mesh() {
+        native_test_passes("renium-mesh-wait-test.exe");
     }
 
     #[test]
@@ -1010,18 +983,23 @@ mod tests {
 
     #[test]
     fn child_studio_watcher_finds_only_new_studio_descendants() {
-        let entries = vec![
-            (100, 1, "RobloxStudioBeta.exe".to_string()),
-            (101, 100, "RobloxStudioBeta.exe".to_string()),
-            (102, 100, "RobloxStudioBeta.exe".to_string()),
-            (103, 102, "RobloxStudioBeta.exe".to_string()),
-            (104, 100, "cmd.exe".to_string()),
-            (105, 101, "RobloxStudioBeta.exe".to_string()),
-            (200, 1, "RobloxStudioBeta.exe".to_string()),
-            (201, 200, "RobloxStudioBeta.exe".to_string()),
-        ];
+        let running = [
+            (100, 1, "RobloxStudioBeta.exe"),
+            (101, 100, "RobloxStudioBeta.exe"),
+            (102, 100, "RobloxStudioBeta.exe"),
+            (103, 102, "RobloxStudioBeta.exe"),
+            (104, 100, "cmd.exe"),
+            (105, 101, "RobloxStudioBeta.exe"),
+            (200, 1, "RobloxStudioBeta.exe"),
+            (201, 200, "RobloxStudioBeta.exe"),
+        ]
+        .map(|(pid, parent, name)| Process {
+            pid,
+            parent,
+            name: name.to_string(),
+        });
         let mut known = HashSet::from([100, 101]);
-        assert_eq!(new_child_studio_pids(&entries, &mut known), [102, 103, 105]);
-        assert!(new_child_studio_pids(&entries, &mut known).is_empty());
+        assert_eq!(new_child_studio_pids(&running, &mut known), [102, 103, 105]);
+        assert!(new_child_studio_pids(&running, &mut known).is_empty());
     }
 }

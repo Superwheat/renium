@@ -3,10 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use super::console::{self, REPORTED_NAMES};
+use super::looks::REMEMBERED;
 use super::own_lines;
 use crate::automation::Failure;
 use crate::daemon::{emit_last_notice, request_caller};
@@ -28,6 +30,8 @@ enum Kind {
     Player,
     /// A chunk that had left something running was removed.
     Ended,
+    /// What a player hears as wrong.
+    Sound,
 }
 
 struct Item {
@@ -103,19 +107,24 @@ struct Runtime {
     items: Vec<Item>,
     /// The agents that worked in it.
     agents: HashSet<String>,
+    noted: Instant,
 }
 
 static HEARD: Mutex<Vec<Runtime>> = Mutex::new(Vec::new());
 
 /// Notes what a runtime of the Edit window `window` told.
 pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
-    let mut runtimes = HEARD.lock_recover();
+    note_in(&mut HEARD.lock_recover(), window, info, news);
+}
+
+fn note_in(runtimes: &mut Vec<Runtime>, window: &str, info: &BridgeInfoPayload, news: &Value) {
     let known = runtimes
         .iter()
         .position(|runtime| runtime.id == info.runtime_id);
     let index = known.unwrap_or_else(|| {
         if runtimes.len() >= RUNTIMES {
-            runtimes.remove(0);
+            let silent = (0..runtimes.len()).min_by_key(|index| runtimes[*index].noted);
+            runtimes.remove(silent.unwrap_or_default());
         }
         runtimes.push(Runtime {
             id: info.runtime_id.clone(),
@@ -125,10 +134,12 @@ pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
             player: String::new(),
             items: Vec::new(),
             agents: HashSet::new(),
+            noted: Instant::now(),
         });
         runtimes.len() - 1
     });
     let runtime = &mut runtimes[index];
+    runtime.noted = Instant::now();
     runtime.player.clone_from(&info.player_name);
     for told in news.as_array().into_iter().flatten() {
         let text = |field: &str| told[field].as_str().map(str::to_string);
@@ -147,6 +158,7 @@ pub(crate) fn note(window: &str, info: &BridgeInfoPayload, news: &Value) {
             kind: match told["kind"].as_str() {
                 Some("player") => Kind::Player,
                 Some("ended") => Kind::Ended,
+                Some("sound") => Kind::Sound,
                 _ => Kind::Error,
             },
             message,
@@ -166,6 +178,35 @@ fn says(answer: &Value, text: &str) -> bool {
         Value::Object(fields) => fields.values().any(|item| says(item, text)),
         _ => false,
     }
+}
+
+pub(super) fn without_numbers(line: &str) -> String {
+    line.replace(|letter: char| letter.is_ascii_digit() || letter == '.', "")
+}
+
+/// Whether a text of `answer` holds `line`, which is without its numbers.
+fn says_alike(answer: &Value, line: &str) -> bool {
+    match answer {
+        Value::String(told) => without_numbers(told).contains(line),
+        Value::Array(items) => items.iter().any(|item| says_alike(item, line)),
+        Value::Object(fields) => fields.values().any(|item| says_alike(item, line)),
+        _ => false,
+    }
+}
+
+/// Whether an agent was told `line`, which is without its numbers, in the last
+/// minutes, of whichever Play and player.
+fn told_lately(agent: &str, line: String) -> bool {
+    static TOLD: Mutex<Vec<(Instant, String, String)>> = Mutex::new(Vec::new());
+    let mut told = TOLD.lock_recover();
+    told.retain(|(at, _, _)| at.elapsed() < REMEMBERED);
+    let known = told
+        .iter()
+        .any(|(_, by, known)| by == agent && *known == line);
+    if !known {
+        told.push((Instant::now(), agent.to_string(), line));
+    }
+    known
 }
 
 /// Tells the agent of this request, after its answer, what it has not heard of
@@ -251,7 +292,13 @@ fn untold(
                     "[ended] What {} connected or scheduled ended: a chunk is kept for 120 s, with `--detach NAME` for longer",
                     item.message
                 )),
-                Kind::Player | Kind::Ended => {}
+                Kind::Sound if live && told == 0 => {
+                    let line = without_numbers(item.first_line());
+                    if !says_alike(answer, &line) && !told_lately(agent, line) {
+                        lines.push(format!("[sound] {}", item.first_line()));
+                    }
+                }
+                Kind::Player | Kind::Ended | Kind::Sound => {}
                 Kind::Error => {
                     let raw = item.first_line();
                     let shown = own_lines::console_line(raw);
@@ -285,7 +332,7 @@ fn untold(
             let mut agents = runtime.agents.iter();
             item.kind == Kind::Error && agents.any(|agent| item.told(agent) == 0)
         };
-        runs(&runtime.id) || runtime.items.iter().any(unheard)
+        runtime.window != window || runs(&runtime.id) || runtime.items.iter().any(unheard)
     });
     drop(heard);
     if !fresh.is_empty() {
@@ -402,6 +449,10 @@ pub(super) fn split_told(
 mod tests {
     use super::*;
 
+    /// They share what was heard, and one that ends its runtimes takes those of
+    /// another that nobody has heard of yet.
+    static TURN: Mutex<()> = Mutex::new(());
+
     fn told_by(window: &str, id: &str, role: &str, news: Value) {
         let info = BridgeInfoPayload {
             runtime_id: id.to_string(),
@@ -430,6 +481,7 @@ mod tests {
 
     #[test]
     fn each_agent_that_works_in_a_play_hears_once() {
+        let _turn = TURN.lock_recover();
         let window = "news-once";
         server(
             window,
@@ -451,7 +503,24 @@ mod tests {
     }
 
     #[test]
+    fn a_play_that_still_tells_something_is_not_forgotten() {
+        let mut runtimes = Vec::new();
+        for other in 0..RUNTIMES * 2 {
+            for runtime_id in ["long".to_string(), format!("other-{other}")] {
+                let info = BridgeInfoPayload {
+                    runtime_id,
+                    ..BridgeInfoPayload::default()
+                };
+                note_in(&mut runtimes, "window", &info, &json!([]));
+            }
+        }
+        assert_eq!(runtimes.len(), RUNTIMES);
+        assert_eq!(runtimes[0].id, "long");
+    }
+
+    #[test]
     fn what_comes_every_frame_is_told_again_at_ten_times() {
+        let _turn = TURN.lock_recover();
         let window = "news-often";
         let mut told = Vec::new();
         for count in [1, 5, 9, 12, 40, 90, 91, 899, 900] {
@@ -463,6 +532,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_holds_the_error_is_enough() {
+        let _turn = TURN.lock_recover();
         let window = "news-answer";
         let raw = "ServerScriptService.__ReniumServerRunner_7 cost.luau:85: broken";
         server(window, json!([error(1, raw, 1)]));
@@ -477,6 +547,7 @@ mod tests {
 
     #[test]
     fn an_agent_knows_its_own_chunk() {
+        let _turn = TURN.lock_recover();
         let window = "news-own";
         let mut mine = error(
             1,
@@ -499,6 +570,7 @@ mod tests {
 
     #[test]
     fn the_last_errors_of_a_play_are_told_after_it() {
+        let _turn = TURN.lock_recover();
         let window = "news-ended";
         let gone = |_: &str| false;
         server(window, json!([error(1, "Main:3: broken", 1)]));
@@ -523,6 +595,7 @@ mod tests {
 
     #[test]
     fn a_stop_names_the_errors_told_before_in_short() {
+        let _turn = TURN.lock_recover();
         let window = "news-stop";
         let named = |id: u64| error(id, &format!("Main:{id}: broken"), id);
         server(window, json!((1..=5).map(named).collect::<Vec<_>>()));
@@ -550,7 +623,32 @@ mod tests {
     }
 
     #[test]
+    fn what_is_wrong_with_a_sound_is_told_once_for_all_plays() {
+        let _turn = TURN.lock_recover();
+        let play = |window: &str, volume: &str| {
+            let text = format!("Workspace.Horn: cut off at volume {volume}; fade it out first");
+            told_by(
+                window,
+                window,
+                "play-client",
+                json!([{ "id": 1, "kind": "sound", "message": text }]),
+            );
+            text
+        };
+        let first = play("news-horn", "0.4");
+        assert_eq!(hears("news-horn", "horn"), [format!("[sound] {first}")]);
+        play("news-horn2", "0.31");
+        assert!(hears("news-horn2", "horn").is_empty(), "the next Play");
+        let answer = Ok(json!({ "soundsWrong": [first] }));
+        let told = untold("news-horn2", true, None, &answer, "horn2", |_| true);
+        assert!(told.is_empty(), "the recording says it");
+        play("news-horn3", "0.2");
+        assert_eq!(hears("news-horn3", "horn2").len(), 1);
+    }
+
+    #[test]
     fn an_error_that_comes_back_in_the_next_play_is_told_again() {
+        let _turn = TURN.lock_recover();
         let window = "news-again";
         let play = |launch: &str| {
             let info = BridgeInfoPayload {

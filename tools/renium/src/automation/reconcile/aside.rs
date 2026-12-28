@@ -9,9 +9,20 @@ use crate::system::files::atomic_write_note;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Kept {
     service: String,
-    files: BTreeMap<PathBuf, String>,
+    files: PathMap<String>,
     /// Whether the last capture found nothing there that the files cannot say.
     said: bool,
+    /// What the files held when a sync told that they cannot say it.
+    #[serde(default)]
+    told: Option<BTreeMap<PathBuf, String>>,
+}
+
+fn digests(root: &Path, path: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    let files = collect_publish_hashes(root, &[path.to_path_buf()])?;
+    let digests = files
+        .iter()
+        .filter_map(|(file, state)| Some((file.clone(), publish_digest(Some(state))?.to_string())));
+    Ok(digests.collect())
 }
 
 /// Each by the path of the file or folder in the project.
@@ -20,13 +31,6 @@ pub(crate) struct Aside(BTreeMap<PathBuf, Kept>);
 
 fn aside_path(state: &Path) -> PathBuf {
     state.with_extension("").with_extension("aside")
-}
-
-fn below<'a>(
-    files: &'a BTreeMap<PathBuf, String>,
-    path: &'a Path,
-) -> impl Iterator<Item = (&'a PathBuf, &'a String)> {
-    (files.range(path.to_path_buf()..)).take_while(move |(file, _)| file.starts_with(path))
 }
 
 impl Aside {
@@ -56,7 +60,7 @@ impl Aside {
 
     /// Gives `files`, the digests of a sync, those of the one before where it
     /// went past them.
-    pub(crate) fn put_back(&self, files: &mut BTreeMap<PathBuf, String>) {
+    pub(crate) fn put_back(&self, files: &mut PathMap<String>) {
         for (path, kept) in &self.0 {
             files.retain(|file, _| !file.starts_with(path));
             files.extend(kept.files.clone());
@@ -78,7 +82,7 @@ pub(crate) fn edited_aside(root: &Path, key: &str) -> Result<BTreeSet<PathBuf>> 
 }
 
 /// Has the next note of the last sync, one of a push, hold for those it `sent`.
-pub(super) fn sent_aside(state: &Path, sent: impl Fn(&Path) -> bool) -> Result<()> {
+pub(crate) fn sent_aside(state: &Path, sent: impl Fn(&Path) -> bool) -> Result<()> {
     let known = Aside::read(state)?;
     let mut aside = known.clone();
     for (path, kept) in &mut aside.0 {
@@ -104,36 +108,63 @@ pub(crate) fn settle_aside(root: &Path, key: &str, synced: &[PathBuf], sent: boo
     aside.write(&state)
 }
 
+/// Notes that a sync told what Studio changed of the `unheld`, so that what is
+/// edited in their files from now on is sent.
+pub(crate) fn told_aside(state: &Path, root: &Path, unheld: &[config::Unheld]) -> Result<()> {
+    let known = Aside::read(state)?;
+    let mut aside = known.clone();
+    for unheld in unheld {
+        if unheld.kind == config::UnheldKind::Changed
+            && let Some(kept) = aside.0.get_mut(&unheld.path)
+            && kept.told.is_none()
+        {
+            kept.told = Some(digests(root, &unheld.path)?);
+        }
+    }
+    if aside == known {
+        return Ok(());
+    }
+    aside.write(state)
+}
+
 /// Keeps what the `last` sync left in the files that a capture of `services`
-/// found `unheld`.
+/// found `unheld`, and finds those edited since a sync told of them.
 pub(crate) fn keep_aside(
     last: &SyncedFiles,
     root: &Path,
     services: &BTreeSet<String>,
-    unheld: &[config::Unheld],
+    unheld: &mut [config::Unheld],
 ) -> Result<()> {
     let known = Aside::read(&last.path)?;
     let mut aside = known.clone();
     for kept in aside.0.values_mut() {
         kept.said |= services.contains(&kept.service);
     }
-    let unsaid = (unheld.iter()).filter(|unheld| unheld.kind != config::UnheldKind::Unsent);
+    let unsaid = (unheld.iter_mut()).filter(|unheld| unheld.kind != config::UnheldKind::Unsent);
     for unheld in unsaid {
         let Ok(path) = unheld.path.strip_prefix(root) else {
             continue;
         };
         if let Some(kept) = aside.0.get_mut(path) {
             kept.said = false;
+            if let Some(told) = &kept.told
+                && *told != digests(root, path)?
+                && last.kept(path).is_some()
+            {
+                unheld.kind = config::UnheldKind::Edited;
+                unheld.note = None;
+            }
             continue;
         }
-        let files = below(&last.hashes, path)
+        let files = (last.hashes.at_and_below(path))
             .map(|(file, digest)| (file.clone(), digest.clone()))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<PathMap<_>>();
         if !files.is_empty() {
             let kept = Kept {
                 service: unheld.service.clone(),
                 files,
                 said: false,
+                told: None,
             };
             aside.0.insert(path.to_path_buf(), kept);
         }

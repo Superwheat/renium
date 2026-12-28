@@ -496,7 +496,7 @@ pub(crate) fn prepare_editor_settings_changes_from(
     by_changed: bool,
 ) -> Result<HashMap<PathBuf, PreparedEditorSettingsChange>> {
     let by_changed = by_changed && {
-        let paths = project_replacement_paths(current, previous);
+        let paths = unlike_paths(current, previous);
         super::push_flow::stores_read_of(true, &paths, current, previous)
             == StoresRead::ChangedOfBoth
     };
@@ -567,6 +567,7 @@ pub(crate) fn incremental_push_plan(
     };
     let carried = plan.as_ref().is_ok_and(|plan| {
         plan_reads_changed_alone(plan)
+            && plan.unread_referrers.is_empty()
             && (prepared.len() == 1 || plan.recreated_settings_ids.is_empty())
     });
     if carried || !prepared.values().any(unread) {
