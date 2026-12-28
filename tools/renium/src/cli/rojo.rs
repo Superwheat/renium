@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -172,7 +172,7 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
         "Renium keeps '{}' and Studio in sync, both ways, until you stop this with Ctrl+C.\nIts plugin connects by itself, there is no port to enter.",
         project_name(&loaded)
     );
-    let bridge = BridgeConnectionArgs::local(1.0);
+    let bridge = BridgeConnectionArgs::local(0.5);
     let ask = |operation, parameters| {
         daemon_result(
             operation,
@@ -184,17 +184,20 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
     };
     let own = if called_as_rojo() { "rojo" } else { "rbx" };
     let (mut told, mut started) = (String::new(), false);
-    // Two waits for the same thing differ in their seconds alone.
-    let words = |text: &str| text.replace(|letter: char| letter.is_ascii_digit(), "");
+    // Two waits for the same thing differ in their seconds and in how far
+    // Studio is, which comes last.
+    let words = |text: &str| {
+        let text = text.split(". ").take(2).collect::<String>();
+        text.replace(|letter: char| letter.is_ascii_digit(), "")
+    };
     let mut tell = |now: String| {
         if words(&now) != told {
             println!("{now}");
             told = words(&now);
         }
     };
-    let (mut rest, mut steady) = (LOOK_AGAIN, 0);
+    let (mut rest, mut steady, mut since) = (Duration::ZERO, 0, Instant::now());
     loop {
-        let mut wait = LOOK_AGAIN;
         let by = started.then(std::process::id);
         let running = ask(
             op::LIVE_STATUS,
@@ -205,12 +208,16 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
             Ok(status) if is_on(&status) => {
                 steady += 1;
                 if steady > 5 {
-                    rest = LOOK_AGAIN;
+                    rest = Duration::ZERO;
                 }
                 said(&status, own)
             }
             Ok(_) if started && !crate::automation::live::is_wanted(&loaded.root) => {
                 format!("Live Sync was turned off. `{own} lon` or starting this again turns it on")
+            }
+            Ok(_) if since.elapsed() < rest => {
+                thread::sleep(LOOK_AGAIN);
+                continue;
             }
             // It ends with its Studio, with the daemon and when the project
             // file changes, and goes on with what is there then.
@@ -226,8 +233,8 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
                 match ask(op::LIVE_START, start) {
                     Ok(status) => {
                         started = true;
-                        wait = rest;
-                        rest = REST_AT_MOST.min(rest * 2);
+                        since = Instant::now();
+                        rest = REST_AT_MOST.min(LOOK_AGAIN + rest * 2);
                         said(&status, own)
                     }
                     Err(error) => format!("Waiting for Studio: {error:#}"),
@@ -235,7 +242,7 @@ pub(crate) fn serve(args: RojoServeArgs, project: Option<&Path>) -> Result<()> {
             }
             Err(error) => format!("Waiting for Studio: {error:#}"),
         });
-        thread::sleep(wait);
+        thread::sleep(LOOK_AGAIN);
     }
 }
 
