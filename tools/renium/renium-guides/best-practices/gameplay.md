@@ -11,7 +11,7 @@ Good: the mechanic works with a player's real input, and everything else feels a
    - **Two players:** `stand(p2, me)`; `play --leave -p 2` and `play --add-players 1` for one who leaves or joins late.
    - **Several servers** (party, teleport, matchmaking, invites, weekly winners, first-win badge): `server()` in Edit, no Play, as the runtime guide shows. Lose what can be lost once each: `a.fail[ann] = 1` before the teleport, `a.crash()` after the queue is read, `skip(86400)` for midnight with two servers that both want to pay.
    - **Just spawned** (a pet, a car, a character): it may still settle, so read a series (`--sample`, `rec`) instead of one number.
-3. Let the player see it at once on the thing itself: a short tween, flash or change of color and one sound, in the lines that handle it anyway. A text only for what they cannot see (why it was refused, how long it still takes). Prompts, pickups and messages act like those the game has.
+3. One sign tells the player at once that it worked: the thing itself moves, changes color or sounds, in the lines that handle it. Particles, floating labels, camera moves and a script of its own for the looks only when asked. Prompts, pickups and messages act like those the game has.
 4. Tune in the running game (`lc "DriveConfig.Grip = 2"`, fields of modules only), then write the value into the file once.
 
 - `stand` turns the player's camera to where the character faces, a click on something in the world to that.

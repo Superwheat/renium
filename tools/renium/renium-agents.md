@@ -19,7 +19,7 @@ A page per kind of work: the calls that work best, the numbers agents get wrong,
 
 ## What to check, and when to stop
 
-Do what was asked and nothing more. How an asked thing looks and answers belongs to it: shapes, colors and materials of a finished game, and a sign at once, where it happens, for what a player does. The nearest thing of its kind in the game is the model for both: `rbx tr Workspace Map --depth 2 -F tree,props`, `rbx ui StarterGui.Shop`.
+Do what was asked and nothing more. How an asked thing looks and answers belongs to it: shapes, colors and materials of a finished game, and one sign when a player's action works: the thing itself moves, changes color or sounds, in the lines that handle it. No effects, view scripts or labels beyond that. The nearest thing of its kind in the game is the model: `rbx tr Workspace Map --depth 2 -F tree,props`, `rbx ui StarterGui.Shop`.
 
 Decide by eye and write it in one go. A picture shows in two seconds what takes a minute to work out in your head, and what is off there is one line to put right.
 
