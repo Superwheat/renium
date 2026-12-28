@@ -129,7 +129,7 @@ jobs:
       - name: Build the candidate CLI
         env:
           CARGO_BUILD_JOBS: "4"
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: "0"
         run: |
           rm -f probes.json mac.txt
           cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
