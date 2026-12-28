@@ -221,14 +221,46 @@ pub(crate) fn rows_by_id(
     rows
 }
 
+/// The place of each of `instances` among those that get its parent in Studio,
+/// which has `held`, and them at the rows `stood`: what keeps its parent comes
+/// first, what moved follows, and what is new comes last. What moved goes by
+/// its place in the tree, since two copies whose siblings stand alike can hold
+/// their rows in different orders.
+pub(crate) fn places_in_studio(
+    instances: &[SettingsBytecodeInstance],
+    (held, stood): (&[SettingsBytecodeInstance], &[Option<usize>]),
+) -> Vec<(usize, usize)> {
+    let mut moved = Vec::new();
+    let places = (instances.iter().zip(stood).enumerate()).map(|(row, (instance, was))| {
+        let Some(was) = *was else {
+            return (2, row);
+        };
+        let parent = instance.parent_index.map(|parent| stood[parent]);
+        if parent == held[was].parent_index.map(Some) {
+            return (0, was);
+        }
+        moved.push((row, was));
+        (1, 0)
+    });
+    let mut places = places.collect::<Vec<_>>();
+    moved.sort_by_cached_key(|(_, was)| {
+        let above = std::iter::successors(Some(*was), |row| held[*row].parent_index);
+        let mut above = above.collect::<Vec<_>>();
+        above.reverse();
+        above
+    });
+    for (place, (row, _)) in moved.into_iter().enumerate() {
+        places[row].1 = place;
+    }
+    places
+}
+
 /// Studio puts an instance that gets a new parent after the children that
 /// parent already has, and a store counts same-named siblings in document
-/// order. This gives `document` the order Studio ends up with: the instances
-/// that have the parent they have in `before` come first and the ones whose
-/// parent changed follow, both in the order `before` holds them, and the
-/// ones `before` does not hold come last. An instance that would then sit
-/// before its parent follows the parent instead, ahead of the parent's later
-/// children. Returns the new index of every old index when the order changed.
+/// order. This gives `document` the order Studio ends up with from `before`
+/// (`places_in_studio`). An instance that would then sit before its parent
+/// follows the parent instead, ahead of the parent's later children. Returns
+/// the new index of every old index when the order changed.
 pub(crate) fn order_reparented_instances_last(
     document: &mut SettingsBytecode,
     before: &SettingsBytecode,
@@ -247,24 +279,12 @@ pub(crate) fn order_reparented_instances_last(
         return None;
     }
     let stood = rows_by_id(&document.instances, &before.instances);
-    let mut order = (document.instances.iter().zip(&stood).enumerate())
-        .map(|(index, (instance, was))| {
-            let key = match was {
-                Some(was) => {
-                    let parent = instance.parent_index.map(|parent| stood[parent]);
-                    let same = parent == before.instances[*was].parent_index.map(Some);
-                    (usize::from(!same), *was)
-                }
-                None => (2, index),
-            };
-            (key, index)
-        })
-        .collect::<Vec<_>>();
-    order.sort_unstable();
-    let count = order.len();
-    let order = order.into_iter().map(|(_, index)| index);
+    let places = places_in_studio(&document.instances, (&before.instances, &stood));
+    let count = places.len();
+    let mut order = (0..count).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|index| places[*index]);
     let parent_of = |index: usize| document.instances[index].parent_index;
-    let arranged = after_their_parents(order, count, parent_of);
+    let arranged = after_their_parents(order.into_iter(), count, parent_of);
     arrange(document, &arranged)
 }
 

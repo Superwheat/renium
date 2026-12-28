@@ -19,7 +19,9 @@ use crate::settings::bytecode::{
 use crate::settings::equivalence::{
     canonicalize_instances, settings_documents_positionally_equivalent,
 };
-use crate::settings::instance::{arrange, order_reparented_instances_last, rows_by_id};
+use crate::settings::instance::{
+    arrange, order_reparented_instances_last, places_in_studio, rows_by_id,
+};
 use crate::settings::tree::{editor_service_root_index, settings_children_by_parent};
 use crate::snapshot::export::is_store_path;
 use crate::snapshot::types::ServiceState;
@@ -449,24 +451,18 @@ pub(super) fn disorder(files: &SettingsBytecode, studio: &SettingsBytecode) -> O
     }
     let stood = rows_by_id(&files.instances, &studio.instances);
     let mut last = vec![None; files.instances.len()];
-    let mut places = Vec::with_capacity(files.instances.len());
+    let mut places = places_in_studio(&files.instances, (&studio.instances, &stood));
     let (mut replaced, mut holders) = (Vec::new(), ahash::AHashSet::new());
-    for (row, instance) in files.instances.iter().enumerate() {
-        let place = match stood[row].map(|was| (was, &studio.instances[was])) {
-            Some((at, was)) if was.class_name == instance.class_name => {
-                let parent = instance.parent_index.and_then(|parent| stood[parent]);
-                (usize::from(parent != was.parent_index), at)
-            }
-            // Another class is another instance, put behind the rest.
-            Some((at, _)) => {
-                replaced.push(at);
-                (2, row)
-            }
-            None => (2, row),
-        };
-        places.push(place);
+    for (row, (instance, place)) in files.instances.iter().zip(&mut places).enumerate() {
+        // Another class is another instance, put behind the rest.
+        if let Some(at) = stood[row]
+            && studio.instances[at].class_name != instance.class_name
+        {
+            replaced.push(at);
+            *place = (2, row);
+        }
         if let Some(parent) = instance.parent_index
-            && last[parent].replace(place) > Some(place)
+            && last[parent].replace(*place) > Some(*place)
         {
             holders.insert(parent);
         }
@@ -1493,6 +1489,10 @@ fn put_placed_behind(stood: &mut SettingsBytecode, [now, files]: [&SettingsBytec
             }
         }
     }
+    for (instance, row) in now.instances.iter().zip(&rows) {
+        let parent = instance.parent_index.and_then(|parent| rows[parent]);
+        stood.instances[row.expect("each has its row above")].parent_index = parent;
+    }
     if !std::ptr::eq(now, files) && placed.len() > 1 {
         let at = rows_by_id(&stood.instances, &files.instances);
         placed.sort_by_key(|row| at[*row]);
@@ -1991,7 +1991,7 @@ fn what_a_push_brings_back_stands_last_in_studio() {
 /// siblings, for the order kept beside the last sync as for a held copy.
 #[test]
 fn what_jumped_tells_studios_order() {
-    use crate::tests::support::{SimRng, run_seeds, temp_dir};
+    use crate::tests::support::{SimRng, run_seeds_and, temp_dir};
     use std::sync::atomic::{AtomicUsize, Ordering};
     type Lists = Vec<Vec<(String, &'static str)>>;
 
@@ -2075,7 +2075,8 @@ fn what_jumped_tells_studios_order() {
         entries: [(path.clone(), SnapshotEntry::file(store))].into(),
     };
     let jumped = AtomicUsize::new(0);
-    run_seeds(200, |seed, log| {
+    // In 287 a push moves some from two parents under a third.
+    run_seeds_and(200, &[287], |seed, log| {
         let mut rng = SimRng(seed);
         let folder = temp_dir("jumped");
         let state = folder.join("pair.pull.rmp");
