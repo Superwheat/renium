@@ -309,16 +309,18 @@ impl Jumps {
             return;
         }
 
-        // Something quick is at another place in the next picture.
-        let goes_on = |other: Option<&&Seen>| {
+        let is_camera = blocks.len() > BLOCKS / 4;
+        let sides = [before.first(), after.first()];
+        // Something quick is at another place in the next picture, where all was
+        // quiet until then.
+        let goes_on = |to: usize| {
             let moved = (0..BLOCKS).filter(|block| {
-                let change = other.map_or(0.0, |other| other.change[*block]);
-                change >= 0.5 * strength && change >= 2.0 * this.change[*block]
+                let [to, from] =
+                    [to, 1 - to].map(|side| sides[side].map_or(0.0, |other| other.change[*block]));
+                to >= 0.5 * strength && to >= 2.0 * from.max(this.change[*block])
             });
             moved.count() * 5 >= blocks.len() * 2
         };
-        let is_camera = blocks.len() > BLOCKS / 4;
-        let sides = [before.first(), after.first()];
         // What moves changes what is beside it a picture earlier or later, much or,
         // unless it is the camera, more than on the other side of this moment.
         let passes = |blocks: &[usize]| {
@@ -335,7 +337,7 @@ impl Jumps {
             let changed = this.change.iter().map(|change| *change > LEAST);
             heaviest(&changed.collect::<Vec<_>>(), &held).0
         };
-        if passes(&blocks) || sides.into_iter().any(goes_on) || passes(&whole()) {
+        if passes(&blocks) || (0..2).any(goes_on) || passes(&whole()) {
             return;
         }
 
@@ -520,6 +522,15 @@ mod tests {
             vec![([left, 100, 80, 80], 230)]
         });
         assert_eq!(astray, [(20, Kind::Shows(1))]);
+        // Beside sparks that never rest but in that very picture.
+        let sparks = film(40, 0, |picture| {
+            let bright = 100 + (45 * (picture - u32::from(picture == 20)) % 130) as u8;
+            let spark = |at: usize| ([400, 100 + 40 * at, 40, 20], bright);
+            let mut all = (0..6).map(spark).collect::<Vec<_>>();
+            all.extend((picture == 20).then_some(([100, 100, 40, 40], 130)));
+            all
+        });
+        assert_eq!(sparks, [(20, Kind::Shows(1))]);
     }
 
     #[test]
