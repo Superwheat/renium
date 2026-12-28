@@ -781,7 +781,8 @@ fn build_project_sourcemap_from_source(
     }
     if let Some((loaded, projection)) = projected {
         inject_projected_transform_sourcemap_nodes(&mut root, loaded, projection);
-        rewrite_projected_sourcemap_paths(&mut root, loaded, projection, &mut Vec::new())?;
+        let sources = &mut config::StagedSources::of(loaded)?;
+        rewrite_projected_sourcemap_paths(&mut root, (loaded, projection), sources, &mut vec![])?;
     }
 
     Ok(root)
@@ -835,8 +836,8 @@ fn inject_projected_transform_sourcemap_nodes(
 
 fn rewrite_projected_sourcemap_paths(
     node: &mut SourcemapNode,
-    loaded: &config::LoadedProject,
-    projection: &config::ProjectionStage,
+    (loaded, projection): (&config::LoadedProject, &config::ProjectionStage),
+    sources: &mut config::StagedSources<'_>,
     target: &mut Vec<String>,
 ) -> Result<()> {
     if let Some(source) = projection.transformed_source_for_target(target) {
@@ -845,13 +846,13 @@ fn rewrite_projected_sourcemap_paths(
         }
     } else {
         for file_path in &mut node.file_paths {
-            let source = config::staged_path_to_project_source(loaded, Path::new(file_path))?;
+            let source = sources.source_of(Path::new(file_path))?;
             *file_path = path_to_sourcemap_relative(&loaded.root, &source);
         }
     }
     for child in &mut node.children {
         target.push(child.name.clone());
-        rewrite_projected_sourcemap_paths(child, loaded, projection, target)?;
+        rewrite_projected_sourcemap_paths(child, (loaded, projection), sources, target)?;
         target.pop();
     }
     Ok(())

@@ -13,6 +13,7 @@
 #if defined(__arm64__)
 #include "renium_mesh_wait_macos.h"
 #include "renium_panels_macos.h"
+#include "renium_saves_macos.h"
 #include "renium_settings_wait.h"
 #endif
 #include "renium_players_macos.h"
@@ -303,6 +304,31 @@ extern "C" void ReniumReleasePanelsAfter(int connection)
     renium_panels::releaseAfter(connection);
 #else
     close(connection);
+#endif
+}
+
+// Kind 1 separates the saves of this Studio and its tests as the order says, and
+// kind 2 ends that.
+const char* ReniumSaves(const std::string& order, unsigned kind, std::uint64_t& port)
+{
+#if defined(__arm64__)
+    const char* problem = kind == 1 ? renium_saves::start(order) : kind == 2 ? renium_saves::stop() : nullptr;
+    const auto* target = renium_saves::target.load();
+    port = target ? target->port : 0;
+    return problem;
+#else
+    (void)order, (void)kind, (void)port;
+    return "separate saves need a Mac with an Apple chip";
+#endif
+}
+
+extern "C" bool ReniumTakeOverSaves()
+{
+#if defined(__arm64__)
+    const char* order = getenv(renium_saves::kOrder);
+    return !order || !renium_saves::start(order);
+#else
+    return true;
 #endif
 }
 

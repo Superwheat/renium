@@ -38,6 +38,18 @@ local FLOAT32_FINGERPRINT_BUFFER = buffer.create(4)
 local CAMERA_FOV_PROPERTIES = { fieldofview = true, diagonalfieldofview = true, maxaxisfieldofview = true }
 -- A Decal's ColorMapContent mirrors TextureContent, so Studio signals both for one write.
 local DECAL_COLOR_MAP_PROPERTIES = { colormap = true, colormapcontent = true }
+-- Other views of the turn or place that is saved.
+local AXIS_VIEWS = {
+	axis = true, secondaryaxis = true, worldaxis = true, worldsecondaryaxis = true, primaryaxis = true, lookatposition = true,
+}
+local function axisViewOf(instance: Instance, loweredName: string): string?
+	if not AXIS_VIEWS[loweredName] then
+		return nil
+	end
+	return if instance.ClassName == "DragDetector" then "Orientation"
+		elseif instance.ClassName == "AlignOrientation" or instance:IsA("Attachment") then "CFrame"
+		else nil
+end
 local DESCRIPTION_PARTS = { BodyPartDescription = true, AccessoryDescription = true }
 local NIL_PROPERTY_BASELINE = {}
 
@@ -146,6 +158,7 @@ local ALWAYS_IGNORED_PROPERTIES: { [string]: boolean } = {
 	absolutecanvassize = true,
 	absolutewindowsize = true,
 	contenttext = true,
+	currentangle = true,
 	textbounds = true,
 	textfits = true,
 	assemblycenterofmass = true,
@@ -242,6 +255,7 @@ type State = {
 	expectedTags: ExpectedInstanceEvents,
 	expectedFreshInstances: { [Instance]: boolean },
 	expectedDescriptions: { [Instance]: boolean },
+	written: { [Instance]: { [string]: boolean } },
 	goneUnseen: { [Instance]: boolean },
 	expectedGeneration: number,
 	luaSourceDescendantCounts: { [Instance]: number },
@@ -404,6 +418,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		expectedTags = {},
 		expectedFreshInstances = {},
 		expectedDescriptions = {},
+		written = {},
 		-- Came and left again before its arrival was reported.
 		goneUnseen = setmetatable({}, { __mode = "k" }) :: any,
 		expectedGeneration = 0,
@@ -471,8 +486,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- what no service answers for (an instance entering a service from outside
 	-- every synced one, a tag created or retired). A proof copies the counts,
 	-- so a later one tells which services moved between the two.
-	-- `created` is the highest creation number a proof's probe took.
-	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1 }
+	-- `created` is the highest creation number a proof's probe took, and `events`
+	-- counts every attribute event of a service.
+	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1, events = {} }
+	-- Own writes count too, and what comes while nothing is tracked: a copy of
+	-- the service taken before is out of date.
+	function api.attributeGeneration(serviceName: string): number
+		return proofLedger.events[serviceName] or 0
+	end
 	-- `pulled` is the proof of the last pull, which answers the next one through
 	-- the proofs of the pushes between them.
 	local proofNotes: { [string]: any } = { pulled = nil }
@@ -1109,10 +1130,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return false
 		end
 		-- An instance that left the service since stands nowhere in it.
-		local function placed(service: string, instance: Instance, kind: string): any
+		local function placed(service: string, instance: Instance, kind: string, paths: any): any
 			local segments, ordinals = nil, nil
 			if proofServiceOf(instance) == service then
-				segments, ordinals = BridgeIdentity.getRefPathParts(instance)
+				segments, ordinals = BridgeIdentity.getRefPathParts(instance, paths)
 			end
 			return if segments == nil then nil else { pathSegments = segments, pathOrdinals = ordinals, kind = kind }
 		end
@@ -1158,8 +1179,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					end
 				end
 			end
+			-- One alone counts the siblings ahead of it faster than all of them.
+			local paths = if next(kinds, next(kinds)) ~= nil then BridgeIdentity.newPathSnapshot() else nil
 			for instance, kind in pairs(kinds) do
-				local entry = placed(service, instance, kind)
+				local entry = placed(service, instance, kind, paths)
 				if entry ~= nil then
 					-- With the instance's identity a pull may then capture it alone.
 					local names = named[instance]
@@ -1186,7 +1209,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			if type(entries) == "table" then
 				for instance in pairs(entries.children) do
-					list[#list + 1] = placed(service, instance, "children")
+					list[#list + 1] = placed(service, instance, "children", paths)
 				end
 				local function members(kind: string, ids: { [string]: boolean })
 					local entry = { pathSegments = { service }, pathOrdinals = { 1 }, kind = kind, debugIds = {} }
@@ -1695,6 +1718,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	function api.expectPropertyEvent(instance: Instance, propertyName: string, value: any)
+		api.noteWriting(instance)
 		expectDescription(if DESCRIPTION_PARTS[instance.ClassName] then instance.Parent else instance)
 		propertyName = RbxDomModule.getContentPropertyAliases(instance.ClassName)[string.lower(propertyName)] or propertyName
 		if string.lower(propertyName) == "enabled" and instance:IsA("BaseScript") and type(value) == "boolean" then
@@ -1765,6 +1789,38 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			false,
 			nil
 		)
+	end
+
+	do
+		local NONE_BESIDE = {}
+		local writings = 0
+		-- Once this thread is through and no setter ran since the last look, so that
+		-- all signals of the last one came, also in a place that defers them.
+		local function forgetWritten(count: number)
+			task.defer(function()
+				if count == writings then
+					writings, state.written = 0, {}
+				else
+					forgetWritten(writings)
+				end
+			end)
+		end
+
+		-- Called ahead of a setter: what else it changes of `instance` is no edit:
+		-- the value `beside`, a view of what it writes, or one that raises an event
+		-- and is not known to have changed.
+		function api.noteWriting(instance: Instance, beside: string?)
+			local names = state.written[instance] or NONE_BESIDE
+			if beside ~= nil and not names[beside] then
+				names = table.clone(names)
+				names[beside] = true
+			end
+			state.written[instance] = names
+			writings += 1
+			if writings == 1 then
+				forgetWritten(0) -- the setter is yet to run, and its signals come after the first look
+			end
+		end
 	end
 
 	function api.expectAttributeEvent(instance: Instance, attributeName: string, value: any)
@@ -3125,6 +3181,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if instance.ClassName == "Camera" and CAMERA_FOV_PROPERTIES[loweredPropertyName] then
 			return "fieldofview"
 		end
+		local viewed = axisViewOf(instance, loweredPropertyName)
+		if viewed then
+			return string.lower(viewed)
+		end
 		if loweredPropertyName == "brickcolor" or loweredPropertyName == "color3uint8" then
 			if instance:IsA("BasePart") then
 				return "color"
@@ -3693,6 +3753,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	primeExpectedProperty = function(instance: Instance, propertyName: string)
+		-- What is held while nothing is tracked is out of date once something is.
+		if not state.started then
+			return
+		end
 		if string.lower(propertyName) == "parent" then
 			if state.parentBaselineByInstance[instance] == nil then
 				state.parentBaselineByInstance[instance] = instance.Parent or NIL_PROPERTY_BASELINE
@@ -3719,7 +3783,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	local function shouldRecordPropertyDirty(
 		instance: Instance,
 		propertyName: string
-	): (boolean, boolean, any, string?, boolean, any, string?)
+	): (boolean, boolean, any, string?, boolean, any, string?, boolean?)
 		if string.lower(propertyName) == "parent" then
 			local parent = instance.Parent
 			local baseline = parent or NIL_PROPERTY_BASELINE
@@ -3730,7 +3794,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		end
 		local fingerprint, directOk, directValue, valueCaptured, value, readName = readPropertyFingerprint(instance, propertyName)
 		if fingerprint == nil then
-			return true, false, nil, nil, valueCaptured, value
+			return true, false, nil, nil, valueCaptured, value, nil, true
 		end
 
 		local cache = state.propertyFingerprintByInstance[instance]
@@ -3769,7 +3833,8 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return false, directOk, directValue, fingerprint, valueCaptured, value, readName
 			end
 		end
-		return previous == nil or previous ~= fingerprint, directOk, directValue, fingerprint, valueCaptured, value, readName
+		return previous == nil or previous ~= fingerprint, directOk, directValue, fingerprint, valueCaptured, value, readName,
+			previous == nil
 	end
 
 	local function primeCurrentProperties(instance: Instance)
@@ -3905,6 +3970,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function connectAttributeChanged(instance: Instance, serviceName: string): RBXScriptConnection
 		return instance.AttributeChanged:Connect(function(attributeName: string)
+			proofLedger.events[serviceName] = api.attributeGeneration(serviceName) + 1
 			if bulkExpectedProperties ~= nil then
 				if
 					activeBulkWrite ~= nil
@@ -4097,6 +4163,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				proof.attributes.generation += 1
 			end
 			if proofService ~= nil then
+				proofLedger.events[proofService] = api.attributeGeneration(proofService) + 1
 				proofLedger.attributes[proofService] = (proofLedger.attributes[proofService] or 0) + 1
 				if held then
 					proof.attributeServices[proofService] = (proof.attributeServices[proofService] or 0) + 1
@@ -4262,7 +4329,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		if lowered == "name" then
 			invalidateSiblingOrdinals(instance.Parent)
 		end
-		local shouldRecord, directOk, directValue, fingerprint, valueCaptured, value, readName =
+		local shouldRecord, directOk, directValue, fingerprint, valueCaptured, value, readName, isUnknown =
 			shouldRecordPropertyDirty(instance, property)
 		-- A failed read is not an observed edit. Real engine events still record
 		-- unreadable properties, but our post-setter sample must not invent one.
@@ -4282,6 +4349,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 		end
 		if not shouldRecord or followsDescription(instance) or state.expectedDescriptions[instance] and isSuppressed() then
+			return
+		end
+		local besides = state.written[instance]
+		if besides ~= nil
+			and (isUnknown or besides[property] or BridgeFollowers.isView(instance.ClassName, property)) then
 			return
 		end
 		if not markDirectProperty(instance, serviceName, property, directOk, directValue, valueCaptured, value) then
@@ -4320,7 +4392,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 		then
 			return "CFrame"
 		end
-		return nil
+		return axisViewOf(instance, lowered)
 	end
 
 	local function observePropertyChange(instance: Instance, serviceName: string, propertyName: string)
@@ -5166,7 +5238,9 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							updateExpectedPropertyCache(instance, activeProp, activeBulkWrite[3])
 							return
 						end
-						activeSideEffectCandidate = true
+						-- The push names a value it knows to change along.
+						local besides = state.written[instance]
+						activeSideEffectCandidate = besides == nil or not besides[propStr]
 					elseif isRelevantInstanceProperty(instance, propStr) then
 						activeSideEffectCandidate = true
 					end
@@ -5232,7 +5306,20 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					end
 				end
 				if trackedService ~= nil then
-					observePropertyChange(instance, trackedService, tostring(propertyName))
+					if property == "fluidfidelity" then
+						-- ItemChanged comes before the engine takes this value, and
+						-- once it has, only Changed says so.
+						local taken
+						taken = instance.Changed:Connect(function(name: string)
+							if name ~= "FluidFidelity" then return end
+							taken:Disconnect()
+							if trackedOrLazyService(instance) == trackedService then
+								observePropertyChange(instance, trackedService, name)
+							end
+						end)
+					else
+						observePropertyChange(instance, trackedService, tostring(propertyName))
+					end
 				elseif property == "parent" or property == "name" then
 					local above = instance.Parent
 					while above ~= nil and above ~= game and state.serviceNameByRoot[above] == nil do

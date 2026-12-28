@@ -71,7 +71,6 @@ pub(crate) mod recording_review;
 pub(crate) mod render_quality;
 pub(crate) mod result_text;
 mod samples;
-#[cfg(not(target_os = "macos"))]
 pub(crate) mod saves;
 pub(crate) mod sessions;
 mod start_memory;
@@ -396,8 +395,6 @@ fn collected_text(result: &Value) -> String {
     lines.join("\n")
 }
 
-/// Whether Play can keep its saves apart from the real ones on this system.
-const SEPARATE_SAVES: bool = cfg!(not(target_os = "macos"));
 /// The most characters a Luau run prints in text mode. Results past it are
 /// rare (2 of 735 measured agent calls) and cost a reader thousands of
 /// tokens each.
@@ -1588,20 +1585,6 @@ pub(crate) fn start_stop_play_command(mut args: StartStopPlayArgs) -> Result<()>
         "bridgePorts": args.bridge.ports,
     });
     if args.saves.is_some_and(|saves| saves != SavesMode::Real) {
-        if !SEPARATE_SAVES {
-            let way = match probe(&args)?["placeId"].as_i64() {
-                Some(1..) => {
-                    "This place is published, so a test can change its real saves. A file of it has none: `rbx bep -o test.rbxl`, `rbx so test.rbxl`, then the same command with --place test.rbxl and without --saves"
-                }
-                _ if !args.seed.is_empty() => {
-                    "Change the loaded data instead, as in --setup 'DataService.get(me).Coins = 5'"
-                }
-                _ => {
-                    "This place is not published: it has no real saves to protect, and its data stores raise errors. Repeat the command without --saves, and test the code that saves in Edit, where stores work: `rbx l \"local a = server() ...\"` (`rbx docs runtime`)"
-                }
-            };
-            bail!("Separate saves need Studio on Windows or Linux; nothing was started. {way}");
-        }
         let daemon = daemon_control_request(op::CAP, None, stop_parameters.clone(), false)?;
         anyhow::ensure!(
             daemon["separateSaves"] == true,
@@ -3540,10 +3523,7 @@ pub(crate) fn start_stop_play_result(
     bridge: &BridgeServer,
     wait: PollWait<'_>,
 ) -> Result<Value> {
-    let result = play_result(args, bridge, wait)?;
-    #[cfg(not(target_os = "macos"))]
-    let result = saves::with_report(result, bridge);
-    Ok(result)
+    Ok(saves::with_report(play_result(args, bridge, wait)?, bridge))
 }
 
 fn play_result(
@@ -4023,7 +4003,6 @@ fn attach_play_readiness(
             || sessions::over(bridge, edit_runtime_id).is_some()
     };
     let unready = |spawns| {
-        #[cfg(not(target_os = "macos"))]
         if saves::is_reading(bridge) {
             let reading = "the game still reads its saves".to_string();
             return Some((reading, PLAYERS_USABLE_TIMEOUT));
@@ -4563,7 +4542,6 @@ enum AttemptOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Saves {
     mode: SavesMode,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     block_http: bool,
 }
 
@@ -4771,7 +4749,6 @@ fn start_attempt(
     let waited = Instant::now();
     if let Some(mut running) = wait_for_studio_play_ready(bridge, &launch.edit_runtime_id, wait)? {
         ensure_same_session(&running, args)?;
-        #[cfg(not(target_os = "macos"))]
         saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
         if let Some(device) = device {
             running["device"] = device::on_every_client(device::run(
@@ -4787,7 +4764,6 @@ fn start_attempt(
         close_leftover_test_processes(bridge, &launch.edit_runtime_id, LEFTOVER_GRACE, wait);
     let waited_ms = waited.elapsed().as_millis();
     let own_processes = plan.players().is_some();
-    #[cfg(not(target_os = "macos"))]
     let (hold, preparing) = (
         saves::prepare(
             bridge,
@@ -4802,7 +4778,6 @@ fn start_attempt(
     let applied_device = device::prepare(bridge, &launch.edit_runtime_id, device, own_processes)?;
     let requested = Instant::now();
     let launched = launch_play_session(bridge, launch, plan, wait);
-    #[cfg(not(target_os = "macos"))]
     let launched = hold.confirm().and(launched);
     let note = || {
         let studio = bridge.studio_pid_for_runtime(BridgeTarget::Edit, &launch.edit_runtime_id);
@@ -4821,7 +4796,6 @@ fn start_attempt(
             let edit = &launch.edit_runtime_id;
             let servers = bridge.play_runtimes(BridgeTarget::Server, Some(edit));
             sessions::runs_in(edit, servers.into_iter().map(|server| server.id).collect());
-            #[cfg(not(target_os = "macos"))]
             if preparing >= 500 {
                 result["waitedForSavesMs"] = json!(preparing);
             }
@@ -4842,7 +4816,6 @@ fn start_attempt(
                 if state.is_running() {
                     let running = state.into_status(bridge);
                     ensure_same_session(&running, args)?;
-                    #[cfg(not(target_os = "macos"))]
                     saves::ensure_running(bridge, &launch.edit_runtime_id, saves.mode, &args.seed)?;
                     return Ok(AttemptOutcome::AlreadyRunning(running));
                 }
@@ -5424,9 +5397,7 @@ fn restart_play_result(
     } else {
         remembered_plan
     };
-    let kept = remembered.map(|(_, saves)| saves);
-    #[cfg(not(target_os = "macos"))]
-    let kept = kept.or_else(|| {
+    let kept = remembered.map(|(_, saves)| saves).or_else(|| {
         saves::is_separate(bridge, &edit_runtime_id).then_some(Saves {
             mode: SavesMode::Copy,
             block_http: false,
@@ -7052,20 +7023,47 @@ fn explain_missing(
     waited: f64,
     awaited: bool,
 ) -> Option<(String, bool)> {
+    let asked = [(parent.to_string(), name.to_string())];
+    explain_all_missing(bridge, target, player, &asked, waited, awaited).pop()?
+}
+
+/// The same for several parents and names, for which the plugin reads the place
+/// once. Without an answer there are no reasons.
+fn explain_all_missing(
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    player: Option<&str>,
+    asked: &[(String, String)],
+    waited: f64,
+    awaited: bool,
+) -> Vec<Option<(String, bool)>> {
+    if asked.is_empty() {
+        return Vec::new();
+    }
     let method = "explainMissing";
     let limit = Some(WAIT_LOOK_LIMIT);
-    let ask = |client: bool| json!({ "parent": parent, "name": name, "seconds": waited, "client": client, "awaited": awaited });
-    let own = bridge
-        .call_for_selector_with_timeout(method, ask(false), target, player, limit)
-        .ok()?;
+    let ask = |client: bool| json!({ "asked": asked, "seconds": waited, "client": client, "awaited": awaited });
+    let own = bridge.call_for_selector_with_timeout(method, ask(false), target, player, limit);
+    let Ok(own) = own else {
+        return Vec::new();
+    };
+    let server = (target == BridgeTarget::Client)
+        .then(|| ask_play_server(bridge, method, ask(true)).unwrap_or_default());
+    let reasons = asked.iter().enumerate().map(|(index, (_, name))| {
+        let server = server.as_ref().map(|server| &server["answers"][index]);
+        missing_reason(name, &own["answers"][index], server)
+    });
+    reasons.collect()
+}
+
+fn missing_reason(name: &str, own: &Value, server: Option<&Value>) -> Option<(String, bool)> {
     let mut lasting = own["lasting"].as_bool()?;
     let mut said = Vec::new();
     said.extend(own["reason"].as_str().map(str::to_string));
     let mut elsewhere = own["elsewhere"]
         .as_str()
         .map(|path| format!("one is at {path}"));
-    if target == BridgeTarget::Client {
-        let server = ask_play_server(bridge, method, ask(true)).unwrap_or_default();
+    if let Some(server) = server {
         if server["found"] == true {
             return Some((
                 server["reason"].as_str()?.to_string(),
@@ -9268,7 +9266,6 @@ mod play_state_tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn an_older_daemon_is_never_asked_for_separate_saves() {
         use clap::Parser;
         crate::daemon::TEST_DAEMON.set(Some(|operation, _| {
@@ -9569,7 +9566,7 @@ mod play_state_tests {
             } else {
                 ("sleep", ["60"].as_slice())
             };
-            let mut process = std::process::Command::new(program)
+            let mut process = crate::system::tools::hidden_command(program)
                 .args(words)
                 .stdout(std::process::Stdio::null())
                 .spawn()
@@ -9857,7 +9854,7 @@ mod play_state_tests {
     fn a_window_of_the_last_test_ends_only_once_it_may_go_on() {
         use std::io::Write;
         let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
-        let mut window = std::process::Command::new(shell)
+        let mut window = crate::system::tools::hidden_command(shell)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -10371,6 +10368,15 @@ mod wait_condition_tests {
     /// in a place with four modules.
     fn play_session(play: impl Fn(bool, &Value) -> Value + Clone + Send + 'static) -> BridgeServer {
         use crate::studio::bridge::routing_tests::{edit_info, fixture, play_info};
+        // Reasons for several missing children are asked for at once.
+        let play = move |client: bool, request: &Value| {
+            let Some(asked) = request["asked"].as_array() else {
+                return play(client, request);
+            };
+            let one =
+                |asked: &Value| play(client, &json!({ "parent": asked[0], "name": asked[1] }));
+            json!({ "ok": true, "answers": asked.iter().map(one).collect::<Vec<_>>() })
+        };
         let bridge = fixture();
         play_state_tests::data_model(&bridge, edit_info("edit", 20), |request| {
             let path = match request["name"].as_str() {

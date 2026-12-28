@@ -17,6 +17,8 @@ rbx perf stop -p 1                     # the same answer
 - `scripts` is exact per script and per `debug.profilebegin("NAME")` label. Its `functions` are sampled once a millisecond, so one of 0.05 ms needs `--seconds 20` or a label. What a module does counts for the script that called it, and once more in a line of its own that ends in `(sampled)`.
 - `workMs` with `--server` is how long the server worked in a heartbeat. A live one has 16.67 ms.
 - `memoryMb` and `gpuMs` belong to the whole Studio process, `luauMb` to the side you chose.
+- `errors` are those of the game since this Play began. A game that an error stopped at its start measures as a fast one.
+- `others` names the programs that took much of the processors or the graphics card meanwhile. A slow frame can be theirs: measure again without them, or compare variants, which they slow down alike.
 - `capture` is the recording for [`perf analyze`](performance-profiler.md). `--out FILE` keeps it.
 
 Compare two runs only at the same picture size and render quality (`viewport`), and change the quality only when the task names one. On a Mac compare `gpuMs` only at the same frame rate, since its GPU slows down when it has little to do.
@@ -40,16 +42,31 @@ Studio draws one frame in four in a window nobody focuses. `perf`, recordings, `
 
 [There](advanced.md) nothing holds the frame rate back. With a graphics card `perf` has Studio draw at 1280x720 while it measures, and answers as usual. On a computer without one it measures without drawing: scripts, physics, animation, the server, memory and traffic are right, the counters of drawing are left out, and `scene` counts draw calls and triangles but no times. How fast a player's computer draws can only be measured with a graphics card.
 
-## Is it faster: `--a` and `--b`
+## Is it faster: `--variant`, `--a` and `--b`
 
 ```powershell
+rbx perf -p 1 --variant all '' --variant 'no shadows' 'local l = game.Lighting l.GlobalShadows = false return function() l.GlobalShadows = true end' --variant 'no rain' 'workspace.Rain.Enabled = false return function() workspace.Rain.Enabled = true end'
 rbx perf -p 1 --seconds 20 --a 'game.Lighting.GlobalShadows = true' --b 'game.Lighting.GlobalShadows = false'
 rbx perf compare a1.gprx b1.gprx a2.gprx b2.gprx
 ```
 
-- `--a` and `--b` are Luau that switches the running game to one variant and to the other. They take turns in one recording, and A stays at the end. What a variant connects ends when the other one begins.
-- `answer` names the winner by its slow frames (p95) and frames over budget, then CPU and GPU apart, or says that no difference can be measured.
+- `--variant NAME LUAU`, once for each, switches the running game to a variant. They take turns in one recording, and the first stays at the end. This finds what costs most in one call: switch one thing off in each variant.
+- A variant either sets everything that the others change, or returns a function that undoes it before the next one begins. What it connects ends then by itself.
+- Each variant has a line with its CPU and GPU time in the middle and what its slow frames need (`p95`), each beside the first variant with the noise (±), and its draw calls and triangles. Below it stand the scopes and scripts that took more or less. Draw calls that differ where they should not mean that something else was in view.
+- `--a` and `--b` do the same for two and have more numbers. `answer` names the winner by its slow frames (p95) and frames over budget, then CPU and GPU apart, or says that no difference can be measured. `changed` names the scopes.
 - Two builds that cannot be switched are recorded in turns, A B A B, each with `--out`, and compared in that order. One of each cannot tell a change from noise.
+
+## What something costs after it began: `--since`
+
+```powershell
+rbx perf -p 1 --seconds 20 --since 'require(Effects).explode()' --every 5   # runs it every 5 s
+rbx perf start -p 1 --seconds 15 --since 'return game.ReplicatedStorage.Exploded.OnClientEvent'
+rbx l --server 'require(Bombs).explode()'                                   # or a click, or a wait
+rbx perf stop -p 1
+```
+
+- `since` has a line for the frames before, and one for each half second after it (`--step`, `--top` of them): the middle, slow and longest frame, CPU, GPU, draw calls and triangles, with what took longer than before below it. An average over the whole time hides a peak of 0.2 s.
+- The time begins when the Luau is done, or each time the event fires that it returns. Several times are put together, which tells a peak of the effect from a chance one. `sinceEvent` in `slowestFrames` is the time of each.
 
 ## Captures from a phone or a live server
 

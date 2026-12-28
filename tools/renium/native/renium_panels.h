@@ -86,6 +86,13 @@ struct Values
     void* others[3];
 };
 
+// What Studio's making of a task answers.
+struct Made
+{
+    void* task;
+    std::shared_ptr<void> other;
+};
+
 struct Loader
 {
     // Studio's own, while it lives.

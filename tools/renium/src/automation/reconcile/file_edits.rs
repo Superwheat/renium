@@ -75,7 +75,7 @@ pub(super) struct EditsPush<'a> {
     pub(super) left: LeftAlone,
     pub(super) guard: &'a StudioChangeGuard,
     pub(super) link_enforcement: Option<&'a LinkEnforcement>,
-    pub(super) bulk_eligible: bool,
+    pub(super) bulk_stores: &'a push_flow::BulkStores,
     pub(super) args: PushEditorChangesArgs,
 }
 
@@ -110,9 +110,12 @@ pub(super) fn held_at_last_sync(
             .hashes
             .get(path)
             .is_some_and(|digest| digest == "link"),
-        Some(SnapshotEntry::File(bytes)) => files
-            .digest(path)
-            .is_some_and(|digest| bytes.sha256() == digest || holds_digest(path, bytes, digest)),
+        Some(SnapshotEntry::File(bytes)) => {
+            files
+                .digest(path)
+                .is_some_and(|digest| bytes.sha256() == digest || holds_digest(path, bytes, digest))
+                || files.had_text(path, bytes)
+        }
     }
 }
 
@@ -200,7 +203,10 @@ pub(super) fn last_sync_of(
             named.map(SnapshotEntry::file).or_else(|| held.cloned())
         } else if held_at_last_sync(files, path, file) {
             continue;
-        } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
+        } else if let Some(synced) = match is_source_path(path) {
+            true => files.kept_script(path),
+            false => files.kept(path),
+        } {
             Some(SnapshotEntry::file(synced))
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));
@@ -419,6 +425,99 @@ impl ScriptsBeside<'_> {
     }
 }
 
+/// Whether every file at `paths` is on both sides, and each store with the same
+/// instances at the same places.
+fn hold_the_same_places(sides: [&ProjectSnapshot; 2], paths: &HashSet<PathBuf>) -> bool {
+    use crate::settings::bytecode::blocks::same_structure_frame;
+    (paths.iter()).all(|path| match sides.map(|side| side.entries.get(path)) {
+        [
+            Some(SnapshotEntry::File(left)),
+            Some(SnapshotEntry::File(right)),
+        ] => !is_store_path(path) || same_structure_frame(left, right),
+        _ => false,
+    })
+}
+
+/// Whether two copies of a store say the same, with every reference by the same
+/// path: they may spell a value otherwise, or lack what the engine works out.
+fn say_the_same(left: &[u8], right: &[u8]) -> Result<bool> {
+    use crate::settings::bytecode::blocks::{decode_rows_with_structure, values_unlike};
+    use crate::settings::equivalence::{
+        remove_reconciliation_derived_properties, settings_documents_equivalent,
+    };
+    if left == right {
+        return Ok(true);
+    }
+    if !crate::settings::bytecode::blocks::same_structure_frame(left, right) {
+        return Ok(false);
+    }
+    let unlike = values_unlike(left, right)?.unwrap_or_default();
+    let rows = unlike.into_keys().collect::<Vec<_>>();
+    let structure = SettingsBytecode::held_structure(left)?;
+    let read = |store: &[u8]| -> Result<SettingsBytecode> {
+        let held = decode_rows_with_structure(store, &structure.instances, &rows)?;
+        let mut document = super::replacement::rows_read(structure.bare(), &rows, held, false)?;
+        remove_reconciliation_derived_properties(&mut document);
+        Ok(document)
+    };
+    let (left, right) = (read(left)?, read(right)?);
+    Ok(settings_documents_equivalent(&left, &right)
+        && super::named_otherwise(&left, &[&right]).is_empty())
+}
+
+/// The files at the `differences` that are `sent` as they are, and the others
+/// as Studio has them.
+fn files_beside(
+    [files_alone, project, aligned]: [&ProjectSnapshot; 3],
+    differences: &HashSet<PathBuf>,
+    sent: impl Fn(&Path) -> bool,
+    mut prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
+    left: &LeftAlone,
+) -> Result<MergedEdits> {
+    let (named, unnamed) =
+        (differences.iter().cloned()).partition::<HashSet<_>, _>(|path| sent(path));
+    let mut merged = project.clone();
+    for path in &unnamed {
+        let there = aligned.entries[path].clone();
+        merged.entries.insert(path.clone(), there);
+    }
+    prepared.retain(|path, _| !unnamed.contains(path));
+    let own = own_changes([files_alone, project], &merged, (&left.new, left))?;
+    let changes = MergeChanges {
+        editor: left.changed.union(&unnamed).cloned().collect(),
+        studio: named,
+        ..Default::default()
+    };
+    let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));
+    Ok(MergedEdits {
+        merged,
+        changes,
+        prepared,
+        unsent: left_unsent.chain(&unnamed).cloned().collect(),
+        own,
+        unnamed: unnamed.into_iter().collect(),
+        ..Default::default()
+    })
+}
+
+/// Has each store of `merged` at `paths` that says what `side` does be its very
+/// bytes, by which the next pull knows it.
+fn keep_the_bytes_of<'a>(
+    side: &ProjectSnapshot,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    merged: &mut ProjectSnapshot,
+) -> Result<()> {
+    for path in paths.into_iter().filter(|path| is_store_path(path)) {
+        if let Some(SnapshotEntry::File(held)) = merged.entries.get_mut(path)
+            && let Some(SnapshotEntry::File(told)) = side.entries.get(path)
+            && say_the_same(held, told)?
+        {
+            held.clone_from(told);
+        }
+    }
+    Ok(())
+}
+
 /// What a push of the file edits sends where Studio changed too: the merge
 /// from the last sync, or nothing where both changed the same thing in a file
 /// that `args` name. One that `replace`s all of Studio leaves it the scripts
@@ -595,7 +694,8 @@ pub(super) fn edits_over_studio(
         _ => None,
     };
     let is_named = !only_named || differences.iter().all(|path| names(path));
-    let is_all = is_all && is_named && own.is_none() && settled.is_empty();
+    let is_plain = own.is_none() && settled.is_empty();
+    let is_all = is_all && is_named && is_plain;
     // The files' edits of a store go beside what `left` says of it.
     let left_unsent = left.changed.iter().filter(|path| !is_store_path(path));
     // A merge finds where the target of a reference stands that the files name
@@ -605,28 +705,24 @@ pub(super) fn edits_over_studio(
             !super::named_otherwise(&change.current, &[&change.previous]).is_empty()
         })
     };
+    // Nor does it need one where it sends the files it names and the others
+    // stand as Studio has them, unless an edit moved something between them.
+    let is_of_files = is_plain && args.only_named && args.merged_from.is_none();
+    let whole_files = is_of_files && !by_id && !sends_parts && !args.upsert_instances_only;
+    let names_all = is_all || whole_files && hold_the_same_places([project, aligned], differences);
     if studio_unchanged
-        && is_all
+        && names_all
         && kept.is_empty()
         && told.is_empty()
         && !differences.iter().any(is_named_otherwise)
     {
-        if left.changed.is_empty() {
+        if is_all && left.changed.is_empty() {
             return Ok(None);
         }
-        let changes = MergeChanges {
-            editor: left.changed.clone(),
-            studio: differences.clone(),
-            ..Default::default()
-        };
-        return Ok(Some(FileEdits::Merged(Box::new(MergedEdits {
-            merged: project.clone(),
-            changes,
-            prepared: std::mem::take(prepared),
-            unsent: left_unsent.cloned().collect(),
-            own: own_changes([files_alone, project], project, (&left.new, left))?,
-            ..Default::default()
-        }))));
+        let sent = |path: &Path| is_all || names(path);
+        let sides = [files_alone, project, aligned];
+        let edits = files_beside(sides, differences, sent, std::mem::take(prepared), left)?;
+        return Ok(Some(FileEdits::Merged(Box::new(edits))));
     }
     // A merge knows an instance's script file by its place.
     let ordered = studio_order::in_order_of_the_files(&both, aligned)?;
@@ -683,6 +779,9 @@ pub(super) fn edits_over_studio(
     if let Some(moved) = moved {
         (changes.aligned_studio).retain(|path, _| !moved.contains(path));
     }
+    let there = ordered.as_ref().unwrap_or(aligned);
+    keep_the_bytes_of(there, &kept, &mut merged)?;
+    keep_the_bytes_of(&both, &changes.studio, &mut merged)?;
     if !conflicts.is_empty() {
         let known = |held: &Conflict| files.hashes.contains_key(Path::new(&held.path));
         let synced = conflicts.iter().any(known);
@@ -874,7 +973,7 @@ impl MergedEdits {
             left,
             guard,
             link_enforcement,
-            bulk_eligible,
+            bulk_stores,
             mut args,
         } = push;
         let root = Path::new(&context.root);
@@ -882,7 +981,7 @@ impl MergedEdits {
             context,
             (&merged, [aligned, studio], &merged),
             &mut changes,
-            (link_enforcement, bulk_eligible),
+            (link_enforcement, bulk_stores),
             &mut prepared,
             &mut args,
             Some(guard),
@@ -927,7 +1026,8 @@ impl MergedEdits {
         let staged = (staged, &*plan.changed_paths);
         let virtual_files = push_flow::stage_sent_paths(stage, staged, &merged, composed)?;
         let StagedPushResult {
-            mut generated,
+            generated,
+            read,
             mut summary,
         } = push_staged_project(
             context,
@@ -942,6 +1042,7 @@ impl MergedEdits {
                 args,
                 expected_project: Some(project),
                 kept_stores: changes.editor.clone(),
+                merged: Some(&merged),
             },
         )?;
         if push_applied_nothing(&summary) {
@@ -949,13 +1050,29 @@ impl MergedEdits {
         }
         let took = Took::told(false, Some(&mut summary));
         let order = studio_order::keep_order_taken(&state, order, [&merged, aligned], &took)?;
-        merged.entries.extend(generated.entries.clone());
+        let mut held = project.clone();
+        for (path, now) in &generated.entries {
+            let was = held.entries.insert(path.clone(), now.clone());
+            let mut store = now.clone();
+            if let (
+                true,
+                Some(SnapshotEntry::File(both)),
+                Some(SnapshotEntry::File(was)),
+                SnapshotEntry::File(now),
+            ) = (
+                changes.editor.contains(path),
+                merged.entries.get(path),
+                &was,
+                now,
+            ) {
+                let both = studio_store_after(both, [was, now], (path, Took::PUSH))?;
+                store = SnapshotEntry::file(both);
+            }
+            merged.entries.insert(path.clone(), store);
+        }
         let written = generated.entries.keys().cloned().collect();
         apply_snapshot_paths(&stage.project_root, &written, &merged)?;
-        generated
-            .entries
-            .retain(|path, _| !changes.editor.contains(path));
-        history.note_studio(&changes.editor, [project, &merged])?;
+        history.note_studio(&changes.editor, [&held, &merged])?;
         history.commit_push(project, &generated, &mut summary)?;
         crate::editor::sync::finish_committed_saved_fields(
             saved_fields.as_deref(),
@@ -979,12 +1096,12 @@ impl MergedEdits {
             .studio
             .into_iter()
             .filter(|path| !verify::only_a_folder(studio, &merged, path))
+            .chain(generated.entries.keys().cloned())
             .collect::<HashSet<_>>();
-        let written = generated.entries.keys().cloned().collect();
         let unverified = push_flow::zero_capture_verification_paths(
             context,
             &summary,
-            &written,
+            &read,
             &sent,
             None,
             None,
@@ -1014,8 +1131,6 @@ impl MergedEdits {
             summary.insert("verified".into(), json!(false));
             return Ok((summary, None));
         }
-        let mut held = project.clone();
-        held.entries.extend(generated.entries);
         let paths = (stage.publish_paths(), &*unsent);
         remember_sent(context, bridge, paths, &held, (&settled, scripts))?;
         studio_order::stand_in_order(&mut merged, &order)?;

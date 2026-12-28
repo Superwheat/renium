@@ -99,8 +99,6 @@ rbx play -s --saves fresh                           # start over from the real d
 - Play does not start, and names the line, when the game uses something without a copy, such as `GetDistributedCounter`, `QueueService`, `SavePlaceAsync`, or HTTP requests that can change data on another site. `--block-http` starts it all the same: only GET requests work then.
 - For 40 s after such a test a Play the user starts in Studio still uses the copy.
 
-`--saves` does not work on a Mac. There test a place that is not published, such as the file from `rbx bep -o test.rbxl`. Every store raises an error in it, `GetDataStore` too, so test the code that saves in Edit with `server()`. In a published place ask before you spend or change saved data.
-
 In a place that is not published `--saves copy` works with stores that start empty, and `MessagingService` reaches the test's own server. Without it every store raises an error there and `MessagingService` calls never return, so call them in `task.spawn`. What several servers do together is tested in Edit with `server()` ([live Luau](runtime.md)).
 
 ## Setup, teardown and fixtures
@@ -133,7 +131,8 @@ rbx do buy item=Cat price=80                 # with other values
 ```
 
 - Steps are kept once all of them worked, with their answers, in `RENIUM/checks/shop.txt`. Commit that file. When the UI changes, correct the step in it and run `rbx do shop --accept`.
-- Edits, pushes, source reads and Luau that builds something in Edit are left out of a check, and the reply names them. `do` pushes nothing itself.
+- Edits of files, pushes and source reads are left out of a check, and the reply names them. `do` pushes nothing itself.
+- What `l --edit` steps change is in the Play that starts after them, and `do` undoes it when the check ends.
 - `do` answers `same as before`, or only what differs with its step, or the failed step with a picture. `images:"all"` adds the pictures.
 - An error that did not come when the check was kept fails it, whichever step it came in. Errors known then stand in its file as `# error:` lines. When a check fails, the reply names the scripts that changed since it last passed.
 - Values that vary between two sessions become `<varies>` and are no longer checked. When that hits the value you test, let it settle first (`--until`), or start with `--saves fresh` when the check changes saved data.

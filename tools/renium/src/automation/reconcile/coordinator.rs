@@ -1335,9 +1335,9 @@ pub(super) fn build_reconcile_push_plan(
         &ProjectSnapshot,
     ),
     changes: &mut MergeChanges,
-    (link_enforcement, bulk_eligible): (
+    (link_enforcement, bulk_stores): (
         Option<&crate::project::package_links::LinkEnforcement>,
-        bool,
+        &super::push_flow::BulkStores,
     ),
     side_prepared: &mut HashMap<PathBuf, PreparedEditorSettingsChange>,
     args: &mut PushEditorChangesArgs,
@@ -1358,16 +1358,17 @@ pub(super) fn build_reconcile_push_plan(
             _ => StoresRead::Changed,
         };
     let (mut prepared, mut bulk_patches) = (HashMap::new(), HashMap::new());
-    if bulk_eligible {
-        let read = |path: &PathBuf| {
-            let aligned = changes.aligned_studio.get(path);
-            aligned.or_else(|| Some(&side_prepared.get(path)?.previous))
-        };
-        let heavy = (changes.studio.iter())
-            .filter(|path| {
-                read(path).is_none_or(|document| reads_more_than(document, SENT_ONE_BY_ONE))
-            })
-            .collect::<Vec<_>>();
+    let read = |path: &PathBuf| {
+        let aligned = changes.aligned_studio.get(path);
+        aligned.or_else(|| Some(&side_prepared.get(path)?.previous))
+    };
+    let heavy = (changes.studio.iter())
+        .filter(|path| {
+            read(path).is_none_or(|document| reads_more_than(document, SENT_ONE_BY_ONE))
+                && bulk_stores.take(path)
+        })
+        .collect::<Vec<_>>();
+    if !heavy.is_empty() {
         let told = super::push_flow::bulk_differences(
             &heavy,
             (merged, studio),
@@ -2000,11 +2001,8 @@ impl Coordinator {
         let mut args = automation_push_args(context, &json!({ "yes": true }), false)?;
         let root = Path::new(&context.root);
         let composed = super::push_flow::requires_temporary_stage(root)?;
-        let bulk_eligible = super::push_flow::takes_bulk_patches(
-            bridge,
-            root,
-            (composed, link_enforcement.is_some()),
-        )?;
+        let bulk_stores =
+            super::push_flow::BulkStores::of(bridge, root, (composed, link_enforcement.is_some()))?;
         let places = PlacesTaken::of(
             (root, &state),
             [&editor, &studio, &merged],
@@ -2019,7 +2017,7 @@ impl Coordinator {
             context,
             (standing, [&studio; 2], &merged),
             &mut changes,
-            (link_enforcement.as_ref(), bulk_eligible),
+            (link_enforcement.as_ref(), &bulk_stores),
             &mut side_prepared,
             &mut args,
             Some(&studio_guard),
@@ -2080,6 +2078,7 @@ impl Coordinator {
                     args,
                     expected_project: Some(&editor),
                     kept_stores: changes.editor.clone(),
+                    merged: None,
                 },
             )?;
             let took = Took::told(false, Some(&mut pushed.summary));
@@ -2116,7 +2115,7 @@ impl Coordinator {
             let unverified = super::push_flow::zero_capture_verification_paths(
                 context,
                 &pushed.summary,
-                &generated_paths,
+                &pushed.read,
                 &changes.studio,
                 None,
                 None,
@@ -2949,6 +2948,7 @@ impl Coordinator {
         let StagedPushResult {
             generated,
             mut summary,
+            ..
         } = push_staged_project(
             context,
             &stage,
@@ -2962,6 +2962,7 @@ impl Coordinator {
                 args,
                 expected_project: None,
                 kept_stores: kept_stores.clone(),
+                merged: None,
             },
         )?;
         keep_order(&Took::told(false, Some(&mut summary)))?;

@@ -67,6 +67,16 @@ local function formatFontValue(value)
 	)
 end
 
+-- Tags are a list of texts.
+local function formatTable(raw)
+	for key, item in pairs(raw) do
+		if type(key) ~= "number" or type(item) ~= "string" then
+			return "Structured value"
+		end
+	end
+	return if #raw > 0 then table.concat(raw, ", ") else "None"
+end
+
 local function formatPushValue(raw)
 	local kind = typeof(raw)
 	if kind == "boolean" or kind == "number" then
@@ -102,7 +112,7 @@ local function formatPushValue(raw)
 		elseif tag ~= "" then
 			return tag
 		end
-		return "Structured value"
+		return formatTable(raw)
 	end
 	return tostring(raw)
 end
@@ -279,7 +289,7 @@ local function formatLiveValue(value)
 		if tag ~= "" then
 			return tag
 		end
-		return "Structured value"
+		return formatTable(value)
 	end
 	return kind
 end

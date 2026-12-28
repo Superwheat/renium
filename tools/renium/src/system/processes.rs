@@ -20,13 +20,15 @@ impl Process {
 }
 
 /// How Windows lists processes: the class to ask for, the room it usually takes,
-/// and at which words of an entry the process, its parent and its name stand.
+/// and at which words of an entry the process, its parent, its name and its time in
+/// programs and in Windows stand.
 struct Listing {
     class: i32,
     bytes: usize,
     pid: usize,
     parent: usize,
     name: usize,
+    times: [usize; 2],
 }
 
 /// Without their threads, which takes a hundredth of the time. Only newer
@@ -37,6 +39,7 @@ const BRIEF: Listing = Listing {
     pid: 1,
     parent: 2,
     name: 4,
+    times: [0; 2],
 };
 
 const FULL: Listing = Listing {
@@ -45,21 +48,55 @@ const FULL: Listing = Listing {
     pid: 10,
     parent: 11,
     name: 7,
+    times: [5, 6],
 };
 
 pub(crate) fn running() -> Result<Vec<Process>> {
     static NO_BRIEF: AtomicBool = AtomicBool::new(false);
     if !NO_BRIEF.load(Ordering::Relaxed) {
         if let Ok(running) = BRIEF.read() {
-            return Ok(running);
+            return Ok(running.into_iter().map(|(process, _)| process).collect());
         }
         NO_BRIEF.store(true, Ordering::Relaxed);
     }
+    let running = with_times()?.into_iter();
+    Ok(running.map(|(process, _)| process).collect())
+}
+
+/// The programs with the seconds of a processor that each has taken.
+pub(crate) fn with_times() -> Result<Vec<(Process, f64)>> {
     FULL.read()
 }
 
+/// The seconds that the processors were idle, and those that passed on all.
+pub(crate) fn times() -> Option<(f64, f64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    const ZERO: FILETIME = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let [mut idle, mut kernel, mut user] = [ZERO; 3];
+    // SAFETY: every FILETIME points to writable storage.
+    let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+    let seconds = |time: FILETIME| {
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        ticks as f64 / TICKS
+    };
+    // The kernel's time holds the idle time.
+    read.then(|| (seconds(idle), seconds(kernel) + seconds(user)))
+}
+
+/// The seconds that all processors together have worked.
+pub(super) fn busy() -> Option<f64> {
+    times().map(|(idle, all)| all - idle)
+}
+
+/// How often Windows counts in a second where it tells times.
+const TICKS: f64 = 1e7;
+
 impl Listing {
-    fn read(&self) -> Result<Vec<Process>> {
+    fn read(&self) -> Result<Vec<(Process, f64)>> {
         let mut bytes = self.bytes;
         loop {
             let mut told = vec![0u64; bytes.div_ceil(8)];
@@ -80,7 +117,7 @@ impl Listing {
     }
 
     /// The processes that `told` lists, none where this program is missing.
-    fn entries(&self, told: &[u64]) -> Option<Vec<Process>> {
+    fn entries(&self, told: &[u64]) -> Option<Vec<(Process, f64)>> {
         let unit = |at: usize| Some((told.get(at / 4)? >> (at % 4 * 16)) as u16);
         let mut running = Vec::new();
         let mut at = 0;
@@ -96,11 +133,13 @@ impl Listing {
                     String::from_utf16_lossy(&name.collect::<Option<Vec<_>>>()?)
                 }
             };
-            running.push(Process {
+            let process = Process {
                 pid: word(self.pid)? as u32,
                 parent: word(self.parent)? as u32,
                 name,
-            });
+            };
+            let [own, windows] = self.times.map(|at| word(at).unwrap_or(0) as f64 / TICKS);
+            running.push((process, own + windows));
             match word(0)? as u32 as usize / 8 {
                 0 => break,
                 next => at += next,
@@ -109,7 +148,7 @@ impl Listing {
         let own = std::process::id();
         running
             .iter()
-            .any(|process| process.pid == own)
+            .any(|(process, _)| process.pid == own)
             .then_some(running)
     }
 }
@@ -119,10 +158,16 @@ fn both_listings_name_this_program_and_who_started_it() {
     let mut started = crate::tests::support::sleeper();
     let own = std::env::current_exe().unwrap();
     let own = own.file_name().unwrap().to_string_lossy();
-    let mut listings = vec![running().unwrap(), FULL.read().unwrap()];
+    let mut listings = vec![FULL.read().unwrap()];
     listings.extend(BRIEF.read());
     for running in listings {
-        let of = |pid| running.iter().find(|process| process.pid == pid).unwrap();
+        let of = |pid| {
+            &running
+                .iter()
+                .find(|(process, _)| process.pid == pid)
+                .unwrap()
+                .0
+        };
         assert_eq!(of(std::process::id()).name, own);
         assert_eq!(of(started.id()).parent, std::process::id());
         assert!(of(started.id()).name.eq_ignore_ascii_case("ping.exe"));

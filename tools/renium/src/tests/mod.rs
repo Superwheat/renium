@@ -2047,7 +2047,7 @@ fn protected_place_writes_patch_binary_properties_and_attributes() {
         .get_by_ref(output_dom.root().children()[0])
         .unwrap();
     assert_eq!(
-        output_service.properties.get(&"Use2022MaterialsXml".into()),
+        output_service.properties.get(&"Use2022Materials".into()),
         Some(&RbxVariant::Bool(true))
     );
     let attributes = match output_service.properties.get(&"Attributes".into()) {

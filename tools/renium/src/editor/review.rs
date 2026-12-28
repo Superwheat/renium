@@ -31,7 +31,9 @@ use crate::rbx::decode::rbx_variant_to_settings_json;
 use crate::rbx::encode::{
     json_to_rbx_attribute_variant, json_to_rbx_property_variant, rbx_model_top_level_refs,
 };
-use crate::rbx::encode::{rbx_model_property_descriptor, rbx_property_descriptor};
+use crate::rbx::encode::{
+    rbx_logical_property_name, rbx_model_property_descriptor, rbx_property_descriptor,
+};
 use crate::rbx::model::BytecodeModelExportRefs;
 use crate::rbx::model::{
     RbxPlaceFormat, rbx_dom_instance_by_path_unique, rbx_dom_path_import_refs,
@@ -1669,7 +1671,7 @@ fn protected_write_rows_from_dom(
         } else {
             let class_name = instance.class.as_str();
             let descriptor = rbx_model_property_descriptor(database, class_name, &name);
-            let serialized_name = descriptor.map_or(name.as_str(), |value| value.name);
+            let logical = rbx_logical_property_name(database, class_name, &name);
             let find_value = |property_name: &str| {
                 instance
                     .properties
@@ -1681,7 +1683,7 @@ fn protected_write_rows_from_dom(
                             .and_then(|class| database.find_default_property(class, property_name))
                     })
             };
-            let mut value = find_value(serialized_name);
+            let mut value = find_value(logical.unwrap_or(&name));
             let mut value_descriptor = descriptor;
             if value.is_none()
                 && let Some(RbxPropertyDescriptor {

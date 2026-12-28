@@ -214,6 +214,10 @@ impl Tree {
                     instance.attributes.insert(key.clone(), json!(value));
                 }
                 instance.properties.insert("UniqueId".into(), unique_id(id));
+                if node.source.is_some() {
+                    let marker = json!(crate::settings::EXTERNAL_SOURCE_MARKER);
+                    instance.properties.insert("Source".into(), marker);
+                }
                 instance
             })
             .collect();
@@ -3128,11 +3132,16 @@ fn mapped_pull(
         ..sent
     };
     let held = with_unique_ids(&held)?;
-    let nodes = [&target[..1], target].map(|target| (target.to_vec(), Default::default()));
+    let places = [&target[..1], target].map(|target| config::ToldPlace {
+        target: target.to_vec(),
+        with_values: target.len() == 1,
+        with_below: false,
+        ignores_unknown: false,
+    });
     let mut moved = moved.clone();
     let of_service = moved.touched.get_mut(&target[0]).unwrap();
-    *of_service =
-        (of_service.take()).filter(|entries| entries.iter().all(|entry| in_a_store(entry, &nodes)));
+    *of_service = (of_service.take())
+        .filter(|entries| entries.iter().all(|entry| in_a_store(entry, &places)));
     for service in sent.files.iter().filter_map(|path| service_of(path)) {
         moved.touched.insert(service, None);
     }
@@ -4058,6 +4067,21 @@ pub(super) fn pulled_over(
             (pulled.entries).or_insert(folder.to_path_buf(), SnapshotEntry::Directory);
         }
         pulled.entries.insert(to, entry);
+    }
+    // A script whose lines only end in another way stays as the file has it.
+    let text = |entry: &SnapshotEntry| match entry {
+        SnapshotEntry::File(bytes) => Some(bytes.clone()),
+        _ => None,
+    };
+    for (path, entry) in &mut pulled.entries {
+        if super::is_source_path(path)
+            && let Some(held) = files.entries.get(path)
+            && let (Some(ours), Some(taken)) = (text(held), text(entry))
+            && crate::system::text::normalized_source_bytes(&ours)
+                .eq(crate::system::text::normalized_source_bytes(&taken))
+        {
+            *entry = held.clone();
+        }
     }
     Ok(pulled)
 }

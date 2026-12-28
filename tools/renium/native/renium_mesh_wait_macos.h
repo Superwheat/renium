@@ -37,12 +37,13 @@ static bool install()
     static bool installed = false;
     if (installed)
         return true;
-    for (const auto& call : renium_panels::read(renium_panels::program(0)))
+    const auto calls = renium_panels::read(renium_panels::program(0));
+    for (const auto& call : calls)
         if (call.name == "tasks")
             tasks = {reinterpret_cast<const char*>(call.at), reinterpret_cast<const char*>(call.function)};
     const renium_panels::Part parts[] = {
         {"fetch", reinterpret_cast<void**>(&fetch), reinterpret_cast<const void*>(onFetch)}};
-    return installed = tasks.from && renium_panels::redirect(parts);
+    return installed = tasks.from && renium_panels::redirect(parts, calls);
 }
 #endif
 }

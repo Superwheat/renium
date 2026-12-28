@@ -860,7 +860,8 @@ fn staged_settings_redirect_keeps_concurrent_write_protection() {
                 let mut changes = writes(&written);
                 let redirect = |changes: &mut EditorChangeSet, kept: &[PathBuf]| {
                     let kept = kept.iter().cloned().collect();
-                    redirect_staged_settings_writes(changes, &stage, &root, expected, &kept)
+                    redirect_staged_settings_writes(changes, &stage, &root, expected, (&kept, None))
+                        .map(|(generated, _)| generated)
                 };
                 redirect(&mut changes, &[]).unwrap();
                 let mut same = writes(&document);
@@ -1208,6 +1209,17 @@ fn push_verification_follows_game_settings_policy_without_hiding_saved_values() 
                     .is_some()
             );
         }
+    }
+    // Physics has the velocity of a part, and only that.
+    let mut instance = document("MaxPlayers", None, true).instances.remove(0);
+    let speeds = [7.0, 2.0].map(|speed| {
+        let speed = json!({ "_type": "Vector3", "x": 0.0, "y": speed, "z": 0.0 });
+        Map::from_iter([("Velocity".into(), speed)])
+    });
+    for (class, is_own) in [("Part", true), ("BodyVelocity", false)] {
+        instance.class_name = class.into();
+        let mismatch = expected_map_mismatch(&speeds[0], &speeds[1], true, &instance);
+        assert_eq!(mismatch.is_none(), is_own, "{class}");
     }
 }
 
@@ -5959,8 +5971,11 @@ fn a_pushed_store_verified_by_its_rows_is_verified_as_its_whole_documents_verify
                         .as_deref()
                         .is_some_and(crate::settings::equivalence::holds_unread_instances)
                         && crate::settings::equivalence::holds_unread_instances(&prep.previous);
+                    // An import of the whole service keeps of Studio's copy
+                    // what outlasts it, which always is small.
+                    let kept = prep.previous.instances.len();
                     let small_previous =
-                        prep.previous.instances.len() < super::verify::rows::MIN_ROWS;
+                        kept < super::verify::rows::MIN_ROWS || kept < before.instances.len();
                     if !both_sparse && !small_previous && seed % 2 == 1 {
                         None
                     } else if !both_sparse && small_previous {

@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::pushed::awaited_child;
-use super::{console_entry_level, explain_missing, play_news, wait_for_player_bridge};
+use super::{console_entry_level, explain_all_missing, play_news, wait_for_player_bridge};
 use crate::app::output::{ensure_plugin_api_ok, print_json_output};
 use crate::automation::op;
 use crate::automation::tools::ScriptMapping;
@@ -418,6 +418,9 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
         .iter()
         .map(|group| {
             let mut line = console_line_start(group.entry);
+            if line.contains(CHAT_START) {
+                return format!("[error] {CHAT_START} (Roblox's own chat, not the game)");
+            }
             if group.same > 1 {
                 line.push_str(&format!(" (x{})", group.same));
             }
@@ -438,7 +441,7 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
                 line.push(')');
             }
             add_stack(&mut line, group.entry);
-            if super::SEPARATE_SAVES && line.contains(NO_STORES) {
+            if line.contains(NO_STORES) {
                 line.push_str("\n  `rbx play -r --saves copy` gives this place empty stores");
             }
             super::own_lines::console_line(&line)
@@ -449,6 +452,8 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
 
 /// How Studio refuses DataStoreService in a place that was never published.
 const NO_STORES: &str = "You must publish this place to the web to access DataStore";
+/// What the chat that Roblox adds to a game says where its start came first.
+const CHAT_START: &str = "SetCore: CoreGuiChatConnections has not been registered";
 /// How the engine begins a message of a script of its own.
 const ROBLOX_SCRIPT: &str = "[Roblox][";
 
@@ -624,11 +629,11 @@ fn fetch_single_console(
     if let Some(entries) = result["entries"].as_array_mut()
         && (asks(STALLS) || asks(STUCK))
     {
-        entries.retain_mut(|entry| {
-            still_waits(entry, asks(STUCK), |parent, name| {
-                explain_missing(bridge, target, player, parent, name, STALL_SECONDS, true)
-            })
-        });
+        let awaited = |entry: &Value| awaited_child(entry["message"].as_str()?);
+        let awaited = entries.iter().filter_map(awaited).collect::<Vec<_>>();
+        let reasons = explain_all_missing(bridge, target, player, &awaited, STALL_SECONDS, true);
+        let mut reasons = reasons.into_iter();
+        entries.retain_mut(|entry| still_waits(entry, asks(STUCK), |_, _| reasons.next()?));
         result["count"] = json!(entries.len());
     }
     Ok(result)
@@ -1023,7 +1028,14 @@ mod tests {
         );
         let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
         let line = play_console_lines(&unpublished, 3).text.concat();
-        assert_eq!(line.contains("--saves copy"), super::super::SEPARATE_SAVES);
+        assert!(line.contains("--saves copy"), "{line}");
+        let chat = [json!({
+            "type": "MessageError",
+            "message": format!("Players.Player1.PlayerScripts.ChatScript:116: {CHAT_START}"),
+            "where": "Script 'Players.Player1.PlayerScripts.ChatScript', Line 104",
+        })];
+        let line = play_console_lines(&chat, 3).text.concat();
+        assert!(line.starts_with(&format!("[error] {CHAT_START}")) && !line.contains("Line"));
         let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
             json!({
                 "type": "MessageError",

@@ -7,8 +7,9 @@ local function extract(first, after, environment, returned)
 	return luau.load(source:sub(start, finish - 1) .. "\nreturn " .. returned, { environment = environment })()
 end
 
+local BridgeFollowers = { leads = function(name) return name == "MeshId" or name == "MeshContent" end }
 local changedPropertyNames = extract("local function changedPropertyNames(", "local function writeDecodedProperty(", {
-	pairs = pairs, tostring = tostring,
+	pairs = pairs, tostring = tostring, BridgeFollowers = BridgeFollowers,
 }, "changedPropertyNames")
 
 local writes = {}
@@ -22,8 +23,9 @@ local function part()
 end
 local instance
 local applyPropertyChange = extract("local function applyPropertyChange(", "local function validateObjectTable(", {
-	type = type, tostring = tostring, ipairs = ipairs, pairs = pairs, error = error, string = string,
+	type = type, tostring = tostring, ipairs = ipairs, pairs = pairs, error = error, string = string, next = next,
 	changedPropertyNames = changedPropertyNames,
+	BridgeFollowers = BridgeFollowers,
 	validatedChangeService = function() return "Workspace", {} end,
 	resolveInstance = function() return instance end,
 	assertChangeInstanceInService = function() end,
@@ -33,14 +35,16 @@ local applyPropertyChange = extract("local function applyPropertyChange(", "loca
 		writes[#writes + 1] = name .. "=" .. tostring(value) .. " (new part's value)"
 		return true
 	end,
-	resetProperty = function(_, name) writes[#writes + 1] = "reset " .. name end,
+	resetProperty = function(_, name)
+		writes[#writes + 1] = "reset " .. name
+	end,
 }, "applyPropertyChange")
 
 local function apply(held, change)
 	table.clear(writes)
 	instance = part()
 	local transaction = { heldAnchored = if held then { [instance] = true } else {} }
-	applyPropertyChange(change, { editorTransaction = transaction }, {}, {})
+	applyPropertyChange(change, { editorTransaction = transaction }, { protectedWrites = {} }, {})
 	assert(next(transaction.heldAnchored) == nil, "A row releases the part it places")
 	return table.concat(writes, ", ")
 end
@@ -52,7 +56,10 @@ assert(apply(true, { properties = { Anchored = false, CFrame = "there" } }) == "
 assert(apply(true, { properties = { Anchored = true, CFrame = "there" } }) == "CFrame=there, Anchored=true")
 assert(apply(true, { properties = { CFrame = "there" } }) == "CFrame=there, Anchored=false (new part's value)",
 	"A held part whose row states no value is a new part's again")
-assert(apply(true, { resetProperties = { "Anchored" } }) == "Anchored=false (new part's value), reset Anchored")
+assert(apply(true, { resetProperties = { "Anchored" } }) == "Anchored=false (new part's value)")
+assert(apply(false, { resetProperties = { "MeshId" } }) == "reset MeshId")
+assert(apply(false, { resetProperties = { "Offset", "MeshId" }, properties = { MeshType = "Brick" } })
+	== "reset MeshId, MeshType=Brick, reset Offset", "What changes another value goes ahead of it")
 assert(apply(true, {}) == "Anchored=false (new part's value)")
 
 local created = {}

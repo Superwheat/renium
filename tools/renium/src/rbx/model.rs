@@ -565,6 +565,9 @@ pub(crate) struct BytecodeExportPropertyMetadata<'db> {
     pub(crate) property: Option<&'db RbxPropertyDescriptor<'db>>,
     pub(crate) descriptor: Option<&'db RbxPropertyDescriptor<'db>>,
     pub(crate) serialized_name: rbx_dom_weak::Ustr,
+    /// The name scripts know the value by where it is another one. What a store
+    /// of an older version holds beside it under this name is stale.
+    pub(crate) logical: Option<&'db str>,
     pub(crate) native_setter_property: bool,
     pub(crate) skipped: bool,
 }
