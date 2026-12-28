@@ -1051,9 +1051,16 @@ fn unix_zombie(pid: u32) -> bool {
     linux_state(pid, 'Z')
 }
 
+/// What Linux tells of a process, asked of its first thread: the line of the
+/// process itself adds up all its threads, of which a Studio has hundreds.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_stat(pid: u32) -> io::Result<String> {
+    fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat"))
+}
+
 #[cfg(target_os = "linux")]
 fn linux_state(pid: u32, wanted: char) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+    linux_stat(pid).is_ok_and(|stat| {
         stat.rsplit_once(')')
             .is_some_and(|(_, state)| state.trim_start().starts_with(wanted))
     })

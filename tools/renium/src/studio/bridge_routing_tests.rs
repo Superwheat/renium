@@ -352,6 +352,7 @@ pub(crate) fn connect_from(
             bridge_info: info,
             request_session_id: "routing-test".into(),
             pending_player_identity: None,
+            emptied: false,
             news: Vec::new(),
             active_request_lease: None,
             cancel_request_id: None,
@@ -530,12 +531,33 @@ pub(crate) fn edit_info(runtime: &str, place: i64) -> BridgeInfoPayload {
     }
 }
 
+#[test]
+fn a_look_at_the_studios_sends_them_nothing_and_finds_a_closed_one() {
+    let bridge = fixture();
+    let studios = ["one", "two"].map(|runtime| connect(&bridge, 0, edit_info(runtime, 1)));
+    assert_eq!(bridge.list_bridge_clients().len(), 2);
+    assert!((bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, "one")).is_ok());
+    let [quiet, closed] = studios;
+    quiet.set_nonblocking(true).unwrap();
+    let error = quiet.peek(&mut [0; 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(closed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.list_bridge_clients().len() == 2 {
+        assert!(Instant::now() < deadline, "the closed Studio stays listed");
+        thread::yield_now();
+    }
+    assert_eq!(bridge.list_bridge_clients()[0]["runtimeId"], "one");
+}
+
 /// What the connected Studios have open is `place` from now on.
 pub(crate) fn name_places(bridge: &BridgeServer, place: i64) {
-    for connection in (bridge.channels[0].sockets.lock().unwrap()).values_mut() {
-        connection.bridge_info.place_id = Some(place);
+    let mut sockets = bridge.channels[0].sockets.lock().unwrap();
+    for connection in sockets.values_mut() {
+        Arc::make_mut(&mut connection.bridge_info).place_id = Some(place);
         connection.io.lock().unwrap().bridge_info.place_id = Some(place);
     }
+    BridgeServer::refresh_channel_snapshots(&bridge.channels[0], &sockets);
 }
 
 /// A play runtime the Edit window `owner` launched.
@@ -552,6 +574,31 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
+}
+
+#[test]
+fn a_studio_connects_while_many_others_only_begin_to() {
+    let bridge = listening_fixture();
+    let address = format!("127.0.0.1:{}", bridge.channels[0].port);
+    let _others = [(); 20].map(|()| TcpStream::connect(&address).unwrap());
+    let begun = Instant::now();
+    assert!(handshake(&bridge, 0, &edit_info("own", 1)).is_some());
+    assert!(begun.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn a_look_at_one_studio_finds_its_test_and_leaves_the_others_alone() {
+    let bridge = fixture();
+    let _window = connect(&bridge, 0, edit_info("own", 1));
+    let test = play_info("test", "own", BRIDGE_ROLE_PLAY_SERVER, "", 1);
+    let _test = connect(&bridge, 0, test);
+    drop(connect(&bridge, 0, edit_info("other", 2)));
+    runs_in(&bridge, 0, "other", 1);
+    let clients = bridge.clients_of("own");
+    let mut found = (clients.iter().map(|client| &client["runtimeId"])).collect::<Vec<_>>();
+    found.sort_by_key(|runtime| runtime.to_string());
+    assert_eq!(found, ["own", "test"]);
+    assert_eq!(bridge.channels[0].sockets.lock().unwrap().len(), 3);
 }
 
 #[test]
