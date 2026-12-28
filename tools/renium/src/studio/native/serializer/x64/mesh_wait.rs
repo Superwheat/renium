@@ -35,7 +35,7 @@ pub(crate) fn mesh_wait(image: &PeImage<'_>) -> Result<(Call, (usize, usize))> {
         image.users_of_all(&[DOES_TASKS]),
     )?;
     let fetch = Call {
-        what: "fetch",
+        what: "fetch".into(),
         at,
         function,
     };

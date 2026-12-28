@@ -4,7 +4,7 @@ use super::flow::{Kind, Value, not_followed, trace_given};
 use super::image::PeImage;
 use anyhow::{Context, Result};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct ListenerTrace {
     /// Terrain's own table, and the one of the listener in it at `offset`.
     pub(crate) terrain: usize,
