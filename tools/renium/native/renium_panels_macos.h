@@ -75,8 +75,13 @@ struct Jump
     const void* to = nullptr;
 };
 
-// One for each of Studio's functions. The first has none.
-using Jumps = std::array<Jump, 6>;
+// A function of Studio, and what its calls lead to instead.
+struct Part
+{
+    const char* name;
+    void** original;
+    const void* replacement;
+};
 
 // Studio's program in memory.
 struct Program
@@ -87,18 +92,19 @@ struct Program
     std::string id;
 };
 
-static void addRoom(Program& program, std::uintptr_t from, std::uintptr_t to)
+// The first `size` bytes there that nothing uses.
+static void addRoom(Program& program, std::size_t size, std::uintptr_t from, std::uintptr_t to)
 {
-    from = (from + 15) & ~std::uintptr_t{15};
-    // Code is replaced a page at a time.
-    if (const auto left = vm_page_size - from % vm_page_size; left < sizeof(Jumps))
-        from += left;
-    const auto* bytes = reinterpret_cast<const char*>(from);
-    if (from + sizeof(Jumps) <= to && std::all_of(bytes, bytes + sizeof(Jumps), [](char byte) { return !byte; }))
-        program.rooms.push_back(from);
+    for (from = (from + 15) & ~std::uintptr_t{15}; from + size <= to; from += 16)
+    {
+        const auto* bytes = reinterpret_cast<const char*>(from);
+        // Code is replaced a page at a time.
+        if (from % vm_page_size + size <= vm_page_size && std::all_of(bytes, bytes + size, [](char byte) { return !byte; }))
+            return program.rooms.push_back(from);
+    }
 }
 
-static Program program()
+static Program program(std::size_t room)
 {
     Program found;
     for (std::uint32_t index = 0; index < _dyld_image_count(); ++index)
@@ -126,12 +132,12 @@ static Program program()
                 for (std::uint32_t part = 0; part < segment->nsects; ++part, ++section)
                 {
                     const auto start = slide + section->addr;
-                    addRoom(found, end, start);
+                    addRoom(found, room, end, start);
                     end = start + section->size;
                     if (!part)
                         found.code = start, found.codeEnd = end;
                 }
-                addRoom(found, end, slide + segment->vmaddr + segment->vmsize);
+                addRoom(found, room, end, slide + segment->vmaddr + segment->vmsize);
             }
             command = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(command) + command->cmdsize);
         }
@@ -175,55 +181,44 @@ static std::vector<Call> read(const Program& studio)
     {
         call.at += studio.start;
         call.function += studio.start;
-        if (call.at % 4 || call.at < studio.code || call.at >= studio.codeEnd)
-            return {};
-        const auto now = *reinterpret_cast<const std::uint32_t*>(call.at);
-        if ((now & 0x7c000000) != 0x14000000 || now != branch(now, call.at, call.function))
-            return {};
         calls.push_back(call);
     }
     return calls;
 }
 
-static bool install()
+static bool isAsKnown(const Program& studio, const Call& call)
 {
-    static bool installed = false;
-    if (installed)
-        return true;
-    struct Part
-    {
-        const char* name;
-        void** original;
-        const void* replacement;
-    };
-    const Part parts[] = {
-        {"track", reinterpret_cast<void**>(&track), nullptr},
-        {"end", reinterpret_cast<void**>(&end), reinterpret_cast<const void*>(onEnd)},
-        {"make", reinterpret_cast<void**>(&make), reinterpret_cast<const void*>(onMake)},
-        {"load", reinterpret_cast<void**>(&load), reinterpret_cast<const void*>(onLoad)},
-        {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<const void*>(onBatch)},
-        {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<const void*>(onAllows)},
-    };
-    const auto studio = program();
+    if (call.at % 4 || call.at < studio.code || call.at >= studio.codeEnd)
+        return false;
+    const auto now = *reinterpret_cast<const std::uint32_t*>(call.at);
+    return (now & 0x7c000000) == 0x14000000 && now == branch(now, call.at, call.function);
+}
+
+// Changes the calls of these functions if every one of them is known.
+template<std::size_t kCount>
+static bool redirect(const Part (&parts)[kCount])
+{
+    std::array<Jump, kCount> jumps;
+    const auto studio = program(sizeof(jumps));
     const auto calls = read(studio);
-    Jumps jumps;
-    static_assert(std::size(parts) == std::size(jumps));
     // The program is longer than a call reaches, so each leads to the jumps in
     // a room near it.
     std::map<std::uintptr_t, std::uintptr_t> led;
     std::set<std::uintptr_t> rooms;
-    for (std::size_t part = 0; part < std::size(parts); ++part)
+    for (std::size_t part = 0; part < kCount; ++part)
     {
         jumps[part].to = parts[part].replacement;
         for (const auto& call : calls)
         {
             if (call.name != parts[part].name)
                 continue;
+            if (!isAsKnown(studio, call))
+                return false;
             *parts[part].original = reinterpret_cast<void*>(call.function);
             if (!parts[part].replacement)
                 continue;
             const auto room = std::find_if(studio.rooms.begin(), studio.rooms.end(),
-                [&](auto at) { return reaches(call.at, at) && reaches(call.at, at + sizeof(Jumps)); });
+                [&](auto at) { return reaches(call.at, at) && reaches(call.at, at + sizeof(jumps)); });
             if (room == studio.rooms.end())
                 return false;
             rooms.insert(*room);
@@ -242,7 +237,21 @@ static bool install()
         const auto now = *reinterpret_cast<const std::uint32_t*>(at);
         changed = changed && renium_code_patch::PatchInstruction(at, branch(now, at, jump), error);
     }
-    return installed = changed;
+    return changed;
+}
+
+static bool install()
+{
+    static bool installed = false;
+    const Part parts[] = {
+        {"track", reinterpret_cast<void**>(&track), nullptr},
+        {"end", reinterpret_cast<void**>(&end), reinterpret_cast<const void*>(onEnd)},
+        {"make", reinterpret_cast<void**>(&make), reinterpret_cast<const void*>(onMake)},
+        {"load", reinterpret_cast<void**>(&load), reinterpret_cast<const void*>(onLoad)},
+        {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<const void*>(onBatch)},
+        {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<const void*>(onAllows)},
+    };
+    return installed = installed || redirect(parts);
 }
 
 struct Look

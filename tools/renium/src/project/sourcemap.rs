@@ -441,11 +441,11 @@ pub(crate) fn build_service_sourcemap_from_state_with_files(
 }
 
 /// Stages the project's sourcemap, or the one staged already, with the nodes
-/// of `services`, whose stores hold other instances than it names; `false`
-/// where the project has none.
-pub(crate) fn stage_restructured_services(
-    services: &[(&str, &SettingsBytecode)],
-    (project_root, src_dir): (&Path, &Path),
+/// of `stores`, which hold other instances than it names; `false` where the
+/// project has none.
+pub(crate) fn stage_restructured_stores(
+    stores: &[(&Path, &SettingsBytecode)],
+    project_root: &Path,
     staged_root: &Path,
 ) -> Result<bool> {
     let staged = staged_root.join("sourcemap.json");
@@ -467,12 +467,41 @@ pub(crate) fn stage_restructured_services(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    for (service, document) in services {
-        let service_dir = project_root.join(src_dir).join(service);
-        let node =
-            build_service_sourcemap_from_settings(document, service, project_root, &service_dir)?;
-        children.retain(|(held, _)| held != *service);
-        children.push(((*service).to_string(), Cow::Owned(to_raw_value(&node)?)));
+    let mut mapped = super::storage::mapped_stores(project_root);
+    mapped.sort_by_key(|(target, _)| target.len());
+    let mut stores = (stores.iter())
+        .map(|(store, document)| Some((super::storage::store_target(store)?, *store, *document)))
+        .collect::<Option<Vec<_>>>()
+        .context("A store has no name")?;
+    stores.sort_by_key(|(target, ..)| target.len());
+    for (target, store, document) in stores {
+        let (service, below) = (&target[0], &target[1..]);
+        let name = target.last().unwrap_or(service);
+        let folder = super::storage::source_directory(&project_root.join(store));
+        let mut node =
+            build_service_sourcemap_from_settings(document, name, project_root, &folder)?;
+        let at = children.iter().position(|(held, _)| held == service);
+        let inner = (mapped.iter().map(|(inner, _)| inner))
+            .filter(|inner| inner.len() > target.len() && inner.starts_with(&target))
+            .collect::<Vec<_>>();
+        if let Some(at) = at.filter(|_| !below.is_empty() || !inner.is_empty()) {
+            let mut held: SourcemapNode =
+                serde_json::from_str(children[at].1.get()).with_context(unread)?;
+            for inner in inner {
+                if let Some(stood) = take_node(&mut held, &inner[1..]) {
+                    put_node(&mut node, &inner[target.len()..], stood);
+                }
+            }
+            if !below.is_empty() {
+                let stands = below.iter().try_fold(&mut held, |node, name| {
+                    node.children.iter_mut().find(|child| child.name == *name)
+                });
+                stands.with_context(unread)?.children = node.children;
+                node = held;
+            }
+        }
+        children.retain(|(held, _)| held != service);
+        children.push((service.clone(), Cow::Owned(to_raw_value(&node)?)));
     }
     children.sort_by(|(a, _), (b, _)| in_explorer_order(a, b));
     let root = HeldSourcemap {
@@ -481,6 +510,30 @@ pub(crate) fn stage_restructured_services(
     };
     write_staged_json_streaming(&staged, &root).context("Failed to serialize staged sourcemap")?;
     Ok(true)
+}
+
+/// Takes the node that `names` lead to out of `from`, with its place among the
+/// others there.
+fn take_node(from: &mut SourcemapNode, names: &[String]) -> Option<(usize, SourcemapNode)> {
+    let (name, above) = names.split_last()?;
+    let parent = above.iter().try_fold(from, |node, name| {
+        node.children.iter_mut().find(|child| child.name == *name)
+    })?;
+    let at = parent
+        .children
+        .iter()
+        .position(|child| child.name == *name)?;
+    Some((at, parent.children.remove(at)))
+}
+
+/// Puts one that `take_node` took where `names` lead to in `into`.
+fn put_node(into: &mut SourcemapNode, names: &[String], (at, node): (usize, SourcemapNode)) {
+    let above = names.split_last().map_or(&[][..], |(_, above)| above);
+    let parent = above.iter().fold(into, |node, name| {
+        sourcemap_child_mut(&mut node.children, name, "Folder")
+    });
+    let at = at.min(parent.children.len());
+    parent.children.insert(at, node);
 }
 
 /// A sourcemap whose services stand as they are written.
@@ -1058,6 +1111,42 @@ fn follow_project_files(
     }
 }
 
+/// The sourcemap that the files of the project make, its text, and whether
+/// `file` holds it: the text is what stands there then.
+fn as_the_files_make(
+    loaded: &config::LoadedProject,
+    root: &Path,
+    file: &Path,
+) -> Result<(SourcemapNode, Vec<u8>, bool)> {
+    let mut built = build_project_sourcemap_with_loaded(root, Some(loaded))?;
+    sort_sourcemap_root_children(&mut built);
+    let mut text = serde_json::to_vec(&built)?;
+    text.push(b'\n');
+    let held = read_file_if_present(file)?.unwrap_or_default();
+    let is_held = held == text
+        || !held.starts_with(br#"{"name":"#)
+            && serde_json::from_slice::<SourcemapNode>(&held).is_ok_and(|held| held == built);
+    let text = if is_held { held } else { text };
+    Ok((built, text, is_held))
+}
+
+/// Has the sourcemap.json of the project at `root` hold what its files make,
+/// for a command that has the project. Gives its text, or nothing where no
+/// project file stands there.
+pub(crate) fn follow_the_files(root: &Path) -> Result<Option<Vec<u8>>> {
+    let _span = crate::app::profile::span("sourcemap made from the files");
+    let loaded = config::try_load_project(None, Some(root))?;
+    let Some(loaded) = loaded.filter(|loaded| loaded.root == root) else {
+        return Ok(None);
+    };
+    let file = root.join("sourcemap.json");
+    let (_, text, is_held) = as_the_files_make(&loaded, root, &file)?;
+    if !is_held {
+        atomic_write_file(&file, &text)?;
+    }
+    Ok(Some(text))
+}
+
 /// Keeps the sourcemap.json of a project the daemon works for as the files
 /// are, where there is one: a command or an editor that changes them without
 /// Studio, a Git checkout and a push write none. `as_made` takes what it holds
@@ -1074,6 +1163,7 @@ pub(crate) fn keep_project_sourcemap(
     // On a thread of its own alone: the commands have the shared pool.
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
     let keep = move || {
+        crate::system::give_way();
         let file = root.join("sourcemap.json");
         let quiet = Duration::from_millis(250);
         let (mut made_of, mut last) = (MadeOf::default(), None);
@@ -1101,19 +1191,8 @@ pub(crate) fn keep_project_sourcemap(
                         left,
                     });
                 }
-                let mut built = build_project_sourcemap_with_loaded(&root, Some(loaded))?;
-                sort_sourcemap_root_children(&mut built);
-                let mut text = serde_json::to_vec(&built)?;
-                text.push(b'\n');
-                let held = read_file_if_present(&file)?.unwrap_or_default();
-                let is_as_built = held == text
-                    || !held.starts_with(br#"{"name":"#)
-                        && serde_json::from_slice::<SourcemapNode>(&held)
-                            .is_ok_and(|held| held == built);
-                if is_as_built {
-                    as_made(&root, &held);
-                } else {
-                    drop(held);
+                let (built, text, is_held) = as_the_files_make(loaded, &root, &file)?;
+                if !is_held {
                     let Some(_project) = project_access::try_acquire(&root)? else {
                         continue;
                     };
@@ -1123,8 +1202,8 @@ pub(crate) fn keep_project_sourcemap(
                     }
                     atomic_write_file(&file, &text)?;
                     left = written_at(&file);
-                    as_made(&root, &text);
                 }
+                as_made(&root, &text);
                 let scripts = Arc::new(mapped_files(&built, &root));
                 drop((built, text));
                 last = made.map(|made| (made, left, Arc::clone(&scripts)));
@@ -1153,7 +1232,10 @@ pub(crate) fn keep_project_sourcemap(
 mod tests {
     use super::*;
     use crate::editor::paths::project_script_path;
+    use crate::settings::bytecode::SETTINGS_BINARY_VERSION;
+    use crate::system::files::OnDrop;
     use crate::tests::support::{SimRng, run_seeds, temp_dir};
+    use serde_json::json;
     use std::io::Write;
 
     /// The sourcemap of a service as every instance gives it: a file name and
@@ -1380,5 +1462,112 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Stores staged beside a sourcemap give the nodes a map built anew has,
+    /// also where the project maps a folder of the service to a store of its
+    /// own.
+    #[test]
+    fn restructured_stores_take_their_places_in_the_sourcemap() -> Result<()> {
+        let root = temp_dir("sourcemap-of-mapped-stores");
+        let _cleanup = OnDrop::new(|| {
+            crate::project::storage::forget(&root);
+            let _ = std::fs::remove_dir_all(&root);
+        });
+        let project = json!({"schemaVersion": 1, "tree": {"ReplicatedStorage": {
+            "Shared": {"$path": "code/shared"},
+            "Kit": {"$className": "Folder", "Deep": {"$path": "code/deep"}},
+        }}});
+        std::fs::write(root.join("renium.project.jsonc"), project.to_string())?;
+        std::fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+        let row = |top: &str, name: &str, class: &str, parent| {
+            let id = format!("{top}-{name}");
+            SettingsBytecodeInstance::new(id, name.into(), class.into(), parent)
+        };
+        let store = |top: &str, class: &str, scripts: &[&str]| {
+            let script = |name: &&str| row(top, name, "ModuleScript", Some(1));
+            let scripts = scripts.iter().map(script);
+            let folder = row(top, "In", "Folder", Some(0));
+            let mut instances = vec![row(top, top, class, None), folder];
+            instances.extend(scripts);
+            SettingsBytecode {
+                version: SETTINGS_BINARY_VERSION,
+                instances,
+            }
+        };
+        let stores = [
+            (
+                "instances/ReplicatedStorage.renium",
+                "src/ReplicatedStorage",
+            ),
+            ("instances/ReplicatedStorage/Shared.renium", "code/shared"),
+            ("instances/ReplicatedStorage/Kit/Deep.renium", "code/deep"),
+        ];
+        let documents = |scripts: [&[&str]; 3]| {
+            let [own, shared, deep] = scripts;
+            let mut own = store("ReplicatedStorage", "ReplicatedStorage", own);
+            own.instances
+                .push(row("ReplicatedStorage", "Kit", "Folder", Some(0)));
+            let shared = store("Shared", "Folder", shared);
+            [own, shared, store("Deep", "Folder", deep)]
+        };
+        let write = |documents: &[SettingsBytecode; 3]| -> Result<()> {
+            for ((path, folder), document) in stores.iter().zip(documents) {
+                std::fs::create_dir_all(root.join(path).parent().unwrap())?;
+                document.write_file(&root.join(path))?;
+                let _ = std::fs::remove_dir_all(root.join(folder).join("In"));
+                std::fs::create_dir_all(root.join(folder).join("In"))?;
+                for script in document.instances.iter().skip(2) {
+                    if script.class_name == "ModuleScript" {
+                        let file = format!("{folder}/In/{}.luau", script.name);
+                        std::fs::write(root.join(file), "return 1\n")?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        fn sorted(node: &mut SourcemapNode) {
+            node.children.sort_by(|a, b| a.name.cmp(&b.name));
+            node.children.iter_mut().for_each(sorted);
+        }
+        let built = || -> Result<SourcemapNode> {
+            let loaded = config::load_project(Some(&root), None)?;
+            let mut map = build_project_sourcemap_with_loaded(&root, Some(&loaded))?;
+            sorted(&mut map);
+            Ok(map)
+        };
+        write(&documents([&["A"], &["B"], &["C"]]))?;
+        write_sourcemap_root(&root, built()?)?;
+        let staged = temp_dir("staged-sourcemap");
+        for (at, scripts) in [
+            [&["A", "A2"][..], &["B"], &["C"]],
+            [&["A", "A2"], &["B", "B2"], &["C"]],
+            [&["A", "A2"], &["B", "B2"], &["C", "C2"]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let documents = documents(scripts);
+            write(&documents)?;
+            let changed = [(Path::new(stores[at].0), &documents[at])];
+            assert!(stage_restructured_stores(&changed, &root, &staged)?);
+            let mut map = load_existing_sourcemap_root(&staged)?.context("nothing is staged")?;
+            sorted(&mut map);
+            assert!(map == built()?, "{}", serde_json::to_string(&map)?);
+        }
+        let all = documents([&["A"], &["B"], &["C2"]]);
+        let changed = stores.iter().zip(&all);
+        let changed = changed.map(|((path, _), document)| (Path::new(path), document));
+        assert!(stage_restructured_stores(
+            &changed.collect::<Vec<_>>(),
+            &root,
+            &staged
+        )?);
+        let mut map = load_existing_sourcemap_root(&staged)?.context("nothing is staged")?;
+        sorted(&mut map);
+        write(&all)?;
+        assert!(map == built()?, "{}", serde_json::to_string(&map)?);
+        let _ = std::fs::remove_dir_all(&staged);
+        Ok(())
     }
 }

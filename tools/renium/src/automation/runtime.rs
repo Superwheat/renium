@@ -1312,6 +1312,7 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     let before = written_at(file)?;
     let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, &studio.runtime_id)?;
     let title = serializer::target_name(studio.pid, &info.place_name)?;
+    let began = std::time::SystemTime::now();
     if let Err(error) =
         serializer::trigger_studio_action(studio.pid, &title, serializer::STUDIO_SAVE_ACTION)
         && !place_written_since(file, before).unwrap_or(false)
@@ -1319,16 +1320,34 @@ fn write_place_file(studio: &ConnectedStudio, file: &Path, bridge: &BridgeServer
     {
         return Err(error.context("Studio's own Save command could not be run"));
     }
-    wait_until_written(file, before, studio.pid)
+    wait_until_written(file, before, began, studio.pid)
 }
 
-fn wait_until_written(file: &Path, before: std::time::SystemTime, pid: u32) -> Result<()> {
+/// Waits for the save that Studio `began`, whose file was written `before`.
+fn wait_until_written(
+    file: &Path,
+    before: std::time::SystemTime,
+    began: std::time::SystemTime,
+    pid: u32,
+) -> Result<()> {
     use crate::studio::native::serializer::STUDIO_SAVE_TIMEOUT;
+    const LOG_STEP: Duration = Duration::from_millis(500);
 
     let deadline = Instant::now() + STUDIO_SAVE_TIMEOUT;
+    let mut log_read = Instant::now();
     while !place_written_since(file, before).unwrap_or(false) {
         if !crate::daemon::is_process_alive(pid) {
             bail!("{}", ended_text(BridgeTarget::Edit));
+        }
+        if log_read.elapsed() >= LOG_STEP {
+            if let Some(reason) = crate::studio::diagnosis::failed_save(pid, began) {
+                let closed = crate::studio::automation::plugins::close_notice(pid);
+                let left = closed.err().map_or_else(String::new, |error| {
+                    format!(". Studio's box about it is still open: {error:#}")
+                });
+                bail!("Studio could not save the place. {reason}{left}");
+            }
+            log_read = Instant::now();
         }
         if Instant::now() >= deadline {
             bail!(
@@ -1725,7 +1744,7 @@ fn close_studio(
     );
     let studio = ConnectedStudio {
         pid,
-        runtime_id: info.runtime_id,
+        runtime_id: info.runtime_id.clone(),
         local: file.is_some() || unpublished,
         target: automation::StudioReopenTarget {
             file,
@@ -2033,7 +2052,7 @@ fn open_studio_with(
     }
     let own_place = bound_context::own_place(state, context)?;
     let own = match (reason, target.file.as_deref()) {
-        ("given" | "--place", None) => own_place.as_ref().is_some_and(|own| {
+        ("given" | "--place", None) => own_place.as_ref().map_or(reason == "given", |own| {
             own.file.is_none()
                 && own.place_id == target.place_id
                 && own.game_id.is_none_or(|game| target.game_id == Some(game))
@@ -2053,7 +2072,7 @@ fn open_studio_with(
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
-        let note = open_note(parameters, own_place.is_some(), (game, place));
+        let note = open_note(parameters, (game, place));
         automation::commands::add_note(&mut result, &note);
     }
     Ok(result)
@@ -2103,21 +2122,14 @@ fn universe_confirmed(
 
 /// The note on a given place that is not the project's: what the project's
 /// next commands target instead.
-fn open_note(parameters: &Value, has_own_place: bool, (game, place): (i64, i64)) -> String {
-    let first = if has_own_place {
-        format!("Place {place} of universe {game} is not this project's")
-    } else {
-        "This project has no place of its own".to_string()
+fn open_note(parameters: &Value, (game, place): (i64, i64)) -> String {
+    let target = match parameters.get("persistentPin").and_then(Value::as_str) {
+        Some(pin) => {
+            format!("commands run with the place pin {pin} keep targeting the pinned place")
+        }
+        None => "the project's commands keep targeting its own place".to_string(),
     };
-    if let Some(pin) = parameters.get("persistentPin").and_then(Value::as_str) {
-        format!("{first}; commands run with the place pin {pin} keep targeting the pinned place.")
-    } else if has_own_place {
-        format!("{first}; the project's commands keep targeting its own place.")
-    } else {
-        format!(
-            "{first}; when more than one Studio is open, pass --place to choose the one its commands use."
-        )
-    }
+    format!("Place {place} of universe {game} is not this project's; {target}.")
 }
 
 /// Reuses a Studio that has the target open or is still starting on it, or
@@ -4041,7 +4053,6 @@ struct LiveOperationOptions {
     acknowledged_side: Option<BaselineSide>,
     file_writes: Option<String>,
     event_wait_seconds: Option<f64>,
-    take_over: bool,
 }
 
 impl LiveOperationOptions {
@@ -4077,7 +4088,6 @@ impl LiveOperationOptions {
         };
         Ok(Self {
             compact: automation_bool(object, "compact", false).map_err(automation_failure)?,
-            take_over: automation_bool(object, "takeOver", false).map_err(automation_failure)?,
             manage_files: automation_bool(object, "manageFiles", true)
                 .map_err(automation_failure)?,
             files_only: automation_bool(object, "filesOnly", false).map_err(automation_failure)?,
@@ -4107,7 +4117,9 @@ impl LiveOperationOptions {
     }
 
     fn settle_requested(&self, operation: u16) -> bool {
-        self.manage_files && operation == op::LIVE_STATUS && self.settle_wait_seconds > 0.0
+        self.manage_files
+            && matches!(operation, op::LIVE_START | op::LIVE_STATUS)
+            && self.settle_wait_seconds > 0.0
     }
 }
 
@@ -4227,6 +4239,42 @@ fn handle_managed_live_status_command(
     Ok(None)
 }
 
+/// Claims Live Sync of the Edit window's Team Create place for this session,
+/// without a word where the place is not in Team Create, and has Studio track
+/// its changes from now on: Studio's status, and all it said to the claim. A
+/// place that a collaborator's Renium holds is left as it is.
+fn begin_live_tracking(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    bridge: &BridgeServer,
+    bridge_wait_seconds: f64,
+) -> std::result::Result<(Value, Value), automation::Failure> {
+    let phase = Instant::now();
+    let mut parameters = parameters.clone();
+    parameters["reset"] = json!(true);
+    parameters["replaceServices"] = json!(true);
+    let mut plugin = {
+        let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
+        automation_dispatch_with_retry(
+            op::LIVE_START,
+            context,
+            &parameters,
+            bridge,
+            bridge_wait_seconds,
+            false,
+        )
+        .inspect_err(|_| release_live_sync_claim(context, bridge))?
+    };
+    automation::live::log_live_timing("startup Studio tracking", phase);
+    let begun = plugin["begun"].take();
+    match automation::live::live_sync_refusal(&begun["liveSyncLock"]) {
+        Some(refusal) => Err(automation_failure(anyhow!(refusal))),
+        None => Ok((plugin, begun)),
+    }
+}
+
+/// The status of Studio and of the session that starts, and when Studio was
+/// asked for its own.
 fn start_managed_live_operation(
     context: &automation::BoundContext,
     parameters: &Value,
@@ -4235,24 +4283,11 @@ fn start_managed_live_operation(
     bridge: &Arc<BridgeServer>,
     bridge_wait_seconds: f64,
     options: &LiveOperationOptions,
-) -> std::result::Result<Value, automation::Failure> {
+) -> std::result::Result<(Value, Value, Instant), automation::Failure> {
     state.live_sync().clear_restore_failure(context);
-    let mut start_parameters = parameters.clone();
-    start_parameters["reset"] = json!(true);
-    start_parameters["replaceServices"] = json!(true);
-    let phase = Instant::now();
-    let initial_plugin = {
-        let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
-        automation_dispatch_with_retry(
-            op::LIVE_START,
-            context,
-            &start_parameters,
-            bridge,
-            bridge_wait_seconds,
-            false,
-        )?
-    };
-    automation::live::log_live_timing("startup Studio tracking", phase);
+    let (initial_plugin, begun) =
+        begin_live_tracking(context, parameters, bridge, bridge_wait_seconds)?;
+    let older = automation::live::older_sessions(&begun["liveSyncLock"]);
     let cleanup_failed_start = |mut failure: automation::Failure| {
         let cleanup = {
             let _gate = acquire_context_gate(bridge, context, op::LIVE_STOP);
@@ -4272,6 +4307,7 @@ fn start_managed_live_operation(
                 .push_str("; Studio live mode also failed to stop: ");
             failure.0.m.push_str(&cleanup.0.m);
         }
+        release_live_sync_claim(context, bridge);
         failure
     };
     let started = pair_configuration(&initial_plugin, object)
@@ -4280,14 +4316,14 @@ fn start_managed_live_operation(
                 context.clone(),
                 Arc::clone(bridge),
                 options.pull_changes,
-                options.files_paused,
-                options.reset_files_paused,
+                (options.files_paused, options.reset_files_paused),
                 configuration,
+                begun,
             )
         })
         .map_err(|error| cleanup_failed_start(automation_failure(error)))?;
     let phase = Instant::now();
-    let plugin = match live_plugin_status(context, parameters, bridge, bridge_wait_seconds) {
+    let mut plugin = match live_plugin_status(context, parameters, bridge, bridge_wait_seconds) {
         Ok(plugin) => plugin,
         Err(failure) => {
             state.live_sync().rollback_start(&started);
@@ -4299,11 +4335,72 @@ fn start_managed_live_operation(
         state.live_sync().rollback_start(&started);
         return Err(cleanup_failed_start(automation_failure(error)));
     }
-    let daemon = started.status;
     state
         .live_sync()
         .set_plugin_status(context.id, plugin.clone());
-    Ok(merge_live_status(plugin, daemon, options.compact))
+    if !older.is_empty() {
+        plugin["olderReniums"] = json!(format!(
+            "{} work in this Team Create place through a Renium older than 0.7.1, which cannot say whether its Live Sync runs; if it does, both sessions sync the place.",
+            older.join(", ")
+        ));
+    }
+    Ok((plugin, started.status, phase))
+}
+
+/// The status of Studio and of the session once it has nothing left to sync,
+/// or the wait for that ends. `plugin` is Studio's as it stood when it was
+/// `asked`, which stays true where nothing moved since.
+fn settle_live_operation(
+    context: &automation::BoundContext,
+    parameters: &Value,
+    state: &automation::State,
+    (bridge, bridge_wait_seconds): (&BridgeServer, f64),
+    options: &LiveOperationOptions,
+    (mut plugin, asked): (Value, Instant),
+) -> std::result::Result<(Value, Value), automation::Failure> {
+    let live = state.live_sync();
+    let settle_started = Instant::now();
+    let settled = live.wait_settled(
+        context.id,
+        asked,
+        Duration::from_secs_f64(options.settle_wait_seconds),
+    );
+    log_global(
+        5,
+        format_args!(
+            "[renium] live operation settle wait: {:.1}ms settled={settled}",
+            settle_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    if live.studio_moved_since(context.id, &plugin) {
+        let refresh_started = Instant::now();
+        let older = plugin["olderReniums"].take();
+        plugin = live_plugin_status(context, parameters, bridge, bridge_wait_seconds)?;
+        live.set_plugin_status(context.id, plugin.clone());
+        if !older.is_null() {
+            plugin["olderReniums"] = older;
+        }
+        log_global(
+            5,
+            format_args!(
+                "[renium] live operation settled status refresh: {:.1}ms",
+                refresh_started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+    }
+    let mut daemon = live.status(context.id);
+    let unsettled = if settled {
+        None
+    } else {
+        automation::live::unsettled_reason(&daemon, &plugin)
+    };
+    if let Some(daemon) = daemon.as_object_mut() {
+        daemon.insert("settled".to_string(), Value::Bool(unsettled.is_none()));
+        if let Some(reason) = unsettled {
+            daemon.insert("unsettled".to_string(), Value::String(reason));
+        }
+    }
+    Ok((plugin, daemon))
 }
 
 /// Where Studio is closed Live Sync is only the mark that starts it again.
@@ -4459,37 +4556,38 @@ fn automation_live_operation_result(
 
     let settle_requested = options.settle_requested(operation);
     if options.manage_files && operation == op::LIVE_START {
-        let transition = state.live_sync().transition_lock(Path::new(&context.root));
-        let _transition = transition.lock_recover();
-        state
-            .live_sync()
-            .ensure_target_available(context, bridge)
-            .map_err(automation_failure)?;
-        let older = claim_live_sync(context, bridge, options.take_over)?;
-        let started = start_managed_live_operation(
-            context,
-            parameters,
-            object,
-            state,
-            bridge,
-            bridge_wait_seconds,
-            &options,
-        );
-        return match started {
-            Ok(mut result) => {
-                if !older.is_empty() {
-                    result["olderReniums"] = json!(format!(
-                        "{} work in this Team Create place through a Renium older than 0.7.1, which cannot say whether its Live Sync runs; if it does, both sessions sync the place.",
-                        older.join(", ")
-                    ));
-                }
-                Ok(result)
-            }
-            Err(failure) => {
-                release_live_sync_claim(context, bridge);
-                Err(failure)
-            }
+        let (mut plugin, mut daemon, asked) = {
+            let transition = state.live_sync().transition_lock(Path::new(&context.root));
+            let _transition = transition.lock_recover();
+            state
+                .live_sync()
+                .ensure_target_available(context, bridge)
+                .map_err(automation_failure)?;
+            start_managed_live_operation(
+                context,
+                parameters,
+                object,
+                state,
+                bridge,
+                bridge_wait_seconds,
+                &options,
+            )?
         };
+        if settle_requested && daemon["error"].is_null() {
+            let moot = daemon["mootDecisions"].take();
+            (plugin, daemon) = settle_live_operation(
+                context,
+                parameters,
+                state,
+                (bridge, bridge_wait_seconds),
+                &options,
+                (plugin, asked),
+            )?;
+            if !moot.is_null() {
+                daemon["mootDecisions"] = moot;
+            }
+        }
+        return Ok(merge_live_status(plugin, daemon, options.compact));
     }
     let daemon = state.live_sync().status(context.id);
     if operation == op::LIVE_STATUS
@@ -4573,30 +4671,23 @@ fn automation_live_operation_result(
             .note_restore_failure(context, failure.0.m.clone());
         failure
     };
-    if restore_files {
+    let restored_daemon = if restore_files {
         state
             .live_sync()
             .ensure_target_available(context, bridge)
             .map_err(automation_failure)
             .map_err(restore_failed)?;
-        claim_live_sync(context, bridge, false).map_err(restore_failed)?;
-    }
-    if restore_files && plugin.get("tracking").and_then(Value::as_bool) != Some(true) {
-        let mut start_parameters = parameters.clone();
-        start_parameters["reset"] = json!(true);
-        start_parameters["replaceServices"] = json!(true);
-        let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
-        plugin = automation_dispatch_with_retry(
-            op::LIVE_START,
-            context,
-            &start_parameters,
-            bridge,
-            bridge_wait_seconds,
-            false,
-        )
+        let begun = if plugin["tracking"] == true {
+            claim_live_sync(context, bridge)
+        } else {
+            begin_live_tracking(context, parameters, bridge, bridge_wait_seconds).map(
+                |(started, begun)| {
+                    plugin = started;
+                    begun
+                },
+            )
+        }
         .map_err(restore_failed)?;
-    }
-    let restored_daemon = if restore_files {
         let configuration = pair_configuration(&plugin, object)
             .map_err(automation_failure)
             .map_err(restore_failed)?;
@@ -4606,9 +4697,9 @@ fn automation_live_operation_result(
                 context.clone(),
                 Arc::clone(bridge),
                 options.pull_changes,
-                false,
-                false,
+                (false, false),
                 configuration,
+                begun,
             )
             .map_err(automation_failure)
             .map_err(restore_failed)?;
@@ -4646,42 +4737,14 @@ fn automation_live_operation_result(
         .live_sync()
         .set_plugin_status(context.id, plugin.clone());
     if settle_requested {
-        let settle_started = Instant::now();
-        let settled = state.live_sync().wait_settled(
-            context.id,
-            Duration::from_secs_f64(options.settle_wait_seconds),
-        );
-        log_global(
-            5,
-            format_args!(
-                "[renium] live operation settle wait: {:.1}ms settled={settled}",
-                settle_started.elapsed().as_secs_f64() * 1000.0
-            ),
-        );
-        let refresh_started = Instant::now();
-        plugin = live_plugin_status(context, parameters, bridge, bridge_wait_seconds)?;
-        log_global(
-            5,
-            format_args!(
-                "[renium] live operation settled status refresh: {:.1}ms",
-                refresh_started.elapsed().as_secs_f64() * 1000.0
-            ),
-        );
-        state
-            .live_sync()
-            .set_plugin_status(context.id, plugin.clone());
-        daemon = state.live_sync().status(context.id);
-        let unsettled = if settled {
-            None
-        } else {
-            automation::live::unsettled_reason(&daemon, &plugin)
-        };
-        if let Some(daemon) = daemon.as_object_mut() {
-            daemon.insert("settled".to_string(), Value::Bool(unsettled.is_none()));
-            if let Some(reason) = unsettled {
-                daemon.insert("unsettled".to_string(), Value::String(reason));
-            }
-        }
+        (plugin, daemon) = settle_live_operation(
+            context,
+            parameters,
+            state,
+            (bridge, bridge_wait_seconds),
+            &options,
+            (plugin, operation_started),
+        )?;
     }
     if operation == op::LIVE_STATUS
         && let Some(message) = state.live_sync().restore_failure(context)
@@ -4813,7 +4876,7 @@ fn restore_studio_for_request(
     if !state.first_request_to(runtime_id) {
         return Ok(());
     }
-    let clients = bridge.list_bridge_clients();
+    let clients = bridge.clients_of(runtime_id);
     let studio = clients.iter().find(|c| c["runtimeId"] == runtime_id);
     if let Some(outdated) = studio.and_then(crate::studio::diagnosis::outdated_studio) {
         crate::daemon::emit_request_notice(&outdated);
@@ -4852,12 +4915,15 @@ fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
 fn claim_live_sync(
     context: &automation::BoundContext,
     bridge: &BridgeServer,
-    take_over: bool,
-) -> std::result::Result<Vec<String>, automation::Failure> {
-    let Some(runtime_id) = context.runtime_id.as_deref() else {
-        return Ok(Vec::new());
-    };
-    automation::live::claim_live_sync(bridge, runtime_id, take_over).map_err(automation_failure)
+) -> std::result::Result<Value, automation::Failure> {
+    let claimed = (context.runtime_id.as_deref())
+        .context("No bound Edit runtime")
+        .and_then(|runtime_id| automation::live::claim_live_sync(bridge, runtime_id))
+        .map_err(automation_failure)?;
+    match automation::live::live_sync_refusal(&claimed["liveSyncLock"]) {
+        Some(refusal) => Err(automation_failure(anyhow!(refusal))),
+        None => Ok(claimed),
+    }
 }
 
 fn release_live_sync_claim(context: &automation::BoundContext, bridge: &BridgeServer) {
@@ -5545,6 +5611,12 @@ fn automation_execute_request_inner(
                 bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             }
             let mut clients = studio_clients(bridge);
+            let is_launched = |client: &&Value| {
+                client["role"] == "edit" && launched.is_some() && client["pid"].as_u64() == launched
+            };
+            if let Some(client) = clients.iter().find(is_launched) {
+                state.confirm_studio_launch(client);
+            }
             if let Some(pid) = request.p["answers"].as_u64()
                 && let Some(client) = clients
                     .iter()
@@ -6901,9 +6973,46 @@ mod tests {
         std::fs::write(&file, "</roblox>").unwrap();
         let now = file.metadata().unwrap().modified().unwrap();
         assert!(!place_written_since(&file, now).unwrap());
-        let closed = wait_until_written(&file, now, u32::MAX - 1).unwrap_err();
+        let closed = wait_until_written(&file, now, now, u32::MAX - 1).unwrap_err();
         assert!(closed.to_string().contains("`rbx ro`"), "{closed}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Stands in for a Studio that logs why it could not save.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_save_that_studio_gave_up_is_not_waited_for() {
+        let folder =
+            crate::system::files::create_unique_directory(&std::env::temp_dir(), "renium-save-")
+                .unwrap();
+        let [file, log] = ["Place.rbxl", "0.751_Studio_1_last.log"].map(|name| folder.join(name));
+        std::fs::write(&file, "0").unwrap();
+        let before = written_at(&file).unwrap();
+        let began = std::time::SystemTime::now();
+        let stamp = crate::app::report::utc_stamp(began + Duration::from_secs(1));
+        let stamp = stamp.replace('Z', ".000Z");
+        std::fs::write(
+            &log,
+            format!(
+                "{stamp},9.1,0a7c,6,Error [FLog::CreatorError] Error: Error saving file 'Z:/Place.rbxl' - Failed to save it.\n\
+                 {stamp},9.2,5a4c,6,Info [FLog::DataModelLocalFileSaver] displayLocalSaveResult - local save failure '' for Z:/Place.rbxl\n"
+            ),
+        )
+        .unwrap();
+        let mut studio = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::fs::File::open(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let failed = wait_until_written(&file, before, began, studio.id()).unwrap_err();
+        let took = started.elapsed();
+        studio.kill().unwrap();
+        studio.wait().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let said = "Studio could not save the place. Failed to save it.";
+        assert!(failed.to_string().starts_with(said), "{failed}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 
     /// Studio writes a place beside its file, then moves it over the file.
@@ -7310,6 +7419,30 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_without_a_place_goes_on_with_the_one_that_was_opened_last() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("given-place-first", None);
+        let state = automation::State::default();
+        let bridge = fixture();
+        let ro = |target: Option<&str>| ro((&state, &bridge), &root, (None, false), target).1;
+        let mut before = None;
+        for place in [5, 6] {
+            let opened = ro(Some(&format!("10:{place}")));
+            assert_eq!(opened["note"], Value::Null);
+            for (universe, now) in [(11, before), (10, Some(published(10, place)))] {
+                let client =
+                    json!({ "pid": std::process::id(), "placeId": place, "gameId": universe });
+                state.confirm_studio_launch(&client);
+                assert_eq!(automation::studio_target_for_root(&root), now);
+            }
+            before = Some(published(10, place));
+            assert_eq!(ro(None)["target"], json!(before));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

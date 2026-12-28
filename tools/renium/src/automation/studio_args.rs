@@ -122,6 +122,17 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
         suppress_seconds: optional_number(object, "suppressSeconds")?,
         event_wait_seconds: optional_number(object, "eventWaitSeconds")?,
         context_bound: boolean(object, "contextBound")?,
+        live_sync_lock: match operation {
+            op::LIVE_STATUS => Some("inspect"),
+            op::LIVE_START if object.get("manageFiles") != Some(&Value::Bool(false)) => {
+                Some(if boolean(object, "takeOver")? {
+                    "takeOver"
+                } else {
+                    "acquire"
+                })
+            }
+            _ => None,
+        },
     })
 }
 
@@ -389,7 +400,8 @@ pub(super) fn goto(parameters: &Value) -> Result<GotoArgs> {
         bridge: bridge(object)?,
         targets: strings(object, "targets")?,
         pos: strings(object, "pos")?,
-        near: number(object, "near", 0.0)?,
+        near: optional_number(object, "near")?,
+        through: strings(object, "through")?,
         player: string(object, "player"),
         tp: boolean(object, "tp")?,
         timeout: run_limit(number(object, "timeout", 300.0)?)?,

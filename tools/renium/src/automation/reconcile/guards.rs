@@ -299,18 +299,48 @@ pub(crate) fn observe_terrain(
     path: &[String],
     catch_up: bool,
 ) -> Result<()> {
-    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime_id)?;
-    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id)?;
-    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
-    crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)?;
+    attach_terrain_observer(bridge, runtime_id, path, catch_up)?;
     let state = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
-        json!({"start": false, "terrainRelayAttached": path.last()}),
+        terrain_observed(path),
         BridgeTarget::Edit,
         runtime_id,
         Some(Duration::from_secs(3)),
     )?;
     ensure_plugin_api_ok(&state)
+}
+
+/// The same, where the plugin hears of it with this thread's next request, as
+/// long as the step lives.
+pub(crate) fn observe_terrain_beside(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    path: &[String],
+    catch_up: bool,
+) -> Result<crate::studio::bridge::WaitingStep> {
+    attach_terrain_observer(bridge, runtime_id, path, catch_up)?;
+    let told = |state: Result<Value>| ensure_plugin_api_ok(&state?);
+    Ok(BridgeServer::ask_beside(
+        "getStudioChangeState",
+        terrain_observed(path),
+        told,
+    ))
+}
+
+fn terrain_observed(path: &[String]) -> Value {
+    json!({"start": false, "terrainRelayAttached": path.last()})
+}
+
+fn attach_terrain_observer(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    path: &[String],
+    catch_up: bool,
+) -> Result<()> {
+    let info = bridge.cached_bridge_info_for_runtime(BridgeTarget::Edit, runtime_id)?;
+    let pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, runtime_id)?;
+    let title = crate::studio::native::serializer::target_name(pid, &info.place_name)?;
+    crate::studio::native::serializer::observe_terrain(pid, &title, path, catch_up)
 }
 
 pub(crate) fn apply_release_tracking_result(

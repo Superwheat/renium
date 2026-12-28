@@ -158,6 +158,5 @@ mod tests {
         );
         assert!(directory.join("other_AutoRecovery_0.rbxl").is_file());
         assert!(!directory.join("place_AutoRecovery_0.rbxl").exists());
-        fs::remove_dir_all(directory).unwrap();
     }
 }

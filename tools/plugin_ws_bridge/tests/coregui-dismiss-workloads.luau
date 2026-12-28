@@ -257,7 +257,7 @@ end
 function Fake:QueryDescendants(selector)
 	local found = {}
 	for _, object in self:GetDescendants() do
-		if object.ClassName == selector or selector == "GuiButton[Modal = true]" and object:IsA("GuiButton") and object.Modal then
+		if object:IsA(selector) or selector == "GuiButton[Modal = true]" and object:IsA("GuiButton") and object.Modal then
 			table.insert(found, object)
 		end
 		for outer, inner in string.gmatch(selector, "(%w+) >> (%w+)") do
@@ -1072,6 +1072,12 @@ do
 	assert(screen() == nil and api.gui.read("Main") == "shown", "a picture by itself may be a vignette")
 	local progress = gui("TextLabel", poster, "Progress", 600, 500, 80, 40, { Text = "30%" })
 	assert(api.coveredBy() == "Effects.Poster", screen())
+	local world = gui("Frame", poster, "World", 0, -58, 1280, 720)
+	for index = 1, 50 do
+		gui("Frame", world, `Ball{index}`, index * 20, 100, 10, 10, { BackgroundTransparency = 0 })
+	end
+	assert(api.coveredBy() == nil and screen() == "Effects.Poster covers the screen", "a game drawn on it does not go by itself")
+	world:Destroy()
 	poster.ImageTransparency = 0.8
 	assert(screen() == nil, "it is fading out")
 	progress:Destroy()
@@ -1230,9 +1236,13 @@ do
 		lines(result)
 	)
 	readScreen({ watch = {} })
-	engine.menuOpen = false
+	local closes = virtualClock + 0.6
+	onFrame = function(now)
+		engine.menuOpen = now < closes
+	end
 	result = readScreen({ settle = true, changed = true })
 	assert(lines(result) == "the Roblox menu closed", lines(result))
+	onFrame = nil
 
 	stage()
 	local pressed = buy.MouseButton1Click:Connect(function()

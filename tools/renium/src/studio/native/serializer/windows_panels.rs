@@ -1,9 +1,10 @@
 //! Tells Renium's part in Studio which calls of this Studio it changes: where
 //! it loads its own panels, so that a test Renium starts leaves out those that
-//! only a person looks at, and where it waits for a mesh, so that no test
-//! stands still at its end.
+//! only a person looks at, and where it waits for a mesh or for the settings of
+//! the account, so that no test stands still at its end or its start.
 use super::*;
 use crate::project::workflows::windows_launch;
+use iced_x86::{Decoder, DecoderOptions};
 use std::fmt::Write as _;
 use x64::panels::Call;
 
@@ -17,6 +18,7 @@ pub(super) struct Layout {
 
 static PANELS: PerBuild<Layout> = PerBuild::new();
 static MESH_WAIT: PerBuild<Layout> = PerBuild::new();
+static SETTINGS_WAIT: PerBuild<Layout> = PerBuild::new();
 
 pub(super) fn layout(path: &Path) -> Result<Layout> {
     PANELS.get(path, |image| {
@@ -39,12 +41,22 @@ pub(super) fn mesh_wait(path: &Path) -> Result<Layout> {
     })
 }
 
+pub(super) fn settings_wait(path: &Path) -> Result<Layout> {
+    SETTINGS_WAIT.get(path, |image| {
+        Ok(Layout {
+            calls: [x64::settings_wait::settings_wait(image)?].into(),
+            tasks: None,
+            image_stamp: image.image_stamp,
+        })
+    })
+}
+
 /// Leaves the places where a Studio looks for them as it starts, and has this
 /// one look now in case it started before.
 pub(crate) fn find_panels(pid: u32) -> Result<()> {
     let modules = modules(pid)?;
     let studio = &studio_module(&modules)?.path;
-    let found = [layout(studio), mesh_wait(studio)];
+    let found = [layout(studio), mesh_wait(studio), settings_wait(studio)];
     let known = found.iter().flatten().collect::<Vec<_>>();
     if let Some([stamp, size, checksum]) = known.first().map(|layout| layout.image_stamp) {
         let path = crate::app::update::user_data_dir()?
@@ -71,15 +83,20 @@ pub(super) fn probe(
     studio: &ModuleEntry,
     layout: Layout,
 ) -> Result<serde_json::Value> {
-    const CALL: u8 = 0xe8;
     verify_loaded_image(memory, studio, layout.image_stamp)?;
     let mut changed = true;
     for call in layout.calls.iter() {
-        let live = memory.read_vec(studio.base + call.at, 5)?;
-        let by = i32::from_le_bytes(live[1..].try_into()?);
-        let own = (call.at + 5).checked_add_signed(by as isize) == Some(call.function);
-        anyhow::ensure!(live[0] == CALL, "Studio's call at 0x{:X} is gone", call.at);
-        changed &= own == (call.what == "track");
+        let live = memory.read_vec(studio.base + call.at, 6)?;
+        let live = Decoder::with_ip(64, &live, call.at as u64, DecoderOptions::NONE).decode();
+        let own = live.near_branch_target() == call.function as u64;
+        let (known, now) = if call.what == "settings" {
+            let leads = live.is_jmp_short_or_near() && own;
+            (leads || live.is_jcc_short_or_near(), leads)
+        } else {
+            (live.is_call_near(), own == (call.what == "track"))
+        };
+        anyhow::ensure!(known, "Studio's code at 0x{:X} is another", call.at);
+        changed &= now;
     }
     anyhow::ensure!(
         memory.file.is_some() || changed,

@@ -278,8 +278,7 @@ function BridgePluginRuntime.start(context)
 	local StatusModule = requireChildModule("BridgeStatus")
 	local UpdateModule = requireChildModule("BridgeUpdate")
 	local ParallelModule = requireChildModule("BridgeParallel")
-	-- Studio offers to end a plugin that works for 10 s without a break, and on
-	-- a very busy computer the start alone takes as long.
+	ParallelModule.allowLongRun()
 	local pause = ParallelModule.newWorkBudget(1)
 	local WatchdogModule = requireChildModule("BridgeWatchdog")
 	Config.watchdog = WatchdogModule.new()
@@ -4890,8 +4889,11 @@ function BridgePluginRuntime.start(context)
 		-- The answer says how the claim stands once the wait is over, so a
 		-- claim that moves during the wait is in the answer it ends.
 		if p.liveSyncLock == "acquire" or p.liveSyncLock == "takeOver" then
-			sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
+			local lock = sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
 			ui.dismissNotification("live-sync-moved")
+			if lock.teamCreate and not lock.held then
+				return { ok = true, liveSyncLock = lock }
+			end
 		elseif p.liveSyncLock == "keep" then
 			sessionLock.keepLiveSync()
 		elseif p.liveSyncLock == "release" or type(p.liveSyncStatus) == "table" and p.liveSyncStatus.running ~= true then
@@ -4987,8 +4989,11 @@ function BridgePluginRuntime.start(context)
 		resolve = RuntimeApi.resolveWorldInstance,
 		pathOf = RuntimeApi.pathOf,
 	})
-	Config.bridgeMethodHandlers.walkCharacter = walker.walkCharacter
+	RuntimeApi.walk = walker.walkCharacter
+	RuntimeApi.ground = whenNeeded("BridgeWalk").ground
+	Config.bridgeMethodHandlers.walkCharacter = RuntimeApi.walkCharacter
 	Config.bridgeMethodHandlers.planCourse = walker.planCourse
+	Config.bridgeMethodHandlers.whereIs = walker.whereIs
 	Config.bridgeMethodHandlers.getMouseLocation = RuntimeApi.getMouseLocation
 	Config.bridgeMethodHandlers.sendVirtualInput = RuntimeApi.sendVirtualInput
 	Config.bridgeMethodHandlers.deviceSimulator = RuntimeApi.deviceSimulator
@@ -5217,6 +5222,7 @@ function BridgePluginRuntime.start(context)
 		sessionGeneration: number?,
 		leaseId: string?
 	): any
+		ParallelModule.allowLongRun()
 		local handler = Config.bridgeMethodHandlers[method]
 		if not handler then
 			error("Unknown method: " .. tostring(method))

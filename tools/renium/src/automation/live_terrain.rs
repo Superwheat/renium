@@ -1,4 +1,10 @@
 use super::*;
+use crate::automation::reconcile::{observe_terrain, observe_terrain_beside};
+use crate::studio::bridge::WaitingStep;
+
+fn edit_runtime(context: &BoundContext) -> Result<&str> {
+    (context.runtime_id.as_deref()).context("Live Sync has no Studio runtime")
+}
 
 #[derive(Default)]
 pub(super) struct Observer {
@@ -12,29 +18,39 @@ pub(super) struct Observer {
 }
 
 impl Observer {
-    pub(super) fn start(context: &BoundContext, bridge: &BridgeServer) -> Self {
+    /// The observer of a session that starts, for which Studio is asked where
+    /// it has not `begun` with the answer to that. The plugin hears of the
+    /// observer with the start's next request, as long as the step lives.
+    pub(super) fn start(
+        context: &BoundContext,
+        bridge: &BridgeServer,
+        begun: Option<Value>,
+    ) -> (Self, Option<WaitingStep>) {
         let mut observer = Self::default();
-        let state = (|| {
-            let runtime = context
-                .runtime_id
-                .as_deref()
-                .context("Live Sync has no Studio runtime")?;
-            let state = bridge.call_for_runtime_with_timeout(
-                "getStudioChangeState",
-                json!({"start": false, "nativeTerrainRelay": true}),
-                BridgeTarget::Edit,
-                runtime,
-                Some(Duration::from_secs(3)),
-            )?;
-            ensure_plugin_api_ok(&state)?;
-            Ok(state)
-        })();
+        let mut step = None;
+        let state = begun.map_or_else(
+            || {
+                let state = bridge.call_for_runtime_with_timeout(
+                    "getStudioChangeState",
+                    json!({"start": false, "nativeTerrainRelay": true}),
+                    BridgeTarget::Edit,
+                    edit_runtime(context)?,
+                    Some(Duration::from_secs(3)),
+                )?;
+                ensure_plugin_api_ok(&state)?;
+                Ok(state)
+            },
+            Ok,
+        );
         match state {
-            Ok(state) => observer.refresh(context, bridge, &state),
+            Ok(state) => observer.follow(context, &state, |runtime, path, catch_up| {
+                step = Some(observe_terrain_beside(bridge, runtime, path, catch_up)?);
+                Ok(())
+            }),
             Err(error) => observer.failed(error, Instant::now()),
         }
         observer.catch_up = true;
-        observer
+        (observer, step)
     }
 
     pub(super) fn wait_seconds(&self) -> f64 {
@@ -50,6 +66,17 @@ impl Observer {
     }
 
     pub(super) fn refresh(&mut self, context: &BoundContext, bridge: &BridgeServer, state: &Value) {
+        self.follow(context, state, |runtime, path, catch_up| {
+            observe_terrain(bridge, runtime, path, catch_up)
+        });
+    }
+
+    fn follow(
+        &mut self,
+        context: &BoundContext,
+        state: &Value,
+        observe: impl FnOnce(&str, &[String], bool) -> Result<()>,
+    ) {
         if state["tracking"].as_bool() == Some(false)
             || state["twoWaySyncEnabled"].as_bool() == Some(false)
         {
@@ -67,15 +94,12 @@ impl Observer {
         let path = serde_json::from_value(state["nativeTerrainRelay"].clone())
             .context("Studio has no Terrain relay; update the plugin if tracking is running");
         self.update(path, Instant::now(), |path| {
-            let runtime = context
-                .runtime_id
-                .as_deref()
-                .context("Live Sync has no Studio runtime")?;
+            let runtime = edit_runtime(context)?;
             anyhow::ensure!(
                 state["runtimeId"].as_str() == Some(runtime),
                 "Terrain relay runtime changed"
             );
-            crate::automation::reconcile::observe_terrain(bridge, runtime, path, catch_up)
+            observe(runtime, path, catch_up)
         });
         self.catch_up = true;
     }

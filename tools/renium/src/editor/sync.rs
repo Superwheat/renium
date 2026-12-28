@@ -573,7 +573,6 @@ pub(super) mod transaction_recovery_tests {
         let error = EditorTransaction::finish(Some(&mut tx), snapshot).unwrap_err();
         assert!(!tx.active, "{error:#}");
         peer.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn more_coins() -> EditorChangeSet {
@@ -1154,7 +1153,6 @@ pub(super) mod transaction_recovery_tests {
             }
             fs::remove_file(kit).unwrap();
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1192,7 +1190,6 @@ pub(super) mod transaction_recovery_tests {
             let (changes, _) = collect_project_editor_changes(&args).unwrap();
             assert_eq!(!changes.partly_sent.is_empty(), in_part, "{ids:?}");
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1411,7 +1408,6 @@ pub(super) mod transaction_recovery_tests {
                 assert_eq!(target["lookUp"].as_bool(), looks_up.then_some(true));
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// Each request takes a frame of Studio. A plugin that does not end a push
@@ -1489,7 +1485,6 @@ pub(super) mod transaction_recovery_tests {
             assert_eq!(summary["verifiedPushProof"], 7);
             assert_eq!(summary.contains_key("_inlineReleaseResult"), ends);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1548,7 +1543,6 @@ pub(super) mod transaction_recovery_tests {
             let expected = if has_model { vec![0, 2, 2] } else { vec![0, 0] };
             assert_eq!(bulbs.collect::<Vec<_>>(), expected);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4658,10 +4652,13 @@ fn collect_project_editor_changes_with_documents(
     changed_sources.dedup();
     let phase_started = Instant::now();
     // A planned push reads a copy of the project that no other push sees.
-    let projection = if args.link_project_root.is_some() {
-        config::stage_project(&loaded)?
-    } else {
-        config::stage_project_cached(&loaded, &changed_sources)?
+    let projection = match &args.link_project_root {
+        Some(authored) => {
+            let some = config::services_of_sources(&loaded, &changed_sources)?;
+            let some = some.filter(|_| !full_selection);
+            config::stage_pushed(&loaded, authored, some.as_ref())?
+        }
+        None => config::stage_project_cached(&loaded, &changed_sources)?,
     };
     log_editor_collection_timing("projection", phase_started);
     if !projection.is_temporary() {
@@ -4786,18 +4783,19 @@ fn collect_project_editor_changes_with_documents(
     // that reads them; the project gets what each of its stores holds of that.
     let mut rewritten = BTreeMap::new();
     let mut composed = HashMap::new();
-    for write in std::mem::take(&mut changes.settings_writes) {
+    for mut write in std::mem::take(&mut changes.settings_writes) {
         let service = write
             .path
             .strip_prefix(projection.root())
             .ok()
             .and_then(staged_service)
             .with_context(|| format!("{} is outside the staged copy", write.path.display()))?;
-        rewritten.insert(service.clone(), write.store_bytes()?.into_owned());
+        rewritten.insert(service.clone(), write.store_bytes()?.to_vec());
         match config::mirrored_store(&loaded, &projection, &service) {
-            Some(path) => changes
-                .settings_writes
-                .push(EditorSettingsWrite { path, ..write }),
+            Some(path) => {
+                write.path = path;
+                changes.settings_writes.push(write);
+            }
             None => {
                 composed.insert(service, write.document);
             }
@@ -4807,14 +4805,13 @@ fn collect_project_editor_changes_with_documents(
         .filter_map(|path| staged_service(path.strip_prefix(projection.root()).unwrap_or(path)))
         .collect();
     for store in config::projected_settings_writes(&loaded, &projection, composed, &pushed)? {
-        changes.settings_writes.push(EditorSettingsWrite {
-            expected_hash: store.staged_hash,
-            path: store.path,
-            document: Arc::new(store.document),
-            encoded: None,
-        });
+        changes.settings_writes.push(EditorSettingsWrite::whole(
+            store.path,
+            store.staged_hash,
+            Arc::new(store.document),
+        ));
     }
-    config::rewrite_staged_stores(&loaded, &projection, rewritten)?;
+    config::rewrite_staged_stores(&projection, rewritten)?;
     Ok((changes, Some(projection)))
 }
 
@@ -6681,7 +6678,8 @@ fn push_with_reader_platform(
         None
     } else {
         changes.take_saved_fields(review_project_root(&args), || {
-            Ok((bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?).runtime_id)
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            Ok(info.runtime_id.clone())
         })?
     };
     log_timing("native editor package ownership", phase_started);
@@ -7527,7 +7525,7 @@ fn apply_deferred_native_rows(
     }
 }
 
-/// Loads the meshes that `stores` name without their size or volume: a place
+/// Loads the meshes that Studio could not know the size or volume of: a place
 /// built from those has each such part at the asset's native scale, as a Box,
 /// or without any weight. Gives what Studio could not load.
 pub(crate) fn load_unsized_meshes(
@@ -7545,7 +7543,7 @@ pub(crate) fn load_unsized_meshes(
         let mut paths = build_editor_instance_paths_for_indices(&document, &service, &meshes);
         rows.extend(meshes.into_iter().filter_map(|index| {
             let instance = &document.instances[index];
-            let properties = unsized_mesh(&instance.properties)?;
+            let properties = unknown_mesh(&instance.properties)?;
             let path = paths.remove(&index)?;
             Some(EditorPropertyChange {
                 service: service.clone(),
@@ -7564,6 +7562,38 @@ pub(crate) fn load_unsized_meshes(
     }
     let left = summary.remove("unsupportedProperties").unwrap_or_default();
     Ok(serde_json::from_value(left).unwrap_or_default())
+}
+
+/// `unsized_mesh` of a part whose file leaves Studio without one of these.
+fn unknown_mesh(properties: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let hull = properties.get(crate::rbx::encode::COLLISION_HULL_PROPERTY);
+    let is_known = properties.contains_key("MeshSize")
+        && hull.is_some_and(crate::rbx::encode::hull_tells_volume);
+    unsized_mesh(properties).filter(|_| !is_known)
+}
+
+#[test]
+fn a_mesh_whose_hull_tells_its_volume_is_not_loaded_again() {
+    let hull = |bytes: &[u8]| json!({ "_type": "SharedString", "base64": base64::encode(bytes) });
+    let part = |hull: Value| {
+        let part =
+            json!({ "MeshId": "rbxassetid://1", "MeshSize": {}, "PhysicalConfigData": hull });
+        part.as_object().unwrap().clone()
+    };
+    for (bytes, loads) in [
+        (&b""[..], false),
+        (b"CSGPHS\0\0\0\0BLOCK", false),
+        (b"CSGPHS\x06\0\0\0\x01\x02\x03\x04", false),
+        (b"CSGPHS\x08\0\0\0\x02\0cook", true),
+    ] {
+        let mut part = part(hull(bytes));
+        assert_eq!(unknown_mesh(&part).is_some(), loads, "{bytes:?}");
+        part.remove("MeshSize");
+        assert!(unknown_mesh(&part).is_some());
+    }
+    let mut part = part(Value::Null);
+    part.remove("PhysicalConfigData");
+    assert!(unknown_mesh(&part).is_some());
 }
 
 /// The mesh of a part that is named without its size or volume, and the
@@ -7824,7 +7854,8 @@ fn apply_direct_saved_field(
     }
     let runtime = bridge
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
-        .runtime_id;
+        .runtime_id
+        .clone();
     if !args.yes && !global_yes() {
         match request_editor_push_review(
             bridge,
@@ -8844,11 +8875,11 @@ impl EditorSettingsTransaction {
             }
             for write in &changes.settings_writes {
                 let temporary = temp_path_for(&write.path);
-                match &write.encoded {
-                    Some(bytes) => fs::write(&temporary, bytes)
-                        .with_context(|| format!("Failed to write {}", temporary.display()))?,
-                    None => write.document.write_file(&temporary)?,
+                if let Some(parent) = temporary.parent() {
+                    fs::create_dir_all(parent)?;
                 }
+                fs::write(&temporary, write.store_bytes()?)
+                    .with_context(|| format!("Failed to write {}", temporary.display()))?;
                 transaction.temporary.push(temporary);
             }
             for (index, write) in changes.settings_writes.iter().enumerate() {
@@ -9443,12 +9474,12 @@ fn finish_editor_change_collection(
     for service in sorted_services(services.dirty) {
         if let Some(document) = documents.get(&service).and_then(Option::as_ref) {
             let path = service_settings_path(&src_root.join(&service));
-            changes.settings_writes.push(EditorSettingsWrite {
-                expected_hash: settings_file_hash(&path)?,
+            let expected_hash = settings_file_hash(&path)?;
+            changes.settings_writes.push(EditorSettingsWrite::whole(
                 path,
-                document: Arc::clone(document),
-                encoded: None,
-            });
+                expected_hash,
+                Arc::clone(document),
+            ));
         }
     }
     for service in sorted_services(services.reconcile) {
@@ -10565,7 +10596,8 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
     let mut changed_services = EditorChangedServices::default();
     let mut seen_paths = HashSet::new();
     let mut retired_ids: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut snapshots: HashMap<String, bulk::HistorySnapshot> = HashMap::new();
+    // A staged push is undone by the entry of its sync.
+    let mut snapshots = bulk::HistorySnapshots::kept(args.link_project_root.is_none());
     let mut read_whole = HashSet::new();
     let mut store_references = HashMap::new();
     let mut store_referrers = HashMap::new();
@@ -10691,7 +10723,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
             let index = source_children
                 .get_mut(&service)
                 .expect("the service's index is built above");
-            let snapshot = snapshots.entry(service.clone()).or_default();
+            let snapshot = snapshots.of(&service);
             let settings_before = documents
                 .get(&service)
                 .and_then(Option::as_ref)
@@ -10794,7 +10826,7 @@ pub(crate) fn collect_editor_changes_with_link_enforcement_and_documents(
                         &deleted,
                     );
                 if is_lua_source_class(&original_class) {
-                    let snapshot = snapshots.entry(service.clone()).or_default();
+                    let snapshot = snapshots.of(&service);
                     changed_services.dirty.insert(service.clone());
                     let settings_before = if stays_as_folder {
                         let held = (source_children.get(&service))
@@ -11256,7 +11288,6 @@ pub(crate) mod sync_tests {
             let kept = candidates()?.remove("ReplicatedStorage").unwrap();
             assert!(kept.materialize(&invalid).is_err());
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -11738,7 +11769,6 @@ pub(crate) mod sync_tests {
                 .collect::<Vec<_>>(),
             ["ServerScriptService.Main"]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -11996,7 +12026,6 @@ pub(crate) mod sync_tests {
                 .collect::<Vec<_>>(),
             ["ReplicatedStorage.Shared2.Util"]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12094,7 +12123,6 @@ pub(crate) mod sync_tests {
                 .any(|instance| instance.name == "Finds"),
             "the folder a pull added to the store survives a push of one script"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12198,7 +12226,6 @@ pub(crate) mod sync_tests {
             }),
             "a named folder leaves the rest of its service alone"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12298,7 +12325,6 @@ pub(crate) mod sync_tests {
             carried.instance_changes.is_empty() && carried.source_changes.is_empty(),
             "a file that makes no instance pushes nothing"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12403,7 +12429,6 @@ pub(crate) mod sync_tests {
                 "what Studio holds below Map beyond the file is looked up and removed"
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12480,7 +12505,6 @@ pub(crate) mod sync_tests {
                 .iter()
                 .any(|v| v.name == "Temporary")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -13204,12 +13228,11 @@ mod saved_field_review_tests {
                 .collect(),
         );
         let changes = EditorChangeSet {
-            settings_writes: vec![EditorSettingsWrite {
-                expected_hash: settings_file_hash(&settings_path).unwrap(),
-                path: settings_path.clone(),
-                document: Arc::new(document),
-                encoded: None,
-            }],
+            settings_writes: vec![EditorSettingsWrite::whole(
+                settings_path.clone(),
+                settings_file_hash(&settings_path).unwrap(),
+                Arc::new(document),
+            )],
             property_changes: properties,
             instance_changes: vec![EditorInstanceChange {
                 service: service.into(),

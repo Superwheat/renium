@@ -121,7 +121,6 @@ fn native_import_payload_matches_main_ad5_bytes() -> Result<()> {
             "{mode}"
         );
     }
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -234,7 +233,6 @@ fn native_import_consumes_values_without_losing_ancestor_geometry_or_other_owner
         }
         assert!(weak.upgrade().is_none());
     }
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -299,7 +297,6 @@ fn imported_references_keep_originals_only_across_payload_or_live_identity_bound
             assert_eq!(rows.any(|(_, index, _)| *index == 6), !viewport);
         }
     }
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -470,6 +467,5 @@ fn native_import_file_chunks_preserve_all_cross_row_facts() -> Result<()> {
             );
         }
     }
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }

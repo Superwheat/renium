@@ -36,6 +36,8 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `wait-clickable PATH [5s]` | wait until a click would reach it |
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
+| `go T [MS]` | walk to a part, a model or `X,Y,Z`, in up to 60 s unless you say otherwise, see below |
+| `look T` | turn the view to a part, a model, a GUI in the world or `X,Y,Z`, as the mouse does |
 
 `key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work in a Studio with a window on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
 
@@ -66,9 +68,9 @@ rbx inp -p 1 key E --frames-ms 0,100,250,600
 
 ## Click things in the world
 
-`rbx inp -p 1 click Workspace.Shop.Sign` turns the camera to a part or model and presses it where it shows. Buttons on a BillboardGui or SurfaceGui are paths below it (`Workspace.Shop.Sign.Gui.Buy`). Something far away or hidden needs `rbx go PATH --near 8 -p 1` first. When no `ClickDetector` took the press, a `note` says why: out of reach, a tool in the hand, or none there.
+`rbx inp -p 1 click Workspace.Shop.Sign` turns the camera to a part or model and presses it where it shows. Buttons on a BillboardGui or SurfaceGui are paths below it (`Workspace.Shop.Sign.Gui.Buy`). Something far away or hidden needs `go PATH` before it in the same list. When no `ClickDetector` took the press, a `note` says why: out of reach, a tool in the hand, or none there.
 
-A ProximityPrompt takes `rbx go Workspace.Counter -p 1` and then `rbx inp -p 1 key E`, or `hold E 700` when its `HoldDuration` is 0.5. `changed` says `triggered Workspace.Counter.Prompt`, or that the key was let go too early.
+A ProximityPrompt takes `rbx inp -p 1 go Workspace.Counter key E`: `go` stops in front of it and looks at it, so prompts that a game draws itself show too. The answer of `go` names under `prompts` what works there, such as `hold E 700` where the `HoldDuration` is 0.5. `changed` says `triggered Workspace.Counter.Prompt`, or that the key was let go too early.
 
 In first person the game holds the mouse, and every press lands in the middle of the view. `click PATH` and `click X,Y` turn the camera to what stands there first, and `hits` says what the middle was on. A button on the screen takes no click, as for a player, until a menu frees the mouse (a visible button with `Modal` on does).
 
@@ -84,7 +86,11 @@ rbx go 745,40,510 -p 1                            # X,Y,Z; 1500,900 is X,Z on th
 rbx go Obby.Stage1 Obby.Finish                    # without Play: the way as planned in Edit
 ```
 
-- It walks and jumps at the character's own speed and jump height, so what it reaches a player can reach. `--tp` teleports instead, `--near STUDS` counts a target as reached from that far.
+- It walks and jumps at the character's own speed and jump height, so what it reaches a player can reach. The view turns along the way as a player's does and rests on the last target. `view` says what the middle of the screen shows then.
+- It stops in front of a character (4 studs) and of something with a prompt (2 studs), and touches everything else. `--near STUDS` changes that. `--tp` teleports, to the same place in front of the target and with the view on it. When the game puts the player back after that, a `[player]` line says so.
+- It walks around people and lets those pass who come towards it. `stoodStill` names what it waited for, where and how long. Somebody who stays in the only way is jumped over. Where there is no room for that, it names them after a few seconds. `--through Workspace.Guard` walks through that one, `--through characters` through all.
+- When no way leads to a target, it names what closes it: the wall or the closed door, and the key that opens the door, or how wide the gap is and how wide the character. Do not turn or push the character by hand then: open the door, or name a place in between.
+- `rbx inp -p 1 go PATH hold E 700 look OTHER --shot` does the same in a list of actions.
 - At a target it cannot reach it says where the character fell, died or got stuck, puts it there and goes on, so one call finds every fault of a course.
 - It does not climb trusses, nor time moving kill parts and vanishing platforms.
 - Without Play it names the tightest jumps and the kill parts close to the way in a second or two. It knows kill parts by words such as Kill, Lava or Spike in name, tag or folder, and it proves nothing: walk the course in Play once.

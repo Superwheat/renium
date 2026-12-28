@@ -285,28 +285,23 @@ impl RootWrite {
     }
 
     fn text(&self) -> Result<String> {
+        let root = self.path_segments.first().map_or("", String::as_str);
         let valid_path = if self.name == "SourceAssetId" {
-            !self.path_segments.is_empty()
-                && self.path_segments.iter().all(|part| !part.is_empty())
-                && (self.path_segments.len() > 1 || self.path_segments[0] == self.class_name)
+            self.path_segments.len() > 1 || root == self.class_name
         } else {
             match self.class_name.as_str() {
                 "Lighting" | "TextChatService" | "MaterialService" | "Workspace"
                 | "StarterPlayer" => self.path_segments == [self.class_name.as_str()],
-                "Terrain" => {
-                    self.path_segments.len() == 2
-                        && self.path_segments[0] == "Workspace"
-                        && !self.path_segments[1].is_empty()
-                }
+                "Terrain" => self.path_segments.len() == 2 && root == "Workspace",
                 "MeshPart" | "SurfaceAppearance" | "Model" | "WorldModel" | "WeldConstraint" => {
                     self.path_segments.len() > 1
-                        && self.path_segments.iter().all(|part| !part.is_empty())
                 }
                 _ => false,
             }
         };
         ensure!(
             self.index > 0
+                && !root.is_empty()
                 && valid_path
                 && self.path_ordinals.len() == self.path_segments.len()
                 && self.path_ordinals.first() == Some(&1)
@@ -1102,7 +1097,8 @@ mod tests {
         assert!(write.text().is_err());
         write.name = "CollisionFidelity".into();
         write.value = json!({"_type":"EnumItem","name":"Hull"});
-        assert_eq!(write.text().unwrap(), "Hull");
+        write.path_segments[1].clear();
+        assert_eq!(write.text().unwrap(), "Hull", "of a part without a name");
         write.value["enumType"] = json!("Material");
         assert!(write.text().is_err());
         write.value = json!({"_type":"EnumItem","name":"Missing"});

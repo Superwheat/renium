@@ -2,7 +2,9 @@ use super::file_edits::held_at_last_sync;
 use super::merge::{paths_as_held, script_paths_of, scripts_document};
 use super::unlike_rows::under_ids_of;
 use super::*;
-use crate::settings::bytecode::blocks::{decode_rows, same_structure_frame, values_unlike};
+use crate::settings::bytecode::blocks::{
+    decode_rows, instance_count, same_structure_frame, values_unlike,
+};
 use crate::settings::equivalence::{
     SettingsAlignment, align_pulled_settings_bytes_to_reference, pulled_instance_values_unchanged,
 };
@@ -192,6 +194,23 @@ impl Pulled {
         self
     }
 
+    /// Follows the files, which held `before`, to what a push `wrote` into them
+    /// itself.
+    pub(super) fn follow_written(
+        mut self,
+        before: &ProjectSnapshot,
+        wrote: &ProjectSnapshot,
+    ) -> Self {
+        for (path, now) in &wrote.entries {
+            let was = || before.entries.get(path).cloned();
+            self.files.or_insert_with(path.clone(), was);
+            if (self.files.get(path)).is_some_and(|was| was.as_ref() == Some(now)) {
+                self.files.remove(path);
+            }
+        }
+        self
+    }
+
     /// Leaves out the stores that a pull of what Studio holds would leave as the
     /// project `now` has them: a place opened again gives its instances other
     /// ids and spells some values otherwise.
@@ -255,6 +274,10 @@ impl Pulled {
 /// What a pull of all that Studio holds in the store of `service` changes in the
 /// one of the `files`, or `None` where it leaves that as it is.
 fn a_pull_changes(service: &str, files: &[u8], studio: &[u8]) -> Result<Option<String>> {
+    let counts = instance_count(files).zip(instance_count(studio));
+    if counts.is_some_and(|(files, studio)| files != studio) {
+        return Ok(Some("another number of instances".into()));
+    }
     let paired = match same_structure_frame(files, studio) {
         true => None,
         false => under_ids_of(files, studio)?,
@@ -597,6 +620,22 @@ impl VerifiedFullPush {
         Instant::now() >= self.expires
     }
 
+    /// The files `project` right after a push, before Studio's proof of them.
+    pub(super) fn unproven(project: ProjectSnapshot, pulled: Option<Pulled>) -> Self {
+        Self {
+            connections: Vec::new(),
+            input: Value::Null,
+            project,
+            paths: Vec::new(),
+            proof: Value::Null,
+            expires: Instant::now(),
+            sourcemap: None,
+            pulled,
+            left: LeftAlone::default(),
+            relay: None,
+        }
+    }
+
     /// A baseline used again lasts as long as a new one.
     pub(crate) fn renew(&mut self) {
         self.expires = Instant::now() + BASELINE_IDLE;
@@ -719,16 +758,11 @@ impl VerifiedFullPush {
         let mut whole = false;
         let ordered = kept_order(&pair_state(context, bridge)?.state)?;
         for (path, apart) in ordered.into_iter().filter(|(_, apart)| apart.namesakes) {
-            let target = crate::project::storage::store_target(&path).unwrap_or_default();
-            match target.as_slice() {
-                [service] if sent.stores.contains_key(service) => {
-                    sent.order.insert(service.clone(), apart);
-                }
-                [service, ..] => {
-                    moved.as_a_whole(service, true);
-                    whole = true;
-                }
-                [] => {}
+            if sent.stores.contains_key(&path) {
+                sent.order.insert(path, apart);
+            } else if let Some(service) = service_of_store(&path) {
+                moved.as_a_whole(&service, true);
+                whole = true;
             }
         }
         if whole {
@@ -744,28 +778,22 @@ impl VerifiedFullPush {
 
     /// The files with edits of their own beside what a pull wrote and pushes
     /// sent since. `None` where a pull has to compare every file with Studio:
-    /// its sourcemap is not as it left it, or a file says what no such edit
-    /// does.
+    /// a file says what no such edit does.
     fn unsent(&mut self, args: &crate::cli::PullArgs) -> Result<Option<BTreeSet<PathBuf>>> {
         let root = &args.project_root;
         self.pulled = self.take_pulled();
         let Some(pulled) = &mut self.pulled else {
             return Ok(None);
         };
-        let made = match pulled.captured {
-            true => sourcemap_as_made(root)?,
-            false => None,
-        };
-        if let Some(made) = made {
+        if pulled.captured || !sourcemap_state_as_left(root, &pulled.sourcemap)? {
+            let Some(made) = sourcemap_as_made(root)? else {
+                log_global(
+                    5,
+                    format_args!("[renium] baseline: pull whole: sourcemap.json is not known"),
+                );
+                return Ok(None);
+            };
             pulled.sourcemap = made;
-        } else if pulled.captured || !sourcemap_state_as_left(root, &pulled.sourcemap)? {
-            log_global(
-                5,
-                format_args!(
-                    "[renium] baseline: pull whole: sourcemap.json is not as the last pull left it"
-                ),
-            );
-            return Ok(None);
         }
         self.exchange_left();
         if let Some(pulled) = self.pulled.as_mut().filter(|pulled| pulled.captured) {
@@ -1700,11 +1728,26 @@ pub(crate) fn sourcemap_made_anew(root: &Path, sourcemap: &[u8]) {
     MADE_ANEW.lock_recover().insert(root.to_path_buf(), now);
 }
 
-/// The project's sourcemap where it is known for what the files make.
+/// The project's sourcemap, which holds what the files make.
 fn sourcemap_as_made(root: &Path) -> Result<Option<Box<SourcemapState>>> {
     let now = crate::snapshot::export::collect_publish_hashes(root, &[SOURCEMAP.into()])?;
-    let is_made = MADE_ANEW.lock_recover().get(root) == Some(&now);
-    Ok(is_made.then(|| Box::new(now)))
+    if MADE_ANEW.lock_recover().get(root) == Some(&now) {
+        return Ok(Some(Box::new(now)));
+    }
+    let made = match crate::project::sourcemap::follow_the_files(root) {
+        Ok(Some(made)) => made,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            log_global(5, format_args!("[renium] no sourcemap is made: {error:#}"));
+            return Ok(None);
+        }
+    };
+    sourcemap_made_anew(root, &made);
+    let state = crate::snapshot::export::file_publish_state(&made);
+    Ok(Some(Box::new(SourcemapState::from([(
+        SOURCEMAP.into(),
+        state,
+    )]))))
 }
 
 /// A pull's use of the held baseline.
@@ -2171,14 +2214,16 @@ fn log_touched(touched: &BTreeMap<String, Option<Vec<TouchedInstance>>>) {
     }
 }
 
+/// The service of the instances that the store at `path` holds, if it is one.
+pub(super) fn service_of_store(path: &Path) -> Option<String> {
+    let target = crate::project::storage::store_target(path).filter(|_| is_store_path(path));
+    target.map(|mut target| target.swap_remove(0))
+}
+
 /// The stores a project holds, each with its service.
 fn held_stores(project: &ProjectSnapshot) -> Vec<(String, &PathBuf, &SnapshotEntry)> {
     (project.entries.iter())
-        .filter(|(path, _)| is_store_path(path))
-        .filter_map(|(path, entry)| {
-            let service = crate::project::storage::store_target(path)?.swap_remove(0);
-            Some((service, path, entry))
-        })
+        .filter_map(|(path, entry)| Some((service_of_store(path)?, path, entry)))
         .collect()
 }
 
@@ -2223,6 +2268,8 @@ pub(crate) fn structural_changes_from_touched(
         .collect()
 }
 
+/// The services with a store that names a target of `changes` by its path, as
+/// one does in another store than its own.
 pub(crate) fn referring_services_for_changes(
     project: &ProjectSnapshot,
     changes: &StructuralChanges,
@@ -2236,9 +2283,16 @@ pub(crate) fn referring_services_for_changes(
     if needles.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let referring = held_stores(project)
-        .into_par_iter()
-        .filter(|(service, ..)| !changes.contains_key(service))
+    let stores = held_stores(project);
+    let has_several = |service: &String| {
+        let mut of_service = stores.iter().filter(|(name, ..)| name == service);
+        of_service.nth(1).is_some()
+    };
+    let several = (changes.keys())
+        .filter(|service| has_several(service))
+        .collect::<BTreeSet<_>>();
+    let referring = (stores.into_par_iter())
+        .filter(|(service, ..)| !changes.contains_key(service) || several.contains(service))
         .map(|(service, _, entry)| {
             let SnapshotEntry::File(bytes) = entry else {
                 return Ok(Some(service));

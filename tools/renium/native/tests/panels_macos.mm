@@ -1,6 +1,6 @@
 // This program plays Studio: its own calls are led to the rules for panels, and
 // what goes through them stays as it was.
-#include "../renium_panels_macos.h"
+#include "../renium_settings_wait.h"
 
 #include <sys/socket.h>
 
@@ -86,6 +86,24 @@ STUDIO void studioWorks(Game* game)
 
 STUDIO bool studioEnds(Game* game) { return studioEnd(game) == game; }
 
+STUDIO void studioWaits(int* waits) { ++*waits; }
+
+// The settings never come.
+struct Account
+{
+    virtual bool knowsSettings() { return false; }
+};
+static Account account;
+static Account* volatile signedIn = &account;
+
+STUDIO int studioLetsPlayerIn()
+{
+    int waits = 0;
+    if (!signedIn->knowsSettings())
+        studioWaits(&waits);
+    return waits;
+}
+
 static void write(const Program& studio)
 {
     const std::pair<const char*, std::uintptr_t> functions[] = {
@@ -105,6 +123,17 @@ static void write(const Program& studio)
             if ((now & 0x7c000000) == 0x14000000 && now == branch(now, at, function))
                 file << name << std::hex << ' ' << at - studio.start << ' ' << function - studio.start << '\n';
     }
+    // The branch on the first answer: cbz, cbnz, tbz or tbnz.
+    auto at = reinterpret_cast<std::uintptr_t>(studioLetsPlayerIn);
+    const auto word = [&] { return *reinterpret_cast<const std::uint32_t*>(at); };
+    while ((word() & 0xfffffc1f) != 0xd63f0000)
+        at += 4;
+    while ((word() & 0x7c000000) != 0x34000000)
+        at += 4;
+    const bool isBit = word() & 0x02000000;
+    const auto distance = static_cast<std::int32_t>(word() << (isBit ? 13 : 8)) >> (isBit ? 18 : 13);
+    const auto yes = at + (word() & 0x01000000 ? distance * 4 : 4);
+    file << "settings " << at - studio.start << ' ' << yes - studio.start << '\n';
 }
 
 static Panel panel(std::uint32_t kind, const char* file) { return {kind, file}; }
@@ -114,13 +143,15 @@ int main()
     char home[] = "/tmp/renium-panels-XXXXXX";
     check(mkdtemp(home), "no folder for the test");
     setenv("HOME", home, 1);
-    const auto studio = program();
+    const auto studio = program(sizeof(Jump));
     check(studio.id.size() == 32 && !studio.rooms.empty(), "a program is not read as it is");
-    check(!install(), "a Studio is changed before anybody knows where");
+    check(!install() && !renium_settings_wait::install() && studioLetsPlayerIn() == 1,
+        "a Studio is changed before anybody knows where");
     write(studio);
     setenv(kHeld, "1", 1);
     start("EditFile");
     check(install() && !isHeld() && !getenv(kHeld), "only the windows of a test lack panels");
+    check(renium_settings_wait::install() && studioLetsPlayerIn() == 0, "a test waits for the settings of the account");
 
     const std::vector<Panel> files = {panel(0, "DeviceEmulator.rbxm"), panel(1, "AssetQualityValidation_25302.rbxm"),
         panel(1, "Ribbon.rbxm"), panel(3, "Ribbon.rbxm"), panel(0, "Off.rbxm")};

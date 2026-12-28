@@ -395,9 +395,9 @@ function BridgePerformance.create(context)
 		end
 		current.connection = runService.Heartbeat:Connect(function(delta)
 			current.intervals[#current.intervals + 1] = delta * 1000
-			if current.tracing and not current.earlierFrames then
+			if current.tracing and not current.firstFrame then
 				-- A recording begins with frames the profiler still had.
-				current.earlierFrames = context.trace.recorded()
+				current.firstFrame = context.trace.frame()
 			end
 		end)
 		current.timer = context.delay(seconds, function()
@@ -434,7 +434,7 @@ function BridgePerformance.create(context)
 			} else nil,
 			counters = readFields(counters, 1), unavailable = unavailable, luauMb = luauMb(), totalMb = rounded(stats:GetTotalMemoryUsageMb()),
 			pingMs = if context.edit then nil else context.pings(),
-			earlierFrames = current.earlierFrames, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
+			firstFrame = current.firstFrame, startedAt = current.startedAt, scripts = current.scripts, scriptsMissing = current.scriptsMissing, traceMissing = current.traceMissing,
 		}
 		return result
 	end

@@ -19,6 +19,7 @@ use super::super::sim::{
     FOLDER_ONLY, Node, Op, Side, Tree, add_second_service, edit_freely, first_tree,
 };
 use super::*;
+use crate::editor::types::{BulkColumnKind, BulkPropertyValues, EditorBulkPropertyPatch};
 use crate::tests::support::{SimRng as Rng, run_seeds_and};
 
 type Marks = BTreeMap<String, usize>;
@@ -388,13 +389,58 @@ fn clear_dangling_references(studio: &mut Tree) {
     }
 }
 
-/// Takes a push into Studio as the plugin does: the stores it sends whole,
-/// and else the instances it creates, replaces and deletes, and the sources.
+/// Writes the values that a push sends as patches, as the plugin does.
+fn take_patches(studio: &mut Tree, patches: &[EditorBulkPropertyPatch]) -> Result<()> {
+    for patch in patches {
+        let service =
+            |(_, node): &(&String, &Node)| node.parent.is_none() && node.name == patch.service;
+        let service = studio.nodes.iter().find(service);
+        let mut ids = vec![service.context("no such service")?.0.clone()];
+        for row in &patch.nodes {
+            let name = &patch.strings[row.name_idx as usize];
+            let named = (studio.children(&ids[row.parent as usize]).into_iter())
+                .filter(|id| studio.nodes[id].name == *name)
+                .nth(row.ordinal as usize - 1);
+            ids.push(named.with_context(|| format!("Studio has no {name}"))?);
+        }
+        for column in &patch.columns {
+            let BulkPropertyValues::Indexed { palette, indices } = &column.values else {
+                bail!("a patch of {}", column.property_name);
+            };
+            for (row, value) in column.rows.iter().zip(indices) {
+                let value = &palette[*value as usize];
+                let node = studio.nodes.get_mut(&ids[*row as usize]).unwrap();
+                let name = column.property_name.clone();
+                match column.kind {
+                    BulkColumnKind::Property if name == "Value" => {
+                        node.value = text(value).map(str::to_string);
+                    }
+                    BulkColumnKind::Attribute => match text(value) {
+                        Some(value) => drop(node.attributes.insert(name, value.into())),
+                        None => drop(node.attributes.remove(&name)),
+                    },
+                    BulkColumnKind::AttributesReplace => {
+                        node.attributes = (value.as_object().into_iter().flatten())
+                            .map(|(key, value)| (key.clone(), text(value).unwrap_or("?").into()))
+                            .collect();
+                    }
+                    kind => bail!("a patch of {name}, {kind:?}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes a push into Studio as the plugin does: the instances its plan names in
+/// the stores it sends whole, and else those it creates, replaces and deletes,
+/// and the sources.
 fn take_push(
     scopes: &BTreeMap<String, [PathBuf; 2]>,
     studio: &mut Tree,
     input: &MutationInput<'_>,
 ) -> Result<ProjectSnapshot> {
+    take_patches(studio, &input.plan.bulk_property_patches)?;
     let stage = &input.args.project.project_root;
     let selects =
         !input.args.changed_paths.is_empty() || !input.args.target_settings_ids.is_empty();
@@ -407,7 +453,7 @@ fn take_push(
     for write in &changes.settings_writes {
         written.insert(
             write.path.clone(),
-            decode_settings_bytecode(&write.store_bytes()?)?,
+            decode_settings_bytecode(write.store_bytes()?)?,
         );
     }
     let sources = (changes.source_changes.iter())
@@ -422,6 +468,19 @@ fn take_push(
         .flat_map(|change| (change.instances.iter()).map(|row| (&change.service, row)))
         .collect::<Vec<_>>();
     let before = studio.clone();
+    let named = (input.plan.target_settings_ids.iter().cloned())
+        .chain(
+            (input.plan.property_removals.iter())
+                .chain(&input.plan.extra_property_changes)
+                .filter_map(|change| {
+                    Some(format!(
+                        "{}/{}",
+                        change.service,
+                        change.settings_id.as_ref()?
+                    ))
+                }),
+        )
+        .collect::<HashSet<_>>();
     for (service, row) in deleted {
         let held = held_in(studio, service, &row.settings_id);
         if let Some(id) = held.or_else(|| instance_at(studio, &row.path_segments).cloned()) {
@@ -458,6 +517,7 @@ fn take_push(
         if let Some(row) = refused {
             bail!("{FOLDER_ONLY} is not a property of {}", row.class_name);
         }
+        let is_whole = whole(service, store);
         let mut place = |row: usize| {
             let instance = &document.instances[row];
             let id = &instance.settings_id;
@@ -487,9 +547,16 @@ fn take_push(
                     });
                 (if taken { twin(id, service) } else { id.clone() }).to_string()
             });
+            let is_named = !is_whole
+                || input.plan.initial_native_services.contains(service)
+                || named.contains(&format!("{service}/{}", instance.settings_id));
+            if let Some(held) = before.nodes.get(&id).filter(|_| !is_named) {
+                node.value.clone_from(&held.value);
+                node.attributes.clone_from(&held.attributes);
+            }
             studio.nodes.insert(id, node);
         };
-        if whole(service, store) {
+        if is_whole {
             (0..document.instances.len()).for_each(place);
             continue;
         }
@@ -555,7 +622,7 @@ fn take_push(
     )?;
     for write in &changes.settings_writes {
         if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
-            crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+            crate::system::files::atomic_write_file(&write.path, write.store_bytes()?)?;
         }
     }
     Ok(generated)
@@ -1815,12 +1882,18 @@ impl<'a> Day<'a> {
                     "pl{of_one}{}",
                     if replaces { " --replace-local" } else { "" }
                 ));
-                if self.rng.below(2) == 0 {
+                let sourcemap = self.root.join("sourcemap.json");
+                let anew = self.rng.below(2) == 0;
+                if anew {
+                    // Another program makes it anew, or knows nothing of the files.
                     crate::project::sourcemap::generate_project_sourcemap(&self.root)?;
-                    let made = fs::read(self.root.join("sourcemap.json"))?;
-                    super::super::sourcemap_made_anew(&self.root, &made);
+                    let mut made: Value = serde_json::from_slice(&fs::read(&sourcemap)?)?;
+                    if kind.is_multiple_of(2) {
+                        made["children"] = json!([]);
+                    }
+                    fs::write(&sourcemap, serde_json::to_string_pretty(&made)?)?;
                 }
-                let exports = EXPORTS.with(Cell::get);
+                let (exports, captures) = (EXPORTS.with(Cell::get), capture_requests());
                 let (answer, _) = crate::automation::runtime::pull_into_files(
                     self.context,
                     &json!({"replaceLocal": replaces, "services": one.into_iter().collect::<Vec<_>>()}),
@@ -1831,6 +1904,19 @@ impl<'a> Day<'a> {
                 if exports == EXPORTS.with(Cell::get) {
                     let unsent = answer["keptFiles"].is_array();
                     let wrote = answer["changedPaths"].is_array();
+                    // A capture of this model brings no sourcemap, and one with
+                    // what Studio moved tells of no edit beside it.
+                    if anew && captures == capture_requests() && !(unsent && wrote) {
+                        let left = fs::read(&sourcemap)?;
+                        let made = crate::project::sourcemap::follow_the_files(&self.root)?;
+                        let made = made.context("the files make no sourcemap")?;
+                        let [left, made] = [left, made]
+                            .map(|map| serde_json::from_slice::<Value>(&map).unwrap_or_default());
+                        anyhow::ensure!(
+                            left == made,
+                            "pl left another sourcemap: {left}\nand not {made}"
+                        );
+                    }
                     for (count, reached) in WITHOUT_A_CAPTURE.iter().zip([unsent, !unsent, wrote]) {
                         count.fetch_add(reached.into(), std::sync::atomic::Ordering::Relaxed);
                     }
@@ -2400,6 +2486,7 @@ fn day_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new()?;
     fixture.context.experience.clone_from(&fixture.context.root);
     (fixture.context.place_id, fixture.context.game_id) = (None, None);
+    crate::studio::bridge::routing_tests::take_patches(fixture.bridge.as_ref().unwrap());
     Ok(fixture)
 }
 
@@ -3940,6 +4027,46 @@ fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<
             .map(str::to_string),
         );
         assert_eq!(day.stand()?, [there.clone(), there], "{command}");
+    }
+    Ok(())
+}
+
+/// A value goes along with what moves in its service, also while Studio has a
+/// change of its own that no pull took.
+#[test]
+fn a_value_goes_beside_a_move_while_studio_has_a_change_of_its_own() -> Result<()> {
+    let fixture = day_fixture()?;
+    let mut day = day_of(
+        &fixture,
+        &[
+            ("solo", "Solo", "StringValue", "root"),
+            ("lamps", "Lamps", "Folder", "root"),
+            ("cones", "Cones", "Folder", "root"),
+            ("cone", "Cone", "Folder", "cones"),
+            ("own", "Own", "StringValue", "root2"),
+        ],
+    )?;
+    let value = |day: &Day<'_>, id: &str| day.studio.borrow().nodes[id].value.clone();
+    (day.studio.borrow_mut().nodes.get_mut("own").unwrap()).value = Some("studio".into());
+    let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+    for (sent, from, parent) in [("v1", "Cones.Cone", "Lamps"), ("v2", "Lamps.Cone", "Cones")] {
+        let ops = json!([
+            {"op": "set", "service": "ReplicatedStorage", "path": "Solo", "props": {"Value": sent}},
+            {"op": "move", "service": "ReplicatedStorage", "path": from, "parent": parent},
+        ]);
+        crate::bytecode::add_batch::apply_store_batch(
+            crate::bytecode::add_batch::parse_batch_ops(&ops.to_string())?,
+            &|service: &str| -> Result<_> { Ok((store.clone(), service.to_string())) },
+            crate::bytecode::ScriptFiles::TakenIn,
+            &crate::bytecode::target::MappedStores::default(),
+            false,
+            false,
+        )?;
+        let answer = day.run_next("ps")?;
+        assert_eq!(value(&day, "solo").as_deref(), Some(sent), "{answer}");
+        assert_eq!(value(&day, "own").as_deref(), Some("studio"), "{answer}");
+        let place = format!("ReplicatedStorage/{parent}/Cone");
+        assert!(day.stand()?[1].contains(&place), "{answer}");
     }
     Ok(())
 }

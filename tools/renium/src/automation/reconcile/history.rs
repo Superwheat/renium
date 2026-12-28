@@ -2078,7 +2078,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(again.contains(&changed.replaced.unwrap()), "{again}");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2617,7 +2616,6 @@ mod tests {
             };
             assert_eq!(part(given)?, is, "{to}");
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -2819,7 +2817,6 @@ mod tests {
                 .to_string()
                 .contains("does not hold all")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2862,6 +2859,5 @@ mod tests {
         let undo = || revert_service(&root, Path::new("src"), ("Workspace", &folder));
         assert_eq!(undo().unwrap().id, id);
         assert!(undo().is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 }

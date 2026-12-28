@@ -15,7 +15,8 @@ fn fallback_enumeration_publishes_only_after_its_last_yield() -> mlua::Result<()
         local descendants = {}
         for i=1,200 do descendants[i] = {Name=tostring(i), ClassName="Script", Parent=service} end
         service.GetDescendants = function() return table.clone(descendants) end
-        game = {GetService=function() return service end}
+        local limit = {SetTimeout=function() end}
+        game = {GetService=function(_, name) return if name == "ScriptContext" then limit else service end}
         excludedExportRoots = function() return {} end
         isNeverSerialized = function() return false end
         refreshMatchedSettingsIds = function() end
@@ -51,6 +52,7 @@ fn bulk_instance_reconcile_checks_ownership_after_yielding() -> mlua::Result<()>
     let lua = Lua::new();
     lua.load(r#"
         now, yields, writes, owned = 0, 0, 0, true
+        game = {GetService = function() return {SetTimeout = function() end} end}
         BridgeIdentity = {newChildIndex = function() return {} end}
         os.clock = function() return now end
         task = {wait = function() yields += 1; owned = false end, defer = function() end}
@@ -108,6 +110,7 @@ fn fallback_serialization_yields_and_rejects_interleaved_edits() -> mlua::Result
     let lua = Lua::new();
     lua.load(r#"
         now, yields, generation = 0, 0, 0
+        game = {GetService = function() return {SetTimeout = function() end} end}
         os.clock = function() return now end
         task = {wait = function()
             yields += 1

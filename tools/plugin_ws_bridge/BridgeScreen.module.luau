@@ -236,13 +236,18 @@ function BridgeScreen.create(gui, followSounds, followed)
 	local function listen()
 		local from, start = os.clock(), 0
 		local tell, stop = followSounds()
-		local service, pressed, took = game:GetService("ProximityPromptService"), {}, {}
-		local held = service.PromptButtonHoldBegan:Connect(function(prompt)
-			table.insert(pressed, prompt)
-		end)
+		local service, pressed, took, paths = game:GetService("ProximityPromptService"), {}, {}, {}
+		-- A game may remove a prompt as soon as it is triggered.
+		local function press(prompt)
+			if paths[prompt] == nil then
+				paths[prompt] = gui.pathOf(prompt)
+				table.insert(pressed, prompt)
+			end
+		end
+		local held = service.PromptButtonHoldBegan:Connect(press)
 		local triggered = service.PromptTriggered:Connect(function(prompt)
 			took[prompt] = true
-			table.insert(pressed, prompt)
+			press(prompt)
 		end)
 		local heard = {}
 		function heard.stop()
@@ -254,16 +259,13 @@ function BridgeScreen.create(gui, followSounds, followed)
 			start = os.clock() - from
 			table.clear(pressed)
 			table.clear(took)
+			table.clear(paths)
 		end
 		function heard.addTo(lines)
-			local told = {}
 			for _, prompt in pressed do
-				if not told[prompt] then
-					told[prompt] = true
-					table.insert(lines, if took[prompt]
-						then `triggered {gui.pathOf(prompt)}`
-						else `{gui.pathOf(prompt)} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
-				end
+				table.insert(lines, if took[prompt]
+					then `triggered {paths[prompt]}`
+					else `{paths[prompt]} was let go too early; it takes \`hold {prompt.KeyboardKeyCode.Name} {math.ceil(prompt.HoldDuration * 1000) + 200}\``)
 			end
 			local sounds, wrong = tell(start, math.huge, true)
 			for index, said in { sounds, wrong } do
@@ -604,7 +606,8 @@ function BridgeScreen.create(gui, followSounds, followed)
 			waiting = frames < STILL_FRAMES or current.at - stillAt < STILL_SECONDS
 			if not waiting then
 				moved = {}
-				waiting = answers and current.at < answered
+				-- The Roblox menu takes longer than that to close.
+				waiting = answers and (current.at < answered or (watched.menu and gui.menuOpen()))
 				if not waiting then
 					moved = loadingImages(state)
 					waiting = #moved > 0
@@ -766,15 +769,12 @@ function BridgeScreen.create(gui, followSounds, followed)
 		watched.heard.addTo(values)
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
-		if found.menu ~= nil then
-			local menu = if found.menu
-				then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`
-				else "the Roblox menu closed"
-			table.insert(texts, 1, menu)
-		end
-		local prompt = promptSince(watched.prompts)
-		if prompt then
-			table.insert(texts, 1, prompt)
+		-- What the menu brings along would pass for a prompt.
+		local over = if found.menu == nil then promptSince(watched.prompts)
+			elseif found.menu then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`
+			else "the Roblox menu closed"
+		if over then
+			table.insert(texts, 1, over)
 		end
 		local selected, reselected = selection()
 		if #texts > 0 or reselected then

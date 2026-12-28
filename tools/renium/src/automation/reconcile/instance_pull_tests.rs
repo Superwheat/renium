@@ -883,8 +883,9 @@ fn what_came_or_moved_disturbs_no_other_row() {
         ..entry("subtree", &["Workspace", "A", name])
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let target = ["Workspace".to_string()];
     let pull_of = |entries: &[TouchedInstance], rows, for_files| {
-        let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
+        let mut plan = StructurePull::plan(&target, &held, entries, &known).unwrap();
         let references = plan.references().unwrap();
         let captured = CapturedRows {
             rows,
@@ -892,9 +893,8 @@ fn what_came_or_moved_disturbs_no_other_row() {
             texts: Vec::new(),
             alone: Vec::new(),
         };
-        let sent = Sent::default();
         let (bytes, _) = plan
-            .apply(captured, &known, (&references, &sent, for_files), None)?
+            .apply(captured, &known, (&references, None, for_files), None)?
             .store
             .unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
@@ -1005,8 +1005,9 @@ fn same_named_siblings_take_the_order_studio_tells() {
         }),
         ..touched("", &["Workspace", "Box", "Bus"], &[])
     };
+    let target = ["Workspace".to_string()];
     let pull = |entries: &[TouchedInstance], told: Option<Vec<u64>>, for_files| {
-        let mut plan = StructurePull::plan("Workspace", &held, entries, &known)?;
+        let mut plan = StructurePull::plan(&target, &held, entries, &known)?;
         assert_eq!(
             plan.unordered(None),
             [1].into(),
@@ -1030,8 +1031,7 @@ fn same_named_siblings_take_the_order_studio_tells() {
             texts: Vec::new(),
             alone: Vec::new(),
         };
-        let sent = Sent::default();
-        let taken = plan.apply(captured, &known, (&references, &sent, for_files), None)?;
+        let taken = plan.apply(captured, &known, (&references, None, for_files), None)?;
         let (bytes, changes) = taken.store.unwrap();
         let rows = decode_settings_bytecode(&bytes).unwrap().instances;
         let cars = rows.iter().filter(|row| row.name == "Car");
@@ -1121,8 +1121,9 @@ fn a_new_or_renamed_instance_copies_the_other_blocks() {
         }),
         ..touched("", &["Workspace", ["A", "B"][folder - 2], name], &[])
     };
+    let target = ["Workspace".to_string()];
     let copied = |entries: &[TouchedInstance], (number, name): (usize, &str)| {
-        let mut plan = StructurePull::plan("Workspace", &held, entries, &known).unwrap();
+        let mut plan = StructurePull::plan(&target, &held, entries, &known).unwrap();
         let references = plan.references().unwrap();
         let captured = CapturedRows {
             rows: vec![(number as u64, None, instance(number, name, "Part", None))],
@@ -1130,8 +1131,7 @@ fn a_new_or_renamed_instance_copies_the_other_blocks() {
             texts: Vec::new(),
             alone: Vec::new(),
         };
-        let sent = Sent::default();
-        let taken = plan.apply(captured, &known, (&references, &sent, true), None);
+        let taken = plan.apply(captured, &known, (&references, None, true), None);
         blocks_of_both(&held, &taken.unwrap().store.unwrap().0)
     };
     let came = [told("came", 5000), stands("New", 5000, 2, Some(1))];
@@ -1192,8 +1192,9 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
         ..touched("", &["Workspace"], &[])
     };
     let known = |numbers: &[u64]| numbers.iter().map(|n| Some(format!("u{n}"))).collect();
+    let target = ["Workspace".to_string()];
     let pull = |entries: &[TouchedInstance], rows: Vec<Row>, text: &str, for_files| {
-        let mut plan = StructurePull::plan("Workspace", &bytes, entries, &known)?;
+        let mut plan = StructurePull::plan(&target, &bytes, entries, &known)?;
         let references = plan.references().unwrap();
         let texts = (rows.iter().enumerate())
             .filter(|(_, (.., row))| row.class_name == "ModuleScript")
@@ -1208,9 +1209,15 @@ fn the_text_of_a_script_back_in_its_place_is_pulled_with_it() {
             texts,
             alone: Vec::new(),
         };
-        let sent = Sent::default();
-        let as_pulled = (&*references, &sent, for_files);
-        let (files, _) = plan.files((&held, &store), captured, &known, as_pulled, None)?;
+        let as_pulled = (&*references, None, for_files);
+        let (files, _) = plan.files(
+            (&held, &store),
+            captured,
+            &known,
+            as_pulled,
+            None,
+            &mut BTreeSet::new(),
+        )?;
         Ok::<_, String>(
             (files.into_iter())
                 .map(|file| (file.path, file.now.into()))
@@ -1380,7 +1387,18 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     assert!(told(&folder, &script, (&below, "values")));
     assert!(told(&folder, &script, (&[SERVICE, "Other"], "values")));
     assert!(!told(&folder, &script, (&at, "values")));
-    assert!(!told(&folder, &script, (&below, "subtree")));
+    assert!(told(&folder, &script, (&below, "subtree")));
+    assert!(!told(&folder, &script, (&at, "subtree")));
+    assert!(told(&folder, &script, (&[SERVICE], "gone")));
+    let nested = json!({"Kit": {"$className": "Folder", "Shared": {"$path": "code/shared"}}});
+    assert!(!told(&nested, &script, (&[SERVICE, "Kit"], "subtree")));
+    assert!(told(
+        &nested,
+        &script,
+        (&[SERVICE, "Kit", "Other"], "subtree")
+    ));
+    let unknown = json!({"Shared": {"$path": "code/shared", "$ignoreUnknownInstances": true}});
+    assert!(!told(&unknown, &script, (&below, "subtree")));
     let described = ["code/shared/Main.luau", "code/shared/init.meta.json"];
     assert!(!told(&folder, &described, (&below, "values")));
     let values = json!({"$attributes": {"Level": 1}});
@@ -1395,9 +1413,14 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
 #[test]
 fn each_touched_instance_goes_to_the_store_that_holds_it() {
     let store = |root: &str, class: &str, name: &str| {
+        let ids = match root {
+            "Shared" => ["u1", "u2"],
+            _ => ["u3", "u4"],
+        };
+        let [top, one] = ids.map(|id| json!({"UniqueId": unique_id(id)}));
         SnapshotEntry::file(encoded(&settings_document(vec![
-            row("root", root, class, None, json!({})),
-            row("one", name, "Folder", Some(0), json!({})),
+            row("root", root, class, None, top),
+            row("one", name, "Folder", Some(0), one),
         ])))
     };
     let paths = ["", "/Shared"].map(|at| PathBuf::from(format!("instances/Workspace{at}.renium")));
@@ -1409,9 +1432,16 @@ fn each_touched_instance_goes_to_the_store_that_holds_it() {
         let stores = (paths.iter().zip(&held))
             .map(|(path, held)| ("Workspace".to_string(), path, held))
             .collect::<Vec<_>>();
-        let of_stores = by_stores("Workspace", &stores, entries)?;
+        let sent = Sent::default();
+        let known = |ids: &[u64]| ids.iter().map(|id| Some(format!("u{id}"))).collect();
+        let of_stores = by_stores("Workspace", &stores, (entries, &sent), &known)?;
         let names = |entries: &[TouchedInstance]| {
-            let names = entries.iter().map(|entry| entry.path_segments.join("."));
+            let ids = |entry: &TouchedInstance| match entry.debug_ids.is_empty() {
+                true => String::new(),
+                false => format!(" {} {}", entry.kind, entry.debug_ids.join(" ")),
+            };
+            let names = (entries.iter())
+                .map(|entry| format!("{}{}", entry.path_segments.join("."), ids(entry)));
             names.collect::<Vec<_>>()
         };
         Ok::<_, String>(
@@ -1442,6 +1472,26 @@ fn each_touched_instance_goes_to_the_store_that_holds_it() {
     assert_eq!(
         split("Shared", &entries[1..]).map(|split| split.len()),
         Ok(1)
+    );
+    // What left goes to the store that held it, and what came to those with
+    // something else.
+    let of_service = |kind: &str, ids: &[u64]| TouchedInstance {
+        kind: kind.into(),
+        fields: None,
+        debug_ids: ids.iter().map(|id| format!("0_{id}")).collect(),
+        ..touched("", &["Workspace"], &[])
+    };
+    let entries = [of_service("came", &[7]), of_service("gone", &[2, 4])];
+    let of_store = |id| {
+        let kinds = [("gone", id), ("came", 7)];
+        kinds.map(|(kind, id)| format!("Workspace {kind} 0_{id}"))
+    };
+    assert_eq!(
+        split("Model", &entries),
+        Ok(vec![
+            (1, main.clone(), of_store(4).to_vec()),
+            (2, mapped.clone(), of_store(2).to_vec()),
+        ])
     );
 }
 

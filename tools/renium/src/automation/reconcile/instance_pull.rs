@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use super::structure_pull::restructured_stores;
+use super::structure_pull::{KnownIds, restructured_stores};
 use super::*;
 use crate::project::package_links::LinkCFrame;
 use crate::rbx::encode::weld_stand;
@@ -890,19 +890,18 @@ pub(super) fn pull_instance_stores(
 /// What pushes changed since the last pull.
 #[derive(Default)]
 pub(crate) struct Sent {
-    /// The rows they gave other values, of the store of each service.
-    pub(crate) values: BTreeMap<String, UnlikeValues>,
-    /// The stores of the services they changed the instances of, as the files
-    /// hold them.
-    pub(crate) stores: BTreeMap<String, FileBytes>,
+    /// The rows they gave other values, of each store.
+    pub(crate) values: BTreeMap<PathBuf, UnlikeValues>,
+    /// The stores they changed the instances of, as the files hold them.
+    pub(crate) stores: BTreeMap<PathBuf, FileBytes>,
     /// The script files of each service they changed, made or removed, and the
     /// folders of those.
     pub(crate) scripts: BTreeMap<String, BTreeSet<PathBuf>>,
     /// The files that no instance tells.
     pub(crate) files: HashSet<PathBuf>,
-    /// How Studio has the same-named siblings of these services in another
-    /// order than the files.
-    pub(crate) order: BTreeMap<String, Apart>,
+    /// How Studio has the same-named siblings of these stores in another order
+    /// than the files.
+    pub(crate) order: BTreeMap<PathBuf, Apart>,
 }
 
 impl Sent {
@@ -917,13 +916,8 @@ impl Sent {
     ) -> Result<Self> {
         let mut sent = Self::default();
         for (path, then) in then {
-            let target = (crate::project::storage::store_target(path))
-                .filter(|_| crate::snapshot::export::is_store_path(path));
-            let (
-                Some(SnapshotEntry::File(before)),
-                Some(SnapshotEntry::File(files)),
-                Some([service]),
-            ) = (then, now.entries.get(path), target.as_deref())
+            let (Some(SnapshotEntry::File(before)), Some(SnapshotEntry::File(files)), Some(_)) =
+                (then, now.entries.get(path), service_of_store(path))
             else {
                 let of_scripts = [then.as_ref(), now.entries.get(path)]
                     .into_iter()
@@ -944,14 +938,20 @@ impl Sent {
                 continue;
             };
             match crate::settings::bytecode::blocks::values_unlike(before, files)? {
-                Some(rows) => _ = sent.values.insert(service.clone(), rows),
+                Some(rows) => _ = sent.values.insert(path.clone(), rows),
                 None => {
-                    sent.stores.insert(service.clone(), files.clone());
+                    sent.stores.insert(path.clone(), files.clone());
                     studio.insert(path.clone(), then.clone());
                 }
             }
         }
         Ok(sent)
+    }
+
+    /// The services they changed something of.
+    fn services(&self) -> impl Iterator<Item = String> + '_ {
+        let stores = self.values.keys().chain(self.stores.keys());
+        (stores.filter_map(|store| service_of_store(store))).chain(self.scripts.keys().cloned())
     }
 
     /// Refuses a pull that read the scripts of the files `told` alone of
@@ -1094,16 +1094,17 @@ impl StudioMoved {
 /// Whether what Studio says of `entry` belongs in one of the stores of its
 /// service, which `nodes` of the project's tree fill too: these may hold an
 /// instance they name, and what one may stand under them.
-fn in_a_store(entry: &TouchedInstance, nodes: &[(Vec<String>, config::ProjectNode)]) -> bool {
-    match nodes {
-        [(service, node)] if entry.kind != "values" => {
-            !node.ignore_unknown_instances.unwrap_or(false)
-                && (entry.kind != "subtree" || entry.path_segments != *service)
-        }
-        _ => {
-            entry.kind == "values"
-                && !(nodes.iter()).any(|(target, _)| entry.path_segments == *target)
-        }
+pub(crate) fn in_a_store(
+    entry: &TouchedInstance,
+    nodes: &[(Vec<String>, config::ProjectNode)],
+) -> bool {
+    let path = &entry.path_segments;
+    match entry.kind.as_str() {
+        "values" => !nodes.iter().any(|(target, _)| path == target),
+        kind => nodes.iter().all(|(target, node)| {
+            !(node.ignore_unknown_instances.unwrap_or(false)
+                || kind == "subtree" && target.starts_with(path))
+        }),
     }
 }
 
@@ -1171,7 +1172,7 @@ impl From<String> for Refused {
 
 type Taken = std::result::Result<TouchedStores, Refused>;
 
-pub(super) fn refused(reason: impl Into<Refused>) -> Result<Taken> {
+pub(super) fn refused<T>(reason: impl Into<Refused>) -> Result<std::result::Result<T, Refused>> {
     Ok(Err(reason.into()))
 }
 
@@ -1282,12 +1283,9 @@ pub(crate) fn taken_in_parts(
         (moved.touched.get(service).and_then(Option::as_ref))
             .is_some_and(|entries| !entries.is_empty())
     };
-    let mut whole = (moved.services.iter())
-        .chain(sent.values.keys())
-        .chain(sent.stores.keys())
-        .chain(sent.scripts.keys())
+    let mut whole = (moved.services.iter().cloned())
+        .chain(sent.services())
         .filter(|service| !is_named(service))
-        .cloned()
         .collect::<BTreeSet<_>>();
     loop {
         whole = moved.with_referring(whole, held)?;
@@ -1357,19 +1355,21 @@ pub(super) fn too_many<'s>(roots: impl Iterator<Item = (&'s str, usize)>) -> Opt
 
 /// One of the stores of a service: the names from there down to the instance
 /// it holds, its path and bytes, and the touched instances in it.
-type OfStore<'h> = (
+pub(super) type OfStore<'h> = (
     Vec<String>,
     &'h Path,
     &'h FileBytes,
     Cow<'h, [TouchedInstance]>,
 );
 
-/// The stores of `service` that hold one of `entries`, or why their names do
-/// not tell which one does.
-fn by_stores<'h>(
+/// The stores of `service` that hold one of `entries` or that pushes `sent`
+/// something of, or why it is not told which ones these are. What came may
+/// stand in any of them.
+pub(super) fn by_stores<'h>(
     service: &str,
     stores: &[(String, &'h PathBuf, &'h SnapshotEntry)],
-    entries: &'h [TouchedInstance],
+    (entries, sent): (&'h [TouchedInstance], &Sent),
+    known: KnownIds<'_>,
 ) -> std::result::Result<Vec<OfStore<'h>>, String> {
     let none = "the baseline holds no store of it";
     let mut held = (stores.iter())
@@ -1388,13 +1388,41 @@ fn by_stores<'h>(
         let (target, path, bytes) = held.remove(0);
         return Ok(vec![(target, path, bytes, Cow::Borrowed(entries))]);
     }
-    let mut of_stores = BTreeMap::<usize, Vec<TouchedInstance>>::new();
-    for entry in entries {
+    let changed = |(_, path, _): &(_, &Path, _)| {
+        sent.values.contains_key(*path) || sent.stores.contains_key(*path)
+    };
+    let mut of_stores = (0..held.len())
+        .filter(|at| changed(&held[*at]))
+        .map(|at| (at, Vec::new()))
+        .collect::<BTreeMap<_, Vec<TouchedInstance>>>();
+    let (of_service, named) =
+        (entries.iter()).partition::<Vec<_>, _>(|entry| !entry.debug_ids.is_empty());
+    for entry in named {
+        // Neither names an instance.
+        if matches!(entry.kind.as_str(), "children" | "left") {
+            continue;
+        }
         let at = (held.iter().enumerate())
             .filter(|(_, (target, ..))| entry.path_segments.starts_with(target))
             .max_by_key(|(_, (target, ..))| target.len());
         let (at, _) = at.ok_or(none)?;
         of_stores.entry(at).or_default().push(entry.clone());
+    }
+    let (came, left) =
+        (of_service.into_iter()).partition::<Vec<_>, _>(|entry| entry.kind == "came");
+    for entry in left {
+        let bytes = held.iter().map(|(.., bytes)| &bytes[..]);
+        let bytes = bytes.collect::<Vec<_>>();
+        for (at, debug_ids) in super::structure_pull::holders(&bytes, &entry.debug_ids, known)? {
+            let left = TouchedInstance {
+                debug_ids,
+                ..entry.clone()
+            };
+            of_stores.entry(at).or_default().push(left);
+        }
+    }
+    for entries in of_stores.values_mut() {
+        entries.extend(came.iter().copied().cloned());
     }
     for (inner, ..) in of_stores.keys().map(|at| &held[*at]) {
         for (outer, _, bytes) in &held {
@@ -1427,9 +1455,10 @@ fn stores_of_touched(
     (proof, for_files): (Option<&Value>, bool),
     (touched, once_more): (&TouchedServices, bool),
 ) -> Result<Taken> {
-    if (touched.values().flatten().flatten()).any(|entry| entry.kind != "values")
-        || (touched.keys()).any(|service| sent.stores.contains_key(service))
-    {
+    let restructured = (sent.stores.keys())
+        .filter_map(|store| service_of_store(store))
+        .any(|service| touched.contains_key(&service));
+    if restructured || (touched.values().flatten().flatten()).any(|entry| entry.kind != "values") {
         return restructured_stores((bridge, runtime), (held, sent), (proof, for_files), touched);
     }
     let started = Instant::now();
@@ -1448,11 +1477,12 @@ fn stores_of_touched(
                 format!("{unnamed} of {of} touched instances are not values Studio named"),
             ));
         }
-        let of_stores = by_stores(service, &stores, entries).and_then(|of_stores| {
+        let none_left = |_: &[u64]| Vec::new();
+        let of_stores = by_stores(service, &stores, (entries, sent), &none_left);
+        let of_stores = of_stores.and_then(|of_stores| {
             (of_stores.into_iter())
                 .map(|(target, store, bytes, entries)| {
-                    let plan = StoreInstancePull::plan(&target, bytes, &entries)?;
-                    Ok((target.len() == 1, store, plan))
+                    Ok((store, StoreInstancePull::plan(&target, bytes, &entries)?))
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()
         });
@@ -1538,7 +1568,7 @@ fn stores_of_touched(
     let mut copied = copied.into_iter();
     let (mut written, mut told) = (Vec::new(), BTreeSet::new());
     let mut texts = texts.into_iter();
-    for ((is_service, store, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
+    for ((store, plan), subtrees) in plans.iter_mut().zip(&subtrees) {
         let service = plan.service.clone();
         if let Some(ProofScope::Services { touched, .. }) = &since
             && let Some(Some(entries)) = touched.get(&service)
@@ -1563,11 +1593,7 @@ fn stores_of_touched(
             ));
         };
         let texts = (&mut texts).take(plan.scripts.len()).collect();
-        let sent = sent
-            .values
-            .get(&service)
-            .filter(|_| *is_service)
-            .unwrap_or(&none);
+        let sent = sent.values.get(*store).unwrap_or(&none);
         match plan.files((held, store), (&captured, texts), (sent, &mut told)) {
             Ok(files) => written.extend(files),
             Err(reason) => return refused(Refused::of(&service, reason)),
@@ -1607,13 +1633,13 @@ pub(super) fn stage_instance_stores(
     use crate::snapshot::export::collect_publish_hashes;
     let root = &args.project_root;
     let restructured = (written.iter())
-        .filter_map(|store| Some((store.service.as_str(), store.restructured.as_ref()?)))
+        .filter_map(|store| Some((store.path.as_path(), store.restructured.as_ref()?)))
         .collect::<Vec<_>>();
     let mapping = crate::app::profile::span("sourcemap staged");
     let mapped = !restructured.is_empty()
-        && crate::project::sourcemap::stage_restructured_services(
+        && crate::project::sourcemap::stage_restructured_stores(
             &restructured,
-            (root, &args.src_dir),
+            root,
             &stage.project_root,
         )?;
     drop(mapping);

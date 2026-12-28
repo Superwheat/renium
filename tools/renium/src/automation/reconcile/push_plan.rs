@@ -470,7 +470,7 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let store = SnapshotEntry::file(write.store_bytes()?.into_owned());
+        let store = SnapshotEntry::file(write.store_bytes()?.to_vec());
         if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
             continue;
         }
@@ -1728,7 +1728,6 @@ fn a_name_that_is_not_utf8_is_refused_as_a_file_and_in_its_folder() {
     }
     fs::remove_file(root.join(&file)).unwrap();
     capture_snapshot(&root, &[file]).unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// Says that no sync goes into the symbolic links at `links`: what one leads

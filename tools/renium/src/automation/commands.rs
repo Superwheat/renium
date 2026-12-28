@@ -864,6 +864,8 @@ fn action(name: &str) -> &'static str {
         "touch-move" => "touch-move",
         "touch-up" => "touch-up",
         "pinch" => "pinch",
+        "go" | "walk" | "goto" => "go",
+        "look" | "face" => "look",
         _ => "",
     }
 }
@@ -1006,7 +1008,7 @@ fn unknown_action(command: &str, next: Option<&String>) -> anyhow::Error {
         );
     }
     anyhow::anyhow!(
-        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-gone, wait-clickable, press, dismiss, touch, touch-move, touch-up, pinch, stick, trigger"
+        "Unknown input action '{command}'. Valid actions: click, click-if-visible, right-click, move (hover), down, up, right-down, right-up, drag, right-drag, scroll-up, scroll-down, key, key-down (kd), key-up (ku), hold, text, wait, wait-for, wait-gone, wait-clickable, press, dismiss, touch, touch-move, touch-up, pinch, stick, trigger, go, look"
     )
 }
 
@@ -1025,6 +1027,8 @@ fn needed_by(kind: &str) -> &'static str {
             "the number of a finger and a path, X,Y or +X,+Y from where it is, e.g. touch-move 1 +0,-80 500"
         }
         "touch-up" => "the number of a finger, e.g. touch-up 1",
+        "go" => "a part, model or X,Y,Z to walk to, e.g. go Workspace.Shop.Door",
+        "look" => "a part, model, GUI in the world or X,Y,Z, e.g. look Workspace.Shop.Sign",
         "pinch" => {
             "a path or X,Y and the pixels between the fingers before and after, e.g. pinch 600,300 100 300"
         }
@@ -1178,6 +1182,12 @@ pub(crate) fn input_actions(tokens: &[String]) -> Result<Vec<Value>> {
             let (fingers, taken) = finger_actions(command, kind, &tokens[index + 1..])?;
             actions.extend(fingers);
             index += 1 + taken;
+            continue;
+        }
+        if matches!(kind, "go" | "look") {
+            let ms = duration_at(tokens, index + 2).filter(|_| kind == "go");
+            actions.push(json!({ "action": kind, "path": value, "ms": ms }));
+            index += 2 + usize::from(ms.is_some());
             continue;
         }
         if kind == "wait-for" {
@@ -2192,6 +2202,23 @@ mod open_check_tests {
     }
 
     #[test]
+    fn a_list_walks_to_things_and_looks_at_them() {
+        assert_eq!(
+            input_actions(&words(
+                "go Workspace.Counter key E go 10,2,-5 90s look Workspace.Sign look 1,2,3"
+            ))
+            .unwrap(),
+            [
+                json!({ "action": "go", "path": "Workspace.Counter", "ms": null }),
+                json!({ "action": "key-press", "key": "E" }),
+                json!({ "action": "go", "path": "10,2,-5", "ms": 90_000 }),
+                json!({ "action": "look", "path": "Workspace.Sign", "ms": null }),
+                json!({ "action": "look", "path": "1,2,3", "ms": null }),
+            ]
+        );
+    }
+
+    #[test]
     fn a_refused_input_action_names_the_right_spelling() {
         let usage = input_actions(&words("no-such-action"))
             .unwrap_err()
@@ -2407,7 +2434,6 @@ mod open_check_tests {
                 Ok(json!({ "pin": asks, "check": false, "persistentPin": null }))
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2490,7 +2516,6 @@ mod open_check_tests {
                 "a check writes no project instructions"
             );
         }
-        std::fs::remove_dir_all(experience).unwrap();
     }
 
     #[test]
