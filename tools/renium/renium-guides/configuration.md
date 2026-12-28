@@ -14,7 +14,7 @@
 
 - Rojo's own command lines, tool managers, Wally, CI and the Luau language server: [rojo](rojo.md).
 - What a pull changes in `default.project.json`, `.meta.json` and `.model.json` files is written in Rojo's forms. A reference that Rojo could not read is not written there: the pull names it.
-- A `.model.json`, `.txt` or `.csv` file that the tree names by its own `$path` takes changed values back too. When its instance is renamed or deleted in Studio, the file stays and the pull names it: change the tree then.
+- A `.model.json`, `.rbxm`, `.rbxmx`, `.txt` or `.csv` file that the tree names by its own `$path` takes changed values back too. When its instance is renamed or deleted in Studio, the file stays and the pull names it: change the tree then.
 - All other instances stay in `instances/`, which Rojo does not read. A teammate who syncs with Rojo needs the place itself for them, and Rojo deletes what the files do not have inside a folder mapped with `$path`: put such instances elsewhere, into a `.model.json` or `.rbxm` file, or set `"$ignoreUnknownInstances": true` on the node.
 - A folder may stand in two places of the tree, or inside another mapped folder: its files are in both. A pull writes the place that changed. When both changed one file differently, the pull stops and names it: make the two alike in Studio.
 - Only one of the two programs syncs into a place at a time. In Team Create, `rbx lon` is refused while a teammate's Rojo syncs there (`liveSyncHolder` names them), and Rojo is refused while Live Sync runs.
@@ -23,7 +23,7 @@
 - References by `Rojo_Id` and `Rojo_Target_NAME` attributes work as in Rojo, and `syncbackRules` hold for a pull (`ignoreTrees`, `ignoreProperties`).
 
 - A Renium project is one place. Give each place of a repository its own folder with its own project file. Code they share stays outside: a path such as `../../shared` cannot be mapped, so link it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
-- A symlink in a mapped folder is not followed: replace it with such a link, or list it in `globIgnorePaths`. pnpm writes real folders with `node-linker=hoisted` in `.npmrc`.
+- Symlinks and Windows junctions, as pnpm makes them in `node_modules`, are followed within the repository or workspace: an edit goes to the file behind the link, and `rbx rm` takes only the link away. One that leads out of it is left alone and named by the sync. Give it a `$path` of its own in the project file to sync what is there, or list it in `globIgnorePaths`.
 - `emitLegacyScripts: false` counts as `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
 - Where the tree maps `src` itself to an instance, scripts of the other services go into `services/SERVICE` (`sourceRoot`).
 

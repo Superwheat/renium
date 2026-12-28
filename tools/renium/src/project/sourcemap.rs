@@ -13,7 +13,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
-use walkdir::WalkDir;
 
 use crate::app::output::log_global;
 use crate::app::timing::quiet_timings;
@@ -695,12 +694,8 @@ fn build_service_sourcemap_node_from_paths(
 ) -> Result<Option<SourcemapNode>> {
     let mut root = SourcemapBuildNode::new(service_name.to_string(), service_name.to_string());
 
-    for entry in WalkDir::new(service_path) {
-        let entry = entry.with_context(|| format!("Failed to walk {}", service_path.display()))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        insert_script_path_into_service_tree(&mut root, service_path, entry.path(), project_root)?;
+    for file in Listing::of(service_path).all_under(service_path)? {
+        insert_script_path_into_service_tree(&mut root, service_path, file, project_root)?;
     }
 
     if root.file_paths.is_empty() && root.children.is_empty() {

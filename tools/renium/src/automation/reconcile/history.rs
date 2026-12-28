@@ -193,11 +193,15 @@ pub(crate) fn keep_files<'a>(
     let mut projects = BTreeMap::<_, Vec<_>>::new();
     for (path, sides) in changes {
         if sides[0] != sides[1]
-            && let Some((root, source, path)) = storage::project_of(path)
-            && !derived_project_path(&path)
+            && let Some((root, source, inside)) = storage::project_of(path)
+            && !derived_project_path(&inside)
         {
+            let mut held = sides.map(|side| side.map(held));
+            if sides[1].is_none() && path.is_symlink() {
+                held[0] = Some((Held::Link(fs::read_link(path)?), Vec::new()));
+            }
             let files = projects.entry((root, source)).or_default();
-            files.push((path, sides.map(|side| side.map(held))));
+            files.push((inside, held));
         }
     }
     projects
@@ -771,7 +775,8 @@ fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
         {
             bail!("Invalid sync history path: {}", path.display());
         }
-        // A saved symlink itself can be restored; never traverse an ancestor link.
+        // A saved symlink itself can be restored; one above it has to lead to
+        // a folder of the project.
         let mut ancestor = root.to_path_buf();
         for part in path.components().take(path.components().count() - 1) {
             ancestor.push(part);
@@ -779,7 +784,7 @@ fn validate_paths(root: &Path, paths: &[PathBuf]) -> Result<()> {
                 continue;
             }
             match fs::symlink_metadata(&ancestor) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
+                Ok(metadata) if Kind::at(&ancestor, metadata.file_type()) == Some(Kind::Link) => {
                     bail!(
                         "Sync history path crosses a symbolic link: {}",
                         ancestor.display()
@@ -1314,7 +1319,7 @@ fn revert(
         undo.take_back(at)?;
         let (state, kept_edits) = undo.into_changes();
         // What another undo brought back already is no step of its own.
-        if state.is_empty() && newest {
+        if state.0.is_empty() && state.1.is_empty() && newest {
             mark_undone(&mut entries, &entry_id, true)?;
             continue;
         }
@@ -1473,9 +1478,17 @@ struct Undo<'a> {
     kept: KeptPieces<'a>,
     /// What the files that change hold then, over what the disk holds.
     state: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    /// The links that come back, with what they lead to.
+    links: BTreeMap<PathBuf, PathBuf>,
     /// The files that keep later edits.
     kept_edits: Vec<PathBuf>,
 }
+
+/// What an undo changes: the files, and the links that come back.
+type Changes = (
+    BTreeMap<PathBuf, Option<Vec<u8>>>,
+    BTreeMap<PathBuf, PathBuf>,
+);
 
 impl<'a> Undo<'a> {
     fn of(root: &'a Path, entries: &'a [SyncHistory]) -> Self {
@@ -1483,12 +1496,13 @@ impl<'a> Undo<'a> {
             root,
             kept: KeptPieces::of(entries),
             state: BTreeMap::new(),
+            links: BTreeMap::new(),
             kept_edits: Vec::new(),
         }
     }
 
-    fn into_changes(self) -> (BTreeMap<PathBuf, Option<Vec<u8>>>, Vec<PathBuf>) {
-        (self.state, self.kept_edits)
+    fn into_changes(self) -> (Changes, Vec<PathBuf>) {
+        ((self.state, self.links), self.kept_edits)
     }
 
     fn take_back(&mut self, at: usize) -> Result<()> {
@@ -1504,6 +1518,22 @@ impl<'a> Undo<'a> {
         let (mut back, mut edited) = (BTreeMap::new(), Vec::new());
         let mut beside = false;
         for (path, sides) in entry.changed() {
+            let place = self.root.join(path);
+            let is_gone =
+                || self.state.get(path) == Some(&None) || place.symlink_metadata().is_err();
+            match sides {
+                [Some(Held::Link(target)), None] if is_gone() => {
+                    self.links.insert(path.clone(), target.clone());
+                    continue;
+                }
+                [None, Some(Held::Link(target))]
+                    if fs::read_link(&place).is_ok_and(|now| now == *target) =>
+                {
+                    back.insert(path.clone(), None);
+                    continue;
+                }
+                _ => {}
+            }
             if sides
                 .iter()
                 .flatten()
@@ -1907,7 +1937,7 @@ fn apply_undo(
     source: &Path,
     entries: &mut [SyncHistory],
     undone: &[String],
-    mut state: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    (mut state, links): Changes,
 ) -> Result<(Vec<PathBuf>, Option<String>)> {
     // A store that cannot be read is no reason to refuse the undo.
     if let Err(error) = refer_to_brought_back(root, &mut state) {
@@ -1927,18 +1957,30 @@ fn apply_undo(
         }
     }
     let mapped = root.join("sourcemap.json").is_file()
-        && (writes.keys().any(|path| !path.exists()) || removals.iter().any(|path| path.exists()));
+        && (writes.keys().any(|path| !path.exists())
+            || removals.iter().any(|path| path.exists())
+            || !links.is_empty());
     let folders = FolderSpellings::respell(&writes, &removals, &[]);
-    let paths = folders.changed_paths(&writes, &removals);
+    let mut paths = folders.changed_paths(&writes, &removals);
     folders.apply(&writes, &removals)?;
     for folder in storage::source_folders(root) {
         crate::bytecode::edit::prune_removed_source_dirs(&folder, &removals);
+    }
+    for (link, target) in &links {
+        let link = root.join(link);
+        let folder = link.parent().unwrap_or(root);
+        fs::create_dir_all(folder)?;
+        super::replacement::create_symlink(target, &link, folder.join(target).is_dir())?;
+        paths.push(link);
     }
     let mut replaced = None;
     if !paths.is_empty()
         && let Some(directory) = context::running_entry(root)
     {
         let mut entry = SyncHistory::open(directory)?;
+        let links = links.into_iter();
+        let links = links.map(|(link, to)| (link, [None, Some((Held::Link(to), Vec::new()))]));
+        entry.note(links.collect())?;
         entry.record.undid = undone.to_vec();
         entry.save()?;
         replaced = Some(entry.id()?);

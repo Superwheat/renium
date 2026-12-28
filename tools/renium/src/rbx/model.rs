@@ -65,9 +65,10 @@ use crate::studio::native::editor::rbx_variant_referent;
 use crate::system::files::{
     absolutize_under, canonical_path, check_utf8_name, create_output_writer, exact_path_key,
     file_sha256_hex, hex, is_service_settings_file_name, resolve_existing_project_root,
-    service_settings_path, symlink_refusal, validate_filesystem_instance_name,
-    write_bytes_if_changed, write_json_file,
+    service_settings_path, validate_filesystem_instance_name, write_bytes_if_changed,
+    write_json_file,
 };
+use crate::system::listing::{Kind, link_refusal};
 use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
@@ -1229,6 +1230,16 @@ fn directory_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
     Ok(fs::read_dir(directory)?.collect::<std::io::Result<_>>()?)
 }
 
+/// What an entry of a folder stands for; none where a link leads nowhere.
+fn kind_of(entry: &fs::DirEntry) -> Result<Option<Kind>> {
+    let kind = Kind::at(&entry.path(), entry.file_type()?);
+    let refused = (kind == Some(Kind::Link)).then(|| link_refusal(&entry.path()));
+    match refused.flatten() {
+        Some(refusal) => bail!(refusal),
+        None => Ok(kind),
+    }
+}
+
 /// The class and properties a source directory has as an instance: those of
 /// the script in its init file, or a container's below a `parent_class`.
 pub(crate) fn source_directory_instance(
@@ -1252,11 +1263,7 @@ fn directory_instance(
 ) -> Result<(String, Map<String, Value>, Option<PathBuf>)> {
     let mut init_sources = Vec::new();
     for child in entries {
-        let child_type = child.file_type()?;
-        if child_type.is_symlink() {
-            return Err(symlink_refusal(&child.path()));
-        }
-        if !child_type.is_file() {
+        if kind_of(child)? != Some(Kind::File) {
             continue;
         }
         let name = child.file_name().to_string_lossy().into_owned();
@@ -1324,11 +1331,8 @@ fn append_source_only_children(
         if is_service_settings_file_name(&file_name) {
             continue;
         }
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(symlink_refusal(&path));
-        }
-        if file_type.is_dir() {
+        let kind = kind_of(&entry)?;
+        if kind == Some(Kind::Folder) {
             let child_path_key = format!("{path_key}/{file_name}");
             let leads_to = |target: &String| {
                 let below = target.strip_prefix(&child_path_key);
@@ -1358,7 +1362,7 @@ fn append_source_only_children(
             append_source_only_children(rows, directory, service, index, &child_path_key, options)?;
             continue;
         }
-        if !file_type.is_file() {
+        if kind != Some(Kind::File) {
             continue;
         }
         let Some((class_name, leaf_name, run_context)) =

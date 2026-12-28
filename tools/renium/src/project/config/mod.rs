@@ -28,8 +28,8 @@ use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
-    ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
-    path_extension_is, path_word, service_settings_path, write_utf8_file,
+    ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
+    is_windows_reserved_name, path_extension_is, path_word, service_settings_path, write_utf8_file,
 };
 
 mod adapter_format;
@@ -773,6 +773,10 @@ pub struct ProjectScriptNaming {
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
     pub server_run_context: ServerRunContext,
+    /// A script in a folder of its own stays there without children too: the
+    /// project maps these files, and a library in them may map that folder.
+    #[serde(default)]
+    pub keeps_folders: bool,
 }
 
 impl ProjectScriptNaming {
@@ -785,6 +789,7 @@ impl ProjectScriptNaming {
             plugin_suffix: naming.plugin_suffix,
             client_run_context_suffix: naming.client_run_context_suffix,
             server_run_context: naming.server_run_context,
+            keeps_folders: false,
         }
     }
 }
@@ -2402,19 +2407,21 @@ pub(crate) fn scripts_of_folder<T>(
     Ok(kept)
 }
 
+/// What the tree and the mounts map.
+fn named_sources(loaded: &LoadedProject) -> impl Iterator<Item = PathBuf> {
+    let nodes = project_tree_nodes(&loaded.project.tree).into_iter();
+    let nodes = nodes.filter_map(|(_, node)| node.path);
+    let mounts = loaded.project.mounts.iter();
+    let sources = nodes.chain(mounts.map(|mount| mount.source.clone()));
+    sources.map(|source| absolute_path(&loaded.root.join(source)))
+}
+
 /// The source root and what the tree and the mounts map, the deepest first.
 fn mapped_sources(loaded: &LoadedProject) -> Vec<PathBuf> {
-    let mut sources = vec![loaded.project.source_root.clone()];
-    sources.extend(
-        project_tree_nodes(&loaded.project.tree)
-            .into_iter()
-            .filter_map(|(_, node)| node.path),
-    );
-    sources.extend((loaded.project.mounts.iter()).map(|mount| mount.source.clone()));
-    let mut sources = sources
-        .iter()
-        .map(|source| absolute_path(&loaded.root.join(source)))
-        .collect::<Vec<_>>();
+    let mut sources = vec![absolute_path(
+        &loaded.root.join(&loaded.project.source_root),
+    )];
+    sources.extend(named_sources(loaded));
     sources.sort_by_key(|source| {
         (
             std::cmp::Reverse(source.components().count()),
@@ -3580,6 +3587,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         .to_path_buf();
     let loaded = LoadedProject::new(path, root, project);
     super::storage::prepare(&loaded, false)?;
+    cache_script_naming(&loaded.root.join(&loaded.project.source_root), &loaded);
     Ok(Some(loaded))
 }
 
@@ -3694,6 +3702,34 @@ fn load_instance_project(path: &Path) -> Result<(ReniumProject, PathBuf)> {
     Ok((project, root.unwrap_or_else(|| folder.to_path_buf())))
 }
 
+/// Whether a project file above `link` maps it by itself.
+pub(crate) fn names_source(link: &Path) -> bool {
+    let home = home_directory();
+    let above = (link.ancestors().skip(1)).take_while(|folder| home.as_deref() != Some(*folder));
+    let files = above.flat_map(|folder| {
+        let own = renium_project_file(folder).ok().flatten();
+        own.into_iter()
+            .chain(rojo_project_files(folder).unwrap_or_default())
+    });
+    (files.map(|file| parts_of_project(&file)))
+        .any(|parts| parts.is_ok_and(|parts| parts.contains(link)))
+}
+
+/// The project file at `path` with the files and folders it maps, and those of
+/// the project files among them.
+pub(crate) fn parts_of_project(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    let (project, root) = load_instance_project(path)?;
+    let loaded = LoadedProject::new(path.to_path_buf(), root, project);
+    let mut parts = BTreeSet::from([path.to_path_buf()]);
+    projection::projection_input_roots(
+        &loaded,
+        &mut parts,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    )?;
+    Ok(parts.iter().map(|part| absolute_path(part)).collect())
+}
+
 pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
     let (project, root) = load_instance_project(path)?;
     let loaded = LoadedProject::new(path.to_path_buf(), root, project);
@@ -3744,12 +3780,24 @@ fn load_project_schema(
     Ok(own.on_top_of(of_rojo(&source, value)?))
 }
 
-pub fn cache_script_naming(root: &Path, project: &ReniumProject) {
-    let naming = Arc::new(project_script_naming(project));
-    SCRIPT_NAMING_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock_recover()
-        .insert(absolute_path(root), naming);
+/// Remembers the script names of the project for `root`, which is its source or
+/// a staged copy, and for what it maps.
+pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
+    let sources = named_sources(loaded).collect::<Vec<_>>();
+    let root = absolute_path(root);
+    let of_root = ProjectScriptNaming {
+        keeps_folders: sources.iter().any(|source| root.starts_with(source)),
+        ..project_script_naming(&loaded.project)
+    };
+    let mapped = Arc::new(ProjectScriptNaming {
+        keeps_folders: true,
+        ..of_root.clone()
+    });
+    let sources = sources.into_iter().map(|source| (source, mapped.clone()));
+    let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock_recover();
+    cache.insert(root, Arc::new(of_root));
+    cache.extend(sources);
 }
 
 pub(crate) fn remove_cached_script_naming(root: &Path) {

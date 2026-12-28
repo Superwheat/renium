@@ -66,7 +66,7 @@ use crate::system::files::{
     canonical_path, check_utf8_name, create_unique_directory, is_service_settings_file_name,
     retry_denied, service_settings_path, still_gone, unless_gone,
 };
-use crate::system::listing::{Kind, list_again, standing_at, stop_holding};
+use crate::system::listing::{Kind, link_refusal, list_again, standing_at, stop_holding};
 
 mod aside;
 pub(crate) mod history;
