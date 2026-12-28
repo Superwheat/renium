@@ -122,7 +122,7 @@ int main()
     start("EditFile");
     check(install() && !isHeld() && !getenv(kHeld), "only the windows of a test lack panels");
 
-    const std::vector<Panel> files = {panel(0, "Debugger.rbxm"), panel(1, "AssetQualityValidation_25302.rbxm"),
+    const std::vector<Panel> files = {panel(0, "DeviceEmulator.rbxm"), panel(1, "AssetQualityValidation_25302.rbxm"),
         panel(1, "Ribbon.rbxm"), panel(3, "Ribbon.rbxm"), panel(0, "Off.rbxm")};
     Game own[2]{{files}, {}}, held[2]{{files}, {}};
     studioBegins(own);
