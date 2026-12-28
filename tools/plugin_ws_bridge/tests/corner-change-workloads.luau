@@ -770,9 +770,31 @@ print("Corner property tracking: 200 coupled writes, legacy writes, cancellation
 -- Keep the fallback workload above, then verify shared observation separately.
 testGame.ItemChanged = signal()
 tracker = trackerModule.create(trackerConfig, { ReplicatedStorage = true })
-tracker.configurePropertyCandidates({ Part = { "Transparency" }, StringValue = { "Value" }, MeshPart = { "CollisionFidelity" } })
+tracker.configurePropertyCandidates({ Part = { "Transparency" }, StringValue = { "Value" }, MeshPart = { "CollisionFidelity", "FluidFidelity" } })
 tracker.getState({})
 assert(testGame.ItemChanged:Count() == 1)
+do
+	-- Studio tells of a FluidFidelity through ItemChanged before it takes it.
+	local function take(value)
+		testGame.ItemChanged:Fire(mesh, "FluidFidelity")
+		assert(mesh.Changed:Count() == 1)
+		mesh.FluidFidelity = value
+		mesh.Changed:Fire("FluidFidelity")
+		assert(mesh.Changed:Count() == 0, "one signal tells what it became")
+	end
+	mesh.FluidFidelity = "Automatic"
+	take("UseCollisionGeometry")
+	resetPending()
+	take("Automatic")
+	local own = tracker.getState({})
+	assert(own.changeCount == 1, "Studio's own change is seen")
+	tracker.beginSuppress()
+	tracker.expectPropertyEvent(mesh, "FluidFidelity", "UseCollisionGeometry")
+	take("UseCollisionGeometry")
+	assert(tracker.serviceGeneration("ReplicatedStorage") == own.seq, "a push that takes it back is no change of Studio's")
+	tracker.endSuppress(0)
+	resetPending()
+end
 assert(moving.Changed:Count() == 0 and moving.AttributeChanged:Count() == 1)
 assert(value:GetPropertyChangedSignal("Parent"):Count() == 0)
 tracker.beginChangeJournal("shared", { "ReplicatedStorage" })

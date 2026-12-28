@@ -5303,6 +5303,18 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				end
 				if trackedService ~= nil then
 					observePropertyChange(instance, trackedService, tostring(propertyName))
+					if property == "fluidfidelity" then
+						-- ItemChanged comes before the engine takes this value, and
+						-- once it has, only Changed says so.
+						local taken
+						taken = instance.Changed:Connect(function(name: string)
+							if name ~= "FluidFidelity" then return end
+							taken:Disconnect()
+							if trackedOrLazyService(instance) == trackedService then
+								recordInstancePropertyChange(instance, trackedService, name)
+							end
+						end)
+					end
 				elseif property == "parent" or property == "name" then
 					local above = instance.Parent
 					while above ~= nil and above ~= game and state.serviceNameByRoot[above] == nil do
