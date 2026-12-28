@@ -1,6 +1,7 @@
 //! Rojo's own command lines. A project's scripts, tasks, editor extension and
 //! tool manager call `rojo`, and where that name leads to Renium they get what
 //! Rojo gives them.
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{BridgeConnectionArgs, Commands};
 use crate::automation::commands::daemon_result;
-use crate::automation::op;
+use crate::automation::{Failure, op};
 use crate::cloud;
 use crate::project::config::{self, LoadedProject};
 use crate::project::workflows::{BuildArgs, build_once};
@@ -272,12 +273,15 @@ fn said(status: &Value, own: &str) -> String {
 
 /// Builds the project and replaces a place or model on Roblox with it.
 pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()> {
-    if let Some(cookie) = &args.cookie {
-        if args.api_key.is_none() {
-            return upload_with_cookie(&args, cookie, project);
+    let login = match (&args.cookie, &args.api_key) {
+        (Some(cookie), None) => Login::Cookie(CookieLogin::new(cloud::transport::API_ROOT, cookie)),
+        (cookie, _) => {
+            if cookie.is_some() {
+                eprintln!("--api-key is given, so --cookie is not used");
+            }
+            Login::Key
         }
-        eprintln!("--api-key is given, so --cookie is not used");
-    }
+    };
     let before = std::env::var_os(cloud::DEFAULT_KEY_ENV);
     // The next command of this process has the key it had.
     let _key = OnDrop::new(|| crate::restore_env_var(cloud::DEFAULT_KEY_ENV, before.as_deref()));
@@ -285,17 +289,37 @@ pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()>
         crate::restore_env_var(cloud::DEFAULT_KEY_ENV, Some(key.as_ref()));
     }
     let loaded = config::load_project(project, None)?;
-    if loaded.project.build_target.is_some() {
-        return upload_model(&loaded, args.asset_id);
-    }
+    with_built(&loaded, |file| {
+        let upload = Upload {
+            asset: args.asset_id,
+            is_place: loaded.project.build_target.is_none(),
+            published: !args.skip_publish,
+            file,
+        };
+        match login.send(&upload) {
+            // A key made for an older Rojo may only save places the older way.
+            Err(refused)
+                if upload.is_place
+                    && matches!(login, Login::Key)
+                    && matches!(status_of(&refused), Some(401 | 403)) =>
+            {
+                publish_place(&args, file, &loaded)
+            }
+            sent => upload.report(&login, sent.map_err(cloud::command::cloud_error)?),
+        }
+    })
+}
+
+fn publish_place(args: &RojoUploadArgs, file: &Path, loaded: &LoadedProject) -> Result<()> {
     let universe = match args.universe_id {
         Some(universe) => universe,
         None => crate::automation::lookup_universe_for_place(args.asset_id)
             .context("Roblox did not tell the universe of the place; pass --universe-id ID")?,
     };
     let (universe, place) = (universe.to_string(), args.asset_id.to_string());
+    let file = file.to_string_lossy();
     let mut line = vec!["publish", "--open-cloud", "--universe", &universe];
-    line.extend(["--place-id", &place]);
+    line.extend(["--place-id", &place, "--file", &file]);
     line.extend(args.skip_publish.then_some("--saved"));
     run_line(&line, Some(&loaded.path))
 }
@@ -304,72 +328,6 @@ pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()>
 pub(crate) fn run_line(line: &[&str], project: Option<&Path>) -> Result<()> {
     let line = line.iter().map(ToString::to_string).collect::<Vec<_>>();
     super::dispatch::dispatch(super::queue::read(&line)?, project)
-}
-
-fn upload_with_cookie(args: &RojoUploadArgs, cookie: &str, project: Option<&Path>) -> Result<()> {
-    if args.skip_publish {
-        bail!("--skip-publish needs --api-key KEY: an upload with a cookie always publishes");
-    }
-    if args.universe_id.is_some() {
-        eprintln!("--universe-id is not used with --cookie");
-    }
-    let loaded = config::load_project(project, None)?;
-    with_built(&loaded, |file| {
-        send_with_cookie(COOKIE_UPLOADS, args.asset_id, cookie, &std::fs::read(file)?)
-    })?;
-    crate::emit_global_output(
-        &json!({ "ok": true, "assetId": args.asset_id, "done": true }),
-        &format!(
-            "Uploaded the project as a new version of asset {}",
-            args.asset_id
-        ),
-    )
-}
-
-const COOKIE_UPLOADS: &str = "https://data.roblox.com/Data/Upload.ashx";
-
-fn send_with_cookie(address: &str, asset: i64, cookie: &str, file: &[u8]) -> Result<()> {
-    // Another address, which an answer may lead to, must not get the cookie.
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(120))
-        .build();
-    let send = |token: Option<&str>| {
-        let request = (agent.post(address))
-            .query("assetid", &asset.to_string())
-            .set("Cookie", &format!(".ROBLOSECURITY={cookie}"))
-            .set("User-Agent", "Roblox/WinInet")
-            .set("Content-Type", "application/xml")
-            .set("Accept", "application/json");
-        let request = match token {
-            Some(token) => request.set("X-CSRF-Token", token),
-            None => request,
-        };
-        match request.send_bytes(file) {
-            Ok(answer) | Err(ureq::Error::Status(_, answer)) => Ok(answer),
-            Err(error) => Err(error).context("The upload did not reach Roblox"),
-        }
-    };
-    let mut answer = send(None)?;
-    let token = answer.header("X-CSRF-Token").map(str::to_string);
-    if let Some(token) = token.filter(|_| answer.status() == 403) {
-        answer = send(Some(&token))?;
-    }
-    let status = answer.status();
-    if (200..300).contains(&status) {
-        return Ok(());
-    }
-    let said = answer.into_string().unwrap_or_default();
-    let hint = match status {
-        401 | 403 => ". The cookie may have expired, or its account may not edit this asset",
-        _ => "",
-    };
-    bail!(
-        "Roblox did not take the upload ({status}): {}{hint}",
-        said.trim()
-    )
 }
 
 /// Builds the project into a file that is there for `work` alone.
@@ -385,52 +343,204 @@ fn with_built<T>(loaded: &LoadedProject, work: impl FnOnce(&Path) -> Result<T>) 
     done
 }
 
-fn upload_model(loaded: &LoadedProject, asset: i64) -> Result<()> {
-    let uploaded = with_built(loaded, |model| {
-        asked_of_roblox(json!({
-            "method": "PATCH",
-            "path": format!("/assets/v1/assets/{asset}"),
-            "jsonParts": { "request": { "assetId": asset.to_string() } },
-            "files": { "fileContent": model },
-            "contentType": "model/x-rbxm",
-        }))
-    })?;
-    let taken = is_taken(uploaded)?;
-    let text = match taken {
-        true => format!("Uploaded the model as a new version of asset {asset}"),
-        false => format!("Uploaded the model for asset {asset}; Roblox still works on it"),
-    };
-    crate::emit_global_output(
-        &json!({ "ok": true, "assetId": asset, "done": taken }),
-        &text,
-    )
+/// A file that takes the place of an asset.
+struct Upload<'a> {
+    asset: i64,
+    is_place: bool,
+    published: bool,
+    file: &'a Path,
 }
 
-fn asked_of_roblox(request: Value) -> Result<Value> {
-    let nobody = cloud::CloudIdentity::default();
-    let answer = cloud::execute_one(nobody, cloud::DEFAULT_KEY_ENV, None, false, request);
-    answer.map_err(cloud::command::cloud_error)
-}
-
-/// Waits until Roblox took what an upload gave it, a minute at most.
-fn is_taken(uploaded: Value) -> Result<bool> {
-    let body = |answer: Value| answer.get("body").cloned().unwrap_or(answer);
-    let mut operation = body(uploaded);
-    let path = operation["path"].as_str().unwrap_or_default().to_string();
-    for _ in 0..30 {
-        if let Some(error) = operation.get("error").filter(|error| !error.is_null()) {
-            bail!("Roblox rejected the model: {error}");
-        }
-        if operation["done"] == true || !path.starts_with("operations/") {
-            return Ok(true);
-        }
-        thread::sleep(Duration::from_secs(2));
-        operation = body(asked_of_roblox(json!({
-            "method": "GET",
-            "path": format!("/assets/v1/{path}"),
-        }))?);
+impl Upload<'_> {
+    fn request(&self) -> Value {
+        json!({ "assetId": self.asset.to_string(), "published": self.published })
     }
-    Ok(false)
+
+    fn content_type(&self) -> &'static str {
+        match self.is_place {
+            true => "model/x-rbxl",
+            false => "model/x-rbxm",
+        }
+    }
+
+    /// Tells what became of the upload once Roblox is through with it.
+    fn report(&self, login: &Login, started: Value) -> Result<()> {
+        let asset = self.asset;
+        let finished = login.finished(started)?;
+        let mut text = match (self.is_place, self.published) {
+            (true, true) => format!("Published the project to place {asset}"),
+            (true, false) => format!("Saved the project to place {asset} without publishing it"),
+            (false, _) => format!("Uploaded the model as a new version of asset {asset}"),
+        };
+        let revision = (finished.as_ref())
+            .and_then(|operation| operation.pointer("/response/revisionId"))
+            .cloned();
+        match (&finished, revision.as_ref().and_then(Value::as_str)) {
+            (None, _) => text.push_str("; Roblox still works on it"),
+            (_, Some(revision)) => text.push_str(&format!(" (version {revision})")),
+            _ => {}
+        }
+        crate::emit_global_output(
+            &json!({ "ok": true, "assetId": asset, "done": finished.is_some(), "revision": revision }),
+            &text,
+        )
+    }
+}
+
+/// What an upload goes to Roblox with.
+enum Login {
+    Key,
+    Cookie(CookieLogin),
+}
+
+impl Login {
+    fn send(&self, upload: &Upload) -> Result<Value, Failure> {
+        match self {
+            Self::Key => asked_of_roblox(json!({
+                "method": "PATCH",
+                "path": format!("/assets/v1/assets/{}", upload.asset),
+                "jsonParts": { "request": upload.request() },
+                "files": { "fileContent": upload.file },
+                "contentType": upload.content_type(),
+            })),
+            Self::Cookie(login) => login.send(upload),
+        }
+    }
+
+    fn operation(&self, path: &str) -> Result<Value, Failure> {
+        match self {
+            Self::Key => asked_of_roblox(json!({
+                "method": "GET",
+                "path": format!("/assets/v1/{path}"),
+            })),
+            Self::Cookie(login) => login.ask("GET", path, None),
+        }
+    }
+
+    /// Waits until Roblox took what an upload gave it, for five minutes at
+    /// most, as Rojo does.
+    fn finished(&self, started: Value) -> Result<Option<Value>> {
+        let body = |answer: Value| answer.get("body").cloned().unwrap_or(answer);
+        let mut operation = body(started);
+        let path = operation["path"].as_str().unwrap_or_default().to_string();
+        let (since, mut wait) = (Instant::now(), Duration::from_millis(250));
+        loop {
+            if let Some(error) = operation.get("error").filter(|error| !error.is_null()) {
+                bail!("Roblox rejected the upload: {error}");
+            }
+            if operation["done"] == true || !path.starts_with("operations/") {
+                return Ok(Some(operation));
+            }
+            if since.elapsed() > Duration::from_secs(300) {
+                return Ok(None);
+            }
+            thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(5));
+            match self.operation(&path) {
+                Ok(answer) => operation = body(answer),
+                Err(limited) if status_of(&limited) == Some(429) => {}
+                Err(failure) => return Err(cloud::command::cloud_error(failure)),
+            }
+        }
+    }
+}
+
+fn asked_of_roblox(request: Value) -> Result<Value, Failure> {
+    let nobody = cloud::CloudIdentity::default();
+    cloud::execute_one(nobody, cloud::DEFAULT_KEY_ENV, None, false, request)
+}
+
+fn status_of(failure: &Failure) -> Option<u64> {
+    failure.0.d.as_ref()?.get("status")?.as_u64()
+}
+
+/// The login of a browser, which Roblox takes at an address of its own.
+struct CookieLogin {
+    agent: ureq::Agent,
+    root: String,
+    cookie: String,
+    /// What Roblox wants to have back before it takes a change.
+    token: RefCell<Option<String>>,
+}
+
+impl CookieLogin {
+    fn new(root: &str, cookie: &str) -> Self {
+        // Another address, which an answer may lead to, must not get the cookie.
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(120))
+            .timeout_write(Duration::from_secs(120))
+            .build();
+        Self {
+            agent,
+            root: format!("{root}/assets/user-auth/v1"),
+            cookie: format!(".ROBLOSECURITY={}", cloud::keys::clean_secret(cookie)),
+            token: RefCell::default(),
+        }
+    }
+
+    fn send(&self, upload: &Upload) -> Result<Value, Failure> {
+        let unread = |error| Failure::new("bad_req", format!("{error}"), false, "upload");
+        let bytes = std::fs::read(upload.file).map_err(unread)?;
+        let name = match upload.is_place {
+            true => "place.rbxl",
+            false => "model.rbxm",
+        };
+        let (boundary, body) =
+            cloud::assets::multipart_body(&upload.request(), name, upload.content_type(), &bytes);
+        let kind = format!("multipart/form-data; boundary={boundary}");
+        let path = format!("assets/{}", upload.asset);
+        self.ask("PATCH", &path, Some((&kind, &body)))
+    }
+
+    fn ask(&self, method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<Value, Failure> {
+        let failed = |text: String| Failure::new("cloud_http", text, false, "upload");
+        let send = || {
+            let mut request = (self.agent.request(method, &format!("{}/{path}", self.root)))
+                .set("Cookie", &self.cookie)
+                .set("User-Agent", "Renium");
+            if let Some(token) = &*self.token.borrow() {
+                request = request.set("X-CSRF-Token", token);
+            }
+            let sent = match body {
+                Some((kind, bytes)) => request.set("Content-Type", kind).send_bytes(bytes),
+                None => request.call(),
+            };
+            match sent {
+                Ok(answer) | Err(ureq::Error::Status(_, answer)) => Ok(answer),
+                // The error itself repeats the cookie.
+                Err(error) if error.kind() == ureq::ErrorKind::BadHeader => {
+                    Err(failed("The cookie holds a character no request can".into()))
+                }
+                Err(error) => {
+                    let error = crate::system::tools::request_failure(error);
+                    Err(failed(format!("Roblox was not reached: {error}")))
+                }
+            }
+        };
+        let mut answer = send()?;
+        let token = answer.header("X-CSRF-Token").map(str::to_string);
+        if token.is_some() && answer.status() == 403 {
+            self.token.replace(token);
+            answer = send()?;
+        }
+        let status = answer.status();
+        let said = answer.into_string().unwrap_or_default();
+        if (200..300).contains(&status) {
+            return serde_json::from_str(&said)
+                .map_err(|_| failed("Roblox gave an answer that is not JSON".into()));
+        }
+        let hint = match status {
+            401 | 403 => ". The cookie may have expired, or its account may not edit this asset",
+            _ => "",
+        };
+        Err(failed(format!(
+            "Roblox did not take the upload ({status}): {}{hint}",
+            said.trim()
+        ))
+        .detail(json!({ "status": status })))
+    }
 }
 
 /// Takes a place file into the project, whatever the files hold.
@@ -824,15 +934,17 @@ mod tests {
 
     #[test]
     fn an_upload_waits_for_what_roblox_says() {
-        assert!(is_taken(json!({ "body": { "path": "operations/1", "done": true } })).unwrap());
-        assert!(is_taken(json!({ "body": { "assetId": "5" } })).unwrap());
-        let refused = json!({ "body": { "path": "operations/1", "done": true, "error": { "message": "moderated" } } });
+        let finished = |answer: Value| Login::Key.finished(answer);
+        let done = json!({ "body": { "path": "operations/1", "done": true } });
+        assert!(finished(done).unwrap().is_some());
         assert!(
-            is_taken(refused)
-                .unwrap_err()
-                .to_string()
-                .contains("moderated")
+            finished(json!({ "body": { "assetId": "5" } }))
+                .unwrap()
+                .is_some()
         );
+        let refused = json!({ "body": { "path": "operations/1", "done": true, "error": { "message": "moderated" } } });
+        let refused = finished(refused).unwrap_err().to_string();
+        assert!(refused.contains("moderated"), "{refused}");
     }
 
     /// Answers one request after another with what `answers` holds, and gives
@@ -840,7 +952,7 @@ mod tests {
     fn stand_in(answers: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead as _, Read as _};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/Data/Upload.ashx", server.local_addr().unwrap());
+        let address = format!("http://{}", server.local_addr().unwrap());
         let serve = move || {
             let answer = |answer: &str| {
                 let (stream, _) = server.accept().unwrap();
@@ -871,22 +983,44 @@ mod tests {
         (address, std::thread::spawn(serve))
     }
 
+    fn upload_of(file: &Path) -> Upload<'_> {
+        Upload {
+            asset: 5,
+            is_place: true,
+            published: false,
+            file,
+        }
+    }
+
     #[test]
     fn an_upload_with_a_cookie_answers_the_challenge_of_roblox() {
+        let root = temp_dir("rojo-cookie");
+        let _clean = OnDrop::new(|| {
+            let _ = fs::remove_dir_all(&root);
+        });
+        put(&root, &[("place.rbxl", "<the file>")]);
         let (address, asked) = stand_in(vec![
             "HTTP/1.1 403 Forbidden\r\nX-CSRF-Token: abc\r\nContent-Length: 0\r\nEND\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nEND\r\n5",
+            "HTTP/1.1 200 OK\r\nContent-Length: 23\r\nEND\r\n{\"path\":\"operations/7\"}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 43\r\nEND\r\n{\"done\":true,\"response\":{\"revisionId\":\"3\"}}",
         ]);
-        send_with_cookie(&address, 5, "made-up", b"<the file>").unwrap();
+        let login = Login::Cookie(CookieLogin::new(&address, "made-up"));
+        let started = login
+            .send(&upload_of(&root.join("place.rbxl")))
+            .ok()
+            .unwrap();
+        let finished = login.finished(started).unwrap().unwrap();
+        assert_eq!(finished["response"]["revisionId"], "3");
         let asked = asked.join().unwrap();
-        for request in &asked {
-            assert!(request.starts_with("POST /Data/Upload.ashx?assetid=5 "));
-            assert!(request.contains("Cookie: .ROBLOSECURITY=made-up\r\n"));
-            assert!(request.contains("User-Agent: Roblox/WinInet\r\n"));
-            assert!(request.ends_with("<the file>"));
+        for request in &asked[..2] {
+            assert!(request.starts_with("PATCH /assets/user-auth/v1/assets/5 "));
+            assert!(request.contains("{\"assetId\":\"5\",\"published\":false}"));
+            assert!(request.contains("Content-Type: model/x-rbxl\r\n\r\n<the file>\r\n"));
         }
+        assert!(asked[2].starts_with("GET /assets/user-auth/v1/operations/7 "));
+        assert!((asked.iter()).all(|it| it.contains("Cookie: .ROBLOSECURITY=made-up\r\n")));
         let given = asked.iter().map(|it| it.contains("X-CSRF-Token: abc\r\n"));
-        assert_eq!(given.collect::<Vec<_>>(), [false, true]);
+        assert_eq!(given.collect::<Vec<_>>(), [false, true, true]);
     }
 
     #[test]
@@ -895,15 +1029,21 @@ mod tests {
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\nEND\r\n",
             "HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\nEND\r\nNo access",
         ]);
-        let refused = |_| {
-            let sent = send_with_cookie(&address, 5, "made-up", b"");
-            sent.unwrap_err().to_string()
-        };
+        let login = CookieLogin::new(&address, "made-up");
+        let refused = |_| login.ask("GET", "operations/7", None).unwrap_err().0.m;
         let [led_away, refused] = [0, 1].map(refused);
         assert!(led_away.contains("(302)"), "{led_away}");
         assert!(refused.contains("(401): No access. The cookie may have expired"));
         assert!(!refused.contains("made-up"));
         assert_eq!(asked.join().unwrap().len(), 2);
+        let broken = CookieLogin::new(&address, "made\nup");
+        let broken = broken.ask("GET", "operations/7", None).unwrap_err().0.m;
+        assert!(!broken.contains("up"), "{broken}");
+        assert!(
+            CookieLogin::new(&address, "made-up\r\n")
+                .cookie
+                .ends_with("=made-up")
+        );
     }
 
     #[test]

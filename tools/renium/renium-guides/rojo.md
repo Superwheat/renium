@@ -15,8 +15,8 @@ Every command line of Rojo works after `rbx` too, so scripts and tasks only need
 | `rojo build --plugin NAME.rbxm` | `rbx build --plugin NAME.rbxm` | writes into Studio's Plugins folder |
 | `rojo sourcemap [PROJECT] -o FILE` | `rbx sourcemap [PROJECT] -o FILE` | also `--watch`, `--include-non-scripts`, `--absolute`. After `rbx`, name the project file: without it `rbx sourcemap` is `rbx sm`, Renium's own form with all instances and `--filter` |
 | `rojo syncback PROJECT --input FILE` | `rbx syncback PROJECT --input FILE` | asks first unless `-y` says yes; also `--list`, `--dry-run`. Place files only: `rbx bim` takes a model. `rbx pl` takes the open Studio instead of a file |
-| `rojo upload --asset_id ID --universe_id ID --api_key KEY` | `rbx upload` with the same options | places and models. Without `--api_key` the key comes from `ROBLOX_API_KEY` or `rbx oc key` |
-| `rojo upload --asset_id ID --cookie COOKIE` | `rbx upload` with the same options | publishes a place or model with that login. Renium takes a cookie only from the command line and does not look for the login of Studio: without `--cookie` it wants a key from https://create.roblox.com/dashboard/credentials |
+| `rojo upload --asset-id ID --api-key KEY` | `rbx upload` with the same options | places and models. For a place the key needs `universe:publish` or `universe-places:write`, for a model `asset:write`. Without `--api-key` the key comes from `ROBLOX_API_KEY` or `rbx oc key` |
+| `rojo upload --asset-id ID --cookie COOKIE` | `rbx upload` with the same options | uploads with that login. Renium takes a cookie only from the command line and does not look for the login of Studio: without `--cookie` it wants a key from https://create.roblox.com/dashboard/credentials |
 | `rojo fmt-project` | `rbx fmt-project` | |
 | `rojo plugin install`, `uninstall` | `rbx plugin install`, `uninstall` | Renium's Studio plugin and nothing else; `rbx setup` also tells coding agents of Renium |
 | `rojo doc` | `rbx docs` | |

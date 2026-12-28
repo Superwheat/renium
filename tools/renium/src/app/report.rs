@@ -1032,15 +1032,19 @@ const SECRET_KEYWORDS: [&str; 9] = [
 /// The words of a command line, for a record of it: without the keys and
 /// cookies that are given to it.
 pub(crate) fn without_secrets(words: impl IntoIterator<Item = String>) -> Vec<String> {
-    const OPTIONS: [&str; 3] = ["--api-key", "--api_key", "--cookie"];
+    // One dash is read as two.
+    let holds_one = |option: &str| {
+        let name = option.trim_start_matches('-');
+        name != option && ["api-key", "api_key", "cookie"].contains(&name)
+    };
     let mut next_is_secret = false;
     let shown = |word: String| {
         if std::mem::take(&mut next_is_secret) {
             return "[redacted]".to_string();
         }
-        next_is_secret = OPTIONS.contains(&word.as_str());
+        next_is_secret = holds_one(&word);
         match word.split_once('=') {
-            Some((option, _)) if OPTIONS.contains(&option) => format!("{option}=[redacted]"),
+            Some((option, _)) if holds_one(option) => format!("{option}=[redacted]"),
             _ => word,
         }
     };

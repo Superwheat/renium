@@ -3772,9 +3772,18 @@ pub fn cache_script_naming(root: &Path, project: &ReniumProject) {
     cache.insert(naming_key(&absolute_path(root)), naming);
 }
 
-/// An absolute folder in the spelling that `Path::ancestors` gives it.
+/// An absolute folder in the spelling that `Path::ancestors` gives it, with the
+/// drive of Windows in a capital letter.
 fn naming_key(folder: &Path) -> OsString {
-    folder.components().as_path().as_os_str().to_os_string()
+    let folder = folder.components().as_path().as_os_str();
+    match folder.to_str().map(str::as_bytes) {
+        Some([drive @ b'a'..=b'z', b':', ..]) if cfg!(windows) => {
+            let mut upper = OsString::from(char::from(drive.to_ascii_uppercase()).to_string());
+            upper.push(&folder.to_str().unwrap_or_default()[1..]);
+            upper
+        }
+        _ => folder.to_os_string(),
+    }
 }
 
 pub(crate) fn remove_cached_script_naming(root: &Path) {
@@ -3810,9 +3819,9 @@ pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
 }
 
 pub fn cached_script_naming(root: &Path) -> Arc<ProjectScriptNaming> {
-    let root = absolute_path(root);
+    let root = naming_key(&absolute_path(root));
     let cache = SCRIPT_NAMING_CACHE.lock_recover();
-    let mut folders = root.components().as_path().ancestors();
+    let mut folders = Path::new(&root).ancestors();
     let naming = folders.find_map(|folder| cache.get(folder.as_os_str()));
     naming.cloned().unwrap_or_default()
 }
