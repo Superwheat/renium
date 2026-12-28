@@ -25,7 +25,7 @@ pub(super) struct MergedEdits {
     merged: ProjectSnapshot,
     changes: MergeChanges,
     /// The changes `merged` makes in Studio's stores, where they were compared.
-    prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
+    pub(super) prepared: HashMap<PathBuf, PreparedEditorSettingsChange>,
     unsent: Vec<PathBuf>,
     own: PathMap<String>,
     undecided: Vec<PathBuf>,

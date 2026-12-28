@@ -45,6 +45,7 @@
 
 ### Bug fixes
 
+- **Values sent together with a move.** When an edit changed a value and also moved, added, or renamed something in the same service while Studio had a change of its own that no pull had taken yet, the push or `rbx rev --apply-studio` sent only the rest and still answered that all of it was verified. Studio gets the value too now.
 - **References in a store file from an older commit.** When the file named the target by a name it no longer has, `rbx ps` sent the old name and reported that Studio did not take it, and the file kept it from then on. The next pull or Live Sync gives the file the present name now.
 - **A value of a class changed before.** After `rbx bs … -p ClassName=ScrollingFrame` without `--push`, `rbx bs` or `rbx ba` with `--push` and a property only the new class has failed with "is not a property of Frame" or answered `ok` without sending it, and the next `rbx ps` could then leave that value out. Studio now gets the new class along with every pushed edit of that instance.
 - **False alarms in `looksWrong` and `soundsWrong`.** Icons from an icon font were judged as words, buttons that only catch clicks across the whole screen counted as lying under Roblox's top bar, and a sound counted as late from 0.1 s on. None of these is named any more.
