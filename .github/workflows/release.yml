@@ -667,6 +667,25 @@ jobs:
             cp tools/renium/studio-compatibility.json release-assets/studio-compatibility.json
           fi
 
+      # Foreman takes the first file by name that holds its word for the system,
+      # and the first entry of that. No other tool manager reads this ending.
+      - name: Pack the programs for Foreman
+        env:
+          RENIUM_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          while read -r archive system program; do
+            folder="$(mktemp -d)"
+            unzip -q "release-assets/renium-$RENIUM_VERSION-$archive.zip" "$program" -d "$folder"
+            (cd "$folder" && zip -q "$GITHUB_WORKSPACE/release-assets/renium-$RENIUM_VERSION-$system.foreman" "$program")
+          done <<'SYSTEMS'
+          linux-arm64 linux-arm64 renium
+          linux-x64 linux-x86_64 renium
+          macos-arm64 macos-arm64 renium
+          macos-x64 macos-x86_64 renium
+          windows-arm64 windows-aarch64 renium.exe
+          windows-x64 windows-x86_64 renium.exe
+          SYSTEMS
+
       - name: Generate signed update manifest
         env:
           RENIUM_UPDATE_PRIVATE_KEY: ${{ secrets.RENIUM_UPDATE_PRIVATE_KEY }}

@@ -11,6 +11,7 @@ use clap::error::{ContextKind, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use super::queue::{StepKind, usual_kind};
+use crate::app::report::without_secrets;
 use crate::bytecode::{assign::is_assignment, edit_distance};
 use crate::cloud::command::{JOBS, no_option};
 use crate::roblox::services::{DEFAULT_SYNC_SERVICES, without_game};
@@ -610,10 +611,14 @@ impl<'a> Line<'a> {
             }
             ErrorKind::MissingRequiredArgument => format!(
                 "Add {unknown} to `{names}{}`",
-                self.arguments[self.command_at + 1..]
-                    .iter()
-                    .map(|argument| format!(" {}", short(&argument.to_string_lossy())))
-                    .collect::<String>()
+                without_secrets(
+                    self.arguments[self.command_at + 1..]
+                        .iter()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                )
+                .iter()
+                .map(|argument| format!(" {}", short(argument)))
+                .collect::<String>()
             ),
             ErrorKind::ArgumentConflict if unknown == other || other.is_empty() => {
                 format!("{unknown} is given twice; give it once")
@@ -984,6 +989,10 @@ mod tests {
                 "`rbx oc games` has no --all; it takes [NAME]",
             ),
             (&["sr", "--outline"], "Add TARGET... to `rbx sr --outline`"),
+            (
+                &["upload", "a.rbxl", "--cookie", "secret"],
+                "Add --asset-id ID to `rbx upload a.rbxl --cookie [redacted]`",
+            ),
             (&["sg", "a", "-o", "-c"], "exclude each other"),
             (
                 &["sc", "--frames-ms", "0,90", "--annotate", "Shop"],

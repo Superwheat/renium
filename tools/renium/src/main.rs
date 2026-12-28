@@ -865,6 +865,13 @@ fn in_order(mut arguments: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
         arguments.push(flag);
     }
     name_the_numbered_client(&mut arguments);
+    if let Some(program) = arguments.first_mut()
+        && let Some(name) = Path::new(program).file_stem()
+        && name.to_string_lossy().contains("__renium-")
+    {
+        // Foreman calls it by its owner and its version.
+        *program = "rbx".into();
+    }
     arguments
 }
 

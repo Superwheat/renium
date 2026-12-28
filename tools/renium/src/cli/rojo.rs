@@ -91,7 +91,11 @@ pub(crate) struct RojoUploadArgs {
         alias = "skip_publish"
     )]
     skip_publish: bool,
-    #[arg(long, hide = true)]
+    #[arg(
+        help = "Login cookie to upload with instead of a key",
+        long,
+        value_name = "COOKIE"
+    )]
     cookie: Option<String>,
 }
 
@@ -268,10 +272,11 @@ fn said(status: &Value, own: &str) -> String {
 
 /// Builds the project and replaces a place or model on Roblox with it.
 pub(crate) fn upload(args: RojoUploadArgs, project: Option<&Path>) -> Result<()> {
-    if args.cookie.is_some() && args.api_key.is_none() {
-        bail!(
-            "Renium uploads with an Open Cloud key, not with a login cookie: pass --api-key KEY. A key from https://create.roblox.com/dashboard/credentials with universe-places:write replaces a place, one with asset:write a model"
-        );
+    if let Some(cookie) = &args.cookie {
+        if args.api_key.is_none() {
+            return upload_with_cookie(&args, cookie, project);
+        }
+        eprintln!("--api-key is given, so --cookie is not used");
     }
     let before = std::env::var_os(cloud::DEFAULT_KEY_ENV);
     // The next command of this process has the key it had.
@@ -301,22 +306,96 @@ pub(crate) fn run_line(line: &[&str], project: Option<&Path>) -> Result<()> {
     super::dispatch::dispatch(super::queue::read(&line)?, project)
 }
 
-fn upload_model(loaded: &LoadedProject, asset: i64) -> Result<()> {
+fn upload_with_cookie(args: &RojoUploadArgs, cookie: &str, project: Option<&Path>) -> Result<()> {
+    if args.skip_publish {
+        bail!("--skip-publish needs --api-key KEY: an upload with a cookie always publishes");
+    }
+    if args.universe_id.is_some() {
+        eprintln!("--universe-id is not used with --cookie");
+    }
+    let loaded = config::load_project(project, None)?;
+    with_built(&loaded, |file| {
+        send_with_cookie(COOKIE_UPLOADS, args.asset_id, cookie, &std::fs::read(file)?)
+    })?;
+    crate::emit_global_output(
+        &json!({ "ok": true, "assetId": args.asset_id, "done": true }),
+        &format!(
+            "Uploaded the project as a new version of asset {}",
+            args.asset_id
+        ),
+    )
+}
+
+const COOKIE_UPLOADS: &str = "https://data.roblox.com/Data/Upload.ashx";
+
+fn send_with_cookie(address: &str, asset: i64, cookie: &str, file: &[u8]) -> Result<()> {
+    // Another address, which an answer may lead to, must not get the cookie.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .build();
+    let send = |token: Option<&str>| {
+        let request = (agent.post(address))
+            .query("assetid", &asset.to_string())
+            .set("Cookie", &format!(".ROBLOSECURITY={cookie}"))
+            .set("User-Agent", "Roblox/WinInet")
+            .set("Content-Type", "application/xml")
+            .set("Accept", "application/json");
+        let request = match token {
+            Some(token) => request.set("X-CSRF-Token", token),
+            None => request,
+        };
+        match request.send_bytes(file) {
+            Ok(answer) | Err(ureq::Error::Status(_, answer)) => Ok(answer),
+            Err(error) => Err(error).context("The upload did not reach Roblox"),
+        }
+    };
+    let mut answer = send(None)?;
+    let token = answer.header("X-CSRF-Token").map(str::to_string);
+    if let Some(token) = token.filter(|_| answer.status() == 403) {
+        answer = send(Some(&token))?;
+    }
+    let status = answer.status();
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let said = answer.into_string().unwrap_or_default();
+    let hint = match status {
+        401 | 403 => ". The cookie may have expired, or its account may not edit this asset",
+        _ => "",
+    };
+    bail!(
+        "Roblox did not take the upload ({status}): {}{hint}",
+        said.trim()
+    )
+}
+
+/// Builds the project into a file that is there for `work` alone.
+fn with_built<T>(loaded: &LoadedProject, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let folder = create_unique_directory(&std::env::temp_dir(), "renium-upload-")?;
-    let model = folder.join("model.rbxm");
-    let uploaded = build_once(loaded, &BuildArgs::of(loaded, &model), &model, false, None)
-        .and_then(|_| {
-            let request = json!({
-                "method": "PATCH",
-                "path": format!("/assets/v1/assets/{asset}"),
-                "jsonParts": { "request": { "assetId": asset.to_string() } },
-                "files": { "fileContent": model },
-                "contentType": "model/x-rbxm",
-            });
-            asked_of_roblox(request)
-        });
+    let file = folder.join(match loaded.project.build_target {
+        Some(_) => "model.rbxm",
+        None => "place.rbxl",
+    });
+    let done = build_once(loaded, &BuildArgs::of(loaded, &file), &file, false, None)
+        .and_then(|_| work(&file));
     let _ = std::fs::remove_dir_all(folder);
-    let taken = is_taken(uploaded?)?;
+    done
+}
+
+fn upload_model(loaded: &LoadedProject, asset: i64) -> Result<()> {
+    let uploaded = with_built(loaded, |model| {
+        asked_of_roblox(json!({
+            "method": "PATCH",
+            "path": format!("/assets/v1/assets/{asset}"),
+            "jsonParts": { "request": { "assetId": asset.to_string() } },
+            "files": { "fileContent": model },
+            "contentType": "model/x-rbxm",
+        }))
+    })?;
+    let taken = is_taken(uploaded)?;
     let text = match taken {
         true => format!("Uploaded the model as a new version of asset {asset}"),
         false => format!("Uploaded the model for asset {asset}; Roblox still works on it"),
@@ -440,17 +519,20 @@ fn caller_name() -> Option<String> {
     Some(at(at(std::process::id())?.parent)?.name.clone())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn caller_name() -> Option<String> {
+    let caller = std::os::unix::process::parent_id().cast_signed();
+    let mut name = [0_u8; 256];
+    // SAFETY: the call writes no more than the size it is given.
+    let length = unsafe { libc::proc_name(caller, name.as_mut_ptr().cast(), 256) };
+    let name = name.get(..usize::try_from(length).ok()?)?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn caller_name() -> Option<String> {
     let caller = std::os::unix::process::parent_id();
-    std::fs::read_to_string(format!("/proc/{caller}/comm"))
-        .ok()
-        .or_else(|| {
-            let asked = std::process::Command::new("ps")
-                .args(["-o", "comm=", "-p", &caller.to_string()])
-                .output();
-            String::from_utf8(asked.ok()?.stdout).ok()
-        })
+    std::fs::read_to_string(format!("/proc/{caller}/comm")).ok()
 }
 
 /// Whether a folder holds a project of Renium's or of Rojo's.
@@ -751,6 +833,77 @@ mod tests {
                 .to_string()
                 .contains("moderated")
         );
+    }
+
+    /// Answers one request after another with what `answers` holds, and gives
+    /// back what was asked.
+    fn stand_in(answers: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead as _, Read as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/Data/Upload.ashx", server.local_addr().unwrap());
+        let serve = move || {
+            let answer = |answer: &str| {
+                let (stream, _) = server.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let (mut asked, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(given) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = given.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    asked.push_str(&line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                asked.push_str(&String::from_utf8(body).unwrap());
+                let end = "Connection: close\r\n";
+                (&stream)
+                    .write_all(answer.replace("END", end).as_bytes())
+                    .unwrap();
+                asked
+            };
+            answers.into_iter().map(answer).collect()
+        };
+        (address, std::thread::spawn(serve))
+    }
+
+    #[test]
+    fn an_upload_with_a_cookie_answers_the_challenge_of_roblox() {
+        let (address, asked) = stand_in(vec![
+            "HTTP/1.1 403 Forbidden\r\nX-CSRF-Token: abc\r\nContent-Length: 0\r\nEND\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nEND\r\n5",
+        ]);
+        send_with_cookie(&address, 5, "made-up", b"<the file>").unwrap();
+        let asked = asked.join().unwrap();
+        for request in &asked {
+            assert!(request.starts_with("POST /Data/Upload.ashx?assetid=5 "));
+            assert!(request.contains("Cookie: .ROBLOSECURITY=made-up\r\n"));
+            assert!(request.contains("User-Agent: Roblox/WinInet\r\n"));
+            assert!(request.ends_with("<the file>"));
+        }
+        let given = asked.iter().map(|it| it.contains("X-CSRF-Token: abc\r\n"));
+        assert_eq!(given.collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn a_cookie_goes_nowhere_else_and_a_refusal_is_told() {
+        let (address, asked) = stand_in(vec![
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\nEND\r\n",
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\nEND\r\nNo access",
+        ]);
+        let refused = |_| {
+            let sent = send_with_cookie(&address, 5, "made-up", b"");
+            sent.unwrap_err().to_string()
+        };
+        let [led_away, refused] = [0, 1].map(refused);
+        assert!(led_away.contains("(302)"), "{led_away}");
+        assert!(refused.contains("(401): No access. The cookie may have expired"));
+        assert!(!refused.contains("made-up"));
+        assert_eq!(asked.join().unwrap().len(), 2);
     }
 
     #[test]
