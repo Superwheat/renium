@@ -52,10 +52,10 @@ pub(super) fn probe_operation(
             properties::probe_operation(pid, &resolved, operation, Duration::from_secs(10))
         }
         // The executable alone tells. A Studio that still opens its place takes
-        // long to name it, and connects only after these two.
-        NativeOperation::UndoSelection | NativeOperation::PackageNotices => {
-            probe_file(&process_executable_path(pid)?, operation)
-        }
+        // long to name it, and connects only after the first two.
+        NativeOperation::UndoSelection
+        | NativeOperation::PackageNotices
+        | NativeOperation::SeparateSaves => probe_file(&process_executable_path(pid)?, operation),
         NativeOperation::AudioGate => {
             let status = studio_audio(pid, crate::studio::audio::Action::Status)?;
             if let Some(error) = status.error {
@@ -141,6 +141,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
         | NativeOperation::TextureMemory
         | NativeOperation::FpsUnlock
         | NativeOperation::PackageNotices
+        | NativeOperation::SeparateSaves
         | NativeOperation::TestPanels
         | NativeOperation::MeshWait
         | NativeOperation::SettingsWait => {
@@ -151,6 +152,7 @@ pub(super) fn probe_file(path: &Path, operation: NativeOperation) -> Result<serd
                 operation,
                 NativeOperation::UndoSelection
                     | NativeOperation::PackageNotices
+                    | NativeOperation::SeparateSaves
                     | NativeOperation::TestPanels
                     | NativeOperation::MeshWait
                     | NativeOperation::SettingsWait
@@ -227,7 +229,6 @@ fn studio_symbols(path: &Path) -> Result<serde_json::Value> {
 
 fn unsupported(operation: NativeOperation) -> Unjudged {
     Unjudged::Unsupported(match operation {
-        NativeOperation::SeparateSaves => "Play with separate saves is supported on Windows",
         NativeOperation::Input => {
             "Native PID-scoped input is not implemented on macOS; use Studio bridge input"
         }
@@ -262,6 +263,8 @@ mod pace;
 mod panels;
 #[path = "macos_properties.rs"]
 mod properties;
+#[path = "macos_saves.rs"]
+mod saves;
 #[path = "macos_settings_wait.rs"]
 mod settings_wait;
 #[path = "macos_undo_selection.rs"]
@@ -282,6 +285,7 @@ pub(crate) use properties::{
     capture_live_instances, observe_terrain, prepare_context, prepare_property, prepare_terrain,
     register_history, set_permission,
 };
+pub(crate) use saves::{restore_saves, separate_saves, separate_saves_port};
 pub(crate) use undo_selection::keep_selection_across_undo;
 
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/renium-studio-helper.dylib"));

@@ -174,7 +174,6 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
     let (bridge, listen_metrics) =
         BridgeServer::listen_daemon(&bridge_host, &ports, args.bridge.wait_seconds)?;
     let bridge = Arc::new(bridge);
-    #[cfg(not(target_os = "macos"))]
     crate::studio::automation::saves::connect(&bridge);
     memory::mark_started();
     spawn_daemon_control_server(

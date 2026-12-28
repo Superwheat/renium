@@ -189,11 +189,10 @@ static bool isAsKnown(const Program& studio, const Call& call)
 
 // Changes the calls of these functions if every one of them is known.
 template<std::size_t kCount>
-static bool redirect(const Part (&parts)[kCount])
+static bool redirect(const Part (&parts)[kCount], const std::vector<Call>& calls)
 {
     std::array<Jump, kCount> jumps;
     const auto studio = program(sizeof(jumps));
-    const auto calls = read(studio);
     // The program is longer than a call reaches, so each leads to the jumps in
     // a room near it.
     std::map<std::uintptr_t, std::uintptr_t> led;
@@ -236,6 +235,8 @@ static bool redirect(const Part (&parts)[kCount])
 static bool install()
 {
     static bool installed = false;
+    if (installed)
+        return true;
     const Part parts[] = {
         {"track", reinterpret_cast<void**>(&track), nullptr},
         {"end", reinterpret_cast<void**>(&end), reinterpret_cast<const void*>(onEnd)},
@@ -244,7 +245,7 @@ static bool install()
         {"batch", reinterpret_cast<void**>(&batch), reinterpret_cast<const void*>(onBatch)},
         {"allows", reinterpret_cast<void**>(&allows), reinterpret_cast<const void*>(onAllows)},
     };
-    return installed = installed || redirect(parts);
+    return installed = redirect(parts, read(program(0)));
 }
 
 struct Look

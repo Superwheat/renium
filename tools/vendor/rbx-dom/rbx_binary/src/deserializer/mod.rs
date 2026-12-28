@@ -355,8 +355,56 @@ mod structure_tests {
     use super::*;
     use crate::chunk::ChunkBuilder;
     use crate::serializer::CompressionType;
-    use rbx_dom_weak::{InstanceBuilder, WeakDom};
-    use std::io::Write;
+    use rbx_dom_weak::{types::Variant, InstanceBuilder, WeakDom};
+    use std::{convert::TryInto, io::Write};
+
+    /// A place built by an older Renium can hold one of MaterialService twice.
+    #[test]
+    fn the_last_of_two_values_of_one_property_is_read() {
+        let bytes_of = |on: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let service = InstanceBuilder::new("MaterialService");
+            let service = service.with_property("Use2022Materials", on);
+            dom.insert(dom.root_ref(), service);
+            let mut bytes = Vec::new();
+            let writer = crate::Serializer::new().compression_type(CompressionType::None);
+            (writer.serialize(&mut bytes, &dom, dom.root().children())).unwrap();
+            bytes
+        };
+        let column = |bytes: &[u8]| {
+            let name = b"Use2022MaterialsXml";
+            let at = bytes.windows(name.len()).position(|window| window == name);
+            // Chunk header, class number and the length of the name.
+            let start = at.unwrap() - 4 - 4 - 16;
+            let size = u32::from_le_bytes(bytes[start + 8..start + 12].try_into().unwrap());
+            start..start + 16 + size as usize
+        };
+        for last in [true, false] {
+            let (first, second) = (bytes_of(!last), bytes_of(last));
+            let end = column(&first).end;
+            let twice = [&first[..end], &second[column(&second)], &first[end..]].concat();
+
+            for elide in [false, true] {
+                let reader = Deserializer::new().elide_defaults(elide);
+                let kept = Some(Variant::Bool(last)).filter(|_| last || !elide);
+                let flat = reader.deserialize_flat(twice.as_slice()).unwrap();
+                let values = flat.instances[0].properties.iter();
+                let values = values.filter(|(name, _)| *name == "Use2022Materials");
+                let values: Vec<_> = values.map(|(_, value)| value.clone()).collect();
+                assert_eq!(values, kept.iter().cloned().collect::<Vec<_>>());
+                let dom = reader.deserialize(twice.as_slice()).unwrap();
+                let service = dom.get_by_ref(dom.root().children()[0]).unwrap();
+                let value = service.properties.get(&"Use2022Materials".into());
+                assert_eq!(value, kept.as_ref());
+            }
+            let reader = Deserializer::new();
+            let sparse = reader.deserialize_sparse(twice.as_slice()).unwrap();
+            let service = sparse.dom.root().children()[0];
+            let elided = (sparse.elided_defaults.get(&service))
+                .is_some_and(|names| names.contains(&"Use2022Materials".into()));
+            assert_eq!(elided, !last);
+        }
+    }
 
     #[test]
     fn a_file_that_places_an_instance_twice_is_refused() {

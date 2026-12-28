@@ -5,17 +5,17 @@
 #include <ws2tcpip.h>
 #include <msxml6.h>
 #include <Psapi.h>
-#include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
+#include "renium_saves.h"
+
+using namespace renium_saves;
 
 namespace {
 struct Patch {
@@ -37,11 +37,6 @@ struct Parameters {
 };
 static_assert(sizeof(Patch) == 24 && sizeof(Parameters) == 504);
 
-struct Target {
-    std::string token, local, marker, access;
-    std::uint16_t port;
-};
-
 struct Change {
     std::uintptr_t address;
     std::vector<unsigned char> before;
@@ -53,11 +48,7 @@ struct Import {
     void* replacement;
 };
 
-enum class Route { Direct, Save, Web };
-
 using Setopt = int (*)(void*, int, void*);
-constexpr int kHttpGet = 80, kHttpVersion = 84, kUrl = 10002, kCustomRequest = 10036, kNoProxy = 10177;
-constexpr int kOutOfMemory = 27;
 #if defined(_M_ARM64)
 constexpr std::uint32_t kWait = 0x14000000;
 constexpr std::uintptr_t kReach = 0x7ff0000;
@@ -81,78 +72,9 @@ std::vector<Import> imports;
 extern "C" __declspec(dllexport) std::uint32_t ReniumSavesPort = 0;
 
 namespace {
-std::string PlainPath(std::string_view path) {
-    std::string text;
-    for (std::size_t i = 0; i < path.size(); ++i) {
-        const auto code = path[i] == '%' ? path.substr(i + 1, 2) : std::string_view();
-        unsigned char value = 0;
-        if (code.size() == 2 && std::from_chars(code.data(), code.data() + 2, value, 16).ptr == code.data() + 2) {
-            text += static_cast<char>(value);
-            i += 2;
-        } else {
-            text += path[i];
-        }
-    }
-    return text;
-}
-
-std::string Lower(std::string text) {
-    for (auto& letter : text)
-        if (letter >= 'A' && letter <= 'Z') letter += 32;
-    return text;
-}
-
-std::string_view WithoutScheme(std::string_view url) {
-    const auto scheme = url.find("://");
-    return scheme == std::string_view::npos ? url : url.substr(scheme + 3);
-}
-
-Route RouteOf(std::string_view url) {
-    const auto address = WithoutScheme(url.substr(0, url.find_first_of("?#")));
-    const auto slash = std::min(address.find('/'), address.size());
-    auto host = Lower(std::string(address.substr(0, slash)));
-    host.erase(0, host.rfind('@') + 1);
-    host.resize(host.starts_with('[') ? host.find(']') + 1 : std::min(host.find(':'), host.size()));
-    if (host == "localhost" || host == "127.0.0.1" || host == "[::1]") return Route::Direct;
-    const auto isPartOf = [&](std::string_view domain) {
-        return host == domain || host.ends_with("." + std::string(domain));
-    };
-    constexpr std::string_view domains[] = {"roblox.com", "rbxcdn.com", "rbxinfra.com", "rbx.com", "robloxlabs.com",
-        "roblox.cn", "robloxdev.cn", "roblox.qq.com"};
-    if (std::ranges::none_of(domains, isPartOf)) return Route::Web;
-    const auto text = host + Lower(PlainPath(address.substr(slash)));
-    for (const char* part : {"persistence", "datastore", "data-store", "memorystore", "memory-store", "ums-service", "queue-api", "/award-badge"})
-        if (text.find(part) != std::string::npos) return Route::Save;
-    return Route::Direct;
-}
-
-bool HasNoRealAnswer(std::string_view url, std::string_view access) {
-    const auto address = WithoutScheme(url);
-    return !access.empty()
-        && ((address.starts_with("develop.") && url.ends_with(access)) || address.starts_with("csm.roblox.com/v1/router"));
-}
-
 int SetoptHook(void* handle, int option, void* value) {
-    const auto original = originalSetopt.load();
-    if (option != kUrl || !value) return original(handle, option, value);
-    try {
-        const std::string_view url(static_cast<const char*>(value));
-        const auto& current = *target.load();
-        if (url.ends_with(current.marker)) {
-            const std::string real(url.substr(0, url.size() - current.marker.size() - 1));
-            if (const int failed = original(handle, kHttpGet, reinterpret_cast<void*>(1))) return failed;
-            if (const int failed = original(handle, kCustomRequest, const_cast<char*>("GET"))) return failed;
-            return original(handle, kUrl, const_cast<char*>(real.c_str()));
-        }
-        const auto route = HasNoRealAnswer(url, current.access) ? Route::Save : RouteOf(url);
-        if (route == Route::Direct) return original(handle, option, value);
-        const std::string local = current.local + (route == Route::Web ? "web/" + std::string(url) : std::string(WithoutScheme(url)));
-        original(handle, kNoProxy, const_cast<char*>("127.0.0.1"));
-        original(handle, kHttpVersion, reinterpret_cast<void*>(2));
-        return original(handle, kUrl, const_cast<char*>(local.c_str()));
-    } catch (...) {
-        return kOutOfMemory;
-    }
+    return SetOption(*target.load(), option, value,
+        [&](int name, void* to) { return originalSetopt.load()(handle, name, to); });
 }
 
 bool Cover(DWORD child) {
@@ -379,8 +301,7 @@ void Start(const Parameters& input) {
         || input.closed[sizeof(input.closed) - 1])
         throw std::runtime_error("Invalid saves request");
     const std::string token(input.token), closed(input.closed);
-    target = new Target{token, "http://127.0.0.1:" + std::to_string(input.port) + "/" + token + "/",
-        "reniumreal=" + token, closed.empty() ? "" : "/v1/universes/" + closed + "/configuration", input.port};
+    target = new Target(TargetOf(input.port, token, closed));
     if (complete) {
         ReniumSavesPort = input.port;
         return;

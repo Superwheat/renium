@@ -980,7 +980,7 @@ pub(super) enum Commands {
     PerformanceProfile(performance::PerformanceArgs),
     #[command(
         name = "audio",
-        about = "Mute Studio audio, or mute automatically while unfocused"
+        about = "Mute Studio audio, or mute automatically while unfocused; recordings have the sound meanwhile"
     )]
     StudioAudio(crate::studio::audio::AudioArgs),
     #[command(hide = true)]
@@ -2536,9 +2536,9 @@ pub(crate) enum SavesMode {
     Real,
 }
 
-const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice (not on a Mac)";
+const SAVES_HELP: &str = "Data stores and memory stores the test changes: `copy` reads the real saves and keeps every change in a throwaway copy, which later starts go on with; `fresh` starts that copy over from the real saves; `real` changes the real saves, the default. A restart keeps the choice";
 const NET_HELP: &str = "Delay, jitter and loss of every client of this test, loading included: a preset of `rbx net presets`, or off. Studio's own values return when Play ends";
-const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given (not on a Mac)";
+const SEED_HELP: &str = "Put this save into the copy after the last session ended and before this one starts; {id} is the user id of the first player, null takes the key away. Starts with --saves copy unless fresh is given";
 const BLOCK_HTTP_HELP: &str = "With --saves copy or fresh: start a game that can send data to other sites, and let those requests fail";
 
 #[derive(Parser)]

@@ -2055,6 +2055,43 @@ mod native_identity_tests {
     }
 
     #[test]
+    fn a_capture_finds_every_service_field_it_reads() {
+        let database = rbx_reflection_database::get().unwrap();
+        for service in ["Lighting", "MaterialService", "StarterPlayer", "Workspace"] {
+            let names = crate::editor::native_roots::capture_properties(service);
+            let class = &database.classes[service];
+            let id = rbx_dom_weak::types::UniqueId::new(1, 0x10203040, 0x1234567890abcdef);
+            let mut root = InstanceBuilder::new(service).with_property("UniqueId", id);
+            for name in names {
+                let saved = crate::rbx::encode::rbx_serialized_property_name_for_logical(
+                    database, service, name,
+                );
+                let default = (database.find_default_property(class, name))
+                    .or_else(|| database.find_default_property(class, saved?));
+                root = root.with_property(*name, default.unwrap().clone());
+            }
+            let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.insert(dom.root_ref(), root);
+            let mut bytes = Vec::new();
+            rbx_binary::to_writer(&mut bytes, &dom, &[root]).unwrap();
+            let flat = rbx_binary::Deserializer::new();
+            let flat = flat.deserialize_flat(bytes.as_slice()).unwrap();
+            let (groups, batch) = captured_test_groups(&flat);
+            let rows = capture_row(1, u32::MAX, "id0").to_vec();
+            let services = decode_native_serialization_batch(
+                bytes,
+                &batch,
+                &groups,
+                Arc::default(),
+                Some(rows),
+            )
+            .unwrap();
+            let held = &services[service].captured_root_properties;
+            assert_eq!(held.len(), names.len(), "{service}");
+        }
+    }
+
+    #[test]
     fn a_capture_leaves_out_what_belongs_to_a_shared_session() {
         use rbx_dom_weak::types::{Attributes, UniqueId};
         let mut dom = RbxWeakDom::new(InstanceBuilder::new("DataModel"));
@@ -2928,16 +2965,10 @@ fn decode_native_serialization_batch(
         if captured {
             let database = rbx_reflection_database::get()?;
             for &name in crate::editor::native_roots::capture_properties(&group.service) {
-                let saved_name = crate::rbx::encode::rbx_serialized_property_name_for_logical(
-                    database,
-                    &group.service,
-                    name,
-                )
-                .unwrap_or(name);
                 let value = identity.instances[0]
                     .properties
                     .iter()
-                    .find(|(property, _)| property.as_str() == saved_name)
+                    .find(|(property, _)| property.as_str() == name)
                     .with_context(|| format!("Native capture omitted {}.{name}", group.service))?;
                 let descriptor = crate::rbx::encode::rbx_model_property_descriptor(
                     database,

@@ -58,6 +58,7 @@
 - **Reading the console and ending tests of big games.** In a game with 1,174 scripts and about 500 errors on Windows, `rbx con --all --limit 2000` takes about 1 s (was about 20 s), and `rbx play -x` 3 to 5 s (was 10 to 17 s).
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 - **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
+- **Tests with separate saves on a Mac.** `--saves copy`, `--saves fresh`, `--seed`, and `--block-http` of `rbx play` and `rbx test` work on Macs with an Apple chip too: the game reads its real saves, and what it writes stays in a throwaway copy. Before, Renium refused them there.
 
 ### Bug fixes
 
@@ -101,6 +102,7 @@
 - **Something new in Studio that refers to what the files moved to another service.** `rbx pl -s` of the old service took an `ObjectValue` like that without its reference. When you deleted it in Studio, the next push or Live Sync made it again, empty and without a word. It stays deleted now.
 - **A script that moves below something it held.** When a folder was renamed or moved in the files and `Tool/init.luau` in it went to `Tool/Kid/Main.luau` in the same go, `rbx pl`, `rbx ps`, and Live Sync stopped with "Cannot set Parent to the instance itself or one of its descendants", and only the next one went through. They follow the move at once now.
 - **Imports to a dotted path.** `rbx ip --path-json A.B` wrote the script's file and then failed to add its instance. Both are there now, and the answer names what was created, overwritten, and left unchanged.
+- **A new background process while a test runs.** On Windows and Linux it took the player's copy of the place for the edited one. Until the test ended, `rbx pl` failed with "retry the sync", some pushes failed with "Native import target differs from the editor transaction", and Live Sync did not start again. When Live Sync cannot start again for another reason, the message now says that it is off and that `rbx lon` starts it.
 - **The first command after the background process ended on Linux.** In a big place its ports stayed taken for a moment after `rbx dm stop`, an update, or its own renewal. The next command then said that another program held the port, or it started on other ports where the open Studio never connected.
 - **Comparing with Studio while something changes there.** `rbx cmp studio` and `rbx publish` read the place once more instead of ending with "retry the sync".
 - **Links that were up to date.** `rbx lk` named and wrote again a store in which nothing changed.
@@ -130,6 +132,7 @@
 - **`Health`, and other values that Studio saves under another name.** `Health` of a `Humanoid`, `Value` of an `IntConstrainedValue` or `DoubleConstrainedValue`, `Style` of a `TrussPart`, `FluidFidelity` of a `MeshPart` or union, and `MaxFrictionTorque` of a `BallSocketConstraint` are pushed, pulled, and compared like every other value. When only one of them changed, `rbx ps` said `"unchanged": true`, `rbx pl` brought nothing, and `rbx cmp studio` said both hold the same.
 - **Text properties newer than Renium.** After a pull, `rbx ps -i ID` said that Studio does not take `Text` of a `PlayerRole` or `CollisionGroup` of a `ProximityPrompt`, though it held them, and the undo named a conflict. They are compared as the text they are now.
 - **Unsent moves under an instance that both sides got new.** When a pull ended with a conflict in the same service, the next pull could move back in the files what had been moved there. It stays now and goes with the next `rbx ps`.
+- **One value of MaterialService twice in a place file.** A place built with `rbx bep`, or saved, after `rbx pi` could hold `Use2022Materials` twice, the old value beside an edited one, and the next `rbx pl` or `rbx pi` then failed with "Settings bytecode gives one instance two values of a property". New files hold it once, and files that already have it twice are read with the value Studio uses.
 
 ## 0.7.8 - 2026-12-28
 

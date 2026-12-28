@@ -189,6 +189,12 @@ impl InstanceBuilder {
         self.properties.iter().any(|(k, _)| *k == key)
     }
 
+    /// Take every value of the property with the given key out again.
+    pub fn remove_property<K: Into<Ustr>>(&mut self, key: K) {
+        let key = key.into();
+        self.properties.retain(|(k, _)| *k != key);
+    }
+
     /// Add multiple properties to the `InstanceBuilder` at once.
     pub fn with_properties<K, V, I>(mut self, props: I) -> Self
     where
