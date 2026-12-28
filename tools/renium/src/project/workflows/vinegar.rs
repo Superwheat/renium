@@ -458,12 +458,15 @@ fn command_line(launcher: &Path) -> String {
 /// Every running Studio with its command line, whose files on Wine's `Z:`
 /// drive are named as Linux names them.
 pub(crate) fn studios() -> Vec<(u32, String)> {
-    let mut studios = processes()
+    processes()
         .filter_map(|(pid, line)| {
             if line.is_empty() {
                 end_dead_window(pid);
             }
             let studio = studio_command_line(&line)?;
+            if is_copy(pid, &line) {
+                return None;
+            }
             if waits_for_a_crash_report(pid) {
                 let _ = crate::studio::input::terminate_studio_process(pid);
                 return None;
@@ -471,18 +474,23 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             Some((pid, studio))
         })
         .filter(|(pid, studio)| !headless::is_foreign(studio, *pid))
-        .collect::<Vec<_>>();
-    // Wine starts a program from a copy of the process that asks for it, which
-    // lives for a tenth of a second. A Studio itself is never the child of one.
-    let pids = studios.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
-    studios.retain(|(pid, _)| parent(*pid).is_none_or(|parent| !pids.contains(&parent)));
-    studios
+        .collect()
 }
 
-fn parent(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, after_name) = stat.rsplit_once(')')?;
-    after_name.split_whitespace().nth(1)?.parse().ok()
+/// Whether this is the copy of a Studio from which Wine starts a program. It has
+/// the arguments of that Studio until the program begins.
+fn is_copy(pid: u32, line: &str) -> bool {
+    /// `PF_FORKNOEXEC` of the kernel.
+    const BEGAN_NO_PROGRAM: u32 = 0x40;
+    let process = Path::new("/proc").join(pid.to_string());
+    let flags = || {
+        let stat = fs::read_to_string(process.join("stat")).ok()?;
+        let (_, after_name) = stat.rsplit_once(')')?;
+        after_name.split_whitespace().nth(6)?.parse::<u32>().ok()
+    };
+    // The arguments change before the flag does, so they are read after it.
+    flags().is_none_or(|flags| flags & BEGAN_NO_PROGRAM != 0)
+        || arguments_in(&process).as_deref() != Some(line)
 }
 
 /// A Studio whose main thread crashed has lost its command line, yet its
@@ -999,25 +1007,28 @@ pub(crate) mod tests {
 
     #[test]
     fn the_copy_a_studio_starts_programs_from_is_no_studio() {
-        let mut studio = Command::new("/bin/sh")
-            .arg0("RobloxStudioBeta.exe")
-            .args(["-c", "(echo copied; read end); :"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut said = [0; 7];
-        studio
-            .stdout
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut said)
-            .unwrap();
-        let found = studios().into_iter();
-        let found = found.filter(|(_, line)| line.contains("echo copied"));
-        assert_eq!(found.map(|(pid, _)| pid).collect::<Vec<_>>(), [studio.id()]);
-        drop(studio.stdin.take());
-        studio.wait().unwrap();
+        for copies in [
+            "(echo copied; read end); :",
+            // The process between the Studio and the copy has ended.
+            "exec 3<&0; ( (read end <&3; :) & ); echo copied; read end",
+        ] {
+            let mut studio = Command::new("/bin/sh")
+                .arg0("RobloxStudioBeta.exe")
+                .args(["-c", copies])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = [0; 7];
+            let copied = studio.stdout.as_mut().unwrap();
+            copied.read_exact(&mut said).unwrap();
+            let found = studios().into_iter();
+            let found = found.filter(|(_, line)| line.contains("echo copied"));
+            let found = found.map(|(pid, _)| pid).collect::<Vec<_>>();
+            assert_eq!(found, [studio.id()], "{copies}");
+            drop(studio.stdin.take());
+            studio.wait().unwrap();
+        }
     }
 
     #[test]
