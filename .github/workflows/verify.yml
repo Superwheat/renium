@@ -126,7 +126,7 @@ jobs:
       - name: Run CLI tests
         env:
           CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
-          RUST_TEST_THREADS: "8"
+          RUST_TEST_THREADS: ${{ matrix.os == 'macos-latest' && '4' || '8' }}
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
 
@@ -210,11 +210,12 @@ jobs:
           set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
           out=tools/renium/target/${{ matrix.target }}/fast
-          sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics |
-            jq -r 'select(.executable != null and .profile.test) | .executable' > tests.txt
-          sed -i "s#^$PWD/##" tests.txt
+          sh tools/cargo-windows.sh ${{ matrix.target }} test --locked --profile fast --manifest-path tools/renium/Cargo.toml --no-run --message-format=json-render-diagnostics > built.json
+          jq -r 'select(.executable != null and .profile.test) | .executable' built.json > tests.txt
+          jq -r 'select(.reason == "build-script-executed") | .out_dir | select(contains("/build/renium-"))' built.json > helpers.txt
+          sed -i "s#^$PWD/##" tests.txt helpers.txt
           pwd > built-at.txt
-          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $out/build/renium-*/out -name '*.exe' -o -path '*/build/renium-*/out/*' -name '*.dll') | zstd -q -f -T0 -3 -o windows-tests.tar.zst
+          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $(cat helpers.txt) -name '*.exe' -o -name '*.dll') | zstd -q -f -T0 -3 -o windows-tests.tar.zst
 
       - uses: actions/upload-artifact@v4
         with:
