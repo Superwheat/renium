@@ -3,6 +3,7 @@ mod repeat;
 use super::*;
 use crate::studio::native::serializer::with_texture_memory;
 use crate::system::LockRecover;
+use crate::system::load::Load;
 use anyhow::ensure;
 use clap::Args;
 use rayon::prelude::*;
@@ -18,7 +19,7 @@ pub(crate) struct MonitorArgs {
     action: String,
     #[arg(
         value_name = "FILE",
-        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze; for compare two or more, in turns of A and B"
+        help = "Saved captures, .gprx or the .x.html of a phone or server: one for analyze, or several for a line each; for compare two or more, in turns of A and B"
     )]
     files: Vec<PathBuf>,
     #[arg(
@@ -30,12 +31,41 @@ pub(crate) struct MonitorArgs {
         long,
         value_name = "LUAU",
         requires = "b",
-        requires = "seconds",
         help = "Compare two variants while measuring: this Luau switches to A, --b to B; they take turns and A stays"
     )]
     a: Option<String>,
     #[arg(long, value_name = "LUAU", requires = "a")]
     b: Option<String>,
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["NAME", "LUAU"],
+        allow_hyphen_values = true,
+        conflicts_with_all = ["a", "repeat"],
+        help = "Compare any number of variants while measuring, one --variant each: this Luau switches to it and may return a function that undoes it; they take turns, each is told beside the first, and the first stays"
+    )]
+    variant: Vec<String>,
+    #[arg(
+        long,
+        value_name = "LUAU",
+        conflicts_with_all = ["a", "variant", "repeat"],
+        help = "Tell what the frames cost by the time since this Luau ran, or since the event that it returns last fired"
+    )]
+    since: Option<String>,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        requires = "since",
+        help = "Run the Luau of --since again and again, and put its runs together"
+    )]
+    every: Option<f64>,
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 0.5,
+        help = "How long each step of --since is; --top sets how many there are"
+    )]
+    step: f64,
     #[arg(
         long,
         value_name = "MS",
@@ -54,7 +84,7 @@ pub(crate) struct MonitorArgs {
     repeat: Vec<String>,
     #[arg(
         long,
-        help = "Entries in each list, 1–50: 10 by default, 5 in heap and with --repeat"
+        help = "Entries in each list: 10 by default, 5 in heap and with --repeat"
     )]
     top: Option<usize>,
     #[arg(long, help = "analyze: one frame, by the number the lists give")]
@@ -120,8 +150,16 @@ struct Parameters {
     stopped_by: Option<u32>,
 }
 
-/// Which process stops the recording of a runtime.
-static STOPPED_BY: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+/// What is known of the recording of a runtime while it runs.
+#[derive(Default)]
+struct Recording {
+    /// The process that stops it.
+    stopped_by: Option<u32>,
+    /// What each program had taken of this computer when it began.
+    load: Option<thread::JoinHandle<Load>>,
+}
+
+static RECORDING: Mutex<BTreeMap<String, Recording>> = Mutex::new(BTreeMap::new());
 
 /// How long the plugin records when `start` names no `--seconds`.
 const DEFAULT_SECONDS: f64 = 10.0;
@@ -203,8 +241,10 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         thread: args.thread.as_deref(),
         counter: args.counter.as_deref(),
         budget: args.budget,
+        step: args.step,
         ..Default::default()
     };
+    super::microprofiler::validate(&question)?;
     if matches!(args.action.as_str(), "analyze" | "compare") {
         if args.capture.is_some() || args.seconds.is_some() || args.player.is_some() || args.server
         {
@@ -216,10 +256,17 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         let result = if args.action == "compare" {
             super::microprofiler::compare(&args.files, args.budget)?
         } else {
-            let [path] = args.files.as_slice() else {
-                bail!("analyze takes one capture, as in `rbx perf analyze FILE.gprx`");
-            };
-            super::microprofiler::analyze(path, question, args.out.as_deref())?
+            match args.files.as_slice() {
+                [] => bail!("analyze takes a capture, as in `rbx perf analyze FILE.gprx`"),
+                [path] => super::microprofiler::analyze(path, question, args.out.as_deref())?,
+                paths => {
+                    ensure!(
+                        args.out.is_none() && args.frame.is_none() && args.counter.is_none(),
+                        "--out, --frame and --counter take one capture"
+                    );
+                    super::microprofiler::overview(paths, question)?
+                }
+            }
         };
         return print_tables(&result);
     }
@@ -229,7 +276,32 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         );
     }
     let looks = matches!(args.action.as_str(), "scene" | "network");
-    let measured = args.seconds.filter(|_| args.action == "snapshot");
+    let variants = match (&args.a, &args.b) {
+        (Some(a), Some(b)) => vec![("A", a.as_str()), ("B", b)],
+        _ => {
+            let (named, _) = args.variant.as_chunks::<2>();
+            named
+                .iter()
+                .map(|[name, code]| (name.as_str(), code.as_str()))
+                .collect()
+        }
+    };
+    ensure!(
+        variants.len() != 1,
+        "--variant compares: give the first one, which the others are told beside, and at least one more"
+    );
+    let measured = match args.seconds {
+        None if !variants.is_empty() => {
+            Some((variants.len() as f64 * TURN_ROUNDS).clamp(DEFAULT_SECONDS, 90.0))
+        }
+        None if args.since.is_some() => Some(DEFAULT_SECONDS),
+        seconds => seconds,
+    };
+    let measured = measured.filter(|_| args.action == "snapshot");
+    ensure!(
+        measured.is_none_or(|seconds| (0.1..=120.0).contains(&seconds)),
+        "--seconds takes 0.1–120"
+    );
     let stops = measured.is_some() || args.action == "stop";
     let heap = args.action == "heap";
     let assets = args.action == "assets";
@@ -241,11 +313,25 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
             "--out goes with `rbx perf --seconds N`, stop, heap and analyze, --top with every list"
         );
     }
-    if args.a.is_some() && measured.is_none() {
-        bail!(
-            "--a and --b go with `rbx perf --seconds N`, as in `rbx perf -p 1 --seconds 20 --a LUAU --b LUAU`"
-        );
-    }
+    ensure!(
+        variants.is_empty() || measured.is_some(),
+        "--a, --b and --variant measure and answer: `rbx perf -p 1 --a LUAU --b LUAU`"
+    );
+    let starts = args.action == "start";
+    ensure!(
+        args.since.is_none() || measured.is_some() || starts,
+        "--since goes with `rbx perf -p 1 --seconds N`, or with start"
+    );
+    ensure!(
+        !(starts && args.since.is_some()) || args.server || args.player.is_some(),
+        "start --since needs --server or --player: what an Edit chunk connects ends with it. `rbx perf --seconds N --since LUAU` measures Edit"
+    );
+    ensure!(
+        args.every
+            .is_none_or(|every| (0.05..=60.0).contains(&every))
+            && !(starts && args.every.is_some()),
+        "--every takes 0.05–60 seconds, and goes with --seconds N, not with start"
+    );
     if looks {
         return print_tables(&look(&args, question.top)?);
     }
@@ -265,11 +351,9 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
         },
         capture_id: args.capture.clone(),
         // Each switch takes time of its own; stop ends the recording.
-        seconds: match args.a {
-            Some(_) => args
-                .seconds
-                .map(|seconds| (seconds * 1.5 + 10.0).min(120.0)),
-            None => args.seconds,
+        seconds: match variants.is_empty() {
+            false => measured.map(|seconds| (seconds * 1.5 + 10.0).min(120.0)),
+            true => measured.or(args.seconds),
         },
         top: args.top.filter(|_| heap).or(assets.then_some(question.top)),
         player: args.player.clone(),
@@ -281,10 +365,14 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     };
     parameters.validate()?;
     let mut result = ask(&args.bridge, &parameters)?;
+    let began = Instant::now();
+    if let Some(code) = &args.since {
+        run_since(&args, code, measured)?;
+    }
     if let Some(seconds) = measured {
-        match (&args.a, &args.b) {
-            (Some(a), Some(b)) => take_turns(&args, seconds, [a, b])?,
-            _ => thread::sleep(Duration::from_secs_f64(seconds)),
+        match variants.is_empty() {
+            false => take_turns(&args, seconds, &variants)?,
+            true => thread::sleep(Duration::from_secs_f64(seconds).saturating_sub(began.elapsed())),
         }
         parameters.action = "stop".into();
         parameters.seconds = None;
@@ -294,9 +382,16 @@ pub(crate) fn command(args: MonitorArgs) -> Result<()> {
     }
     if stops && let Some(path) = result["path"].as_str() {
         let path = Path::new(path);
-        result = match args.a {
-            Some(_) => super::microprofiler::compare_variants(path, args.budget)?,
-            None => super::microprofiler::analyze(path, question, None)?,
+        let names = variants
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|_| args.a.is_none());
+        result = match variants.is_empty() {
+            false => {
+                let names = Vec::from_iter(names);
+                super::microprofiler::compare_variants(path, &names, args.budget)?
+            }
+            true => super::microprofiler::analyze(path, question, None)?,
         };
         if args.server
             && let Some(rate) = result["heartbeat"]["fps"].as_f64().and_then(other_rate)
@@ -401,26 +496,39 @@ fn run_with(args: &MonitorArgs, server: bool, mut parameters: Value) -> Result<V
 /// The frames in which the engine still does what a switch asked for.
 const SETTLING_FRAMES: usize = 3;
 
+/// How often each variant has its turn, of a second where there is time: fewer
+/// turns show no small difference.
+const FEWEST_ROUNDS: f64 = 4.0;
+const TURN_ROUNDS: f64 = 6.0;
+const MOST_ROUNDS: f64 = 10.0;
+
+/// Undoes the variant before, with the function that it returned.
+const UNDO: &str =
+    "local undo = shared.reniumUndo shared.reniumUndo = nil if undo then undo() end;";
+
 /// Ends what the variant before connected and started. In Edit, `script` is the
 /// plugin itself.
 const REPLACE: &str = "local before = shared.reniumVariant shared.reniumVariant = script if before then before:Destroy() end;";
 
-/// Switches between two variants while a capture runs and leaves the first on. A
+/// Switches between the variants while a capture runs and leaves the first on. A
 /// scope in every frame of a turn numbers it, once the variant has taken effect.
-fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<()> {
-    let pairs = (seconds / 2.0).clamp(2.0, 10.0) as usize;
-    let length = seconds / (pairs * 2) as f64;
+fn take_turns(args: &MonitorArgs, seconds: f64, variants: &[(&str, &str)]) -> Result<()> {
+    let count = variants.len();
+    let rounds = (seconds / count as f64).clamp(FEWEST_ROUNDS, MOST_ROUNDS) as usize;
+    let turns = rounds * count;
+    let length = seconds / turns as f64;
     let replace = match args.server || args.player.is_some() {
         true => REPLACE,
         false => "",
     };
     let switch = |variant: usize, then: &str| {
-        let code = turn_code(replace, variants[variant], then);
+        let (name, code) = variants[variant];
+        let code = turn_code(replace, code, then);
         let parameters = json!({"code": code, "timeout": 10.0 + length, "keepAlive": true});
-        run_with(args, args.server, parameters)
+        run_with(args, args.server, parameters).with_context(|| format!("Variant {name}"))
     };
-    for turn in 0..pairs * 2 {
-        let variant = usize::from(super::microprofiler::is_b(turn));
+    for turn in 0..turns {
+        let variant = super::microprofiler::variant_of(turn, count);
         switch(variant, &numbered_frames(turn, length))?;
     }
     switch(0, "")?;
@@ -428,13 +536,36 @@ fn take_turns(args: &MonitorArgs, seconds: f64, variants: [&str; 2]) -> Result<(
 }
 
 fn turn_code(replace: &str, variant: &str, then: &str) -> String {
-    format!("{replace} (function() {variant}\nend)() {then}")
+    format!(
+        "{UNDO} {replace} local undo = (function() {variant}\nend)() if type(undo) == \"function\" then shared.reniumUndo = undo end {then}"
+    )
 }
 
 /// Numbers the frames of so many seconds, after those that settle.
 fn numbered_frames(turn: usize, seconds: f64) -> String {
     format!(
         "for _ = 1, {SETTLING_FRAMES} do task.wait() end local over = os.clock() + {seconds} repeat debug.profilebegin(\"renium:{turn}\") debug.profileend() task.wait() until os.clock() > over"
+    )
+}
+
+/// Runs the Luau of `--since` after some frames without it. A scope marks each
+/// frame in which it was done, or in which the event that it returned fired.
+fn run_since(args: &MonitorArgs, code: &str, measured: Option<f64>) -> Result<()> {
+    let seconds = measured.or(args.seconds).unwrap_or(DEFAULT_SECONDS);
+    let before = (seconds * 0.2).clamp(0.1, 2.0);
+    let code = since_code(code, before, args.every, measured);
+    let timeout = measured.unwrap_or(before) + 10.0;
+    let parameters = json!({"code": code, "timeout": timeout, "keepAlive": true});
+    run_with(args, args.server, parameters).map(|_| ())
+}
+
+/// Listeners in Edit end with their chunk, so one that measures there lasts as
+/// long.
+fn since_code(code: &str, before: f64, every: Option<f64>, measured: Option<f64>) -> String {
+    let every = every.map_or("nil".to_owned(), |every| every.to_string());
+    let lasts = measured.unwrap_or(0.0);
+    format!(
+        "local over = os.clock() + {lasts} task.wait({before}) local function run() {code}\nend local function came() debug.profilebegin(\"renium:since\") debug.profileend() end local every, event = {every}, run() if typeof(event) == \"RBXScriptSignal\" then event:Connect(came) else came() while every and os.clock() + every < over do task.wait(every) run() came() end end while os.clock() < over do task.wait() end"
     )
 }
 
@@ -591,7 +722,7 @@ pub(crate) fn result(
         }
     };
     let starts = parameters.action == "start";
-    let left = STOPPED_BY.lock_recover().get(&runtime_id).copied();
+    let left = (RECORDING.lock_recover().get(&runtime_id)).and_then(|left| left.stopped_by);
     if starts && left.is_some_and(|pid| !crate::daemon::is_process_alive(pid)) {
         let stop =
             json!({"action": "stop", "player": parameters.player, "server": parameters.server});
@@ -677,13 +808,20 @@ pub(crate) fn result(
         "assets" if !parameters.server => with_texture_memory(pid, ask),
         _ => ask(),
     };
+    let mut others = None;
     if parameters.action == "stop" {
         fps::put_back(&recording);
-        STOPPED_BY.lock_recover().remove(&runtime_id);
+        let ended = RECORDING.lock_recover().remove(&runtime_id);
+        let load = ended.and_then(|ended| ended.load);
+        others = load.map(|load| thread::spawn(move || load.join().ok()?.others(&of_game(pid))));
     }
     let mut result = result?;
-    if let Some(pid) = stopped_by.filter(|_| starts) {
-        STOPPED_BY.lock_recover().insert(runtime_id.clone(), pid);
+    if starts {
+        let load = Some(thread::spawn(Load::now));
+        let recording = Recording { stopped_by, load };
+        RECORDING
+            .lock_recover()
+            .insert(runtime_id.clone(), recording);
     }
     match parameters.action.as_str() {
         "start" => {
@@ -703,6 +841,7 @@ pub(crate) fn result(
         if undrawn.is_some() {
             measured["undrawn"] = json!(true);
         }
+        add_beside(measured, bridge, target, others);
         if parameters.join {
             let state = bridge.call_for_selector_runtime_with_timeout(
                 "playerState",
@@ -728,6 +867,38 @@ pub(crate) fn result(
     } else {
         super::microprofiler::save_capture(&path, &bytes, &result)
     }
+}
+
+/// Adds what else can explain the numbers: what other programs took of the
+/// computer, and the errors of the game.
+fn add_beside(
+    measured: &mut Value,
+    bridge: &BridgeServer,
+    target: BridgeTarget,
+    others: Option<thread::JoinHandle<Option<String>>>,
+) {
+    if let Some(others) = others.and_then(|others| others.join().ok().flatten()) {
+        measured["others"] = json!(others);
+    }
+    if target != BridgeTarget::Edit
+        && let Ok(edit) = bridge.runtime_pin_for_selector(BridgeTarget::Edit, None)
+        && let Some(errors) =
+            super::play_news::errors(&edit.runtime_id, |id| bridge.is_connected(id))
+    {
+        measured["errors"] = json!(errors);
+    }
+}
+
+/// The processes of the Play that `pid` is part of: a window of a test, or the
+/// Edit window, with all windows of tests that it started.
+fn of_game(pid: u32) -> Vec<u32> {
+    let table = super::test_processes::studio_process_table();
+    let own = table.iter().find(|process| process.pid == pid);
+    let edit = own.and_then(|own| super::test_processes::launching_edit(&table, own));
+    let edit = edit.unwrap_or(pid);
+    let mut pids = Vec::from_iter(super::studio_child_pids(&table, edit));
+    pids.extend([pid, edit]);
+    pids
 }
 
 /// The capture or report an answer brought the first page of.
@@ -824,9 +995,11 @@ mod tests {
                     "--b",
                     "y()",
                 ][..],
-                "--a and --b go with",
+                "--variant measure and answer",
             ),
             (&["scene"], "`rbx perf scene -p 1`"),
+            (&["--variant", "one", "x()"], "at least one more"),
+            (&["start", "--since", "x()"], "needs --server or --player"),
             (&["--repeat", "1", "x()"], "2 to 2000"),
             (
                 &["--repeat", "50", "x()"],
@@ -871,6 +1044,10 @@ mod tests {
 
     #[test]
     fn the_scripts_that_switch_variants_are_whole() {
+        for measured in [None, Some(9.0)] {
+            let code = since_code("return game.Changed -- low", 0.5, Some(2.0), measured);
+            validate_luau_syntax(&code).unwrap();
+        }
         for replace in ["", REPLACE] {
             for then in ["", &numbered_frames(3, 0.5)] {
                 let code = turn_code(replace, "workspace.Gravity = 9 -- low", then);

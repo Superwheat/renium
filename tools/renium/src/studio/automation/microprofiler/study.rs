@@ -1,5 +1,6 @@
 //! What a capture says about its frames: where the time of each went, what the
 //! slow ones did more, and the scopes, scripts, draw calls and traffic behind it.
+use super::compare::Difference;
 use super::gprx::{Capture, Counter, Segment, Span, ThreadFrame, Timer, Walk};
 use super::{Question, Whose};
 use ahash::HashMap;
@@ -8,6 +9,10 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const SLOW_FRAMES: usize = 3;
+/// How much longer than usual a scope has to take to be named for it, and how
+/// much of a frame a variant has to change in one.
+const LONGER_MS: f64 = 0.3;
+const CHANGED_MS: f64 = 0.05;
 /// A frame that lacks no more of what its threads logged is as good as whole:
 /// in heavy recordings, without the logs of so small a part, 95% of the frames
 /// wait less than a millisecond more or less.
@@ -16,12 +21,16 @@ const SCRIPT: &str = "Script_";
 /// The node that holds every script once, beside the threads they ran on.
 const SCRIPTS: u32 = 1;
 /// Begins the scope that numbers a frame: by the thing that its view of a scene
-/// is without, or by the turn of two variants.
+/// is without, or by the turn of the variants.
 const MARK: &str = "renium:";
+/// Ends the scope of a frame in which the event came that others count from.
+const EVENT: &str = "since";
 /// What a live server has for one of its heartbeats, 60 a second.
 pub(super) const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
 const MAX_LABELS: usize = 64;
+const DRAW_CALLS: &str = "DrawCount";
+const TRIANGLES: &str = "TriCount";
 
 /// What a moment of a thread was for.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -141,6 +150,14 @@ struct Beside {
 /// The entry of a scope, what it is for, and whether it runs in Parallel Luau.
 type Place = (u32, Part, bool);
 
+/// A scope that took another time than usual, by the entries it has, and how much
+/// more or less.
+struct Changed {
+    nodes: Vec<u32>,
+    path: String,
+    more: f64,
+}
+
 /// A stay in a script or a label of Parallel Luau.
 struct Run {
     node: u32,
@@ -154,6 +171,10 @@ pub(super) struct Row {
     pub ms: f64,
     split: [f64; PARTS.len()],
     pub gpu: Option<f64>,
+    /// Its draw calls and triangles.
+    drawn: [f64; 2],
+    /// The seconds since the last event.
+    since: Option<f64>,
 }
 
 impl Row {
@@ -163,8 +184,14 @@ impl Row {
         let ms = cpu.max(16.0);
         let mut split = [0.0; PARTS.len()];
         split[Part::Waiting as usize] = ms - cpu;
-        let id = 0;
-        Self { id, ms, split, gpu }
+        Self {
+            id: 0,
+            ms,
+            split,
+            gpu,
+            drawn: [0.0; 2],
+            since: None,
+        }
     }
 
     pub fn cpu(&self) -> f64 {
@@ -218,6 +245,12 @@ pub(super) struct Study {
     partial: (u32, f64),
     /// The numbers that Renium gave frames.
     marks: Vec<(usize, usize)>,
+    /// When the last event came, in milliseconds, and how many there were.
+    event: Option<f64>,
+    events: usize,
+    /// What the frames of each turn, or of each step since an event, took by
+    /// scope.
+    taken: BTreeMap<usize, HashMap<u32, f64>>,
     slow: Vec<(usize, f64, HashMap<u32, f64>)>,
     traffic: HashMap<(bool, u8), (u64, u64)>,
     counters: HashMap<String, Vec<(u32, f64)>>,
@@ -227,7 +260,8 @@ pub(super) struct Study {
 
 pub(super) fn rounded(value: f64) -> f64 {
     let scale = if value.abs() < 10.0 { 1000.0 } else { 100.0 };
-    (value * scale).round() / scale
+    // No difference is not a negative one.
+    (value * scale).round() / scale + 0.0
 }
 
 /// Whether a name holds one of the words between `|`; `*` stands for any text.
@@ -272,12 +306,19 @@ struct Scope {
     parallel: bool,
 }
 
-/// The number that a scope gives its frame. Studio names what a plugin times,
-/// as in the Edit window, another way than what the game does.
-fn marked(name: &str) -> Option<usize> {
+enum Mark {
+    Number(usize),
+    Event,
+}
+
+/// What a scope says of its frame. Studio names what a plugin times, as in the
+/// Edit window, another way than what the game does.
+fn marked(name: &str) -> Option<Mark> {
     let scope = (name.strip_prefix('\'')).or_else(|| name.strip_prefix("Script/::"))?;
-    let number = scope.strip_prefix(MARK)?;
-    number.trim_end_matches('\'').parse().ok()
+    match scope.strip_prefix(MARK)?.trim_end_matches('\'') {
+        EVENT => Some(Mark::Event),
+        number => number.parse().ok().map(Mark::Number),
+    }
 }
 
 impl Study {
@@ -384,8 +425,16 @@ impl Study {
                 self.partial = (frames + 1, most.max(1.0 - kept));
             }
             if ms > 0.0 {
-                let gpu = gpu.get(&frame.id).copied();
-                self.frame(&segment, &scopes, (frame.id, ms, gpu), &threads, question);
+                let row = Row {
+                    id: frame.id,
+                    ms,
+                    split: [0.0; PARTS.len()],
+                    gpu: gpu.get(&frame.id).copied(),
+                    drawn: [0.0; 2],
+                    since: None,
+                };
+                let begin = frame.begin as f64 * segment.cpu_ms;
+                self.frame(&segment, &scopes, (row, begin), &threads, question);
             }
         }
         // A segment begins with samples of the frames before it.
@@ -405,7 +454,7 @@ impl Study {
         &mut self,
         segment: &Segment,
         scopes: &HashMap<u32, Scope>,
-        (id, ms, whole_gpu): (u32, f64, Option<f64>),
+        (mut row, begin): (Row, f64),
         threads: &[ThreadFrame],
         question: &Question,
     ) {
@@ -488,7 +537,8 @@ impl Study {
                     place = self.node(outer, scope.name, part);
                     if counted {
                         self.stay(place, length, &mut touched);
-                        self.nodes[place as usize].label(segment, span, part);
+                        let drawn = self.nodes[place as usize].label(segment, span, part);
+                        self.draw(place, drawn, &mut row);
                     }
                 }
                 if parallel && counted && (scope.script || scope.timer.user) {
@@ -517,15 +567,26 @@ impl Study {
             leave_window_out(&mut changes);
         }
         changes.sort_by_key(|(at, ..)| *at);
-        let length = (ms / segment.cpu_ms) as i64;
-        let split = split(&changes, threads.len() + 1, length).map(|ticks| ticks * segment.cpu_ms);
-        let gpu = match self.whose {
+        let length = (row.ms / segment.cpu_ms) as i64;
+        row.split = split(&changes, threads.len() + 1, length).map(|ticks| ticks * segment.cpu_ms);
+        row.gpu = match self.whose {
             Whose::Server | Whose::Undrawn => Some(0.0),
             _ if gpu > 0.0 => Some(gpu),
-            _ => whole_gpu,
+            _ => row.gpu,
         };
         self.end_parallel(runs, segment.cpu_ms);
-        self.end_frame(Row { id, ms, split, gpu }, touched);
+        self.end_frame(row, begin, touched, question);
+    }
+
+    /// Adds what a stay in a scope drew to its frame: the whole picture with its
+    /// shadows, which no scope of theirs counts, but without Roblox's own panels.
+    fn draw(&self, place: u32, drawn: [f64; 2], row: &mut Row) {
+        let way = match self.title(place) {
+            "Render/Scene" => 1.0,
+            "Render/Scene2D" => -1.0,
+            _ => return,
+        };
+        row.drawn = [0, 1].map(|at| row.drawn[at] + drawn[at] * way);
     }
 
     /// Adds a stay in a scope to this frame.
@@ -580,21 +641,38 @@ impl Study {
     }
 
     /// Adds a frame that took `touched` scopes to what is known of them.
-    fn end_frame(&mut self, row: Row, touched: Vec<u32>) {
+    fn end_frame(&mut self, mut row: Row, begin: f64, touched: Vec<u32>, question: &Question) {
+        let mut group = None;
         for node in &touched {
             let node = &mut self.nodes[*node as usize];
-            if let Some(mark) = marked(&self.names[node.name as usize]) {
-                self.marks.push((mark, self.rows.len()));
+            match marked(&self.names[node.name as usize]) {
+                Some(Mark::Number(number)) => {
+                    self.marks.push((number, self.rows.len()));
+                    group = Some(number).filter(|_| question.turns);
+                }
+                Some(Mark::Event) => {
+                    self.event = Some(begin);
+                    self.events += 1;
+                }
+                None => {}
             }
             node.ms += node.now;
             if node.now > node.worst {
                 (node.worst, node.worst_frame) = (node.now, row.id);
             }
         }
-        let length = match self.whose {
-            Whose::Server => row.cpu(),
-            _ => row.ms,
-        };
+        if let Some(event) = self.event {
+            let since = (begin - event) / 1000.0;
+            row.since = Some(since);
+            group = Some(question.step_of(since));
+        }
+        if let Some(group) = group {
+            let taken = self.taken.entry(group).or_default();
+            for node in &touched {
+                *taken.entry(*node).or_default() += self.nodes[*node as usize].now;
+            }
+        }
+        let length = self.length(&row);
         if self.slow.len() < SLOW_FRAMES || self.slow.last().is_some_and(|last| last.1 < length) {
             let scopes = touched
                 .iter()
@@ -609,10 +687,21 @@ impl Study {
         }
         self.rows.push(row);
     }
+
+    /// How long a frame was: on a server, without what it waited.
+    fn length(&self, row: &Row) -> f64 {
+        match self.whose {
+            Whose::Server => row.cpu(),
+            _ => row.ms,
+        }
+    }
 }
 
 impl Node {
-    fn label(&mut self, segment: &Segment, span: &Span, part: Part) {
+    /// Counts what a stay is labelled with, and gives its draw calls and
+    /// triangles.
+    fn label(&mut self, segment: &Segment, span: &Span, part: Part) -> [f64; 2] {
+        let mut drawn = [0.0; 2];
         let mut texts = span.labels.iter().filter_map(|label| segment.label(*label));
         if part == Part::Scripts {
             // An engine call from a script names the member and the class.
@@ -621,13 +710,19 @@ impl Node {
                 (Some(label), None) => self.count(label.to_owned(), 0.0),
                 _ => {}
             }
-            return;
+            return drawn;
         }
         for text in texts {
             for (key, value) in numbers(text) {
+                match key.as_str() {
+                    DRAW_CALLS | "Batches" => drawn[0] += value,
+                    TRIANGLES | "Triangles" => drawn[1] += value,
+                    _ => {}
+                }
                 self.count(key, value);
             }
         }
+        drawn
     }
 
     fn count(&mut self, key: String, value: f64) {
@@ -713,14 +808,43 @@ fn longest(split: &[f64; PARTS.len()]) -> (&'static str, f64) {
             |most, part| if part.1 > most.1 { part } else { most },
         )
 }
-/// Whether B has this turn. A B, B A, A B: a trend over the whole recording evens
-/// out.
-pub(in crate::studio::automation) fn is_b(turn: usize) -> bool {
-    (turn + turn / 2) % 2 == 1
+/// Which of so many variants has this turn. A B C, C B A, A B C: a trend over the
+/// whole recording evens out.
+pub(in crate::studio::automation) fn variant_of(turn: usize, variants: usize) -> usize {
+    let at = turn % variants;
+    match turn / variants % 2 {
+        0 => at,
+        _ => variants - 1 - at,
+    }
 }
 
 /// The frames in which A was on and those in which B was.
 pub(super) type Pair = (Vec<Row>, Vec<Row>);
+
+/// The frames of each variant in one round of all.
+pub(super) type Round = Vec<Vec<Row>>;
+
+/// A large number as people write it: 1.2M, 640k.
+fn short(number: f64) -> String {
+    match number {
+        1e6.. => format!("{}M", (number / 1e5).round() / 10.0),
+        1e4.. => format!("{}k", (number / 1e3).round()),
+        _ => number.round().to_string(),
+    }
+}
+
+/// How much a frame of these drew, where one did.
+pub(super) fn drawn<'a>(rows: impl ExactSizeIterator<Item = &'a Row> + Clone) -> String {
+    let [calls, triangles] = [0, 1].map(|at| mean(rows.clone().map(|row| row.drawn[at])));
+    match calls > 0.0 {
+        true => format!(
+            ", {} draw calls, {} triangles",
+            short(calls),
+            short(triangles)
+        ),
+        false => String::new(),
+    }
+}
 
 fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     let count = values.len().max(1) as f64;
@@ -879,55 +1003,226 @@ impl Study {
         text
     }
 
-    /// The scopes that made a frame longer than the others, each followed down
-    /// to where the time went.
-    fn excess(&self, tree: &[Vec<u32>], taken: &HashMap<u32, f64>, waited: f64) -> Vec<String> {
-        let frames = self.frames();
-        let more = |node: u32| taken.get(&node).copied().unwrap_or(0.0) - self.ms(node) / frames;
-        let mut found: Vec<(f64, String)> = Vec::new();
-        if waited >= 0.3 && self.whose != Whose::Server {
-            let text = "waiting for the display, the GPU or other programs on this computer";
-            found.push((waited, format!("+{} {text}", rounded(waited))));
-        }
+    /// The scopes that took another time than usual, each followed down to where
+    /// most of it is, with how much more or less they took.
+    fn changed(
+        &self,
+        tree: &[Vec<u32>],
+        taken: impl Fn(u32) -> f64,
+        usual: impl Fn(u32) -> f64,
+    ) -> Vec<Changed> {
+        let more = |node: u32| taken(node) - usual(node);
+        let most_of = |mut node: u32| {
+            let way = more(node).signum();
+            while let Some(next) = tree[node as usize]
+                .iter()
+                .copied()
+                .max_by(|a, b| (more(*a) * way).total_cmp(&(more(*b) * way)))
+                .filter(|next| more(*next) * way >= more(node) * way * 0.6)
+            {
+                node = next;
+            }
+            node
+        };
+        let mut places = Vec::new();
         for root in &tree[0] {
             if self.nodes[*root as usize].part == Part::Background {
                 continue;
             }
             for child in &tree[*root as usize] {
-                let mut node = *child;
-                while let Some(next) = tree[node as usize]
-                    .iter()
-                    .copied()
-                    .max_by(|a, b| more(*a).total_cmp(&more(*b)))
-                    .filter(|next| more(*next) >= more(node) * 0.6)
-                {
-                    node = next;
+                let mut node = most_of(*child);
+                let mut path = self.path(node);
+                // What a script did is known at its own entry.
+                let name = self.nodes[node as usize].name;
+                let mut scripts = tree[SCRIPTS as usize].iter();
+                if let Some(script) = scripts.find(|own| self.nodes[**own as usize].name == name) {
+                    let inside = most_of(*script);
+                    if inside != *script {
+                        path += &self.path(inside)[self.title(*script).len()..];
+                        node = inside;
+                    }
                 }
-                if more(node) >= 0.3 {
-                    let usual = rounded(self.ms(node) / frames);
-                    let text = format!(
-                        "+{} {} (usually {usual})",
-                        rounded(more(node)),
-                        self.path(node)
-                    );
-                    found.push((more(node), text));
-                }
+                places.push((more(node), node, path));
             }
         }
-        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        places.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+        // The engine does the same work now on one thread and now on another.
+        let whose = |node: u32| match &self.nodes[node as usize] {
+            own if own.part == Part::Scripts => (0, node),
+            own => (1, own.name),
+        };
+        let mut found: Vec<Changed> = Vec::new();
+        for (more, node, path) in places {
+            let same = |known: &&mut Changed| whose(known.nodes[0]) == whose(node);
+            match found.iter_mut().find(same) {
+                Some(known) if known.nodes.contains(&node) => {}
+                Some(known) => {
+                    known.nodes.push(node);
+                    known.more += more;
+                }
+                None => found.push(Changed {
+                    nodes: vec![node],
+                    path,
+                    more,
+                }),
+            }
+        }
+        found.sort_by(|a, b| b.more.abs().total_cmp(&a.more.abs()));
+        found
+    }
+
+    /// What made a frame, or the frames of a step, longer than usual.
+    fn excess(
+        &self,
+        tree: &[Vec<u32>],
+        taken: impl Fn(u32) -> f64,
+        usual: impl Fn(u32) -> f64,
+        waited: f64,
+    ) -> Vec<String> {
+        let changed = self.changed(tree, taken, &usual).into_iter();
+        let mut found: Vec<_> = changed
+            .filter(|scope| scope.more >= LONGER_MS)
+            .map(|Changed { nodes, path, more }| {
+                let usual = nodes.into_iter().map(&usual).sum();
+                let (more, usual) = (rounded(more), rounded(usual));
+                (more, format!("+{more} {path} (usually {usual})"))
+            })
+            .collect();
+        if waited >= LONGER_MS && self.whose != Whose::Server {
+            let text = "waiting for the display, the GPU or other programs on this computer";
+            found.push((waited, format!("+{} {text}", rounded(waited))));
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
         found.into_iter().take(3).map(|(_, text)| text).collect()
     }
 
-    /// The turns two variants took, two by two.
-    pub fn turns(&self) -> Vec<Pair> {
-        let mut pairs: BTreeMap<usize, Pair> = BTreeMap::new();
+    /// The turns that so many variants took, round by round, where each has frames.
+    pub fn rounds(&self, variants: usize) -> Vec<Round> {
+        let mut rounds: BTreeMap<usize, Round> = BTreeMap::new();
         for (turn, row) in &self.marks {
-            let (a, b) = pairs.entry(turn / 2).or_default();
-            let rows = if is_b(*turn) { b } else { a };
-            rows.push(self.rows[*row].clone());
+            let round = rounds.entry(turn / variants);
+            let round = round.or_insert_with(|| vec![Vec::new(); variants]);
+            round[variant_of(*turn, variants)].push(self.rows[*row].clone());
         }
-        pairs.retain(|_, (a, b)| !a.is_empty() && !b.is_empty());
-        pairs.into_values().collect()
+        rounds.retain(|_, round| round.iter().all(|rows| !rows.is_empty()));
+        rounds.into_values().collect()
+    }
+
+    /// The scopes that surely took each variant more or less than the first.
+    pub fn changed_by(self, variants: usize) -> Vec<Vec<String>> {
+        let mut frames: BTreeMap<usize, f64> = BTreeMap::new();
+        for (turn, _) in &self.marks {
+            *frames.entry(*turn).or_default() += 1.0;
+        }
+        let study = self.summed();
+        let tree = study.tree();
+        let in_turn = |turn: usize, node: u32| {
+            let taken = study.taken.get(&turn)?.get(&node).copied();
+            Some(taken.unwrap_or_default() / frames.get(&turn)?)
+        };
+        let rounds = frames.keys().last().map_or(0, |last| last / variants + 1);
+        let of = |variant: usize, nodes: &[u32]| {
+            let round = |round: usize| {
+                let turns = round * variants..(round + 1) * variants;
+                let mut turns = turns.filter(|turn| variant_of(*turn, variants) == variant);
+                let turn = turns.next()?;
+                nodes.iter().map(|node| in_turn(turn, *node)).sum()
+            };
+            (0..rounds).map(round).collect::<Vec<_>>()
+        };
+        let middle = |times: Vec<Option<f64>>| {
+            let known = Vec::from_iter(times.into_iter().flatten());
+            mean(known.into_iter())
+        };
+        (0..variants)
+            .map(|variant| {
+                let changed = study.changed(
+                    &tree,
+                    |node| middle(of(variant, &[node])),
+                    |node| middle(of(0, &[node])),
+                );
+                changed
+                    .into_iter()
+                    .filter(|scope| scope.more.abs() >= CHANGED_MS)
+                    .filter(|scope| study.nodes[scope.nodes[0] as usize].part != Part::Waiting)
+                    .filter_map(|Changed { nodes, path, .. }| {
+                        let turns = of(0, &nodes).into_iter().zip(of(variant, &nodes));
+                        let turns = Vec::from_iter(turns.filter_map(|(a, b)| a.zip(b)));
+                        let told = Difference::of(&turns)?.changed()?;
+                        Some(format!("{told} {path}"))
+                    })
+                    .take(3)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The frames of some rows in one line.
+    pub fn line(&self, rows: &[&Row], budget: f64) -> String {
+        let lengths = Vec::from_iter(rows.iter().map(|row| self.length(row)));
+        let [middle, slow, longest] =
+            [0.5, 0.95, 1.0].map(|share| rounded(quantile(lengths.clone(), share)));
+        let mut line = format!(
+            "{} frames, p50 {middle} ms, p95 {slow}, longest {longest}",
+            rows.len()
+        );
+        if self.whose != Whose::Server {
+            let cpu = quantile(rows.iter().map(|row| row.cpu()).collect(), 0.5);
+            line += &format!(", CPU {}", rounded(cpu));
+            let gpu = Vec::from_iter(rows.iter().filter_map(|row| row.gpu));
+            if let Some(gpu) = shown_gpu(Some(quantile(gpu, 0.5))) {
+                line += &format!(", GPU {gpu}");
+            }
+        }
+        let work = Vec::from_iter(rows.iter().filter_map(|row| row.work()));
+        let over = over(&work, budget);
+        if over > 0.0 && work.len() * 2 > rows.len() {
+            line += &format!(", {}% need over {budget} ms", rounded(over));
+        }
+        line + &drawn(rows.iter().copied())
+    }
+
+    /// The frames before the first event, and step by step since the last one.
+    fn since(&self, tree: &[Vec<u32>], question: &Question) -> Value {
+        let mut steps: BTreeMap<usize, Vec<&Row>> = BTreeMap::new();
+        for row in &self.rows {
+            let step = row.since.map_or(0, |since| question.step_of(since) + 1);
+            steps.entry(step).or_default().push(row);
+        }
+        let empty = Vec::new();
+        let before = steps.get(&0).unwrap_or(&empty);
+        let waiting =
+            |rows: &[&Row]| mean(rows.iter().map(|row| row.split[Part::Waiting as usize]));
+        let length = |rows: &[&Row]| mean(rows.iter().map(|row| row.ms));
+        let usual = |node: u32| {
+            let since = self.taken.values().filter_map(|taken| taken.get(&node));
+            (self.ms(node) - since.sum::<f64>()) / before.len().max(1) as f64
+        };
+        let mut lines = Vec::new();
+        for (step, rows) in &steps {
+            let line = self.line(rows, question.budget);
+            let Some(step) = step.checked_sub(1) else {
+                lines.push(format!("before: {line}"));
+                continue;
+            };
+            let [from, to] = [step, step + 1].map(|step| rounded(step as f64 * question.step));
+            lines.push(match step + 1 == question.top {
+                true => format!("{from} s and later: {line}"),
+                false => format!("{from} to {to} s: {line}"),
+            });
+            if !before.is_empty()
+                && let Some(taken) = self.taken.get(&step)
+            {
+                let taken =
+                    |node: u32| taken.get(&node).copied().unwrap_or(0.0) / rows.len() as f64;
+                // A frame cap makes a frame with less work wait more, not last longer.
+                let longer = length(rows) - length(before);
+                let waited = (waiting(rows) - waiting(before)).min(longer);
+                let longer = self.excess(tree, taken, usual, waited);
+                lines.extend(longer.into_iter().map(|line| format!("  {line}")));
+            }
+        }
+        json!({"events": self.events, "steps": lines})
     }
 
     /// Where a counter of memory settled, by the middle of its last quarter, and
@@ -967,14 +1262,13 @@ impl Study {
     fn passes(&self, top: usize) -> Vec<String> {
         let mut passes: HashMap<&str, [f64; 4]> = HashMap::default();
         for (index, node) in self.nodes.iter().enumerate() {
-            if node.part == Part::Render
-                && node.number("DrawCount") > 0.0
-                && !self.title(index as u32).ends_with("/Scene2D")
-            {
-                let sums = passes.entry(self.title(index as u32)).or_default();
+            let title = self.title(index as u32);
+            let drew = node.part == Part::Render && node.number(DRAW_CALLS) > 0.0;
+            if drew && !title.ends_with("/Scene2D") {
+                let sums = passes.entry(title).or_default();
                 for (sum, key) in sums
                     .iter_mut()
-                    .zip(["DrawCount", "TriCount", "InstanceCount"])
+                    .zip([DRAW_CALLS, TRIANGLES, "InstanceCount"])
                 {
                     *sum += node.number(key) / self.frames();
                 }
@@ -1418,11 +1712,17 @@ impl Study {
         if self.whose != Whose::Server {
             answer["render"] = json!(self.passes(question.top));
         }
+        if self.events > 0 {
+            answer["since"] = self.since(&tree, question);
+        }
+        let frames = self.frames();
         answer["slowestFrames"] = self
             .slow
             .iter()
             .map(|(row, ms, taken)| {
                 let row = &self.rows[*row];
+                let taken = |node: u32| taken.get(&node).copied().unwrap_or(0.0);
+                let usual = |node: u32| self.ms(node) / frames;
                 let mut parts: Vec<_> = PARTS.iter().zip(row.split).collect();
                 parts.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let parts: Vec<_> = parts
@@ -1431,23 +1731,53 @@ impl Study {
                     .map(|((_, name), ms)| format!("{name} {}", rounded(*ms)))
                     .collect();
                 let waiting = Part::Waiting as usize;
-                let longer = self.excess(&tree, taken, row.split[waiting] - split[waiting]);
-                json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": shown_gpu(row.gpu), "split": parts.join(", "), "longer": longer})
+                let waited = row.split[waiting] - split[waiting];
+                let longer = self.excess(&tree, taken, usual, waited);
+                let mut told = json!({"frame": row.id, "ms": rounded(*ms), "gpuMs": shown_gpu(row.gpu), "split": parts.join(", "), "longer": longer});
+                if let Some(since) = row.since {
+                    told["sinceEvent"] = json!(rounded(since));
+                }
+                told
             })
             .collect();
         Ok(answer)
     }
 }
 
-/// The frames of a whole capture.
-pub(super) fn frames(bytes: &[u8], first: u32, whose: Whose) -> Result<Study> {
+/// The frames of a whole capture, each turn of its variants also by scope.
+pub(super) fn frames(bytes: &[u8], first: u32, whose: Whose, turns: bool) -> Result<Study> {
     let question = Question {
         top: 1,
         first,
         whose,
+        turns,
         ..Question::default()
     };
     Study::of(bytes, &question)
+}
+
+/// A whole capture in one line, with what the scopes of a name took in it.
+pub(super) fn overview(bytes: &[u8], question: &Question) -> Result<String> {
+    let study = Study::of(bytes, question)?.summed();
+    let rows = Vec::from_iter(&study.rows);
+    let mut line = match rows.is_empty() {
+        true => "no frame with enough of what its threads did".to_owned(),
+        false => study.line(&rows, question.budget),
+    };
+    if let Some(mask) = question.scope {
+        let found = study.scopes(&study.tree(), mask, question.top.min(3));
+        let found = found.unwrap_or_default();
+        let found = found.as_array().into_iter().flatten().map(|scope| {
+            let name = scope["scope"].as_str().unwrap_or_default();
+            format!("; {name} {} ms, worst {}", scope["ms"], scope["worstMs"])
+        });
+        let found = String::from_iter(found);
+        line += match found.is_empty() {
+            true => "; no such scope",
+            false => &found,
+        };
+    }
+    Ok(line)
 }
 
 /// The frames of a turn of a scene by view, 0 with everything.
@@ -1469,7 +1799,7 @@ fn scene_turns(study: &Study) -> Vec<Turn> {
 
 /// The turns of a recorded scene, and the frames that none of them has.
 pub(super) fn views(bytes: &[u8], first: u32) -> Result<(Vec<Turn>, Option<Value>)> {
-    let study = frames(bytes, first, Whose::Process)?;
+    let study = frames(bytes, first, Whose::Process, false)?;
     Ok((scene_turns(&study), study.left_out()))
 }
 
@@ -1967,7 +2297,7 @@ mod tests {
         // B takes 5 ms and A 10. Before each turn a frame of 30 ms settles, and of
         // each turn only one frame is not written over later.
         let turn = |turn: usize| {
-            let length = if is_b(turn) { 500 } else { 1000 };
+            let length = [1000, 500][variant_of(turn, 2)];
             [
                 (3000, false),
                 (length, true),
@@ -1990,10 +2320,123 @@ mod tests {
             let mut study = Study::new();
             study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question(None));
             assert_eq!(study.lost.0, 8);
-            let turns = study.turns();
-            let turns = turns.iter().map(|(a, b)| (lengths(a), lengths(b)));
-            assert_eq!(Vec::from_iter(turns), vec![(vec![10.0], vec![5.0]); 2]);
+            let rounds = study.rounds(2);
+            let rounds = rounds
+                .iter()
+                .map(|round| [0, 1].map(|variant| lengths(&round[variant])));
+            assert_eq!(
+                Vec::from_iter(rounds),
+                [[vec![10.0], vec![5.0]], [vec![10.0], vec![5.0]]]
+            );
         }
+    }
+
+    /// Frames of 10 ms and of what else they do, each with a scope of Renium's
+    /// where it has one.
+    fn frames_of(marks: &[&str], did: &[(Option<usize>, u64, u64)], question: &Question) -> Study {
+        use Did::{Enter, Leave};
+        let marks = marks.iter().map(|mark| ("User", *mark));
+        let timers = [("Render", "Scene"), ("Script", "Script_Boom")];
+        let timers = Vec::from_iter(timers.into_iter().chain(marks));
+        let frames = did.iter().map(|(mark, drew, ran)| {
+            let mark = mark.map(|mark| [Enter(5, mark + 2), Leave(6, mark + 2)]);
+            let mut main = Vec::from_iter(mark.into_iter().flatten());
+            let says = Did::Says("Triangles 1200000 Batches 640");
+            main.extend([Enter(10, 0), says, Leave(10 + drew, 0)]);
+            if *ran > 0 {
+                main.extend([Enter(10 + drew, 1), Leave(10 + drew + ran, 1)]);
+            }
+            (1000 + ran, vec![main])
+        });
+        let mut study = Study::new();
+        let frames = Vec::from_iter(frames);
+        study.segment(sample(&timers, &["RBX Main"], &frames), question);
+        study
+    }
+
+    #[test]
+    fn each_variant_is_told_beside_the_first() {
+        let names = ["all", "half", "same"];
+        let mut frames = vec![(None, 500, 0)];
+        for turn in 0..6 {
+            let drew = [500, 300, 500][variant_of(turn, 3)];
+            frames.extend([(Some(turn), drew, 0); 3]);
+        }
+        let marks = [
+            "renium:0", "renium:1", "renium:2", "renium:3", "renium:4", "renium:5",
+        ];
+        let question = Question {
+            turns: true,
+            ..question(None)
+        };
+        let study = frames_of(&marks, &frames, &question);
+        let rounds = study.rounds(3);
+        assert_eq!(rounds.len(), 2);
+        let (answer, lines) = super::super::compare::lines(&names, &rounds, 16.7);
+        assert_eq!(
+            answer,
+            "Less than all: half. No difference that can be measured: same"
+        );
+        assert_eq!(
+            lines,
+            [
+                "all: CPU 5.01 ms",
+                "half: CPU 3.01 ms (-2 ±0)",
+                "same: CPU 5.01 ms (same ±0)"
+            ]
+            .map(|line| format!("{line}, 640 draw calls, 1.2M triangles"))
+        );
+        assert_eq!(
+            study.changed_by(3),
+            [
+                vec![],
+                vec!["-2 (3 instead of 5) main > Render/Scene".to_owned()],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn frames_are_put_together_by_the_time_since_an_event() {
+        let question = Question {
+            top: 3,
+            step: 0.02,
+            ..question(None)
+        };
+        // The event comes twice, each time with a script that takes 20 ms.
+        let quiet = [(None, 500, 0); 4];
+        let event = [(Some(0), 500, 2000)];
+        let frames = [&quiet[..], &event, &quiet, &event, &quiet].concat();
+        let answer = frames_of(&["renium:since"], &frames, &question).summed();
+        let answer = answer.answer(&question, None).unwrap();
+        let since = &answer["since"];
+        assert_eq!(since["events"], 2);
+        let steps = Vec::from_iter(
+            since["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step.as_str().unwrap()),
+        );
+        assert_eq!(
+            steps[0],
+            "before: 3 frames, p50 10 ms, p95 10, longest 10, CPU 5, 640 draw calls, 1.2M triangles"
+        );
+        assert!(
+            steps[1].starts_with("0 to 0.02 s: 2 frames, p50 30 ms"),
+            "{steps:?}"
+        );
+        assert!(steps[1].contains("CPU 25.01, 640"), "{steps:?}");
+        assert_eq!(steps[2], "  +20 main > Boom (usually 0)");
+        assert!(
+            steps[3].starts_with("0.02 to 0.04 s: 2 frames, p50 10 ms"),
+            "{steps:?}"
+        );
+        assert!(
+            steps[4].starts_with("0.04 s and later: 6 frames"),
+            "{steps:?}"
+        );
+        assert_eq!(answer["slowestFrames"][0]["sinceEvent"], 0.0);
     }
 
     #[test]

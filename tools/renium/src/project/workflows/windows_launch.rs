@@ -22,8 +22,8 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, GetCurrentThreadId, OpenEventW,
-    OpenProcess, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForMultipleObjects,
-    WaitForSingleObject,
+    OpenProcess, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetPropW, GetWindowThreadProcessId, HHOOK, HOOKPROC, IsWindowVisible,
@@ -182,7 +182,9 @@ fn create_process(
     let mut desktop = visible_desktop_wide();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.dwFlags = STARTF_USESHOWWINDOW;
+    // Without handles of its own the new process may keep the output of the
+    // caller open: Wine copies that even where nothing is inherited.
+    startup.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
     startup.wShowWindow = show as u16;
     if let Some(desktop) = desktop.as_mut() {
         startup.lpDesktop = desktop.as_mut_ptr();
@@ -827,9 +829,7 @@ mod tests {
     use super::*;
 
     fn native_test_passes(name: &str) {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new(Path::new(env!("OUT_DIR")).join(name))
-            .creation_flags(CREATE_NO_WINDOW)
+        let output = crate::system::tools::hidden_command(Path::new(env!("OUT_DIR")).join(name))
             .output()
             .unwrap_or_else(|error| panic!("run {name}: {error}"));
         assert!(
@@ -839,6 +839,49 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn a_detached_process_leaves_the_output_of_its_starter() {
+        const NAME: &str = concat!(
+            "project::workflows::windows_launch::tests::",
+            "a_detached_process_leaves_the_output_of_its_starter"
+        );
+        const PLACE: &str = "RENIUM_TEST_DETACHED";
+        let program = std::env::current_exe().unwrap();
+        let role = std::env::args().next_back().unwrap();
+        let place = std::env::var_os(PLACE).map(PathBuf::from);
+        match (role.as_str(), place) {
+            ("starter", _) => {
+                let arguments = ["--exact", NAME, "detached"].map(OsStr::new);
+                spawn_detached_on_visible_desktop(&program, &arguments, &[]).unwrap();
+            }
+            ("detached", Some(place)) => {
+                let since = Instant::now();
+                while !place.join("read").exists() {
+                    if since.elapsed() > Duration::from_secs(10) {
+                        std::fs::write(place.join("late"), "").unwrap();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::fs::write(place.join("ended"), "").unwrap();
+            }
+            _ => {
+                let place = crate::tests::support::temp_dir("detached-output");
+                let mut starter = crate::system::tools::hidden_command(program);
+                let starter = starter.args(["--exact", NAME, "starter"]);
+                let told = starter.env(PLACE, &place).output().unwrap();
+                assert!(told.status.success(), "{told:?}");
+                assert!(!place.join("late").exists());
+                std::fs::write(place.join("read"), "").unwrap();
+                while !place.join("ended").exists() {
+                    assert!(!place.join("late").exists());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = std::fs::remove_dir_all(place);
+            }
+        }
     }
 
     #[test]

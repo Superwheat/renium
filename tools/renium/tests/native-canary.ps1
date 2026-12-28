@@ -3,7 +3,9 @@ param(
     [string]$ScratchRoot = (Join-Path $PSScriptRoot '../../../.native-canary'),
     [string]$Studio,
     [string]$Place = (Join-Path $PSScriptRoot 'fixtures/native-canary.rbxlx'),
-    [string]$Channel = 'LIVE'
+    [string]$Channel = 'LIVE',
+    # Probes the files alone, which needs no signed-in Studio.
+    [switch]$FilesOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -129,6 +131,7 @@ try {
         $manifest | Set-Content -LiteralPath (Join-Path $runRoot 'rbxPkgManifest.txt') -Encoding utf8
         $manifestSha256 = Get-StringSha256 $manifest
         $activeCacheKey = "$Channel-$upload"
+        if ($FilesOnly) { $activeCacheKey += '-files' }
         $cachedInstall = Join-Path $cacheRoot $activeCacheKey
         $cachedStudio = Join-Path $cachedInstall 'RobloxStudioBeta.exe'
         $markerPath = Join-Path $cachedInstall '.complete.json'
@@ -155,6 +158,7 @@ try {
                 $expectedMd5 = $lines[$i + 1]
                 $expectedLength = [long]$lines[$i + 2]
                 if (-not $destinations.ContainsKey($name)) { throw "Unknown package destination: $name; update the canary map" }
+                if ($FilesOnly -and $name -notin 'RobloxStudio.zip', 'Libraries.zip', 'LibrariesQt5.zip') { continue }
                 $archive = Join-Path $runRoot $name
                 Write-Output "Deploying $name"
                 Invoke-WithRetry "Download $name" {
@@ -189,6 +193,10 @@ try {
     & $Renium native-probe --studio $Studio | Set-Content -LiteralPath $filesPath -Encoding utf8
     Write-Verdicts "Studio $version, its files" $filesPath
     $broken = @(Get-BrokenOperations $filesPath)
+    if ($FilesOnly) {
+        if ($broken.Count -gt 0) { throw "Native canary failed ($($broken -join ', ')); see the table and $runRoot" }
+        return
+    }
     $scratchPlace = Join-Path $runRoot ($runName + [IO.Path]::GetExtension($Place))
     Copy-Item -LiteralPath $Place -Destination $scratchPlace
     # Renium's launcher preserves foreground ownership; no Start-Process focus race.

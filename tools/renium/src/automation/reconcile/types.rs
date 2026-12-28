@@ -1037,6 +1037,11 @@ impl LastSync {
         (self.files()).is_some_and(|files| files.hashes.contains_key(path))
     }
 
+    /// `SyncedFiles::had_text` of it.
+    pub(crate) fn had_text(&self, path: &Path, text: &[u8]) -> bool {
+        (self.files()).is_some_and(|files| files.had_text(path, text))
+    }
+
     /// The store at `path` as Studio still has it but for its own changes.
     pub(super) fn store_at(&self, path: &Path) -> Option<FileBytes> {
         self.files().filter(|_| !self.sent)?.kept(path)

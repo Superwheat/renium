@@ -4059,6 +4059,21 @@ pub(super) fn pulled_over(
         }
         pulled.entries.insert(to, entry);
     }
+    // A script whose lines only end in another way stays as the file has it.
+    let text = |entry: &SnapshotEntry| match entry {
+        SnapshotEntry::File(bytes) => Some(bytes.clone()),
+        _ => None,
+    };
+    for (path, entry) in &mut pulled.entries {
+        if super::is_source_path(path)
+            && let Some(held) = files.entries.get(path)
+            && let (Some(ours), Some(taken)) = (text(held), text(entry))
+            && crate::system::text::normalized_source_bytes(&ours)
+                .eq(crate::system::text::normalized_source_bytes(&taken))
+        {
+            *entry = held.clone();
+        }
+    }
     Ok(pulled)
 }
 

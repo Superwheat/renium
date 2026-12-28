@@ -638,9 +638,9 @@ pub(crate) fn compact_row(
     let mut keys_hasher = fixed_identity_hasher();
     let mut strict_hasher = fixed_identity_hasher();
     let mut reflexive = true;
-    let mut may_gain_values = lacks_mesh_volume(&instance.class_name, |name| {
-        instance.properties.contains_key(name)
-    });
+    let has = |name: &str| instance.properties.contains_key(name);
+    let mut may_gain_values =
+        lacks_mesh_volume(&instance.class_name, has) || lacks_lighting(&instance.class_name, has);
     let mut has_ref = false;
     let is_root = instance.parent_index.is_none();
     let mut kept_props = Map::new();
@@ -9924,18 +9924,15 @@ pub(crate) fn reconciliation_property_is_unreadable(
 // settings without a plugin API arrive only through a native capture, so they
 // compare when both records carry them and say nothing when one lacks them.
 /// Fields a Studio capture or a file may leave out without saying anything
-/// about them: Studio fills the Lighting fields in when a place saved before
-/// they existed loads, never captures Workspace's pivot, and reports a gui's
-/// InputSinkEnabled only on some builds. A push never resets them, and a
-/// missing capture value cannot verify them; explicit captured values still
-/// must match. The first pairing does not compare them one-sided.
+/// about them: Studio fills in `LATER_LIGHTING`, never captures Workspace's
+/// pivot, and reports a gui's InputSinkEnabled only on some builds. A push
+/// never resets them, and a missing capture value cannot verify them; explicit
+/// captured values still must match. The first pairing does not compare them
+/// one-sided, and a pull writes the lighting that a file lacks.
 pub(crate) fn capture_may_omit(class_name: &str, name: &str) -> bool {
     name == "InputSinkEnabled"
-        || matches!(
-            (class_name, name),
-            ("Lighting", "LightingStyle" | "PrioritizeLightingQuality")
-                | ("Workspace", "WorldPivot")
-        )
+        || (class_name, name) == ("Workspace", "WorldPivot")
+        || class_name == "Lighting" && LATER_LIGHTING.contains(&name)
 }
 
 pub(crate) fn reconciliation_property_is_unknown_when_absent(
@@ -10453,9 +10450,9 @@ fn align_equivalent_property_map_values(
     }
 }
 
-/// True when an equivalent observed document carries nested enum types or
-/// volumes of meshes that the stored reference lacks, so the store is worth
-/// rewriting.
+/// True when an equivalent observed document carries nested enum types,
+/// volumes of meshes or lighting that the stored reference lacks, so the store
+/// is worth rewriting.
 fn document_adds_values(reference: &SettingsBytecode, observed: &SettingsBytecode) -> bool {
     let observed_by_id = observed
         .instances
@@ -10498,11 +10495,25 @@ fn instance_adds_values(
             })
         })
     };
+    let class = &reference.class_name;
+    let has = |name: &str| reference.properties.contains_key(name);
+    let lights = |name: &&str| {
+        let given = observed.properties.get(*name).filter(|_| !has(name));
+        given.is_some_and(|value| !reconciliation_property_value_is_default(class, name, value))
+    };
     adds(&reference.properties, &observed.properties)
         || adds(&reference.attributes, &observed.attributes)
-        || lacks_mesh_volume(&reference.class_name, |name| {
-            reference.properties.contains_key(name)
-        }) && observed.properties.contains_key("UnscaledVolume")
+        || lacks_mesh_volume(class, has) && observed.properties.contains_key("UnscaledVolume")
+        || lacks_lighting(class, has) && LATER_LIGHTING.iter().any(lights)
+}
+
+/// What Studio fills in when it opens a place saved before Lighting had these.
+const LATER_LIGHTING: [&str; 2] = ["LightingStyle", "PrioritizeLightingQuality"];
+
+/// Whether an instance that `has` these properties is a Lighting without all
+/// of `LATER_LIGHTING`.
+fn lacks_lighting(class_name: &str, has: impl Fn(&str) -> bool) -> bool {
+    class_name == "Lighting" && !LATER_LIGHTING.into_iter().all(has)
 }
 
 /// What the engine works out of a mesh when it loads it, and keeps with the
@@ -10781,6 +10792,17 @@ mod tests {
         let mesh = json!({"MeshId": "rbxassetid://5"});
         let mut loaded = mesh.clone();
         loaded["UnscaledVolume"] = json!(2.0);
+        let lighting = json!({"Brightness": 2.0});
+        let mut opened = lighting.clone();
+        opened["PrioritizeLightingQuality"] = json!(false);
+        assert!(matches!(
+            align_settings_bytes_to_reference(
+                &store("Lighting", lighting.clone()),
+                &store("Lighting", opened.clone())
+            ),
+            Ok(SettingsAlignment::Equivalent)
+        ));
+        opened["PrioritizeLightingQuality"] = json!(true);
         for (class, files, studio) in [
             (
                 "StyleRule",
@@ -10788,6 +10810,7 @@ mod tests {
                 json!({ "Properties": typed }),
             ),
             ("MeshPart", mesh, loaded),
+            ("Lighting", lighting, opened),
         ] {
             let [files, observed] = [files, studio.clone()].map(|side| store(class, side));
             let align = |files: &[u8], studio: &[u8]| {

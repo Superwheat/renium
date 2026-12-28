@@ -1345,7 +1345,11 @@ fn wait_until_written(
                 let left = closed.err().map_or_else(String::new, |error| {
                     format!(". Studio's box about it is still open: {error:#}")
                 });
-                bail!("Studio could not save the place. {reason}{left}");
+                let free = free_megabytes(file).map_or_else(String::new, |free| {
+                    format!(". Its disk has {free:.0} MB free")
+                });
+                let reason = reason.trim_end_matches('.');
+                bail!("Studio could not save the place. {reason}{free}{left}");
             }
             log_read = Instant::now();
         }
@@ -1375,6 +1379,42 @@ fn place_written_since(file: &Path, before: std::time::SystemTime) -> std::io::R
     let mut end = Vec::new();
     place.read_to_end(&mut end)?;
     Ok(end.trim_ascii_end().ends_with(b"</roblox>"))
+}
+
+/// What this user can still write to the disk of a file.
+fn free_megabytes(file: &Path) -> Option<f64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let folder: Vec<u16> = (file.parent()?.as_os_str().encode_wide())
+            .chain([0])
+            .collect();
+        let mut free = 0_u64;
+        // SAFETY: the name ends with a zero, and only `free` is written.
+        let read = unsafe {
+            GetDiskFreeSpaceExW(
+                folder.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (read != 0).then_some(free as f64 / 1e6)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
+        // SAFETY: the name ends with a zero, and `disk` takes the whole answer.
+        let (read, disk) = unsafe {
+            let mut disk = std::mem::zeroed::<libc::statvfs>();
+            (libc::statvfs(name.as_ptr(), &mut disk), disk)
+        };
+        (read == 0).then_some(disk.f_bavail as f64 * disk.f_frsize as f64 / 1e6)
+    }
 }
 
 /// When a file was written, as its folder tells it: Studio cannot replace a
@@ -7010,7 +7050,7 @@ mod tests {
         studio.kill().unwrap();
         studio.wait().unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
-        let said = "Studio could not save the place. Failed to save it.";
+        let said = "Studio could not save the place. Failed to save it. Its disk has ";
         assert!(failed.to_string().starts_with(said), "{failed}");
         assert!(took < Duration::from_secs(20), "{took:?}");
     }

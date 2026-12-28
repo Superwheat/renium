@@ -29,7 +29,7 @@ static Process run(Arguments arguments, HANDLE* group = nullptr)
     std::wstring text = join(arguments);
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
-    CreateProcessW(nullptr, text.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &startup, &process);
+    CreateProcessW(nullptr, text.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
     if (group)
         AssignProcessToJobObject(*group = CreateJobObjectW(nullptr, nullptr), process.hProcess);
     ResumeThread(process.hThread);
