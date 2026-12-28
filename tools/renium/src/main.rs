@@ -1373,23 +1373,6 @@ fn is_mcp_child() -> bool {
     std::env::var_os("RENIUM_VIA_MCP").is_some()
 }
 
-fn has_agent_env() -> bool {
-    const VARS: [&str; 10] = [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CODEX_THREAD_ID",
-        "T3_ACP_MCP_NODE",
-        "T3_ACP_MCP_CALL",
-        "ANTIGRAVITY_AGENT",
-        "CURSOR_AGENT",
-        "OPENCODE",
-        "WINDSURF_AGENT",
-        "GEMINI_CLI",
-    ];
-    VARS.iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
 fn format_mcp_auto_notice(
     registration: &app::mcp::register::Registration,
     executable: &Path,
@@ -1421,7 +1404,10 @@ fn ensure_agent_mcp_registered() {
     };
     let registration = app::mcp::register::install(&executable);
     if update::can_emit_stderr_advice()
-        && let Some(notice) = format_mcp_auto_notice(&registration, &executable, has_agent_env())
+        && let Some(notice) = {
+            let agent = project::workflows::an_agent_runs_this();
+            format_mcp_auto_notice(&registration, &executable, agent)
+        }
     {
         eprintln!("{notice}");
     }

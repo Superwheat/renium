@@ -28,6 +28,11 @@ pub(crate) struct VcInitArgs {
     )]
     pub(crate) remote: Option<String>,
     #[arg(
+        help = "Also write a GitHub workflow that tells on each pull request what it changes in the game",
+        long
+    )]
+    pub(crate) github: bool,
+    #[arg(
         help = "Git executable",
         long,
         value_name = "COMMAND",

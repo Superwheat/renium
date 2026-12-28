@@ -38,7 +38,7 @@ use crate::snapshot::refs::{
     InstanceNames, remap_store_reference_ids, stabilize_record_references, store_service,
 };
 use crate::system::files::{
-    fnv1a_hex, read_if_there, resolve_link_project_root, strip_extended_prefix,
+    atomic_write_file, fnv1a_hex, read_if_there, resolve_link_project_root, strip_extended_prefix,
     write_bytes_if_changed, write_shared_file,
 };
 use crate::system::tools::{hidden_command, run_git_bytes, run_git_checked};
@@ -69,6 +69,9 @@ const VC_GITATTRIBUTES_TEMPLATE: &str = "\
 *.mp3 binary
 *.ogg binary
 ";
+
+/// The GitHub workflow that tells on a pull request what changes in the game.
+const GAME_CHANGES: &str = include_str!("game-changes.yml");
 
 const VC_GITIGNORE_LINES: &[&str] = &[
     "/*.rbxl",
@@ -231,6 +234,11 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
     let renium_ignore_updated =
         !append_missing_lines(&renium_ignore_path, None, RENIUM_DIR_GITIGNORE.lines())?.is_empty();
 
+    let workflow = args
+        .github
+        .then(|| tell_changes_on_github(&args.git_path, &project_root))
+        .transpose()?;
+
     let mut git_initialized = false;
     let mut git_configured = false;
     let mut git_root = Value::Null;
@@ -328,7 +336,31 @@ pub(crate) fn set_up_git(args: &VcInitArgs) -> Result<Value> {
         "gitConfigured": git_configured,
         "gitRoot": git_root,
         "remote": remote,
+        "workflow": workflow,
     }))
+}
+
+/// Writes the workflow into the repository `project_root` is in, or into that
+/// folder where it is in none yet.
+fn tell_changes_on_github(git_path: &str, project_root: &Path) -> Result<PathBuf> {
+    let asked = |what: &str| vc_run_git(git_path, &["rev-parse", what], project_root);
+    let repository = asked("--show-toplevel").map_or_else(
+        |_| project_root.to_path_buf(),
+        |top| PathBuf::from(top.trim()),
+    );
+    let folder = asked("--show-prefix").unwrap_or_default();
+    let folder = match folder.trim().trim_end_matches('/') {
+        "" => ".",
+        folder => folder,
+    };
+    let workflow = repository.join(".github/workflows/renium-game-changes.yml");
+    let text = GAME_CHANGES
+        .replace("\r\n", "\n")
+        .replace("{version}", env!("CARGO_PKG_VERSION"))
+        .replace("\"{folder}\"", &serde_json::to_string(folder)?);
+    fs::create_dir_all(workflow.parent().unwrap_or(&repository))?;
+    atomic_write_file(&workflow, text.as_bytes())?;
+    Ok(workflow)
 }
 
 /// Which part of a file `rbx v` prints: the instance at a path with what is

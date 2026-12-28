@@ -121,7 +121,7 @@ impl Mapped {
             let (source, target) = (path_slash(&source), target.join("."));
             bail!(
                 "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
-                layout.loaded.path.display()
+                layout.loaded.tree_file().display()
             );
         }
         super::config::validate_relative_portable_path(&source, "tree source")?;
@@ -613,7 +613,9 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
         }
     }
     // A library that a project around it maps leaves that one its stores.
-    if moves.is_empty() || !layout.nested && super::config::is_mapped_from_around(&layout.loaded) {
+    if moves.is_empty()
+        || !layout.nested && super::config::is_mapped_from_around(&layout.loaded.path)
+    {
         return Ok(());
     }
     // Lock both layouts so two CLI/daemon loads can resume the same migration.

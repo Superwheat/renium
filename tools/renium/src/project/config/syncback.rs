@@ -618,7 +618,7 @@ fn settle_owners(
 ) -> Result<Vec<ProjectTarget>> {
     let mut elsewhere = Vec::new();
     let named = |path: &Path| path_slash(path.strip_prefix(&loaded.root).unwrap_or(path));
-    let project = named(&loaded.path);
+    let project = named(&loaded.tree_file());
     let mut kept = Vec::with_capacity(owners.len());
     for owner in owners.drain(..) {
         let service = owner.target[0].as_str();
@@ -1151,8 +1151,7 @@ fn tell_one_way_adapters(
     studio: &Studio<'_>,
     plan: &mut ReversePlan,
 ) -> Result<()> {
-    let one_way =
-        (loaded.project.adapters.iter()).filter(|it| it.direction == AdapterDirection::ToProject);
+    let one_way = (loaded.project.adapters.iter()).filter(|it| !loaded.takes_back(it));
     for adapter in one_way {
         let target = adapter.target.segments();
         let alike = match (made.held(&target), studio.services.held(&target)) {
@@ -3340,7 +3339,7 @@ pub(super) fn watch_adapters(loaded: &LoadedProject, interval_ms: u64) -> Result
 }
 
 fn adapter_watch_inputs(loaded: &LoadedProject) -> Result<BTreeSet<PathBuf>> {
-    let mut inputs = BTreeSet::from([loaded.path.clone()]);
+    let mut inputs = loaded.own_files();
     for adapter in &loaded.project.adapters {
         if adapter.direction == AdapterDirection::FromProject {
             continue;

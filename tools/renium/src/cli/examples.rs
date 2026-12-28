@@ -367,7 +367,7 @@ A height that takes (x, z, y, material) changes the ground there is and leaves i
         "Examples:\n  rbx bpack Workspace ReplicatedStorage",
     ),
     ("sm", "Examples:\n  rbx sm -o sourcemap.json"),
-    ("vci", "Examples:\n  rbx vci"),
+    ("vci", "Examples:\n  rbx vci\n  rbx vci --github"),
     ("vct", "Examples:\n  rbx vct instances/Workspace.renium"),
     (
         "v",

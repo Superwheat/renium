@@ -829,7 +829,8 @@ fn build_args_for_watch_event(
     paths: &[PathBuf],
     typescript_config_files: &BTreeSet<PathBuf>,
 ) -> BuildArgs {
-    let project_changed = paths.contains(&absolute_path(&loaded.path));
+    let mut own = loaded.own_files().into_iter();
+    let project_changed = own.any(|file| paths.contains(&absolute_path(&file)));
     let wally_changed = project_changed
         || ["wally.toml", "wally.lock"]
             .into_iter()

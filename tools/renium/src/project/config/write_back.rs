@@ -31,7 +31,7 @@ use super::projection::{
     is_metadata_sidecar, metadata_sidecar_target, normalize_property_map, projection_field_owners,
     set_stage_properties, stage_services,
 };
-use super::projection_references::complete_outward_references;
+use super::projection_references::{complete_outward_references, rojo_references};
 use super::syncback::{
     ProjectedPart, StagedServices, export_model_json, is_nested_project_path,
     model_json_bytes_are_hierarchical, projection_copy, reverse_model_bytes, reversible_bytes,
@@ -608,7 +608,8 @@ fn before_edits(
     last_sync: &SyncedFiles,
 ) -> Result<Files> {
     let source_root = loaded.root.join(&loaded.project.source_root);
-    let project_file = loaded.path.strip_prefix(&loaded.root)?;
+    let project_file = loaded.tree_file();
+    let project_file = project_file.strip_prefix(&loaded.root)?;
     let synced = services
         .iter()
         .filter(|service| {
@@ -983,7 +984,11 @@ fn made_as_held(
         .lookups
         .get(service)
         .context("Studio has no such service")?;
-    let Some(place) = studio_place(&places[service], held, target) else {
+    let place = studio_place(&places[service], held, target);
+    if transform.is_named && place.as_ref() != Some(target) {
+        bail!("The project names the file");
+    }
+    let Some(place) = place else {
         return Ok(Files::from([(path.to_path_buf(), None)]));
     };
     let to = match place == *target {
@@ -1011,7 +1016,17 @@ fn made_as_held(
             localization_json_to_csv(contents, std::str::from_utf8(start)?)?
         }
         Some(format @ AdapterFormat::Text) => reversible_bytes(path, format, &held, root, None)?,
-        Some(AdapterFormat::ModelJson) => model_as_held(start, &made, &held, root)?,
+        Some(AdapterFormat::ModelJson) => {
+            let bytes = model_as_held(start, &made, &held, root)?;
+            let refers = |bytes: &[u8]| -> Result<bool> {
+                let model = parse_jsonc_value(std::str::from_utf8(bytes)?)?;
+                Ok(super::model_json::contains_reference_value(&model))
+            };
+            if loaded.shares_with_rojo() && refers(&bytes)? && !refers(start)? {
+                bail!("Rojo reads no reference written as a value");
+            }
+            bytes
+        }
         Some(AdapterFormat::Rbxm | AdapterFormat::Rbxmx) => {
             reverse_model_bytes(path, &held, &HashMap::new())?
         }
@@ -1135,6 +1150,8 @@ fn key_for(node: &Map<String, Value>, name: &str) -> String {
     }
     let as_others = |key: &String| match key.as_bytes() {
         [b'$', ..] => Some(dollar.clone()),
+        // Rojo knows this one in lower case only.
+        _ if name == "attributes" => None,
         [b'A'..=b'Z', ..] => Some(upper.clone()),
         _ => None,
     };
@@ -1169,9 +1186,16 @@ fn give_fields(
     let key = key_for(node, "tags");
     if (whole || node.contains_key(&key)) && !held.holds_alike(made, "Tags", false) {
         match held.instance.properties.get("Tags") {
-            Some(tags) => node.insert(key, tags.clone()),
-            None => node.remove(&key),
-        };
+            Some(tags) if node.contains_key(&key) => drop(node.insert(key, tags.clone())),
+            // Rojo reads the tags among the properties alone.
+            Some(tags) => {
+                let key = key_for(node, "properties");
+                let properties = node.entry(key).or_insert_with(|| json!({}));
+                let properties = properties.as_object_mut().context("Values are an object")?;
+                properties.insert("Tags".to_string(), tags.clone());
+            }
+            None => drop(node.remove(&key)),
+        }
     }
     Ok(())
 }
@@ -1204,11 +1228,12 @@ fn values_as_held(
             continue;
         }
         values.remove(name);
-        let single = (saved.len() == 1).then(|| saved.iter().next()).flatten();
-        let value = single.and_then(|saved| {
+        let now = saved.iter().map(|saved| {
             let value = held.alone(saved, attribute).remove(saved)?;
-            spelled(class, name, Some(was), (saved, &value))
+            Some((saved.clone(), value))
         });
+        let now = now.collect::<Option<Map<_, _>>>();
+        let value = now.and_then(|now| spelled(class, name, Some(was), &now));
         match value {
             Some(value) => drop(values.insert(name.clone(), value)),
             None => renamed.extend(saved),
@@ -1219,6 +1244,8 @@ fn values_as_held(
         false => &held.instance.properties,
     };
     if whole {
+        // What an attribute says of a reference, a property cannot change.
+        said.extend(rojo_references(&held.instance.attributes).map(|(name, _)| name.to_string()));
         let unsaid = own
             .keys()
             .filter(|name| !said.contains(*name) && !held.holds_alike(made, name, attribute));
@@ -1226,40 +1253,43 @@ fn values_as_held(
     }
     for name in renamed {
         if let Some(value) = held.alone(&name, attribute).remove(&name) {
-            let value = spelled(class, &name, None, (&name, &value)).unwrap_or(value);
+            let now = Map::from_iter([(name.clone(), value.clone())]);
+            let value = spelled(class, &name, None, &now).unwrap_or(value);
             values.insert(name, value);
         }
     }
     Ok(values)
 }
 
-/// `held`, saved under the name beside it, as a file writes it for `name`: in
-/// the form `was` has where that says it exactly.
-fn spelled(
+/// What Studio holds `now` of the property `name`, by the names it is saved
+/// under, as a file writes it: in the form `was` has where that says it
+/// exactly, else in one that Rojo reads too.
+pub(super) fn spelled(
     class: Option<&str>,
     name: &str,
     was: Option<&Value>,
-    (saved, held): (&str, &Value),
+    now: &Map<String, Value>,
 ) -> Option<Value> {
+    let (saved, held) = now.iter().next()?;
+    let saved = saved.as_str();
     let says = |value: &Value| {
         let given = Map::from_iter([(name.to_string(), value.clone())]);
-        let expected = Map::from_iter([(saved.to_string(), held.clone())]);
         let Ok(normal) = normalize_property_map(class, &given) else {
             return false;
         };
         let Some(class) = class else {
-            return reconciliation_values_map_equal(&normal, &expected);
+            return reconciliation_values_map_equal(&normal, now);
         };
         let mut instance =
             SettingsBytecodeInstance::new(String::new(), String::new(), class.to_string(), None);
-        instance.properties.clone_from(&expected);
+        instance.properties.clone_from(now);
         let mut document = SettingsBytecode {
             version: SETTINGS_BINARY_VERSION,
             instances: vec![instance],
         };
         set_stage_properties(&mut document, 0, normal).is_ok()
-            && document.instances[0].properties.len() == 1
-            && reconciliation_maps_equal(class, &document.instances[0].properties, &expected)
+            && document.instances[0].properties.len() == now.len()
+            && reconciliation_maps_equal(class, &document.instances[0].properties, now)
     };
     let mut forms = Vec::new();
     let read = match saved {
@@ -1287,7 +1317,13 @@ fn spelled(
                 .filter(|_| read.get("enumType").is_some())
                 .cloned(),
         );
-        forms.extend(numbers_of(&read));
+        let of_two = matches!(read["_type"].as_str(), Some("UDim" | "UDim2"));
+        let numbers = numbers_of(&read).filter(|_| !of_two || inner.is_some());
+        forms.extend(numbers);
+    }
+    let typed = inner.is_some_and(|was| was.get("_type").is_some());
+    if read.get("_type").is_some() && !typed {
+        forms.extend(rojo_form(class, saved, held));
     }
     forms.push(read);
     forms.push(held.clone());
@@ -1299,6 +1335,14 @@ fn spelled(
         forms.splice(0..0, wrapped);
     }
     forms.into_iter().find(says)
+}
+
+/// A value under the name of its type, as Rojo writes one that the property
+/// alone does not tell.
+fn rojo_form(class: Option<&str>, saved: &str, held: &Value) -> Option<Value> {
+    let variant = crate::rbx::encode::project_variant(class, saved, held)?;
+    let form = serde_json::to_value(&variant).ok()?;
+    Some(short(&form))
 }
 
 fn color_code(value: &Value) -> Option<Value> {

@@ -81,8 +81,89 @@ pub struct InitArgs {
         value_name = "FEATURE"
     )]
     pub with: Vec<InitFeature>,
+    #[arg(
+        help = "The Rojo project file to go by, where the folder holds several",
+        long,
+        value_name = "FILE"
+    )]
+    pub rojo: Option<PathBuf>,
+    #[arg(
+        help = "Write the guides for AI agents (AGENTS.md, CLAUDE.md, RENIUM.md and RENIUM/): auto does where an agent runs or is installed",
+        long,
+        value_enum,
+        default_value_t = Guides::Auto
+    )]
+    pub guides: Guides,
     #[arg(help = "Print the plan without writing files", long)]
     pub preview: bool,
+}
+
+/// When a project gets the guides for AI agents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Guides {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl Guides {
+    /// What the settings of the project at `root` say.
+    fn of(root: &Path) -> Self {
+        let config = config::load_merged_config(root).ok();
+        let setting = config
+            .as_ref()
+            .and_then(|config| config["agentGuides"].as_str());
+        setting
+            .and_then(|setting| Self::from_str(setting, true).ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether a project without the guides gets them, by whether an agent
+    /// is there to read them.
+    fn adds(self, for_an_agent: bool) -> bool {
+        match self {
+            Self::Auto => for_an_agent,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
+/// Whether an AI agent runs this command.
+pub(crate) fn an_agent_runs_this() -> bool {
+    const VARS: [&str; 11] = [
+        "RENIUM_VIA_MCP",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID",
+        "T3_ACP_MCP_NODE",
+        "T3_ACP_MCP_CALL",
+        "ANTIGRAVITY_AGENT",
+        "CURSOR_AGENT",
+        "OPENCODE",
+        "WINDSURF_AGENT",
+        "GEMINI_CLI",
+    ];
+    cfg!(test)
+        || VARS
+            .iter()
+            .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Writes the guides into the new project at `root`, where an agent may read
+/// them.
+pub(crate) fn guide_new_project(root: &Path) -> Result<()> {
+    let has = root.join(PROJECT_INSTRUCTIONS_FILE).is_file();
+    if has || Guides::of(root).adds(an_agent_is_here()) {
+        refresh_agent_instructions(root)?;
+    }
+    Ok(())
+}
+
+/// Whether an AI agent runs this command or is installed for this user.
+fn an_agent_is_here() -> bool {
+    an_agent_runs_this() || !crate::app::agent_hints::targets().is_empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum, PartialOrd, Ord)]
@@ -241,8 +322,9 @@ struct InitPlan {
     update: Vec<String>,
     keep: Vec<String>,
     directories: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    converted: Option<String>,
+    /// The Rojo project file the project goes by.
+    #[serde(rename = "rojoProject", skip_serializing_if = "Option::is_none")]
+    rojo_project: Option<String>,
     #[serde(rename = "leftOut", skip_serializing_if = "Vec::is_empty")]
     left_out: Vec<String>,
     /// The sources a new project file maps, each with its place in the game.
@@ -291,10 +373,18 @@ fn default_daemon_name() -> String {
 
 pub fn run_init(args: InitArgs) -> Result<()> {
     let root = absolute_path(&args.path);
-    let rojo_project = match config::renium_project_file(&root)? {
-        Some(_) => None,
-        None => config::rojo_project_in(&root)?,
+    let rojo_project = match (config::renium_project_file(&root)?, &args.rojo) {
+        (Some(project), Some(file)) => bail!(
+            "{} is there already; \"rojoProject\": \"{}\" in it, in place of its tree, has it go by that file",
+            project.display(),
+            file.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        (Some(_), None) => None,
+        (None, Some(file)) => Some(config::rojo_project_named(&root, file)?),
+        (None, None) => config::rojo_project_in(&root)?,
     };
+    let guided =
+        root.join(PROJECT_INSTRUCTIONS_FILE).is_file() || args.guides.adds(an_agent_is_here());
     let source_root = match &rojo_project {
         Some(path) => config::convert_rojo_project(path)?.source_root,
         None => detect_init_source_root(&root)?,
@@ -306,7 +396,17 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             root.display()
         );
     }
-    let mut files = init_files(&root, &source_root, &args.with, rojo_project.as_deref())?;
+    let mut files = init_files(&root, &source_root, &args, rojo_project.as_deref())?;
+    if !guided {
+        let guides = [
+            PROJECT_INSTRUCTIONS_FILE,
+            PROJECT_GUIDES_DIRECTORY,
+            "AGENTS.md",
+            "CLAUDE.md",
+        ];
+        let guides = guides.map(|name| root.join(name));
+        files.retain(|(path, _)| !guides.iter().any(|guide| path.starts_with(guide)));
+    }
     let source_directory = root.join(&source_root);
     validate_init_output_types(&files, &source_directory)?;
     // Where the project has several places, each has a project file of its own.
@@ -340,7 +440,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             .then(|| relative_display(&root, &source_directory))
             .into_iter()
             .collect(),
-        converted: rojo_project
+        rojo_project: rojo_project
             .as_deref()
             .map(|path| relative_display(&root, path)),
         left_out: match &rojo_project {
@@ -432,6 +532,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
                 git_path: "git".to_string(),
                 skip_git: false,
                 remote: None,
+                github: false,
                 pretty: false,
             })?;
         }
@@ -502,7 +603,8 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         )?;
     }
     if !holds_places {
-        let maps = plan.converted.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
+        let maps =
+            plan.rojo_project.is_none() && plan.create.iter().any(|p| p == PROJECT_FILE_NAME);
         let loaded = config::load_project(Some(&root), None).and_then(|mut loaded| {
             if maps {
                 plan.mapped = config::map_sources(&mut loaded)?;
@@ -589,9 +691,9 @@ fn format_init_plan(action: &str, plan: &InitPlan, completed: bool) -> String {
         .iter()
         .map(|(verb, paths)| format!("{verb} {}", format_init_paths(paths)));
     let parts = parts.collect::<Vec<_>>().join("; ");
-    let converted = plan.converted.as_deref().map_or(String::new(), |name| {
+    let converted = plan.rojo_project.as_deref().map_or(String::new(), |name| {
         format!(
-            ", converted {name}{}",
+            "\nGoes by {name}, which Rojo reads too: change the tree there{}",
             config::left_out_note(&plan.left_out)
         )
     });
@@ -2349,7 +2451,7 @@ fn detect_init_source_root(root: &Path) -> Result<PathBuf> {
 fn init_files(
     root: &Path,
     source_root: &Path,
-    features: &[InitFeature],
+    args: &InitArgs,
     rojo_project: Option<&Path>,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let renium_instructions = agent_instructions()?;
@@ -2360,10 +2462,7 @@ fn init_files(
         .and_then(OsStr::to_str)
         .filter(|name| !name.is_empty())
         .unwrap_or("Renium project");
-    let project = match rojo_project {
-        Some(path) => config::rojo_project_text(path)?.into_bytes(),
-        None => minimal_project_file(source_root)?,
-    };
+    let project = new_project_file(source_root, rojo_project, args.guides)?;
     let mut files = vec![
         (root.join("AGENTS.md"), agent_instructions),
         (root.join(PROJECT_INSTRUCTIONS_FILE), renium_instructions),
@@ -2381,7 +2480,7 @@ fn init_files(
             .into_iter()
             .map(|(name, content)| (root.join(PROJECT_GUIDES_DIRECTORY).join(name), content)),
     );
-    let features = features.iter().copied().collect::<BTreeSet<_>>();
+    let features = args.with.iter().copied().collect::<BTreeSet<_>>();
     if features.contains(&InitFeature::Git) {
         files.push((root.join(".gitignore"), b"build/\nnode_modules/\n".to_vec()));
     }
@@ -2425,11 +2524,23 @@ fn init_files(
     Ok(files)
 }
 
-fn minimal_project_file(source_root: &Path) -> Result<Vec<u8>> {
+/// A project file of what differs from the usual, and with `rojo_project` one
+/// that goes by that file.
+fn new_project_file(
+    source_root: &Path,
+    rojo_project: Option<&Path>,
+    guides: Guides,
+) -> Result<Vec<u8>> {
     let mut project = Map::new();
     project.insert("schemaVersion".to_string(), json!(1));
-    if source_root != Path::new("src") {
+    if let Some(name) = rojo_project.and_then(Path::file_name) {
+        project.insert("rojoProject".to_string(), json!(name.to_string_lossy()));
+    } else if source_root != Path::new("src") {
         project.insert("sourceRoot".to_string(), json!(path_text(source_root)));
+    }
+    if guides == Guides::Never {
+        let settings = json!({ "agentGuides": "never" });
+        project.insert("settings".to_string(), settings);
     }
     Ok((serde_json::to_string_pretty(&project)? + "\n").into_bytes())
 }
@@ -2440,7 +2551,8 @@ pub(crate) fn ensure_project_file(root: &Path, source_root: &Path) -> Result<Pat
     }
     let path = root.join(PROJECT_FILE_NAME);
     fs::create_dir_all(root).with_context(|| format!("Failed to create {}", root.display()))?;
-    atomic_write_file(&path, &minimal_project_file(source_root)?)?;
+    let project = new_project_file(source_root, None, Guides::Auto)?;
+    atomic_write_file(&path, &project)?;
     crate::system::listing::list_again();
     Ok(path)
 }
@@ -3127,17 +3239,10 @@ fn widest_map_line(mut lengths: Vec<usize>, mut room: usize) -> usize {
     usize::MAX
 }
 
-pub(crate) fn ensure_agent_instructions(root: &Path) -> Result<()> {
-    if root.join(PROJECT_INSTRUCTIONS_FILE).is_file() {
-        return Ok(());
-    }
-    refresh_agent_instructions(root)
-}
-
 /// Rewrites the project's guide copies when their text differs from this
 /// build's and says what it wrote; a copy that differs only in line endings
-/// (a CRLF checkout) counts as current. A command that `only_reads` puts none
-/// into a project that has none yet.
+/// (a CRLF checkout) counts as current. A Renium project that has none yet gets
+/// them from a command of an agent, unless that `only_reads`.
 pub(crate) fn refresh_outdated_agent_instructions(
     project: Option<&Path>,
     only_reads: bool,
@@ -3146,7 +3251,12 @@ pub(crate) fn refresh_outdated_agent_instructions(
         return Ok(None);
     };
     let had_guides = root.join(PROJECT_INSTRUCTIONS_FILE).exists();
-    if only_reads && !had_guides {
+    let adds = || {
+        let is_ours = config::renium_project_file(&root)
+            .is_ok_and(|project| project.is_some() || root.join(EXPERIENCE_FILE).is_file());
+        !only_reads && is_ours && Guides::of(&root).adds(an_agent_runs_this())
+    };
+    if !had_guides && !adds() {
         return Ok(None);
     }
     let same_text = |path: &Path, expected: &[u8]| {
@@ -4452,7 +4562,7 @@ mod tests {
     }
 
     #[test]
-    fn init_converts_a_rojo_project_in_place() -> Result<()> {
+    fn init_goes_by_a_rojo_project_in_place() -> Result<()> {
         let root = crate::tests::support::temp_dir("init-rojo-project");
         fs::create_dir_all(root.join("src/client"))?;
         fs::write(
@@ -4469,16 +4579,15 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: Vec::new(),
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })?;
         let project = fs::read_to_string(root.join(PROJECT_FILE_NAME))?;
         let value: serde_json::Value = serde_json::from_str(&project)?;
         assert_eq!(value["schemaVersion"], 1);
-        assert_eq!(
-            value["tree"]["StarterPlayer"]["StarterPlayerScripts"]["$className"],
-            "StarterPlayerScripts"
-        );
-        assert_eq!(value["tree"]["ReplicatedStorage"]["$path"], "src/shared");
+        assert_eq!(value["rojoProject"], "default.project.json");
+        assert_eq!(value.get("tree"), None);
         assert!(root.join(PROJECT_INSTRUCTIONS_FILE).is_file());
         let project = root.join(PROJECT_FILE_NAME);
         let refreshed = || refresh_outdated_agent_instructions(Some(&project), false);
@@ -4503,6 +4612,8 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: Vec::new(),
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })?;
         assert!(!root.join(PROJECT_FILE_NAME).exists());
@@ -4518,6 +4629,8 @@ mod tests {
             run_init(InitArgs {
                 path: root.clone(),
                 with: vec![InitFeature::Baseplate],
+                rojo: None,
+                guides: Guides::Auto,
                 preview: false,
             })
         };
@@ -4553,6 +4666,8 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: Vec::new(),
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })
         .unwrap();
@@ -4651,6 +4766,8 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: Vec::new(),
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })
         .unwrap();
@@ -4666,6 +4783,8 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: Vec::new(),
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })
         .unwrap();
@@ -4738,6 +4857,8 @@ mod tests {
         run_init(InitArgs {
             path: root.clone(),
             with: vec![InitFeature::Git],
+            rojo: None,
+            guides: Guides::Auto,
             preview: false,
         })?;
         let attributes = fs::read_to_string(root.join(".gitattributes"))?;

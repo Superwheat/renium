@@ -2,13 +2,27 @@
 
 `renium.project.jsonc` says which files become which instances. After a change run `rbx pv`: it checks the file and names what is not built, with the text to add. `rbx xp PATH` explains one path: `owned` means mapped, `ignored` blocked, and `selectedSyncRule` is the rule that won. `rbx fmt` formats the file.
 
-## Convert a Rojo project
+## A Rojo project
 
-`rbx init` in the folder converts `default.project.json` and adds the agent guides. `rbx ir --preview` only prints the result. With several project files name one: `rbx ir game.project.json --apply` (`--force` replaces a file that differs). Both name the fields Renium has no setting for, such as `servePort`. A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
+`rbx init` in the folder writes a `renium.project.jsonc` that names the Rojo file:
+
+```jsonc
+{ "schemaVersion": 1, "rojoProject": "default.project.json" }
+```
+
+`default.project.json` stays the one place for the tree, sync rules, `globIgnorePaths`, `servePlaceIds` and `blockedPlaceIds`, and Rojo goes on reading it, so teammates can use either program. Change the tree there. What only Renium knows (`settings`, `filters`, more `mounts`) goes into `renium.project.jsonc`. With several project files name one: `rbx init --rojo game.project.json`. `rbx init` and `rbx ir` name the fields Renium has no setting for.
+
+- What a pull changes in `default.project.json`, `.meta.json` and `.model.json` files is written in Rojo's forms. A reference that Rojo could not read is not written there: the pull names it.
+- A `.model.json`, `.txt` or `.csv` file that the tree names by its own `$path` takes changed values back too. When its instance is renamed or deleted in Studio, the file stays and the pull names it: change the tree then.
+- All other instances stay in `instances/`, which Rojo does not read. A teammate who syncs with Rojo needs the place itself for them, and Rojo deletes what the files do not have inside a folder mapped with `$path`: put such instances elsewhere, into a `.model.json` or `.rbxm` file, or set `"$ignoreUnknownInstances": true` on the node.
+- Only one of the two programs syncs into a Studio at a time.
+- When nobody uses Rojo any more, `rbx ir --apply` writes its whole project into `renium.project.jsonc`; then delete the Rojo file. `rbx ir --preview` only prints it. `rbx pv` tells when both files are there and differ.
+- A library project becomes `ReplicatedStorage.NAME`, and `rbx build -o lib.rbxm` builds it alone.
+- References by `Rojo_Id` and `Rojo_Target_NAME` attributes work as in Rojo, and `syncbackRules` hold for a pull (`ignoreTrees`, `ignoreProperties`).
 
 - A Renium project is one place. Give each place of a repository its own folder with its own project file. Code they share stays outside: a path such as `../../shared` cannot be mapped, so link it with `rbx lka --source ../../shared --path ReplicatedStorage.Shared` and `rbx lk` ([links](links.md)).
 - A symlink in a mapped folder is not followed: replace it with such a link, or list it in `globIgnorePaths`. pnpm writes real folders with `node-linker=hoisted` in `.npmrc`.
-- `emitLegacyScripts: false` becomes `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
+- `emitLegacyScripts: false` counts as `"exportNaming": { "serverRunContext": "Server" }`: `.server` and `.client` files are then `Script`s with that RunContext.
 - Where the tree maps `src` itself to an instance, scripts of the other services go into `services/SERVICE` (`sourceRoot`).
 
 ## Map folders to instances
@@ -51,7 +65,9 @@ Without a mapping, folders in `src/` are named like services (`sourceRoot` names
 ]
 ```
 
-`globIgnorePaths` blocks files. `filters` select instances by `glob`, `name`, `class`, `tag`, `attribute`, `property` or `id`; the last match wins. One with `property` or `attribute` concerns that field only. `direction` is `files-to-studio`, `studio-to-files` or `both` (the default).
+`globIgnorePaths` blocks files. `filters` select instances by `glob`, `name`, `class`, `isA` (a class with all that inherit from it), `tag`, `attribute`, `property` or `id`; the last match wins. One with `property` or `attribute` concerns that field only. `direction` is `files-to-studio`, `studio-to-files` or `both` (the default).
+
+`"servePlaceIds": [123]` keeps a project out of every other published place, `"blockedPlaceIds": [456]` out of the places it names. Commands then refuse a Studio with such a place.
 
 ## Properties and models as JSON files
 
@@ -78,6 +94,8 @@ rbx cfg unset liveSync.changesThreshold
 ```
 
 A setting goes to the place you stand in or name with `--place`; `--scope user`, `workspace` or `experience` reaches further. A list is written `services Workspace,Lighting`. `studioAudioMode`, `studioFpsMode`, `studioProgram` and `studioHeadlessProgram` hold for every place without `--scope` ([advanced](advanced.md), [performance](performance.md)).
+
+`agentGuides` says whether Renium keeps `AGENTS.md`, `CLAUDE.md`, `RENIUM.md` and `RENIUM/` in a project: `auto` (where a coding agent runs `rbx` or is installed), `always` or `never`.
 
 ## Import files, build adapters
 

@@ -12,7 +12,7 @@ use crate::snapshot::refs::remap_store_reference_ids;
 use crate::system::files::service_settings_path;
 
 use super::projection::{
-    clear_stage_target_children, find_document_target, normalize_property_map,
+    add_rojo_references, clear_stage_target_children, find_document_target, normalize_property_map,
     projection_settings_id, set_stage_properties, take_service_document,
 };
 use super::{keep_stage_document, parse_jsonc_value};
@@ -188,6 +188,7 @@ pub(super) fn stage_model_json(stage: &Path, target: &[String], source: &Path) -
             .with_context(|| format!("Invalid properties on {name}"))?;
         let attributes = normalize_property_map(None, &attributes)
             .with_context(|| format!("Invalid attributes on {name}"))?;
+        add_rojo_references(&mut properties, &attributes);
         let tags = match instance.get("tags") {
             Some(value) => value
                 .as_array()

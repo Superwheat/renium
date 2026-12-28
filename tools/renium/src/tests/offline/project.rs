@@ -689,7 +689,7 @@ fn import_rojo_and_init_convert_the_stock_rojo_place_project() {
     assert_eq!(converted["tree"]["Lighting"].get("$className"), None);
     let created = fx.text(&["init", &fx.path("")]);
     assert_eq!(created.error, None);
-    let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/, converted";
+    let files = "created AGENTS.md, RENIUM.md, CLAUDE.md, renium.project.jsonc, .renium/.gitignore, RENIUM/\nGoes by default.project.json, which Rojo reads too: change the tree there";
     assert!(created.stdout.contains(files), "{}", created.stdout);
     assert_eq!(
         built_instance(&fx, "Baseplate", "Anchored,CFrame,Size")["props"],
@@ -999,6 +999,149 @@ fn a_game_of_files_alone_builds_as_it_was_written() {
     }
 }
 
+const SHARED_WITH_ROJO: &str = r##"{
+  "name": "both",
+  "servePlaceIds": [12],
+  "tree": {
+    "$className": "DataModel",
+    "Lighting": {
+      "$properties": {
+        "Ambient": [0, 0.5, 1],
+        "Brightness": 2, // as in the menu
+        "Technology": "Voxel",
+        "ClockTime": 14
+      }
+    },
+    "Workspace": {
+      "$properties": { "FilteringEnabled": true },
+      "Baseplate": {
+        "$className": "Part",
+        "$properties": {
+          "Anchored": true,
+          "Color": { "Color3": [0.25, 0.5, 0.75] },
+          "Size": [512, 20, 512]
+        }
+      },
+      "Door": { "$path": "src/Door.model.json" },
+      "node_modules": { "$path": "src/node_modules.project.json" }
+    },
+    "ServerScriptService": { "Server": { "$path": "src/server" } }
+  }
+}
+"##;
+
+/// Rojo's file stays the only one with a tree: `rbx init` names it, and what
+/// changes in the place is written into it as Rojo reads it.
+#[test]
+fn a_project_can_be_used_with_rojo_and_with_renium() {
+    let fx = empty_folder("rojo-both");
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", SHARED_WITH_ROJO),
+            (
+                "src/node_modules.project.json",
+                r#"{"name": "node_modules", "tree": {"$path": {"optional": "../node_modules"}}}"#,
+            ),
+            (
+                "src/Door.model.json",
+                r#"{"className": "Model", "attributes": {"Rojo_Target_PrimaryPart": "leaf"}, "children": [
+  {"name": "Leaf", "className": "Part", "id": "leaf", "properties": {"Transparency": 0.5}},
+  {"name": "Room", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "main"}},
+  {"name": "Nobody", "className": "ObjectValue", "attributes": {"Rojo_Target_Value": "gone"}}
+]}"#,
+            ),
+            ("src/server/Main.server.luau", "print('main')\n"),
+            (
+                "src/server/Main.meta.json",
+                r#"{"attributes": {"Rojo_Id": "main"}}"#,
+            ),
+        ],
+    );
+    let created = fx.json(&["init", &fx.path("")]).ok();
+    assert_eq!(created["rojoProject"], json!("default.project.json"));
+    assert_eq!(created.get("leftOut"), None, "{created}");
+    let link: Value =
+        serde_json::from_str(&fs::read_to_string(fx.path("renium.project.jsonc")).unwrap())
+            .unwrap();
+    assert_eq!(
+        link,
+        json!({"schemaVersion": 1, "rojoProject": "default.project.json"})
+    );
+    let root = fx.path("");
+    let place = fx.path("both.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    assert!(
+        !text.contains(">node_modules<"),
+        "an optional path that is missing"
+    );
+    let referent = |class: &str, name: &str| {
+        let named = format!("<string name=\"Name\">{name}</string>");
+        text.split(&format!("<Item class=\"{class}\" referent=\""))
+            .skip(1)
+            .find(|item| item.split("<Item ").next().unwrap().contains(&named))
+            .map(|item| item.split('"').next().unwrap().to_string())
+            .unwrap_or_else(|| panic!("no {class} {name}"))
+    };
+    for (property, to) in [
+        ("PrimaryPart", referent("Part", "Leaf")),
+        ("Value", referent("Script", "Main")),
+    ] {
+        let written = format!("<Ref name=\"{property}\">{to}</Ref>");
+        assert!(text.contains(&written), "{written}");
+    }
+
+    let changed = text
+        .replace("name=\"Brightness\">2<", "name=\"Brightness\">5<")
+        .replace("name=\"Transparency\">0.5<", "name=\"Transparency\">0.25<");
+    assert_ne!(changed, text);
+    fs::write(&place, changed).unwrap();
+    fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let read = |file: &str| fs::read_to_string(fx.path(file)).unwrap();
+    assert_eq!(
+        read("default.project.json"),
+        SHARED_WITH_ROJO.replace("\"Brightness\": 2", "\"Brightness\": 5")
+    );
+    let door: Value = serde_json::from_str(&read("src/Door.model.json")).unwrap();
+    assert_eq!(
+        door["children"][0]["properties"],
+        json!({"Transparency": 0.25})
+    );
+    assert_eq!(door.get("properties"), None, "{door}");
+    assert_eq!(
+        link,
+        serde_json::from_str::<Value>(&read("renium.project.jsonc")).unwrap()
+    );
+
+    // Beside the folder of the project that maps it.
+    write_files(&fx, &[("node_modules/Kit.luau", "return 'kit'\n")]);
+    assert_eq!(
+        built_instance(&fx, "Kit", "Source")["path"],
+        json!(["Workspace", "node_modules", "Kit"])
+    );
+
+    // One that drops Rojo gets the whole project into its own file.
+    fx.json(&["ir", &root, "--apply"]).ok();
+    let own: Value = serde_json::from_str(&read("renium.project.jsonc")).unwrap();
+    assert_eq!(own.get("rojoProject"), None);
+    assert_eq!(own["servePlaceIds"], json!([12]));
+    assert_eq!(
+        fx.json(&["pv", "--project", &root]).ok()["warning"],
+        Value::Null
+    );
+    write_files(
+        &fx,
+        &[(
+            "default.project.json",
+            &read("default.project.json").replace("\"Server\"", "\"Host\""),
+        )],
+    );
+    let warned = fx.json(&["pv", "--project", &root]).ok()["warning"].to_string();
+    assert!(warned.contains("map different things"), "{warned}");
+}
+
 #[test]
 fn a_converted_rojo_project_builds_what_rojo_builds() {
     let fx = empty_folder("rojo-same");
@@ -1011,7 +1154,7 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
                     {"pattern": "*.note", "use": "text", "suffix": ".note"},
                     {"pattern": "**/*.note", "use": "ignore"},
                     {"pattern": "*.luax", "use": "moduleScript", "suffix": ".luax"},
-                    {"pattern": "src/gone/*.csv", "use": "text"}
+                    {"pattern": "src/server/gone/*.csv", "use": "text"}
                 ], "tree": {"$className": "DataModel",
                     "ReplicatedStorage": {"Packages": {"$path": "Packages"}, "Absent": {"$path": {"optional": "absent"}}},
                     "ServerScriptService": {"Server": {"$path": "src/server"}}
@@ -1039,17 +1182,14 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
                 "src/server/init.meta.json",
                 r#"{"properties": {"Disabled": true}}"#,
             ),
+            ("src/server/gone/Left.csv", "Key\n"),
             ("src/unmapped/Left.luau", "return {}\n"),
         ],
     );
     let created = fx.json(&["init", &fx.path("")]).ok();
-    let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map them in renium.project.jsonc: \"tree\": {\"ReplicatedStorage\":{\"unmapped\":{\"$path\":\"src/unmapped\"}}}";
+    let left_out = "Not built, as no service holds them: src/unmapped. Move them into a service folder such as src/ServerScriptService, or map them in default.project.json: \"tree\": {\"ReplicatedStorage\":{\"unmapped\":{\"$path\":\"src/unmapped\"}}}";
     assert_eq!(created["warning"], json!(left_out));
-    let dropped = [
-        "servePort 34873",
-        "syncRules pattern \"src/gone/*.csv\", as patterns here match instance paths such as ServerScriptService/Main.txt",
-    ];
-    assert_eq!(created["leftOut"], json!(dropped));
+    assert_eq!(created.get("leftOut"), None);
     let root = fx.path("");
     let store = fx.path("instances/ServerScriptService.renium");
     fx.text(&["ba", "-f", &store, "-n", "Extra", "-c", "Folder"])
@@ -1104,6 +1244,8 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         ("ServerScriptService/Server/Hud", "Script"),
         ("ServerScriptService/Server/Rule", "StringValue"),
         ("ServerScriptService/Server/Shaped", "ModuleScript"),
+        ("ServerScriptService/Server/gone", "Folder"),
+        ("ServerScriptService/Server/gone/Left", "StringValue"),
     ];
     instances.sort();
     assert_eq!(
@@ -1166,9 +1308,12 @@ fn a_converted_rojo_project_builds_what_rojo_builds() {
         ],
     );
     let refused = several.text(&["init", &several.path("")]).err();
-    let choose = "game.project.json, lobby.project.json. Convert the one to use, as in `rbx ir ";
+    let choose = "game.project.json, lobby.project.json. Name the one to go by, as in `rbx init ";
     assert!(refused.contains(choose), "{refused}");
     assert!(!several.exists("renium.project.jsonc"));
+    let chosen = ["init", &several.path(""), "--rojo", "lobby.project.json"];
+    let chosen = several.json(&chosen).ok();
+    assert_eq!(chosen["rojoProject"], json!("lobby.project.json"));
 
     let place = fx.path("built.rbxl");
     for (tree, reason) in [

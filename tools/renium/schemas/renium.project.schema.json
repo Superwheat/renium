@@ -17,6 +17,25 @@
       "type": "string",
       "minLength": 1
     },
+    "rojoProject": {
+      "description": "The Rojo project file beside this one that holds the tree.",
+      "type": "string",
+      "minLength": 1
+    },
+    "servePlaceIds": {
+      "description": "The only published places the project goes into.",
+      "type": "array",
+      "items": {
+        "type": "integer"
+      }
+    },
+    "blockedPlaceIds": {
+      "description": "Published places the project never goes into.",
+      "type": "array",
+      "items": {
+        "type": "integer"
+      }
+    },
     "sourceRoot": {
       "type": "string",
       "default": "src"
@@ -319,6 +338,10 @@
         "class": {
           "type": "string"
         },
+        "isA": {
+          "description": "A class with all that inherit from it.",
+          "type": "string"
+        },
         "tag": {
           "type": "string"
         },
@@ -346,6 +369,11 @@
         {
           "required": [
             "class"
+          ]
+        },
+        {
+          "required": [
+            "isA"
           ]
         },
         {

@@ -338,10 +338,18 @@ pub struct ReniumProject {
     pub schema_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The Rojo project file beside this one that says which files become
+    /// which instances, so that Rojo and Renium go by the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rojo_project: Option<PathBuf>,
     #[serde(skip_serializing_if = "is_default_source_root")]
     pub source_root: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_target: Option<ProjectTarget>,
+    /// The source root is a Rojo `$path` that may be missing, and with it the
+    /// instance the project describes.
+    #[serde(skip)]
+    pub optional_root: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub root: ProjectNode,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -356,6 +364,12 @@ pub struct ReniumProject {
     pub glob_ignore_paths: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<FilterRule>,
+    /// The published places the project syncs with, any where it is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serve_place_ids: Option<Vec<i64>>,
+    /// Published places the project never syncs with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_place_ids: Vec<i64>,
     #[serde(skip_serializing_if = "is_default")]
     pub script_extension: ScriptExtensionPolicy,
     #[serde(skip_serializing_if = "is_default")]
@@ -365,6 +379,128 @@ pub struct ReniumProject {
 }
 
 impl ReniumProject {
+    /// A Rojo project with what this one, which goes by it, says beside it.
+    fn on_top_of(self, rojo: Self) -> Self {
+        fn both<T>(mut first: Vec<T>, then: Vec<T>) -> Vec<T> {
+            first.extend(then);
+            first
+        }
+        Self {
+            name: self.name.or(rojo.name),
+            source_root: match is_default_source_root(&self.source_root) {
+                true => rojo.source_root,
+                false => self.source_root,
+            },
+            build_target: self.build_target.or(rojo.build_target),
+            optional_root: rojo.optional_root,
+            root: rojo.root,
+            tree: rojo.tree,
+            mounts: both(rojo.mounts, self.mounts),
+            adapters: both(rojo.adapters, self.adapters),
+            sync_rules: both(rojo.sync_rules, self.sync_rules),
+            glob_ignore_paths: both(rojo.glob_ignore_paths, self.glob_ignore_paths),
+            filters: both(rojo.filters, self.filters),
+            export_naming: match is_default(&self.export_naming) {
+                true => rojo.export_naming,
+                false => self.export_naming,
+            },
+            serve_place_ids: self.serve_place_ids.or(rojo.serve_place_ids),
+            blocked_place_ids: both(rojo.blocked_place_ids, self.blocked_place_ids),
+            ..self
+        }
+    }
+
+    /// Why this project does not go into the published place `place_id`, if
+    /// it does not. One that is not published has no ID.
+    pub(crate) fn refuses_place(&self, place_id: i64) -> Option<&'static str> {
+        let named = |ids: &[i64]| ids.contains(&place_id);
+        if place_id == 0 {
+            None
+        } else if named(&self.blocked_place_ids) {
+            Some("blockedPlaceIds names it")
+        } else if self
+            .serve_place_ids
+            .as_deref()
+            .is_some_and(|ids| !named(ids))
+        {
+            Some("servePlaceIds does not name it")
+        } else {
+            None
+        }
+    }
+
+    /// The folder that has all files of a project in another one at `root`,
+    /// which may reach beside its own folder (`../node_modules`) but not out of
+    /// the project around it. Its paths then start there. None where its own
+    /// folder has them.
+    fn around_its_files(&mut self, root: &Path) -> Option<PathBuf> {
+        fn plain(path: &Path) -> PathBuf {
+            let mut plain = PathBuf::new();
+            for part in path.components() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir if plain.file_name().is_some() => _ = plain.pop(),
+                    part => plain.push(part),
+                }
+            }
+            plain
+        }
+        fn in_children(
+            children: &mut BTreeMap<String, Value>,
+            change: &mut dyn FnMut(&mut PathBuf),
+        ) {
+            for child in children.values_mut() {
+                if let Ok(mut node) = serde_json::from_value::<ProjectNode>(child.clone()) {
+                    in_node(&mut node, change);
+                    *child = json!(node);
+                }
+            }
+        }
+        fn in_node(node: &mut ProjectNode, change: &mut dyn FnMut(&mut PathBuf)) {
+            node.path.iter_mut().for_each(&mut *change);
+            in_children(&mut node.children, change);
+        }
+        let mut each = |change: &mut dyn FnMut(&mut PathBuf)| {
+            change(&mut self.source_root);
+            self.tree
+                .values_mut()
+                .for_each(|node| in_node(node, change));
+            let mounts = self.mounts.iter_mut().map(|mount| &mut mount.source);
+            let adapters = self.adapters.iter_mut().map(|adapter| &mut adapter.source);
+            mounts.chain(adapters).for_each(change);
+        };
+        let mut above = 0;
+        each(&mut |path| {
+            let parts = plain(path);
+            let up = parts
+                .components()
+                .take_while(|part| *part == Component::ParentDir);
+            above = above.max(up.count());
+        });
+        let own = absolute_path(root);
+        let around = own.ancestors().nth(above).filter(|_| above > 0)?;
+        let is_within = around.ancestors().any(|folder| {
+            matches!(renium_project_file(folder), Ok(Some(_)))
+                || default_project_in(folder).is_some()
+        });
+        let below = own.strip_prefix(around).ok().filter(|_| is_within)?;
+        each(&mut |path| {
+            if path.is_relative() {
+                *path = plain(&below.join(&*path));
+            }
+        });
+        for glob in &mut self.glob_ignore_paths {
+            let (not, pattern) = match glob.strip_prefix('!') {
+                Some(pattern) => ("!", pattern),
+                None => ("", glob.as_str()),
+            };
+            if !pattern.starts_with("**/") {
+                *glob = format!("{not}{}/{pattern}", path_slash(below));
+            }
+        }
+        Some(around.to_path_buf())
+    }
+
     /// Moves the folders of the services out of a source root that the tree or
     /// a mount maps to an instance, which would get their scripts too.
     fn keep_services_apart(&mut self) {
@@ -389,8 +525,10 @@ impl Default for ReniumProject {
             schema: Some(PROJECT_SCHEMA_URL.to_string()),
             schema_version: PROJECT_SCHEMA_VERSION,
             name: None,
+            rojo_project: None,
             source_root: PathBuf::from("src"),
             build_target: None,
+            optional_root: false,
             root: ProjectNode::default(),
             tree: BTreeMap::new(),
             mounts: Vec::new(),
@@ -398,6 +536,8 @@ impl Default for ReniumProject {
             sync_rules: Vec::new(),
             glob_ignore_paths: Vec::new(),
             filters: Vec::new(),
+            serve_place_ids: None,
+            blocked_place_ids: Vec::new(),
             script_extension: ScriptExtensionPolicy::default(),
             export_naming: ExportNaming::default(),
             settings: Value::Object(Map::new()),
@@ -486,7 +626,7 @@ pub enum AdapterDirection {
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct FilterRule {
     #[serde(skip_serializing_if = "is_default")]
     pub action: FilterAction,
@@ -498,6 +638,9 @@ pub struct FilterRule {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
+    /// A class with all that inherit from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_a: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -966,6 +1109,33 @@ impl LoadedProject {
             owners: Default::default(),
         }
     }
+
+    /// The file with the tree of the project: the Rojo project where the
+    /// project goes by one.
+    pub(crate) fn tree_file(&self) -> Cow<'_, Path> {
+        match &self.project.rojo_project {
+            Some(file) => Cow::Owned(self.root.join(file)),
+            None => Cow::Borrowed(&self.path),
+        }
+    }
+
+    /// The files that say how the project is laid out.
+    pub(crate) fn own_files(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::from([self.path.clone(), self.tree_file().into_owned()])
+    }
+
+    /// Whether Rojo reads the tree of the project too.
+    pub(crate) fn shares_with_rojo(&self) -> bool {
+        is_rojo_project(&self.tree_file())
+    }
+
+    /// Whether what Studio holds goes back into the file of `adapter`. A Rojo
+    /// project tells no direction.
+    pub(crate) fn takes_back(&self, adapter: &AdapterSpec) -> bool {
+        let is_reversible = || adapter_format(adapter).is_ok_and(|it| it.is_reversible());
+        adapter.direction != AdapterDirection::ToProject
+            || self.shares_with_rojo() && is_reversible()
+    }
 }
 
 pub struct ProjectionStage {
@@ -999,6 +1169,10 @@ struct StageRecord {
     adopted: HashSet<String>,
     /// The other services its files refer to by path.
     outward: BTreeSet<String>,
+    /// Whether they refer to an instance by a Rojo id that this service does
+    /// not have.
+    #[serde(default)]
+    outward_by_id: bool,
     /// Whether the staged store is more than the bytes of one store.
     composed: bool,
     /// The staged stores, changed here until the service is complete.
@@ -1068,6 +1242,9 @@ struct ProjectionTransform {
     script_class_name: Option<Cow<'static, str>>,
     /// What the file is where it is no script.
     format: Option<AdapterFormat>,
+    /// Whether the project names the file, which then has to stay there.
+    #[serde(default)]
+    is_named: bool,
 }
 
 impl ProjectionTransform {
@@ -1459,8 +1636,10 @@ fn project_watch_inputs_into(
     if !visited.insert(project_path.clone()) {
         return Ok(());
     }
-    inputs.files.insert(project_path.clone());
-    inputs.full_push.insert(project_path);
+    let own = loaded.own_files().into_iter();
+    let own = own.map(|file| absolute_path(&file)).collect::<Vec<_>>();
+    inputs.files.extend(own.iter().cloned());
+    inputs.full_push.extend(own);
     let source_root = absolute_path(&loaded.root.join(&loaded.project.source_root));
     inputs.directories.insert(source_root.clone());
     inputs.full_push.insert(source_root);
@@ -1528,6 +1707,10 @@ pub fn project_config_paths(loaded: &LoadedProject) -> Result<Vec<PathBuf>> {
             return Ok(());
         }
         paths.insert(project_path);
+        if loaded.project.rojo_project.is_some() {
+            let file = loaded.tree_file();
+            paths.insert(fs::canonicalize(&file).unwrap_or_else(|_| absolute_path(&file)));
+        }
         for (_, node) in project_tree_nodes(&loaded.project.tree) {
             if let Some(path) = node.path {
                 let path = loaded.root.join(path);
@@ -1637,7 +1820,8 @@ pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
 fn maps_folder_projects(loaded: &LoadedProject) -> Result<bool> {
     let mut nested = false;
     for rule in &loaded.project.sync_rules {
-        if projection::sync_rule_matches(rule, Path::new("default.project.json"))? {
+        let file = Path::new("default.project.json");
+        if projection::sync_rule_matches(rule, file, file)? {
             nested = projection::normalize_sync_middleware(&rule.middleware) == "nested-project";
         }
     }
@@ -2160,9 +2344,7 @@ pub(crate) fn scripts_of_folder<T>(
             };
         for staged in &staged {
             let staged = staged.join(path.strip_prefix(folder)?);
-            for rule in &project.sync_rules {
-                taken = taken || projection::sync_rule_matches(rule, &staged)?;
-            }
+            taken = taken || projection::matching_sync_rule(loaded, &staged, &path)?.is_some();
         }
         if !taken {
             kept.push((path, file));
@@ -2355,7 +2537,7 @@ impl FileValues {
         let mut nodes = project_tree_nodes(&loaded.project.tree);
         nodes.retain(|(_, node)| !node.properties.is_empty() || !node.attributes.is_empty());
         Self {
-            project_file: loaded.path.clone(),
+            project_file: loaded.tree_file().into_owned(),
             root_folder: crate::project::storage::source_directory(settings_file),
             above: crate::project::storage::names_above(settings_file),
             nodes,
@@ -3007,6 +3189,11 @@ pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Pa
     let loaded = load_project(args.project.as_deref().or(global_project), None)?;
     let stage = stage_to_read(&loaded, None)?;
     let projection = compile_projection(&loaded);
+    let notes = [
+        unbuilt_sources_note(&loaded, &stage)?,
+        other_rojo_note(&loaded)?,
+    ];
+    let notes = notes.into_iter().flatten().collect::<Vec<_>>();
     crate::app::output::emit_with_warning(
         json!({
             "ok": true,
@@ -3016,8 +3203,31 @@ pub fn run_validate_project(args: AdapterProjectArgs, global_project: Option<&Pa
             "project": loaded.path,
         }),
         format!("Validated {}", loaded.path.display()),
-        unbuilt_sources_note(&loaded, &stage)?,
+        (!notes.is_empty()).then(|| notes.join(" ")),
     )
+}
+
+/// Tells of a Rojo project beside the project file that says something else.
+fn other_rojo_note(loaded: &LoadedProject) -> Result<Option<String>> {
+    if loaded.project.rojo_project.is_some() || loaded.shares_with_rojo() {
+        return Ok(None);
+    }
+    let path = loaded.root.join("default.project.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let rojo = convert_rojo_project(&path)?;
+    let maps = |project: &ReniumProject| {
+        let sources = (&project.source_root, &project.tree, &project.mounts);
+        serde_json::to_value((sources, &project.adapters))
+    };
+    if maps(&rojo)? == maps(&loaded.project)? {
+        return Ok(None);
+    }
+    let file = loaded.path.file_name().unwrap_or_default().display();
+    Ok(Some(format!(
+        "{file} and default.project.json map different things, and Renium reads {file} alone. For teammates who use Rojo, write \"rojoProject\": \"default.project.json\" into {file} in place of its tree and mounts: both programs then go by one tree."
+    )))
 }
 
 pub fn run_adapters(args: AdaptersArgs, global_project: Option<&Path>) -> Result<()> {
@@ -3096,7 +3306,24 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
     } else {
         requested
     };
-    let text = rojo_project_text(&source)?;
+    // One that went by the Rojo file so far keeps what it says beside it.
+    let folder = absolute_path(&source).parent().map(Path::to_path_buf);
+    let linked = folder
+        .as_deref()
+        .and_then(|folder| renium_project_file(folder).transpose())
+        .transpose()?
+        .map(|path| Ok::<_, anyhow::Error>((load_project_schema(&path, convert_rojo_game)?, path)))
+        .transpose()?
+        .filter(|(project, _)| {
+            project.rojo_project.as_deref().map(Path::as_os_str) == source.file_name()
+        });
+    let (text, linked) = match linked {
+        Some((mut project, path)) => {
+            project.rojo_project = None;
+            (project_text(&project)?, Some(path))
+        }
+        None => (rojo_project_text(&source)?, None),
+    };
     let left_out = rojo_left_out(&source)?;
     let note = left_out_note(&left_out);
     if args.preview || !(args.apply || args.output.is_some()) {
@@ -3138,7 +3365,7 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
                 ),
             );
         }
-        if !args.force {
+        if !args.force && linked != Some(absolute_path(&output)) {
             bail!(
                 "{} already exists and differs from the conversion; use --force to replace it",
                 output.display()
@@ -3148,7 +3375,7 @@ pub fn run_import_rojo(args: ImportRojoArgs) -> Result<()> {
     atomic_write_file(&output, text.as_bytes())?;
     if !explicit_output {
         let output = absolute_path(&output);
-        crate::project::workflows::refresh_agent_instructions(
+        crate::project::workflows::guide_new_project(
             output.parent().unwrap_or_else(|| Path::new(".")),
         )?;
     }
@@ -3194,17 +3421,21 @@ pub(crate) fn rojo_left_out(source: &Path) -> Result<Vec<String>> {
     let mut fields = Vec::new();
     for (name, value) in project.as_object().into_iter().flatten() {
         match name.as_str() {
-            "$schema" | "globIgnorePaths" | "name" => {}
-            "syncRules" => {
-                let rules = value.as_array().into_iter().flatten();
-                let patterns = rules.filter_map(|rule| rule["pattern"].as_str());
-                let of_a_folder =
-                    patterns.filter(|glob| glob.contains('/') && !glob.starts_with("**/"));
-                fields.extend(of_a_folder.map(|glob| {
-                    format!("syncRules pattern \"{glob}\", as patterns here match instance paths such as ServerScriptService/Main.txt")
-                }));
-            }
+            "$schema" | "globIgnorePaths" | "name" | "syncRules" | "servePlaceIds"
+            | "blockedPlaceIds" => {}
+            // Studio and Renium find each other without an address.
+            "servePort" | "serveAddress" | "serveAllowedHosts" => {}
             "emitLegacyScripts" if value.is_boolean() => {}
+            "syncbackRules" => {
+                let rules = value.as_object().into_iter().flatten();
+                let unknown = rules.filter(|(name, value)| match name.as_str() {
+                    "ignoreTrees" | "ignoreProperties" => false,
+                    "syncCurrentCamera" => **value == Value::Bool(true),
+                    "syncUnscriptable" => **value == Value::Bool(false),
+                    _ => true,
+                });
+                fields.extend(unknown.map(|(rule, value)| format!("{name}.{rule} {value}")));
+            }
             "tree" => unknown_node_fields("tree", value, &mut fields),
             _ => fields.push(format!("{name} {value}")),
         }
@@ -3224,8 +3455,11 @@ pub(crate) fn left_out_note(left_out: &[String]) -> String {
 }
 
 pub(crate) fn rojo_project_text(source: &Path) -> Result<String> {
-    let converted = convert_rojo_project(&absolute_path(source))?;
-    let value = serde_json::to_value(&converted)?;
+    project_text(&convert_rojo_project(&absolute_path(source))?)
+}
+
+fn project_text(project: &ReniumProject) -> Result<String> {
+    let value = serde_json::to_value(project)?;
     Ok(serde_json::to_string_pretty(&value)? + "\n")
 }
 
@@ -3349,17 +3583,17 @@ pub(crate) fn mapped_parts(own: &OwnParts, looks: &mut Looks) -> Vec<MappedPart>
         let Some(file) = file else { continue };
         looks.at(&file);
         // What is wrong with it is told where the project is put together.
-        let library = load_project_schema(&file, convert_rojo_instance).ok();
-        let library = library.filter(|it| it.root.class_name.as_deref() != Some("DataModel"));
-        if let (Some(library), Some(root)) = (library, file.parent())
+        let library = load_instance_project(&file).ok();
+        let library = library.filter(|(it, _)| it.root.class_name.as_deref() != Some("DataModel"));
+        if let Some((library, root)) = library
             && read.insert(file.clone())
         {
-            let mut inside = parts_of(&library, &mapped.target, root);
+            let mut inside = parts_of(&library, &mapped.target, &root);
             inside.retain(|it| validate_relative_portable_path(&it.source, "").is_ok());
             sources.append(&mut inside);
             if looks.at(&root.join(&library.source_root)) == Some(true) {
                 next -= 1;
-                sources[next].root = root.to_path_buf();
+                sources[next].root = root;
                 sources[next].source = library.source_root;
             }
         }
@@ -3379,23 +3613,28 @@ pub(crate) fn maps_project(outer: &LoadedProject, path: &Path) -> bool {
         || service.is_some_and(crate::rbx::model::is_service_class)
 }
 
-/// Whether a project in a folder around `loaded` maps it.
-pub(crate) fn is_mapped_from_around(loaded: &LoadedProject) -> bool {
-    loaded.root.ancestors().skip(1).any(|folder| {
+/// Whether a project in a folder around the one of the project file at `path`
+/// maps it.
+pub(crate) fn is_mapped_from_around(path: &Path) -> bool {
+    path.ancestors().skip(2).any(|folder| {
         let outer = own_project_file(folder).ok().flatten().and_then(|path| {
             let project = load_project_schema(&path, convert_rojo_game).ok()?;
             Some(LoadedProject::new(path, folder.to_path_buf(), project))
         });
-        outer.is_some_and(|outer| maps_project(&outer, &loaded.path))
+        outer.is_some_and(|outer| maps_project(&outer, path))
     })
 }
 
+/// A project in another one, and the folder that its paths start from.
+fn load_instance_project(path: &Path) -> Result<(ReniumProject, PathBuf)> {
+    let mut project = load_project_schema(path, convert_rojo_instance)?;
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let root = project.around_its_files(folder);
+    Ok((project, root.unwrap_or_else(|| folder.to_path_buf())))
+}
+
 pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
-    let project = load_project_schema(path, convert_rojo_instance)?;
-    let root = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let (project, root) = load_instance_project(path)?;
     let loaded = LoadedProject::new(path.to_path_buf(), root, project);
     super::storage::prepare(&loaded, true)?;
     Ok(loaded)
@@ -3405,15 +3644,43 @@ fn load_project_schema(
     path: &Path,
     convert_rojo: fn(&Path, Value) -> Result<ReniumProject>,
 ) -> Result<ReniumProject> {
-    let value = read_jsonc(path)?;
-    let project = if value.get("schemaVersion").is_some() {
-        serde_json::from_value(value)
-            .with_context(|| format!("Invalid Renium project schema in {}", path.display()))?
-    } else {
+    let of_rojo = |path: &Path, value| {
         convert_rojo(path, value)
-            .with_context(|| format!("Invalid Rojo project schema in {}", path.display()))?
+            .with_context(|| format!("Invalid Rojo project schema in {}", path.display()))
     };
-    Ok(project)
+    let value = read_jsonc(path)?;
+    if value.get("schemaVersion").is_none() {
+        return of_rojo(path, value);
+    }
+    let own = serde_json::from_value::<ReniumProject>(value)
+        .with_context(|| format!("Invalid Renium project schema in {}", path.display()))?;
+    let Some(file) = own.rojo_project.clone() else {
+        return Ok(own);
+    };
+    if file.components().count() != 1 || !is_rojo_project(&file) {
+        bail!(
+            "rojoProject in {} names {}; it takes the name of a Rojo project file in the same folder, such as default.project.json",
+            path.display(),
+            file.display()
+        );
+    }
+    if !own.tree.is_empty() || !is_default(&own.root) {
+        bail!(
+            "{} goes by the tree of {}, so it can have none of its own: move its \"tree\" there, or take \"rojoProject\" out",
+            path.display(),
+            file.display()
+        );
+    }
+    let source = path.with_file_name(&file);
+    if !source.is_file() {
+        bail!(
+            "{} goes by {}, which does not exist; correct \"rojoProject\" there",
+            path.display(),
+            file.display()
+        );
+    }
+    let value = read_jsonc(&source)?;
+    Ok(own.on_top_of(of_rojo(&source, value)?))
 }
 
 pub fn cache_script_naming(root: &Path, project: &ReniumProject) {
@@ -3543,9 +3810,11 @@ fn try_resolve_project_path_for_place(
     // A file in a library belongs to the project of the command that maps it.
     let project = crate::app::context::project_override().map(|project| real(&project));
     let of_library = |found: &PathBuf, folder: &Path| {
-        (is_file || *folder != *start_dir)
-            && project.as_ref() != Some(&real(found))
-            && super::storage::is_mapped_library(found)
+        // One of another name stands for an instance among the files there.
+        let is_a_file_there = || is_rojo_project(found) && default_project_in(folder).is_none();
+        project.as_ref() != Some(&real(found))
+            && ((is_file || *folder != *start_dir) && super::storage::is_mapped_library(found)
+                || is_a_file_there() && is_mapped_from_around(found))
     };
     let mut current = start_dir.clone();
     loop {
@@ -3653,6 +3922,24 @@ pub(crate) fn renium_project_file(directory: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+/// The Rojo project `file` of `directory`, given by its name or a path to it.
+pub(crate) fn rojo_project_named(directory: &Path, file: &Path) -> Result<PathBuf> {
+    let name = file.file_name().context("--rojo takes a file")?;
+    let project = absolute_path(directory).join(name);
+    let given = [directory.join(file), file.to_path_buf()];
+    if !is_rojo_project(&project)
+        || !project.is_file()
+        || !given.iter().any(|given| absolute_path(given) == project)
+    {
+        bail!(
+            "{} is no Rojo project file in {}",
+            file.display(),
+            directory.display()
+        );
+    }
+    Ok(project)
+}
+
 /// The Rojo project of a folder: its default.project.json, as in Rojo, or the
 /// only one there is.
 pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
@@ -3667,12 +3954,18 @@ pub(crate) fn rojo_project_in(directory: &Path) -> Result<Option<PathBuf>> {
             .filter_map(|path| path.file_name()?.to_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let here = env::current_dir().unwrap_or_default();
-        let first = projects[0].strip_prefix(here).unwrap_or(&projects[0]);
+        let first = projects[0].file_name().unwrap_or_default();
+        let current = env::current_dir().unwrap_or_default();
+        let here = match directory.strip_prefix(current) {
+            Ok(here) if here.as_os_str().is_empty() => Path::new("."),
+            Ok(here) => here,
+            Err(_) => &directory,
+        };
         bail!(
-            "{} holds several Rojo projects: {names}. Convert the one to use, as in `rbx ir {} --apply`",
+            "{} holds several Rojo projects: {names}. Name the one to go by, as in `rbx init {} --rojo {}`",
             directory.display(),
-            path_word(first)
+            path_word(here),
+            path_word(Path::new(first))
         );
     }
     Ok(projects.pop())
@@ -4005,6 +4298,11 @@ fn filter_matches(
     {
         return Ok(false);
     }
+    if let Some(class) = rule.is_a.as_deref()
+        && !crate::bytecode::inherits(candidate.class, class)
+    {
+        return Ok(false);
+    }
     if let Some(tag) = rule.tag.as_deref()
         && !candidate.tags.contains(tag)
     {
@@ -4092,6 +4390,13 @@ fn folder_name(folder: Option<&Path>) -> String {
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
+/// The `$path` of a Rojo node, and whether it may be missing.
+fn rojo_path(node: &Map<String, Value>) -> Option<(&str, bool)> {
+    let path = node.get("$path")?;
+    let optional = path.get("optional");
+    Some((optional.unwrap_or(path).as_str()?, optional.is_some()))
+}
+
 fn rojo_target(segments: &[String]) -> ProjectTarget {
     if segments.iter().any(|segment| segment.contains('.')) {
         ProjectTarget::from_parts(segments.to_vec(), Vec::new())
@@ -4116,8 +4421,9 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
         ..ReniumProject::default()
     };
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    if let Some(source_root) = tree_value.get("$path").and_then(Value::as_str) {
+    if let Some((source_root, optional)) = rojo_path(tree_value) {
         project.source_root = PathBuf::from(source_root);
+        project.optional_root = optional;
     }
     project.root = convert_rojo_node_fields(tree_value, None, None)?;
     for (name, node) in tree_value {
@@ -4144,7 +4450,45 @@ fn convert_rojo_value(path: &Path, value: &Value) -> Result<ReniumProject> {
     if object.get("emitLegacyScripts") == Some(&Value::Bool(false)) {
         project.export_naming = ExportNaming::without_legacy_scripts();
     }
+    let places = |name: &str| -> Result<Option<Vec<i64>>> {
+        let ids = object.get(name).filter(|ids| !ids.is_null()).cloned();
+        ids.map(serde_json::from_value)
+            .transpose()
+            .with_context(|| format!("{name} is a list of place IDs"))
+    };
+    project.serve_place_ids = places("servePlaceIds")?;
+    project.blocked_place_ids = places("blockedPlaceIds")?.unwrap_or_default();
+    if let Some(rules) = object.get("syncbackRules") {
+        project.filters = syncback_filters(rules);
+    }
     Ok(project)
+}
+
+/// What a pull leaves alone as `rojo syncback` does.
+fn syncback_filters(rules: &Value) -> Vec<FilterRule> {
+    let ignored = FilterRule {
+        direction: FilterDirection::StudioToFiles,
+        ..FilterRule::default()
+    };
+    let trees = json_string_array(rules.get("ignoreTrees")).unwrap_or_default();
+    let trees = trees.iter().flat_map(|tree| {
+        let tree = globset::escape(tree.trim_matches('/'));
+        [format!("{tree}/**"), tree]
+    });
+    let trees = trees.map(|glob| FilterRule {
+        glob: Some(glob),
+        ..ignored.clone()
+    });
+    let properties = rules.get("ignoreProperties").and_then(Value::as_object);
+    let properties = properties.into_iter().flatten().flat_map(|(class, names)| {
+        let names = json_string_array(Some(names)).unwrap_or_default();
+        names.into_iter().map(|property| FilterRule {
+            is_a: Some(class.clone()),
+            property: Some(property),
+            ..ignored.clone()
+        })
+    });
+    trees.chain(properties).collect()
 }
 
 fn normalize_rojo_node_value(
@@ -4241,17 +4585,13 @@ fn convert_rojo_node(
     {
         converted.class_name = Some(class_name.to_string());
     }
-    let optional = node
-        .get("$path")
-        .and_then(|path| path.get("optional"))
-        .and_then(Value::as_str);
     let mut mapped_apart = false;
-    if let Some(path) = optional.or_else(|| node.get("$path").and_then(Value::as_str)) {
+    if let Some((path, optional)) = rojo_path(node) {
         let source = PathBuf::from(path);
         let file = root.join(&source);
+        let missing = optional && !file.exists();
         let format = format_of_file(&file).filter(|_| !file.is_dir());
-        mapped_apart =
-            optional.is_some() || format.is_some() || path_extension_is(&file, &["renium"]);
+        mapped_apart = optional || format.is_some() || path_extension_is(&file, &["renium"]);
         let adapter = format.filter(|format| {
             !matches!(
                 format,
@@ -4259,7 +4599,7 @@ fn convert_rojo_node(
             )
         });
         match adapter {
-            Some(_) if optional.is_some() && !file.is_file() => {}
+            Some(_) if missing => {}
             Some(format) => project.adapters.push(AdapterSpec {
                 source,
                 target: rojo_target(segments),
@@ -4272,7 +4612,7 @@ fn convert_rojo_node(
                 source,
                 target: rojo_target(segments),
                 ownership: MountOwnership::Exclusive,
-                optional: optional.is_some(),
+                optional,
             }),
             None if source
                 != project
@@ -4282,6 +4622,9 @@ fn convert_rojo_node(
                 converted.path = Some(source);
             }
             None => {}
+        }
+        if missing && converted.class_name.is_none() && implied_class.is_none() {
+            return Ok(None);
         }
     }
     for (name, child) in node {
