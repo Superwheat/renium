@@ -69,6 +69,45 @@ for _, row in { { { SourceType = kinds.None }, "", 0 }, { content(canonical), ""
 	} })()(instance("Model"), "ExplorerIconContent", row[2], nil, stats)
 	assert(writes == row[3] and stats.propertyUpdated == writes, "only content that differs is written")
 end
+-- A whole push asks what an instance holds that a new one does not.
+first = assert(source:find("TransactionState.defaultsByClass = {}", 1, true))
+last = assert(source:find("-- The instance each change names", first, true))
+do
+	local new = { ClassName = "Part", Size = 4, Shown = 1, Destroy = function() end }
+	local reads = {}
+	local state = luau.load("local TransactionState = {}\n" .. source:sub(first, last - 1) .. "\nreturn TransactionState", { environment = {
+		Instance = { new = function() return table.clone(new) end },
+		BridgeFollowers = { isView = function() return false end },
+		ReflectionService = { GetPropertiesOfClass = function() return {} end },
+		RbxDomModule = { findCanonicalPropertyDescriptor = function() return {} end },
+		exactValuesEqual = equality.exactValuesEqual,
+		readProperty = function(held, name)
+			reads[#reads + 1] = name
+			if name == "Shown" then
+				return true, `saved {held[name]}`
+			end
+			return true, held[name]
+		end,
+	} })()
+	local ctx = {
+		getPropertySchema = function() return { { "Size" }, { "Shown" }, { "Owner" } } end,
+		serializeValue = function(value) return value end,
+	}
+	for _, row in { { {}, "" }, { { Size = 5 }, "Size=5" }, { { Shown = 2 }, "Shown=saved 2" }, { { Owner = "me" }, "Owner=me" } } do
+		local instance = table.clone(new)
+		for name, value in row[1] do
+			instance[name] = value
+		end
+		state.classDefaults("Part", ctx)
+		table.clear(reads)
+		local told = {}
+		for name, value in state.heldValues(instance, { "*" }, ctx).values or {} do
+			told[#told + 1] = `{name}={value}`
+		end
+		assert(table.concat(told, " ") == row[2], table.concat(told, " "))
+		assert(not table.find(reads, "Size") == (instance.Size == new.Size), "what is as in a new one is read once, directly")
+	end
+end
 local held = '[{"key":"a","context":"menu","examples":"Hi","source":"Hello","values":{"de":"Hallo"}},{"key":"b","values":{}}]'
 local sent = '[{"key":"b","source":""},{"context":"menu","example":"Hi","key":"a","source":"Hello","values":{"de":"Hallo"}}]'
 assert(propertyEqual(instance("LocalizationTable"), "Contents", held, sent), "a table's entries in Studio's order and names")

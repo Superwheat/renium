@@ -17,6 +17,7 @@ struct MutationInput<'a> {
     prepared: &'a HashMap<String, Arc<SettingsBytecode>>,
     expected_project: Option<&'a ProjectSnapshot>,
     kept_stores: &'a HashSet<PathBuf>,
+    merged: Option<&'a ProjectSnapshot>,
     virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 impl MutationInput<'_> {
@@ -48,6 +49,28 @@ impl MutationInput<'_> {
                 ..Default::default()
             },
         )
+    }
+
+    /// Writes the stores of `changes` to the project as a push does, and
+    /// returns them and those with values read from Studio.
+    fn written(
+        &self,
+        changes: &mut EditorChangeSet,
+    ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
+        let root = self.args.link_project_root.as_deref();
+        let generated = crate::automation::reconcile::redirect_staged_settings_writes(
+            changes,
+            &self.args.project.project_root,
+            root.context("no project")?,
+            self.expected_project,
+            (self.kept_stores, self.merged),
+        )?;
+        for write in &changes.settings_writes {
+            if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
+                crate::system::files::atomic_write_file(&write.path, write.store_bytes()?)?;
+            }
+        }
+        Ok(generated)
     }
 }
 #[test]
@@ -152,7 +175,8 @@ pub(super) fn mutation(
     args: &PushEditorChangesArgs,
     plan: &ReconcilePushPlan,
     prepared: &HashMap<String, Arc<SettingsBytecode>>,
-    (expected_project, kept_stores): (Option<&ProjectSnapshot>, &HashSet<PathBuf>),
+    expected_project: Option<&ProjectSnapshot>,
+    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
     virtual_files: &Option<Arc<crate::editor::types::VirtualStageFiles>>,
 ) -> Option<Result<StagedPushResult>> {
     MUTATION
@@ -166,6 +190,7 @@ pub(super) fn mutation(
                     prepared,
                     expected_project,
                     kept_stores,
+                    merged,
                     virtual_files,
                 },
             )
@@ -936,6 +961,251 @@ fn the_undo_of_a_push_takes_back_the_part_of_a_store_it_sent() -> Result<()> {
         let all = common_state::part_of_change([&alone[from], &alone[from + 1]], &args)?;
         assert!(all.is_none(), "nothing else changed from {from}");
         args.target_properties = vec!["value".into()];
+    }
+    Ok(())
+}
+
+#[test]
+fn a_push_of_an_instance_sends_what_studio_has_otherwise() -> Result<()> {
+    use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let synced = synced_files(&fixture.context, fixture.bridge.as_ref().unwrap())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+    let mut decal = settings_instance("Decal", "Decal", "Decal", Some(0));
+    decal.properties.extend([
+        ("TextureContent".to_string(), json!("rbxassetid://1")),
+        ("TexturePack".to_string(), json!("")),
+        ("Transparency".to_string(), json!(0.5)),
+        (
+            "UVScale".to_string(),
+            json!({"_type": "Vector2", "x": 2.0, "y": 2.0}),
+        ),
+        ("ZIndex".to_string(), json!(2)),
+    ]);
+    decal.attributes.insert("Kept".into(), json!(1));
+    let held = encode_settings_bytecode(&settings_document(vec![service, decal]))?;
+    let settled = PathMap::from([(store.clone(), Some(synced.keep(&store, &held)?))]);
+    let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+    let place = vec!["ReplicatedStorage".to_string(), "Decal".to_string()];
+    let (pack, others) = (
+        "TexturePackContent",
+        ["TextureContent", "Transparency", "ZIndex"],
+    );
+    let given = ["TextureContent", pack, "Transparency", "ZIndex"];
+    // Studio has what it tells under another name too, and a default.
+    let told = json!({
+        "Texture": "rbxassetid://1", "TextureContent": "rbxassetid://1", "Transparency": 0.5,
+        "ZIndex": 2, "Color3": {"_type": "Color3", "r": 1.0, "g": 0.0, "b": 0.0}, "UVOffset":
+        {"_type": "Vector2", "x": 0.0, "y": 0.0}, "Tags": ["Own"],
+    });
+    let own = ["Color3", "Tags"];
+    for (packed, own_places, told, whole, sent, reset) in [
+        (
+            "",
+            Some(vec![]),
+            json!({}),
+            true,
+            &["ZIndex"][..],
+            &["UVScale"][..],
+        ),
+        ("", Some(vec![]), json!({}), false, &["ZIndex"], &[]),
+        (
+            "",
+            Some(vec![place.clone()]),
+            told.clone(),
+            true,
+            &others,
+            &own,
+        ),
+        ("", None, told.clone(), true, &others, &own),
+        ("", None, told.clone(), false, &others, &[]),
+        ("rbxassetid://5", None, told, true, &given, &own),
+        ("", None, Value::Null, true, &given, &[]),
+    ] {
+        let is_left = own_places == Some(vec![]);
+        let values = told.as_object().into_iter().flatten();
+        let mut found = FoundValues {
+            own_places: own_places.map(HashSet::from_iter),
+            values: values
+                .map(|(name, value)| (("Decal".into(), name.clone()), Some(value.clone())))
+                .collect(),
+            told: told
+                .is_object()
+                .then(|| "Decal".into())
+                .into_iter()
+                .collect(),
+            ..FoundValues::default()
+        };
+        let mut changes = EditorChangeSet::default();
+        changes.property_changes.push(EditorPropertyChange {
+            service: "ReplicatedStorage".into(),
+            settings_id: Some("Decal".into()),
+            path_segments: place.clone(),
+            path_ordinals: vec![1, 1],
+            class_name: "Decal".into(),
+            properties: Map::from_iter([
+                ("TextureContent".into(), json!("rbxassetid://1")),
+                (pack.into(), json!(packed)),
+                ("Transparency".into(), json!(0.5)),
+                ("ZIndex".into(), json!(3)),
+            ]),
+            reset_properties: Vec::new(),
+            attributes: Map::from_iter([("Kept".into(), json!(1))]),
+            deleted_attributes: Vec::new(),
+            attributes_complete: true,
+        });
+        common_state::leave_held_values(&mut changes, &synced.path, &mut found, whole)?;
+        let row = &changes.property_changes[0];
+        assert_eq!(
+            row.properties.keys().collect::<Vec<_>>(),
+            sent,
+            "{told}, {whole}"
+        );
+        assert_eq!(row.reset_properties, reset, "{told}, {whole}");
+        assert_eq!(row.attributes_complete, !is_left);
+        if whole {
+            let left = found.values.keys().map(|(_, name)| name.as_str());
+            let left = left
+                .filter(|name| !given.contains(name))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(left, reset.iter().copied().filter(|_| !is_left).collect());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<()> {
+    use crate::tests::support::{settings_document, settings_instance};
+    let document = |values: &[(&str, Value)], own: bool| {
+        let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+        let mut seat = settings_instance("Seat", "Seat", "VehicleSeat", Some(0));
+        let values = values
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()));
+        seat.properties.extend(values);
+        (seat.attributes).extend(own.then(|| ("Own".to_string(), json!(true))));
+        encode_settings_bytecode(&settings_document(vec![service, seat]))
+    };
+    let both = [("SteerFloat", json!(0.5)), ("Steer", json!(1))];
+    // Whether Studio has changes of its own, and whether the stores the push
+    // wrote hold only what Studio reported, which it need not show again.
+    for (own, reported) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = Fixture::new()?;
+        let (context, bridge) = (&fixture.context, fixture.bridge.as_ref().unwrap());
+        let root = Path::new(&context.root);
+        let scopes = [PathBuf::from("src"), PathBuf::from("instances")];
+        let store = PathBuf::from("instances/ReplicatedStorage.renium");
+        let write =
+            |bytes: Vec<u8>| crate::system::files::atomic_write_file(&root.join(&store), &bytes);
+        write(document(&[], false)?)?;
+        let synced = capture_snapshot(root, &scopes)?;
+        remember_pushed(context, bridge, &scopes, &synced)?;
+        write(document(&both[..1], false)?)?;
+        CAPTURES.with(|slot| slot.borrow_mut().clear());
+        let after = document(&both, own)?;
+        for studio in [document(&[], own)?, after.clone(), after] {
+            let mut held = synced.clone();
+            (held.entries).insert(store.clone(), SnapshotEntry::file(studio));
+            CAPTURES.with(|slot| slot.borrow_mut().push_back(Box::new(move |_| Ok(held))));
+        }
+        let of_push = store.clone();
+        let at_push = std::rc::Rc::new(std::cell::Cell::new(0));
+        let asked = std::rc::Rc::clone(&at_push);
+        MUTATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+                asked.set(capture_requests());
+                let mut changes = EditorChangeSet::default();
+                let staged = input.args.project.project_root.join(&of_push);
+                changes.edit_store_values(staged.clone(), &staged, |document, read| {
+                    read(document, &[1])?;
+                    (document.instances[1].properties).insert("Steer".into(), json!(1));
+                    Ok(true)
+                })?;
+                let mut summary = summary(true);
+                let mark = crate::editor::followers::REPORTED.to_string();
+                summary.extend(reported.then_some((mark, json!(true))));
+                Ok(StagedPushResult::of(input.written(&mut changes)?, summary))
+            }));
+        });
+        let mut args = fixture.push_args();
+        args.replace_studio = false;
+        let services = std::slice::from_ref(&fixture.service);
+        let answer = push_project_replacement(context, bridge, services, args.clone())?;
+        let case = format!("{own} {reported} {answer:?}");
+        let read = capture_requests() - at_push.get();
+        assert_eq!(read, usize::from(!reported), "{case}");
+        assert!(!answer.keys().any(|key| key.starts_with('_')), "{case}");
+        let note = answer.get("note").and_then(Value::as_str);
+        let left = note.is_some_and(|note| note.contains("left alone"));
+        assert_eq!(left, own, "{case}");
+        let written = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
+        let expected = decode_settings_bytecode(&document(&both, false)?)?;
+        assert_eq!(written, expected, "{case}");
+        // Nothing is left to send.
+        let sent = next_push();
+        let answer = push_project_replacement(context, bridge, services, args)?;
+        assert!(sent().is_none(), "{case} {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_edited_value_goes_without_the_one_studio_changes_along() -> Result<()> {
+    use crate::editor::types::{EditorChangeSet, EditorPropertyChange, FoundValues};
+    use crate::tests::support::{settings_document, settings_instance};
+    let fixture = Fixture::new()?;
+    let synced = synced_files(&fixture.context, fixture.bridge.as_ref().unwrap())?;
+    let store = PathBuf::from("instances/ReplicatedStorage.renium");
+    let service = settings_instance("root", "ReplicatedStorage", "ReplicatedStorage", None);
+    let mut seat = settings_instance("Seat", "Seat", "VehicleSeat", Some(0));
+    seat.properties.extend([
+        ("Throttle".to_string(), json!(-1)),
+        ("ThrottleFloat".to_string(), json!(-1.0)),
+    ]);
+    let held = encode_settings_bytecode(&settings_document(vec![service, seat]))?;
+    let settled = PathMap::from([(store.clone(), Some(synced.keep(&store, &held)?))]);
+    let synced = synced.advance(&[], &[], std::iter::empty(), settled)?;
+    // What the files give, what Studio has, and what the push sends.
+    for (given, told, sent) in [
+        ([Some(1), Some(-1)], [-1, -1], &["Throttle"][..]),
+        ([Some(-1), Some(0)], [-1, -1], &["ThrottleFloat"]),
+        ([Some(1), Some(1)], [-1, -1], &["Throttle", "ThrottleFloat"]),
+        ([Some(1), Some(-1)], [0, 0], &["Throttle", "ThrottleFloat"]),
+        ([Some(1), None], [-1, -1], &["Throttle"]),
+    ] {
+        let names = ["Throttle", "ThrottleFloat"];
+        let values = names.iter().zip(told);
+        let values = values.map(|(name, value)| {
+            let at = ("Seat".to_string(), name.to_string());
+            (at, Some(json!(value)))
+        });
+        let mut found = FoundValues {
+            values: values.collect(),
+            told: HashSet::from(["Seat".to_string()]),
+            ..FoundValues::default()
+        };
+        let mut changes = EditorChangeSet::default();
+        let given = names.iter().zip(given);
+        let given = given.filter_map(|(name, value)| Some((name.to_string(), json!(value?))));
+        changes.property_changes.push(EditorPropertyChange {
+            service: "ReplicatedStorage".into(),
+            settings_id: Some("Seat".into()),
+            path_segments: vec!["ReplicatedStorage".into(), "Seat".into()],
+            path_ordinals: vec![1, 1],
+            class_name: "VehicleSeat".into(),
+            properties: given.collect(),
+            reset_properties: Vec::new(),
+            attributes: Map::new(),
+            deleted_attributes: Vec::new(),
+            attributes_complete: true,
+        });
+        common_state::leave_held_values(&mut changes, &synced.path, &mut found, true)?;
+        let row = &changes.property_changes[0];
+        assert_eq!(row.properties.keys().collect::<Vec<_>>(), sent, "{told:?}");
+        assert!(row.reset_properties.is_empty(), "{told:?}");
     }
     Ok(())
 }
@@ -3753,6 +4023,7 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
     assert!(!paths.contains(&ws_store));
 
     partial_verified.insert("nativeVerifiedServices".into(), json!(["Lighting"]));
+    partial_verified.insert("changedAlong".into(), json!({"count": 1}));
     assert!(
         zero_capture_verification_paths(
             &ctx,
@@ -3792,6 +4063,8 @@ fn zero_capture_verification_paths_checks_all_normal_route_guards() {
         ("supplementalImportPendingWrites", json!(1)),
         ("protectedPending", json!(1)),
         ("unsupportedProperties", json!(["Foo"])),
+        ("changedAlong", json!({"notInFiles": {"count": 1}})),
+        ("movedAlong", json!({"notInFiles": {"count": 1}})),
     ] {
         let mut s = summary.clone();
         s.insert(key.into(), val);
@@ -5113,8 +5386,9 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
 }
 
 /// Each push after a pull keeps the pull's proof and what it left wherever the
-/// files hold another now, also where Studio's own changes stay beside them
-/// or it does not take a value, which each push sends again from what is held.
+/// files hold another now, also where Studio's own changes stay beside them,
+/// where the files take what Studio changed along with the push, or where it
+/// does not take a value, which each push sends again from what is held.
 #[test]
 fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     use crate::tests::support::settings_instance;
@@ -5189,17 +5463,22 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
             replace_capture(studio);
         }
         let tracker = Arc::clone(&fixture.tracker);
+        let along = (sent == "second").then(|| bytes(sent, "along"));
+        let (along, at) = (along.transpose()?, (root.join(&store), store.clone()));
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, _| {
                 let mut tracker = tracker.lock().unwrap();
                 (tracker.committed, tracker.changed_since_commit) = (true, false);
                 let mut summary = summary(takes);
                 summary.insert("verifiedPushProof".into(), json!({"test": true}));
-                Ok(StagedPushResult {
-                    read: HashSet::new(),
-                    generated: ProjectSnapshot::default(),
-                    summary,
-                })
+                let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
+                if let Some(along) = along {
+                    crate::system::files::atomic_write_file(&at.0, &along)?;
+                    read.insert(at.1.clone());
+                    (generated.entries).insert(at.1, SnapshotEntry::file(along));
+                    summary.insert(crate::editor::followers::REPORTED.into(), json!(true));
+                }
+                Ok(StagedPushResult::of((generated, read), summary))
             }));
         });
         // Naming all that changed is as good as naming nothing.
