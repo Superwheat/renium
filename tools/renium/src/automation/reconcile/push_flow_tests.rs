@@ -5281,7 +5281,7 @@ fn pushes_by_name_beside(gains: bool) -> Result<()> {
         proof: json!({"held": true}),
         expires: Instant::now() + Duration::from_secs(600),
         sourcemap: None,
-        pulled: Some(Pulled {
+        pulled: Some(super::types::Pulled {
             proof: json!({"held": true}),
             sourcemap: Box::default(),
             files: HeldEntries::new(),
