@@ -722,6 +722,30 @@ impl ConflictLog {
         }
     }
 
+    /// A log with the same decisions, for a part of the comparison.
+    pub(super) fn apart(&self) -> Self {
+        Self::new(self.decisions.clone())
+    }
+
+    /// Takes what a part of the comparison met, or `false` where that gave a
+    /// conflict the id of another one here.
+    pub(super) fn take(&mut self, part: Self) -> bool {
+        let is_another = |(id, identity)| self.ids.get(id).is_some_and(|known| known != identity);
+        if part.ids.iter().any(is_another) {
+            return false;
+        }
+        self.open.extend(part.open);
+        self.ids.extend(part.ids);
+        self.applied.extend(part.applied);
+        self.refused.extend(part.refused);
+        self.removed.extend(part.removed);
+        self.preferred.extend(part.preferred);
+        for (id, by) in part.moot {
+            self.made_moot(&id, by);
+        }
+        true
+    }
+
     /// The ids whose decision this comparison applied, in order.
     pub(crate) fn applied(&self) -> &BTreeSet<String> {
         &self.applied

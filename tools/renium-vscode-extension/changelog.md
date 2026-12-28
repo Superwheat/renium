@@ -54,6 +54,7 @@
 - **Your own scripts and stores in projects with mapped folders.** Renium now reads only the instances that changed there too. In a 198,000-instance place on Windows, `rbx ps` takes 0.8 s after an edit (4.7 s in 0.7.7), 1.5 s for a new script (14 s), and 1.7 s after a deletion (17 s), and the `rbx pl` after a new, renamed, or deleted script 0.5–1.1 s (7.8–17.7 s).
 - **Many new scripts, and pushes by name.** In the same place without mapped folders, 70 new scripts at once take 3.6 s (6.2 s in 0.7.7). `rbx ps STORE` or `rbx ps -s SERVICE` beside other unsent work takes 0.8 s, and the `rbx pl` after it 1.9 s.
 - **Tests of games that start behind a menu.** `rbx play -s` took a game behind its own menu for one that still loads and waited up to 30 s. It starts at once now.
+- **Reading the console and ending tests of big games.** In a game with 1,174 scripts and about 500 errors on Windows, `rbx con --all --limit 2000` takes about 1 s (was about 20 s), and `rbx play -x` 3 to 5 s (was 10 to 17 s).
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 - **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
 
