@@ -115,10 +115,11 @@ The first plays an effect alone, in Edit too, by its `EmitCount`, `EmitDelay` an
 
 ## What `looksWrong` tells
 
-Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, is too small or hard to read, controls off the screen or too small to tap, stretched pictures, uneven gaps. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
+Pictures of a client, `--preview`, `dev set` and `rbx ui PATH -p 1` name faults of the screen: text that is cut off, overlaps, touches the sides of its box, is too small or hard to read, controls off the screen or too small for a finger, a list that hides that it goes on, a window that leaves half a button of the HUD showing, a card that vanishes under the mouse, stretched pictures, uneven gaps. Text is judged for a phone with a touch device and for a player's PC with `dev set "HD 1080"`. Text of the screen without a background is measured in the picture itself, against the world behind it there. `--look-at` a thing or a map names what floats, is sunk, lies in another part, has no texture, faces in one plane that flicker, and joints that cannot work. Fix each line or know why it is meant.
 
 - New faults come first. Those already told are only named for ten minutes, and `rbx ui PATH -p 1` tells them again.
 - In Play a picture of the world also says when the light was still changing or the camera stood inside a part or right before one: such a picture proves nothing about light or place, so take it again.
+- A thing looked at by its path is named when all of it is one plain color, and a picture when a third of it is one glaring color.
 - Of the world it also names large things that look solid and let players through, and particles that fly through a wall or a roof. In Play it compares with the server: "CanCollide is on on the server and off on the client" is a script on the client.
 - Of a recorded camera it says when the view stays turned after a shake: add the shake to where the camera belongs, not to where it was the frame before.
 - `re` names the faults of the screen that was filmed.

@@ -66,6 +66,8 @@ local MOVE_TO_STOP = 1
 local TALKING_STUDS = 4
 -- And before something to use it.
 local REACHING_STUDS = 2
+-- How much further than its edge one walks for the prompt in its middle.
+local CLOSING_STUDS = 8
 local LONGEST_LINE = 48
 -- How wide a gap has to be for a character.
 local LEAST_ROOM = 1.7
@@ -802,13 +804,17 @@ function BridgeWalk.create(context)
 		return if #lines > 0 then lines else nil
 	end
 
+	local function spotOfPrompt(prompt): Vector3?
+		local holder = prompt.Parent
+		return if holder:IsA("Attachment") then holder.WorldPosition elseif holder:IsA("PVInstance") then holder:GetPivot().Position else nil
+	end
+
 	-- What would open a thing that closes the way at a place, if one sees it
 	-- from there.
 	local function opener(thing, at): string
 		local set = if thing.Parent:IsA("Model") and thing.Parent ~= workspace then thing.Parent else thing
 		for _, prompt in set:QueryDescendants("ProximityPrompt[Enabled = true]") do
-			local holder = prompt.Parent
-			local spot = if holder:IsA("Attachment") then holder.WorldPosition elseif holder:IsA("PVInstance") then holder:GetPivot().Position else nil
+			local holder, spot = prompt.Parent, spotOfPrompt(prompt)
 			local eye = at + up(4)
 			local sight = spot and (spot - at).Magnitude < PROMPT_STUDS and workspace:Raycast(eye, spot - eye)
 			if spot and (holder:IsDescendantOf(thing) or holder == thing or sight == nil or sight and (sight.Position - spot).Magnitude < 2) then
@@ -1780,6 +1786,23 @@ function BridgeWalk.create(context)
 			return not on and isLast
 		end
 
+		-- Goes on to where the only prompt of a thing shows, if that is a few
+		-- steps further than its edge.
+		local function closeIn(target, isLast)
+			local found = if isLast and params.near == nil and typeof(target) == "Instance" then target:QueryDescendants("ProximityPrompt[Enabled = true]") else {}
+			local spot = if #found == 1 then spotOfPrompt(found[1]) else nil
+			local reach = if spot then found[1].MaxActivationDistance else 0
+			local short = if spot then (spot - root.Position).Magnitude - reach else -math.huge
+			if short > -1 and short < CLOSING_STUDS then
+				local ok, problem = pcall(walkTo, spot, "", false, 0.7 * reach)
+				if ok then
+					table.remove(reached)
+				elseif type(problem) ~= "table" then
+					error(problem, 0)
+				end
+			end
+		end
+
 		-- Where a player would stand for a target, and which way the face is: on
 		-- what is flat, else right in front, on the side that has a floor, room and
 		-- sight of it, first of all the one it faces or the player comes from.
@@ -1950,6 +1973,7 @@ function BridgeWalk.create(context)
 						faces = face and index == #targets and target
 					else
 						faces = walkTo(target, label, index == #targets) and target
+						closeIn(target, index == #targets)
 					end
 				end
 				local arrived, miss = pcall(reach)

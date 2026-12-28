@@ -1717,9 +1717,9 @@ static void ExecutePropertyCall(const std::shared_ptr<PropertyCallTask>& task)
 
 static void SubmitPropertyCall(void* context, std::uintptr_t submit, const std::shared_ptr<PropertyCallTask>& task)
 {
-    renium_property_task::Dispatch(task, ExecutePropertyCall, [&](renium_tagged::Callback* callback) {
+    renium_property_task::Dispatch(task, ExecutePropertyCall, [&](renium_tagged::Callback<>* callback) {
         if (task->timing) task->timing->submit = task->timing->now();
-        return reinterpret_cast<bool (*)(void*, renium_tagged::Callback*, std::uint32_t)>(submit)(context, callback, 1);
+        return reinterpret_cast<bool (*)(void*, renium_tagged::Callback<>*, std::uint32_t)>(submit)(context, callback, 1);
     });
 }
 
@@ -1734,11 +1734,11 @@ static void EndObservation(const std::shared_ptr<PropertyCallTask>& begun, std::
     if (!owner || !ResolveDataModelTaskContext(reinterpret_cast<void*>(model->model), layout, begun->queue, context, problem)) return;
     const auto finished = std::make_shared<std::promise<void>>();
     const auto wait = finished->get_future();
-    renium_tagged::Callback callback{[observation = begun->observation, finished] {
+    renium_tagged::Callback<> callback{[observation = begun->observation, finished] {
         observation->Finish();
         finished->set_value();
     }};
-    if (reinterpret_cast<bool (*)(void*, renium_tagged::Callback*, std::uint32_t)>(submit)(context, &callback, 1))
+    if (reinterpret_cast<bool (*)(void*, renium_tagged::Callback<>*, std::uint32_t)>(submit)(context, &callback, 1))
         wait.wait_for(std::chrono::seconds(3));
 }
 

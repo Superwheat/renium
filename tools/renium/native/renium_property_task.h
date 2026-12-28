@@ -24,7 +24,7 @@ void Dispatch(const std::shared_ptr<Task>& task, Execute execute, Submit submit)
         execute(task);
         return;
     }
-    renium_tagged::Callback callback{[task, execute]() { execute(task); }};
+    renium_tagged::Callback<> callback{[task, execute]() { execute(task); }};
     if (!submit(&callback)) throw std::runtime_error("Studio rejected the protected-property task");
 }
 }

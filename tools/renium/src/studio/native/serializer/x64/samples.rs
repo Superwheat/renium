@@ -1,7 +1,9 @@
 //! Small executables for tests, put together from functions as different
 //! compilers could write them.
 use super::image::{PeImage, PeSection};
-use iced_x86::code_asm::{AsmRegister64, CodeAssembler, eax, qword_ptr, r8, rax, rcx, rdx};
+use iced_x86::code_asm::{
+    AsmRegister64, CodeAssembler, eax, qword_ptr, r8, rax, rcx, rdx, xmm0, xmmword_ptr,
+};
 use iced_x86::{Code, IcedError, Instruction, MemoryOperand, Register};
 use std::collections::HashMap;
 
@@ -259,6 +261,8 @@ pub(super) trait Addressed {
         self.at(Code::Lea_r64_m, register, target)
     }
     fn store_at(&mut self, target: u64, register: AsmRegister64) -> Built;
+    /// Copies the first piece of what lies at an address.
+    fn copy_at(&mut self, to: AsmRegister64, target: u64) -> Built;
     /// Calls what the slot at an address holds.
     fn call_at(&mut self, slot: u64) -> Built;
 }
@@ -283,6 +287,12 @@ impl Addressed for CodeAssembler {
             place(target),
             Register::from(register),
         )?)
+    }
+
+    fn copy_at(&mut self, to: AsmRegister64, target: u64) -> Built {
+        let code = Code::Movups_xmm_xmmm128;
+        self.add_instruction(Instruction::with2(code, Register::XMM0, place(target))?)?;
+        self.movups(xmmword_ptr(to), xmm0)
     }
 
     fn call_at(&mut self, slot: u64) -> Built {

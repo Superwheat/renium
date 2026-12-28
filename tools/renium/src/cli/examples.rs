@@ -21,7 +21,7 @@ pub(super) const COMMAND_EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "access",
-        "Examples:\n  rbx access mode\n  rbx access read Workspace StreamingEnabled\n  rbx access read ReplicatedStorage.Shared.PackageLink Status ServerStorage.Tools.PackageLink\n  rbx access call HttpRbxApiService GetDocumentationUrl '[\"studio\"]'\n  rbx access batch HttpRbxApiService GetDocumentationUrl '[[\"studio\"],[\"cloud\"]]'\n  rbx access approve REQUEST_ID",
+        "Examples:\n  rbx access mode\n  rbx access read Workspace StreamingEnabled\n  rbx access read ReplicatedStorage.Shared.PackageLink Status ServerStorage.Tools.PackageLink\n  rbx access call HttpRbxApiService GetAsyncFullUrl '[\"https://users.roblox.com/v1/users/1\"]'\n  rbx access batch HttpRbxApiService GetAsyncFullUrl '[[\"https://users.roblox.com/v1/users/1\"],[\"https://users.roblox.com/v1/users/2\"]]'\n  rbx access approve REQUEST_ID",
     ),
     (
         "perf",

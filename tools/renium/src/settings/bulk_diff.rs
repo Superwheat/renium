@@ -1502,6 +1502,8 @@ pub(crate) struct Unlike {
     pub(crate) rows: Vec<usize>,
     /// The names only the observed hold, each with the rows that do.
     pub(crate) more: Vec<(String, Vec<usize>)>,
+    /// The names only the desired hold, each with the rows that lack them.
+    pub(crate) less: Vec<(String, Vec<usize>)>,
 }
 
 /// How the instances that `obs_to_des` pairs differ, of those `wanted` does
@@ -1550,10 +1552,18 @@ pub(crate) fn unlike_pairs(
             || class == "Terrain"
             || !reconciliation_property_values_equal(class, name, d.as_deref(), o.as_deref())
     };
+    let left_out = |name: &str, (row, d, o): (usize, &Option<_>, &Option<_>)| {
+        wanted[row]
+            && name != "Attributes"
+            && o.is_none()
+            && !names_one(d)
+            && crate::rbx::encode::other_content_uri_name(&observed_rows[row].class_name, name)
+                .is_none()
+    };
     let units = changed_rows(&sides, &[], true, |columns| {
         let mut unlike = Unlike::default();
         for (name, cells) in columns {
-            let mut more = Vec::new();
+            let (mut more, mut less) = (Vec::new(), Vec::new());
             for (_, row, d, o) in cells {
                 if !wanted[*row] && !names_one(d) && !names_one(o) {
                     continue;
@@ -1561,11 +1571,16 @@ pub(crate) fn unlike_pairs(
                 if d.is_none() && wanted[*row] && name != "Attributes" {
                     more.push(*row);
                 } else if apart(name, (*row, d, o)) {
-                    unlike.rows.push(*row);
+                    match left_out(name, (*row, d, o)) {
+                        true => less.push(*row),
+                        false => unlike.rows.push(*row),
+                    }
                 }
             }
-            if !more.is_empty() {
-                unlike.more.push((name.clone(), more));
+            for (rows, all) in [(more, &mut unlike.more), (less, &mut unlike.less)] {
+                if !rows.is_empty() {
+                    all.push((name.clone(), rows));
+                }
             }
         }
         Ok(unlike)
@@ -1574,6 +1589,7 @@ pub(crate) fn unlike_pairs(
     for unit in units {
         unlike.rows.extend(unit.rows);
         unlike.more.extend(unit.more);
+        unlike.less.extend(unit.less);
     }
     unlike.rows.sort_unstable();
     unlike.rows.dedup();

@@ -34,7 +34,7 @@ int main() {
         struct Table { void(*invoke)(void*); void(*copy)(void*, const void*); void(*move)(void*, void*); void(*destroy)(void*); };
         const Table* table = nullptr;
         {
-            renium_tagged::Callback work{[hold, &calls] { ++calls; }}; hold.reset();
+            renium_tagged::Callback<> work{[hold, &calls] { ++calls; }}; hold.reset();
             auto raw = reinterpret_cast<unsigned char*>(&work);
             std::uintptr_t tag; std::memcpy(&tag, raw + 24, 8); assert((tag & 7) == 6);
             table = reinterpret_cast<const Table*>(tag & ~std::uintptr_t{7});
