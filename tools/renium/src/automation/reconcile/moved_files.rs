@@ -5,7 +5,7 @@ use super::moves_across::names_to;
 use super::*;
 use crate::bytecode::add_batch::{apply_store_batch, new_store_document, parse_batch_ops};
 use crate::bytecode::target::MappedStores;
-use crate::bytecode::{FileIsBack, ScriptFiles, write_store};
+use crate::bytecode::{FileIsBack, ScriptFiles, apply_file_mutations, write_store};
 use crate::editor::document::{
     EditorDocumentIndex, change_class, ensure_editor_source_target_with_index,
 };
@@ -15,6 +15,8 @@ use crate::editor::paths::{
 };
 use crate::project::package_links::LinkEnforcement;
 use crate::project::storage;
+use crate::settings::bytecode::HeldRows;
+use crate::settings::bytecode::property_edit::read_for_structural_edit;
 use crate::settings::equivalence::is_as_new;
 use crate::settings::tree::{
     editor_child_stems, editor_service_root_index, settings_children_by_parent,
@@ -245,10 +247,10 @@ struct NewFile {
 }
 
 struct Store {
-    document: SettingsBytecode,
+    document: Arc<SettingsBytecode>,
     children: Vec<Vec<usize>>,
     stems: HashMap<usize, HashMap<String, usize>>,
-    rows: HashMap<String, usize>,
+    rows: Arc<AHashMap<String, usize>>,
 }
 
 struct Stores<'a> {
@@ -1262,15 +1264,12 @@ fn shared_percent(left: &HashMap<&str, usize>, right: &HashMap<&str, usize>) -> 
 }
 
 impl Store {
-    fn new(document: SettingsBytecode) -> Self {
-        let rows = document.instances.iter().enumerate();
+    fn new((document, rows): HeldRows) -> Self {
         Self {
-            rows: rows
-                .map(|(row, instance)| (instance.settings_id.clone(), row))
-                .collect(),
             children: settings_children_by_parent(&document),
             stems: HashMap::new(),
             document,
+            rows,
         }
     }
 
@@ -1352,15 +1351,12 @@ impl Stores<'_> {
     fn store(&mut self, service: &str) -> Result<&mut Store> {
         if !self.read.contains_key(service) {
             let file = self.folders.store(service);
-            let document = if file.is_file() {
-                SettingsBytecode::read_structure_file(&file)?
+            let held = if file.is_file() {
+                SettingsBytecode::read_held_rows_file(&file)?
             } else {
-                SettingsBytecode {
-                    version: SETTINGS_BINARY_VERSION,
-                    instances: Vec::new(),
-                }
+                HeldRows::default()
             };
-            self.read.insert(service.to_string(), Store::new(document));
+            self.read.insert(service.to_string(), Store::new(held));
         }
         Ok(self.read.get_mut(service).expect("the store is read above"))
     }
@@ -1371,11 +1367,14 @@ impl Stores<'_> {
         if !self.last.contains_key(service) {
             let file = self.folders.store(service);
             let kept = self.synced.kept(file.strip_prefix(self.root)?);
-            let document = match kept {
-                Some(bytes) => SettingsBytecode::decode_structure(&bytes)?,
-                None => self.store(service)?.document.clone(),
+            let held = match kept {
+                Some(bytes) => SettingsBytecode::held_rows(&bytes)?,
+                None => {
+                    let store = self.store(service)?;
+                    (Arc::clone(&store.document), Arc::clone(&store.rows))
+                }
             };
-            self.last.insert(service.to_string(), Store::new(document));
+            self.last.insert(service.to_string(), Store::new(held));
         }
         Ok(self.last.get_mut(service).expect("the store is read above"))
     }
@@ -1906,27 +1905,36 @@ impl Stores<'_> {
                 continue;
             }
             let _lock = crate::bytecode::acquire_settings_file_lock(&store)?;
-            let mut document = SettingsBytecode::read_file(&store)?;
+            let (mut document, mut values) = read_for_structural_edit(&store)?;
+            values.materialize(&mut document, &emptied)?;
             for row in emptied {
                 change_class(&mut document.instances[row], "Folder");
             }
             self.restore(&mut document, &service, &files)?;
             let mut index = EditorDocumentIndex::new(&document);
-            let reserved = self.last(&service)?.rows.keys().cloned().collect();
-            let folder = &self.folders.named[&service];
-            for file in files {
-                if let Some(spec) =
+            self.last(&service)?;
+            let (last, folder) = (&self.last[&service].rows, &self.folders.named[&service]);
+            let specs = (files.iter())
+                .filter_map(|file| {
                     infer_editor_source_path_spec_in_service(folder, &service, &file.path)
-                {
-                    ensure_editor_source_target_with_index(
-                        &mut document,
-                        &spec,
-                        &reserved,
-                        &mut index,
-                    )?;
+                })
+                .collect::<Vec<_>>();
+            for (at, spec) in specs.iter().enumerate() {
+                let is_bare = |row: &usize| !values.holds(*row);
+                let held = |spec| index.source_target(&document, spec).filter(is_bare);
+                if held(spec).is_some() {
+                    let rows = specs[at..].iter().filter_map(held).collect::<Vec<_>>();
+                    values.materialize(&mut document, &rows)?;
                 }
+                ensure_editor_source_target_with_index(
+                    &mut document,
+                    spec,
+                    &|id| last.contains_key(id),
+                    &mut index,
+                )?;
             }
-            write_store(&store, &document)?;
+            let bytes = values.encode_restructured(&document)?;
+            apply_file_mutations(&BTreeMap::from([(store, bytes)]), &[])?;
         }
         self.read.clear();
         Ok(())
@@ -2033,7 +2041,16 @@ impl Stores<'_> {
                 continue;
             }
             if !mapped && !whole.contains_key(&place[0]) {
-                whole.insert(place[0].clone(), SettingsBytecode::read_file(&file)?);
+                let (mut document, values) = SettingsBytecode::read_by_rows(&file)?;
+                if let Some(mut values) = values {
+                    let below = folders
+                        .iter()
+                        .filter_map(|gone| gone.strip_prefix(outer).ok());
+                    let places = below.map(|below| [&place[..1], &names_of(below)].concat());
+                    let rows = places.filter_map(|place| store.at_exactly(&place));
+                    values.fill(&mut document, &rows.collect::<Vec<_>>())?;
+                }
+                whole.insert(place[0].clone(), document);
             }
             if mapped || is_as_new(&whole[&place[0]].instances[top]) {
                 leaves.insert(top);
@@ -2876,6 +2893,49 @@ mod tests {
             assert_eq!(held, left);
             fs::remove_dir_all(root)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_in_the_place_of_a_folder_keeps_what_that_holds() -> Result<()> {
+        let root = project_dir("script-for-a-folder");
+        let folder = root.join("src/ServerScriptService");
+        let store = service_settings_path(&folder);
+        let mut document = new_store_document(&store, "ServerScriptService")?;
+        for (name, class, parent) in [
+            ("Shop", "Folder", 0),
+            ("Stock", "Folder", 1),
+            ("Price", "NumberValue", 0),
+        ] {
+            let mut instance = settings_instance(name, name, class, Some(parent));
+            instance.attributes.insert("Of".into(), json!(name));
+            document.instances.push(instance);
+        }
+        write_store(&store, &document)?;
+        let (now, _) = contents::sha256(&store)?;
+        let synced = SyncedFiles {
+            hashes: Arc::new([(store.strip_prefix(&root)?.to_path_buf(), now)].into()),
+            ..Default::default()
+        };
+        for file in [
+            "New.client.luau",
+            "Shop/Stock.server.luau",
+            "Shop/init.server.luau",
+        ] {
+            let file = folder.join(file);
+            crate::system::files::atomic_write_file(&file, b"return 1")?;
+            let spec =
+                infer_editor_source_path_spec_in_service(&folder, "ServerScriptService", &file);
+            let spec = spec.context("A script file has a place")?;
+            crate::editor::document::ensure_editor_source_target_in_bytecode(&mut document, &spec)?;
+        }
+        follow_moves((&root, &root.join("src")), &synced, None, Reach::Whole)?;
+        let held = SettingsBytecode::read_file(&store)?;
+        write_store(&store, &document)?;
+        assert_eq!(held, SettingsBytecode::read_file(&store)?);
+        assert_eq!(held.instances[1].attributes["Of"], json!("Shop"));
+        assert_eq!(held.instances[2].class_name, "Script");
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
