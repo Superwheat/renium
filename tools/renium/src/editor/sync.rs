@@ -6714,7 +6714,8 @@ fn push_with_reader_platform(
         None
     } else {
         changes.take_saved_fields(review_project_root(&args), || {
-            Ok((bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?).runtime_id)
+            let info = bridge.cached_bridge_info_for_target(BridgeTarget::Edit)?;
+            Ok(info.runtime_id.clone())
         })?
     };
     log_timing("native editor package ownership", phase_started);
@@ -7559,7 +7560,7 @@ fn apply_deferred_native_rows(
     }
 }
 
-/// Loads the meshes that `stores` name without their size or volume: a place
+/// Loads the meshes that Studio could not know the size or volume of: a place
 /// built from those has each such part at the asset's native scale, as a Box,
 /// or without any weight. Gives what Studio could not load.
 pub(crate) fn load_unsized_meshes(
@@ -7577,7 +7578,7 @@ pub(crate) fn load_unsized_meshes(
         let mut paths = build_editor_instance_paths_for_indices(&document, &service, &meshes);
         rows.extend(meshes.into_iter().filter_map(|index| {
             let instance = &document.instances[index];
-            let properties = unsized_mesh(&instance.properties)?;
+            let properties = unknown_mesh(&instance.properties)?;
             let path = paths.remove(&index)?;
             Some(EditorPropertyChange {
                 service: service.clone(),
@@ -7596,6 +7597,38 @@ pub(crate) fn load_unsized_meshes(
     }
     let left = summary.remove("unsupportedProperties").unwrap_or_default();
     Ok(serde_json::from_value(left).unwrap_or_default())
+}
+
+/// `unsized_mesh` of a part whose file leaves Studio without one of these.
+fn unknown_mesh(properties: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let hull = properties.get(crate::rbx::encode::COLLISION_HULL_PROPERTY);
+    let is_known = properties.contains_key("MeshSize")
+        && hull.is_some_and(crate::rbx::encode::hull_tells_volume);
+    unsized_mesh(properties).filter(|_| !is_known)
+}
+
+#[test]
+fn a_mesh_whose_hull_tells_its_volume_is_not_loaded_again() {
+    let hull = |bytes: &[u8]| json!({ "_type": "SharedString", "base64": base64::encode(bytes) });
+    let part = |hull: Value| {
+        let part =
+            json!({ "MeshId": "rbxassetid://1", "MeshSize": {}, "PhysicalConfigData": hull });
+        part.as_object().unwrap().clone()
+    };
+    for (bytes, loads) in [
+        (&b""[..], false),
+        (b"CSGPHS\0\0\0\0BLOCK", false),
+        (b"CSGPHS\x06\0\0\0\x01\x02\x03\x04", false),
+        (b"CSGPHS\x08\0\0\0\x02\0cook", true),
+    ] {
+        let mut part = part(hull(bytes));
+        assert_eq!(unknown_mesh(&part).is_some(), loads, "{bytes:?}");
+        part.remove("MeshSize");
+        assert!(unknown_mesh(&part).is_some());
+    }
+    let mut part = part(Value::Null);
+    part.remove("PhysicalConfigData");
+    assert!(unknown_mesh(&part).is_some());
 }
 
 /// The mesh of a part that is named without its size or volume, and the
@@ -7856,7 +7889,8 @@ fn apply_direct_saved_field(
     }
     let runtime = bridge
         .cached_bridge_info_for_target(BridgeTarget::Edit)?
-        .runtime_id;
+        .runtime_id
+        .clone();
     if !args.yes && !global_yes() {
         match request_editor_push_review(
             bridge,

@@ -808,7 +808,7 @@ fn record(
             && key != "Source"
             && key != crate::rbx::encode::COLLISION_HULL_PROPERTY
             && !matches!(value, Variant::Tags(_))
-            && *raw_default == Some(value)
+            && (*raw_default == Some(value) || is_empty_map(*raw_default, value))
         {
             continue;
         }
@@ -894,6 +894,13 @@ fn record(
         }
     }
     Ok((record, omitted))
+}
+
+/// Whether a value is the empty map of a StyleRule as a place is written with
+/// it (`normalize_export_dom`).
+fn is_empty_map(default: Option<&Variant>, value: &Variant) -> bool {
+    matches!(default, Some(Variant::Attributes(map)) if map.is_empty())
+        && matches!(value, Variant::BinaryString(bytes) if bytes.as_ref() == [0; 4])
 }
 
 fn compared_output_name<'a>(

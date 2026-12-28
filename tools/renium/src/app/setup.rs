@@ -689,7 +689,6 @@ mod tests {
         let alone = plugin_source(None, None, "0.6.4", released).unwrap();
         assert_eq!(alone.bytes, plugin_model("0.6.4"));
         assert_eq!(alone.replaces, None);
-
     }
 
     #[test]

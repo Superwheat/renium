@@ -1454,7 +1454,7 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
     document.instances.push(part);
     let project = ProjectSnapshot {
         entries: BTreeMap::from([
-            (store, encode_settings_bytecode(&document)?),
+            (store.clone(), encode_settings_bytecode(&document)?),
             (
                 "renium.project.jsonc/ReplicatedStorage".into(),
                 b"{}".to_vec(),
@@ -1494,6 +1494,23 @@ fn a_held_push_goes_where_a_value_studio_did_not_take_is_in_no_store() -> Result
         super::unkept::before_push(context, bridge, (&key, services))?;
         let held = bridge.verified_full_pushes.lock_recover();
         assert_eq!(held.contains_key("push-fixture"), stays, "{rows}");
+    }
+    // A sync that leaves a store without the value forgets it, unless another
+    // file gives it.
+    document.instances.last_mut().unwrap().properties.clear();
+    let bytes = encode_settings_bytecode(&document)?;
+    fs::write(root.join(&store), &bytes)?;
+    for described in [false, true] {
+        let mut row = stored.clone();
+        row["described"] = json!(described);
+        atomic_write_file(&unkept_path(root, &key), &serde_json::to_vec(&[row])?)?;
+        let paths = std::slice::from_ref(&store);
+        remember_pushed(context, bridge, paths, &capture_snapshot(root, paths)?)?;
+        let mut known = KnownUnkept::read(unkept_path(root, &key))?;
+        let read = || Ok(bytes.clone());
+        assert!(known.stand_in(&store, read, read)?.is_none());
+        known.save()?;
+        assert_eq!(unkept_note(root, &key)?.is_some(), described);
     }
     Ok(())
 }
@@ -4466,6 +4483,10 @@ fn live_sync_sends_a_script_whose_file_changed_its_form_with_a_lost_store() -> R
     };
     let never = refused(&["src/ReplicatedStorage/Never.luau"]);
     assert!(never.contains("nor was it at the last sync"), "{never}");
+    // A service with nothing but mapped folders is named without a store.
+    let mut args = fixture.push_args();
+    (args.services, args.replace_studio) = (vec!["SoundService".into()], false);
+    super::moved_files::follow_before_push(context, bridge, &mut args, false)?;
     document.instances.truncate(1);
     document.write_file(&other)?;
     let taken = refused(&[]);

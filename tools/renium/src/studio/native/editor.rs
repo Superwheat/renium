@@ -3498,7 +3498,8 @@ fn editor_binary_export_parts_once<'a>(
     let chosen = matches!(mode, BinaryExportMode::Chosen(_));
     let runtime = bridge
         .cached_bridge_info_for_target(crate::studio::bridge::BridgeTarget::Edit)?
-        .runtime_id;
+        .runtime_id
+        .clone();
     let export_started_ms = elapsed_ms(run_started);
     let begin_started = Instant::now();
     let export = begin_editor_binary_export_for_runtime(
@@ -4113,7 +4114,7 @@ fn editor_binary_export_parts_once<'a>(
                             (runtime, &service),
                             told,
                             !chosen,
-                            |other| !bridge.runtime_connection_signature(other).is_empty(),
+                            |other| bridge.runtime_role(other).is_some(),
                         );
                     });
                     on_output(result.output)?;

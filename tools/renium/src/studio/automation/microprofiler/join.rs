@@ -109,12 +109,12 @@ fn runs(segment: &Segment, thread: &ThreadFrame, at: impl Fn(i64) -> f64) -> Vec
 }
 
 impl Join {
-    pub fn of(bytes: &[u8], mut earlier: u64) -> Result<Self> {
+    pub fn of(bytes: &[u8], first: u32) -> Result<Self> {
         let mut join = Self::default();
         let capture = Capture::open(bytes)?;
         for index in 0..capture.segments.len() {
             let mut segment = capture.segment(index)?;
-            segment.leave_out(&mut earlier);
+            segment.leave_out(first);
             join.segment(&segment);
         }
         Ok(join)

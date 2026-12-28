@@ -21,6 +21,7 @@ pub(super) fn from_report(
             | NativeOperation::Pace
             | NativeOperation::TestPanels
             | NativeOperation::MeshWait
+            | NativeOperation::SettingsWait
     ) {
         return Ok(None);
     }

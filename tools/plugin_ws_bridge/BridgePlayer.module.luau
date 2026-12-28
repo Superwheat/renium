@@ -10,6 +10,7 @@ local MAX_ENTRIES = 6
 local MAX_TEXT = 24
 local SLOW_PING = 0.08
 local IN_THE_AIR = "is in the air"
+local FELL = "fell out of the map and died"
 local FALL_SPEED = -20
 local NO_CHARACTER = "has no character"
 
@@ -150,10 +151,11 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 					health = left
 				end)
 				child.Died:Connect(function()
-					died = { name = player.Name, at = os.clock() }
 					local height = if rootPart then rootPart.Position.Y else math.huge
-					tell("died", if height < workspace.FallenPartsDestroyHeight + 10
-						then "fell out of the map and died"
+					local fell = height < workspace.FallenPartsDestroyHeight + 10
+					died = { name = player.Name, at = os.clock(), fell = fell }
+					tell("died", if fell
+						then FELL
 						else `died{if rootPart then ` at {at(rootPart.Position)}` else ""}`)
 				end)
 			end
@@ -245,7 +247,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 
 	local function stateNow(params)
 		if hasLeft() then
-			return { ok = true, waiting = "has left the game", hasLeft = true }
+			return { ok = true, waiting = "has left the game", isFinal = true }
 		end
 		if params.spawns ~= nil then
 			spawns = params.spawns
@@ -268,10 +270,16 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 		if waiting == nil and quiet < QUIET_SECONDS then
 			waiting = `is still being set up ({latest} just appeared)`
 		end
+		-- Where he fell once he falls again.
+		local isFinal = waiting ~= nil and died ~= nil and died.fell
+		if isFinal then
+			waiting = FELL
+		end
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local state = {
 			ok = true,
 			waiting = waiting,
+			isFinal = isFinal,
 			joined = if params.joined then joined else nil,
 			died = if died
 				then {
@@ -297,7 +305,7 @@ function BridgePlayer.create(coveredBy: () -> string?, now: () -> number)
 	-- once when only the server can say whether a character comes at all.
 	local function goesOn(params, state)
 		local asksBack = params.spawns == nil and state.waiting == NO_CHARACTER and played - latestAt >= QUIET_SECONDS
-		return state.waiting and not state.hasLeft and not asksBack
+		return state.waiting and not state.isFinal and not asksBack
 	end
 	function api.playerState(params)
 		local asked, state = os.clock(), stateNow(params)

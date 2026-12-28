@@ -269,7 +269,7 @@ pub(super) fn prepare(
         let _switch = SWITCH.lock_recover();
         let session = session(
             pid,
-            (info.place_name, experience),
+            (info.place_name.clone(), experience),
             server_port()?,
             saves.mode == SavesMode::Fresh,
         )?;

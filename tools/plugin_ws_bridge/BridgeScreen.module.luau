@@ -604,7 +604,8 @@ function BridgeScreen.create(gui, followSounds, followed)
 			waiting = frames < STILL_FRAMES or current.at - stillAt < STILL_SECONDS
 			if not waiting then
 				moved = {}
-				waiting = answers and current.at < answered
+				-- The Roblox menu takes longer than that to close.
+				waiting = answers and (current.at < answered or (watched.menu and gui.menuOpen()))
 				if not waiting then
 					moved = loadingImages(state)
 					waiting = #moved > 0
@@ -766,15 +767,12 @@ function BridgeScreen.create(gui, followSounds, followed)
 		watched.heard.addTo(values)
 		texts = listed(texts, MAX_LINES - #values)
 		table.move(values, 1, #values, #texts + 1, texts)
-		if found.menu ~= nil then
-			local menu = if found.menu
-				then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`
-				else "the Roblox menu closed"
-			table.insert(texts, 1, menu)
-		end
-		local prompt = promptSince(watched.prompts)
-		if prompt then
-			table.insert(texts, 1, prompt)
+		-- What the menu brings along would pass for a prompt.
+		local over = if found.menu == nil then promptSince(watched.prompts)
+			elseif found.menu then `a Roblox menu opened over the game and has the keyboard; {gui.menuWay}`
+			else "the Roblox menu closed"
+		if over then
+			table.insert(texts, 1, over)
 		end
 		local selected, reselected = selection()
 		if #texts > 0 or reselected then

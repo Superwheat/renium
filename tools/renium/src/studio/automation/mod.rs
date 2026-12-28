@@ -675,9 +675,18 @@ fn send_luau(
         request["timesFrames"] = json!(true);
         lift = frames::lift(bridge, target, player);
     }
+    let given = request["timeoutSeconds"].as_f64().unwrap_or_default();
     let limit = Some(Duration::from_secs_f64(limit));
-    let mut result =
-        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit)?;
+    let result =
+        bridge.call_for_selector_with_timeout("executeLuau", request, target, player, limit);
+    if matches!(&result, Err(error) if is_response_timeout(error))
+        && target != BridgeTarget::Client
+        && !runs_on_server(bridge, target)
+        && let Ok(pid) = bridge.studio_pid_for_selector(target, player)
+    {
+        crate::studio::hang_box::end_chunk(pid, Duration::from_secs_f64(given));
+    }
+    let mut result = result?;
     frames::say_held(&mut result, player);
     if timed {
         frames::say_undrawn(&mut result, bridge, target, player);
@@ -3620,7 +3629,7 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn session_play_clients(bridge: &BridgeServer, server_runtime_id: &str) -> Vec<Value> {
     let owner = bridge
-        .list_bridge_clients()
+        .clients_of(server_runtime_id)
         .into_iter()
         .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(server_runtime_id))
         .and_then(|entry| {
@@ -3869,7 +3878,7 @@ fn client_player_name(bridge: &BridgeServer, runtime_id: &str) -> Option<String>
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let name = bridge
-            .list_bridge_clients()
+            .clients_of(runtime_id)
             .into_iter()
             .find(|entry| entry.get("runtimeId").and_then(Value::as_str) == Some(runtime_id))
             .and_then(|entry| {
@@ -3952,7 +3961,7 @@ fn wait_for_server_to_drop(
 
 fn wait_for_channel_to_close(bridge: &BridgeServer, runtime_id: &str) -> bool {
     let deadline = Instant::now() + LEAVE_TIMEOUT;
-    while runtime_ids(&bridge.list_bridge_clients()).contains(runtime_id) {
+    while runtime_ids(&bridge.clients_of(runtime_id)).contains(runtime_id) {
         if Instant::now() >= deadline {
             return false;
         }
@@ -3992,7 +4001,7 @@ fn unusable_player(
                 Ok(state) => (
                     state["waiting"].as_str()?.to_string(),
                     match &state {
-                        state if state["hasLeft"] == true => Duration::ZERO,
+                        state if state["isFinal"] == true => Duration::ZERO,
                         state if state["isCovered"] == true => Duration::from_secs(cover_seconds),
                         _ => PLAYERS_USABLE_TIMEOUT,
                     },
@@ -7757,7 +7766,7 @@ impl View {
 
 fn test_launch_clients(bridge: &BridgeServer, launch: &TestLaunch) -> Vec<Value> {
     bridge
-        .list_bridge_clients()
+        .clients_of(&launch.edit_runtime_id)
         .into_iter()
         .filter(|entry| {
             entry.get("launchNonce").and_then(Value::as_str) == Some(launch.nonce.as_str())
@@ -8344,40 +8353,16 @@ fn single_play_launch_nonce(clients: &[Value]) -> Option<String> {
 }
 
 fn studio_play_clients(bridge: &BridgeServer, edit_runtime_id: &str) -> Vec<Value> {
-    let clients = bridge.list_bridge_clients();
-    let same_process_runtime_ids = bridge
-        .studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id)
-        .map(|edit_pid| {
-            clients
-                .iter()
-                .filter_map(|entry| {
-                    let role = entry.get("role").and_then(Value::as_str)?;
-                    let target = match role {
-                        BRIDGE_ROLE_PLAY_SERVER => BridgeTarget::Main,
-                        BRIDGE_ROLE_PLAY_CLIENT => BridgeTarget::Client,
-                        _ => return None,
-                    };
-                    let runtime_id = entry.get("runtimeId").and_then(Value::as_str)?;
-                    (bridge.studio_pid_for_runtime(target, runtime_id).ok() == Some(edit_pid))
-                        .then(|| runtime_id.to_string())
-                })
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-
+    let mut clients = bridge.clients_of(edit_runtime_id);
+    let edit_pid = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    clients.retain(|entry| {
+        matches!(
+            entry["role"].as_str(),
+            Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
+        ) && (entry["launchEditRuntimeId"] == edit_runtime_id
+            || edit_pid.as_ref().is_ok_and(|pid| entry["pid"] == *pid))
+    });
     clients
-        .into_iter()
-        .filter(|entry| {
-            matches!(
-                entry.get("role").and_then(Value::as_str),
-                Some(BRIDGE_ROLE_PLAY_SERVER | BRIDGE_ROLE_PLAY_CLIENT)
-            ) && (entry.get("launchEditRuntimeId").and_then(Value::as_str) == Some(edit_runtime_id)
-                || entry
-                    .get("runtimeId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|runtime_id| same_process_runtime_ids.contains(runtime_id)))
-        })
-        .collect()
 }
 
 fn play_status_is_running(status: &Value) -> bool {
@@ -8605,7 +8590,7 @@ fn request_play_runtimes_to_stop(
     if !players.is_empty() {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
     }
-    let inventory = bridge.list_bridge_clients();
+    let inventory = bridge.clients_of(edit_runtime_id);
     // The runtimes are told at the same time, with a short wait: a runtime
     // that is already tearing down never answers, and the Edit window's own
     // stop call is what ends the session.
@@ -8689,6 +8674,8 @@ pub(crate) fn stop_play_session(
     let deadline = Instant::now() + STOP_TIMEOUT;
     let mut state = PlayState::read(bridge, edit_runtime_id, None)?;
     let session_device = state.status["sessionDevice"].clone();
+    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
+    let session = engine.ok().and_then(crate::studio::headless::of);
     let own_processes = state.status["mode"] == "multi";
     let mut ask_runtimes = state.is_running();
     let mut ask_edit = ask_runtimes
@@ -8766,7 +8753,7 @@ pub(crate) fn stop_play_session(
                     Some(error) => format!("{error:#}"),
                     None => {
                         let closing =
-                            crate::studio::diagnosis::closing(connected.iter().copied(), began);
+                            crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
                         stop_waited_for(&closing.waits, !connected.is_empty(), began)
                     }
                 };
@@ -8778,7 +8765,7 @@ pub(crate) fn stop_play_session(
             wait(PLAY_POLL);
         }
     };
-    let mut closing = crate::studio::diagnosis::closing(connected.iter().copied(), began);
+    let mut closing = crate::studio::diagnosis::closing(session.as_ref(), &connected, began);
     let launch = launch_nonce.unwrap_or_default();
     play_news::drop_told(edit_runtime_id, &launch, &mut closing.errors);
     if let Some(silent) = frozen {
@@ -8806,8 +8793,7 @@ pub(crate) fn stop_play_session(
     }
     let closed =
         close_leftover_test_processes(bridge, edit_runtime_id, Duration::from_secs(5), wait);
-    let engine = bridge.studio_pid_for_runtime(BridgeTarget::Edit, edit_runtime_id);
-    if let Some(session) = engine.ok().and_then(crate::studio::headless::of) {
+    if let Some(session) = session {
         while session.in_test() == Some(true) && Instant::now() < deadline {
             wait(PLAY_POLL);
         }
