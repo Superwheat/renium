@@ -12140,7 +12140,6 @@ pub(crate) mod sync_tests {
             let stores = (changes.settings_writes.iter()).map(|write| &write.path);
             assert_eq!(stores.collect::<Vec<_>>(), Vec::<&PathBuf>::new());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -77,6 +77,7 @@ struct Made(RefCell<Vec<PathBuf>>);
 
 impl Drop for Made {
     fn drop(&mut self) {
+        crate::system::files::wait_for_discards();
         for folder in self.0.get_mut() {
             let _ = fs::remove_dir_all(folder);
         }
