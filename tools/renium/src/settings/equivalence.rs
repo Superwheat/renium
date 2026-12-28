@@ -10282,26 +10282,14 @@ pub(crate) fn align_equivalent_values(
     reference: &SettingsBytecode,
     observed: &mut SettingsBytecode,
 ) {
-    let observed_by_id = observed
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(index, instance)| (instance.settings_id.clone(), index))
-        .collect::<HashMap<_, _>>();
+    let rows = crate::settings::instance::rows_by_id(&observed.instances, &reference.instances);
     let service = store_service(reference);
-    for reference_instance in &reference.instances {
-        let Some(observed_index) = observed_by_id
-            .get(reference_instance.settings_id.as_str())
-            .copied()
-        else {
-            continue;
-        };
-        align_instance_values(
-            service,
-            reference_instance,
-            &mut observed.instances[observed_index],
-        );
-    }
+    let instances = observed.instances.par_iter_mut().zip(rows);
+    instances.for_each(|(observed, row)| {
+        if let Some(row) = row {
+            align_instance_values(service, &reference.instances[row], observed);
+        }
+    });
 }
 
 /// A property of the files that names an instance by another path than the last

@@ -39,6 +39,8 @@ use crate::tests::support::{SimRng, run_seeds};
 const DEFAULT_SEEDS: u64 = 8;
 const STEPS: usize = 10;
 const PROJECT: &str = r#"{"schemaVersion":1,"tree":{"ReplicatedStorage":{"Shared":{"$path":"src/Shared"}},"ServerScriptService":{"Server":{"$path":"src/Server"}}}}"#;
+/// Of every second seed, whose folders also hold files that make instances.
+const RULES: &str = r#""syncRules":[{"pattern":"**/*.json","use":"json","suffix":".json"},{"pattern":"**/*.txt","use":"txt","suffix":".txt"}],"tree""#;
 const SERVICES: [&str; 3] = ["ReplicatedStorage", "ServerScriptService", "ServerStorage"];
 /// Each folder of scripts with the store that holds their instances.
 const STORES: [(&str, &str); 3] = [
@@ -59,6 +61,7 @@ const FOLDERS: [&str; 8] = [
 
 struct Project {
     root: PathBuf,
+    text: String,
     scripts: Vec<PathBuf>,
     /// The instances pulls wrote, by store and id.
     pulled: Vec<(PathBuf, String)>,
@@ -74,16 +77,21 @@ impl Project {
         for (folder, _) in STORES {
             fs::create_dir_all(root.join(folder)).map_err(text_of)?;
         }
-        fs::write(root.join("renium.project.jsonc"), PROJECT).map_err(text_of)?;
+        let text = match seed % 2 {
+            0 => PROJECT.to_string(),
+            _ => PROJECT.replace("\"tree\"", RULES),
+        };
+        fs::write(root.join("renium.project.jsonc"), &text).map_err(text_of)?;
         for service in SERVICES {
             crate::rbx::model::source_only_settings_document(&root.join("empty"), service)
                 .and_then(|document| {
                     document.write_file(&root.join(format!("instances/{service}.renium")))
                 })
-                .map_err(text)?;
+                .map_err(self::text)?;
         }
         Ok(Self {
             root,
+            text,
             scripts: Vec::new(),
             pulled: Vec::new(),
             sent: HashMap::new(),
@@ -96,7 +104,10 @@ impl Project {
     /// and time. Half of the files are old, as most of a project's are.
     fn write(&mut self, path: &Path) -> Result<(), String> {
         self.counter += 1;
-        let mut text = format!("return {}\n", self.counter);
+        let mut text = match path.extension().is_some_and(|ext| ext == "json") {
+            true => format!("[{}]\n", self.counter),
+            false => format!("return {}\n", self.counter),
+        };
         let held = fs::metadata(path).map(|metadata| metadata.len()).ok();
         while held == Some(text.len() as u64) {
             text.push('\n');
@@ -114,6 +125,16 @@ impl Project {
     /// One edit; returns what it did and the paths it touched.
     fn edit(&mut self, rng: &mut SimRng) -> Result<(String, Vec<PathBuf>), String> {
         let existing = rng.pick(&self.scripts);
+        if self.text != PROJECT && rng.below(4) == 0 {
+            let described = described_files(&self.root);
+            let path = described[rng.below(described.len())].clone();
+            if path.is_file() && rng.below(2) == 0 {
+                fs::remove_file(&path).map_err(text_of)?;
+                return Ok((format!("remove {}", self.shown(&path)), vec![path]));
+            }
+            self.write(&path)?;
+            return Ok((format!("write {}", self.shown(&path)), vec![path]));
+        }
         match (rng.below(100), existing) {
             (0..=29, _) | (_, None) => {
                 self.counter += 1;
@@ -194,7 +215,7 @@ impl Project {
             for (folder, _) in STORES {
                 fs::create_dir_all(sent.join(folder)).map_err(text_of)?;
             }
-            fs::write(sent.join("renium.project.jsonc"), PROJECT).map_err(text_of)?;
+            fs::write(sent.join("renium.project.jsonc"), &self.text).map_err(text_of)?;
             for folder in ["src", "instances"] {
                 for (path, bytes) in staged_files(&self.root.join(folder))? {
                     let path = Path::new(folder).join(path);
@@ -308,6 +329,15 @@ impl Project {
         }
         Ok(None)
     }
+}
+
+/// The files that a project with `RULES` may hold.
+fn described_files(root: &Path) -> Vec<PathBuf> {
+    let files = |(at, folder): (usize, &&str)| {
+        let folder = root.join(folder);
+        ["json", "txt"].map(|kind| folder.join(format!("{kind}{at}.{kind}")))
+    };
+    FOLDERS.iter().enumerate().flat_map(files).collect()
 }
 
 fn sent_by(changes: &EditorChangeSet) -> Value {
@@ -518,6 +548,9 @@ fn run_seed(seed: u64, log: &mut Vec<String>) -> Result<(), String> {
                 log.push(format!("step {step}: during the push {what}"));
             }
             project.finish(changes)?;
+        }
+        for described in described_files(&project.root) {
+            let _ = fs::remove_file(described);
         }
         let (changes, _) = project.push(&[])?;
         project.finish(changes)?;

@@ -104,11 +104,8 @@ pub(crate) fn load_structural_project(
         source_root,
         ..config::ReniumProject::default()
     };
-    Ok(config::LoadedProject {
-        path: root.join(config::PROJECT_FILE_NAME),
-        root,
-        project,
-    })
+    let path = root.join(config::PROJECT_FILE_NAME);
+    Ok(config::LoadedProject::new(path, root, project))
 }
 
 /// The instances of each store a command resolves its targets in, without
