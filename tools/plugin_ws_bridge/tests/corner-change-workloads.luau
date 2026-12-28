@@ -3012,10 +3012,16 @@ do
 
 	local many = made("Folder", "Many", storage)
 	for index = 1, 2049 do made("Part", `P{index}`, many) end
+	function many:GetChildren()
+		self.scans = (self.scans or 0) + 1
+		return self.children
+	end
 	for _, limit in { 2048, 2049 } do
 		context = start()
 		for index = 1, limit do testGame.ItemChanged:Fire(many.children[index], "Transparency") end
+		many.scans = 0
 		answer = scope(context)
+		assert(many.scans < 2, `naming {limit} siblings walked them {many.scans} times`)
 		assert(if limit == 2048 then #answer.touched.ReplicatedStorage == 2048 else answer.touched.ReplicatedStorage == "whole",
 			`{limit} touched instances`)
 		context.observer.stop()

@@ -1124,10 +1124,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			return false
 		end
 		-- An instance that left the service since stands nowhere in it.
-		local function placed(service: string, instance: Instance, kind: string): any
+		local function placed(service: string, instance: Instance, kind: string, paths: any): any
 			local segments, ordinals = nil, nil
 			if proofServiceOf(instance) == service then
-				segments, ordinals = BridgeIdentity.getRefPathParts(instance)
+				segments, ordinals = BridgeIdentity.getRefPathParts(instance, paths)
 			end
 			return if segments == nil then nil else { pathSegments = segments, pathOrdinals = ordinals, kind = kind }
 		end
@@ -1173,8 +1173,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					end
 				end
 			end
+			-- One alone counts the siblings ahead of it faster than all of them.
+			local paths = if next(kinds, next(kinds)) ~= nil then BridgeIdentity.newPathSnapshot() else nil
 			for instance, kind in pairs(kinds) do
-				local entry = placed(service, instance, kind)
+				local entry = placed(service, instance, kind, paths)
 				if entry ~= nil then
 					-- With the instance's identity a pull may then capture it alone.
 					local names = named[instance]
@@ -1201,7 +1203,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 			end
 			if type(entries) == "table" then
 				for instance in pairs(entries.children) do
-					list[#list + 1] = placed(service, instance, "children")
+					list[#list + 1] = placed(service, instance, "children", paths)
 				end
 				local function members(kind: string, ids: { [string]: boolean })
 					local entry = { pathSegments = { service }, pathOrdinals = { 1 }, kind = kind, debugIds = {} }
