@@ -156,6 +156,8 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
         watch_parent_and_exit(parent_pid);
     }
     crate::app::output::open_daemon_log();
+    #[cfg(unix)]
+    allow_many_connections();
     release_freed_memory_when_idle();
     #[cfg(windows)]
     if is_default_daemon() {
@@ -289,6 +291,23 @@ pub(crate) fn port_error(port: u16, error: io::Error) -> anyhow::Error {
         );
     }
     anyhow::Error::from(error).context(format!("Could not listen on port {port}"))
+}
+
+/// Every connection is an open file, of which macOS gives a process 256.
+#[cfg(unix)]
+fn allow_many_connections() {
+    const FILES: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only use the limits they are given.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == 0 && limit.rlim_cur < FILES {
+            limit.rlim_cur = FILES.min(limit.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
+        }
+    }
 }
 
 fn spawn_daemon_control_server(
@@ -2058,7 +2077,11 @@ mod connection_limit_tests {
         assert_eq!((response.id, response.ok), (7, 0));
         let error = response.e.unwrap();
         assert_eq!((error.c.as_str(), error.rt), ("busy", 1));
-        assert!(error.m.contains("16 open connections"), "{}", error.m);
+        assert!(
+            error.m.contains(" open connections, its limit"),
+            "{}",
+            error.m
+        );
 
         let (_admitted, served) = crate::tests::support::tcp_pair();
         let active = AtomicUsize::new(MAX_DAEMON_CONTROL_CONNECTIONS - 1);

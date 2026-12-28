@@ -550,7 +550,7 @@ impl LeftAlone {
         for path in stores.keys().filter(|path| !self.files.contains_key(*path)) {
             if let (Some(SnapshotEntry::File(was)), Some(SnapshotEntry::File(now))) =
                 (studio.entries.get(path), files.entries.get(path))
-                && let Some(stands) = studio_order::stood_behind([was, now, now], (path, took))?
+                && let Some(stands) = studio_order::stood_behind([was, now], None, (path, took))?
             {
                 let now = files
                     .entries

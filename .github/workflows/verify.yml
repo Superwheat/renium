@@ -34,12 +34,15 @@ concurrency:
 jobs:
   rust-quality:
     name: Rust format and lints
-    # Pushes compile on the machine the repository variable BUILD_MACHINE names,
-    # which pull requests never reach.
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    # Pushes compile on the maintainer's build machine while the repository
+    # variable BUILD_MACHINE is set; pull requests never reach it. Each kind of
+    # job has a runner of its own there, which keeps its target directory.
+    runs-on: ${{ github.event_name != 'pull_request' && vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "lints"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -76,14 +79,14 @@ jobs:
     # own Mac, which pull requests never reach: hosted macOS machines were often
     # not assigned before the job was cancelled. Hosted Linux ARM64 runs on pull
     # requests, manual runs and the nightly schedule.
-    runs-on: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON(vars.BUILD_MACHINE) || matrix.os }}
+    runs-on: ${{ github.event_name != 'pull_request' && matrix.os == 'macos-latest' && fromJSON('["self-hosted", "macOS", "ARM64"]') || github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && vars.BUILD_MACHINE && fromJSON('["self-hosted", "build", "linux-tests"]') || matrix.os }}
     timeout-minutes: 60
     steps:
-      # The Mac keeps its target directory between runs; the checkout must not
-      # clean it away.
+      # The maintainer's machines keep their target directories between runs; the
+      # checkout must not clean them away.
       - uses: actions/checkout@v6
         with:
-          clean: ${{ !(github.event_name != 'pull_request' && matrix.os == 'macos-latest') }}
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -109,9 +112,20 @@ jobs:
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
+      # The program and its tests compile at the same time otherwise, which takes
+      # almost all memory of a Mac with 16 GB.
+      - name: Build the CLI for its tests
+        if: matrix.os == 'macos-latest'
+        env:
+          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
+        run: |
+          export CARGO_BUILD_JOBS=4
+          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+
       - name: Run CLI tests
         env:
-          CARGO_INCREMENTAL: ${{ (github.event_name != 'pull_request' && matrix.os == 'macos-latest') && '1' || '0' }}
+          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
           RUST_TEST_THREADS: "8"
           RAYON_NUM_THREADS: "2"
         run: cargo test --locked --profile fast --manifest-path tools/renium/Cargo.toml
@@ -157,10 +171,12 @@ jobs:
       fail-fast: false
       matrix:
         target: ${{ github.event_name == 'push' && fromJSON('["x86_64-pc-windows-msvc"]') || fromJSON('["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]') }}
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.BUILD_MACHINE || '"ubuntu-latest"') }}
+    runs-on: ${{ github.event_name != 'pull_request' && vars.BUILD_MACHINE && fromJSON(format('["self-hosted", "build", "{0}"]', matrix.target)) || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -189,7 +205,7 @@ jobs:
       - name: Build the CLI and its tests
         env:
           RENIUM_NO_AUDIO_HELPERS: "1"
-          CARGO_INCREMENTAL: "0"
+          CARGO_INCREMENTAL: ${{ runner.environment == 'self-hosted' && '1' || '0' }}
         run: |
           set -o pipefail
           export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home"
@@ -198,7 +214,7 @@ jobs:
             jq -r 'select(.executable != null and .profile.test) | .executable' > tests.txt
           sed -i "s#^$PWD/##" tests.txt
           pwd > built-at.txt
-          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $out/build/renium-*/out -name '*.exe' -o -path '*/build/renium-*/out/*' -name '*.dll') | zstd -q -T0 -3 -o windows-tests.tar.zst
+          tar -cf - built-at.txt tests.txt $(cat tests.txt) $(ls $(sed 's/exe$/pdb/' tests.txt) 2>/dev/null) $out/renium.exe $(find $out/build/renium-*/out -name '*.exe' -o -path '*/build/renium-*/out/*' -name '*.dll') | zstd -q -f -T0 -3 -o windows-tests.tar.zst
 
       - uses: actions/upload-artifact@v4
         with:

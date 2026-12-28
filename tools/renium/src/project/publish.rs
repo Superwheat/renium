@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{config, workflows};
 use crate::app;
-use crate::automation::reconcile::{canonical_string, pair_state};
+use crate::automation::reconcile::{self, canonical_string, pair_state};
 use crate::automation::{BoundContext, commands::daemon_result, live, op};
 use crate::cli::BridgeConnectionArgs;
 use crate::cloud;
@@ -536,12 +536,12 @@ pub(crate) fn snapshot_result(
         "The snapshot output must be an absolute .rbxl path"
     );
     let beside = (parameters.get("beside").cloned())
-        .map(serde_json::from_value)
+        .map(serde_json::from_value::<Vec<String>>)
         .transpose()?;
     if let Some(asked) = beside {
         let folder = output.with_extension("");
-        let studio = crate::automation::reconcile::studio_beside_files;
-        if let Some(services) = studio(context, bridge, &folder, asked)? {
+        let studio = || reconcile::studio_beside_files(context, bridge, &folder, asked.clone());
+        if let Some(services) = reconcile::retry_where_studio_changed(studio)? {
             return Ok(json!({ "ok": true, "services": services }));
         }
     }
@@ -550,13 +550,15 @@ pub(crate) fn snapshot_result(
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .filter(|base| base.is_file());
-    let instances = crate::studio::native::editor::write_edit_place_snapshot(
-        bridge,
-        runtime,
-        &output,
-        base.as_deref(),
-        pair_state(context, bridge).ok().as_ref(),
-    )?;
+    let instances = reconcile::retry_where_studio_changed(|| {
+        crate::studio::native::editor::write_edit_place_snapshot(
+            bridge,
+            runtime,
+            &output,
+            base.as_deref(),
+            pair_state(context, bridge).ok().as_ref(),
+        )
+    })?;
     Ok(json!({
         "ok": true,
         "runtimeId": runtime,

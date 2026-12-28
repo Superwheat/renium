@@ -463,10 +463,8 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
             if line.is_empty() {
                 end_dead_window(pid);
             }
-            let studio = studio_command_line(&line)?;
-            if is_copy(pid, &line) {
-                return None;
-            }
+            studio_command_line(&line)?;
+            let studio = studio_command_line(&own_arguments(pid)?)?;
             if waits_for_a_crash_report(pid) {
                 let _ = crate::studio::input::terminate_studio_process(pid);
                 return None;
@@ -477,20 +475,20 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
         .collect()
 }
 
-/// Whether this is the copy of a Studio from which Wine starts a program. It has
-/// the arguments of that Studio until the program begins.
-fn is_copy(pid: u32, line: &str) -> bool {
+/// The arguments of a process, or None for the copy of a Studio from which Wine
+/// starts a program: it has those of that Studio until the program begins.
+fn own_arguments(pid: u32) -> Option<String> {
     /// `PF_FORKNOEXEC` of the kernel.
     const BEGAN_NO_PROGRAM: u32 = 0x40;
     let process = Path::new("/proc").join(pid.to_string());
-    let flags = || {
-        let stat = fs::read_to_string(process.join("stat")).ok()?;
-        let (_, after_name) = stat.rsplit_once(')')?;
-        after_name.split_whitespace().nth(6)?.parse::<u32>().ok()
-    };
+    let stat = fs::read_to_string(process.join("stat")).ok()?;
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let flags = after_name.split_whitespace().nth(6)?.parse::<u32>().ok()?;
+    if flags & BEGAN_NO_PROGRAM != 0 {
+        return None;
+    }
     // The arguments change before the flag does, so they are read after it.
-    flags().is_none_or(|flags| flags & BEGAN_NO_PROGRAM != 0)
-        || arguments_in(&process).as_deref() != Some(line)
+    arguments_in(&process)
 }
 
 /// A Studio whose main thread crashed has lost its command line, yet its
@@ -1029,6 +1027,37 @@ pub(crate) mod tests {
             drop(studio.stdin.take());
             studio.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn a_studio_whose_arguments_change_is_found() {
+        // Wine takes its own name out of them while the Studio already runs.
+        // This one ends with its input, so also when the test fails.
+        let script = "import os, sys, threading
+fields = open('/proc/self/stat').read().rsplit(')', 1)[1].split()
+memory = os.open('/proc/self/mem', os.O_RDWR)
+def change():
+    while True:
+        for last in b'01':
+            os.pwrite(memory, bytes([last]), int(fields[46]) - 2)
+threading.Thread(target=change, daemon=True).start()
+print('changes', flush=True)
+sys.stdin.read()";
+        let mut studio = Command::new("python3")
+            .arg0("RobloxStudioBeta.exe")
+            .args(["-c", script, "0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 7];
+        let changes = studio.stdout.as_mut().unwrap();
+        changes.read_exact(&mut said).unwrap();
+        for _ in 0..50 {
+            assert!(studios().iter().any(|(pid, _)| *pid == studio.id()));
+        }
+        drop(studio.stdin.take());
+        studio.wait().unwrap();
     }
 
     #[test]

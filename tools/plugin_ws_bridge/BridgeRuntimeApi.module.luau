@@ -3570,7 +3570,7 @@ updateMouse()
 		end
 		local quality = {}
 		pcall(function()
-			quality.studio = tostring(settings().Rendering.QualityLevel)
+			quality.studio = tostring(Enum.QualityLevel:FromValue(runtimeContext.renderQuality.handle({}).settings.play))
 		end)
 		pcall(function()
 			quality.game = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel)

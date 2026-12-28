@@ -23,92 +23,19 @@ pub(crate) struct StudioProcess {
 
 #[cfg(windows)]
 fn process_list(titles: bool) -> Vec<StudioProcess> {
-    use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut processes = Vec::new();
-    // SAFETY: CreateToolhelp32Snapshot returns a handle that is checked below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return processes;
-    }
-    // SAFETY: all-zero is a valid initial PROCESSENTRY32W before dwSize is set.
-    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    // SAFETY: snapshot and entry are valid for process enumeration.
-    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    while has_entry {
-        let length = entry
-            .szExeFile
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
-        let pid = entry.th32ProcessID;
-        if crate::studio::is_studio_program(&name) && !headless::is_foreign(&name, pid) {
-            // SAFETY: OpenProcess returns a new handle or null; it is closed below.
-            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-            let mut started_unix = None;
-            if !handle.is_null() {
-                let mut creation = FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                };
-                let mut other = [
-                    FILETIME {
-                        dwLowDateTime: 0,
-                        dwHighDateTime: 0,
-                    },
-                    FILETIME {
-                        dwLowDateTime: 0,
-                        dwHighDateTime: 0,
-                    },
-                    FILETIME {
-                        dwLowDateTime: 0,
-                        dwHighDateTime: 0,
-                    },
-                ];
-                // SAFETY: the handle is valid and every out-pointer refers to a live FILETIME.
-                if unsafe {
-                    GetProcessTimes(
-                        handle,
-                        &mut creation,
-                        &mut other[0],
-                        &mut other[1],
-                        &mut other[2],
-                    )
-                } != 0
-                {
-                    let ticks = (u64::from(creation.dwHighDateTime) << 32)
-                        | u64::from(creation.dwLowDateTime);
-                    started_unix = ticks
-                        .checked_sub(116_444_736_000_000_000)
-                        .map(|since_epoch| since_epoch / 10_000_000);
-                }
-                // SAFETY: the handle came from OpenProcess above.
-                unsafe { CloseHandle(handle) };
-            }
-            processes.push(StudioProcess {
-                pid,
-                started_unix,
-                title: titles
-                    .then(|| crate::studio::input::studio_window_title(pid).ok())
-                    .flatten(),
-            });
-        }
-        // SAFETY: snapshot and entry remain valid for the next enumeration call.
-        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: the snapshot handle is owned by this function.
-    unsafe { CloseHandle(snapshot) };
-    processes
+    let running = crate::system::processes::running().unwrap_or_default();
+    let studios = running
+        .into_iter()
+        .filter(|process| process.is_studio() && !headless::is_foreign(&process.name, process.pid));
+    studios
+        .map(|process| StudioProcess {
+            pid: process.pid,
+            started_unix: studio_process_started_unix(process.pid),
+            title: titles
+                .then(|| crate::studio::input::studio_window_title(process.pid).ok())
+                .flatten(),
+        })
+        .collect()
 }
 
 /// The processes that run, and whether each is Studio.
@@ -197,10 +124,9 @@ pub(crate) use vinegar::started_unix as studio_process_started_unix;
 
 #[cfg(windows)]
 pub(crate) fn studio_process_started_unix(pid: u32) -> Option<u64> {
-    process_list(false)
-        .into_iter()
-        .find(|process| process.pid == pid)
-        .and_then(|process| process.started_unix)
+    let ticks = crate::app::update::process_start_identity(pid)?;
+    let since_epoch = (ticks.parse::<u64>().ok()?).checked_sub(116_444_736_000_000_000)?;
+    Some(since_epoch / 10_000_000)
 }
 
 pub(crate) fn studio_process_ids() -> Vec<u32> {

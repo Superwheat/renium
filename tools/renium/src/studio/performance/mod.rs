@@ -21,7 +21,7 @@ mod unsupported;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{process_command_line, process_entries};
+pub(crate) use windows::process_command_line;
 
 use crate::system::LockRecover;
 #[cfg(target_os = "macos")]

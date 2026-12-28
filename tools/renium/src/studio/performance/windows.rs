@@ -17,9 +17,6 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     UNICODE_STRING, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
@@ -866,43 +863,6 @@ fn ensure_job_queryable(process: &OwnedHandle, job: &OwnedHandle) -> Result<()> 
     Ok(())
 }
 
-pub(crate) struct ProcessEntry {
-    pub(crate) pid: u32,
-    pub(crate) parent: u32,
-    pub(crate) studio: bool,
-}
-
-pub(crate) fn process_entries() -> Result<Vec<ProcessEntry>> {
-    // SAFETY: CreateToolhelp32Snapshot returns a checked snapshot handle.
-    let snapshot = OwnedHandle::new(
-        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) },
-        "Could not snapshot Windows processes",
-    )?;
-    // SAFETY: all-zero is a valid initial PROCESSENTRY32W before dwSize is set.
-    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-    entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>())?;
-    let mut entries = Vec::new();
-    // SAFETY: snapshot and entry are valid for process enumeration.
-    let mut has_entry = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-    while has_entry {
-        let length = entry
-            .szExeFile
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(entry.szExeFile.len());
-        entries.push(ProcessEntry {
-            pid: entry.th32ProcessID,
-            parent: entry.th32ParentProcessID,
-            studio: crate::studio::is_studio_program(&String::from_utf16_lossy(
-                &entry.szExeFile[..length],
-            )),
-        });
-        // SAFETY: snapshot and entry remain valid for the next enumeration call.
-        has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
-    }
-    Ok(entries)
-}
-
 /// Another process's command line; needs only limited query access to it.
 pub(crate) fn process_command_line(pid: u32) -> Option<String> {
     // SAFETY: OpenProcess returns a new handle or null, which OwnedHandle rejects.
@@ -948,24 +908,9 @@ pub(crate) fn process_command_line(pid: u32) -> Option<String> {
 }
 
 fn process_tree(root: u32) -> Result<Vec<u32>> {
-    // SAFETY: CreateToolhelp32Snapshot returns a checked snapshot handle.
-    let snapshot = OwnedHandle::new(
-        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) },
-        "Could not snapshot Windows processes",
-    )?;
-    // SAFETY: all-zero is a valid initial PROCESSENTRY32W before dwSize is set.
-    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-    entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>())?;
     let mut children = HashMap::<u32, Vec<u32>>::new();
-    // SAFETY: snapshot and entry are valid for process enumeration.
-    let mut has_entry = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
-    while has_entry {
-        children
-            .entry(entry.th32ParentProcessID)
-            .or_default()
-            .push(entry.th32ProcessID);
-        // SAFETY: snapshot and entry remain valid for the next enumeration call.
-        has_entry = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    for process in crate::system::processes::running()? {
+        (children.entry(process.parent).or_default()).push(process.pid);
     }
     let mut result = Vec::new();
     let mut pending = vec![root];
