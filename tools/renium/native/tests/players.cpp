@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 using namespace renium_players;
@@ -204,8 +205,10 @@ static int plays(const Arguments& server)
 {
     begins(server);
     const auto before = players.size();
+    // In Studio a library holds the players, and it ends after the threads that
+    // still launch them. What this program holds would go before those.
     if (value(server, "-ends") == "early")
-        return static_cast<int>(before);
+        std::_Exit(static_cast<int>(before));
     if (before && !allPassed(server, "opened"))
         return kFailed;
 #ifdef _WIN32

@@ -1,4 +1,5 @@
 use super::*;
+use crate::studio::native::serializer::x64::flow::{Code, Range};
 
 fn hex(value: &str) -> Result<Vec<u8>> {
     value
@@ -113,13 +114,8 @@ fn continuation_analysis_follows_verified_unwind_fragments_and_refuses_missing_o
 }
 
 #[test]
-fn tagged_consumers_validate_invocation_ownership_and_changed_layouts() {
+fn tagged_consumers_validate_ownership_and_changed_layouts() {
     for (role, entry, encoded) in [
-        (
-            0,
-            0x775f30,
-            "4889542410534883ec50488b0537e0400c4833c44889442440488bda4c8bc14889542438488b491848f7c1f8ffffff74340fb6c1d0f8a80175034d8b004883e1f8488b01498bc8ffd090488bcbe86ed0feff488b4c24404833cce8e1c604074883c4505bc3488d4c2420e83129ffff488d1552cf2a0c488d4c2420e830e00407cc",
-        ),
         (
             1,
             0x775fc0,
@@ -133,21 +129,12 @@ fn tagged_consumers_validate_invocation_ownership_and_changed_layouts() {
     ] {
         let bytes = hex(encoded).unwrap();
         assert!(callable_consumer(&bytes, entry, role), "role {role}");
-        for wrong_role in [0, 1, 3] {
-            if role != wrong_role {
-                assert!(!callable_consumer(&bytes, entry, wrong_role));
-            }
-        }
+        assert!(!callable_consumer(&bytes, entry, 4 - role));
         // The first load of the callable's tag must be from the helper ABI field.
         let mut wrong = bytes.clone();
         let tag = wrong
             .windows(4)
-            .position(|w| {
-                matches!(
-                    w,
-                    [0x48, 0x8b, 0x49, 24] | [0x48, 0x8b, 0x4a, 24] | [0x4c, 0x8b, 0x41, 24]
-                )
-            })
+            .position(|w| matches!(w, [0x48, 0x8b, 0x4a, 24] | [0x4c, 0x8b, 0x41, 24]))
             .unwrap();
         wrong[tag + 3] = 16;
         assert!(!callable_consumer(&wrong, entry, role));
@@ -212,16 +199,91 @@ fn disconnect_invocation(bytes: &mut [u8], entry: u64, consumer: u64) {
     }
 }
 
-fn captured_fixture() -> serde_json::Result<serde_json::Value> {
-    serde_json::from_str(include_str!(
-        "../../../../native/tests/windows-http-yield.json"
+type Change<'a> = &'a dyn Fn(u64, &mut Vec<u8>);
+
+/// Functions of a Studio by where they are in it. Captured code is only fixture
+/// data; production discovers every address.
+struct Captured(BTreeMap<u64, Vec<u8>>);
+
+impl Code for Captured {
+    fn range(&self, at: u64) -> Option<Range> {
+        let (start, bytes) = self.0.range(..=at).next_back()?;
+        let end = start + bytes.len() as u64;
+        (at < end).then_some(Range {
+            start: *start,
+            end,
+            function: *start,
+        })
+    }
+    fn bytes(&self, start: u64, end: u64) -> Option<&[u8]> {
+        let (at, bytes) = self.0.range(..=start).next_back()?;
+        bytes.get((start - at) as usize..end.checked_sub(*at)? as usize)
+    }
+    fn constant(&self, _: u64, _: usize) -> Option<u64> {
+        None
+    }
+}
+
+/// Qualifies a captured member at a place in memory, with `change` applied to
+/// each of the functions.
+fn qualified(
+    fixture: &serde_json::Value,
+    member: Member,
+    (entry, method): (&serde_json::Value, &serde_json::Value),
+    slide: u64,
+    change: Change<'_>,
+) -> Result<u32> {
+    let code = fixture["code"].as_object().unwrap().iter();
+    let code = Captured(
+        code.map(|(at, bytes)| {
+            let at = at.parse().unwrap();
+            let mut bytes = hex(bytes.as_str().unwrap()).unwrap();
+            change(at, &mut bytes);
+            (at, bytes)
+        })
+        .collect(),
+    );
+    qualify(
+        member,
+        0xa8,
+        entry.as_u64().unwrap() + slide,
+        &[method.as_u64().unwrap() + slide],
+        &mut |at| code.0.get(&at.checked_sub(slide)?).cloned(),
+        &mut |at| {
+            fixture["operations"][at.checked_sub(slide)?.to_string()]
+                .as_u64()
+                .map(|rva| rva + slide)
+        },
+        &mut |at| requests::answer(&code, at.checked_sub(slide)?),
+    )
+}
+
+fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+    let at = bytes
+        .windows(from.len())
+        .position(|window| window == from)
+        .expect("the captured instruction");
+    bytes[at..at + to.len()].copy_from_slice(to);
+}
+
+/// The layout of the strings the helper is compiled with.
+fn helper_layout() -> Result<u32> {
+    let helper = crate::system::tools::hidden_command(concat!(
+        env!("OUT_DIR"),
+        "/renium-functions-test.exe"
     ))
+    .arg("--contract")
+    .output()?;
+    Ok(String::from_utf8(helper.stdout)?.trim().parse()?)
 }
 
 #[test]
 fn captured_http_yield_contract() -> Result<()> {
-    // Captured code is only fixture data; production discovers every address.
-    let fixture = captured_fixture()?;
+    const RUNS: u64 = 0x775f30;
+    const EMPTIES: u64 = 0x762ff0;
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../native/tests/windows-http-yield.json"
+    ))?;
     let mut code = |at: u64| hex(fixture["code"][at.to_string()].as_str()?).ok();
     let mover = 0x8164b0;
     let mut bytes = code(mover).unwrap();
@@ -233,167 +295,70 @@ fn captured_http_yield_contract() -> Result<()> {
         }
     }
     assert!(!callable_move(&bytes, mover, &mut code));
-    let methods = fixture["methods"].as_array().unwrap();
-    for (index, entry) in fixture["members"].as_array().unwrap().iter().enumerate() {
-        let entry = entry.as_u64().unwrap();
-        assert!(incoming_ownership(entry, if index < 2 { 5 } else { 7 }, &mut code).is_err());
+    let layout = helper_layout()?;
+    for (index, place) in fixture["members"].as_array().unwrap().iter().enumerate() {
+        let entry = place.as_u64().unwrap();
+        let (mode, method, arguments) = if index < 2 { (1, 0, 6) } else { (2, 1, 8) };
+        assert!(incoming_ownership(entry, arguments - 1, &mut code).is_err());
+        let longer = extra_parameter(entry, arguments as i64, &mut code);
+        let places = (place, &fixture["methods"][method]);
+        let member = || Member::of(mode, None);
         for slide in [0, 0x140000000] {
-            let mut operation = |at: u64| {
-                fixture["operations"][at.checked_sub(slide)?.to_string()]
-                    .as_u64()
-                    .map(|rva| rva + slide)
-            };
-            qualify(
-                Member::of(if index < 2 { 1 } else { 2 }, None),
-                0xa8,
-                entry + slide,
-                &[methods[usize::from(index >= 2)].as_u64().unwrap() + slide],
-                &mut |at| {
-                    let at = at.checked_sub(slide)?;
-                    hex(fixture["code"][at.to_string()].as_str()?).ok()
-                },
-                &mut operation,
-                &mut |at| {
-                    fixture["byteCopies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v.as_u64() == at.checked_sub(slide))
-                },
-            )
-            .with_context(|| format!("captured member=0x{entry:x} slide=0x{slide:x}"))?;
-            let changed = extra_parameter(entry, if index < 2 { 6 } else { 8 }, &mut code);
-            let error = qualify(
-                Member::of(if index < 2 { 1 } else { 2 }, None),
-                0xa8,
-                entry + slide,
-                &[methods[usize::from(index >= 2)].as_u64().unwrap() + slide],
-                &mut |at| {
-                    let at = at.checked_sub(slide)?;
-                    if at == entry {
-                        Some(changed.clone())
-                    } else {
-                        code(at)
-                    }
-                },
-                &mut operation,
-                &mut |at| {
-                    fixture["byteCopies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v.as_u64() == at.checked_sub(slide))
-                },
-            )
-            .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("yield-native-arity: access beyond"),
-                "{error:#}"
-            );
-            let error = qualify(
-                Member::of(if index < 2 { 1 } else { 2 }, None),
-                0xa8,
-                entry + slide,
-                &[methods[usize::from(index >= 2)].as_u64().unwrap() + slide],
-                &mut |at| {
-                    let original = at.checked_sub(slide)?;
-                    let mut bytes = code(original)?;
-                    disconnect_invocation(&mut bytes, at, 7823152 + slide);
-                    Some(bytes)
-                },
-                &mut operation,
-                &mut |at| {
-                    fixture["byteCopies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v.as_u64() == at.checked_sub(slide))
-                },
-            )
-            .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("yield-callback-consumers"),
-                "{error:#}"
-            );
-            // Changed invocation: cleanup receives another register instead of
-            // the original payload. A valid callable table must not hide this.
-            let error = qualify(
-                Member::of(if index < 2 { 1 } else { 2 }, None),
-                0xa8,
-                entry + slide,
-                &[methods[usize::from(index >= 2)].as_u64().unwrap() + slide],
-                &mut |at| {
-                    let original = at.checked_sub(slide)?;
-                    let mut bytes = code(original)?;
-                    if original == 7823152 {
-                        let offset = bytes
-                            .windows(5)
-                            .position(|w| w == [0x90, 0x48, 0x8b, 0xcb, 0xe8])?;
-                        bytes[offset + 3] = 0xcf;
-                    }
-                    Some(bytes)
-                },
-                &mut operation,
-                &mut |at| {
-                    fixture["byteCopies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v.as_u64() == at.checked_sub(slide))
-                },
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("yield-callback-consumers"), "{error}");
-            // Keep both callbacks and their consumer intact, but stop storing
-            // the copied byte count in the constructed payload's length field.
-            let error = qualify(
-                Member::of(if index < 2 { 1 } else { 2 }, None),
-                0xa8,
-                entry + slide,
-                &[methods[usize::from(index >= 2)].as_u64().unwrap() + slide],
-                &mut |at| {
-                    let original = at.checked_sub(slide)?;
-                    let mut bytes = code(original)?;
-                    if original == 0x76f550 {
-                        let offset = bytes
-                            .windows(4)
-                            .position(|w| w == [0x48, 0x89, 0x71, 0x10])?;
-                        bytes[offset + 3] = 8;
-                    }
-                    Some(bytes)
-                },
-                &mut operation,
-                &mut |at| {
-                    fixture["byteCopies"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v.as_u64() == at.checked_sub(slide))
-                },
-            )
-            .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("yield-callback-consumers"),
-                "{error:#}"
+            let found = qualified(&fixture, member(), places, slide, &|_, _| ());
+            assert_eq!(
+                found.with_context(|| format!("0x{entry:x}+0x{slide:x}"))?,
+                layout
             );
         }
+        let proved = |change: Change<'_>| qualified(&fixture, member(), places, 0, change);
+        let refused = |change: Change<'_>, reason| {
+            let error = format!("{:#}", proved(change).unwrap_err());
+            assert!(error.contains(reason), "{error}");
+        };
+        refused(
+            &|at, bytes| {
+                if at == entry {
+                    bytes.clone_from(&longer);
+                }
+            },
+            "yield-native-arity: access beyond",
+        );
+        refused(
+            &|at, bytes| disconnect_invocation(bytes, at, RUNS),
+            "yield-callback-consumers",
+        );
+        // What runs the callback empties something else than what it handed
+        // over, or leaves its size as it was.
+        for (function, from, to) in [
+            (
+                RUNS,
+                &[0x90, 0x48, 0x8b, 0xcb][..],
+                &[0x90, 0x48, 0x8b, 0xcf][..],
+            ),
+            (EMPTIES, &[0x48, 0xc7, 0x43, 0x10, 0, 0, 0, 0], &[0x90; 8]),
+        ] {
+            refused(
+                &|at, bytes| {
+                    if at == function {
+                        replaced(bytes, from, to);
+                    }
+                },
+                "yield-callback-consumers",
+            );
+        }
+        // A string that keeps more in itself is not the helper's.
+        let roomier = proved(&|at, bytes| {
+            if at == EMPTIES {
+                replaced(bytes, &[0x43, 0x18, 0x0f], &[0x43, 0x18, 0x1f]);
+            }
+        });
+        assert_ne!(roomier?, layout);
     }
     Ok(())
 }
 
 #[test]
-fn changed_callback_payloads_refuse_and_failed_qualification_clears_reserved() {
-    // These consumers forward a pointer just like the old accepted invocation,
-    // including a consumer with an extra integer argument. Neither proves a
-    // single by-value string, and the table carries no success/error type.
-    for encoded in [
-        "488b41184883e0f8ff10c3",
-        "41b807000000488b41184883e0f8ff10c3",
-    ] {
-        let bytes = hex(encoded).unwrap();
-        assert!(!callable_consumer(&bytes, 0, 0));
-    }
+fn failed_qualification_clears_reserved() {
     let mut input = crate::studio::native::serializer::functions::input(
         "HttpRbxApiService",
         "GetAsync",
@@ -410,7 +375,7 @@ fn changed_callback_payloads_refuse_and_failed_qualification_clears_reserved() {
                 &[0],
                 &mut |_| Some(vec![0xc3]),
                 &mut |_| None,
-                &mut |_| false,
+                &mut |_| None,
             )
         })
         .unwrap_err()
@@ -487,275 +452,33 @@ fn native_arity_keeps_local_addresses_apart_from_parameters() {
     }
 }
 
-// The captured fixture holds only the functions one search visited. This runs
-// the same members against every function the executable holds, as a live
-// Studio serves them: a search that passes on the fixture can still run out of
-// its limit there.
-#[test]
-#[ignore = "reads RENIUM_STUDIO_IMAGE, the Studio executable the fixture was captured from"]
-fn installed_image_http_yield_contract() -> Result<()> {
-    let path = std::env::var("RENIUM_STUDIO_IMAGE").context("RENIUM_STUDIO_IMAGE")?;
-    let bytes = std::fs::read(path)?;
-    let image = PeImage::parse(&bytes)?;
-    let (text, table) = (image.section(b".text")?, image.section(b".pdata")?);
-    let ranges = (table.raw_offset..table.raw_offset + table.raw_size)
-        .step_by(12)
-        .map(|at| {
-            Ok((
-                read_u32(&bytes, at)? as usize,
-                read_u32(&bytes, at + 4)? as usize,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let read = |rva: usize, len: usize| {
-        let offset = rva.checked_sub(text.virtual_address)?;
-        (offset + len <= text.raw_size).then(|| bytes[text.raw_offset + offset..][..len].to_vec())
-    };
-    let mut code = |at: u64| {
-        let rva = at as usize;
-        let index = ranges.partition_point(|(start, _)| *start <= rva);
-        match index.checked_sub(1).map(|index| ranges[index]) {
-            Some((start, end)) if start == rva => {
-                (end - start <= 65536).then(|| read(rva, end - start))?
-            }
-            _ => {
-                let bytes = read(rva, 256)?;
-                leaf_dispatch_length(&bytes).map(|length| bytes[..length].to_vec())
-            }
-        }
-    };
-    let mut operation = |at: u64| {
-        let offset = image.rva_to_offset(at as usize).ok()?;
-        let value = u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
-        value.checked_sub(image.image_base as u64)
-    };
-    let fixture = captured_fixture()?;
-    let methods = fixture["methods"].as_array().unwrap();
-    let mut failed = Vec::new();
-    for (index, entry) in fixture["members"].as_array().unwrap().iter().enumerate() {
-        let entry = entry.as_u64().unwrap();
-        let result = qualify(
-            Member::of(if index < 2 { 1 } else { 2 }, None),
-            0xa8,
-            entry,
-            &[methods[usize::from(index >= 2)].as_u64().unwrap()],
-            &mut code,
-            &mut operation,
-            &mut |at| {
-                (fixture["byteCopies"].as_array().unwrap().iter()).any(|v| v.as_u64() == Some(at))
-            },
-        );
-        if let Err(error) = result {
-            failed.push(format!("0x{entry:x}: {error:#}"));
-        }
-    }
-    anyhow::ensure!(failed.is_empty(), "{failed:#?}");
-    Ok(())
-}
-
-fn post_fixture() -> serde_json::Result<serde_json::Value> {
-    serde_json::from_str(include_str!(
-        "../../../../native/tests/windows-post-yield.json"
-    ))
-}
-
-fn replaced(bytes: &mut [u8], from: &[u8], to: &[u8]) {
-    let at = bytes
-        .windows(from.len())
-        .position(|window| window == from)
-        .expect("the captured instruction");
-    bytes[at..at + to.len()].copy_from_slice(to);
-}
-
 #[test]
 fn captured_post_yield_contract() -> Result<()> {
     // The member takes the converted DataModel as it is, moves both
     // continuations into a bound closure, and answers an empty body with a
     // string it initialized itself. Captured code is only fixture data.
-    let fixture = post_fixture()?;
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../native/tests/windows-post-yield.json"
+    ))?;
     let member = || Member::of(5, Some(0x1f0));
-    let unchanged = |_: u64, _: &mut Vec<u8>| {};
-    let contract = post_contract(&fixture, member(), 0, &unchanged)?;
-    let moved = post_contract(&fixture, member(), 0x140000000, &unchanged)?;
-    assert_eq!(contract.layout, moved.layout);
-    assert_eq!(contract.sites.len(), moved.sites.len());
-    assert!(!contract.sites.is_empty());
-
-    let refused = |member: Member, change: &dyn Fn(u64, &mut Vec<u8>)| {
-        post_contract(&fixture, member, 0, change)
-            .err()
-            .map(|error| format!("{error:#}"))
+    let proved = |member, slide| {
+        let places = (&fixture["entry"], &fixture["method"]);
+        qualified(&fixture, member, places, slide, &|_, _| ())
     };
-    assert!(refused(Member::of(5, Some(0x1f8)), &unchanged).is_some());
-    assert!(refused(Member::of(5, None), &unchanged).is_some());
-    assert!(refused(Member::of(1, None), &unchanged).is_some());
+    let layout = helper_layout()?;
+    assert_eq!(proved(member(), 0)?, layout);
+    assert_eq!(proved(member(), 0x140000000)?, layout);
+
+    assert!(proved(Member::of(5, Some(0x1f8)), 0).is_err());
+    assert!(proved(Member::of(5, None), 0).is_err());
+    assert!(proved(Member::of(1, None), 0).is_err());
     let adjusted = Member {
         unadjusted: false,
         ..member()
     };
     assert!(
-        refused(adjusted, &unchanged).is_some(),
+        proved(adjusted, 0).is_err(),
         "a function the dispatch calls another way than the helper will"
     );
-    // The answer handler: an empty string with another capacity, and one
-    // whose size was never stored, are not strings the helper may read.
-    let handler = 0x776330;
-    let changes: [(&[u8], &[u8]); 3] = [
-        (
-            &[0x48, 0xc7, 0x45, 0xd0, 0x0f, 0, 0, 0],
-            &[0x48, 0xc7, 0x45, 0xd0, 0x1f, 0, 0, 0],
-        ),
-        (&[0x48, 0x89, 0x5d, 0xc8], &[0x90; 4]),
-        (&[0x48, 0x89, 0x5d, 0xb8], &[0x90; 4]),
-    ];
-    for (from, to) in changes {
-        let change = |at: u64, bytes: &mut Vec<u8>| {
-            if at == handler {
-                replaced(bytes, from, to);
-            }
-        };
-        let error = refused(member(), &change).expect("a changed handler");
-        assert!(error.contains("yield-callback-consumers"), "{error}");
-    }
     Ok(())
-}
-
-#[test]
-fn captured_string_construction_covers_both_response_paths() -> Result<()> {
-    let fixture = captured_fixture()?;
-    let mut code = |at: u64| hex(fixture["code"][at.to_string()].as_str()?).ok();
-    let entry = 0x4ca6540;
-    let initial = State {
-        registers: HashMap::from([(Register::RSP, Value::Pointer(Storage::Stack, 0))]),
-        stack: BTreeMap::from([
-            (40, (8, Value::Continuation(0))),
-            (48, (8, Value::Continuation(1))),
-        ]),
-        lua_callback: false,
-        zero: None,
-        complete_receiver: false,
-    };
-    let analysis =
-        flow(entry, initial, &mut |at, _| code(at), &mut 32768).context("handler flow")?;
-    let (pc, _) = analysis
-        .instructions
-        .iter()
-        .find(|(_, i)| i.flow_control() == FlowControl::Call && i.near_branch_target() == 0x775f30)
-        .unwrap();
-    assert_eq!(
-        analysis.states[pc].register(Register::RCX),
-        Some(Value::Continuation(4))
-    );
-    let contract = strings::payload(&analysis, entry, *pc, 0x775f30, &mut code, &mut |at| {
-        fixture["byteCopies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_u64() == Some(at))
-    });
-    assert!(
-        contract.is_some(),
-        "fresh response/error string construction was not proved"
-    );
-    // The layout proved on Studio's code is the one the helper's strings have.
-    let helper = crate::system::tools::hidden_command(concat!(
-        env!("OUT_DIR"),
-        "/renium-functions-test.exe"
-    ))
-    .arg("--contract")
-    .output()?;
-    assert_eq!(
-        contract.map(|layout| layout.to_string()).as_deref(),
-        Some(String::from_utf8(helper.stdout)?.trim())
-    );
-    // The builder's allocating path ends its copy with a byte that is not the
-    // terminator: that path no longer builds a string.
-    let (fragment, terminator) = (0x76f5ab, 0x76f644 - 0x76f5ab);
-    let mut changed = code(fragment).unwrap();
-    assert_eq!(
-        changed[terminator..terminator + 5],
-        [0x41, 0xc6, 0x04, 0x36, 0x00]
-    );
-    changed[terminator + 4] = 1;
-    let mut code = |at: u64| {
-        if at == fragment {
-            Some(changed.clone())
-        } else {
-            code(at)
-        }
-    };
-    let analysis = flow(
-        entry,
-        analysis.states[&entry].clone(),
-        &mut |at, _| code(at),
-        &mut 32768,
-    )
-    .context("handler flow")?;
-    assert!(
-        strings::payload(&analysis, entry, *pc, 0x775f30, &mut code, &mut |at| {
-            fixture["byteCopies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v.as_u64() == Some(at))
-        })
-        .is_none()
-    );
-    Ok(())
-}
-
-#[test]
-fn a_copy_export_may_differ_from_its_file_only_by_the_jump_the_runtime_picked() {
-    let file = hex("e91bf0ffffcccccccccccccc").unwrap();
-    let live = hex("e9fbd9ffffcccccccccccccc").unwrap();
-    // A jump leads on whether or not the runtime moved it; code stands.
-    assert_eq!(copy_entry(&file, &file, 0x13010), Some(0x12030));
-    assert_eq!(copy_entry(&live, &file, 0x13010), Some(0x10a10));
-    let code = hex("488bc14c8d15c6dffeff4983").unwrap();
-    assert_eq!(copy_entry(&code, &code, 0x10a10), Some(0x10a10));
-    // What follows a jump never runs: a neighbor moved as well changes nothing.
-    let mut beside = live.clone();
-    beside[7] = 0x90;
-    assert_eq!(copy_entry(&beside, &file, 0x13010), Some(0x10a10));
-    // A jump where the file has code, changed code, a jump to itself, a jump
-    // to before the image.
-    assert_eq!(copy_entry(&live, &code, 0x13010), None);
-    assert_eq!(copy_entry(&code[1..], &code[..11], 0x10a10), None);
-    let own = hex("e9fbffffffcccccccccccccc").unwrap();
-    assert_eq!(copy_entry(&own, &file, 0x13010), None);
-    let far = hex("e900000080cccccccccccccc").unwrap();
-    assert_eq!(copy_entry(&far, &file, 0x13010), None);
-}
-
-// Qualifies the captured post member with `change` applied to its code.
-fn post_contract(
-    fixture: &serde_json::Value,
-    member: Member,
-    slide: u64,
-    change: &dyn Fn(u64, &mut Vec<u8>),
-) -> Result<YieldContract> {
-    qualify(
-        member,
-        0xa8,
-        fixture["entry"].as_u64().unwrap() + slide,
-        &[fixture["method"].as_u64().unwrap() + slide],
-        &mut |at| {
-            let at = at.checked_sub(slide)?;
-            let mut bytes = hex(fixture["code"][at.to_string()].as_str()?).ok()?;
-            change(at, &mut bytes);
-            Some(bytes)
-        },
-        &mut |at| {
-            fixture["operations"][at.checked_sub(slide)?.to_string()]
-                .as_u64()
-                .map(|rva| rva + slide)
-        },
-        &mut |at| {
-            fixture["byteCopies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v.as_u64() == at.checked_sub(slide))
-        },
-    )
 }

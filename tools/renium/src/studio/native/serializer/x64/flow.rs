@@ -121,7 +121,7 @@ impl Value {
             }
     }
 
-    fn masked(&self, mask: u64) -> Self {
+    pub(super) fn masked(&self, mask: u64) -> Self {
         match self {
             Self::Const(value) => Self::Const(value & mask),
             Self::Masked(value, before) => Self::Masked(value.clone(), before & mask),
@@ -247,7 +247,8 @@ pub(crate) enum Kind {
         value: Value,
         atomic: bool,
     },
-    /// The comparison a conditional jump, set or move depends on.
+    /// The comparison a conditional jump, set or move depends on. Whether a
+    /// value is above a number reads as whether it reaches the next one.
     Decision {
         left: Value,
         right: Value,
@@ -352,6 +353,19 @@ pub(crate) fn trace(code: &dyn Code, entry: u64, follow: Follow<'_>) -> Option<T
             .map(|((base, at), (size, value))| (base.plus(at), size, value))
             .collect(),
     })
+}
+
+/// Whether the instruction at `at` can run again after it ran.
+pub(crate) fn repeats(code: &dyn Code, entry: u64, at: u64) -> Option<bool> {
+    let body = Run::new(code, &not_followed).decode(entry)?;
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![at];
+    while let Some(from) = pending.pop() {
+        let next = (body.instructions.get(&from))
+            .map(|i| successors(i, |to| body.instructions.contains_key(&to)));
+        pending.extend(next.into_iter().flatten().filter(|to| seen.insert(*to)));
+    }
+    Some(seen.contains(&at))
 }
 
 /// The conditional jumps that decide whether the instruction at `at` runs, each
@@ -1067,9 +1081,19 @@ impl<'a> Run<'a> {
 
     fn decide(&mut self, i: &Instruction, state: &State, scope: &Scope<'_>) {
         if let Some(Compared {
-            left, right, test, ..
+            left,
+            mut right,
+            test,
+            ..
         }) = state.compared.clone()
         {
+            // Above zero means that it is not zero.
+            if let Value::Const(number @ 1..) = &mut right
+                && matches!(i.condition_code(), ConditionCode::a | ConditionCode::be)
+                && !test
+            {
+                *number = number.saturating_add(1);
+            }
             self.report(scope, i.ip(), Kind::Decision { left, right, test });
         }
     }

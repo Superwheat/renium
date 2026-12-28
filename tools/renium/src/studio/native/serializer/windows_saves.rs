@@ -17,14 +17,14 @@ const HELPER_TIMEOUT: u32 = 30_000;
 /// The beginning of a jump to an address that follows it.
 const OTHER_JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct CodePatch {
     rva: usize,
     before: Vec<u8>,
     after: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct SavesLayout {
     setopt: usize,
     prefix: Vec<u8>,

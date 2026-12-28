@@ -4384,7 +4384,7 @@ impl BridgeServer {
             && let Some(window) = self.play_owner_runtime(info, socket.studio_pid)
         {
             for news in socket.news.drain(..) {
-                crate::studio::automation::play_news::note(&window, info, &news);
+                crate::studio::automation::play_news::note(&window, info, socket.studio_pid, &news);
             }
         }
         closed

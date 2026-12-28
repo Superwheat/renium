@@ -55,7 +55,7 @@ pub(super) fn settings_wait(image: &Image) -> Result<Call> {
         "wait of a test for the settings of the account",
     )?;
     Ok(Call {
-        what: "settings",
+        what: "settings".into(),
         at,
         function: asks[&at],
     })

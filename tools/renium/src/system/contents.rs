@@ -84,9 +84,34 @@ struct Stamp {
 /// A file as its folder told of it, before it is read.
 #[derive(Clone, Copy)]
 pub(crate) struct Seen {
+    is_folder: bool,
     stamp: Option<Stamp>,
     /// Whether a later write is sure to change the stamp.
     settled: bool,
+}
+
+/// Places as they were looked at, none where nothing was.
+#[derive(Default)]
+pub(crate) struct Looks(Vec<(PathBuf, Option<Seen>)>);
+
+impl Looks {
+    /// Whether what is at `path` is a folder.
+    pub(crate) fn at(&mut self, path: &Path) -> Option<bool> {
+        let seen = Seen::at(path).ok();
+        self.0.push((path.to_path_buf(), seen));
+        seen.map(|seen| seen.is_folder)
+    }
+
+    /// Whether all is still there as it was, a folder with the same entries.
+    pub(crate) fn stand(&self) -> bool {
+        self.0.iter().all(|(path, seen)| {
+            let now = Seen::at(path).ok();
+            match (seen, now) {
+                (Some(seen), Some(now)) => seen.known_by().is_some() && seen.stamp == now.stamp,
+                (seen, now) => seen.is_none() && now.is_none(),
+            }
+        })
+    }
 }
 
 struct Held {
@@ -208,6 +233,7 @@ impl Seen {
         });
         let now = SystemTime::now();
         Self {
+            is_folder: metadata.is_dir(),
             stamp,
             settled: changed.is_some_and(|changed| has_settled(changed, now)),
         }

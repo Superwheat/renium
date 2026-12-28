@@ -8,7 +8,7 @@ use super::flow::{Kind, Trace, Value, not_followed, trace};
 use super::image::PeImage;
 use super::reflection::registration;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ObservationTrace {
     pub(crate) signal_offset: usize,
     pub(crate) ensure: usize,
@@ -20,7 +20,7 @@ pub(crate) struct ObservationTrace {
     pub(crate) functions: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[repr(u32)]
 pub(crate) enum AppendAbi {
     Node = 0,
@@ -301,7 +301,9 @@ fn takes_over(trace: &Trace) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, serde::Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize,
+)]
 pub(crate) struct RelayTrace {
     pub(crate) vtable: usize,
     pub(crate) slot: usize,

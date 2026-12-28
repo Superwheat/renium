@@ -4963,6 +4963,16 @@ impl<'a> RowBatches<'a> {
             .collect()
     }
 
+    /// The UniqueId of every instance of the file that has one.
+    pub(crate) fn unique_ids(&self) -> Result<Vec<Option<Box<str>>>> {
+        self.store.budget.renew();
+        let blocks = (0..self.store.blocks.len())
+            .into_par_iter()
+            .map(|index| Ok(self.store.block_unique_ids(index, self.structure())?.0))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(blocks.into_iter().flatten().collect())
+    }
+
     pub(crate) fn read(&self, rows: &[usize]) -> Result<Vec<SettingsBytecodeInstance>> {
         self.store.budget.renew();
         rows_of(&self.store, self.structure(), rows)

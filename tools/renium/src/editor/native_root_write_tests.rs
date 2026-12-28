@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings::equivalence::SavedFieldDifference;
 use crate::studio::bridge::routing_tests;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -298,6 +299,59 @@ fn the_plugin_of_an_older_renium_takes_one_write_at_a_time() -> Result<()> {
             "end 1*true",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn saved_fields_are_set_at_once_and_each_says_what_came_of_it() -> Result<()> {
+    let fixture = Fixture::new(
+        json!([]),
+        &[
+            ("A[1]:StreamingMinRadius", "64"),
+            ("B[1]:Technology", "ShadowMap"),
+            ("D[1]:Level", "0.5"),
+        ],
+    );
+    fixture.native.borrow_mut().settling = vec![(2, "D[1]:Level".into(), "0.25".into())];
+    let field = |name: &str, property: &str, value| SavedFieldDifference {
+        path_segments: vec![name.into()],
+        path_ordinals: vec![1],
+        class_name: "Folder".into(),
+        property: property.into(),
+        value,
+        ambiguous: false,
+    };
+    let fields = [
+        field("A", "StreamingMinRadius", json!(128)),
+        field("A", "Tags", json!([1])),
+        field("B", "Technology", json!("ShadowMap")),
+        field("C", "Gone", json!("text")),
+        field("D", "Level", json!(0.25)),
+    ];
+    let bridge = fixture.bridge.as_ref().unwrap();
+    let runtime = "root-write-test";
+    let written = write_saved_fields(bridge, runtime, &fields.each_ref())?;
+    let said = written.iter().map(|result| match result {
+        Ok(changed) => changed.to_string(),
+        Err(error) => format!("{error:#}"),
+    });
+    assert_eq!(
+        said.collect::<Vec<_>>(),
+        [
+            "true",
+            "only text, numbers, booleans, vectors and enum values can be written natively",
+            "false",
+            "no such property",
+            "true",
+        ]
+    );
+    assert_eq!(
+        fixture.native.borrow().fields["A[1]:StreamingMinRadius"],
+        "128"
+    );
+    assert_eq!(fixture.native.borrow().tasks, [(4, 2), (2, 0), (1, 0)]);
+    assert!(fixture.native.borrow().recordings.is_empty());
+    assert!(fixture.fences().is_empty());
     Ok(())
 }
 

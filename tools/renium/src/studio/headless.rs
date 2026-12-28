@@ -1002,9 +1002,8 @@ impl Session {
         Some(self.status().ok()?["play"].as_str()? != "Stopped")
     }
 
-    /// The logs of its Studio that were written to since a moment, where it
-    /// names the folder it keeps them in.
-    pub(crate) fn logs(&self, since: SystemTime) -> Option<Vec<PathBuf>> {
+    /// The folder its Studio keeps its logs in, where it names one.
+    pub(crate) fn log_folder(&self) -> Option<PathBuf> {
         if !self.is_windowless() {
             return None;
         }
@@ -1014,7 +1013,13 @@ impl Session {
             .to_owned();
         #[cfg(not(target_os = "linux"))]
         let folder = PathBuf::from(self.status().ok()?["logs"].as_str()?);
-        let files = fs::read_dir(folder).ok()?.flatten().map(|file| file.path());
+        Some(folder)
+    }
+
+    /// The logs of its Studio that were written to since a moment.
+    pub(crate) fn logs(&self, since: SystemTime) -> Option<Vec<PathBuf>> {
+        let files = fs::read_dir(self.log_folder()?).ok()?;
+        let files = files.flatten().map(|file| file.path());
         let is_written = |file: &PathBuf| {
             let at = fs::metadata(file).and_then(|file| file.modified());
             file.extension() == Some(OsStr::new("log")) && at.is_ok_and(|at| at >= since)
