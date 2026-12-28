@@ -526,7 +526,7 @@ pub(super) fn projected_parts_alike(left: ProjectedPart<'_>, right: ProjectedPar
     documents_alike(with_texts(left), with_texts(right))
 }
 
-fn documents_alike(mut left: SettingsBytecode, mut right: SettingsBytecode) -> bool {
+pub(super) fn documents_alike(mut left: SettingsBytecode, mut right: SettingsBytecode) -> bool {
     align_settings_ids_to_reference(&left, &mut right);
     let texts = |document: &mut SettingsBytecode| {
         (document.instances.iter_mut())

@@ -1229,6 +1229,167 @@ fn a_project_can_be_used_with_rojo_and_with_renium() {
     assert!(warned.contains("map different things"), "{warned}");
 }
 
+/// As in Knit, whose library maps its packages beside itself and in itself.
+#[test]
+fn a_folder_can_stand_in_two_places_of_a_rojo_project() {
+    let fx = empty_folder("rojo-twice");
+    write_files(
+        &fx,
+        &[
+            (
+                "lib.project.json",
+                r#"{"name": "Packages", "tree": {"$path": "src/Packages", "Knit": {"$path": "src"}}}"#,
+            ),
+            (
+                "default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"$path": "DevPackages", "Packages": {"$path": "lib.project.json"}},
+                    "ServerStorage": {"All": {"$path": "src"}, "Inner": {"$path": "src/Packages"}}
+                }}"#,
+            ),
+            ("src/init.luau", "return 'knit'\n"),
+            ("src/wally.toml", "[package]\nname = 'a/b'\n"),
+            ("src/Packages/Comm.luau", "return 'comm'\n"),
+            (
+                "src/Packages/Label.model.json",
+                r#"{"className": "Folder", "children": [{"className": "Part"}]}"#,
+            ),
+        ],
+    );
+    let root = fx.path("");
+    let place = fx.path("twice.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let named = |name: &str| {
+        text.matches(&format!("<string name=\"Name\">{name}</string>"))
+            .count()
+    };
+    assert_eq!(
+        ["Comm", "Part", "wally", "Knit", "Packages"].map(named),
+        [4, 4, 2, 1, 3],
+        "{text}"
+    );
+
+    let pull = |text: String| {
+        fs::write(&place, text).unwrap();
+        fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+    };
+    let comm = || fs::read_to_string(fx.path("src/Packages/Comm.luau")).unwrap();
+    pull(text.replace("'comm'", "'talk'")).ok();
+    assert_eq!(comm(), "return 'talk'\n");
+    // The one that changed counts, unless another did too.
+    let text = text.replace("'comm'", "'talk'");
+    let two = (text.replacen("'talk'", "'one'", 1)).replacen("'talk'", "'two'", 1);
+    let refused = pull(two).err();
+    assert!(refused.contains("hold it differently"), "{refused}");
+    assert_eq!(comm(), "return 'talk'\n");
+    pull(text.replacen("'talk'", "'one'", 1)).ok();
+    assert_eq!(comm(), "return 'one'\n");
+}
+
+#[test]
+fn a_rojo_project_builds_no_more_than_its_tree_names() {
+    let fx = empty_folder("rojo-named");
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "Lib", "tree": {"$className": "Folder", "Inner": {"$path": "src/inner"}}}"#,
+            ),
+            (
+                "test.project.json",
+                r#"{"name": "test", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"Lib": {"$path": "."}},
+                    "ServerStorage": {"$path": "stored"}
+                }}"#,
+            ),
+            ("src/inner/A.luau", "return 'inner'\n"),
+            ("src/Beside.luau", "return 'beside'\n"),
+            ("src/Packages/Dep.luau", "return 'dep'\n"),
+            ("stored/Held.txt", "held"),
+            ("stored/Held.meta.json", r#"{"attributes": {"Kept": true}}"#),
+            ("stored/Lone.meta.json", r#"{"className": "ScreenGui"}"#),
+        ],
+    );
+    let project = fx.path("test.project.json");
+    let place = fx.path("named.rbxlx");
+    fx.json(&["bep", "--project", &project, "-o", &place]).ok();
+    let text = fs::read_to_string(&place).unwrap();
+    let named = |name: &str| {
+        text.matches(&format!("<string name=\"Name\">{name}</string>"))
+            .count()
+    };
+    assert_eq!(
+        [
+            "Lib", "Inner", "A", "Held", "Beside", "Dep", "Packages", "Lone"
+        ]
+        .map(named),
+        [1, 1, 1, 1, 0, 0, 0, 0],
+        "{text}"
+    );
+    assert!(text.contains("AttributesSerialize"), "{text}");
+    let checked = fx.json(&["pv", "--project", &project]).ok();
+    let warning = checked["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("stored/Lone.meta.json; add it beside the file.")
+            && !warning.contains("src/inner"),
+        "{checked}"
+    );
+}
+
+/// The tests and tools of a package are no part of the instance its project
+/// file describes.
+#[test]
+fn a_pull_leaves_the_files_a_package_does_not_map() {
+    let fx = empty_folder("rojo-package");
+    let place = |second: &str| {
+        format!(
+            r#"{{"name": "game", "tree": {{"$className": "DataModel",
+                "ReplicatedStorage": {{"Packages": {{"$path": "packages"}}}}{second}}}}}"#
+        )
+    };
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", &place("")),
+            ("packages/Own.luau", "return 'own'\n"),
+            (
+                "packages/promise/default.project.json",
+                r#"{"name": "promise", "tree": {"$path": "lib"}}"#,
+            ),
+            ("packages/promise/lib/init.luau", "return 'promise'\n"),
+            ("packages/promise/tests/a.spec.luau", "return 'test'\n"),
+            ("packages/promise/run.server.luau", "return 'run'\n"),
+        ],
+    );
+    let root = fx.path("");
+    let file = fx.path("package.rbxlx");
+    let files = || {
+        let folder = walkdir::WalkDir::new(fx.path("packages")).into_iter();
+        let mut files = (folder.flatten().filter(|entry| entry.file_type().is_file()))
+            .map(|entry| entry.into_path())
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let there = files();
+    let twice = place(r#", "ServerStorage": {"Packages": {"$path": "packages"}}"#);
+    for (project, text) in [(place(""), "one"), (twice, "two")] {
+        write_files(&fx, &[("default.project.json", &project)]);
+        fx.json(&["bep", "-r", &root, "-o", &file]).ok();
+        let built = fs::read_to_string(&file).unwrap();
+        let said = if text == "one" { "'promise'" } else { "'one'" };
+        fs::write(&file, built.replace(said, &format!("'{text}'"))).unwrap();
+        fx.json(&["pi", &file, "-r", &root, "--replace-local"]).ok();
+        assert_eq!(files(), there);
+        assert_eq!(
+            fs::read_to_string(fx.path("packages/promise/lib/init.luau")).unwrap(),
+            format!("return '{text}'\n")
+        );
+    }
+}
+
 #[test]
 fn a_converted_rojo_project_builds_what_rojo_builds() {
     let fx = empty_folder("rojo-same");
