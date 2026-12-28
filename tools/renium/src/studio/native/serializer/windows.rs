@@ -106,10 +106,6 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
-    TH32CS_SNAPMODULE32,
-};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
@@ -225,6 +221,9 @@ const PAGE: usize = 4096;
 /// and how large.
 type Newest = (usize, [u8; 24]);
 
+/// The libraries of a process, which started then and had this newest one.
+type Loaded = ((Option<String>, Newest), Arc<[ModuleEntry]>);
+
 struct ProcessMemory {
     handle: HANDLE,
     pid: u32,
@@ -332,31 +331,50 @@ impl ProcessMemory {
         })
     }
 
-    /// What Studio has loaded. Wine reads it library by library, which takes a
-    /// tenth of a second, so it is read again only after a library was loaded.
+    /// What Studio has loaded, read again only after a library was loaded. All
+    /// that a new connection starts asks for it at the same moment.
     fn modules(&self) -> Result<Arc<[ModuleEntry]>> {
-        type Loaded = ((Option<String>, Newest), Arc<[ModuleEntry]>);
-        static LOADED: Mutex<BTreeMap<u32, Loaded>> = Mutex::new(BTreeMap::new());
-        let newest = (self.newest_module()).map(|newest| (self.start_identity.clone(), newest));
-        if let Some(newest) = &newest
-            && let Some((of, loaded)) = LOADED.lock_recover().get(&self.pid)
-            && of == newest
+        static LOADED: Mutex<BTreeMap<u32, Arc<Mutex<Option<Loaded>>>>> =
+            Mutex::new(BTreeMap::new());
+        let is_alive = crate::daemon::is_process_alive;
+        let mut all = LOADED.lock_recover();
+        if !all.contains_key(&self.pid) {
+            all.retain(|pid, _| is_alive(*pid));
+        }
+        let known = Arc::clone(all.entry(self.pid).or_default());
+        drop(all);
+        let mut known = known.lock_recover();
+        // A process has no list yet while it starts, and changes it while it
+        // loads a library.
+        let mut again = 0..40;
+        loop {
+            let listed = self.listed(&mut known);
+            if listed.is_ok() || again.next().is_none() || !is_alive(self.pid) {
+                return listed.with_context(|| format!("Could not inspect process {}", self.pid));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn listed(&self, known: &mut Option<Loaded>) -> Result<Arc<[ModuleEntry]>> {
+        let newest = (self.start_identity.clone(), self.newest_module()?);
+        if let Some((of, loaded)) = known
+            && *of == newest
         {
             return Ok(Arc::clone(loaded));
         }
-        let loaded: Arc<[ModuleEntry]> = list_modules(self.pid)?.into();
-        if let Some(newest) = newest {
-            let mut all = LOADED.lock_recover();
-            all.retain(|pid, _| crate::daemon::is_process_alive(*pid));
-            all.insert(self.pid, (newest, Arc::clone(&loaded)));
-        }
+        // What a search has seen can be from before the library was loaded.
+        let seen = self.seen.replace(Some(Seen::default()));
+        let loaded = self.list_modules();
+        self.seen.replace(seen);
+        let loaded: Arc<[ModuleEntry]> = loaded?.into();
+        *known = Some((newest, Arc::clone(&loaded)));
         Ok(loaded)
     }
 
-    fn newest_module(&self) -> Option<Newest> {
+    /// What the loader of the process knows of its libraries.
+    fn loader(&self) -> Result<usize> {
         const LOADER: usize = 0x18;
-        const LAST: usize = 0x28;
-        const BASE: usize = 0x20;
         let mut process = [0usize; 6];
         let status = unsafe {
             NtQueryInformationProcess(
@@ -367,16 +385,61 @@ impl ProcessMemory {
                 null_mut(),
             )
         };
-        let pointer = |address: usize| {
-            let mut value = [0; 8];
-            self.read_now(address, &mut value).ok()?;
-            Some(usize::from_le_bytes(value))
-        };
-        let environment = (status >= 0).then_some(process[1])?;
-        let last = pointer(pointer(environment + LOADER)? + LAST)?;
+        anyhow::ensure!(status >= 0, "The process tells nothing of itself");
+        let loader = self.pointer_now(process[1] + LOADER)?;
+        anyhow::ensure!(loader != 0, "The process has loaded nothing yet");
+        Ok(loader)
+    }
+
+    fn pointer_now(&self, address: usize) -> Result<usize> {
+        let mut value = [0; 8];
+        self.read_now(address, &mut value)?;
+        Ok(usize::from_le_bytes(value))
+    }
+
+    fn newest_module(&self) -> Result<Newest> {
+        const LAST: usize = 0x28;
+        const BASE: usize = 0x20;
+        let last = self.pointer_now(self.loader()? + LAST)?;
         let mut module = [0; 24];
-        self.read_now(last + BASE, &mut module).ok()?;
-        Some((last, module))
+        self.read_now(last + BASE, &mut module)?;
+        Ok((last, module))
+    }
+
+    /// The loader's own list, in the order of loading. Windows has functions for
+    /// it too, but for each library Wine then maps the whole list once more.
+    fn list_modules(&self) -> Result<Vec<ModuleEntry>> {
+        const LIST: usize = 0x10;
+        const ENTRY: usize = 0x68;
+        const MOST: usize = 4096;
+        let list = self.loader()? + LIST;
+        let mut modules = Vec::new();
+        let mut at = self.read_u64(list)? as usize;
+        while at != list {
+            anyhow::ensure!(modules.len() < MOST, "The list of libraries has no end");
+            let entry = self.read_vec(at, ENTRY)?;
+            let text = |offset| -> Result<String> {
+                let bytes = u16::from_le_bytes([entry[offset], entry[offset + 1]]);
+                let text = self.read_vec(read_u64(&entry, offset + 8)? as usize, bytes.into())?;
+                let (units, _) = text.as_chunks();
+                Ok(String::from_utf16_lossy(
+                    &units
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
+                        .collect::<Vec<_>>(),
+                ))
+            };
+            modules.push(ModuleEntry {
+                base: read_u64(&entry, 0x30)? as usize,
+                size: read_u32(&entry, 0x40)? as usize,
+                name: text(0x58)?,
+                path: PathBuf::from(text(0x48)?),
+            });
+            at = read_u64(&entry, 0)? as usize;
+        }
+        anyhow::ensure!(!modules.is_empty(), "The process has loaded nothing yet");
+        Ok(modules)
     }
 
     /// Until its end a search through Studio's objects reads each page once.
@@ -687,54 +750,6 @@ fn modules(pid: u32) -> Result<Arc<[ModuleEntry]>> {
     ProcessMemory::open_read_only(pid)?.modules()
 }
 
-fn list_modules(pid: u32) -> Result<Vec<ModuleEntry>> {
-    // A process still loading its modules answers ERROR_BAD_LENGTH; the
-    // documented remedy is to take the snapshot again.
-    const ERROR_BAD_LENGTH: i32 = 24;
-    const ERROR_PARTIAL_COPY: i32 = 299;
-    let mut attempt = 0;
-    let snapshot = loop {
-        let snapshot =
-            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
-        if snapshot != INVALID_HANDLE_VALUE {
-            break snapshot;
-        }
-        let error = std::io::Error::last_os_error();
-        attempt += 1;
-        if attempt < 40
-            && matches!(
-                error.raw_os_error(),
-                Some(ERROR_BAD_LENGTH | ERROR_PARTIAL_COPY)
-            )
-        {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
-        }
-        bail!("Could not inspect Studio process {pid}: {error}");
-    };
-    let mut entry: MODULEENTRY32W = unsafe { zeroed() };
-    entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
-    let mut result = Vec::new();
-    let mut ok = unsafe { Module32FirstW(snapshot, &mut entry) };
-    while ok != 0 {
-        result.push(ModuleEntry {
-            base: entry.modBaseAddr as usize,
-            size: entry.modBaseSize as usize,
-            name: wide_array(&entry.szModule),
-            path: PathBuf::from(wide_array(&entry.szExePath)),
-        });
-        entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
-        ok = unsafe { Module32NextW(snapshot, &mut entry) };
-    }
-    unsafe {
-        CloseHandle(snapshot);
-    }
-    if result.is_empty() {
-        bail!("Studio process {pid} has no readable modules");
-    }
-    Ok(result)
-}
-
 fn history_trace(path: &Path) -> Result<history::HistoryTrace> {
     HISTORIES.get(path, history::history)
 }
@@ -849,14 +864,6 @@ fn verify_loaded_image(
         );
     }
     Ok(())
-}
-
-fn wide_array(value: &[u16]) -> String {
-    let end = value
-        .iter()
-        .position(|character| *character == 0)
-        .unwrap_or(value.len());
-    String::from_utf16_lossy(&value[..end])
 }
 
 fn read_msvc_string(memory: &ProcessMemory, address: usize) -> Option<String> {
