@@ -1818,9 +1818,11 @@ fn folder_project(loaded: &LoadedProject, folder: &Path) -> Result<Option<Loaded
         .transpose()
 }
 
+const DEFAULT_PROJECTS: [&str; 2] = ["default.project.json", "default.project.jsonc"];
+
 /// The project file Rojo reads for a folder.
 pub(crate) fn default_project_in(folder: &Path) -> Option<PathBuf> {
-    ["default.project.json", "default.project.jsonc"]
+    DEFAULT_PROJECTS
         .map(|name| folder.join(name))
         .into_iter()
         .find(|path| path.is_file())

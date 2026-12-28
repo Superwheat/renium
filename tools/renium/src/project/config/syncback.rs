@@ -53,13 +53,13 @@ use super::write_back::{
     projected_parts_alike, studio_place,
 };
 use super::{
-    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, FilterDirection,
-    FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
+    AdapterBaseline, AdapterBaselineEntry, AdapterDirection, AdapterSpec, DEFAULT_PROJECTS,
+    FilterDirection, FilterRule, FilterScope, LoadedProject, MountOwnership, OwnedFilterCandidate,
     ProjectScriptNaming, ProjectTarget, ProjectionFieldOwner, ProjectionStage, ReverseOwner,
     ReverseSource, StageRoot, Unheld, UnheldKind, absolute_path, active_target_ordinals,
     cache_script_naming, filter_allows_scope, filter_path_segments, folder_project,
-    load_nested_project, load_project, parse_jsonc_value, path_slash, project_part,
-    project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
+    load_nested_project, load_project, maps_folder_projects, parse_jsonc_value, path_slash,
+    project_part, project_script_naming, project_source_roots, project_tree_nodes, recording_stage,
     scripts_of_folder, target_is_within, targets_are_equal, with_project_target, with_target_parts,
     write_project_parts,
 };
@@ -777,8 +777,9 @@ impl ReversePlan {
             let removals = self.removals.into_iter().collect::<Vec<_>>();
             apply_file_mutations(&self.writes, &removals)?;
         }
-        for folder in self.folders {
-            remove_empty_folder(&folder)
+        // Two places of the project can name the same one.
+        for folder in self.folders.iter().filter(|folder| folder.is_dir()) {
+            remove_empty_folder(folder)
                 .with_context(|| format!("Failed to remove {}", folder.display()))?;
         }
         Ok(())
@@ -858,7 +859,11 @@ impl ProjectPlace {
         {
             return Ok(Found::default());
         }
-        Found::in_folder(&self.folder)
+        let mut found = Found::in_folder(&self.folder)?;
+        if maps_folder_projects(loaded)? {
+            found.leave_projects(&self.folder);
+        }
+        Ok(found)
     }
 
     /// The script files of those `found` there, without those the project
@@ -895,6 +900,24 @@ impl Found {
             }
         }
         Ok(found)
+    }
+
+    /// Leaves out the folders below `folder` that are projects of their own,
+    /// with all in them.
+    fn leave_projects(&mut self, folder: &Path) {
+        let is_default = |file: &&PathBuf| {
+            (file.file_name()).is_some_and(|name| DEFAULT_PROJECTS.iter().any(|it| name == *it))
+        };
+        let projects = (self.files.iter().filter(is_default))
+            .filter_map(|file| file.parent())
+            .filter(|project| *project != folder)
+            .map(Path::to_path_buf)
+            .collect::<HashSet<_>>();
+        if !projects.is_empty() {
+            let is_own = |path: &PathBuf| !path.ancestors().any(|above| projects.contains(above));
+            self.files.retain(is_own);
+            self.folders.retain(is_own);
+        }
     }
 
     fn scripts(&self, naming: &ProjectScriptNaming) -> impl Iterator<Item = &PathBuf> {
@@ -1386,7 +1409,7 @@ fn plan_composed_services(
                 plan,
             )?;
         } else {
-            plan_reverse_owner(loaded, &part.place, &part.document, sources, plan)?;
+            plan_reverse_owner(loaded, &part.place, &part.document, None, sources, plan)?;
         }
     }
     Ok(project_parts)
@@ -1502,8 +1525,10 @@ fn syncback_nested_owner(
     })?;
     apply_reverse_filters(&filtered, &root_target, &mut output, Some(&baseline_output))?;
     let place = ProjectPlace::of_source(nested.root.join(&nested.project.source_root));
+    let studio = output.clone();
     restore_project_owned_fields(fields, &[], &place, &mut output)?;
-    plan_reverse_owner(&nested, &place, &output, sources, plan)?;
+    let sides = Some((studio, baseline_output));
+    plan_reverse_owner(&nested, &place, &output, sides, sources, plan)?;
     let mut overlay_provenance = HashMap::new();
     for owner in owners
         .iter()
@@ -1571,6 +1596,7 @@ fn syncback_nested_owner(
             owner_output.instances[0].parent_index = None;
         }
         let place = ProjectPlace::of_source(owner.source);
+        let studio = owner_output.clone();
         restore_project_owned_fields(fields, &owner.target, &place, &mut owner_output)?;
         if is_nested_project_path(&place.folder) {
             syncback_nested_owner(
@@ -1583,7 +1609,8 @@ fn syncback_nested_owner(
                 plan,
             )?;
         } else {
-            plan_reverse_owner(&nested, &place, &owner_output, sources, plan)?;
+            let sides = Some((studio, owner_baseline));
+            plan_reverse_owner(&nested, &place, &owner_output, sides, sources, plan)?;
         }
     }
     if nested
@@ -2652,10 +2679,13 @@ fn restore_project_owned_fields(
     Ok(())
 }
 
+/// `sides` is what Studio holds there and what the files make, where a store
+/// that is not there yet is only wanted for a difference: a package gets none.
 fn plan_reverse_owner(
     loaded: &LoadedProject,
     place: &ProjectPlace,
     document: &SettingsBytecode,
+    sides: Option<(SettingsBytecode, SettingsBytecode)>,
     projected_sources: &HashMap<String, ReverseSource>,
     plan: &mut ReversePlan,
 ) -> Result<()> {
@@ -2674,7 +2704,10 @@ fn plan_reverse_owner(
         return plan.write(destination.clone(), source.text.as_bytes().to_vec());
     }
     let naming = project_script_naming(&loaded.project);
-    plan.write(place.store.clone(), encode_settings_bytecode(document)?)?;
+    let needs_none = |(studio, files)| !place.store.is_file() && documents_alike(studio, files);
+    if !sides.is_some_and(needs_none) {
+        plan.write(place.store.clone(), encode_settings_bytecode(document)?)?;
+    }
     for (path, source) in reverse_script_plan(destination, document, projected_sources, &naming)? {
         plan.write(path, source.into_bytes())?;
     }

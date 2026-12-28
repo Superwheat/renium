@@ -1251,6 +1251,58 @@ fn a_rojo_project_builds_no_more_than_its_tree_names() {
     );
 }
 
+/// The tests and tools of a package are no part of the instance its project
+/// file describes.
+#[test]
+fn a_pull_leaves_the_files_a_package_does_not_map() {
+    let fx = empty_folder("rojo-package");
+    let place = |second: &str| {
+        format!(
+            r#"{{"name": "game", "tree": {{"$className": "DataModel",
+                "ReplicatedStorage": {{"Packages": {{"$path": "packages"}}}}{second}}}}}"#
+        )
+    };
+    write_files(
+        &fx,
+        &[
+            ("default.project.json", &place("")),
+            ("packages/Own.luau", "return 'own'\n"),
+            (
+                "packages/promise/default.project.json",
+                r#"{"name": "promise", "tree": {"$path": "lib"}}"#,
+            ),
+            ("packages/promise/lib/init.luau", "return 'promise'\n"),
+            ("packages/promise/tests/a.spec.luau", "return 'test'\n"),
+            ("packages/promise/run.server.luau", "return 'run'\n"),
+        ],
+    );
+    let root = fx.path("");
+    let file = fx.path("package.rbxlx");
+    let files = || {
+        let folder = walkdir::WalkDir::new(fx.path("packages")).into_iter();
+        let mut files = (folder.flatten().filter(|entry| entry.file_type().is_file()))
+            .map(|entry| entry.into_path())
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let there = files();
+    let twice = place(r#", "ServerStorage": {"Packages": {"$path": "packages"}}"#);
+    for (project, text) in [(place(""), "one"), (twice, "two")] {
+        write_files(&fx, &[("default.project.json", &project)]);
+        fx.json(&["bep", "-r", &root, "-o", &file]).ok();
+        let built = fs::read_to_string(&file).unwrap();
+        let said = if text == "one" { "'promise'" } else { "'one'" };
+        fs::write(&file, built.replace(said, &format!("'{text}'"))).unwrap();
+        fx.json(&["pi", &file, "-r", &root, "--replace-local"]).ok();
+        assert_eq!(files(), there);
+        assert_eq!(
+            fs::read_to_string(fx.path("packages/promise/lib/init.luau")).unwrap(),
+            format!("return '{text}'\n")
+        );
+    }
+}
+
 #[test]
 fn a_converted_rojo_project_builds_what_rojo_builds() {
     let fx = empty_folder("rojo-same");
