@@ -5668,7 +5668,9 @@ fn play_virtual_input(
         let batch_wait_ms: u64 = batch
             .iter()
             .map(|action| match action["type"].as_str() {
-                Some("wait" | "wait-for" | "touch-move") => action["ms"].as_u64().unwrap_or(0),
+                Some("wait" | "wait-for" | "touch-move" | "go") => {
+                    action["ms"].as_u64().unwrap_or(0)
+                }
                 Some("drag") => action["ms"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS,
                 Some("click" | "right-click") => {
                     action["holdMs"].as_u64().unwrap_or(0) + 2 * PRESS_ANSWER_MS
@@ -5976,7 +5978,7 @@ pub(super) fn merge_virtual_input_results(previous: Value, last: Value) -> Value
             merged[key] = first.clone();
         }
     }
-    for key in ["matches", "skipped", "hits"] {
+    for key in ["matches", "skipped", "hits", "walks", "looks"] {
         if let Some(earlier) = previous[key].as_array() {
             merged[key] = earlier
                 .iter()
@@ -7245,35 +7247,55 @@ pub(crate) fn goto_result(args: &GotoArgs, bridge: &BridgeServer, walks: bool) -
     if let Some(player) = player {
         wait_for_player_bridge(bridge, player, args.bridge.wait_seconds)?;
     }
-    if !args.timeout.is_finite() || !args.near.is_finite() || !args.speed_multiplier.is_finite() {
+    if !args.timeout.is_finite()
+        || !args.near.is_none_or(f64::is_finite)
+        || !args.speed_multiplier.is_finite()
+    {
         bail!("--timeout, --near and --speed-multiplier must be finite numbers");
     }
     let mut targets = (args.targets.iter())
-        .map(|target| parse_point(target, "").map_or_else(|_| json!(target), |at| json!(at)))
+        .map(|target| walk_target(target))
         .collect::<Vec<_>>();
     for position in &args.pos {
         targets.push(json!(parse_point(position, "--pos")?));
     }
     let timeout = args.timeout.max(1.0);
-    let result = bridge.call_for_selector_with_timeout(
-        if walks { "walkCharacter" } else { "planCourse" },
-        json!({
-            "targets": targets,
-            "near": args.near.max(0.0),
-            "tp": args.tp,
-            "timeout": timeout,
-            "speedMultiplier": args.speed_multiplier.clamp(0.1, 10.0),
-        }),
-        if walks {
-            BridgeTarget::Client
-        } else {
-            BridgeTarget::Edit
-        },
-        player,
-        Some(Duration::from_secs_f64(timeout + 30.0)),
-    )?;
+    let mut walk = json!({
+        "targets": targets,
+        "near": args.near.map(|near| near.max(0.0)),
+        "through": args.through,
+        "tp": args.tp,
+        "timeout": timeout,
+        "speedMultiplier": args.speed_multiplier.clamp(0.1, 10.0),
+    });
+    let (method, client) = if walks {
+        ("walkCharacter", BridgeTarget::Client)
+    } else {
+        ("planCourse", BridgeTarget::Edit)
+    };
+    let limit = Some(Duration::from_secs_f64(timeout + 30.0));
+    let mut result =
+        bridge.call_for_selector_with_timeout(method, walk.clone(), client, player, limit)?;
+    if let Some(places) = streamed_out(&result, bridge) {
+        walk["whereabouts"] = places;
+        result = bridge.call_for_selector_with_timeout(method, walk, client, player, limit)?;
+    }
     ensure_plugin_api_ok(&result)?;
     Ok(result)
+}
+
+/// A target of a walk: `X,Y,Z`, `X,Z` for the ground there, or a path.
+fn walk_target(target: &str) -> Value {
+    parse_point(target, "").map_or_else(|_| json!(target), |at| json!(at))
+}
+
+/// Where the server has the targets that a walk did not find on its client.
+fn streamed_out(refusal: &Value, bridge: &BridgeServer) -> Option<Value> {
+    let paths = refusal.get("absent").filter(|paths| paths.is_array())?;
+    let found = bridge
+        .call_for_target("whereIs", json!({ "paths": paths }), BridgeTarget::Server)
+        .ok()?;
+    Some(found["places"].clone()).filter(Value::is_object)
 }
 
 pub(crate) fn goto_command(args: GotoArgs) -> Result<()> {
@@ -7283,6 +7305,7 @@ pub(crate) fn goto_command(args: GotoArgs) -> Result<()> {
             "targets": args.targets,
             "pos": args.pos,
             "near": args.near,
+            "through": args.through,
             "player": args.player,
             "tp": args.tp,
             "timeout": args.timeout,
@@ -9107,6 +9130,8 @@ mod play_state_tests {
             "6,7,8",
             "--near",
             "2",
+            "--through",
+            "characters",
             "-p",
             "1",
         ])
@@ -9116,6 +9141,7 @@ mod play_state_tests {
             assert_eq!(params["targets"], json!(["Obby.Stage1", "Obby.Finish"]));
             assert_eq!(params["pos"], json!(["-3,4,5", "6,7,8"]));
             assert_eq!(params["near"], 2.0);
+            assert_eq!(params["through"], json!(["characters"]));
             assert_eq!(params["player"], "1");
             json!({"ok":true,"reached":["on Workspace.Obby.Finish"]})
         }));

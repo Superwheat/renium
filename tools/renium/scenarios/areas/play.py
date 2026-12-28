@@ -42,6 +42,41 @@ CLEAN = (
     "local mesh = workspace:FindFirstChild('Mesh') while mesh do mesh:Destroy() mesh = workspace:FindFirstChild('Mesh') end "
     "for _, a in {'Go', 'Late', 'Clicked'} do workspace:SetAttribute(a, nil) end return true"
 )
+# A low passage of 4 studs through a door into a room, and somebody to put into it.
+ROOM = """
+local room = Instance.new("Folder")
+room.Name = "Room"
+local function part(name, x, y, z, sx, sy, sz)
+	local p = Instance.new("Part")
+	p.Name, p.Anchored, p.Parent = name, true, room
+	p.Size, p.Position = Vector3.new(sx, sy, sz), Vector3.new(300 + x, 100 + y, z)
+	return p
+end
+part("Floor", 0, -0.5, 0, 40, 1, 80)
+part("Left", -11, 7, 0, 18, 14, 20)
+part("Right", 11, 7, 0, 18, 14, 20)
+part("West", -19.5, 7, -25, 1, 14, 30)
+part("East", 19.5, 7, -25, 1, 14, 30)
+part("Back", 0, 7, -39.5, 40, 14, 1)
+part("Roof", 0, 7, -2, 4, 1, 14)
+part("Desk", 0, 1.5, -30, 6, 3, 2)
+part("Sign", 10, 6, -38, 4, 3, 0.4)
+local door = part("Door", 0, 7, 9.5, 4, 14, 1)
+local prompt = Instance.new("ProximityPrompt")
+prompt.ActionText, prompt.Parent = "Open", door
+prompt.Triggered:Connect(function() door:Destroy() end)
+room.Parent = workspace
+return true
+"""
+
+GUARD = """
+local guard = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+guard.Name = "Guard"
+guard:PivotTo(CFrame.new(300, 103, 0))
+guard.Parent = workspace.Room
+return true
+"""
+
 COURSE = """
 local old = workspace:FindFirstChild("Course")
 if old then old:Destroy() end
@@ -1317,6 +1352,29 @@ def walk_a_course(ctx: Context):
         ctx.rbx("l", "--edit", "local c = workspace:FindFirstChild('Course') if c then c:Destroy() end return true", ok=None, timeout=60)
 
 
+def walk_past_doors_and_people(ctx: Context):
+    """PLAY-135: go names the closed door and its key, inp walks, opens it and looks at something in one
+    list, and go names who stands in the only way with no room to jump over, and walks through them when told to."""
+    _play(ctx)
+    try:
+        ctx.rbx("l", "--server", ROOM, timeout=60)
+        outside = lambda: ctx.rbx("go", "300,100,25", "--tp", "-p", "1", timeout=60)
+        outside()
+        shut = ctx.rbx("go", "Workspace.Room.Desk", "-p", "1", ok=False, timeout=120)
+        ctx.expect_in("Workspace.Room.Door closes the way", shut.error, "a closed door")
+        ctx.expect_in("`key E`", shut.error, "what opens it")
+        entered = ctx.rbx("inp", "-p", "1", "go", "Workspace.Room.Door", "key", "E", "wait-gone", "Workspace.Room.Door", "go", "Workspace.Room.Desk", "look", "Workspace.Room.Sign", timeout=180)
+        ctx.expect([str(walk["reached"][0]).split()[-1] for walk in entered.get("walks") or []] == ["Workspace.Room.Door", "Workspace.Room.Desk"], f"inp go: {entered.json}")
+        ctx.expect(entered.pointer("/looks/0/view") == "on Workspace.Room.Sign", f"inp look: {entered.json}")
+        outside()
+        ctx.rbx("l", "--server", GUARD, timeout=60)
+        held = ctx.rbx("go", "Workspace.Room.Desk", "-p", "1", ok=False, timeout=120)
+        ctx.expect_in("`--through Workspace.Room.Guard` walks through it", held.error, "somebody in the only way")
+        ctx.rbx("go", "Workspace.Room.Desk", "--through", "Workspace.Room.Guard", "-p", "1", timeout=120)
+    finally:
+        _stop(ctx)
+
+
 def inp_keys(ctx: Context):
     """PLAY-090: inp runs key sequences; kd holds a key across calls until ku, and the game sees it."""
     _play(ctx)
@@ -2145,4 +2203,5 @@ SCENARIOS = [
     Scenario("PLAY-131", "approval expiry and revocation", "small", approval_expiry_and_revocation, long=True),
     Scenario("PLAY-132", "play gates follow the request's client", "small", play_gates_follow_the_requests_client),
     Scenario("PLAY-133", "walk and jump a course", "small", walk_a_course),
+    Scenario("PLAY-135", "walk past doors and people", "small", walk_past_doors_and_people),
 ]
