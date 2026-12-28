@@ -3604,12 +3604,17 @@ pub(super) struct GotoArgs {
     )]
     pub(super) pos: Vec<String>,
     #[arg(
-        help = "Count a target as reached this many studs away instead of on touch",
+        help = "Count a target as reached this many studs away [default: 4 for a character, 2 for something with a prompt, else on touch]",
         long,
-        value_name = "STUDS",
-        default_value_t = 0.0
+        value_name = "STUDS"
     )]
-    pub(super) near: f64,
+    pub(super) near: Option<f64>,
+    #[arg(
+        help = "Something the character walks through, or `characters` for all of them",
+        long,
+        value_name = "PATH|characters"
+    )]
+    pub(super) through: Vec<String>,
     #[arg(
         help = "Play client by name, index or runtimeId",
         short,
@@ -3617,7 +3622,10 @@ pub(super) struct GotoArgs {
         value_name = "NAME|N"
     )]
     pub(super) player: Option<String>,
-    #[arg(help = "Teleport instead of walking", long)]
+    #[arg(
+        help = "Teleport instead of walking: in front of the target, or on what is flat",
+        long
+    )]
     pub(super) tp: bool,
     #[arg(
         help = "Seconds before giving up, up to 3600",
