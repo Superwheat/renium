@@ -967,7 +967,17 @@ fn verdict_text(observation: &Observation<'_>) -> String {
     ) {
         return held_verdict(*pid, question);
     }
-    format!("{}{note}", connection_verdict(observation))
+    let has_plugin = !matches!(observation.plugin, Some((_, None)));
+    let may_be_another = match has_plugin
+        && !observation.place_is_known
+        && !observation.clients_connected
+    {
+        true => {
+            " If that Studio belongs to something else, leave it: `rbx so` opens this project's place."
+        }
+        false => "",
+    };
+    format!("{}{may_be_another}{note}", connection_verdict(observation))
 }
 
 /// A Studio that is not running, or one that reported its own failure.
@@ -1707,6 +1717,18 @@ mod tests {
             found["starting"] = serde_json::json!([{"pid": 4712}]);
             assert!(!super::is_hopeless(&found, &[]), "{state}");
         }
+
+        // Without a known place it may be the Studio of something else.
+        let may_be_left = |place_is_known| {
+            let starting = &[(4711, 3)];
+            let observation = Observation {
+                starting,
+                place_is_known,
+                ..RUNS
+            };
+            verdict_text(&observation).contains("leave it")
+        };
+        assert_eq!([true, false].map(may_be_left), [false, true]);
 
         // A place no Studio has open is said before anything about others.
         let closed = verdict_text(&Observation {
