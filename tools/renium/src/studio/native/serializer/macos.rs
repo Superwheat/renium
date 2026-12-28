@@ -333,9 +333,23 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
+/// Removes the sockets of helpers whose Studio was killed or crashed.
+fn forget_dead_helpers(folder: &Path) {
+    for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let pid = (name.to_str())
+            .and_then(|name| name.strip_prefix("renium-studio-")?.strip_suffix(".sock"))
+            .and_then(|pid| pid.parse().ok());
+        if pid.is_some_and(|pid| !crate::daemon::is_process_alive(pid)) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 /// Searches the program file for what the first commands need of it, while its
 /// Studio still starts.
 pub(crate) fn search_ahead(pid: u32) -> Result<()> {
+    forget_dead_helpers(Path::new("/tmp"));
     let mut engine = process_executable_path(pid)?;
     if engine.ends_with("RobloxStudio") {
         engine.set_extension("bin");
@@ -1641,6 +1655,31 @@ pub fn setup_studio_patch(dry_run: bool) -> Result<PathBuf> {
 #[cfg(test)]
 mod patch_tests {
     use super::*;
+
+    #[test]
+    fn only_the_sockets_of_studios_that_are_gone_are_removed() {
+        let folder = crate::tests::support::temp_dir("dead-helpers");
+        let mut ended = Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        let socket = |pid: u32| format!("renium-studio-{pid}.sock");
+        let kept = [
+            &*socket(std::process::id()),
+            "renium-studio-x.sock",
+            "other",
+        ];
+        for name in kept.iter().copied().chain([&*socket(ended.id())]) {
+            fs::write(folder.join(name), "").unwrap();
+        }
+        forget_dead_helpers(&folder);
+        let mut left = (fs::read_dir(&folder).unwrap().flatten())
+            .map(|file| file.file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        fs::remove_dir_all(folder).unwrap();
+        let mut kept = kept.map(str::to_owned);
+        kept.sort();
+        assert_eq!(left, kept);
+    }
 
     #[test]
     fn a_patch_of_another_home_is_no_leftover_of_an_update() -> Result<()> {
