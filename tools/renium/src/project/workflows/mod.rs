@@ -1747,12 +1747,10 @@ pub(crate) fn wait_for_studio_processes_to_exit(pids: &[u32]) {
 /// says otherwise.
 const DEFAULT_BRIDGE_PORTS: [u16; 2] = [8781, 8782];
 
-/// In a daemon on other bridge ports than the plugin's default: notes a
-/// Studio launched for this daemon and brings it over. The Studio connects to
-/// the default ports first; a daemon listening there reads the launch ticket
-/// and sends the Studio on, and while none listens this daemon stands in on
-/// those ports itself. The daemon also uses the time until the Studio connects;
-/// a CLI process tells the daemon it works with.
+/// In a daemon on other bridge ports than the plugin's default: brings over a
+/// Studio launched for this daemon, which connects to the default ports first.
+/// The daemon also uses the time until the Studio connects; a CLI process tells
+/// the daemon it works with.
 pub(crate) fn expect_launched_studio(pid: u32) {
     let Some(ports) = crate::studio::bridge::daemon_bridge_ports() else {
         if let Err(error) = crate::daemon::daemon_control_request(
@@ -1771,20 +1769,13 @@ pub(crate) fn expect_launched_studio(pid: u32) {
         return;
     };
     thread::spawn(move || crate::studio::native::serializer::search_ahead(pid));
-    if ports == DEFAULT_BRIDGE_PORTS {
-        return;
+    if ports != DEFAULT_BRIDGE_PORTS {
+        crate::studio::bridge::forward_launched_studio(pid, ports, &DEFAULT_BRIDGE_PORTS);
     }
-    if let Err(error) = record_launch_ticket(pid, &ports) {
-        crate::log_global(
-            2,
-            format_args!("[renium] could not record the launch ticket for Studio {pid}: {error:#}"),
-        );
-        return;
-    }
-    crate::studio::bridge::forward_launched_studio(pid, &DEFAULT_BRIDGE_PORTS);
 }
 
-fn launch_ticket_dir() -> Result<PathBuf> {
+/// Where the turns that Studios take at their launch are.
+fn launch_dir() -> Result<PathBuf> {
     Ok(crate::app::update::user_data_dir()?.join("launches"))
 }
 
@@ -1808,7 +1799,7 @@ fn take_turn(dir: &Path, name: &str) -> Result<Option<fs::File>> {
 /// file. A test that starts before that server has opened it would give it the
 /// other place, so the tests of several Studios start one after the other.
 pub(crate) fn test_server_turn(wait: PollWait<'_>) -> Result<fs::File> {
-    test_server_turn_in(&launch_ticket_dir()?, wait)
+    test_server_turn_in(&launch_dir()?, wait)
 }
 
 fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
@@ -1822,133 +1813,6 @@ fn test_server_turn_in(dir: &Path, wait: PollWait<'_>) -> Result<fs::File> {
         });
         wait(Duration::from_millis(50));
     }
-}
-
-/// A launched Studio's plugin connects within minutes; a ticket older than
-/// this belongs to a Studio that never connected, and since the system reuses
-/// pids it must not send an unrelated later Studio to its ports.
-const LAUNCH_TICKET_TTL: Duration = Duration::from_secs(15 * 60);
-
-fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |value| value.as_millis() as u64)
-}
-
-/// A Studio launched by a daemon on other bridge ports than the plugin's
-/// default is noted by pid; whichever daemon listens on the default ports
-/// reads the note when that Studio's plugin connects there and sends it on.
-fn record_launch_ticket(pid: u32, ports: &[u16]) -> Result<()> {
-    let dir = launch_ticket_dir()?;
-    fs::create_dir_all(&dir)?;
-    sweep_stale_launch_tickets(&dir);
-    write_launch_ticket(&dir, pid, ports, unix_ms_now())
-}
-
-fn write_launch_ticket(dir: &Path, pid: u32, ports: &[u16], now_ms: u64) -> Result<()> {
-    fs::write(
-        dir.join(format!("{pid}.json")),
-        serde_json::to_vec(&json!({ "ports": ports, "createdUnixMs": now_ms }))?,
-    )?;
-    Ok(())
-}
-
-fn sweep_stale_launch_tickets(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension() != Some(OsStr::new("json")) {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_none_or(|age| age > LAUNCH_TICKET_TTL);
-        if stale {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
-/// The ports a fresh ticket names for Studio `pid`, when a daemon still
-/// listens on them; the ticket is consumed either way.
-pub(crate) fn take_launch_ticket(pid: u32) -> Option<Vec<u16>> {
-    let dir = launch_ticket_dir().ok()?;
-    let ports = take_launch_ticket_in(&dir, pid, unix_ms_now())?;
-    if !daemon_listens_on(ports[0]) {
-        crate::log_global(
-            3,
-            format_args!(
-                "[renium] the daemon that launched Studio {pid} no longer listens on {ports:?}; the Studio stays on this daemon"
-            ),
-        );
-        return None;
-    }
-    Some(ports)
-}
-
-/// Whether Studio `pid` runs and its fresh launch ticket waits to be taken.
-pub(crate) fn launch_ticket_pending(pid: u32) -> bool {
-    launch_ticket_dir().is_ok_and(|dir| launch_ticket_pending_in(&dir, pid, unix_ms_now()))
-}
-
-fn launch_ticket_pending_in(dir: &Path, pid: u32, now_ms: u64) -> bool {
-    let path = dir.join(format!("{pid}.json"));
-    crate::daemon::is_process_alive(pid)
-        && fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|value| launch_ticket_fresh(&path, &value, now_ms))
-}
-
-/// A ticket without a creation time (written by an older Renium) is dated by
-/// its file.
-fn launch_ticket_fresh(path: &Path, value: &Value, now_ms: u64) -> bool {
-    match value.get("createdUnixMs").and_then(Value::as_u64) {
-        Some(created) => now_ms.saturating_sub(created) <= LAUNCH_TICKET_TTL.as_millis() as u64,
-        None => fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= LAUNCH_TICKET_TTL),
-    }
-}
-
-fn take_launch_ticket_in(dir: &Path, pid: u32, now_ms: u64) -> Option<Vec<u16>> {
-    let path = dir.join(format!("{pid}.json"));
-    let bytes = fs::read(&path).ok()?;
-    let value = serde_json::from_slice::<Value>(&bytes).ok();
-    let fresh = value
-        .as_ref()
-        .is_some_and(|value| launch_ticket_fresh(&path, value, now_ms));
-    let _ = fs::remove_file(&path);
-    let value = value?;
-    if !fresh {
-        crate::log_global(
-            3,
-            format_args!("[renium] ignored a stale launch ticket for Studio {pid}"),
-        );
-        return None;
-    }
-    let ports = value
-        .get("ports")?
-        .as_array()?
-        .iter()
-        .filter_map(|port| u16::try_from(port.as_u64()?).ok())
-        .collect::<Vec<_>>();
-    (ports.len() == 2).then_some(ports)
-}
-
-fn daemon_listens_on(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(500),
-    )
-    .is_ok()
 }
 
 /// The place `rbx so` opened becomes the project's remembered Studio target,
@@ -2259,7 +2123,7 @@ static LAST_STUDIO_LAUNCH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex:
 
 /// The gap holds across every Renium process on the machine (several daemons
 /// launch Studios independently): the last launch time is kept in a file
-/// under the launch ticket folder, guarded by a lock file.
+/// under the launch folder, guarded by a lock file.
 #[cfg(not(target_os = "linux"))]
 fn launch_turn() -> Result<LaunchTurn> {
     let mut last_launch = LAST_STUDIO_LAUNCH
@@ -2271,7 +2135,7 @@ fn launch_turn() -> Result<LaunchTurn> {
             std::thread::sleep(STUDIO_LAUNCH_GAP - since);
         }
     }
-    if let Ok(dir) = launch_ticket_dir()
+    if let Ok(dir) = launch_dir()
         && fs::create_dir_all(&dir).is_ok()
     {
         let lock = dir.join("launch.lock");
@@ -4028,21 +3892,6 @@ mod daemon_record_tests {
         assert!(!reused.is_running());
         assert!(!record(None).is_running());
         assert!(own);
-    }
-
-    #[test]
-    fn a_launch_ticket_waits_as_long_as_its_studio_runs() {
-        let mut studio = crate::tests::support::sleeper();
-        let dir = crate::tests::support::temp_dir("launch-ticket");
-        write_launch_ticket(&dir, studio.id(), &[8981, 8982], 0).unwrap();
-        let limit = LAUNCH_TICKET_TTL.as_millis() as u64;
-        let waits = |now_ms| launch_ticket_pending_in(&dir, studio.id(), now_ms);
-        let running = [limit, limit + 1].map(waits);
-        studio.kill().unwrap();
-        studio.wait().unwrap();
-        let ended = launch_ticket_pending_in(&dir, studio.id(), limit);
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((running, ended), ([true, false], false));
     }
 
     #[test]

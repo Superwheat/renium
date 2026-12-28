@@ -166,7 +166,7 @@ fn start(launcher: &Path, arguments: &[&OsStr], logs: &Path) -> Result<u32> {
     // Vinegar drops what it is asked while it sets a Studio up.
     let mut note = WaitNote::new();
     let _turn = loop {
-        if let Some(turn) = super::take_turn(&super::launch_ticket_dir()?, "vinegar.lock")? {
+        if let Some(turn) = super::take_turn(&super::launch_dir()?, "vinegar.lock")? {
             break turn;
         }
         note.tell(|| SET_UP.to_owned());

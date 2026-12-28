@@ -42,33 +42,31 @@ pub(crate) const BRIDGE_ROLE_PLAY_SERVER: &str = "play-server";
 pub(crate) const BRIDGE_ROLE_PLAY_CLIENT: &str = "play-client";
 const BRIDGE_ROLE_UNKNOWN: &str = "unknown";
 const BRIDGE_DUPLICATE_ROLE_KEY_SEPARATOR: char = '#';
-/// The bridge ports this daemon listens on, for the launch tickets of the
-/// Studios it opens; unset in a CLI process.
+/// The bridge ports this daemon listens on, where the Studios it opens have to
+/// come; unset in a CLI process.
 static DAEMON_BRIDGE_PORTS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
-type PackageChannels = Mutex<Vec<Arc<BridgeChannel>>>;
-#[cfg(windows)]
-static PACKAGE_CHANNELS: std::sync::OnceLock<std::sync::Weak<PackageChannels>> =
+type DaemonChannels = Mutex<Vec<Arc<BridgeChannel>>>;
+/// The channels of this daemon; unset in a CLI process.
+static DAEMON_CHANNELS: std::sync::OnceLock<std::sync::Weak<DaemonChannels>> =
     std::sync::OnceLock::new();
+
+/// The connections of Studio `pid` to this daemon.
+fn studio_connections(pid: u32) -> Vec<BridgeConnection> {
+    let channels = DAEMON_CHANNELS.get().and_then(std::sync::Weak::upgrade);
+    let channels = channels.map(|channels| channels.lock_recover().clone());
+    let mut connections = Vec::new();
+    for channel in channels.unwrap_or_default() {
+        let sockets = channel.sockets.lock_recover();
+        let of_it = sockets.values().filter(|c| c.studio_pid == Some(pid));
+        connections.extend(of_it.cloned());
+    }
+    connections
+}
+
 #[cfg(windows)]
 pub(crate) fn package_notice_connected(pid: u32) -> bool {
-    PACKAGE_CHANNELS
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .is_some_and(|channels| {
-            let channels = channels.lock_recover().clone();
-            channels.iter().any(|channel| {
-                let connections = channel
-                    .sockets
-                    .lock_recover()
-                    .values()
-                    .filter(|c| c.studio_pid == Some(pid) && c.role == BRIDGE_ROLE_EDIT)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                connections.iter().any(BridgeConnection::is_alive)
-            })
-        })
+    (studio_connections(pid).iter()).any(|c| c.role == BRIDGE_ROLE_EDIT && c.is_alive())
 }
 
 pub(crate) fn daemon_bridge_ports() -> Option<Vec<u16>> {
@@ -997,6 +995,8 @@ struct BridgeAcceptState {
     update_checked_runtimes: Arc<Mutex<HashSet<String>>>,
     check_updates_on_connect: bool,
     native_preparation: Option<Arc<NativeConnectionPreparation>>,
+    /// The Studios on their way to other daemons.
+    launched: Arc<launch_forward::Launched>,
 }
 
 pub(crate) struct BridgeServer {
@@ -2114,67 +2114,6 @@ impl BridgeServer {
         Self::listen_configured(host, ports, wait_seconds, false, true)
     }
 
-    /// Moves a Studio that another daemon launched (its launch ticket names
-    /// that daemon's ports) off this daemon: the plugin reconnects on those
-    /// ports for the session, and the ticket is consumed.
-    fn redirect_launched_studio(
-        studio_pid: u32,
-        runtime_id: String,
-        channel: Arc<BridgeChannel>,
-        next_id: Arc<std::sync::atomic::AtomicU64>,
-        own_ports: Vec<u16>,
-    ) {
-        let Some(ports) = crate::project::workflows::take_launch_ticket(studio_pid) else {
-            return;
-        };
-        if ports == own_ports {
-            return;
-        }
-        thread::spawn(move || {
-            let outcome = (|| -> Result<Value> {
-                let sockets = channel.sockets.lock_recover();
-                let socket = sockets
-                    .values()
-                    .find(|socket| socket.bridge_info.runtime_id == runtime_id)
-                    .cloned()
-                    .context("Studio disconnected before its bridge ports could be redirected")?;
-                drop(sockets);
-                let mut socket = socket.io.lock_recover();
-                let id = next_id.fetch_add(1, Ordering::Relaxed);
-                Self::call_on_socket_with_timeout(
-                    &mut socket,
-                    id,
-                    "redirectBridgePorts",
-                    &json!({ "ports": ports }),
-                    Some(Duration::from_secs(5)),
-                    None,
-                )
-            })();
-            match outcome {
-                Ok(answer) if answer.get("ok").and_then(Value::as_bool) != Some(false) => {
-                    crate::app::output::log_global(
-                        3,
-                        format_args!(
-                            "[renium] Studio {studio_pid} launched by another daemon moves to its bridge ports {ports:?}"
-                        ),
-                    );
-                }
-                Ok(answer) => crate::app::output::log_global(
-                    2,
-                    format_args!(
-                        "[renium] Studio {studio_pid} refused the bridge port redirect to {ports:?}: {answer}"
-                    ),
-                ),
-                Err(error) => crate::app::output::log_global(
-                    2,
-                    format_args!(
-                        "[renium] Studio {studio_pid} could not be redirected to bridge ports {ports:?}: {error:#}"
-                    ),
-                ),
-            }
-        });
-    }
-
     fn listen_configured(
         host: &str,
         ports: &[u16],
@@ -2195,9 +2134,8 @@ impl BridgeServer {
         let performance_manager =
             check_updates_on_connect.then(crate::studio::performance::Manager::load);
         let all_channels = Arc::new(Mutex::new(Vec::with_capacity(ports.len())));
-        #[cfg(windows)]
         if check_updates_on_connect {
-            let _ = PACKAGE_CHANNELS.set(Arc::downgrade(&all_channels));
+            let _ = DAEMON_CHANNELS.set(Arc::downgrade(&all_channels));
         }
         let verified_full_pushes = Default::default();
         let update_checked_runtimes = Arc::new(Mutex::new(HashSet::new()));
@@ -2222,6 +2160,7 @@ impl BridgeServer {
             performance_manager: performance_manager.clone(),
             update_checked_runtimes,
             check_updates_on_connect,
+            launched: Default::default(),
             native_preparation: Some(Arc::new(NativeConnectionPreparation {
                 patch_notices: Box::new(
                     crate::studio::native::serializer::suppress_package_notices,
@@ -2407,7 +2346,12 @@ impl BridgeServer {
                                 update_checked_runtimes,
                                 check_updates_on_connect,
                                 native_preparation,
+                                launched,
                             } = state;
+                            if let Some(studios) = launched.hear(&stream, port) {
+                                Self::let_go(&all_channels, &studios);
+                                return;
+                            }
                             match Self::accept_ready_socket(
                                 &bind_host,
                                 port,
@@ -2416,6 +2360,13 @@ impl BridgeServer {
                                 &request_session_id,
                             ) {
                                 Ok(mut socket) => {
+                                    let pid = socket.studio_pid;
+                                    if let Some(ports) =
+                                        pid.and_then(|pid| launched.awaited_on(pid))
+                                    {
+                                        launch_forward::send_on(&mut socket, &ports);
+                                        return;
+                                    }
                                     if let Some(edit) =
                                         Self::launching_window(&socket, &all_channels)
                                     {
@@ -2535,26 +2486,11 @@ impl BridgeServer {
                                             return;
                                         }
                                     }
-                                    let registered_runtime = socket.bridge_info.runtime_id.clone();
                                     drop(socket);
                                     if role == BRIDGE_ROLE_EDIT
                                         && let Some(pid) = connection.studio_pid
                                     {
                                         Self::reconnect_early_tests(pid, &all_channels);
-                                    }
-                                    if let Some(pid) = connection.studio_pid {
-                                        let own_ports = all_channels
-                                            .lock_recover()
-                                            .iter()
-                                            .map(|channel| channel.port)
-                                            .collect::<Vec<_>>();
-                                        Self::redirect_launched_studio(
-                                            pid,
-                                            registered_runtime,
-                                            Arc::clone(&channel),
-                                            Arc::clone(&next_id),
-                                            own_ports,
-                                        );
                                     }
                                     // Registration is visible and acknowledged; warm the exact
                                     // connection before housekeeping, without holding bridge locks.
@@ -3792,6 +3728,19 @@ impl BridgeServer {
                 }
             })
             .collect()
+    }
+
+    /// Closes what `studios` have open here, which another daemon launched and
+    /// waits for: they connect again and are sent on.
+    fn let_go(channels: &Mutex<Vec<Arc<BridgeChannel>>>, studios: &[u32]) {
+        let channels = channels.lock_recover().clone();
+        for channel in channels {
+            let mut connections = channel.sockets.lock_recover().clone();
+            connections.retain(|_, c| c.studio_pid.is_some_and(|pid| studios.contains(&pid)));
+            for (key, connection) in connections {
+                Self::remove_connection(&channel, &key, &connection);
+            }
+        }
     }
 
     fn remove_connection(channel: &BridgeChannel, key: &str, connection: &BridgeConnection) {

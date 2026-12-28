@@ -402,6 +402,7 @@ fn listening_fixture_with_preparation(
         update_checked_runtimes: Default::default(),
         check_updates_on_connect: false,
         native_preparation,
+        launched: Default::default(),
     };
     for (channel, listener) in bridge.channels.iter().zip(listeners) {
         BridgeServer::spawn_accept_loop(
@@ -552,6 +553,28 @@ pub(crate) fn play_info(
     info.launch_nonce = format!("launch-{owner}");
     info.player_name = player.into();
     info
+}
+
+/// macOS tells only of Studio's own processes which connections they hold.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_studio_goes_on_to_the_daemon_that_launched_it() {
+    let holder = listening_fixture();
+    let info = edit_info("launched", 20);
+    let here = || !holder.runtime_connection_signature("launched").is_empty();
+    let mut studio = handshake(&holder, 0, &info).unwrap();
+    assert!(here());
+    let ports = [4001, 4002];
+    launch_forward::tell(holder.channels[1].port, &ports, &[std::process::id()]);
+    assert!(studio.read().is_err());
+    assert!(!here());
+
+    let mut studio = handshake(&holder, 0, &info).unwrap();
+    let asked = studio.read().unwrap().into_text().unwrap();
+    let asked: Value = serde_json::from_str(&asked).unwrap();
+    assert_eq!(asked["method"], "redirectBridgePorts");
+    assert_eq!(asked["params"], json!({ "ports": ports }));
+    assert!(!here());
 }
 
 #[test]
