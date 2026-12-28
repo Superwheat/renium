@@ -453,6 +453,133 @@ fn a_captured_store_that_a_pull_leaves_alone_is_not_read_again() {
     }
 }
 
+/// What a pull changes in a captured store is what the alignment of the two
+/// says, whatever the order and the ids Studio gives its instances.
+#[test]
+fn a_captured_store_is_left_alone_where_its_alignment_changes_nothing() {
+    use crate::settings::equivalence::{
+        SettingsAlignment, a_pull_changes, align_pulled_settings_bytes_to_reference,
+    };
+    type Edit = fn(&mut SettingsBytecode);
+    let files = edited(|place| {
+        for (at, row) in place.instances.iter_mut().enumerate() {
+            if row.settings_id.len() > 3 {
+                let id = unique_id(&format!("{:032x}", at + 1));
+                row.properties.insert("UniqueId".into(), id);
+            }
+        }
+        set(place, "p1", "Transparency", json!(0.123));
+        let attributes = &mut instance(place, "p2").attributes;
+        attributes.insert("Speed".into(), json!(3.5));
+        for name in ["Twin", "Twin", "Last"] {
+            let id = format!("{name}{}", place.instances.len());
+            let row = row(&id, name, "Part", Some(2), json!({"Transparency": 0.25}));
+            place.instances.push(row);
+        }
+    });
+    let edits: [(&str, Edit); 15] = [
+        ("nothing", |_| ()),
+        ("a rounded number", |place| {
+            set(place, "p1", "Transparency", json!(0.123_f32));
+        }),
+        ("a number", |place| {
+            set(place, "p1", "Transparency", json!(0.5))
+        }),
+        ("the camera", |place| {
+            set(place, "cam", "FieldOfView", json!(40.0))
+        }),
+        ("the camera's attribute", |place| {
+            let camera = instance(place, "cam");
+            camera.attributes.insert("Of".into(), json!("mine"));
+        }),
+        ("a default", |place| {
+            set(place, "p2", "CastShadow", json!(true));
+        }),
+        ("another than the default", |place| {
+            set(place, "p2", "CastShadow", json!(false));
+        }),
+        ("a value less", |place| {
+            instance(place, "p1").properties.remove("Transparency");
+        }),
+        ("a reference", |place| {
+            let target = json!({"_type": "Ref", "settingsId": "p1"});
+            set(place, "link", "Value", target);
+        }),
+        ("an attribute", |place| {
+            let attributes = &mut instance(place, "p2").attributes;
+            attributes.insert("Speed".into(), json!(4.5));
+        }),
+        ("another attribute", |place| {
+            let attributes = &mut instance(place, "p2").attributes;
+            attributes.insert("Slow".into(), json!(true));
+        }),
+        ("a UniqueId", |place| {
+            set(place, "model", "UniqueId", unique_id(&"b".repeat(32)));
+        }),
+        ("a name", |place| instance(place, "p2").name = "P3".into()),
+        ("a twin", |place| {
+            let twin = (place.instances.iter()).position(|row| row.name == "Twin");
+            let values = &mut place.instances[twin.unwrap()].properties;
+            values.insert("Transparency".into(), json!(0.75));
+        }),
+        ("a parent", |place| {
+            instance(place, "tag").parent_index = Some(0);
+        }),
+    ];
+    let mut left = Vec::new();
+    for (what, edit) in edits {
+        let mut edited = files.clone();
+        edit(&mut edited);
+        let last = edited.instances.len() - 1;
+        for (order, moved) in [
+            ("same", None),
+            ("other", Some(3)),
+            ("twins", Some(last - 1)),
+        ] {
+            let mut studio = edited.clone();
+            if let Some(at) = moved {
+                let row = studio.instances.pop().unwrap();
+                studio.instances.insert(at, row);
+                for row in &mut studio.instances {
+                    row.parent_index = row.parent_index.map(|to| to + usize::from(to >= at));
+                }
+            }
+            for ids in ["same", "other"] {
+                if ids == "other" {
+                    let given = |id: &str| format!("new-{id}");
+                    for row in &mut studio.instances {
+                        row.settings_id = given(&row.settings_id);
+                        for value in row.properties.values_mut() {
+                            if let Some(id) = value.get("settingsId").and_then(Value::as_str) {
+                                *value = json!({"_type": "Ref", "settingsId": given(id)});
+                            }
+                        }
+                    }
+                }
+                let [files, studio] = [&files, &studio].map(encoded);
+                let changes = a_pull_changes("Workspace", &files, &studio).unwrap();
+                let aligned = align_pulled_settings_bytes_to_reference(&files, &studio).unwrap();
+                assert_eq!(
+                    changes.is_none(),
+                    matches!(aligned, SettingsAlignment::Equivalent),
+                    "{what}, {order} order, {ids} ids: {changes:?}"
+                );
+                if changes.is_none() && !left.contains(&what) {
+                    left.push(what);
+                }
+            }
+        }
+    }
+    let alike = [
+        "nothing",
+        "a rounded number",
+        "the camera",
+        "the camera's attribute",
+        "a default",
+    ];
+    assert_eq!(left, alike);
+}
+
 /// A Workspace with `count` parts of one name.
 fn namesakes(count: usize, values: impl Fn(usize) -> Value) -> SettingsBytecode {
     let mut rows = vec![row("ws", "Workspace", "Workspace", None, json!({}))];
