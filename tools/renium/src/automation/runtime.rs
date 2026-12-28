@@ -2033,7 +2033,7 @@ fn open_studio_with(
     }
     let own_place = bound_context::own_place(state, context)?;
     let own = match (reason, target.file.as_deref()) {
-        ("given" | "--place", None) => own_place.as_ref().is_some_and(|own| {
+        ("given" | "--place", None) => own_place.as_ref().map_or(reason == "given", |own| {
             own.file.is_none()
                 && own.place_id == target.place_id
                 && own.game_id.is_none_or(|game| target.game_id == Some(game))
@@ -2053,7 +2053,7 @@ fn open_studio_with(
     if let (false, "given", Some(game), Some(place)) =
         (own, reason, target.game_id, target.place_id)
     {
-        let note = open_note(parameters, own_place.is_some(), (game, place));
+        let note = open_note(parameters, (game, place));
         automation::commands::add_note(&mut result, &note);
     }
     Ok(result)
@@ -2103,21 +2103,14 @@ fn universe_confirmed(
 
 /// The note on a given place that is not the project's: what the project's
 /// next commands target instead.
-fn open_note(parameters: &Value, has_own_place: bool, (game, place): (i64, i64)) -> String {
-    let first = if has_own_place {
-        format!("Place {place} of universe {game} is not this project's")
-    } else {
-        "This project has no place of its own".to_string()
+fn open_note(parameters: &Value, (game, place): (i64, i64)) -> String {
+    let target = match parameters.get("persistentPin").and_then(Value::as_str) {
+        Some(pin) => {
+            format!("commands run with the place pin {pin} keep targeting the pinned place")
+        }
+        None => "the project's commands keep targeting its own place".to_string(),
     };
-    if let Some(pin) = parameters.get("persistentPin").and_then(Value::as_str) {
-        format!("{first}; commands run with the place pin {pin} keep targeting the pinned place.")
-    } else if has_own_place {
-        format!("{first}; the project's commands keep targeting its own place.")
-    } else {
-        format!(
-            "{first}; when more than one Studio is open, pass --place to choose the one its commands use."
-        )
-    }
+    format!("Place {place} of universe {game} is not this project's; {target}.")
 }
 
 /// Reuses a Studio that has the target open or is still starting on it, or
@@ -5545,6 +5538,12 @@ fn automation_execute_request_inner(
                 bridge.wait_for_ready_channels_for_target(1, wait, BridgeTarget::Edit);
             }
             let mut clients = studio_clients(bridge);
+            let is_launched = |client: &&Value| {
+                client["role"] == "edit" && launched.is_some() && client["pid"].as_u64() == launched
+            };
+            if let Some(client) = clients.iter().find(is_launched) {
+                state.confirm_studio_launch(client);
+            }
             if let Some(pid) = request.p["answers"].as_u64()
                 && let Some(client) = clients
                     .iter()
@@ -7310,6 +7309,30 @@ mod tests {
             (Some(10), Some(123), Some("cloud")),
             "a push that still carries the pin pushes into the pinned place"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_without_a_place_goes_on_with_the_one_that_was_opened_last() {
+        use crate::studio::bridge::routing_tests::fixture;
+        record_launches();
+        let root = reopen_project("given-place-first", None);
+        let state = automation::State::default();
+        let bridge = fixture();
+        let ro = |target: Option<&str>| ro((&state, &bridge), &root, (None, false), target).1;
+        let mut before = None;
+        for place in [5, 6] {
+            let opened = ro(Some(&format!("10:{place}")));
+            assert_eq!(opened["note"], Value::Null);
+            for (universe, now) in [(11, before), (10, Some(published(10, place)))] {
+                let client =
+                    json!({ "pid": std::process::id(), "placeId": place, "gameId": universe });
+                state.confirm_studio_launch(&client);
+                assert_eq!(automation::studio_target_for_root(&root), now);
+            }
+            before = Some(published(10, place));
+            assert_eq!(ro(None)["target"], json!(before));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
