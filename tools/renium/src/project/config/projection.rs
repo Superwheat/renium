@@ -196,9 +196,9 @@ pub(crate) struct OwnFiles {
     /// The services that something else gives instances or values, and those
     /// whose folders hold what belongs elsewhere or describes instances.
     mapped: BTreeSet<String>,
-    /// Those of them that nothing but nodes of the tree fills, which give
-    /// values or folders of scripts with stores of their own: the nodes.
-    nodes: BTreeMap<String, Vec<(Vec<String>, ProjectNode)>>,
+    /// Those of them whose folders hold what belongs elsewhere, or that a file
+    /// beside these describes or makes.
+    shared: BTreeSet<String>,
     /// The project maps the folder of all services.
     none: bool,
     /// The project says of whole classes or names that they do not sync.
@@ -213,46 +213,33 @@ impl OwnFiles {
             none: false,
             filtered: ignores_unknown || !loaded.project.filters.is_empty(),
             mapped: BTreeSet::new(),
-            nodes: BTreeMap::new(),
+            shared: BTreeSet::new(),
             source_root,
         };
         let ruled = !loaded.project.sync_rules.is_empty();
         let ignoring = !loaded.project.glob_ignore_paths.is_empty();
-        let mut sources = Vec::new();
         for (service, node) in &loaded.project.tree {
             if node_requires_stage(loaded, service, node) {
                 own.mapped.insert(service.clone());
                 let nodes = project_tree_nodes(&BTreeMap::from([(service.clone(), node.clone())]));
                 let folder = own.source_root.join(service);
-                let mut in_stores = !ruled && !ignoring;
-                for path in nodes.iter().filter_map(|(_, node)| node.path.as_ref()) {
+                for path in nodes.into_iter().filter_map(|(_, node)| node.path) {
                     let source = absolute_path(&loaded.root.join(path));
                     if source != folder {
-                        in_stores = in_stores && holds_scripts_alone(&source)?;
-                        sources.push(source);
+                        own.leave_out(&source);
                     }
-                }
-                if in_stores {
-                    own.nodes.insert(service.clone(), nodes);
                 }
             }
         }
-        for source in sources {
-            own.leave_out(Some(source));
-        }
         for mount in &loaded.project.mounts {
-            let service = target_segments(&mount.target)?.into_iter().next();
-            own.nodes.retain(|held, _| Some(held) != service.as_ref());
-            own.mapped.extend(service);
-            own.leave_out(Some(loaded.root.join(&mount.source)));
+            (own.mapped).extend(target_segments(&mount.target)?.into_iter().next());
+            own.leave_out(&loaded.root.join(&mount.source));
         }
         for adapter in &loaded.project.adapters {
-            let service = target_segments(&adapter.target)?.into_iter().next();
-            own.nodes.retain(|held, _| Some(held) != service.as_ref());
-            own.mapped.extend(service);
+            (own.mapped).extend(target_segments(&adapter.target)?.into_iter().next());
             let output = adapter.output.as_deref();
             for path in std::iter::once(adapter.source.as_path()).chain(output) {
-                own.leave_out(Some(loaded.root.join(path)));
+                own.leave_out(&loaded.root.join(path));
             }
         }
         if own.none || !own.source_root.is_dir() {
@@ -263,8 +250,10 @@ impl OwnFiles {
             let mut parts = relative.components();
             let first = parts.next().and_then(|part| part.as_os_str().to_str());
             let elsewhere = if parts.next().is_none() {
-                service_of_root_file(loaded, file)?
-            } else if first.is_some_and(|service| own.is_told(service))
+                let service = service_of_root_file(loaded, file)?;
+                own.shared.extend(service.clone());
+                service
+            } else if first.is_some_and(|service| !own.mapped.contains(service))
                 && (is_metadata_sidecar(file)
                     || ruled && matching_sync_rule(loaded, relative)?.is_some()
                     || ignoring && path_is_ignored(loaded, file)?)
@@ -273,27 +262,19 @@ impl OwnFiles {
             } else {
                 None
             };
-            own.nodes.retain(|held, _| Some(held) != elsewhere.as_ref());
             own.mapped.extend(elsewhere);
         }
         Ok(own)
     }
 
-    fn leave_out(&mut self, source: Option<PathBuf>) {
-        let Some(source) = source.map(|source| absolute_path(&source)) else {
-            return;
-        };
+    fn leave_out(&mut self, source: &Path) {
+        let source = absolute_path(source);
         self.none |= self.source_root.starts_with(&source);
         let below = source.strip_prefix(&self.source_root).ok();
         let service = below.and_then(|below| below.components().next());
         let service = service.and_then(|service| service.as_os_str().to_str());
-        self.nodes.retain(|held, _| Some(held.as_str()) != service);
         self.mapped.extend(service.map(str::to_string));
-    }
-
-    /// Whether its stores tell what the files hold of a service.
-    fn is_told(&self, service: &str) -> bool {
-        self.nodes.contains_key(service) || !self.mapped.contains(service)
+        self.shared.extend(service.map(str::to_string));
     }
 
     pub(crate) fn hold(&self, service: &str) -> bool {
@@ -301,22 +282,155 @@ impl OwnFiles {
         !self.none && !filtered && !self.mapped.contains(service)
     }
 
-    /// The nodes of the tree that fill a service beside its own folder and
-    /// store, unless anything else does.
-    pub(crate) fn nodes_in(&self, service: &str) -> Option<&[(Vec<String>, ProjectNode)]> {
-        let nodes = self
-            .nodes
-            .get(service)
-            .filter(|_| !self.none && !self.filtered)?;
-        Some(nodes)
+    /// Where in a service something other than its stores and scripts tells
+    /// what the files hold, or none where that is not told.
+    pub(crate) fn places_in(
+        &self,
+        loaded: &LoadedProject,
+        service: &str,
+    ) -> Result<Option<Vec<ToldPlace>>> {
+        if self.none || self.filtered || self.shared.contains(service) {
+            return Ok(None);
+        }
+        let mut places = Vec::new();
+        let folder = self.source_root.join(service);
+        places_of_files(loaded, &folder, &[service.to_string()], &mut places)?;
+        places_of_project(loaded, &[], Some(service), &mut places)?;
+        Ok(Some(places))
     }
 }
 
-/// Whether `source` is a folder with no other files than scripts.
-fn holds_scripts_alone(source: &Path) -> Result<bool> {
-    Ok(source.is_dir()
-        && (Listing::of(source).all_under(source)?.iter())
-            .all(|file| path_extension_is(file, &["lua", "luau"])))
+/// An instance that something other than a store or a script tells of.
+pub(crate) struct ToldPlace {
+    pub(crate) target: Vec<String>,
+    /// It tells of the instances in it as well.
+    pub(crate) with_below: bool,
+    /// What it does not know stays in Studio alone.
+    pub(crate) ignores_unknown: bool,
+}
+
+/// Those that the project `loaded` gives of the instance at `above`, or of one
+/// service `only`.
+fn places_of_project(
+    loaded: &LoadedProject,
+    above: &[String],
+    only: Option<&str>,
+    places: &mut Vec<ToldPlace>,
+) -> Result<()> {
+    let wanted = |inside: &[String]| only.is_none_or(|service| inside[0] == service);
+    for (inside, node) in project_tree_nodes(&loaded.project.tree) {
+        if wanted(&inside) {
+            let mut place = ToldPlace {
+                target: [above, &inside].concat(),
+                with_below: false,
+                ignores_unknown: node.ignore_unknown_instances.unwrap_or(false),
+            };
+            if let Some(path) = &node.path {
+                places_of_source(loaded, path, above.is_empty(), (&mut place, places))?;
+            }
+            places.push(place);
+        }
+    }
+    for mount in &loaded.project.mounts {
+        let inside = target_segments(&mount.target)?;
+        if wanted(&inside) {
+            let is_shared = mount.ownership != MountOwnership::Exclusive;
+            let mut place = ToldPlace {
+                target: [above, &inside].concat(),
+                with_below: is_shared,
+                ignores_unknown: is_shared,
+            };
+            let source = &mount.source;
+            places_of_source(loaded, source, above.is_empty(), (&mut place, places))?;
+            places.push(place);
+        }
+    }
+    for adapter in &loaded.project.adapters {
+        let inside = target_segments(&adapter.target)?;
+        if wanted(&inside) {
+            places.push(ToldPlace {
+                target: [above, &inside].concat(),
+                with_below: true,
+                ignores_unknown: adapter.direction != AdapterDirection::ToProject,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Those in the file or folder that the instance at `place` is made of: of a
+/// library, what its own project says.
+fn places_of_source(
+    loaded: &LoadedProject,
+    path: &Path,
+    outermost: bool,
+    (place, places): (&mut ToldPlace, &mut Vec<ToldPlace>),
+) -> Result<()> {
+    let source = absolute_path(&loaded.root.join(path));
+    let library = folder_project(loaded, &source)?;
+    match &library {
+        Some(library) if outermost && library.project.filters.is_empty() => {
+            let root = &library.project.root;
+            place.with_below |= root.class_name.as_deref() == Some("DataModel");
+            place.ignores_unknown |= root.ignore_unknown_instances.unwrap_or(false);
+            let folder = absolute_path(&library.root.join(&library.project.source_root));
+            places_of_files(library, &folder, &place.target, places)?;
+            places_of_project(library, &place.target, None, places)
+        }
+        None if source.is_dir() => places_of_files(loaded, &source, &place.target, places),
+        _ => {
+            place.with_below = true;
+            Ok(())
+        }
+    }
+}
+
+/// Those that the files in the folder `source` of the instance at `target`
+/// give, but for scripts that are what their names say.
+fn places_of_files(
+    loaded: &LoadedProject,
+    source: &Path,
+    target: &[String],
+    places: &mut Vec<ToldPlace>,
+) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let naming = project_script_naming(&loaded.project);
+    let folder = target.iter().collect::<PathBuf>();
+    for file in Listing::of(source).all_under(source)? {
+        let relative = file.strip_prefix(source)?;
+        if is_metadata_sidecar(file) {
+            places.push(ToldPlace {
+                target: metadata_sidecar_target(loaded, &folder.join(relative))?,
+                with_below: false,
+                ignores_unknown: fs::read_to_string(file)?.contains("gnoreUnknownInstances"),
+            });
+            continue;
+        }
+        let file_name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let rule = matching_sync_rule(loaded, relative)?;
+        let is_ignored =
+            !loaded.project.glob_ignore_paths.is_empty() && path_is_ignored(loaded, file)?;
+        let mut parent = path_segments(relative.parent().unwrap_or(Path::new("")));
+        let name = match (infer_source_script(file_name, &naming), rule) {
+            (Some((_, leaf, _)), rule) if is_ignored || rule.is_some() => leaf,
+            (None, Some(rule)) if !is_ignored && makes_an_instance(rule) => {
+                if file.parent().and_then(default_project_in).as_ref() == Some(file) {
+                    parent.pop();
+                }
+                Some(sync_rule_instance_name(rule, relative, file)?)
+            }
+            _ => continue,
+        };
+        parent.extend(name.filter(|name| name != "init"));
+        places.push(ToldPlace {
+            target: [target, &parent].concat(),
+            with_below: true,
+            ignores_unknown: false,
+        });
+    }
+    Ok(())
 }
 
 fn source_files_require_stage(loaded: &LoadedProject, source_root: &Path) -> Result<bool> {
@@ -3269,23 +3383,17 @@ pub fn nothing_to_build(source_root: &Path, unbuilt: Option<String>) -> String {
 struct Claims {
     source: PathBuf,
     source_key: String,
-    owners: HashSet<String>,
+    owners: SourceOwners,
+    owns_source: bool,
 }
 
 impl Claims {
     fn below(loaded: &LoadedProject, source: &Path, owns_source: bool) -> Self {
-        let source_key = projection_path_key(source);
-        let owners = projection_source_owner_paths(loaded).into_iter();
-        let mut owners = owners
-            .map(|path| projection_path_key(&path))
-            .collect::<HashSet<_>>();
-        if owns_source {
-            owners.remove(&source_key);
-        }
         Self {
             source: source.to_path_buf(),
-            source_key,
-            owners,
+            source_key: projection_path_key(source),
+            owners: source_owners(loaded),
+            owns_source,
         }
     }
 
@@ -3300,7 +3408,10 @@ impl Claims {
     }
 
     fn hold(&self, path: &Path, is_link: bool) -> bool {
-        !self.owners.is_empty() && self.owners.contains(&self.key(path, is_link))
+        !self.owners.is_empty() && {
+            let key = self.key(path, is_link);
+            self.owners.contains_key(&key) && !(self.owns_source && key == self.source_key)
+        }
     }
 }
 
@@ -3354,7 +3465,19 @@ pub(crate) fn maps_into_service(loaded: &LoadedProject, service: &str) -> bool {
             .any(|target| (target.segments().first()).is_some_and(|name| name == service))
 }
 
+/// What a project maps, by the `projection_path_key` of each file or folder.
+type SourceOwners = Arc<BTreeMap<String, PathBuf>>;
+
+/// `source_owners` of a project as it was asked last, with the paths these
+/// were of then.
+#[derive(Clone, Default)]
+pub(super) struct KnownOwners(Arc<Mutex<Option<(Vec<PathBuf>, SourceOwners)>>>);
+
 pub(crate) fn projection_source_owner_paths(loaded: &LoadedProject) -> Vec<PathBuf> {
+    source_owners(loaded).values().cloned().collect()
+}
+
+pub(super) fn source_owners(loaded: &LoadedProject) -> SourceOwners {
     let mut paths = project_tree_nodes(&loaded.project.tree)
         .into_iter()
         .filter_map(|(_, node)| node.path.map(|path| absolute_path(&loaded.root.join(path))))
@@ -3374,9 +3497,21 @@ pub(crate) fn projection_source_owner_paths(loaded: &LoadedProject) -> Vec<PathB
                 .map(|output| absolute_path(&loaded.root.join(output))),
         )
     }));
-    paths.sort_by_key(|path| projection_path_key(path));
-    paths.dedup_by(|left, right| projection_path_key(left) == projection_path_key(right));
-    paths
+    let mut known = loaded.owners.0.lock_recover();
+    if let Some((of, owners)) = &*known
+        && *of == paths
+    {
+        return Arc::clone(owners);
+    }
+    let mut owners = BTreeMap::new();
+    for path in &paths {
+        (owners.entry(projection_path_key(path))).or_insert_with(|| path.clone());
+    }
+    let owners = Arc::new(owners);
+    // One that is not there yet may turn out to be a link.
+    let are_there = paths.iter().all(|path| path.exists());
+    *known = are_there.then(|| (paths, Arc::clone(&owners)));
+    owners
 }
 
 fn stage_sync_rule(

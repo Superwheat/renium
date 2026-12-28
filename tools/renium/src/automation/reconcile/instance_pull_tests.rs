@@ -1406,7 +1406,8 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     let unknown = json!({"Shared": {"$path": "code/shared", "$ignoreUnknownInstances": true}});
     assert!(!told(&unknown, &script, (&below, "subtree")));
     let described = ["code/shared/Main.luau", "code/shared/init.meta.json"];
-    assert!(!told(&folder, &described, (&below, "values")));
+    assert!(told(&folder, &described, (&below, "values")));
+    assert!(!told(&folder, &described, (&at, "values")));
     let values = json!({"$attributes": {"Level": 1}});
     assert!(told(&values, &[], (&[SERVICE, "Other"], "subtree")));
     assert!(told(&values, &[], (&[SERVICE], "children")));
@@ -1414,6 +1415,87 @@ fn a_service_the_tree_fills_is_pulled_by_what_its_stores_tell() {
     let beside = json!({"$ignoreUnknownInstances": true});
     assert!(told(&beside, &[], (&[SERVICE, "Other"], "values")));
     assert!(!told(&beside, &[], (&[SERVICE, "Other"], "subtree")));
+}
+
+/// Of a Rojo project, whose files may be instances of many kinds and whose
+/// folders may be projects of their own.
+#[test]
+fn a_service_of_a_converted_project_is_pulled_by_what_its_files_tell() {
+    const SERVICE: &str = "ReplicatedStorage";
+    let root = temp_dir("pull-of-a-converted-service");
+    let node = |path: &str| json!({"$path": path});
+    let put = |file: &str, content: String| {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    };
+    let folders = json!({"Shared": node("shared"), "Lib": node("lib"), "One": node("One.luau")});
+    let tree = json!({"$className": "DataModel", SERVICE: folders});
+    let ignored = ["**/*.spec.luau"];
+    let place = json!({"name": "Place", "tree": tree, "globIgnorePaths": ignored});
+    put("default.project.json", place.to_string());
+    let library = json!({"$path": "src", "Extra": {"$className": "Folder"}});
+    let library = json!({"name": "Named", "tree": library});
+    put("lib/default.project.json", library.to_string());
+    for file in [
+        "One.luau",
+        "lib/src/Main.luau",
+        "lib/src/Words.txt",
+        "shared/Main.luau",
+        "shared/Main.spec.luau",
+        "shared/Deep/init.luau",
+        "shared/Told/init.meta.json",
+        "shared/Words.txt",
+        "shared/Kit.model.json",
+        "shared/README.md",
+    ] {
+        put(file, "{}".into());
+    }
+    for (path, kind, told) in [
+        ("", "children", true),
+        ("Shared", "values", false),
+        ("Shared", "subtree", false),
+        ("Shared.New", "subtree", true),
+        ("Shared.Main", "values", true),
+        ("Shared.Main.spec", "values", false),
+        ("Shared.Deep", "values", true),
+        ("Shared.Deep.New", "subtree", true),
+        ("Shared.Told", "values", false),
+        ("Shared.Told.Below", "values", true),
+        ("Shared.Words", "values", false),
+        ("Shared.README", "values", true),
+        ("Shared.Kit", "values", false),
+        ("Shared.Kit.Part", "values", false),
+        ("Shared.Kit.New", "subtree", false),
+        ("Lib", "values", false),
+        ("Lib", "subtree", false),
+        ("Lib.New", "subtree", true),
+        ("Lib.Main", "values", true),
+        ("Lib.Words", "values", false),
+        ("Lib.Extra", "values", false),
+        ("Lib.Extra", "subtree", false),
+        ("Lib.Extra.New", "subtree", true),
+        ("One", "values", false),
+        ("One.New", "subtree", false),
+    ] {
+        let below = path.strip_suffix(".spec").unwrap_or(path);
+        let mut segments = vec![SERVICE];
+        segments.extend(below.split('.').filter(|name| !name.is_empty()));
+        let spec = format!("{}.spec", segments[segments.len() - 1]);
+        if below != path {
+            segments.pop();
+            segments.push(&spec);
+        }
+        let mut entry = touched("one", &segments, &["Value"]);
+        entry.kind = kind.into();
+        let moved = StudioMoved {
+            touched: BTreeMap::from([(SERVICE.to_string(), Some(vec![entry]))]),
+            ..Default::default()
+        };
+        let moved = moved.mapped_whole(&root).unwrap();
+        assert_eq!(moved.touched[SERVICE].is_some(), told, "{path} {kind}");
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

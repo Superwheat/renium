@@ -1035,10 +1035,14 @@ impl StudioMoved {
             let touched = self.touched.iter_mut();
             let mapped = touched.filter(|(service, _)| !own.hold(service));
             for (service, touched) in mapped {
-                let nodes = own.nodes_in(service);
-                *touched = (touched.take()).filter(|entries| {
-                    nodes.is_some_and(|nodes| entries.iter().all(|entry| in_a_store(entry, nodes)))
-                });
+                if touched.is_some()
+                    && let Some(places) = own.places_in(&loaded, service)?
+                {
+                    let told = |entry: &TouchedInstance| in_a_store(entry, &places);
+                    *touched = touched.take().filter(|entries| entries.iter().all(told));
+                } else {
+                    *touched = None;
+                }
             }
         }
         Ok(self)
@@ -1092,20 +1096,18 @@ impl StudioMoved {
 }
 
 /// Whether what Studio says of `entry` belongs in one of the stores of its
-/// service, which `nodes` of the project's tree fill too: these may hold an
-/// instance they name, and what one may stand under them.
-pub(crate) fn in_a_store(
-    entry: &TouchedInstance,
-    nodes: &[(Vec<String>, config::ProjectNode)],
-) -> bool {
+/// service, where something else tells of `places`.
+pub(crate) fn in_a_store(entry: &TouchedInstance, places: &[config::ToldPlace]) -> bool {
     let path = &entry.path_segments;
-    match entry.kind.as_str() {
-        "values" => !nodes.iter().any(|(target, _)| path == target),
-        kind => nodes.iter().all(|(target, node)| {
-            !(node.ignore_unknown_instances.unwrap_or(false)
-                || kind == "subtree" && target.starts_with(path))
-        }),
-    }
+    !places.iter().any(|place| {
+        place.with_below && path.starts_with(&place.target)
+            || match entry.kind.as_str() {
+                "values" => *path == place.target,
+                kind => {
+                    place.ignores_unknown || kind == "subtree" && place.target.starts_with(path)
+                }
+            }
+    })
 }
 
 /// A store or the file of a script Studio moved.
