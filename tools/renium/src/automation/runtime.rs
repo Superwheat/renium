@@ -5307,6 +5307,7 @@ fn package_action_result(
         bridge,
         &path_segments,
         &path_ordinals,
+        action,
         &runtime_id,
         remaining,
     )?;
