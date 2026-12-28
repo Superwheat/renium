@@ -469,7 +469,7 @@ pub(crate) fn redirect_staged_settings_writes(
         };
         write.path = destination;
         write.expected_hash = expected_hash;
-        let store = SnapshotEntry::file(write.store_bytes()?.into_owned());
+        let store = SnapshotEntry::file(write.store_bytes()?.to_vec());
         if expected_project.is_some_and(|project| project.entries.get(&relative) == Some(&store)) {
             continue;
         }

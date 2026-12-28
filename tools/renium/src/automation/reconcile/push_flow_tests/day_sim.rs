@@ -407,7 +407,7 @@ fn take_push(
     for write in &changes.settings_writes {
         written.insert(
             write.path.clone(),
-            decode_settings_bytecode(&write.store_bytes()?)?,
+            decode_settings_bytecode(write.store_bytes()?)?,
         );
     }
     let sources = (changes.source_changes.iter())
@@ -555,7 +555,7 @@ fn take_push(
     )?;
     for write in &changes.settings_writes {
         if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
-            crate::system::files::atomic_write_file(&write.path, &write.store_bytes()?)?;
+            crate::system::files::atomic_write_file(&write.path, write.store_bytes()?)?;
         }
     }
     Ok(generated)
