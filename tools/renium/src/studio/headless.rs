@@ -1068,6 +1068,24 @@ impl Session {
         self.call("save", json!({}), OPEN_LIMIT).map(drop)
     }
 
+    /// Sends the open place to Roblox, to the universe and the place of `to`
+    /// or where it was opened from. Players get it with `live`.
+    pub(crate) fn publish(
+        &self,
+        to: Option<(i64, i64)>,
+        live: bool,
+        limit: Duration,
+    ) -> Result<()> {
+        wait_for_notes();
+        let mut request = json!({ "live": live, "timeout": limit.as_secs() });
+        if let Some((universe, place)) = to {
+            request["universeId"] = json!(universe);
+            request["placeId"] = json!(place);
+        }
+        self.call("publish", request, limit + STATUS_LIMIT)
+            .map(drop)
+    }
+
     /// Ends the test as a person's Stop does, and answers once that is over.
     pub(crate) fn stop_test(&self) -> Result<()> {
         self.call("stop", json!({}), CLOSE_LIMIT).map(drop)
@@ -1176,6 +1194,12 @@ mod tests {
                     json!({ "result": { "values": [] } })
                 }
                 "adapter" => json!({ "result": { "name": "a card", "graphics_card": true } }),
+                "publish" => {
+                    let asked =
+                        json!({ "live": false, "timeout": 60, "universeId": 5, "placeId": 6 });
+                    assert_eq!(request["params"], asked);
+                    json!({ "result": {} })
+                }
                 "close" => json!({ "result": {} }),
                 method => json!({ "error": { "message": format!("no {method} here") } }),
             };
@@ -1339,6 +1363,7 @@ mod tests {
         assert_eq!(told, Some((pid, Some(place))));
         let session = of(pid).unwrap();
         assert_eq!(session.save().unwrap_err().to_string(), "no save here");
+        (session.publish(Some((5, 6)), false, CAPTURE_LIMIT)).unwrap();
         assert!(
             is_foreign("renium-engine.exe", pid),
             "of another home folder"
