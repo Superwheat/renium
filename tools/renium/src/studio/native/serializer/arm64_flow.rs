@@ -234,7 +234,7 @@ pub(super) fn branch_target(word: u32, address: u64) -> Option<u64> {
         .then(|| address.wrapping_add_signed(signed(word & 0x03ff_ffff, 26) * 4))
 }
 
-fn conditional_target(word: u32, address: u64) -> Option<u64> {
+pub(super) fn conditional_target(word: u32, address: u64) -> Option<u64> {
     let delta = if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
         signed((word >> 5) & 0x7ffff, 19)
     } else if word & 0x7e00_0000 == 0x3600_0000 {
