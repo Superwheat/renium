@@ -4589,7 +4589,11 @@ fn convert_rojo_node(
     if let Some((path, optional)) = rojo_path(node) {
         let source = PathBuf::from(path);
         let file = root.join(&source);
-        let missing = optional && !file.exists();
+        // One that is missing takes nothing from an instance whose class is
+        // told without it.
+        let is_told = converted.class_name.is_some() || implied_class.is_some();
+        let missing = !file.exists() && (optional || is_told);
+        let optional = optional || missing;
         let format = format_of_file(&file).filter(|_| !file.is_dir());
         mapped_apart = optional || format.is_some() || path_extension_is(&file, &["renium"]);
         let adapter = format.filter(|format| {

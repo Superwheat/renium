@@ -348,9 +348,15 @@ fn flatten_rojo_model_json(root: &Map<String, Value>, target: &[String]) -> Resu
                     .as_object()
                     .context("Model JSON children must be objects")?;
                 let child_path = format!("{path}/child[{index}]");
-                let child_name = field(child, "name", "Name", &child_path)?
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
+                // One without a name is called by its class, as in Studio.
+                let child_name = match field(child, "name", "Name", &child_path)? {
+                    None => field(child, "className", "ClassName", &child_path)?
+                        .and_then(Value::as_str)
+                        .or(Some("Folder")),
+                    Some(name) => name.as_str(),
+                };
+                let child_name = child_name
+                    .filter(|name| !name.is_empty())
                     .with_context(|| {
                         format!("Model JSON child {index} name must be a non-empty string")
                     })?;
