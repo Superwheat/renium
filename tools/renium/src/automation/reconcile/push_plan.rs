@@ -1,3 +1,4 @@
+use super::common_state::studio_store_after;
 use super::*;
 use crate::settings::bytecode::blocks::bulk_diff::changed_along;
 use std::borrow::Cow;
@@ -99,8 +100,9 @@ pub(crate) struct StagedPushRequest<'a> {
     /// The stores the push does not write in the project as it stages them.
     pub(crate) kept_stores: HashSet<PathBuf>,
     /// The stage's content where the kept stores have Studio's own changes: the
-    /// files take what the push changes in these without them.
-    pub(crate) merged: Option<&'a ProjectSnapshot>,
+    /// files take what the push changes in these without them, and this has it
+    /// too then.
+    pub(crate) merged: Option<&'a mut ProjectSnapshot>,
 }
 
 pub(crate) fn push_staged_project(
@@ -118,7 +120,7 @@ pub(crate) fn push_staged_project(
         args: mut push_args,
         expected_project,
         kept_stores,
-        merged,
+        mut merged,
     } = request;
     let source_relative =
         project_relative_source_root(&push_args.project.project_root, &push_args.project.src_root)?;
@@ -169,7 +171,7 @@ pub(crate) fn push_staged_project(
         &plan,
         &prepared_documents,
         expected_project,
-        (&kept_stores, merged),
+        (&kept_stores, merged.as_deref_mut()),
         &virtual_files,
     ) {
         return result;
@@ -201,7 +203,7 @@ pub(crate) fn push_staged_project(
                 &stage.project_root,
                 Path::new(&context.root),
                 expected_project,
-                (&kept_stores, merged),
+                (&kept_stores, merged.as_deref_mut()),
             )?;
             Ok(())
         },
@@ -473,7 +475,7 @@ pub(crate) fn redirect_staged_settings_writes(
     staged_root: &Path,
     project_root: &Path,
     expected_project: Option<&ProjectSnapshot>,
-    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
+    (kept_stores, mut merged): (&HashSet<PathBuf>, Option<&mut ProjectSnapshot>),
 ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
     let (mut generated, mut read) = (ProjectSnapshot::default(), HashSet::new());
     for mut write in std::mem::take(&mut changes.settings_writes) {
@@ -490,6 +492,7 @@ pub(crate) fn redirect_staged_settings_writes(
         let destination = project_root.join(&relative);
         // The staged document may already contain merged Studio data or aligned IDs.
         // Its hash guards the stage, not the original project we will publish into.
+        let staged_hash = write.expected_hash;
         let expected_hash = if let Some(project) = expected_project {
             match project.entries.get(&relative) {
                 Some(SnapshotEntry::File(bytes)) => Some(bytes.digest()),
@@ -504,14 +507,20 @@ pub(crate) fn redirect_staged_settings_writes(
         let mut store = write.store_bytes()?.to_vec();
         let is_kept = kept_stores.contains(&relative);
         let files = expected_project.and_then(|project| project.entries.get(&relative));
-        if let Some(merged) = merged.filter(|_| is_kept) {
+        if let Some(merged) = merged.as_deref_mut().filter(|_| is_kept) {
             let (Some(SnapshotEntry::File(files)), Some(SnapshotEntry::File(staged))) =
                 (files, merged.entries.get(&relative))
             else {
                 continue;
             };
             let took = (&*relative, Took::PUSH);
-            store = super::common_state::studio_store_after(files, [staged, &store], took)?;
+            let after = studio_store_after(files, [staged, &store], took)?;
+            let both = match staged_hash == Some(staged.digest()) {
+                true => store,
+                false => studio_store_after(staged, [files, &after], took)?,
+            };
+            (merged.entries).insert(relative.clone(), SnapshotEntry::file(both));
+            store = after;
             write.take_store(store.clone());
         }
         let store = SnapshotEntry::file(store);

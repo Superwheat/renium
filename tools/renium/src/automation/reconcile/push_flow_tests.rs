@@ -17,7 +17,7 @@ struct MutationInput<'a> {
     prepared: &'a HashMap<String, Arc<SettingsBytecode>>,
     expected_project: Option<&'a ProjectSnapshot>,
     kept_stores: &'a HashSet<PathBuf>,
-    merged: Option<&'a ProjectSnapshot>,
+    merged: Option<&'a mut ProjectSnapshot>,
     virtual_files: &'a Option<Arc<crate::editor::types::VirtualStageFiles>>,
 }
 impl MutationInput<'_> {
@@ -54,7 +54,7 @@ impl MutationInput<'_> {
     /// Writes the stores of `changes` to the project as a push does, and
     /// returns them and those with values read from Studio.
     fn written(
-        &self,
+        &mut self,
         changes: &mut EditorChangeSet,
     ) -> Result<(ProjectSnapshot, HashSet<PathBuf>)> {
         let root = self.args.link_project_root.as_deref();
@@ -63,7 +63,7 @@ impl MutationInput<'_> {
             &self.args.project.project_root,
             root.context("no project")?,
             self.expected_project,
-            (self.kept_stores, self.merged),
+            (self.kept_stores, self.merged.as_deref_mut()),
         )?;
         for write in &changes.settings_writes {
             if crate::editor::sync::settings_file_hash(&write.path)? == write.expected_hash {
@@ -176,7 +176,7 @@ pub(super) fn mutation(
     plan: &ReconcilePushPlan,
     prepared: &HashMap<String, Arc<SettingsBytecode>>,
     expected_project: Option<&ProjectSnapshot>,
-    (kept_stores, merged): (&HashSet<PathBuf>, Option<&ProjectSnapshot>),
+    (kept_stores, merged): (&HashSet<PathBuf>, Option<&mut ProjectSnapshot>),
     virtual_files: &Option<Arc<crate::editor::types::VirtualStageFiles>>,
 ) -> Option<Result<StagedPushResult>> {
     MUTATION
@@ -1115,11 +1115,15 @@ fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<
         let at_push = std::rc::Rc::new(std::cell::Cell::new(0));
         let asked = std::rc::Rc::clone(&at_push);
         MUTATION.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |_, input| {
+            *slot.borrow_mut() = Some(Box::new(move |_, mut input| {
                 asked.set(capture_requests());
                 let mut changes = EditorChangeSet::default();
                 let staged = input.args.project.project_root.join(&of_push);
-                changes.edit_store_values(staged.clone(), &staged, |document, read| {
+                // A store that is not staged is read from the project.
+                let project = input.args.link_project_root.as_ref();
+                let project = project.filter(|_| !reported);
+                let held = project.map_or(staged.clone(), |root| root.join(&of_push));
+                changes.edit_store_values(staged, &held, |document, read| {
                     read(document, &[1])?;
                     (document.instances[1].properties).insert("Steer".into(), json!(1));
                     Ok(true)
@@ -1144,6 +1148,11 @@ fn the_files_take_what_studio_changed_along_without_its_own_changes() -> Result<
         let written = decode_settings_bytecode(&fs::read(root.join(&store))?)?;
         let expected = decode_settings_bytecode(&document(&both, false)?)?;
         assert_eq!(written, expected, "{case}");
+        let studio = SnapshotEntry::file(document(&both, own)?);
+        let is_held = (bridge.verified_full_pushes.lock_recover())
+            .get("push-fixture")
+            .is_none_or(|held| held.project.entries.get(&store) == Some(&studio));
+        assert!(is_held, "{case}");
         // Nothing is left to send.
         let sent = next_push();
         let answer = push_project_replacement(context, bridge, services, args)?;
