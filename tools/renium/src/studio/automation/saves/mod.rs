@@ -322,14 +322,16 @@ fn refuse_uses(found: &Value, block_http: bool) -> Result<()> {
     Ok(())
 }
 
+/// Studio sends a request to its stores only after the assets that a place just
+/// opened still loads, which takes up to half a minute in a big one.
 fn run_in_edit(bridge: &BridgeServer, pid: u32, code: &str) -> Result<Value> {
     let edit = bridge.runtime_id_for_studio_pid(BridgeTarget::Edit, pid)?;
     let result = bridge.call_for_runtime_with_timeout(
         "executeLuau",
-        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 25.0)?,
+        luau_request(code, "ReniumSaves", BridgeTarget::Edit, 60.0)?,
         BridgeTarget::Edit,
         &edit,
-        Some(Duration::from_secs(27)),
+        Some(Duration::from_secs(62)),
     )?;
     ensure_luau_api_ok(&result)?;
     result["results"]
@@ -516,7 +518,13 @@ impl Session {
             .probe
             .take()
             .map_or_else(Vec::new, |(_, arrived)| arrived);
-        let answers = answers?;
+        let answers = answers.map_err(|error| {
+            if format!("{error:#}").contains("timed out") {
+                anyhow!("Studio did not ask its stores within a minute. The assets that a place still loads go first; start again when it has loaded")
+            } else {
+                error
+            }
+        })?;
         for (index, (kind, path)) in [
             ("Data store", "/v2/persistence/"),
             ("Ordered data store", "/v1/persistence/"),
