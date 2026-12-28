@@ -480,15 +480,12 @@ pub(crate) fn studios() -> Vec<(u32, String)> {
 fn own_arguments(pid: u32) -> Option<String> {
     /// `PF_FORKNOEXEC` of the kernel.
     const BEGAN_NO_PROGRAM: u32 = 0x40;
-    let process = Path::new("/proc").join(pid.to_string());
-    let stat = fs::read_to_string(process.join("stat")).ok()?;
-    let (_, after_name) = stat.rsplit_once(')')?;
-    let flags = after_name.split_whitespace().nth(6)?.parse::<u32>().ok()?;
+    let flags = crate::daemon::linux_stat(pid)?[6].parse::<u32>().ok()?;
     if flags & BEGAN_NO_PROGRAM != 0 {
         return None;
     }
     // The arguments change before the flag does, so they are read after it.
-    arguments_in(&process)
+    arguments_in(&Path::new("/proc").join(pid.to_string()))
 }
 
 /// A Studio whose main thread crashed has lost its command line, yet its
@@ -580,19 +577,12 @@ pub(crate) fn wine_path(argument: &OsStr) -> OsString {
 }
 
 /// The place file a Studio has open: the one it holds a lock file beside,
-/// else the one it was started with. While it writes a recovery file it holds
-/// one beside that too.
+/// else the one it was started with.
 pub(crate) fn place_file(pid: u32) -> Option<PathBuf> {
     /// The handle by which each Studio held that lock file last: a look at all
     /// it has open takes 2 ms.
     static LOCKS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
-    let locked = |handle: &Path| {
-        let file = fs::read_link(handle).ok()?;
-        let place = PathBuf::from(file.to_str()?.strip_suffix(".lock")?);
-        let opened = crate::studio::target::names_place_file(place.to_str()?)
-            && !place.parent()?.ends_with("AutoSaves");
-        opened.then_some(place)
-    };
+    let locked = |handle: &Path| crate::studio::target::place_of_lock(&fs::read_link(handle).ok()?);
     let mut locks = LOCKS.lock_recover();
     let known = locks.get(&pid).and_then(|handle| locked(handle));
     let found = known.or_else(|| {
