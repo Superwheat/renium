@@ -1974,7 +1974,7 @@ mod tests {
             .map(move |(index, (length, marked))| {
                 let at = if index == 2 { 0 } else { 9000 };
                 let mark = [Did::Enter(at, turn), Did::Leave(at + 1, turn)];
-                let did = marked.then(|| Vec::from(mark)).unwrap_or_default();
+                let did = if marked { Vec::from(mark) } else { Vec::new() };
                 (length, vec![did])
             })
         };
