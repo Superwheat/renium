@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -200,7 +201,8 @@ fn expand_folders(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 /// The Luau files git reports as changed, none where there is no git, and
 /// every script of the project, which is checked while git looks and left
-/// where it finds one.
+/// where it finds one. Git is waited for in any case, so half the workers
+/// leave it their cores until it has looked.
 #[allow(clippy::type_complexity)]
 fn changed_luau_files_or_every(
     project: Option<&Path>,
@@ -212,9 +214,16 @@ fn changed_luau_files_or_every(
         None => std::env::current_dir().context("Failed to read the current directory")?,
     };
     let left = AtomicBool::new(false);
+    let looking = Mutex::new(());
     std::thread::scope(|threads| {
+        let looks = looking.lock();
         let every = threads.spawn(|| {
-            let mut every = project_scripts(project, &scope, &left, &Checked::read)?;
+            let mut every = rayon::scope(|workers| {
+                for _ in 0..rayon::current_num_threads() / 2 {
+                    workers.spawn(|_| drop(looking.lock()));
+                }
+                project_scripts(project, &scope, &left, &Checked::read)
+            })?;
             every.sort_unstable_by(|one, other| one.file.cmp(&other.file));
             every.dedup_by(|one, other| one.file == other.file);
             Ok(every)
@@ -222,6 +231,7 @@ fn changed_luau_files_or_every(
         let changed = changed_luau_files(&scope);
         let needed = matches!(&changed, Ok(files) if files.as_ref().is_none_or(Vec::is_empty));
         left.store(!needed, Ordering::Relaxed);
+        drop(looks);
         let every = every.join().expect("the scripts are checked");
         Ok((changed?, every))
     })
