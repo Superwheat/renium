@@ -62,7 +62,6 @@
 - **A lost sign-in is named at once.** When the windows of a test with players show the Roblox sign-in instead of the place, `rbx play -s` says so as soon as the first one asks. Before, it waited 100 s and then advised to start again.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
 
-## 0.7.8 - 2026-12-27
 ## 0.7.8 - 2026-12-28
 
 This release cuts token use and test times, runs commands for different Studios in parallel, scales sync and builds to 2.4 million instances and 182 MB of Terrain, and fixes dozens of rare edge cases in Live Sync, partial pushes, same-named instances, and multi-Studio workflows.
