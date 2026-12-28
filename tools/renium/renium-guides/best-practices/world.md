@@ -17,14 +17,12 @@ First find where the map lives. `rbx sg -i -E 'map.*:Clone\('` shows rounds that
 To change finished ground give `from`, `to` and `height(x, z, y, material)`: where it returns nil the ground stays. Flatten a road by the height `path` gives, not by the land under it. In `math.noise(x / 900 + seed, z / 900)` whole numbers alone give 0. `rbx terrain` without a file judges the saved world.
 
 **What you build looks made**
-- Players see it from 12 studs behind their character: the floor and the nearest wall fill the view. Give those a material or break them up every 16 studs or so, and let a darker trim of 0.3 to 1 stud end every wide face.
-- One base color, a darker shade of it for trim, one accent. What is large stays calm (saturation under 0.6), what kills, glows or can be picked up is strong. A sheet of one color under or behind everything spoils every view: make a kill zone under a course invisible.
-- A thing to pick up or use has a shape one knows it by from 30 studs: a coin has a rim and a mark, a chest a lid and bands, a lamp a foot and a shade.
-- Two parts never end in the same plane, or both flicker there: let trim, boards, bands and cushions stand out 0.05 from what they lie on, on every side one sees, and a crossing beam be 0.1 thinner.
-- A building in an empty place gets the ground it stands on: grass or paving around it and a way to its door.
-- The sun of a new place stands at -X and -Z (`game.Lighting:GetSunDirection()`), so what faces the spawn from -Z shows its shaded side. A front that faces -X is lit. The light of the whole place stays as it is unless it was asked for.
-- A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows, so the second gets another key.
-- Doors 5 wide and 8 high, rooms 12 high or more (the camera is behind the player), corridors 8 wide, tables 3 high, seats 2.
+- Several shapes instead of one block, a material on wide faces, a darker trim of 0.3 to 1 stud at their ends: from 12 studs behind the character the floor and the nearest wall fill the view.
+- One calm base color, a darker shade of it, one accent. Strong colors and Neon only on small things, and on what kills or can be picked up.
+- Trim, boards and bands stand out 0.05 from what they lie on: two faces in one plane flicker.
+- A building in an empty place gets ground around it and a way to its door. In a new place the side that faces -X is lit, the one that faces -Z is in the shade; the light of the place stays as it is.
+- A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows: give the second another key.
+- Doors 5 wide and 8 high, rooms 12 high or more, corridors 8 wide, tables 3 high, seats 2.
 
 **New buildings and scenery:** one `l --edit` script makes all of it, `pl -s Workspace` and two pictures follow in the same message, and no other guide is needed. One Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.
 

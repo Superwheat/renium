@@ -19,13 +19,9 @@ A page per kind of work: the calls that work best, the numbers agents get wrong,
 
 ## What to check, and when to stop
 
-Do what was asked and nothing more. How an asked thing looks and answers belongs to it and has to be finished, not a first draft. That is a few more parts and lines in the first write, no script and no test round of its own:
+Do what was asked and nothing more. How an asked thing looks and answers belongs to it: shapes, colors and materials of a finished game, and a sign at once, where it happens, for what a player does. The nearest thing of its kind in the game is the model for both: `rbx tr Workspace Map --depth 2 -F tree,props`, `rbx ui StarterGui.Shop`.
 
-- Several shapes instead of one block, a trim on what is large, two or three colors that go together and one accent, a material on wide faces. Strong colors and Neon only on small things. Of several alike build one and clone it.
-- What a player does shows at once where it happens: the pad they reach lights up, the one they hit flinches, what they cannot buy is gray.
-- In a game that exists the nearest thing of its kind is the model: size, colors, font, sounds, how long a prompt is held. The first look shows it: `rbx tr Workspace Map --depth 2 -F tree,props`, `rbx ui StarterGui.Shop`.
-
-Scripts are as short as the job allows: no guard for what cannot happen, no type, tag, attribute, option or cleanup that nothing uses, nothing prepared for later. What a client sends the server still checks.
+Decide by eye and write it in one go. A picture shows in two seconds what takes a minute to work out in your head, and what is off there is one line to put right.
 
 See each asked thing work once, then stop: one case stands for all that run the same code, so take the likeliest to fail. A clean reply is proof of what it says, and what Roblox does by itself needs no test. Fix every fault a reply names (`looksWrong`, `changed`, new errors; on a map only what stands out) or know why it is meant.
 
