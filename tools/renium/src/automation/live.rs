@@ -222,9 +222,12 @@ fn collaborator_text(person: &Value) -> String {
 }
 
 /// The collaborator whose Renium runs Live Sync of a Team Create place, with
-/// how long and on which Renium.
+/// how long and on which Renium, or whose Rojo syncs it.
 pub(crate) fn live_sync_holder_text(holder: &Value) -> String {
     let mut text = collaborator_text(holder);
+    if let Some(program) = holder["program"].as_str() {
+        text.push_str(&format!(", with {program}"));
+    }
     let now = (crate::app::timing::current_millis() / 1000) as u64;
     if let Some(since) = holder["since"].as_u64().filter(|since| *since > 0) {
         let minutes = now.saturating_sub(since) / 60;
@@ -259,6 +262,10 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
             live_sync_holder_text(holder)
         ),
         (Some(_), None) => "Live Sync stopped here: a collaborator's Renium removed this session's claim on the Team Create place (a Renium older than 0.7.1 does that when its user takes the place over). `rbx lon` starts Live Sync again.".to_string(),
+        (None, Some(holder)) if holder["program"] == "Rojo" => format!(
+            "{} syncs this Team Create place with Rojo, and two syncs would overwrite each other. Ask them to press Disconnect in Rojo's panel, then run `rbx lon` again; every other command works here (`rbx ps`, `rbx pl`, `rbx l`, Play). `rbx lon --take-over` starts Live Sync all the same, but does not end theirs.",
+            collaborator_text(holder)
+        ),
         (None, Some(holder)) => format!(
             "Live Sync of this Team Create place runs in a collaborator's Renium: {}. {STAYS_CONNECTED} `rbx lon --take-over` moves Live Sync here and ends theirs.",
             live_sync_holder_text(holder)
@@ -269,13 +276,18 @@ pub(crate) fn live_sync_refusal(lock: &Value) -> Option<String> {
 
 /// Claims Live Sync of the Edit window's place for this session where Studio
 /// is tracked already: what Studio answers a start that claims it.
-pub(crate) fn claim_live_sync(bridge: &BridgeServer, runtime_id: &str) -> Result<Value> {
+pub(crate) fn claim_live_sync(
+    bridge: &BridgeServer,
+    runtime_id: &str,
+    shares_with_rojo: bool,
+) -> Result<Value> {
     let result = bridge.call_for_runtime_with_timeout(
         "getStudioChangeState",
         json!({
             "compact": true,
             "start": false,
             "liveSyncLock": "acquire",
+            "sharesWithRojo": shares_with_rojo,
             "nativeTerrainRelay": true,
         }),
         BridgeTarget::Edit,
@@ -4736,6 +4748,15 @@ mod tests {
         }))
         .unwrap();
         assert!(removed.contains("older than 0.7.1"), "{removed}");
+        let rojo = live_sync_refusal(&json!({
+            "teamCreate": true, "held": false,
+            "holder": { "userId": 22, "name": "bob", "displayName": "Bob B", "program": "Rojo" },
+        }))
+        .unwrap();
+        assert!(
+            rojo.starts_with("Bob B (@bob, user 22) syncs this Team Create place with Rojo"),
+            "{rojo}"
+        );
         assert_eq!(
             live_sync_holder_text(&json!({ "userId": 22, "name": "bob", "displayName": "bob" })),
             "@bob (user 22)"

@@ -4308,6 +4308,7 @@ fn begin_live_tracking(
     let mut parameters = parameters.clone();
     parameters["reset"] = json!(true);
     parameters["replaceServices"] = json!(true);
+    parameters["sharesWithRojo"] = json!(shares_with_rojo(context));
     let mut plugin = {
         let _gate = acquire_context_gate(bridge, context, op::LIVE_START);
         automation_dispatch_with_retry(
@@ -4967,6 +4968,11 @@ fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
     }
 }
 
+fn shares_with_rojo(context: &automation::BoundContext) -> bool {
+    crate::project::config::load_project(Some(Path::new(&context.project)), None)
+        .is_ok_and(|project| project.shares_with_rojo())
+}
+
 /// Claims Live Sync of the Edit window's Team Create place for this session;
 /// a place outside Team Create has nothing to claim.
 fn claim_live_sync(
@@ -4975,7 +4981,10 @@ fn claim_live_sync(
 ) -> std::result::Result<Value, automation::Failure> {
     let claimed = (context.runtime_id.as_deref())
         .context("No bound Edit runtime")
-        .and_then(|runtime_id| automation::live::claim_live_sync(bridge, runtime_id))
+        .and_then(|runtime_id| {
+            let shared = shares_with_rojo(context);
+            automation::live::claim_live_sync(bridge, runtime_id, shared)
+        })
         .map_err(automation_failure)?;
     match automation::live::live_sync_refusal(&claimed["liveSyncLock"]) {
         Some(refusal) => Err(automation_failure(anyhow!(refusal))),
