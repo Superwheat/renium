@@ -375,7 +375,7 @@ impl LeftAlone {
                     };
                     *now = paired.into();
                 }
-                if studio_order::order_of_copies(was, now)?.is_some() {
+                if studio_order::moves_namesakes(was, now)? {
                     return Ok(None);
                 }
             }
