@@ -109,6 +109,15 @@ pub(crate) fn names_place_file(selector: &str) -> bool {
     path_extension_is(Path::new(selector.trim()), &["rbxl", "rbxlx"])
 }
 
+/// The place beside which a Studio holds `lock`. While it writes a recovery
+/// file it holds one beside that too, which is none.
+#[cfg(not(windows))]
+pub(crate) fn place_of_lock(lock: &Path) -> Option<PathBuf> {
+    let place = PathBuf::from(lock.to_str()?.strip_suffix(".lock")?);
+    let opened = names_place_file(place.to_str()?) && !place.parent()?.ends_with("AutoSaves");
+    opened.then_some(place)
+}
+
 /// The place file the selector names, when it names one that exists: what
 /// `rbx so` opens when it is given no file.
 pub(crate) fn pinned_place_file() -> Option<PathBuf> {

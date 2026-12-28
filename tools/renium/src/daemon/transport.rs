@@ -153,10 +153,9 @@ pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
 /// whether they are connected.
 #[cfg(target_os = "macos")]
 fn sockets_of(pid: u32) -> Vec<(u16, u16, bool)> {
-    use libc::{c_int, proc_fdinfo};
     // From <sys/proc_info.h>, which `libc` does not have in full: the size of
     // `socket_fdinfo`, and where it holds what as numbers of 4 bytes.
-    const SOCKET_INFO: c_int = 3;
+    const SOCKET_INFO: libc::c_int = 3;
     const NUMBERS: usize = 792 / 4;
     const KIND: usize = 256 / 4;
     const OTHER_PORT: usize = 264 / 4;
@@ -164,6 +163,60 @@ fn sockets_of(pid: u32) -> Vec<(u16, u16, bool)> {
     const STATE: usize = 344 / 4;
     const TCP: u32 = 2;
     const CONNECTED: u32 = 4;
+
+    open_files(pid, libc::PROX_FDTYPE_SOCKET)
+        .into_iter()
+        .filter_map(|file| {
+            let info = about_open_file::<NUMBERS>(pid, file, SOCKET_INFO)?;
+            let port = |at: usize| u16::from_be(info[at] as u16);
+            (info[KIND] == TCP).then(|| {
+                let connected = info[STATE] == CONNECTED;
+                (port(OWN_PORT), port(OTHER_PORT), connected)
+            })
+        })
+        .collect()
+}
+
+/// The files a process has open, by their paths.
+#[cfg(target_os = "macos")]
+pub(crate) fn files_held_by(pid: u32) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // `vnode_fdinfowithpath` of <sys/proc_info.h> in numbers of 4 bytes.
+    const PATH_INFO: libc::c_int = 2;
+    const NUMBERS: usize = 1200 / 4;
+    const PATH: usize = 176 / 4;
+
+    open_files(pid, libc::PROX_FDTYPE_VNODE)
+        .into_iter()
+        .filter_map(|file| {
+            let info = about_open_file::<NUMBERS>(pid, file, PATH_INFO)?;
+            let path = info[PATH..].iter().flat_map(|part| part.to_ne_bytes());
+            let path = path.take_while(|byte| *byte != 0).collect::<Vec<_>>();
+            Some(std::ffi::OsStr::from_bytes(&path).into())
+        })
+        .collect()
+}
+
+/// What macOS tells of a file a process has open, when it is all that was
+/// asked for.
+#[cfg(target_os = "macos")]
+fn about_open_file<const NUMBERS: usize>(
+    pid: u32,
+    file: libc::c_int,
+    question: libc::c_int,
+) -> Option<[u32; NUMBERS]> {
+    let mut info = [0u32; NUMBERS];
+    let size = size_of_val(&info) as libc::c_int;
+    let out = info.as_mut_ptr().cast();
+    // SAFETY: at most `size` bytes are written, which `info` has.
+    let written = unsafe { libc::proc_pidfdinfo(pid as libc::c_int, file, question, out, size) };
+    (written == size).then_some(info)
+}
+
+/// The numbers of the open files of one kind.
+#[cfg(target_os = "macos")]
+fn open_files(pid: u32, kind: libc::c_int) -> Vec<libc::c_int> {
+    use libc::{c_int, proc_fdinfo};
 
     let pid = pid as c_int;
     let list = |files: &mut Vec<proc_fdinfo>| {
@@ -184,22 +237,8 @@ fn sockets_of(pid: u32) -> Vec<(u16, u16, bool)> {
     let held = list(&mut files);
     // SAFETY: the call above filled this many of them.
     unsafe { files.set_len(held.min(files.capacity())) };
-    let sockets = files
-        .iter()
-        .filter(|file| file.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
-    sockets
-        .filter_map(|file| {
-            let mut info = [0u32; NUMBERS];
-            let size = size_of_val(&info) as c_int;
-            let out = info.as_mut_ptr().cast();
-            // SAFETY: at most `size` bytes are written, which `info` has.
-            let written =
-                unsafe { libc::proc_pidfdinfo(pid, file.proc_fd, SOCKET_INFO, out, size) };
-            let port = |at: usize| u16::from_be(info[at] as u16);
-            (written == size && info[KIND] == TCP)
-                .then(|| (port(OWN_PORT), port(OTHER_PORT), info[STATE] == CONNECTED))
-        })
-        .collect()
+    let of_kind = files.iter().filter(|file| file.proc_fdtype == kind as u32);
+    of_kind.map(|file| file.proc_fd).collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -374,7 +413,7 @@ mod linux_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::{local_tcp_ports_owned_by_pid, pid_for_tcp_connection, sockets_of};
+    use super::{files_held_by, local_tcp_ports_owned_by_pid, pid_for_tcp_connection, sockets_of};
     use std::net::{TcpListener, TcpStream};
 
     #[test]
@@ -395,5 +434,18 @@ mod macos_tests {
             drop((socket, accepted));
         }
         assert!(sockets_of(u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_process_shows_the_files_it_has_open() {
+        let folder = crate::tests::support::temp_dir("files-held");
+        let file = std::fs::canonicalize(&folder)
+            .unwrap()
+            .join("ä place.rbxl.lock");
+        let held = std::fs::File::create(&file).unwrap();
+        assert!(files_held_by(std::process::id()).contains(&file));
+        drop(held);
+        assert!(!files_held_by(std::process::id()).contains(&file));
+        assert!(files_held_by(u32::MAX).is_empty());
     }
 }

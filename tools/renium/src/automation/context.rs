@@ -205,13 +205,17 @@ pub(super) fn client_local_file(
     entry: &Value,
     known: bool,
 ) -> Option<PathBuf> {
-    let runtime = entry["runtimeId"].as_str()?;
-    let pid = bridge
-        .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
-        .ok()?;
+    let pid = studio_of(bridge, entry)?;
     let session = session_of(entry);
     let shown = known_window(pid, &session, known).or_else(|| look_at_window(pid, session).ok());
     shown?.file
+}
+
+fn studio_of(bridge: &BridgeServer, entry: &Value) -> Option<u32> {
+    let runtime = entry["runtimeId"].as_str()?;
+    bridge
+        .studio_pid_for_runtime(BridgeTarget::Edit, runtime)
+        .ok()
 }
 
 /// What the window of a Studio showed when Studio last told.
@@ -275,15 +279,51 @@ fn look_at_window(pid: u32, session: String) -> Result<ShownWindow> {
 }
 
 /// The Studios `select` finds by what their windows are known to show, or by
-/// what they show now unless that singles one out.
+/// what they show now unless that singles one out that still shows it.
 fn by_known_windows(
+    bridge: Option<&BridgeServer>,
     select: impl Fn(bool) -> std::result::Result<Vec<Value>, Failure>,
 ) -> std::result::Result<Vec<Value>, Failure> {
     let known = select(true)?;
-    if known.len() == 1 || SHOWN.lock_recover().is_empty() {
+    let holds = match &known[..] {
+        [studio] => bridge.is_none_or(|bridge| shows_the_same(bridge, studio)),
+        _ => SHOWN.lock_recover().is_empty(),
+    };
+    if holds {
         return Ok(known);
     }
     select(false)
+}
+
+/// Whether a Studio still has the file open that it is known to show: nothing
+/// tells of one saved in another folder under the same name.
+#[cfg(not(target_os = "macos"))]
+fn shows_the_same(bridge: &BridgeServer, studio: &Value) -> bool {
+    let file = |known| client_local_file(bridge, studio, known);
+    file(true) == file(false)
+}
+
+/// As on the other systems, but a window takes up to 200 ms to tell on macOS,
+/// and the locks a Studio holds beside its places take none.
+#[cfg(target_os = "macos")]
+fn shows_the_same(bridge: &BridgeServer, studio: &Value) -> bool {
+    let known = client_local_file(bridge, studio, true);
+    let pid = studio_of(bridge, studio);
+    known
+        .zip(pid)
+        .is_none_or(|(known, pid)| has_locked(pid, &known))
+}
+
+/// Whether process `pid` holds the lock beside `place`, or none beside any.
+#[cfg(target_os = "macos")]
+fn has_locked(pid: u32, place: &Path) -> bool {
+    let mut locked = crate::daemon::transport::files_held_by(pid);
+    locked.retain_mut(|file| {
+        let place = crate::studio::target::place_of_lock(file);
+        place.map(|place| *file = place).is_some()
+    });
+    let real = |file: &Path| canonical_path(file).unwrap_or_else(|_| file.to_path_buf());
+    locked.is_empty() || locked.iter().any(|file| real(file) == real(place))
 }
 
 /// Keeps the Studios on a place of this project. Without one, those on a place
@@ -842,7 +882,7 @@ fn bind_with(
     );
     let has_place = manifest_place_id.is_some() || saved_target.is_some();
     let names_place = requested_place.is_some() || has_place;
-    let candidates = by_known_windows(|known| {
+    let candidates = by_known_windows(bridge, |known| {
         let mut candidates = match bridge {
             Some(bridge) if object.get("projectOnly").and_then(Value::as_bool) != Some(true) => {
                 studio_candidates(bridge, &selector, known)?
@@ -1078,7 +1118,7 @@ fn own_project_candidates(
     bridge: &BridgeServer,
     context: &BoundContext,
 ) -> std::result::Result<Vec<Value>, Failure> {
-    by_known_windows(|known| {
+    by_known_windows(Some(bridge), |known| {
         let mut candidates = studio_candidates(bridge, &context.selector, known)?;
         let root = canonical_path(Path::new(&context.root))
             .unwrap_or_else(|_| PathBuf::from(&context.root));
@@ -1246,7 +1286,7 @@ mod tests {
             (2, vec![true, false]),
         ] {
             let looks = std::cell::RefCell::new(Vec::new());
-            let _ = by_known_windows(|known| {
+            let _ = by_known_windows(None, |known| {
                 looks.borrow_mut().push(known);
                 Ok(vec![json!({}); found])
             });
@@ -1429,6 +1469,26 @@ mod tests {
         assert_eq!(ambiguous_studios(&candidates).0.c, "ambiguous_place");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_studio_saved_in_another_folder_has_no_lock_in_the_first() {
+        let folder = crate::tests::support::temp_dir("context-saved-as");
+        let (first, second) = (folder.join("one"), folder.join("two"));
+        let locks = [&first, &second, &folder.join("AutoSaves")].map(|folder| {
+            fs::create_dir_all(folder).unwrap();
+            fs::File::create(folder.join("place.rbxl.lock")).unwrap()
+        });
+        let [first_lock, second_lock, recovery] = locks;
+        let (first, second) = (first.join("place.rbxl"), second.join("place.rbxl"));
+        let holds = |place| has_locked(std::process::id(), place);
+        assert!(holds(&first) && holds(&second));
+        drop(first_lock);
+        assert!(!holds(&first) && holds(&second));
+        drop(second_lock);
+        assert!(holds(&first), "nothing tells against it");
+        drop(recovery);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_studio_in_wine_is_found_by_the_name_its_plugin_tells() {
@@ -1445,5 +1505,21 @@ mod tests {
             known_window(own, &session, true).is_some(),
             "the next command would look at the window again"
         );
+
+        // It is saved under the same name in another folder.
+        let folder = crate::tests::support::temp_dir("context-saved-as");
+        let _lock = fs::File::create(folder.join("place.rbxl.lock")).unwrap();
+        for (known, looks) in [("before", 2), ("", 1)] {
+            let known = folder.join(known).join("place.rbxl");
+            let mut shown = look_at_window(own, session.clone()).unwrap();
+            shown.file = Some(known);
+            SHOWN.lock_recover().insert(own, shown);
+            let looked = std::cell::Cell::new(0);
+            let _ = by_known_windows(Some(&bridge), |_| {
+                looked.set(looked.get() + 1);
+                Ok(found.clone())
+            });
+            assert_eq!(looked.get(), looks);
+        }
     }
 }
