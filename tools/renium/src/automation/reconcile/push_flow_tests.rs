@@ -5797,6 +5797,28 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
 /// A script of a mapped folder asks Studio for as much as any other: the lease
 /// of its push ends with the commit.
 #[test]
+fn a_sent_script_is_known_though_its_file_was_edited_right_after() -> Result<()> {
+    let root = crate::tests::support::project_dir("sent-text-known");
+    let script = PathBuf::from("src/ReplicatedStorage/A.luau");
+    fs::create_dir_all(root.join("src/ReplicatedStorage"))?;
+    fs::write(root.join(&script), "return 3")?;
+    let synced = |text: &[u8]| SyncedFiles {
+        hashes: Arc::new(PathMap::from([(
+            script.clone(),
+            crate::system::files::sha256_hex(text),
+        )])),
+        ..Default::default()
+    };
+    let syncs = [&synced(b"return 1"), &synced(b"return 2")];
+    let sent = HashMap::from([(script.clone(), b"return 2".to_vec())]);
+    let paths = [PathBuf::from("src")];
+    assert_eq!(files_after((&root, &paths), syncs, sent.clone())?, sent);
+    assert!(files_after((&root, &paths), syncs, HashMap::new())?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
     let asked = [

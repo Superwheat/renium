@@ -200,7 +200,7 @@ impl Sides {
         let files = (self.root.as_path(), &Self::scopes()[..]);
         let after = self.synced()?;
         let syncs = [before, &after];
-        let changed = files_after(files, syncs)?;
+        let changed = files_after(files, syncs, HashMap::new())?;
         let followed = baseline_after(held, files, syncs, changed, |_| true);
         self.baseline = followed.ok().map(|(files, _)| files).filter(|_| !untold);
         count(usize::from(self.baseline.is_some()));
