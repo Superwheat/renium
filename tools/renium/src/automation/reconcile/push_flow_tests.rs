@@ -5358,8 +5358,9 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
 }
 
 /// Each push after a pull keeps the pull's proof and what it left wherever the
-/// files hold another now, also where Studio's own changes stay beside them
-/// or it does not take a value, which each push sends again from what is held.
+/// files hold another now, also where Studio's own changes stay beside them,
+/// where the files take what Studio changed along with the push, or where it
+/// does not take a value, which each push sends again from what is held.
 #[test]
 fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
     use crate::tests::support::settings_instance;
@@ -5434,16 +5435,21 @@ fn pushes_after_a_pull_keep_what_it_left() -> Result<()> {
             replace_capture(studio);
         }
         let tracker = Arc::clone(&fixture.tracker);
+        let along = (sent == "second").then(|| bytes(sent, "along"));
+        let (along, at) = (along.transpose()?, (root.join(&store), store.clone()));
         MUTATION.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move |_, _| {
                 let mut tracker = tracker.lock().unwrap();
                 (tracker.committed, tracker.changed_since_commit) = (true, false);
                 let mut summary = summary(takes);
                 summary.insert("verifiedPushProof".into(), json!({"test": true}));
-                Ok(StagedPushResult {
-                    generated: ProjectSnapshot::default(),
-                    summary,
-                })
+                let mut generated = ProjectSnapshot::default();
+                if let Some(along) = along {
+                    crate::system::files::atomic_write_file(&at.0, &along)?;
+                    (generated.entries).insert(at.1, SnapshotEntry::file(along));
+                    summary.insert(crate::editor::followers::REPORTED.into(), json!(true));
+                }
+                Ok(StagedPushResult { generated, summary })
             }));
         });
         // Naming all that changed is as good as naming nothing.

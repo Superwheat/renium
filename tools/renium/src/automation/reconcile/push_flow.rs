@@ -1745,7 +1745,8 @@ pub(super) fn try_zero_capture_bulk_restore(
             zctx.source_paths,
             &expected_after_push,
         )?;
-        let pulled = pulled.take().filter(|_| no_generated);
+        let pulled =
+            (pulled.take()).map(|pulled| pulled.follow_written(held_project, &pushed.generated));
         retain_full_push(
             zctx.bridge,
             zctx.cache_input,
@@ -3361,7 +3362,7 @@ fn push_compared_project(
         return Ok(work.summary);
     }
 
-    let pulled = pulled.filter(|_| !generated_files);
+    let pulled = pulled.map(|pulled| pulled.follow_written(&project, &pushed.generated));
     let project = expect_generated(
         project,
         pushed.generated,
