@@ -5450,26 +5450,11 @@ pub(crate) fn overload() -> Option<String> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::FILETIME;
-        use windows_sys::Win32::System::Threading::GetSystemTimes;
-        let read = || {
-            let zero = FILETIME {
-                dwLowDateTime: 0,
-                dwHighDateTime: 0,
-            };
-            let [mut idle, mut kernel, mut user] = [zero; 3];
-            // SAFETY: every FILETIME points to writable storage.
-            let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
-            let ticks = |time: FILETIME| {
-                (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-            };
-            // The kernel's time holds the idle time.
-            read.then(|| (ticks(idle), ticks(kernel) + ticks(user)))
-        };
-        let (idle, total) = read()?;
+        use crate::system::processes::times;
+        let (idle, total) = times()?;
         thread::sleep(Duration::from_millis(200));
-        let (idle_after, total_after) = read()?;
-        ((idle_after - idle) * 20 < total_after - total)
+        let (idle_after, total_after) = times()?;
+        ((idle_after - idle) * 20.0 < total_after - total)
             .then(|| "This computer is overloaded: every processor is busy".to_string())
     }
 }

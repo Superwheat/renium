@@ -253,7 +253,7 @@ pub(crate) fn studio_descendants(processes: &[StudioProcess], root: u32) -> Vec<
 // that is not itself a test process it reaches first. Reaching a missing or
 // reused parent means the Edit window that launched it has exited; macOS hands
 // such children to launchd, which leads to the same answer.
-fn launching_edit(processes: &[StudioProcess], process: &StudioProcess) -> Option<u32> {
+pub(super) fn launching_edit(processes: &[StudioProcess], process: &StudioProcess) -> Option<u32> {
     let mut current = process;
     for _ in 0..32 {
         let parent = processes.iter().find(|other| other.pid == current.parent);
