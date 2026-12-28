@@ -206,6 +206,72 @@ local wrong = {
 		{ "Popup.Ok: 73x17 px, too small to tap (and 1 more like it)" },
 	},
 	{
+		"a close button a thumb misses, and small print, on a phone",
+		PHONE,
+		{
+			{
+				"Shop", 200, 70, 500, 300, PANEL,
+				{ "Close", 450, 8, 40, 40, button({ text = "X", size = 18, tw = 12 }) },
+				{ "Buy", 20, 200, 200, 48, button({ text = "Buy" }) },
+				{ "Owned", 20, 100, 200, 20, { text = "Owned: 0", size = 9, tw = 40, color = "200,200,200" } },
+			},
+		},
+		{ "Shop.Owned: its text is 9 px high, hard to read on a phone", "Shop.Close: 40x40 px, small for a finger: 44 is the least" },
+	},
+	{
+		"small print on a PC's full screen",
+		PC,
+		{ { "Pets", 600, 300, 500, 300, PANEL, { "Bonus", 20, 100, 200, 20, { text = "2x coins", size = 12, tw = 50, color = "200,200,200" } } } },
+		{ "Pets.Bonus: its text is 12 px high, small on a PC's full screen" },
+	},
+	{
+		"a label that fills its tile",
+		PC,
+		{ { "Tile", 600, 300, 90, 90, PANEL, { "Title", 0, 60, 90, 20, { text = "Lantern x1", size = 18, tw = 88 } } } },
+		{ "Tile.Title: its text touches both sides of Tile" },
+	},
+	{
+		"a window that leaves half of a button of the game's screen",
+		PHONE,
+		{
+			{ "Pets", 10, 170, 120, 50, button({ text = "Pets" }) },
+			{ "Shop", 80, 70, 700, 320, { back = 1, z = 2 }, { "Close", 640, 8, 48, 48, button({ text = "X", size = 18, tw = 12 }) } },
+		},
+		{ "Pets: Shop covers 42% of it and the rest looks cut off; hide it while the window is open" },
+	},
+	{
+		"a dark card that the mouse makes vanish",
+		PC,
+		{ { "Shop", 600, 300, 700, 400, { back = 1, ground = { 24, 28, 38 } }, { "Dragon", 20, 100, 200, 200, { back = 1, press = true, darkens = true, ground = { 38, 44, 58 } } } } },
+		{ "Shop.Dragon: fades into Shop under the mouse: turn AutoButtonColor off and make it lighter there" },
+	},
+	{
+		"a list on a phone that seems to end after its second row",
+		PHONE,
+		{
+			{
+				"List", 200, 80, 500, 200, { back = 1, clips = true, bar = 6, reach = { x = 200, y = 80, w = 500, h = 400 } },
+				row(4, function(index)
+					return { `Row{index}`, 10, (index - 1) * 100 + 5, 470, 90, { back = 1, placed = true } }
+				end),
+			},
+		},
+		{ "List: goes on for 200 px past its bottom edge and nothing shows it: no item is cut by the edge, and a touch screen hides the scroll bar" },
+	},
+	{
+		"a list on a PC that seems to end and has no bar",
+		PC,
+		{
+			{
+				"List", 600, 300, 500, 200, { back = 1, clips = true, reach = { x = 600, y = 300, w = 500, h = 400 } },
+				row(4, function(index)
+					return { `Row{index}`, 10, (index - 1) * 100 + 5, 470, 90, { back = 1, placed = true } }
+				end),
+			},
+		},
+		{ "List: goes on for 200 px past its bottom edge and nothing shows it: no item is cut by the edge" },
+	},
+	{
 		"a picture pulled wide, and one that did not load",
 		PC,
 		{ { "Coin", 100, 100, 90, 60, { art = 1, stretch = true, ratio = 1 } }, { "Gem", 300, 100, 60, 60, { art = 1, failed = "Failure" } } },
@@ -332,7 +398,7 @@ local good = {
 		{ "Claim", 600, 300, 245, 55, button({ text = "CLAIM", size = 28, th = 28, pad = { l = 0, r = 0, t = 8, b = 0 } }) },
 	} },
 	{ "a window over the game's screen", PC, {
-		{ "Shop", 40, 500, 160, 60, button({}) },
+		{ "Shop", 140, 500, 160, 60, button({}) },
 		{ "Coins", 900, 20, 120, 40, { back = 1, text = "1,250" } },
 		{ "Window", 100, 10, 1500, 900, { back = 1, z = 5 }, { "Close", 1440, 10, 50, 50, button({}) } },
 	} },
@@ -363,6 +429,32 @@ local good = {
 				return { `Row{index}`, 10, (index - 1) * 95 - 174, 380, 85, button({ text = "Item", placed = true, stroke = 2 }) }
 			end),
 		},
+	} },
+	{ "a button of the game's screen under the shade of a window", PHONE, {
+		{ "Pets", 10, 170, 120, 50, button({ text = "Pets" }) },
+		{ "Dim", 0, 0, 874, 402, { back = 0.5, z = 2 }, { "Shop", 80, 70, 700, 320, PANEL } },
+	} },
+	{ "a green button on a dark panel, a little darker under the mouse", PC, {
+		{ "Shop", 600, 300, 700, 400, { back = 1, ground = { 24, 28, 38 } }, { "Buy", 20, 100, 200, 60, { back = 1, press = true, darkens = true, ground = { 46, 184, 92 } } } },
+	} },
+	{ "a list on a phone whose edge cuts a row", PHONE, {
+		{
+			"List", 200, 80, 500, 200, { back = 1, clips = true, reach = { x = 200, y = 80, w = 500, h = 530 } },
+			row(4, function(index)
+				return { `Row{index}`, 10, (index - 1) * 130 + 5, 470, 120, { back = 1, placed = true } }
+			end),
+		},
+	} },
+	{ "a list on a PC with a scroll bar beside whole rows", PC, {
+		{
+			"List", 600, 300, 500, 200, { back = 1, clips = true, bar = 8, reach = { x = 600, y = 300, w = 500, h = 400 } },
+			row(4, function(index)
+				return { `Row{index}`, 10, (index - 1) * 100 + 5, 470, 90, { back = 1, placed = true } }
+			end),
+		},
+	} },
+	{ "a small button on a PC, and small print in a small Studio window", { x = 0, y = 0, w = 1464, h = 824 }, {
+		{ "Shop", 600, 300, 500, 300, PANEL, { "Close", 460, 8, 30, 30, button({ text = "X", size = 18, tw = 12 }) }, { "Note", 20, 100, 200, 20, { text = "Owned: 0", size = 9, tw = 40, color = "200,200,200" } } },
 	} },
 	{ "a carousel that shows a piece of the next card", PC, {
 		{

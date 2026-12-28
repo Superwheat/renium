@@ -11,7 +11,8 @@ Good: the mechanic works with a player's real input, and everything else feels a
    - **Two players:** `stand(p2, me)`; `play --leave -p 2` and `play --add-players 1` for one who leaves or joins late.
    - **Several servers** (party, teleport, matchmaking, invites, weekly winners, first-win badge): `server()` in Edit, no Play, as the runtime guide shows. Lose what can be lost once each: `a.fail[ann] = 1` before the teleport, `a.crash()` after the queue is read, `skip(86400)` for midnight with two servers that both want to pay.
    - **Just spawned** (a pet, a car, a character): it may still settle, so read a series (`--sample`, `rec`) instead of one number.
-3. Tune in the running game (`lc "DriveConfig.Grip = 2"`, fields of modules only), then write the value into the file once.
+3. Let the player see and feel it within 0.1 s, where they look: a short tween, flash or change of color on the thing itself, one sound. A text only for what they cannot see (why it was refused, how long it still takes). New things act like the nearest one the game has: how long a prompt is held, how a pickup sounds, where a message stands.
+4. Tune in the running game (`lc "DriveConfig.Grip = 2"`, fields of modules only), then write the value into the file once.
 
 - `stand` turns the player's camera to where the character faces, a click on something in the world to that.
 - The 10 s spawn shield stops `TakeDamage`: destroy the `ForceField`. A `dummy` has none.

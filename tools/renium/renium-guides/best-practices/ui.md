@@ -6,7 +6,11 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - A closed window on phone, tablet and PC, without Play: `dev set "Samsung Galaxy A06" "iPad 10th Generation" off --preview StarterGui.Shop`. One that scripts build: the same in Play.
    - A design: `mip StarterGui -m design/Shop.html --push` builds the HTML page; its `notes` name what is left. Then connect the buttons.
 2. Build for the phone first: centered, `Size` `[1,-16,1,-16]` with a `UISizeConstraint` at the PC size, long content in a ScrollingFrame, `DisplayOrder` above the HUD.
-3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06"`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPad 10th Generation" off --shot`.
+   - What a finger taps is at least 44x44 px, `TextSize` at least 14.
+   - A phone hides the scroll bar: let the edge of a list cut a row through its picture or button, so one sees that it goes on.
+   - On the PC as large as the game's other windows, with the same margin on all four sides. Buttons and text fill the width of their card.
+   - One action stands out, the others are quieter. Price, owned, equipped and cannot afford look different at a glance.
+3. Prove it in one message on the smallest phone: `play -s --device "Samsung Galaxy A06"`, `inp -p 1 click HUD.Shop --shot`, `move` to the last item of the list (it scrolls there, buys nothing), `click Shop.Close click HUD.Shop`, and last `dev set "iPad 10th Generation" "HD 1080" --shot`, the screen most PC players have: on it a window looks smaller than in Studio.
    - Judge the pictures before you stop that Play. A fix of the layout shows in it at once, in cloned cards and rows too: `ba - --push` or `bs` with all fixes, then `dev set "Samsung Galaxy A06" off --shot`. No new start.
    - What a script sets (`CellSize`, the camera of a ViewportFrame): try two or three values there, `lc 'me.PlayerGui.Shop.Window.Cards.Dog.View.CurrentCamera.CFrame *= CFrame.new(0, 0, -2)' --shot`, and write the one that fits into the file.
    - A design: `sc -p 1 --like design/Shop.html` (or a picture) names every box and text that is off. Fix those and stop.
