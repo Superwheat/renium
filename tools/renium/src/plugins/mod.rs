@@ -374,6 +374,8 @@ pub(crate) fn run(args: Vec<OsString>, project: Option<&Path>) -> Result<()> {
             permissions: manifest.permissions,
         },
     };
+    #[cfg(target_os = "linux")]
+    crate::use_huge_pages(true);
     let mut command = Command::new(exe);
     command
         .args(argv)

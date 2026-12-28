@@ -73,12 +73,12 @@ use crate::system::text::few;
 
 /// Service roots are addressed by class, even when their saved Name differs.
 pub(crate) fn is_service_class(class_name: &str) -> bool {
-    rbx_reflection_database::get().is_ok_and(|database| {
-        database
-            .classes
-            .get(class_name)
-            .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
-    })
+    // The usual ones are known before the database is read.
+    DEFAULT_SYNC_SERVICES.contains(&class_name)
+        || rbx_reflection_database::get().is_ok_and(|database| {
+            let class = database.classes.get(class_name);
+            class.is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service))
+        })
 }
 
 pub(crate) fn rbx_dom_instance_by_path_unique(
@@ -2269,8 +2269,11 @@ pub(crate) fn prepare_rbx_place<'a>(
         .sum();
     // Only the cross-service identity index outlives a converted document.
     // Its owned strings allow the service's property maps to be released.
-    let per_service_refs = export_inputs
-        .par_iter()
+    let services_at_once = match total_instances < 1024 {
+        true => export_inputs.len(),
+        false => 1,
+    };
+    let per_service_refs = (export_inputs.par_iter().with_min_len(services_at_once))
         .map(|(_, _, _, document, _, _, _, subtree)| {
             let referents = subtree
                 .par_iter()
@@ -2293,7 +2296,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         .map(|(service, ..)| service.clone())
         .zip(per_service_ids)
         .collect::<ServiceSettingsRefs>();
-    let legacy_path_keys = export_inputs.par_iter().any(|(_, _, _, document, ..)| {
+    let services = export_inputs.par_iter().with_min_len(services_at_once);
+    let legacy_path_keys = services.any(|(_, _, _, document, ..)| {
         document
             .instances
             .iter()
@@ -2339,9 +2343,8 @@ pub(crate) fn prepare_rbx_place<'a>(
         )
     };
     let needs_paths = any_file_doc
-        || export_inputs
-            .par_iter()
-            .any(|(service, _, _, document, _, _, _, subtree)| {
+        || (export_inputs.par_iter().with_min_len(services_at_once)).any(
+            |(service, _, _, document, _, _, _, subtree)| {
                 subtree.par_chunks(4096).any(|chunk| {
                     chunk.iter().any(|&index| {
                         document.instances[index].properties.values().any(|value| {
@@ -2354,7 +2357,8 @@ pub(crate) fn prepare_rbx_place<'a>(
                         })
                     })
                 })
-            });
+            },
+        );
     let mut global_path_refs = HashMap::new();
     let mut global_path_segment_refs = HashMap::new();
     if needs_paths && !legacy_path_keys && !any_file_doc {

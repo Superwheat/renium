@@ -7,9 +7,10 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::SystemTime;
 
+use ahash::AHashMap;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use globset::{Glob, GlobMatcher};
@@ -45,7 +46,7 @@ mod write_back;
 
 use crate::system::LockRecover;
 use crate::system::contents::Looks;
-use crate::system::listing::{held_once, is_private};
+use crate::system::listing::{Kind, held_once, is_private};
 use crate::system::tools::child_command;
 use adapter_format::{AdapterFormat, adapter_format, adapter_output_path, format_of_file};
 pub(crate) use adapter_format::{
@@ -91,8 +92,9 @@ pub const PROJECT_FILE_NAME: &str = "renium.project.jsonc";
 pub const PROJECT_JSON_FILE_NAME: &str = "renium.project.json";
 pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 pub const PROJECT_SCHEMA_URL: &str = "https://raw.githubusercontent.com/Superwheat/renium/main/tools/renium/schemas/renium.project.schema.json";
-static SCRIPT_NAMING_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<ProjectScriptNaming>>>> =
-    OnceLock::new();
+/// The namings by the folder they hold for, as `naming_key` writes it.
+static SCRIPT_NAMING_CACHE: LazyLock<Mutex<AHashMap<OsString, Arc<ProjectScriptNaming>>>> =
+    LazyLock::new(Mutex::default);
 static GLOB_MATCHER_CACHE: OnceLock<Mutex<HashMap<String, Arc<GlobMatcher>>>> = OnceLock::new();
 type ProjectionCacheEntry = Arc<Mutex<Option<CachedProjection>>>;
 /// Every file and folder a staged copy was built from, as it was on disk
@@ -103,7 +105,7 @@ struct ProjectionInputs {
     /// When the first of them was looked at.
     taken: SystemTime,
     roots: HashMap<String, PathBuf>,
-    stamps: HashMap<(String, PathBuf), ProjectionInputStamp>,
+    stamps: HashMap<(String, PathBuf), ProjectionInputStamp, ahash::RandomState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1314,6 +1316,8 @@ struct CachedProjection {
     /// The scripts of services to compose anew that stand in the copy as at
     /// their sources already.
     standing: BTreeMap<String, HashSet<PathBuf>>,
+    /// The files of the copy as another process left it, until one changes.
+    left_files: Option<Vec<(PathBuf, ProjectionInputStamp)>>,
 }
 
 impl ProjectionStage {
@@ -1895,17 +1899,18 @@ fn folder_project_along(
     owner: &Path,
     segments: &[String],
 ) -> Result<Option<(LoadedProject, usize)>> {
-    folder_project_among(loaded, owner, segments, |folder| {
-        folder_project(loaded, folder)
-    })
+    let project_in = |folder: &Path| folder_project(loaded, folder);
+    folder_project_among(loaded, owner, segments, project_in, Kind::behind)
 }
 
-/// `folder_project_along` with what `project_in` says a folder is.
+/// `folder_project_along` with what `project_in` says a folder is, and
+/// `kind_of` what stands somewhere.
 fn folder_project_among<P: std::borrow::Borrow<LoadedProject>>(
     loaded: &LoadedProject,
     owner: &Path,
     segments: &[String],
     mut project_in: impl FnMut(&Path) -> Result<Option<P>>,
+    mut kind_of: impl FnMut(&Path) -> Option<Kind>,
 ) -> Result<Option<(P, usize)>> {
     if !maps_folder_projects(loaded)? {
         return Ok(None);
@@ -1916,12 +1921,14 @@ fn folder_project_among<P: std::borrow::Borrow<LoadedProject>>(
             return Ok(Some((project, depth)));
         }
         let below = folder.join(segment);
-        if below.is_dir() {
-            folder = below;
-            continue;
-        }
-        if below.is_file() || !folder.is_dir() {
-            return Ok(None);
+        match kind_of(&below) {
+            Some(Kind::Folder) => {
+                folder = below;
+                continue;
+            }
+            Some(Kind::File) => return Ok(None),
+            _ if kind_of(&folder) != Some(Kind::Folder) => return Ok(None),
+            _ => {}
         }
         let script = infer_source_script(segment, &project_script_naming(&loaded.project));
         let name = script.and_then(|(_, stem, _)| stem);
@@ -1967,8 +1974,11 @@ pub(crate) struct StagedSources<'a> {
     loaded: Cow<'a, LoadedProject>,
     /// What the project maps, the longest target first.
     mappings: Vec<ProjectTargetSourceMapping>,
+    /// Which of these map one file.
+    files: Vec<bool>,
     /// The folders it came by, with those that are projects of their own.
-    folders: HashMap<PathBuf, Option<Arc<LoadedProject>>>,
+    folders: AHashMap<PathBuf, Option<Arc<LoadedProject>>>,
+    kinds: AHashMap<PathBuf, Option<Kind>>,
     nested: HashMap<PathBuf, StagedSources<'static>>,
 }
 
@@ -1980,18 +1990,21 @@ impl<'a> StagedSources<'a> {
     fn mounted(loaded: Cow<'a, LoadedProject>, mounted: bool) -> Result<Self> {
         let mut mappings = project_target_source_mappings(&loaded, mounted)?;
         mappings.sort_by_key(|mapping| std::cmp::Reverse(mapping.target.len()));
+        let files = mappings.iter().map(|mapping| mapping.source.is_file());
         Ok(Self {
+            files: files.collect(),
             loaded,
             mappings,
-            folders: HashMap::new(),
+            folders: AHashMap::new(),
+            kinds: AHashMap::new(),
             nested: HashMap::new(),
         })
     }
 
     /// Whether the project maps one file to `target`.
     pub(crate) fn is_a_file(&self, target: &[String]) -> bool {
-        let mut mappings = self.mappings.iter();
-        mappings.any(|mapping| mapping.target == target && mapping.source.is_file())
+        let mut mappings = self.mappings.iter().zip(&self.files);
+        mappings.any(|(mapping, is_file)| *is_file && mapping.target == target)
     }
 
     pub(crate) fn source_of(&mut self, staged_relative: &Path) -> Result<PathBuf> {
@@ -2002,13 +2015,13 @@ impl<'a> StagedSources<'a> {
         let mut owner = self.loaded.root.join(&self.loaded.project.source_root);
         let mut rest = segments;
         let above = segments.len().saturating_sub(1);
-        for ProjectTargetSourceMapping {
-            target,
-            source,
-            naming,
-            ..
-        } in &self.mappings
-        {
+        for (mapping, is_file) in self.mappings.iter().zip(&self.files) {
+            let ProjectTargetSourceMapping {
+                target,
+                source,
+                naming,
+                ..
+            } = mapping;
             if !segments[..above].starts_with(&target[..target.len().min(above)]) {
                 continue;
             }
@@ -2018,7 +2031,7 @@ impl<'a> StagedSources<'a> {
                 None => segments.to_vec(),
             };
             if instance.starts_with(target) {
-                if source.is_file() {
+                if *is_file {
                     if instance == *target {
                         return Ok(source.clone());
                     }
@@ -2029,15 +2042,24 @@ impl<'a> StagedSources<'a> {
                 break;
             }
         }
-        let (loaded, folders) = (&self.loaded, &mut self.folders);
-        let found = folder_project_among(loaded, &owner, rest, |folder| {
+        let (loaded, folders, kinds) = (&self.loaded, &mut self.folders, &mut self.kinds);
+        let project_in = |folder: &Path| {
             if let Some(known) = folders.get(folder) {
                 return Ok(known.clone());
             }
             let project = folder_project(loaded, folder)?.map(Arc::new);
             folders.insert(folder.to_path_buf(), project.clone());
             Ok(project)
-        })?;
+        };
+        let kind_of = |path: &Path| match kinds.get(path) {
+            Some(known) => *known,
+            None => {
+                let kind = Kind::behind(path);
+                kinds.insert(path.to_path_buf(), kind);
+                kind
+            }
+        };
+        let found = folder_project_among(loaded, &owner, rest, project_in, kind_of)?;
         let Some((nested, depth)) = found else {
             return Ok(owner.join(rest.iter().collect::<PathBuf>()));
         };
@@ -3793,31 +3815,42 @@ pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
         keeps_folders: true,
         ..of_root.clone()
     });
-    let sources = sources.into_iter().map(|source| (source, mapped.clone()));
-    let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache.lock_recover();
-    cache.insert(root, Arc::new(of_root));
+    let sources = sources
+        .into_iter()
+        .map(|source| (naming_key(&source), mapped.clone()));
+    let mut cache = SCRIPT_NAMING_CACHE.lock_recover();
+    cache.insert(naming_key(&root), Arc::new(of_root));
     cache.extend(sources);
+}
+
+/// An absolute folder in the spelling that `Path::ancestors` gives it, with the
+/// drive of Windows in a capital letter.
+fn naming_key(folder: &Path) -> OsString {
+    let folder = folder.components().as_path().as_os_str();
+    match folder.to_str().map(str::as_bytes) {
+        Some([drive @ b'a'..=b'z', b':', ..]) if cfg!(windows) => {
+            let mut upper = OsString::from(char::from(drive.to_ascii_uppercase()).to_string());
+            upper.push(&folder.to_str().unwrap_or_default()[1..]);
+            upper
+        }
+        _ => folder.to_os_string(),
+    }
 }
 
 pub(crate) fn remove_cached_script_naming(root: &Path) {
     super::storage::forget(root);
-    if let Some(cache) = SCRIPT_NAMING_CACHE.get() {
-        let root = absolute_path(root);
-        cache
-            .lock_recover()
-            .retain(|path, _| !path.starts_with(&root));
-    }
+    let root = naming_key(&absolute_path(root));
+    let mut cache = SCRIPT_NAMING_CACHE.lock_recover();
+    cache.retain(|path, _| !Path::new(path).starts_with(&root));
 }
 
 /// The script names of a staged folder and of those below it that have their
 /// own.
 fn script_namings_below(folder: &Path) -> Vec<(PathBuf, ProjectScriptNaming)> {
-    let folder = absolute_path(folder);
-    let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cache = cache.lock_recover();
+    let folder = naming_key(&absolute_path(folder));
+    let cache = SCRIPT_NAMING_CACHE.lock_recover();
     let below = cache.iter().filter_map(|(path, naming)| {
-        let below = path.strip_prefix(&folder).ok()?;
+        let below = Path::new(path).strip_prefix(&folder).ok()?;
         Some((below.to_path_buf(), naming.as_ref().clone()))
     });
     below.collect()
@@ -3826,10 +3859,10 @@ fn script_namings_below(folder: &Path) -> Vec<(PathBuf, ProjectScriptNaming)> {
 /// Gives a staged folder the script names of another copy of it.
 fn take_script_namings(folder: &Path, namings: Vec<(PathBuf, ProjectScriptNaming)>) {
     let folder = absolute_path(folder);
-    let cache = SCRIPT_NAMING_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let namings = namings.into_iter();
-    let namings = namings.map(|(below, naming)| (folder.join(below), Arc::new(naming)));
-    cache.lock_recover().extend(namings);
+    let namings =
+        namings.map(|(below, naming)| (naming_key(&folder.join(below)), Arc::new(naming)));
+    SCRIPT_NAMING_CACHE.lock_recover().extend(namings);
 }
 
 pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
@@ -3837,25 +3870,21 @@ pub fn project_script_naming(project: &ReniumProject) -> ProjectScriptNaming {
 }
 
 pub fn cached_script_naming(root: &Path) -> Arc<ProjectScriptNaming> {
-    let root = absolute_path(root);
-    SCRIPT_NAMING_CACHE
-        .get()
-        .and_then(|cache| {
-            let cache = cache.lock_recover();
-            root.ancestors().find_map(|path| cache.get(path).cloned())
-        })
-        .unwrap_or_default()
+    let root = naming_key(&absolute_path(root));
+    let cache = SCRIPT_NAMING_CACHE.lock_recover();
+    let mut folders = Path::new(&root).ancestors();
+    let naming = folders.find_map(|folder| cache.get(folder.as_os_str()));
+    naming.cloned().unwrap_or_default()
 }
 
 /// The naming of everything below `root`, where no folder there has one of
 /// its own.
 pub(crate) fn script_naming_throughout(root: &Path) -> Option<Arc<ProjectScriptNaming>> {
-    let absolute = absolute_path(root);
-    let below = |cache: &Mutex<HashMap<PathBuf, _>>| {
-        let cache = cache.lock_recover();
-        (cache.keys()).any(|path| *path != absolute && path.starts_with(&absolute))
-    };
-    (!SCRIPT_NAMING_CACHE.get().is_some_and(below)).then(|| cached_script_naming(root))
+    let absolute = PathBuf::from(naming_key(&absolute_path(root)));
+    let has_others = (SCRIPT_NAMING_CACHE.lock_recover().keys())
+        .map(Path::new)
+        .any(|path| path != absolute && path.starts_with(&absolute));
+    (!has_others).then(|| cached_script_naming(root))
 }
 
 pub fn resolve_project_path(explicit: Option<&Path>, start: Option<&Path>) -> Result<PathBuf> {

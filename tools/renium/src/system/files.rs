@@ -255,6 +255,13 @@ fn remove_in_background(target: PathBuf, parent: PathBuf) {
     }
 }
 
+/// The files that a thread of the pool takes at once. Waking another one costs
+/// as much as several files do, which Windows takes longer to open.
+pub(crate) const FILES_PER_TASK: usize = if cfg!(windows) { 8 } else { 64 };
+
+/// `FILES_PER_TASK` for folders that are listed.
+pub(crate) const FOLDERS_PER_TASK: usize = if cfg!(windows) { 4 } else { 24 };
+
 /// Removes a folder, those in it on several threads: the disk answers for one
 /// file at a time, and most of the time goes into waiting for it.
 fn remove_folder(folder: &Path) {
@@ -270,7 +277,7 @@ fn remove_folder(folder: &Path) {
         folders
             .into_par_iter()
             .try_for_each(|folder| remove(&folder))?;
-        others.into_par_iter().try_for_each(fs::remove_file)?;
+        (others.into_par_iter().with_min_len(FILES_PER_TASK)).try_for_each(fs::remove_file)?;
         fs::remove_dir(folder)
     }
     if remove(folder).is_err() {
