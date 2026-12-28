@@ -519,7 +519,9 @@ fn a_mapped_folder_is_edited_as_what_it_holds_is_named_in_the_place() {
         "ServerScriptService.TS",
     ])
     .ok();
-    run(&["mv", "ReplicatedStorage.TS.Spare", "-I", "ServerStorage"]).ok();
+    run(&["mv", "ReplicatedStorage.TS.Spare", "-I", "ReplicatedStorage"]).ok();
+    assert_eq!(path("Spare"), json!(["ReplicatedStorage", "Spare"]));
+    run(&["mv", "ReplicatedStorage.Spare", "-I", "ServerStorage"]).ok();
     assert_eq!(path("Spare"), json!(["ServerStorage", "Spare"]));
     assert_eq!(
         target("ServerScriptService.TS.Name").as_deref(),
