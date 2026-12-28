@@ -321,6 +321,18 @@ pub(super) fn validate_adapter_source(source: &Path, format: AdapterFormat) -> R
     Ok(())
 }
 
+/// Whether `path` is a data file whose contents are not what its name says.
+pub(crate) fn is_unreadable_data(path: &Path) -> bool {
+    let Some(format) = format_of_file(path).filter(|_| path.is_file()) else {
+        return false;
+    };
+    validate_adapter_source(path, format).is_err()
+        || !matches!(
+            format,
+            AdapterFormat::NestedProject | AdapterFormat::Rbxm | AdapterFormat::Rbxmx
+        ) && render_adapter(path, format).is_err()
+}
+
 /// The format a file name says its contents have.
 pub(super) fn format_of_file(path: &Path) -> Option<AdapterFormat> {
     let name = path.file_name().and_then(OsStr::to_str)?;

@@ -4969,7 +4969,7 @@ fn shows_edit_without_play(operation: u16, parameters: &Value) -> bool {
     }
 }
 
-fn shares_with_rojo(context: &automation::BoundContext) -> bool {
+pub(super) fn shares_with_rojo(context: &automation::BoundContext) -> bool {
     crate::project::config::load_project(Some(Path::new(&context.project)), None)
         .is_ok_and(|project| project.shares_with_rojo())
 }

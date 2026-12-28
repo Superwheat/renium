@@ -15,10 +15,10 @@ use walkdir::WalkDir;
 use super::context as bound_context;
 use super::reconcile::{
     AppliedEditorChanges, BaselineSide, Conflict, Coordinator, LiveChanges, PairConfiguration,
-    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside, files_that_cannot_go,
-    held_pull_proof, is_source_path, lost_with_a_store, push_project_delta,
-    retry_where_studio_changed, sent_again, settle_aside, studio_change_guard_from_state,
-    unkept_note,
+    PairIdentity, PairMode, PairSetup, deferred_fields_error, edited_aside,
+    files_beside_unreadable, files_that_cannot_go, held_pull_proof, is_source_path,
+    lost_with_a_store, push_project_delta, retry_where_studio_changed, sent_again, settle_aside,
+    studio_change_guard_from_state, unkept_note,
 };
 use super::runtime::{
     acknowledge_pulled_changes, automation_failure_ref, automation_pull_args, automation_push_args,
@@ -4194,7 +4194,12 @@ impl LiveLoop {
             self.push_retry_delay = next_retry_delay(self.push_retry_delay);
             self.last_event = Instant::now();
         } else {
-            let cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let mut cannot = files_that_cannot_go(&self.project.root, &push.paths);
+            let project = Some(Path::new(&self.context.project));
+            if let Ok(loaded) = config::load_project(project, None) {
+                let held = self.blocked.keys();
+                cannot.extend(files_beside_unreadable(&loaded, &push.paths, held));
+            }
             let failed = (&push.paths[..], &push.captured);
             hold_failed(failed, &cannot, &self.baseline, &mut self.blocked);
             self.push_ready = !cannot.is_empty();

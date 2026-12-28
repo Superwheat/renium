@@ -41,6 +41,27 @@ pub(crate) struct PairSetup {
     pub(crate) unheld: Vec<config::Unheld>,
 }
 
+/// Names the scripts a first sync took from Studio that the files lack. Rojo
+/// deletes such a script, so somebody used to it expects none in the files.
+fn only_studio_had(
+    changes: &MergeChanges,
+    editor: &ProjectSnapshot,
+    merged: &ProjectSnapshot,
+) -> Option<String> {
+    let mut gained = (changes.editor.iter())
+        .filter(|path| is_source_path(path) && !editor.entries.contains_key(*path))
+        .filter(|path| merged.entries.contains_key(*path))
+        .map(|path| crate::system::files::exact_path_key(path))
+        .collect::<Vec<_>>();
+    gained.sort();
+    (!gained.is_empty()).then(|| {
+        format!(
+            "Only Studio had these scripts, and they are files now: {}. If one is left over from before a rename or a deletion, delete its file, and it goes from Studio too.",
+            crate::system::text::few(&gained)
+        )
+    })
+}
+
 /// What a comparison of the captured sides gives.
 enum Comparison {
     /// Both sides hold the same project.
@@ -1992,6 +2013,10 @@ impl Coordinator {
         changes.editor.extend(placed_otherwise);
         setup.moot_decisions = std::mem::take(&mut changes.moot_decisions);
         setup.note = changes.preferred.take();
+        if record.baseline.is_none() && crate::automation::runtime::shares_with_rojo(context) {
+            let gained = only_studio_had(&changes, &editor, &merged);
+            setup.note = joined([setup.note.take(), gained]);
+        }
         let compared = Some((&publish_paths[..], &changes));
         let learned =
             super::open_place::learn_studio(context, bridge, (&studio, &merged), compared)?;
