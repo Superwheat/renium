@@ -938,9 +938,11 @@ fn read_instance_name_at(memory: &ProcessMemory, instance: usize, offset: usize)
     if !likely_pointer(name) {
         return None;
     }
-    read_msvc_string(memory, name)
-        .filter(|value| !value.is_empty())
-        .or_else(|| read_msvc_string(memory, name.checked_add(8)?))
+    let text = read_msvc_string(memory, name);
+    if text.as_deref().is_some_and(|text| !text.is_empty()) {
+        return text;
+    }
+    read_msvc_string(memory, name.checked_add(8)?).or(text)
 }
 
 fn read_instance_name(
