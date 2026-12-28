@@ -666,9 +666,14 @@ pub(super) fn capture_scoped_push_baseline(
             ),
         );
         let captured = if requires_stage {
-            let (captured_stage, captured) =
-                capture_studio_services(context, bridge, &whole, false)?;
-            stage.take_unheld(&captured_stage);
+            let src_dir = bound_context::source_dir(context)?;
+            let mut part = ExportProjectStage::create(root, &src_dir, &whole)?;
+            if matches!(*stage.unkept.lock_recover(), UnkeptValues::Replaced) {
+                part.unkept = Mutex::new(UnkeptValues::Replaced);
+            }
+            let (part, captured) =
+                capture_studio_services_with_stage(context, bridge, &whole, false, part)?;
+            stage.take_unheld(&part);
             captured
         } else {
             capture_studio_services_in_memory_options(
@@ -2818,8 +2823,11 @@ fn push_compared_project(
     });
     stage.settle_unheld(&mut studio, keeps_studio_changes.then_some(&project))?;
     let mut cache_input = cache_input;
-    if keeps_studio_changes {
-        *unheld = stage.unheld();
+    *unheld = stage.unheld();
+    if !keeps_studio_changes {
+        // The files went over all else that they cannot say.
+        unheld.retain(|unheld| unheld.path.as_os_str().is_empty());
+    } else {
         // A later push would take an edit of these files for one to send.
         cache_input = cache_input.filter(|_| unheld.is_empty());
     }
