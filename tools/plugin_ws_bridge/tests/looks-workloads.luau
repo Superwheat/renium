@@ -624,6 +624,10 @@ expect("a figure all in one color", figure, `Workspace.Figure: {placeholder}`)
 body.Color = Color3.fromRGB(40, 60, 200)
 expect("one in two colors", figure, "")
 expect("a floor", part(Workspace, "Floor", Vector3.new(-380, 0.5, 0), Vector3.new(60, 1, 60), bare), "")
+local pad = { class = "SpawnLocation", Material = bare.Material, Color = bare.Color }
+expect("the pad every new place has", part(Workspace, "SpawnLocation", Vector3.new(-440, 0.5, 0), Vector3.new(12, 1, 12), pad), "")
+local unseen = { Transparency = 1, CanCollide = false, Material = bare.Material, Color = bare.Color }
+expect("a zone nobody sees", part(Workspace, "Zone", Vector3.new(-470, 2, 0), Vector3.new(8, 4, 8), unseen), "")
 
 -- What a player should bump into.
 local shown = #Workspace.children

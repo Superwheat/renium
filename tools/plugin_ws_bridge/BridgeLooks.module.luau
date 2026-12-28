@@ -971,7 +971,7 @@ function BridgeLooks.create(context)
 	-- The one color of a thing whose parts have nothing else to look at.
 	local function plainColor(target, parts, size: Vector3): string?
 		local first = parts[1]
-		if first == nil or math.max(size.X, size.Y, size.Z) > MADE then
+		if first == nil or target:IsA("SpawnLocation") or math.max(size.X, size.Y, size.Z) > MADE then
 			return nil
 		end
 		for _, part in parts do
