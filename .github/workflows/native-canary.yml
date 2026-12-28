@@ -117,16 +117,22 @@ jobs:
   mac:
     needs: newest
     if: github.event_name == 'workflow_dispatch' || needs.newest.outputs.mac-verdict == ''
-    runs-on: macos-latest
+    # The maintainer's Mac, which also runs the tests: GitHub's come late or not
+    # at all, and this one has most of the program compiled.
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tools/renium
+          clean: false
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: Build the candidate CLI
-        run: cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_INCREMENTAL: "1"
+        run: |
+          rm -f probes.json mac.txt
+          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
       - name: Probe the newest Studio executable
         id: probe
         run: bash tools/renium/tests/native-canary.sh tools/renium/target/fast/renium "${{ needs.newest.outputs.mac }}" "$RUNNER_TEMP/native-canary"
