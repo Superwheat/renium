@@ -716,7 +716,17 @@ fn copy_flushed(from: &Path, to: &Path) -> io::Result<()> {
     let mut copy = File::create(to)?;
     io::copy(&mut File::open(from)?, &mut copy)?;
     copy.set_permissions(fs::metadata(from)?.permissions())?;
-    copy.sync_all()
+    force_to_disk(&copy)
+}
+
+/// Has the disk hold what was written to `file`. The tests leave that to the
+/// system: their folders go with them, and thousands of forced writes a run
+/// only wear the disk.
+pub(crate) fn force_to_disk(file: &File) -> io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    file.sync_all()
 }
 
 /// What `act` answers once Windows no longer denies it, asked for a second:
@@ -948,9 +958,7 @@ fn write_json_streaming_inner<T: Serialize>(path: &Path, value: &T, durable: boo
             .flush()
             .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         if durable {
-            writer
-                .get_ref()
-                .sync_all()
+            force_to_disk(writer.get_ref())
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
         Ok(())
@@ -999,7 +1007,7 @@ fn replace_with_parts<'a>(
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
         if durable {
-            file.sync_all()
+            force_to_disk(&file)
                 .with_context(|| format!("Failed to write {}", temp_path.display()))?;
         }
         Ok(())

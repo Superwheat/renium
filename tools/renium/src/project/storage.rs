@@ -602,7 +602,7 @@ fn migrate_legacy_stores(layout: &StoreLayout, mut moves: Vec<(PathBuf, PathBuf)
             let staged = temporary.join("store");
             let mut file = fs::File::create(&staged)?;
             file.write_all(&bytes)?;
-            file.sync_all()?;
+            crate::system::files::force_to_disk(&file)?;
             drop(file);
             fs::hard_link(&staged, &new)
                 .with_context(|| format!("Could not publish migrated store {}", new.display()))?;
