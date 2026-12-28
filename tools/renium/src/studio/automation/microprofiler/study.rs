@@ -17,7 +17,7 @@ const SCRIPT: &str = "Script_";
 const SCRIPTS: u32 = 1;
 /// Begins the scope that numbers a frame: by the thing that its view of a scene
 /// is without, or by the turn of two variants.
-const MARK: &str = "'renium:";
+const MARK: &str = "renium:";
 /// What a live server has for one of its heartbeats, 60 a second.
 pub(super) const LIVE_HEARTBEAT_MS: f64 = 1000.0 / 60.0;
 const GPU_TIME: &str = "frame_stats/basic/gpu_device_time_microsec";
@@ -270,6 +270,14 @@ struct Scope {
     job: bool,
     script: bool,
     parallel: bool,
+}
+
+/// The number that a scope gives its frame. Studio names what a plugin times,
+/// as in the Edit window, another way than what the game does.
+fn marked(name: &str) -> Option<usize> {
+    let scope = (name.strip_prefix('\'')).or_else(|| name.strip_prefix("Script/::"))?;
+    let number = scope.strip_prefix(MARK)?;
+    number.trim_end_matches('\'').parse().ok()
 }
 
 impl Study {
@@ -576,9 +584,7 @@ impl Study {
     fn end_frame(&mut self, row: Row, touched: Vec<u32>) {
         for node in &touched {
             let node = &mut self.nodes[*node as usize];
-            if let Some(mark) = self.names[node.name as usize].strip_prefix(MARK)
-                && let Ok(mark) = mark.trim_end_matches('\'').parse()
-            {
+            if let Some(mark) = marked(&self.names[node.name as usize]) {
                 self.marks.push((mark, self.rows.len()));
             }
             node.ms += node.now;
@@ -1957,8 +1963,8 @@ mod tests {
 
     #[test]
     fn variants_are_told_apart_though_most_of_their_frames_are_lost() {
-        let timers = ["renium:0", "renium:1", "renium:2", "renium:3"];
-        let timers = timers.map(|name| ("User", name));
+        let game = ["renium:0", "renium:1", "renium:2", "renium:3"];
+        let plugin = ["::renium:0", "::renium:1", "::renium:2", "::renium:3"];
         // B takes 5 ms and A 10. Before each turn a frame of 30 ms settles, and of
         // each turn only one frame is not written over later.
         let turn = |turn: usize| {
@@ -1978,14 +1984,17 @@ mod tests {
                 (length, vec![did])
             })
         };
-        let mut study = Study::new();
         let frames = Vec::from_iter((0..4).flat_map(turn));
-        study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question(None));
-        assert_eq!(study.lost.0, 8);
         let lengths = |rows: &[Row]| Vec::from_iter(rows.iter().map(|row| row.ms));
-        let turns = study.turns();
-        let turns = turns.iter().map(|(a, b)| (lengths(a), lengths(b)));
-        assert_eq!(Vec::from_iter(turns), vec![(vec![10.0], vec![5.0]); 2]);
+        for (group, names) in [("User", game), ("Script", plugin)] {
+            let timers = names.map(|name| (group, name));
+            let mut study = Study::new();
+            study.segment(sample(&timers, &["RBX Worker 1"], &frames), &question(None));
+            assert_eq!(study.lost.0, 8);
+            let turns = study.turns();
+            let turns = turns.iter().map(|(a, b)| (lengths(a), lengths(b)));
+            assert_eq!(Vec::from_iter(turns), vec![(vec![10.0], vec![5.0]); 2]);
+        }
     }
 
     #[test]
