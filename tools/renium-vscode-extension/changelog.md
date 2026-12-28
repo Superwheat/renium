@@ -49,6 +49,7 @@
 
 ### Bug fixes
 
+- **Attributes changed in Studio after a push.** Where the next `rbx pl` read a whole service, as it often does with folders from `mounts` or `$path`, it could take that service as it was before the change. The pull then said that nothing had changed or brought in an older value, and a later push of the folder set the attribute back in Studio.
 - **Values sent together with a move.** When an edit changed a value and also moved, added, or renamed something in the same service while Studio had a change of its own that no pull had taken yet, the push or `rbx rev --apply-studio` sent only the rest and still answered that all of it was verified. Studio gets the value too now.
 - **References in a store file from an older commit.** When the file named the target by a name it no longer has, `rbx ps` sent the old name and reported that Studio did not take it, and the file kept it from then on. The next pull or Live Sync gives the file the present name now.
 - **One undo for a command and its scripts.** After `rbx rn`, `rbx mv`, or `rbx se` with `--push` that also changed scripts, such as every `require` of a renamed module, `rbx rev --sync latest` took back only the scripts and left the rename. It takes back all of it again.
