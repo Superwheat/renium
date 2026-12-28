@@ -2676,7 +2676,7 @@ fn push_compared_project(
     let staged = |held| stage_for_push((context, bridge), &root, &src_dir, services, held);
     let (mut stage, project) = staged(!holds_files)?;
     if !keeps_studio_changes {
-        stage.unkept = Mutex::new(UnkeptValues::Changed);
+        stage.unkept = Mutex::new(UnkeptValues::Replaced);
     }
     let requires_stage = project.is_some();
     let source_paths = stage.publish_paths().to_vec();

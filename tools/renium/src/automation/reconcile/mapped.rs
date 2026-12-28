@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::editor::sync::studio_service_instances;
+use crate::snapshot::export::{SettledFiles, service_publish_paths};
 use crate::system::files::{atomic_write_note, exact_path_key, read_file_if_present};
 
 type Mapped = BTreeMap<Vec<String>, String>;
@@ -29,7 +30,27 @@ pub(crate) fn remember_mapped(root: &Path, state: &Path, services: &[String]) ->
     others.retain(|target, _| !services.contains(&target[0]));
     now.append(&mut others);
     if now != last {
+        let given_up = last
+            .iter()
+            .filter(|(target, _)| services.contains(&target[0]) && !now.contains_key(*target))
+            .map(|(_, source)| config::files_of(Path::new(source)).to_path_buf())
+            .collect::<Vec<_>>();
+        forget_unmapped(root, state, &given_up)?;
         atomic_write_note(&path, &rmp_serde::to_vec(&now)?)?;
+    }
+    Ok(())
+}
+
+/// Takes the files at `sources` that the project does not sync any more out of
+/// the last sync, so that they are new once it maps them again.
+fn forget_unmapped(root: &Path, state: &Path, sources: &[PathBuf]) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    super::common_state::wait_until_settled(state);
+    if let Some(files) = SyncedFiles::read(state.to_path_buf())? {
+        let synced = service_publish_paths(root, Path::new("src"), &sync_services())?;
+        files.remember(sources, &synced, &PathMap::new(), SettledFiles::new())?;
     }
     Ok(())
 }
@@ -68,4 +89,47 @@ pub(crate) fn refuse_unmapped(
         places.join(" and "),
         Vec::from_iter(services).join(",")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder both sides gave up is new once the project maps it again.
+    #[test]
+    fn the_last_sync_forgets_a_folder_that_is_mapped_no_more() -> Result<()> {
+        let root = crate::tests::support::temp_dir("mapped-no-more");
+        let maps = |sources: &[&str]| {
+            let mounts = (sources.iter())
+                .map(|name| json!({"source": format!("src/{name}"), "target": format!("ReplicatedStorage.{name}")}))
+                .collect::<Vec<_>>();
+            let project = json!({"schemaVersion": 1, "mounts": mounts});
+            fs::write(root.join("renium.project.jsonc"), project.to_string())
+        };
+        let state = root.join("pair.pull.rmp");
+        let services = ["ReplicatedStorage".to_string()];
+        let held = ["box", "extra"].map(|name| PathBuf::from(format!("src/{name}/A.luau")));
+        for name in ["box", "extra"] {
+            fs::create_dir_all(root.join("src").join(name))?;
+        }
+        maps(&["box", "extra"])?;
+        let files = SyncedFiles {
+            path: state.clone(),
+            ..Default::default()
+        };
+        let hashes = held.iter().map(|path| (path.clone(), "digest".into()));
+        files.advance(&held, &[], hashes, SettledFiles::new())?;
+        for (sources, known) in [
+            (&["box", "extra"][..], 2),
+            (&["box"][..], 1),
+            (&["box", "extra"][..], 1),
+        ] {
+            maps(sources)?;
+            remember_mapped(&root, &state, &services)?;
+            let files = SyncedFiles::read(state.clone())?.context("The last sync is noted")?;
+            assert!(files.hashes.keys().eq(&held[..known]), "{sources:?}");
+        }
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

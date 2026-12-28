@@ -650,23 +650,26 @@ fn settle_owners(
             continue;
         }
         let files = files_of(&owner.source);
+        // Its store holds the rest of what the files give there.
+        let store = service_settings_path(files);
+        let store = Some(store).filter(|store| store.is_file());
+        let mut lacks = |kind, note| {
+            let paths = std::iter::once(files.to_path_buf()).chain(store.clone());
+            plan.unheld
+                .extend(paths.zip([note, None]).map(|(path, note)| Unheld {
+                    service: service.to_string(),
+                    path,
+                    kind,
+                    note,
+                }));
+        };
         if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
-            plan.unheld.push(Unheld {
-                service: service.to_string(),
-                path: files.to_path_buf(),
-                kind: UnheldKind::Unsent,
-                note: None,
-            });
+            lacks(UnheldKind::Unsent, None);
             studio.unsent.push(owner.target);
             continue;
         }
         if (studio.lost.iter()).any(|lost| owner.target.starts_with(lost)) {
-            plan.unheld.push(Unheld {
-                service: service.to_string(),
-                path: owner.source,
-                kind: UnheldKind::Gone,
-                note: None,
-            });
+            lacks(UnheldKind::Gone, None);
             continue;
         }
         let gone = |depth: &usize| {
@@ -691,12 +694,7 @@ fn settle_owners(
             ),
         };
         studio.lost.push(lost);
-        plan.unheld.push(Unheld {
-            service: service.to_string(),
-            path: owner.source,
-            kind: UnheldKind::Gone,
-            note: Some(note),
-        });
+        lacks(UnheldKind::Gone, Some(note));
     }
     *owners = kept;
     Ok(elsewhere)
@@ -1297,6 +1295,7 @@ fn plan_composed_services(
     .chain((made.stage.transforms()).map(|made| (made.target.clone(), &*made.source)))
     .chain(adapters.map(|adapter| (adapter.target.segments(), &*adapter.source)));
     let places = lookups(&made.services);
+    let replaced = matches!(unkept, UnkeptValues::Replaced);
     let mut apart = copies_beside(loaded, makes, &places, &studio, plan);
     let composed = (&made.services, &places, last_sync);
     apart.extend(settle_owners(
@@ -1306,6 +1305,9 @@ fn plan_composed_services(
         &mut studio,
         plan,
     )?);
+    if replaced {
+        apart.clear();
+    }
     drop(places);
     tell_one_way_adapters(loaded, &made.services, &studio, plan)?;
     let found = match unkept {
