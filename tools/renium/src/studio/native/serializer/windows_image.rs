@@ -132,13 +132,14 @@ fn index(path: &Path) -> Result<Arc<Index>> {
 
 /// Or why it was not found.
 type Found<T> = std::result::Result<T, String>;
+type Known<T> = (Stamp, Found<T>);
 
 /// What a search found in each executable, by what it looked at there, or why
 /// it found nothing. A build is searched once; only another file at its path
 /// is searched again.
 pub(super) struct PerBuild<T, K = ()> {
     search: &'static Location<'static>,
-    known: Mutex<BTreeMap<(PathBuf, K), (Stamp, Found<T>)>>,
+    known: Mutex<BTreeMap<(PathBuf, K), Known<T>>>,
 }
 
 impl<T: Clone + Serialize + DeserializeOwned> PerBuild<T> {
