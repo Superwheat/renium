@@ -111,6 +111,7 @@
 - **A save that Studio cannot make ends at once.** When the folder is read-only, the disk is full, or another program holds the file, `rbx save` and every command that saves the place now give Studio's reason with the free space of the disk and close its "Save File Failure" box. Before, they waited 120 s, and the box stayed open until someone clicked it.
 - **A test that starts right after its Studio gets its player.** While Roblox was slow to tell a new Studio the settings of its account, which happens when many Studios start at once, the player of a test never came: `rbx play -s` gave up after 40 s, and `rbx play -x` took another 40 s. The test now begins without waiting for these settings, on Windows, macOS, and Linux.
 - **Background processes no longer hold files of your shell open.** On Linux and macOS, a Studio or background process that Renium started kept every file open that the shell had open at that moment, including its locks, until it ended.
+- **`--saves copy` over a slow connection.** A test started while a big place was still loading failed when Studio needed more than 25 s to reach its stores. It has a minute now, and the error says what holds them up.
 
 ## 0.7.8 - 2026-12-28
 
