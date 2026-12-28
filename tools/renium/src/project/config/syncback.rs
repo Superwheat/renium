@@ -2716,13 +2716,16 @@ fn plan_reverse_owner(
     plan.drop_folders(loaded, place, document, &found)
 }
 
+/// The bytes of the model file at `destination` that hold `document`: those it
+/// has where they say the same.
 pub(super) fn reverse_model_bytes(
     destination: &Path,
     document: &SettingsBytecode,
     sources: &HashMap<String, ReverseSource>,
 ) -> Result<Vec<u8>> {
     let mut model = document.clone();
-    restore_reverse_model_topology(destination, &mut model)?;
+    let there = crate::rbx::model::read_settings_model_document(destination)?;
+    restore_model_roots(&there, &mut model)?;
     for instance in &mut model.instances {
         if let Some(source) = sources.get(&instance.settings_id) {
             instance
@@ -2732,67 +2735,55 @@ pub(super) fn reverse_model_bytes(
     }
     validate_settings_model_internal_references(&model, &destination.to_string_lossy())?;
     let binary = path_extension_is(destination, &["rbxm"]);
-    crate::rbx::model::encode_settings_model(&model, binary)
+    let bytes = crate::rbx::model::encode_settings_model(&model, binary)?;
+    let held = crate::rbx::model::decode_settings_model(&bytes, binary)?;
+    match documents_alike(there, held) {
+        true => fs::read(destination)
+            .with_context(|| format!("Failed to read {}", destination.display())),
+        false => Ok(bytes),
+    }
 }
 
-fn restore_reverse_model_topology(destination: &Path, model: &mut SettingsBytecode) -> Result<()> {
-    let canonical = crate::rbx::model::read_settings_model_document(destination)?;
-    let canonical_roots = canonical
-        .instances
-        .iter()
-        .filter(|instance| instance.parent_index.is_none())
-        .collect::<Vec<_>>();
-    if canonical_roots.len() == 1 {
-        let canonical_root = canonical_roots[0];
-        let root = model
-            .instances
-            .iter_mut()
-            .find(|instance| instance.settings_id == canonical_root.settings_id)
-            .context("Projected model no longer contains its canonical root")?;
-        if root.parent_index.is_some() {
-            bail!("Projected model root moved beneath another instance");
+/// Gives a staged model the roots its file has: the project names a single
+/// one, and holds several in a folder.
+fn restore_model_roots(there: &SettingsBytecode, model: &mut SettingsBytecode) -> Result<()> {
+    // The ways to the instances change with the roots, their ids do not.
+    let ids = (model.instances.iter())
+        .map(|instance| instance.settings_id.clone())
+        .collect::<HashSet<_>>();
+    for instance in &mut model.instances {
+        for record in [&mut instance.properties, &mut instance.attributes] {
+            visit_reference_objects_mut(record, |reference| {
+                let id = reference.get("settingsId").and_then(Value::as_str);
+                if id.is_some_and(|id| ids.contains(id)) {
+                    reference.remove("pathSegments");
+                    reference.remove("pathOrdinals");
+                }
+            });
         }
-        root.name.clone_from(&canonical_root.name);
+    }
+    let is_root = |instance: &&SettingsBytecodeInstance| instance.parent_index.is_none();
+    let roots = there.instances.iter().filter(is_root).collect::<Vec<_>>();
+    let top = (model.instances.iter())
+        .position(|instance| instance.parent_index.is_none())
+        .context("The model has no instance")?;
+    if let [root] = roots[..] {
+        model.instances[top].name.clone_from(&root.name);
         return Ok(());
     }
-    if canonical_roots.len() < 2 {
-        bail!("Canonical model has no root instances");
+    let in_top = |instance: &&SettingsBytecodeInstance| instance.parent_index == Some(top);
+    let left = model.instances.iter().filter(in_top).count();
+    if left < 2 {
+        bail!(
+            "The model file held {} instances side by side and would hold {left}, which the project then takes for the folder itself",
+            roots.len()
+        );
     }
-    let wrapper = model
-        .instances
-        .iter()
-        .position(|instance| instance.parent_index.is_none())
-        .context("Projected multi-root model has no synthetic root")?;
-    let canonical_ids = canonical_roots
-        .iter()
-        .map(|instance| instance.settings_id.as_str())
-        .collect::<HashSet<_>>();
-    for canonical_root in &canonical_roots {
-        let index = model
-            .instances
-            .iter()
-            .position(|instance| instance.settings_id == canonical_root.settings_id)
-            .with_context(|| {
-                format!(
-                    "Projected multi-root model no longer contains root {}",
-                    canonical_root.name
-                )
-            })?;
-        if model.instances[index].parent_index != Some(wrapper) {
-            bail!(
-                "Projected multi-root model root '{}' moved outside its synthetic container",
-                canonical_root.name
-            );
-        }
-    }
-    if canonical_ids.contains(model.instances[wrapper].settings_id.as_str()) {
-        bail!("Projected multi-root model is missing its synthetic container");
-    }
-    model.instances.remove(wrapper);
+    model.instances.remove(top);
     for instance in &mut model.instances {
         instance.parent_index = match instance.parent_index {
-            Some(parent) if parent == wrapper => None,
-            Some(parent) if parent > wrapper => Some(parent - 1),
+            Some(parent) if parent == top => None,
+            Some(parent) if parent > top => Some(parent - 1),
             parent => parent,
         };
     }

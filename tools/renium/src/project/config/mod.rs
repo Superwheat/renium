@@ -522,6 +522,33 @@ impl ReniumProject {
             self.source_root = PathBuf::from(SOURCES_APART);
         }
     }
+
+    /// `keep_services_apart` of a Rojo project in the folder `root`, also from
+    /// what the project files it maps, and those in them, take.
+    fn keep_services_apart_of_libraries(&mut self, root: &Path) {
+        self.keep_services_apart();
+        let services = absolute_path(&root.join(&self.source_root));
+        let mut read = HashSet::new();
+        let mut parts = parts_of(self, &[], root);
+        while let Some(part) = parts.pop() {
+            let source = absolute_path(&part.root.join(&part.source));
+            // What is wrong with it is told where the project is put together.
+            if is_nested_project_path(&source)
+                && read.insert(source.clone())
+                && let Ok((library, root)) = load_instance_project(&source)
+            {
+                parts.extend(parts_of(&library, &[], &root));
+                parts.push(MappedPart {
+                    source: library.source_root,
+                    root,
+                    ..part
+                });
+            } else if services.starts_with(&source) {
+                self.source_root = PathBuf::from(SOURCES_APART);
+                return;
+            }
+        }
+    }
 }
 
 impl Default for ReniumProject {
@@ -4385,6 +4412,7 @@ pub(crate) fn convert_rojo_project(path: &Path) -> Result<ReniumProject> {
 }
 
 fn convert_rojo_game(path: &Path, value: Value) -> Result<ReniumProject> {
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
     let mut value = rojo_project_value(value)?;
     let class_name = value["tree"].get("$className").and_then(Value::as_str);
     let describes_a_game = class_name.map_or_else(
@@ -4393,7 +4421,7 @@ fn convert_rojo_game(path: &Path, value: Value) -> Result<ReniumProject> {
     );
     if describes_a_game {
         let mut project = convert_rojo_value(path, &value)?;
-        project.keep_services_apart();
+        project.keep_services_apart_of_libraries(root);
         return Ok(project);
     }
     let name = match value.get("name").and_then(Value::as_str) {
@@ -4402,7 +4430,7 @@ fn convert_rojo_game(path: &Path, value: Value) -> Result<ReniumProject> {
     };
     value["tree"] = json!({ "ReplicatedStorage": { name.as_str(): value["tree"].take() } });
     let mut project = convert_rojo_value(path, &value)?;
-    project.keep_services_apart();
+    project.keep_services_apart_of_libraries(root);
     project.build_target = Some(rojo_target(&["ReplicatedStorage".to_string(), name]));
     Ok(project)
 }

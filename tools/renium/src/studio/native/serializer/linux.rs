@@ -588,6 +588,7 @@ fn seen_by_wine(file: &Path) -> PathBuf {
 
 pub(crate) fn studio_post(
     pid: u32,
+    _title: &str,
     (url, content_type): (&str, &str),
     body: &[u8],
     declared: &Value,

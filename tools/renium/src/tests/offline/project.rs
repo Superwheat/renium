@@ -1283,8 +1283,50 @@ fn a_folder_can_stand_in_two_places_of_a_rojo_project() {
     let refused = pull(two).err();
     assert!(refused.contains("hold it differently"), "{refused}");
     assert_eq!(comm(), "return 'talk'\n");
-    pull(text.replacen("'talk'", "'one'", 1)).ok();
+    let told = pull(text.replacen("'talk'", "'one'", 1)).ok();
     assert_eq!(comm(), "return 'one'\n");
+    assert_eq!(
+        told["changedPaths"],
+        json!(["src/Packages/Comm.luau"]),
+        "{told}"
+    );
+}
+
+/// A library that takes `src` has the folders there as instances of its own.
+#[test]
+fn a_pull_makes_no_service_folders_in_the_source_of_a_library() {
+    let fx = empty_folder("rojo-library-source");
+    write_files(
+        &fx,
+        &[
+            (
+                "lib.project.json",
+                r#"{"name": "Lib", "tree": {"$className": "Folder", "Code": {"$path": "src"}}}"#,
+            ),
+            (
+                "default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel",
+                    "ReplicatedStorage": {"Lib": {"$path": "lib.project.json"}}}}"#,
+            ),
+            ("src/A.luau", "return 'a'\n"),
+        ],
+    );
+    let root = fx.path("");
+    let place = fx.path("library.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let built = fs::read_to_string(&place).unwrap();
+    fs::write(&place, built.replace("'a'", "'b'")).unwrap();
+    let told = fx
+        .json(&["pi", &place, "-r", &root, "--replace-local"])
+        .ok();
+    let held = fs::read_dir(fx.path("src")).unwrap().flatten();
+    let held = held.map(|entry| entry.file_name()).collect::<Vec<_>>();
+    assert_eq!(held, ["A.luau"]);
+    let changed = told["changedPaths"].to_string();
+    assert!(
+        changed.contains("src/A.luau") && !changed.contains("services/"),
+        "{told}"
+    );
 }
 
 #[test]
@@ -1388,6 +1430,59 @@ fn a_pull_leaves_the_files_a_package_does_not_map() {
             format!("return '{text}'\n")
         );
     }
+}
+
+/// The instance of a model file has the name the tree gives it, and one with
+/// several stands in a folder of that name.
+#[test]
+fn a_model_file_the_tree_names_goes_both_ways() {
+    let item = |id: &str, name: &str, to: &str, inside: &str| {
+        format!(
+            r#"<Item class="ObjectValue" referent="{id}"><Properties><string name="Name">{name}</string><Ref name="Value">{to}</Ref></Properties>{inside}</Item>"#
+        )
+    };
+    let twins = item("B", "Twin", "C", "") + &item("C", "Twin", "B", "");
+    let one = item("A", "Inside", "C", &twins);
+    let two = one.clone() + &item("D", "Beside", "A", "");
+    let fx = empty_folder("rojo-models");
+    let model = |items: &str| format!(r#"<roblox version="4">{items}</roblox>"#);
+    write_files(
+        &fx,
+        &[
+            (
+                "default.project.json",
+                r#"{"name": "game", "tree": {"$className": "DataModel", "ReplicatedStorage": {
+                    "One": {"$path": "one.rbxmx"}, "Two": {"$path": "two.rbxmx"}}}}"#,
+            ),
+            ("one.rbxmx", &model(&one)),
+            ("two.rbxmx", &model(&two)),
+        ],
+    );
+    let root = fx.path("");
+    let place = fx.path("models.rbxlx");
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let pull = || {
+        fx.json(&["pi", &place, "-r", &root, "--replace-local"])
+            .ok()
+    };
+    let read = |name: &str| fs::read_to_string(fx.path(name)).unwrap();
+    pull();
+    assert_eq!(read("one.rbxmx"), model(&one));
+    assert_eq!(read("two.rbxmx"), model(&two));
+
+    let built = fs::read_to_string(&place).unwrap();
+    assert_eq!(built.matches(">Twin<").count(), 4, "{built}");
+    fs::write(&place, built.replace(">Beside<", ">Renamed<")).unwrap();
+    pull();
+    assert_eq!(read("one.rbxmx"), model(&one));
+    let two = read("two.rbxmx");
+    assert!(
+        two.contains(">Renamed<") && two.contains(">Inside<") && !two.contains(">Two<"),
+        "{two}"
+    );
+    fx.json(&["bep", "-r", &root, "-o", &place]).ok();
+    let again = fs::read_to_string(&place).unwrap();
+    assert_eq!(again.matches("<Ref name=\"Value\">").count(), 7, "{again}");
 }
 
 #[test]

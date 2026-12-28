@@ -3,6 +3,7 @@ use super::gamepad::{
     NativeInput, VIRTUAL_DEVICE_ID,
 };
 use super::kept::Kept;
+use super::packages;
 use super::probes::{NativeOperation, Unjudged};
 use super::types::{CAPTURE_ROW_SIZE, NativeCapture, NativeReadReceipt};
 use super::x64;
@@ -161,7 +162,6 @@ const PARAM_WINDOW: usize = 5888;
 const PARAM_PROCESS_ID: usize = 5896;
 const MAX_ROOTS: usize = super::ROOTS_PER_CAPTURE;
 const REMOTE_TIMEOUT: u32 = 20_000;
-const PACKAGE_UNMODIFIED_STATE: i64 = u32::MAX as i64;
 
 static SERIALIZERS: PerBuild<SerializerTrace> = PerBuild::new();
 static TASK_QUEUES: PerBuild<TaskQueue> = PerBuild::new();
@@ -1979,27 +1979,10 @@ fn package_status_layout(
     })
 }
 
-fn package_status(
-    memory: &ProcessMemory,
-    link: usize,
-    layout: PackageStatusLayout,
-) -> Result<(String, i64, i64)> {
-    let modified = read_integer_property(memory, link, layout.modified)?;
-    let has_new_version = read_integer_property(memory, link, layout.has_new_version)? != 0;
-    let version = read_integer_property(memory, link, layout.version)?;
-    let status = match (modified != PACKAGE_UNMODIFIED_STATE, has_new_version) {
-        (false, false) => "Up To Date",
-        (true, false) => "Changed",
-        (false, true) => "New Version Available",
-        (true, true) => "Changed + New Version Available",
-    };
-    Ok((status.to_string(), version, modified))
-}
-
+#[derive(Clone, Copy)]
 struct ResolvedPackage {
     root: SharedEntry,
     link: SharedEntry,
-    path: String,
 }
 
 fn resolve_package_target(
@@ -2080,7 +2063,6 @@ fn resolve_package_target(
     Ok(ResolvedPackage {
         root: current,
         link: links[0],
-        path: target.path_segments.join("."),
     })
 }
 
@@ -2097,14 +2079,11 @@ fn invoke_package_helper(
     memory.write(remote.address, parameters)?;
     let exit_code = remote.run(run, timeout)?;
     memory.read(remote.address, parameters)?;
-    let status = read_u32(parameters, 44)?;
-    if exit_code != 0 || status != 4 {
-        bail!(
-            "Studio package action failed with status 0x{status:X}, exit 0x{exit_code:X}, exception 0x{:X}: {}",
-            read_u32(parameters, 48)?,
-            error_text_at(parameters, 160)
-        );
-    }
+    anyhow::ensure!(
+        exit_code == 0 && read_u32(parameters, 44)? == 4,
+        "Studio did not change the package: {}",
+        refusal(&parameters[160..])
+    );
     Ok(())
 }
 
@@ -2268,32 +2247,158 @@ pub(crate) fn history_diagnostic(pid: u32, title: &str) -> Result<serde_json::Va
     properties::history_diagnostic(pid, title)
 }
 
+/// A package of a running Studio, looked up once until another takes its place.
+struct RunningPackage<'a> {
+    memory: &'a ProcessMemory,
+    modules: &'a [ModuleEntry],
+    studio: &'a ModuleEntry,
+    layout: &'a PackageLayout,
+    data_model: &'a ActiveDataModel,
+    target: &'a super::PackageTarget,
+    found: Option<(ResolvedPackage, PackageStatusLayout)>,
+}
+
+impl RunningPackage<'_> {
+    fn found(&mut self) -> Result<(ResolvedPackage, PackageStatusLayout)> {
+        if let Some(found) = self.found {
+            return Ok(found);
+        }
+        let package = resolve_package_target(self.memory, self.data_model, self.target)
+            .context("package root lookup")?;
+        let layout = package_status_layout(
+            self.memory,
+            self.studio,
+            package.link.instance,
+            self.data_model.layout,
+        )
+        .context("PackageLink status layout")?;
+        Ok(*self.found.insert((package, layout)))
+    }
+
+    /// The receiver, the function and the argument that set ModifiedState.
+    fn state_setter(&mut self, state: usize) -> Result<[usize; 3]> {
+        let (package, layout) = self.found()?;
+        let link = package.link.instance;
+        let descriptor = find_class_member_descriptor(
+            self.memory,
+            link,
+            self.data_model.layout,
+            "ModifiedState",
+        )
+        .context("ModifiedState descriptor")?;
+        let binding = property_binding(self.memory, self.studio, descriptor)
+            .context("ModifiedState binding")?;
+        let (setter, adjustment) = properties::integer_setter_binding(
+            self.memory,
+            self.studio,
+            binding,
+            layout.modified.width,
+        )
+        .context("ModifiedState scalar setter")?;
+        let link = link
+            .checked_add(adjustment)
+            .context("Adjusted PackageLink address overflowed")?;
+        Ok([link, setter - self.studio.base, state])
+    }
+
+    /// The same for a function of PackageUIService, which gets the package.
+    fn service_call(&mut self, name: &str) -> Result<[usize; 3]> {
+        let (package, _) = self.found()?;
+        let binding = package_ui_binding(self.memory, self.studio, self.data_model, name)?;
+        Ok([
+            package.root.instance,
+            binding.operation_rva,
+            binding.service,
+        ])
+    }
+}
+
+impl packages::Package for RunningPackage<'_> {
+    fn link(&mut self) -> Result<packages::Link> {
+        let (package, layout) = self.found()?;
+        let read = |field| {
+            read_integer_property(self.memory, package.link.instance, field)
+                .context("PackageLink status read")
+        };
+        Ok(packages::Link {
+            modified: read(layout.modified)?,
+            new_version: read(layout.has_new_version)? != 0,
+            version: read(layout.version)?,
+        })
+    }
+
+    fn act(&mut self, action: super::PackageAction, timeout: Duration) -> Result<()> {
+        use super::PackageAction::{Desync, Publish, Restore, Update};
+        let started = Instant::now();
+        let (mode, [target, function, value]) = match action {
+            Desync => (6, self.state_setter(1)?),
+            Restore => (6, self.state_setter(u32::MAX as usize)?),
+            Publish => (7, self.service_call("PublishPackage")?),
+            Update => (8, self.service_call("SetPackageVersion")?),
+        };
+        let (package, _) = self.found()?;
+        let task_context =
+            data_model_task_context(self.memory, self.studio, self.layout, self.data_model)?;
+        let mut parameters = vec![0; 688];
+        for (offset, word) in [
+            (0, task_context),
+            (8, target),
+            (16, package.root.owner),
+            (416, self.data_model.outer),
+            (424, self.data_model.owner),
+            (432, self.studio.base),
+            (440, value),
+            (448, function),
+            (456, self.layout.tasks.submit),
+        ] {
+            put_u64(&mut parameters, offset, word);
+        }
+        put_u32(&mut parameters, 488, mode);
+        invoke_package_helper(
+            self.memory,
+            self.modules,
+            &mut parameters,
+            package_timeout_ms(started, timeout)?,
+        )?;
+        if action == Update {
+            self.found = None;
+        }
+        Ok(())
+    }
+}
+
+fn with_package<T>(
+    memory: &ProcessMemory,
+    studio_title: &str,
+    target: &super::PackageTarget,
+    run: impl FnOnce(&mut RunningPackage<'_>) -> Result<T>,
+) -> Result<T> {
+    let modules = memory.modules()?;
+    let studio = studio_module(&modules)?;
+    let layout = package_layout(&studio.path).context("Studio package layout")?;
+    verify_loaded_image(memory, studio, layout.image_stamp).context("Studio image check")?;
+    let data_model = active_data_model(memory.pid, memory, studio, &layout, studio_title)
+        .context("Studio DataModel lookup")?;
+    run(&mut RunningPackage {
+        memory,
+        modules: &modules,
+        studio,
+        layout: &layout,
+        data_model: &data_model,
+        target,
+        found: None,
+    })
+}
+
 /// Read-only: resolves a package root and reports its PackageLink status.
 pub(super) fn platform_package_status(
     pid: u32,
     studio_title: &str,
     target: &super::PackageTarget,
 ) -> Result<super::PackageActionResult> {
-    let current_modules = modules(pid)?;
-    let studio = studio_module(&current_modules)?;
-    let layout = package_layout(&studio.path).context("Studio package layout")?;
     let memory = ProcessMemory::open(pid)?;
-    verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
-    let data_model = active_data_model(pid, &memory, studio, &layout, studio_title)
-        .context("Studio DataModel lookup")?;
-    let package =
-        resolve_package_target(&memory, &data_model, target).context("package root lookup")?;
-    let status_layout =
-        package_status_layout(&memory, studio, package.link.instance, data_model.layout)
-            .context("PackageLink status layout")?;
-    let (status, version, _) = package_status(&memory, package.link.instance, status_layout)
-        .context("PackageLink status read")?;
-    Ok(super::PackageActionResult {
-        action: "status".into(),
-        changed: false,
-        path: package.path,
-        status,
-        version,
+    with_package(&memory, studio_title, target, |package| {
+        packages::status(package, target)
     })
 }
 
@@ -2307,219 +2412,13 @@ pub(super) fn platform_package_action(
     let started = Instant::now();
     let memory = ProcessMemory::open(pid)?;
     memory.authorize(NativeOperation::PackageActions, studio_title)?;
-    let current_modules = memory.modules()?;
-    let studio = studio_module(&current_modules)?;
-    let layout = package_layout(&studio.path).context("Studio package layout")?;
-    verify_loaded_image(&memory, studio, layout.image_stamp).context("Studio image check")?;
-    let data_model = active_data_model(pid, &memory, studio, &layout, studio_title)
-        .context("Studio DataModel lookup")?;
-    let package =
-        resolve_package_target(&memory, &data_model, target).context("package root lookup")?;
-    let status_layout =
-        package_status_layout(&memory, studio, package.link.instance, data_model.layout)
-            .context("PackageLink status layout")?;
-    let (initial_status, initial_version, initial_modified) =
-        package_status(&memory, package.link.instance, status_layout)
-            .context("PackageLink status read")?;
-    if initial_version != target.expected_version {
-        bail!(
-            "Package '{}' changed while Renium was preparing the action; expected version {}, found {}",
-            package.path,
-            target.expected_version,
-            initial_version
-        );
-    }
-    let changed = match action {
-        super::PackageAction::Desync | super::PackageAction::Restore => {
-            let target_state = if action == super::PackageAction::Desync {
-                1
-            } else {
-                PACKAGE_UNMODIFIED_STATE
-            };
-            let target_state_parameter = usize::try_from(target_state)
-                .context("PackageLink.ModifiedState exceeds the native parameter width")?;
-            if initial_modified != target_state {
-                let descriptor = find_class_member_descriptor(
-                    &memory,
-                    package.link.instance,
-                    data_model.layout,
-                    "ModifiedState",
-                )
-                .context("ModifiedState descriptor")?;
-                let binding = property_binding(&memory, studio, descriptor)
-                    .context("ModifiedState binding")?;
-                let (setter, adjustment) = properties::integer_setter_binding(
-                    &memory,
-                    studio,
-                    binding,
-                    status_layout.modified.width,
-                )
-                .context("ModifiedState scalar setter")?;
-                let adjusted_link = package
-                    .link
-                    .instance
-                    .checked_add(adjustment)
-                    .context("Adjusted PackageLink address overflowed")?;
-                let task_context = data_model_task_context(&memory, studio, &layout, &data_model)?;
-                let mut parameters = vec![0; 688];
-                put_u64(&mut parameters, 0, task_context);
-                put_u64(&mut parameters, 8, adjusted_link);
-                put_u64(&mut parameters, 16, package.root.owner);
-                put_u64(&mut parameters, 416, data_model.outer);
-                put_u64(&mut parameters, 424, data_model.owner);
-                put_u64(&mut parameters, 432, studio.base);
-                put_u64(&mut parameters, 440, target_state_parameter);
-                put_u64(&mut parameters, 448, setter - studio.base);
-                put_u64(&mut parameters, 456, layout.tasks.submit);
-                put_u32(&mut parameters, 488, 6);
-                invoke_package_helper(
-                    &memory,
-                    &current_modules,
-                    &mut parameters,
-                    package_timeout_ms(started, timeout)?,
-                )?;
-                let current =
-                    read_integer_property(&memory, package.link.instance, status_layout.modified)?;
-                if current != target_state {
-                    bail!(
-                        "Studio PackageLink.ModifiedState remained {current}, expected {target_state}"
-                    );
-                }
-                true
-            } else {
-                false
-            }
-        }
-        super::PackageAction::Publish => {
-            if initial_modified == PACKAGE_UNMODIFIED_STATE {
-                bail!(
-                    "Package '{}' is '{initial_status}'; publishing requires the Changed state",
-                    package.path
-                );
-            }
-            let binding = package_ui_binding(&memory, studio, &data_model, "PublishPackage")?;
-            let task_context = data_model_task_context(&memory, studio, &layout, &data_model)?;
-            let mut parameters = vec![0; 688];
-            put_u64(&mut parameters, 0, task_context);
-            put_u64(&mut parameters, 8, package.root.instance);
-            put_u64(&mut parameters, 16, package.root.owner);
-            put_u64(&mut parameters, 432, studio.base);
-            put_u64(&mut parameters, 440, binding.service);
-            put_u64(&mut parameters, 448, binding.operation_rva);
-            put_u64(&mut parameters, 456, layout.tasks.submit);
-            put_u32(&mut parameters, 488, 7);
-            invoke_package_helper(
-                &memory,
-                &current_modules,
-                &mut parameters,
-                package_timeout_ms(started, timeout)?,
-            )?;
-            loop {
-                let (_, version, modified) =
-                    package_status(&memory, package.link.instance, status_layout)?;
-                if modified == PACKAGE_UNMODIFIED_STATE && version >= initial_version {
-                    break version > initial_version;
-                }
-                if started.elapsed() >= timeout {
-                    bail!(
-                        "Package '{}' did not finish publishing within {:.1}s",
-                        package.path,
-                        timeout.as_secs_f64()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        super::PackageAction::Update => {
-            if initial_modified == PACKAGE_UNMODIFIED_STATE
-                && !initial_status.contains("New Version")
-            {
-                false
-            } else {
-                let binding =
-                    package_ui_binding(&memory, studio, &data_model, "SetPackageVersion")?;
-                let task_context = data_model_task_context(&memory, studio, &layout, &data_model)?;
-                let mut parameters = vec![0; 688];
-                put_u64(&mut parameters, 0, task_context);
-                put_u64(&mut parameters, 8, package.root.instance);
-                put_u64(&mut parameters, 16, package.root.owner);
-                put_u64(&mut parameters, 432, studio.base);
-                put_u64(&mut parameters, 440, binding.service);
-                put_u64(&mut parameters, 448, binding.operation_rva);
-                put_u64(&mut parameters, 456, layout.tasks.submit);
-                put_u64(
-                    &mut parameters,
-                    480,
-                    usize::try_from(initial_version)
-                        .context("Package version exceeds the native parameter range")?,
-                );
-                put_u32(&mut parameters, 488, 8);
-                invoke_package_helper(
-                    &memory,
-                    &current_modules,
-                    &mut parameters,
-                    package_timeout_ms(started, timeout)?,
-                )?;
-                loop {
-                    if let Ok(updated) = resolve_package_target(&memory, &data_model, target)
-                        && let Ok(updated_layout) = package_status_layout(
-                            &memory,
-                            studio,
-                            updated.link.instance,
-                            data_model.layout,
-                        )
-                        && let Ok((status, version, modified)) =
-                            package_status(&memory, updated.link.instance, updated_layout)
-                        && modified == PACKAGE_UNMODIFIED_STATE
-                        && status == "Up To Date"
-                        && version >= initial_version
-                    {
-                        break true;
-                    }
-                    if started.elapsed() >= timeout {
-                        bail!(
-                            "Package '{}' did not finish updating within {:.1}s",
-                            package.path,
-                            timeout.as_secs_f64()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    };
-    let current_package = if matches!(action, super::PackageAction::Update) {
-        resolve_package_target(&memory, &data_model, target)?
-    } else {
-        package
-    };
-    let current_status_layout = if matches!(action, super::PackageAction::Update) {
-        package_status_layout(
-            &memory,
-            studio,
-            current_package.link.instance,
-            data_model.layout,
-        )?
-    } else {
-        status_layout
-    };
-    let (status, version, _) = package_status(
-        &memory,
-        current_package.link.instance,
-        current_status_layout,
-    )?;
-    Ok(super::PackageActionResult {
-        action: match action {
-            super::PackageAction::Desync => "desync",
-            super::PackageAction::Restore => "restore",
-            super::PackageAction::Publish => "publish",
-            super::PackageAction::Update => "update",
-        }
-        .into(),
-        changed,
-        path: current_package.path,
-        status,
-        version,
+    with_package(&memory, studio_title, target, |package| {
+        packages::run(
+            package,
+            target,
+            action,
+            timeout.saturating_sub(started.elapsed()),
+        )
     })
 }
 

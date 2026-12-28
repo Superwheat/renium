@@ -263,7 +263,7 @@ fn reflected_function(
         ),
         4 => format!("|{MODEL}_N{STRING}@Z$0A@"),
         5 | 10 => format!("Yield|{MODEL}?A{STRING}V34@00W4HttpRequestType@2@@Z$00"),
-        _ => format!("|{SERVICE}?A{STRING}V34@@Z$0A@"),
+        _ => anyhow::bail!("No function is called in this way"),
     };
     let (kind, function_type) = expected.split_once('|').unwrap();
     let signature = complete_reflection_type(memory, studio, descriptor)
@@ -340,9 +340,7 @@ pub(super) fn probe_functions(
     let mut found = serde_json::Map::new();
     let mut failed = Vec::new();
     for (instance, receiver, name, mode) in [
-        (http, 0, "GetAsync", 1),
         (http, 0, "GetAsyncFullUrl", 1),
-        (http, 0, "PostAsync", 2),
         (http, 0, "PostAsyncFullUrl", 2),
         (model.outer + offset, offset, "GetFastFlag", 4),
         (model.outer + offset, offset, "HttpPostAsync", 10),
@@ -498,13 +496,8 @@ impl NativeProperty {
 
     pub(crate) fn call_function_answer(&mut self, timeout: Duration) -> Result<serde_json::Value> {
         let text = self.call_function(timeout)?;
-        Ok(
-            if matches!(read_u32(&self.parameters, INPUT + 20)?, 1 | 2 | 5 | 10) {
-                serde_json::json!({"httpError":read_u32(&self.parameters, EXCEPTION_CODE)? == 1,"text":text})
-            } else {
-                serde_json::Value::String(text)
-            },
-        )
+        let refused = read_u32(&self.parameters, EXCEPTION_CODE)? == 1;
+        Ok(serde_json::json!({"httpError": refused, "text": text}))
     }
 
     pub(super) fn package_flag(&mut self, candidate: Option<usize>) -> Result<bool> {
@@ -1104,6 +1097,7 @@ pub(super) use batch::prepare_package_flag;
 /// engine names.
 pub(crate) fn studio_post(
     pid: u32,
+    _title: &str,
     (url, content_type): (&str, &str),
     body: &[u8],
     declared: &serde_json::Value,

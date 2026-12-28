@@ -54,6 +54,20 @@ impl StoreLayout {
 
 static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new();
 
+impl StoreLayout {
+    /// Whether the folder has the layout of a project that goes by another file.
+    fn is_beside_its_project(&self) -> bool {
+        LAYOUTS.get().is_some_and(|layouts| {
+            let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+            layouts.values().any(|other| {
+                !other.nested
+                    && other.project == self.project
+                    && other.loaded.path.file_name() != self.loaded.path.file_name()
+            })
+        })
+    }
+}
+
 pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     super::config::validate_relative_portable_path(&loaded.project.source_root, "sourceRoot")?;
     let mut layout = StoreLayout {
@@ -67,6 +81,10 @@ pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     let instances = layout.project.join("instances");
     if layout.source.starts_with(&instances) || instances.starts_with(&layout.source) {
         bail!("sourceRoot must be separate from the project's instances directory");
+    }
+    // The stores of a library beside the file of its project are that one's.
+    if nested && layout.is_beside_its_project() {
+        return Ok(());
     }
     let own = super::config::own_parts(loaded)?;
     let known = layout_for_source(&layout.source).filter(|known| known.project == layout.project);
