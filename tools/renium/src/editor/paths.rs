@@ -117,7 +117,7 @@ fn default_script_extension(policy: config::ScriptExtensionPolicy) -> &'static s
 }
 
 /// The file of a script whose form (`stem/init` with children, a leaf file
-/// without) follows the document.
+/// without) follows the document, or the disk where the project keeps folders.
 fn named_script_path(
     naming: &config::ProjectScriptNaming,
     parent_dir: &Path,
@@ -128,7 +128,7 @@ fn named_script_path(
     is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let suffix = project_script_suffix(naming, class_name, properties)?;
-    let path = |extension: &str| match has_children {
+    let in_form = |in_folder: bool, extension: &str| match in_folder {
         true => {
             let mut path = parent_dir.join(fs_stem);
             path.push(format!("init{suffix}.{extension}"));
@@ -136,6 +136,14 @@ fn named_script_path(
         }
         false => parent_dir.join(format!("{fs_stem}{suffix}.{extension}")),
     };
+    let stands = |in_folder: bool| match naming.extension {
+        config::ScriptExtensionPolicy::Preserve => {
+            is_file(&in_form(in_folder, "luau")) || is_file(&in_form(in_folder, "lua"))
+        }
+        policy => is_file(&in_form(in_folder, default_script_extension(policy))),
+    };
+    let in_folder = has_children || naming.keeps_folders && !stands(false) && stands(true);
+    let path = |extension: &str| in_form(in_folder, extension);
     if naming.extension != config::ScriptExtensionPolicy::Preserve {
         return Some(path(default_script_extension(naming.extension)));
     }

@@ -10,7 +10,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::app::output::{
     global_log_enabled, global_pretty_output, global_yes, log_global, print_json_result,
@@ -93,6 +92,7 @@ use crate::system::files::{
     publish_temp, sanitize_name, service_settings_path, strip_extended_prefix, temp_path_for,
     validate_filesystem_instance_name,
 };
+use crate::system::listing::Listing;
 use crate::system::text::normalized_source_bytes;
 
 #[path = "sync_bulk.rs"]
@@ -8868,12 +8868,8 @@ pub(crate) fn expand_editor_changed_paths(args: &PushEditorChangesArgs) -> Resul
             continue;
         }
         expanded.push(path);
-        for entry in WalkDir::new(&absolute) {
-            let entry = entry.with_context(|| format!("Failed to walk {}", absolute.display()))?;
-            if entry.file_type().is_file() {
-                expanded.push(entry.into_path());
-            }
-        }
+        let listing = Listing::anew(&absolute);
+        expanded.extend_from_slice(listing.all_under(&absolute)?);
     }
     expanded.sort();
     expanded.dedup();
@@ -8911,16 +8907,10 @@ fn collect_editor_full_paths(src_root: &Path) -> Result<Vec<PathBuf>> {
     }
     let roots = std::iter::once(src_root.to_path_buf())
         .chain(crate::project::storage::instances_root(src_root));
-    let mut paths = roots
-        .filter(|root| root.is_dir())
-        .flat_map(|root| WalkDir::new(root).into_iter())
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_type().is_file() => Some(Ok(entry.into_path())),
-            Ok(_) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("Failed to walk {}", src_root.display()))?;
+    let mut paths = Vec::new();
+    for root in roots.filter(|root| root.is_dir()) {
+        paths.extend_from_slice(Listing::anew(&root).all_under(&root)?);
+    }
     paths.sort();
     Ok(paths)
 }

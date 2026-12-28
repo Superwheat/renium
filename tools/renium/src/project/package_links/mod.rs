@@ -41,6 +41,7 @@ use crate::system::files::{
     is_service_settings_file_name, path_extension_is, path_key, service_settings_path,
     set_path_readonly, strip_extended_prefix, validate_filesystem_instance_name, write_utf8_file,
 };
+use crate::system::listing::Listing;
 use crate::system::tools::run_git_checked;
 
 pub(crate) const RENIUM_STORE_EXTENSION: &str = "renium";
@@ -2243,17 +2244,18 @@ fn collect_project_settings_files(
     let mut files = extras.into_iter().collect::<Vec<_>>();
     files.extend(crate::project::structural::store_paths(src_root)?.into_values());
     if src_root.is_dir() {
-        for entry in WalkDir::new(src_root).follow_links(false) {
-            let entry = entry?;
-            if entry.file_type().is_file()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(is_service_settings_file_name)
-            {
-                files.push(entry.into_path());
-            }
-        }
+        let listing = Listing::of(src_root);
+        let is_store = |file: &&PathBuf| {
+            let name = file.file_name().and_then(OsStr::to_str);
+            name.is_some_and(is_service_settings_file_name)
+        };
+        files.extend(
+            listing
+                .all_under(src_root)?
+                .iter()
+                .filter(is_store)
+                .cloned(),
+        );
     }
     files.sort_by_key(|path| exact_path_key(path));
     files.dedup_by(|left, right| exact_path_key(left) == exact_path_key(right));

@@ -2,7 +2,7 @@
 //! a project asks about them.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -14,17 +14,21 @@ use ahash::AHashSet;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
-use crate::system::files::{FOLDERS_PER_TASK, exact_path_key, is_kept_stage, unless_gone};
+use crate::project::config;
+use crate::system::files::{
+    FOLDERS_PER_TASK, canonical_path, exact_path_key, home_directory, is_kept_stage, unless_gone,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Folder,
     File,
+    /// One that is not followed (`Surroundings`).
     Link,
 }
 
 impl Kind {
-    pub(crate) fn of(kind: fs::FileType) -> Option<Self> {
+    fn of(kind: fs::FileType) -> Option<Self> {
         match kind {
             of if of.is_symlink() => Some(Self::Link),
             of if of.is_dir() => Some(Self::Folder),
@@ -34,18 +38,96 @@ impl Kind {
     }
 
     /// What stands at `path`, or where a link there leads.
-    pub(crate) fn at(path: &Path) -> Option<Self> {
+    pub(crate) fn behind(path: &Path) -> Option<Self> {
         Self::of(fs::metadata(path).ok()?.file_type())
+    }
+
+    /// What stands at `path`, whose own entry is a `kind`.
+    pub(crate) fn at(path: &Path, kind: fs::FileType) -> Option<Self> {
+        match Self::of(kind) {
+            Some(Self::Link) => {
+                let around = Surroundings::of(path.parent().unwrap_or(path));
+                around.behind(path).or(Some(Self::Link))
+            }
+            kind => kind,
+        }
     }
 }
 
-/// What a walk of folders that follows no links finds, each kind in the order
-/// of the paths, without what Renium keeps for itself in a project.
+/// What decides whether the links in a folder stand for what they lead to, as
+/// those that pnpm makes of packages do.
+struct Surroundings {
+    /// The project, repository or workspace the folder belongs to.
+    whole: Option<PathBuf>,
+    /// The folder and those above it, where they really are.
+    above: Vec<PathBuf>,
+}
+
+impl Surroundings {
+    fn of(folder: &Path) -> Self {
+        const MARKS: [&str; 5] = [
+            ".git",
+            "pnpm-workspace.yaml",
+            config::PROJECT_FILE_NAME,
+            config::PROJECT_JSON_FILE_NAME,
+            "default.project.json",
+        ];
+        let mut above = Vec::new();
+        // What was moved aside there is kept as it was.
+        if !is_private(folder) {
+            above.extend(folder.ancestors().filter_map(|at| canonical_path(at).ok()));
+        }
+        let home = home_directory().and_then(|home| canonical_path(&home).ok());
+        let around = above.first().into_iter().flat_map(|at| at.ancestors());
+        let whole = around
+            .take_while(|at| home.as_deref() != Some(*at))
+            .filter(|at| MARKS.iter().any(|mark| at.join(mark).exists()))
+            .last()
+            .map(Path::to_path_buf);
+        Self { whole, above }
+    }
+
+    /// What `link` leads to. None where it leads nowhere, back to a folder it
+    /// stands in, or out of the whole and no project file names it.
+    fn behind(&self, link: &Path) -> Option<Kind> {
+        let real = (!self.above.is_empty()).then(|| canonical_path(link).ok())??;
+        let is_within = (self.whole.as_ref()).is_some_and(|whole| real.starts_with(whole));
+        if self.above.contains(&real) || !is_within && !config::names_source(link) {
+            return None;
+        }
+        Kind::of(fs::metadata(real).ok()?.file_type())
+    }
+}
+
+/// Whether `path` is a folder, or a link that stands for one.
+pub(crate) fn is_folder(path: &Path) -> bool {
+    let entry = fs::symlink_metadata(path).ok();
+    entry.and_then(|entry| Kind::at(path, entry.file_type())) == Some(Kind::Folder)
+}
+
+/// Why what is behind `link` is not taken; None where it leads nowhere, as the
+/// lock of an editor does.
+pub(crate) fn link_refusal(link: &Path) -> Option<String> {
+    let real = canonical_path(link).ok()?;
+    let around = Surroundings::of(link.parent()?);
+    let (link, to) = (link.display(), real.display());
+    Some(match around.above.contains(&real) {
+        true => format!("{link} is a symlink to {to}, a folder that it stands in. Remove it"),
+        false => format!(
+            "{link} is a symlink out of the project to {to}, which is not followed. Give the link a \"$path\" of its own in the project file to sync what is there"
+        ),
+    })
+}
+
+/// What a walk of folders finds, each kind in the order of the paths, without
+/// what Renium keeps for itself in a project.
 #[derive(Default)]
 pub(crate) struct Listing {
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
     links: Vec<PathBuf>,
+    /// Those that are followed, among the files or folders too.
+    followed: Vec<PathBuf>,
     /// The folders that could not be read, and why.
     unread: Vec<(PathBuf, String)>,
 }
@@ -149,7 +231,7 @@ pub(crate) fn standing_at<'a>(
         let at = root.join(path);
         let look = unless_gone(fs::symlink_metadata(&at));
         let look = look.with_context(|| format!("Failed to inspect {}", at.display()))?;
-        match look.map(|found| Kind::of(found.file_type())) {
+        match look.map(|found| Kind::at(&at, found.file_type())) {
             Some(Some(Kind::Folder)) => folders.push(at),
             Some(Some(kind)) => single.push((at, kind)),
             Some(None) => bail!("Unsupported project entry {}", at.display()),
@@ -244,7 +326,7 @@ impl Listing {
         let entries =
             entries_of(folder).with_context(|| format!("Failed to read {}", folder.display()))?;
         let mut listing = Self::default();
-        for (name, kind) in entries {
+        for (name, kind, _) in entries {
             let paths = match kind {
                 Kind::Folder => &mut listing.folders,
                 Kind::File => &mut listing.files,
@@ -287,9 +369,14 @@ impl Listing {
         below(&self.files, folder)
     }
 
-    /// The links below `folder`, which no listing follows.
+    /// The links below `folder` that are not followed.
     pub(crate) fn links_under(&self, folder: &Path) -> &[PathBuf] {
         below(&self.links, folder)
+    }
+
+    /// The links that are followed.
+    pub(crate) fn followed(self) -> Vec<PathBuf> {
+        self.followed
     }
 
     pub(crate) fn has(&self, file: &Path) -> bool {
@@ -308,22 +395,35 @@ impl Listing {
     /// large tree spends its time on.
     fn read(roots: &[PathBuf]) -> Self {
         let mut listing = Self::default();
-        let (mut read, mut depth) = (Vec::new(), roots.to_vec());
+        let roots = (roots.iter()).map(|root| (root.clone(), root.is_symlink(), None));
+        let (mut read, mut depth) = (Vec::new(), roots.collect::<Vec<_>>());
         while !depth.is_empty() {
             let folders = depth.into_par_iter().with_min_len(FOLDERS_PER_TASK);
-            let entries = folders.map(|folder| {
-                let entries = entries_of(&folder);
-                (folder, entries)
+            let entries = folders.map(|(folder, is_link, parts)| {
+                let parts = parts.or_else(|| is_link.then(|| parts_behind(&folder))?);
+                let mut entries = entries_of(&folder);
+                if let (Some(parts), Ok(entries)) = (&parts, &mut entries) {
+                    entries.retain(|(name, ..)| leads_to_a_part(parts, &folder.join(name)));
+                }
+                (folder, parts, entries)
             });
             let mut entries_by_folder = Vec::new();
             depth = Vec::new();
-            for (folder, entries) in entries.collect::<Vec<_>>() {
+            for (folder, parts, entries) in entries.collect::<Vec<_>>() {
                 let entries = entries.unwrap_or_else(|error| {
                     listing.unread.push((folder.clone(), error.to_string()));
                     Vec::new()
                 });
-                let below = (entries.iter()).filter(|(_, kind)| *kind == Kind::Folder);
-                depth.extend(below.map(|(name, _)| folder.join(name)));
+                let followed =
+                    (entries.iter()).filter(|(_, kind, is_link)| *is_link && *kind != Kind::Link);
+                (listing.followed).extend(followed.map(|(name, ..)| folder.join(name)));
+                let below = (entries.iter()).filter(|(_, kind, _)| *kind == Kind::Folder);
+                depth.extend(below.map(|(name, _, is_link)| {
+                    let at = folder.join(name);
+                    let is_part = |parts: &Parts| parts.iter().any(|part| at.starts_with(part));
+                    let parts = parts.clone().filter(|parts| !is_part(parts));
+                    (at, *is_link, parts)
+                }));
                 entries_by_folder.push((folder, entries));
             }
             read.push(entries_by_folder.into_iter());
@@ -395,18 +495,40 @@ fn in_small_letters(path: &Path) -> String {
     text
 }
 
-/// The name of what stands in a folder, in order.
-type Entries = Vec<(OsString, Kind)>;
+/// The files and folders that a project is made of.
+type Parts = Arc<BTreeSet<PathBuf>>;
+
+/// Those of the project in the folder behind a link, for a package of a
+/// workspace has its tools beside them, each with links to more.
+fn parts_behind(link: &Path) -> Option<Parts> {
+    let project = config::default_project_in(link)?;
+    config::parts_of_project(&project).ok().map(Arc::new)
+}
+
+fn leads_to_a_part(parts: &Parts, at: &Path) -> bool {
+    (parts.iter()).any(|part| part.starts_with(at) || at.starts_with(part))
+}
+
+/// The name of what stands in a folder and whether it is behind a link, in
+/// order.
+type Entries = Vec<(OsString, Kind, bool)>;
 
 fn entries_of(folder: &Path) -> std::io::Result<Entries> {
+    let around = LazyCell::new(|| Surroundings::of(folder));
     let mut found = Vec::new();
     for entry in unless_gone(fs::read_dir(folder))?.into_iter().flatten() {
         let entry = entry?;
-        let kind = unless_gone(entry.file_type())?.and_then(Kind::of);
+        let Some(kind) = unless_gone(entry.file_type())?.and_then(Kind::of) else {
+            continue;
+        };
         let name = entry.file_name();
-        found.extend(kind.filter(|_| name != ".renium").map(|kind| (name, kind)));
+        if name != ".renium" {
+            let behind = (kind == Kind::Link).then(|| around.behind(&entry.path()));
+            let is_link = behind.is_some();
+            found.push((name, behind.flatten().unwrap_or(kind), is_link));
+        }
     }
-    found.sort_unstable_by(|(name, _), (other, _)| name.cmp(other));
+    found.sort_unstable_by(|(name, ..), (other, ..)| name.cmp(other));
     Ok(found)
 }
 
@@ -418,7 +540,7 @@ fn take_in(
     deeper: &mut [std::vec::IntoIter<(PathBuf, Entries)>],
 ) {
     listing.folders.push(folder.clone());
-    for (name, kind) in entries {
+    for (name, kind, _) in entries {
         match kind {
             Kind::File => listing.files.push(folder.join(name)),
             Kind::Link => listing.links.push(folder.join(name)),
@@ -533,6 +655,70 @@ mod tests {
             ("Shared/a.luau", Kind::File),
         ];
         assert_eq!(standing, expected.map(|(path, kind)| (path.into(), kind)));
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(elsewhere);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_within_the_project_or_where_that_names_it() {
+        let root = crate::tests::support::temp_dir("listing-followed");
+        let elsewhere = crate::tests::support::temp_dir("listing-not-followed");
+        let put = |file: &Path, text: &str| {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let link = |to: &Path, at: &str| {
+            fs::create_dir_all(root.join(at).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, root.join(at)).unwrap();
+        };
+        put(&elsewhere.join("a.luau"), "");
+        put(&root.join("pnpm-workspace.yaml"), "");
+        put(
+            &root.join("game/default.project.json"),
+            r#"{"tree":{"$className":"DataModel","ReplicatedStorage":{"named":{"$path":"named"}}}}"#,
+        );
+        put(
+            &root.join("lib/default.project.json"),
+            r#"{"name":"lib","tree":{"$path":"out"}}"#,
+        );
+        put(&root.join("lib/out/init.luau"), "");
+        put(&root.join("lib/tools/not-a-part.luau"), "");
+        let up = Path::new("../..");
+        link(&up.join("lib"), "game/src/lib");
+        link(&up.join("lib/out/init.luau"), "game/src/file.luau");
+        link(&up.join("game"), "game/src/round");
+        link(&elsewhere, "game/src/other");
+        link(Path::new("gone"), "game/src/gone");
+        link(&elsewhere, "game/named");
+        let paths = ["game/src", "game/named"].map(PathBuf::from);
+        let mut standing = standing_at(&root, &paths).unwrap();
+        standing.sort_by(|(path, _), (other, _)| path.cmp(other));
+        let expected = [
+            ("game/named", Kind::Folder),
+            ("game/named/a.luau", Kind::File),
+            ("game/src", Kind::Folder),
+            ("game/src/file.luau", Kind::File),
+            ("game/src/gone", Kind::Link),
+            ("game/src/lib", Kind::Folder),
+            ("game/src/lib/default.project.json", Kind::File),
+            ("game/src/lib/out", Kind::Folder),
+            ("game/src/lib/out/init.luau", Kind::File),
+            ("game/src/other", Kind::Link),
+            ("game/src/round", Kind::Link),
+        ];
+        assert_eq!(standing, expected.map(|(path, kind)| (path.into(), kind)));
+        let refusal = |link: &str| link_refusal(&root.join("game/src").join(link));
+        assert!(refusal("other").unwrap().contains("out of the project"));
+        assert!(refusal("round").unwrap().contains("stands in"));
+        assert_eq!(refusal("gone"), None);
+        let stays_inside = |path: &str| {
+            crate::system::files::ensure_existing_ancestor_inside(&root, &root.join(path), "It")
+        };
+        stays_inside("game/named/new.luau").unwrap();
+        for path in ["game/src/other/new.luau", "game/../../new.luau"] {
+            assert!(stays_inside(path).is_err(), "{path}");
+        }
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(elsewhere);
     }

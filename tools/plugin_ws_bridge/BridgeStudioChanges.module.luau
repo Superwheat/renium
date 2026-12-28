@@ -2119,8 +2119,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				return true
 			end
 		end
-		return type(config.hasPendingBridgeSettingChanges) == "function"
-				and config.hasPendingBridgeSettingChanges()
+		return type(config.hasNewsForEditor) == "function" and config.hasNewsForEditor()
 			or type(config.hasLiveSyncLockNews) == "function" and config.hasLiveSyncLockNews()
 	end
 

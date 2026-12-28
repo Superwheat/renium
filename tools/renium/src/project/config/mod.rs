@@ -29,8 +29,8 @@ use crate::settings::bytecode::SettingsBytecode;
 use crate::settings::instance::PropertyScope;
 use crate::system::files::{
     absolutize_for_daemon as absolute_path, atomic_write_file, canonical_path, discard_directory,
-    ends_with_ignore_ascii_case, exact_path_key as path_slash, is_windows_reserved_name,
-    path_extension_is, path_word, service_settings_path, write_utf8_file,
+    ends_with_ignore_ascii_case, exact_path_key as path_slash, home_directory,
+    is_windows_reserved_name, path_extension_is, path_word, service_settings_path, write_utf8_file,
 };
 
 mod adapter_format;
@@ -775,6 +775,10 @@ pub struct ProjectScriptNaming {
     pub plugin_suffix: String,
     pub client_run_context_suffix: String,
     pub server_run_context: ServerRunContext,
+    /// A script in a folder of its own stays there without children too: the
+    /// project maps these files, and a library in them may map that folder.
+    #[serde(default)]
+    pub keeps_folders: bool,
 }
 
 impl ProjectScriptNaming {
@@ -787,6 +791,7 @@ impl ProjectScriptNaming {
             plugin_suffix: naming.plugin_suffix,
             client_run_context_suffix: naming.client_run_context_suffix,
             server_run_context: naming.server_run_context,
+            keeps_folders: false,
         }
     }
 }
@@ -1895,7 +1900,7 @@ fn folder_project_along(
     segments: &[String],
 ) -> Result<Option<(LoadedProject, usize)>> {
     let project_in = |folder: &Path| folder_project(loaded, folder);
-    folder_project_among(loaded, owner, segments, project_in, Kind::at)
+    folder_project_among(loaded, owner, segments, project_in, Kind::behind)
 }
 
 /// `folder_project_along` with what `project_in` says a folder is, and
@@ -2049,7 +2054,7 @@ impl<'a> StagedSources<'a> {
         let kind_of = |path: &Path| match kinds.get(path) {
             Some(known) => *known,
             None => {
-                let kind = Kind::at(path);
+                let kind = Kind::behind(path);
                 kinds.insert(path.to_path_buf(), kind);
                 kind
             }
@@ -2424,19 +2429,21 @@ pub(crate) fn scripts_of_folder<T>(
     Ok(kept)
 }
 
+/// What the tree and the mounts map.
+fn named_sources(loaded: &LoadedProject) -> impl Iterator<Item = PathBuf> {
+    let nodes = project_tree_nodes(&loaded.project.tree).into_iter();
+    let nodes = nodes.filter_map(|(_, node)| node.path);
+    let mounts = loaded.project.mounts.iter();
+    let sources = nodes.chain(mounts.map(|mount| mount.source.clone()));
+    sources.map(|source| absolute_path(&loaded.root.join(source)))
+}
+
 /// The source root and what the tree and the mounts map, the deepest first.
 fn mapped_sources(loaded: &LoadedProject) -> Vec<PathBuf> {
-    let mut sources = vec![loaded.project.source_root.clone()];
-    sources.extend(
-        project_tree_nodes(&loaded.project.tree)
-            .into_iter()
-            .filter_map(|(_, node)| node.path),
-    );
-    sources.extend((loaded.project.mounts.iter()).map(|mount| mount.source.clone()));
-    let mut sources = sources
-        .iter()
-        .map(|source| absolute_path(&loaded.root.join(source)))
-        .collect::<Vec<_>>();
+    let mut sources = vec![absolute_path(
+        &loaded.root.join(&loaded.project.source_root),
+    )];
+    sources.extend(named_sources(loaded));
     sources.sort_by_key(|source| {
         (
             std::cmp::Reverse(source.components().count()),
@@ -3602,6 +3609,7 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         .to_path_buf();
     let loaded = LoadedProject::new(path, root, project);
     super::storage::prepare(&loaded, false)?;
+    cache_script_naming(&loaded.root.join(&loaded.project.source_root), &loaded);
     Ok(Some(loaded))
 }
 
@@ -3716,6 +3724,34 @@ fn load_instance_project(path: &Path) -> Result<(ReniumProject, PathBuf)> {
     Ok((project, root.unwrap_or_else(|| folder.to_path_buf())))
 }
 
+/// Whether a project file above `link` maps it by itself.
+pub(crate) fn names_source(link: &Path) -> bool {
+    let home = home_directory();
+    let above = (link.ancestors().skip(1)).take_while(|folder| home.as_deref() != Some(*folder));
+    let files = above.flat_map(|folder| {
+        let own = renium_project_file(folder).ok().flatten();
+        own.into_iter()
+            .chain(rojo_project_files(folder).unwrap_or_default())
+    });
+    (files.map(|file| parts_of_project(&file)))
+        .any(|parts| parts.is_ok_and(|parts| parts.contains(link)))
+}
+
+/// The project file at `path` with the files and folders it maps, and those of
+/// the project files among them.
+pub(crate) fn parts_of_project(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    let (project, root) = load_instance_project(path)?;
+    let loaded = LoadedProject::new(path.to_path_buf(), root, project);
+    let mut parts = BTreeSet::from([path.to_path_buf()]);
+    projection::projection_input_roots(
+        &loaded,
+        &mut parts,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+    )?;
+    Ok(parts.iter().map(|part| absolute_path(part)).collect())
+}
+
 pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
     let (project, root) = load_instance_project(path)?;
     let loaded = LoadedProject::new(path.to_path_buf(), root, project);
@@ -3766,10 +3802,25 @@ fn load_project_schema(
     Ok(own.on_top_of(of_rojo(&source, value)?))
 }
 
-pub fn cache_script_naming(root: &Path, project: &ReniumProject) {
-    let naming = Arc::new(project_script_naming(project));
+/// Remembers the script names of the project for `root`, which is its source or
+/// a staged copy, and for what it maps.
+pub fn cache_script_naming(root: &Path, loaded: &LoadedProject) {
+    let sources = named_sources(loaded).collect::<Vec<_>>();
+    let root = absolute_path(root);
+    let of_root = ProjectScriptNaming {
+        keeps_folders: sources.iter().any(|source| root.starts_with(source)),
+        ..project_script_naming(&loaded.project)
+    };
+    let mapped = Arc::new(ProjectScriptNaming {
+        keeps_folders: true,
+        ..of_root.clone()
+    });
+    let sources = sources
+        .into_iter()
+        .map(|source| (naming_key(&source), mapped.clone()));
     let mut cache = SCRIPT_NAMING_CACHE.lock_recover();
-    cache.insert(naming_key(&absolute_path(root)), naming);
+    cache.insert(naming_key(&root), Arc::new(of_root));
+    cache.extend(sources);
 }
 
 /// An absolute folder in the spelling that `Path::ancestors` gives it, with the
@@ -3788,7 +3839,7 @@ fn naming_key(folder: &Path) -> OsString {
 
 pub(crate) fn remove_cached_script_naming(root: &Path) {
     super::storage::forget(root);
-    let root = absolute_path(root);
+    let root = naming_key(&absolute_path(root));
     let mut cache = SCRIPT_NAMING_CACHE.lock_recover();
     cache.retain(|path, _| !Path::new(path).starts_with(&root));
 }
@@ -3796,7 +3847,7 @@ pub(crate) fn remove_cached_script_naming(root: &Path) {
 /// The script names of a staged folder and of those below it that have their
 /// own.
 fn script_namings_below(folder: &Path) -> Vec<(PathBuf, ProjectScriptNaming)> {
-    let folder = absolute_path(folder);
+    let folder = naming_key(&absolute_path(folder));
     let cache = SCRIPT_NAMING_CACHE.lock_recover();
     let below = cache.iter().filter_map(|(path, naming)| {
         let below = Path::new(path).strip_prefix(&folder).ok()?;
@@ -3829,7 +3880,7 @@ pub fn cached_script_naming(root: &Path) -> Arc<ProjectScriptNaming> {
 /// The naming of everything below `root`, where no folder there has one of
 /// its own.
 pub(crate) fn script_naming_throughout(root: &Path) -> Option<Arc<ProjectScriptNaming>> {
-    let absolute = absolute_path(root);
+    let absolute = PathBuf::from(naming_key(&absolute_path(root)));
     let has_others = (SCRIPT_NAMING_CACHE.lock_recover().keys())
         .map(Path::new)
         .any(|path| path != absolute && path.starts_with(&absolute));
@@ -5851,6 +5902,25 @@ mod tests {
                 .to_string()
                 .ends_with("lobby (456), race (789), or use `--scope experience` for all of them")
         );
+    }
+
+    #[test]
+    fn the_last_member_of_an_object_can_give_way_to_another() {
+        for (text, wanted) in [
+            (r#"{"a": 1, "b": 2}"#, r#"{"a": 1, "c": 3}"#),
+            (
+                "{\n  \"a\": 1, // one\n  \"b\": 2\n}\n",
+                "{\n  \"a\": 1, // one\n  \"c\": 3\n}\n",
+            ),
+        ] {
+            for (text, wanted) in [
+                (text.to_string(), wanted.to_string()),
+                (text.replace('\n', "\r\n"), wanted.replace('\n', "\r\n")),
+            ] {
+                let written = jsonc_holding(&text, &json!({"a": 1, "c": 3})).unwrap();
+                assert_eq!(written, wanted);
+            }
+        }
     }
 
     #[test]
