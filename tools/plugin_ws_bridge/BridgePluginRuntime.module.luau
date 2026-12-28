@@ -893,6 +893,7 @@ function BridgePluginRuntime.start(context)
 		if closes then
 			closesOnceOpened[action.id] = closes
 		end
+		Config.newsForEditor += 1
 		Config.studioChanges.signalChange()
 	end
 
@@ -967,7 +968,7 @@ function BridgePluginRuntime.start(context)
 		end
 	end
 
-	local function pendingEditorActions(acknowledged: any, failed: any, runtimeId: any)
+	local function settleEditorActions(acknowledged: any, failed: any, runtimeId: any)
 		acknowledged = if type(acknowledged) == "table" then table.clone(acknowledged) else {}
 		local errors = {}
 		if type(failed) == "table" then
@@ -1011,7 +1012,6 @@ function BridgePluginRuntime.start(context)
 			end
 			editorActions = kept
 		end
-		return table.clone(editorActions)
 	end
 
 	lifetimeConnections[#lifetimeConnections + 1] = ui.actions.reveal.Triggered:Connect(
@@ -4995,10 +4995,20 @@ function BridgePluginRuntime.start(context)
 		if tostring(p.runtimeId or "") == Config.bridgeRuntimeId then
 			Config.ackPendingBridgeSettingChanges(p.ackRuntimeSettingsSeq)
 		end
-		local runtimeSettingChanges, runtimeSettingsSeq, runtimeSettingChangeCount =
-			Config.getPendingBridgeSettingChanges()
-		local pendingActions = pendingEditorActions(p.ackEditorActions, p.failedEditorActions, p.runtimeId)
-		local compact = p.compact == true
+		settleEditorActions(p.ackEditorActions, p.failedEditorActions, p.runtimeId)
+		-- What waits for an editor as it stands once the wait is over.
+		local function addNewsForEditor(answer: any, waited: any)
+			local changes, seq, count = Config.getPendingBridgeSettingChanges()
+			answer.runtimeSettingChanges = changes
+			answer.runtimeSettingsSeq = seq
+			answer.runtimeSettingChangeCount = count
+			answer.editorActions = if p.compact == true then {} else table.clone(editorActions)
+			answer.editorActionCount = #editorActions
+			if p.waitSeconds ~= nil and not waited.waitCancelled then
+				Config.newsForEditorTold = Config.newsForEditor
+			end
+			return answer
+		end
 		if runtimeSettings.twoWaySync == false then
 			-- Manual pushes still need transaction guards and acknowledgements when
 			-- user-facing two-way sync is disabled. Do not silently turn an ordinary
@@ -5010,7 +5020,7 @@ function BridgePluginRuntime.start(context)
 			end
 			internalParams.compact = true
 			local guardState = Config.studioChanges.getState(internalParams, leaseId)
-			return {
+			return addNewsForEditor({
 				ok = true,
 				tracking = false,
 				role = Config.bridgeRole,
@@ -5021,20 +5031,15 @@ function BridgePluginRuntime.start(context)
 				propertyChangeCount = 0,
 				changeCount = 0,
 				twoWaySyncEnabled = false,
-				runtimeSettingChanges = runtimeSettingChanges,
-				runtimeSettingChangeCount = runtimeSettingChangeCount,
-				runtimeSettingsSeq = runtimeSettingsSeq,
 				runtimeId = Config.bridgeRuntimeId,
 				seq = guardState.seq,
 				snapshotSeq = guardState.snapshotSeq,
 				serviceGenerations = guardState.serviceGenerations,
 				pendingEpoch = guardState.pendingEpoch,
 				restoredPendingEpoch = guardState.restoredPendingEpoch,
-				editorActions = if compact then {} else pendingActions,
-				editorActionCount = #pendingActions,
 				operation = editorSync.operationState(),
 				liveSyncLock = liveSyncLock(),
-			}
+			}, guardState)
 		end
 		-- What changes while an instance is copied is in the state after it.
 		local copies = if type(p.copies) == "table" then editorSync.serializedCopies(p.copies) else nil
@@ -5057,11 +5062,7 @@ function BridgePluginRuntime.start(context)
 			changeState.nativeTerrainPaused = RuntimeApi.isPlayModeRunning()
 		end
 		changeState.twoWaySyncEnabled = true
-		changeState.runtimeSettingChanges = runtimeSettingChanges
-		changeState.runtimeSettingChangeCount = runtimeSettingChangeCount
-		changeState.runtimeSettingsSeq = runtimeSettingsSeq
-		changeState.editorActions = if compact then {} else pendingActions
-		changeState.editorActionCount = #pendingActions
+		addNewsForEditor(changeState, changeState)
 		changeState.operation = editorSync.operationState()
 		changeState.liveSyncLock = liveSyncLock()
 		return changeState

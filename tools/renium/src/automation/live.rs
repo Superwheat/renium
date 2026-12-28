@@ -1092,15 +1092,9 @@ impl Control {
 }
 
 fn studio_has_pending_changes(state: &Value) -> bool {
-    [
-        "pendingChanges",
-        "changeCount",
-        "propertyChangeCount",
-        "editorActionCount",
-        "runtimeSettingChangeCount",
-    ]
-    .iter()
-    .any(|field| state[field].as_u64().unwrap_or(0) > 0)
+    ["pendingChanges", "changeCount", "propertyChangeCount"]
+        .iter()
+        .any(|field| state[field].as_u64().unwrap_or(0) > 0)
         || state["dirtyServices"]
             .as_array()
             .is_some_and(|services| !services.is_empty())
@@ -1166,11 +1160,15 @@ pub(crate) fn unsettled_reason(daemon: &Value, studio: &Value) -> Option<String>
     )
 }
 
-fn studio_sync_activity(state: &Value) -> (Option<&str>, Option<u64>, bool) {
+/// Scripts to open and changed settings wait for an editor, not for a sync, but
+/// an editor that follows the session has to hear of them.
+fn studio_sync_activity(state: &Value) -> (Option<&str>, Option<u64>, bool, [u64; 2]) {
     (
         state["runtimeId"].as_str(),
         state["seq"].as_u64(),
         studio_has_pending_changes(state),
+        ["editorActionCount", "runtimeSettingChangeCount"]
+            .map(|field| state[field].as_u64().unwrap_or(0)),
     )
 }
 
@@ -4715,6 +4713,11 @@ mod tests {
         told(2);
         assert!(!settled());
         assert!(control.wait_settled(asked, Duration::from_secs(5)));
+        control.set_plugin_state(json!({
+            "runtimeId": "a", "seq": 2, "runtimeSettingChangeCount": 1, "editorActionCount": 1,
+        }));
+        *control.last_activity.lock_recover() = asked;
+        assert!(settled(), "what waits for an editor is no sync");
         control.set_plugin_state(json!({"runtimeId": "a", "seq": 2, "pendingChanges": 1}));
         *control.last_activity.lock_recover() = asked;
         assert!(!settled());

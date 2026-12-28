@@ -3320,7 +3320,10 @@ pub(crate) fn compact_live_status(value: Value) -> Value {
                     .map(Vec::len)
             })
             .unwrap_or_default();
-        pending_changes += count;
+        // The last two wait for an editor, not for a sync.
+        if matches!(count_key, "changeCount" | "propertyChangeCount") {
+            pending_changes += count;
+        }
         if count > 0 {
             result.insert(count_key.to_string(), json!(count));
         }
