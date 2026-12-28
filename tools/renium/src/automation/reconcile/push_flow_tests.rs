@@ -5794,8 +5794,6 @@ fn the_lease_of_a_push_goes_with_its_first_question() -> Result<()> {
     Ok(())
 }
 
-/// A script of a mapped folder asks Studio for as much as any other: the lease
-/// of its push ends with the commit.
 #[test]
 fn a_sent_script_is_known_though_its_file_was_edited_right_after() -> Result<()> {
     let root = crate::tests::support::project_dir("sent-text-known");
@@ -5818,6 +5816,8 @@ fn a_sent_script_is_known_though_its_file_was_edited_right_after() -> Result<()>
     Ok(())
 }
 
+/// A script of a mapped folder asks Studio for as much as any other: the lease
+/// of its push ends with the commit.
 #[test]
 fn a_whole_push_of_a_mapped_script_asks_studio_for_no_more() -> Result<()> {
     use crate::tests::support::{settings_document, settings_instance};
