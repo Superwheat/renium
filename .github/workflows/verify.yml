@@ -109,6 +109,17 @@ jobs:
         shell: pwsh
         run: ./tools/prune-rust-cache.ps1
 
+      # The program and its tests compile at the same time otherwise, which takes
+      # almost all memory of a Mac with 16 GB.
+      - name: Build the CLI for its tests
+        if: matrix.os == 'macos-latest'
+        env:
+          CARGO_INCREMENTAL: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+        run: |
+          export CARGO_BUILD_JOBS=4
+          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          cargo build --locked --profile fast --manifest-path tools/renium/Cargo.toml
+
       - name: Run CLI tests
         env:
           CARGO_INCREMENTAL: ${{ (github.event_name != 'pull_request' && matrix.os == 'macos-latest') && '1' || '0' }}
