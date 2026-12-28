@@ -221,7 +221,13 @@ local wrong = {
 	{
 		"small print on a PC's full screen",
 		PC,
-		{ { "Pets", 600, 300, 500, 300, PANEL, { "Bonus", 20, 100, 200, 20, { text = "2x coins", size = 12, tw = 50, color = "200,200,200" } } } },
+		{
+			{
+				"Pets", 600, 300, 500, 300, PANEL,
+				{ "Close", 450, 8, 40, 40, button({ text = "×", size = 12, tw = 8 }) },
+				{ "Bonus", 20, 100, 200, 20, { text = "2x coins", size = 12, tw = 50, color = "200,200,200" } },
+			},
+		},
 		{ "Pets.Bonus: its text is 12 px high, small on a PC's full screen" },
 	},
 	{
@@ -243,7 +249,7 @@ local wrong = {
 		"a dark card that the mouse makes vanish",
 		PC,
 		{ { "Shop", 600, 300, 700, 400, { back = 1, ground = { 24, 28, 38 } }, { "Dragon", 20, 100, 200, 200, { back = 1, press = true, darkens = true, ground = { 38, 44, 58 } } } } },
-		{ "Shop.Dragon: fades into Shop under the mouse: turn AutoButtonColor off and make it lighter there" },
+		{ "Shop.Dragon: fades into Shop under the mouse: set AutoButtonColor to false" },
 	},
 	{
 		"a list on a phone that seems to end after its second row",

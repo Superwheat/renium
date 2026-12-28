@@ -21,6 +21,9 @@ To change finished ground give `from`, `to` and `height(x, z, y, material)`: whe
 - One base color, a darker shade of it for trim, one accent. What is large stays calm (saturation under 0.6), what kills, glows or can be picked up is strong. A sheet of one color under or behind everything spoils every view: make a kill zone under a course invisible.
 - A thing to pick up or use has a shape one knows it by from 30 studs: a coin has a rim and a mark, a chest a lid and bands, a lamp a foot and a shade.
 - Two parts never end in the same plane, or both flicker there: let trim, boards, bands and cushions stand out 0.05 from what they lie on, on every side one sees, and a crossing beam be 0.1 thinner.
+- A building in an empty place gets the ground it stands on: grass or paving around it and a way to its door.
+- The sun of a new place stands at -X and -Z (`game.Lighting:GetSunDirection()`), so what faces the spawn from -Z shows its shaded side. A front that faces -X is lit. The light of the whole place stays as it is unless it was asked for.
+- A ProximityPrompt on a wall or behind a counter: `RequiresLineOfSight` off. Of two in reach with one key only one shows, so the second gets another key.
 - Doors 5 wide and 8 high, rooms 12 high or more (the camera is behind the player), corridors 8 wide, tables 3 high, seats 2.
 
 **New buildings and scenery:** one Model per house or tree in one Folder, a little above the ground; `rbx bs Workspace.Houses --where is:Model --ground --push` sets each down. Then look at the Folder: what rests on a slope on one side and hangs on the other needs a base below. Clone the game's own trees; else `rbx as "pine tree"` and `rbx ai ID`.

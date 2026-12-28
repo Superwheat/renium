@@ -13,7 +13,7 @@ local MARK = 40
 local FINGER = 44
 local PHONE_TEXT = 11
 -- On a PC the screen is farther away: letters lower than this share of a screen
--- at least so high are small.
+-- at least so high are small. A single one is a mark, such as the X that closes.
 local PC_TEXT = 0.0125
 local FULL_SCREEN = 1000
 -- What the mouse makes of the color of a button with AutoButtonColor.
@@ -333,7 +333,7 @@ function rules.tinyText(element, say, screen)
 			say(element, 58, `its text is {px(tall)} high, too small to read`, { group = "tiny", at = element.front })
 		elseif screen.touch and tall >= 5.5 and tall < PHONE_TEXT - 0.5 then
 			say(element, 43, `its text is {px(tall)} high, hard to read on a phone`, { group = "small text", at = element.front })
-		elseif not screen.touch and screen.h >= FULL_SCREEN and tall >= 5.5 and tall < PC_TEXT * screen.h - 0.5 then
+		elseif not screen.touch and screen.h >= FULL_SCREEN and utf8.len(element.text) ~= 1 and tall >= 5.5 and tall < PC_TEXT * screen.h - 0.5 then
 			say(element, 33, `its text is {px(tall)} high, small on a PC's full screen`, { group = "small text", at = element.front })
 		end
 	end
@@ -1018,7 +1018,7 @@ function rules.gone(element, say, screen)
 	end
 	local under = { element.ground[1] * UNDER_MOUSE, element.ground[2] * UNDER_MOUSE, element.ground[3] * UNDER_MOUSE }
 	if contrast(element.ground, panel.ground) >= 1.08 and contrast(under, panel.ground) < 1.05 then
-		say(element, 31, "fades into %s under the mouse: turn AutoButtonColor off and make it lighter there", { other = panel, group = "gone", at = element.front })
+		say(element, 31, "fades into %s under the mouse: set AutoButtonColor to false", { other = panel, group = "gone", at = element.front })
 	end
 end
 
