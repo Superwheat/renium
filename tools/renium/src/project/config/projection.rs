@@ -1965,51 +1965,40 @@ fn import_model_at_target(stage: &Path, target: &[String], model: &Path) -> Resu
     let settings_path = service_settings_path(&service_dir);
     let mut document = take_service_document(stage, service)?;
     let parent_index = find_document_target(&document, parent)?;
-    let outcome = crate::rbx::model::import_rbx_model_into_document(
+    let mut dom = crate::rbx::model::read_model_to_import(model)?;
+    let roots = crate::rbx::encode::rbx_model_top_level_refs(&dom);
+    let several = roots.len() > 1;
+    let root = if several {
+        let folder = rbx_dom_weak::InstanceBuilder::new("Folder");
+        let folder = dom.insert(dom.root_ref(), folder);
+        dom.transfer_all_within(&roots, folder);
+        Some(folder)
+    } else {
+        roots.first().copied()
+    };
+    let name = &target[target.len() - 1];
+    if let Some(root) = root.and_then(|root| dom.get_by_ref_mut(root)) {
+        root.name.clone_from(name);
+    }
+    let first = document.instances.len();
+    let place = (Some(settings_path.as_path()), service.as_str());
+    let outcome = crate::rbx::model::import_rbx_dom_into_document(
         &mut document,
-        Some(&settings_path),
-        service,
-        model,
+        place,
+        &dom,
         Some(parent_index),
+        ahash::AHashSet::new(),
     )?;
-    if outcome.root_settings_ids.len() == 1
-        && let Some(instance) = document
-            .instances
-            .iter_mut()
-            .find(|instance| instance.settings_id == outcome.root_settings_ids[0])
-    {
-        instance.name.clone_from(&target[target.len() - 1]);
-    } else if outcome.root_settings_ids.len() > 1 {
-        let mut settings_id = projection_settings_id("model-container", &target.join("."));
+    document.instances[first].name.clone_from(name);
+    if several {
+        let own = projection_settings_id("model-container", &target.join("."));
+        let mut settings_id = own.clone();
         let mut suffix = 2usize;
-        while document
-            .instances
-            .iter()
-            .any(|instance| instance.settings_id == settings_id)
-        {
-            settings_id = projection_settings_id(
-                "model-container",
-                &format!("{}:{suffix}", target.join(".")),
-            );
+        while (document.instances.iter()).any(|instance| instance.settings_id == settings_id) {
+            settings_id = format!("{own}:{suffix}");
             suffix += 1;
         }
-        let container_index = document.instances.len();
-        document.instances.push(SettingsBytecodeInstance::new(
-            settings_id,
-            target[target.len() - 1].clone(),
-            "Folder".to_string(),
-            Some(parent_index),
-        ));
-        let roots = outcome
-            .root_settings_ids
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>();
-        for instance in &mut document.instances[..container_index] {
-            if roots.contains(&instance.settings_id) {
-                instance.parent_index = Some(container_index);
-            }
-        }
+        document.instances[first].settings_id = settings_id;
     }
     let source_paths =
         crate::editor::paths::build_editor_source_paths_by_index(&document, service, &service_dir);
