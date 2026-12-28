@@ -690,7 +690,6 @@ mod tests {
         assert_eq!(alone.bytes, plugin_model("0.6.4"));
         assert_eq!(alone.replaces, None);
 
-        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -706,7 +705,6 @@ mod tests {
                 "first"
             );
         }
-        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -734,7 +732,6 @@ mod tests {
             place_plugin(&plugins, &placed, || Some(bundled.clone())).unwrap();
             assert!(!installed.exists());
         }
-        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

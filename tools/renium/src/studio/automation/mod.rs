@@ -3825,7 +3825,6 @@ fn leave_test_result(bridge: &BridgeServer, index: u32, wait_seconds: f64) -> Re
         Err(gone) if !server_player_names(bridge, &server)?.contains(&player) => return Err(gone),
         window => window.ok(),
     };
-    #[cfg(not(target_os = "macos"))]
     if let Some(runtime_id) = &window {
         crate::studio::native::serializer::disconnect_gamepad_runtimes(std::slice::from_ref(
             runtime_id,
@@ -8598,16 +8597,13 @@ fn request_play_runtimes_to_stop(
     clients: &[Value],
     request: &Value,
 ) -> bool {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let players = clients
-            .iter()
-            .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
-            .filter_map(|client| client["runtimeId"].as_str().map(str::to_string))
-            .collect::<Vec<_>>();
-        if !players.is_empty() {
-            crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
-        }
+    let players = clients
+        .iter()
+        .filter(|client| client["role"] == BRIDGE_ROLE_PLAY_CLIENT)
+        .filter_map(|client| client["runtimeId"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    if !players.is_empty() {
+        crate::studio::native::serializer::disconnect_gamepad_runtimes(&players);
     }
     let inventory = bridge.list_bridge_clients();
     // The runtimes are told at the same time, with a short wait: a runtime
@@ -11292,7 +11288,6 @@ mod wait_condition_tests {
                 .contains("--plain")
         );
         crate::daemon::TEST_DAEMON.set(None);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

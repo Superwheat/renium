@@ -115,10 +115,9 @@ fn studio_with(library: &str) -> Result<u32> {
     let range = range.context("The helper was started without its Studio")?;
     let started = Instant::now();
     loop {
-        let studios = crate::studio::performance::process_entries()?;
-        let found = studios
+        let found = crate::system::processes::running()?
             .into_iter()
-            .filter(|entry| entry.studio)
+            .filter(|process| process.is_studio())
             .find(|entry| system_calls(entry.pid).is_some_and(|address| range.contains(&address)));
         if let Some(studio) = found {
             return Ok(studio.pid);
@@ -254,7 +253,6 @@ passed_by_value!(
     Option<u32>,
     Option<i64>,
     Duration,
-    NativeInput,
     NativeOperation,
     PackageAction
 );
@@ -273,6 +271,7 @@ passed_by_reference!(
     str => String,
     Path => PathBuf,
     [String] => Vec<String>,
+    NativeInput => NativeInput,
     [usize] => Vec<usize>,
     [(usize, GamepadAction)] => Vec<(usize, GamepadAction)>,
     GamepadInitialState => GamepadInitialState,

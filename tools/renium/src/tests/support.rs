@@ -76,6 +76,7 @@ fn a_stranger_is_not_taken_for_the_test_s_own_connection() {
 struct Made(RefCell<Vec<PathBuf>>);
 
 impl Drop for Made {
+    /// Waits for no other thread: on Windows none can start or end meanwhile.
     fn drop(&mut self) {
         for folder in self.0.get_mut() {
             let _ = fs::remove_dir_all(folder);

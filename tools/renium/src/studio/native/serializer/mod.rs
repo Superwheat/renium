@@ -1,10 +1,12 @@
 #[cfg(target_os = "macos")]
 mod arm64_flow;
 mod functions;
+mod gamepad;
 #[cfg(any(not(target_os = "linux"), test))]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod history_rule;
 pub(crate) use functions::FunctionFailure;
+pub(crate) use gamepad::*;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(target_os = "linux")]

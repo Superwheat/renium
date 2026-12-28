@@ -35,11 +35,11 @@ rbx native-patch update                          # signed patches for the instal
 
 Studio is the Windows program there and runs in Wine, so the Windows Renium does these operations. It lies beside `renium` in the package as `renium.exe`. Renium starts it in the Wine of each open Studio, and it ends with that Studio or with Renium. Where it cannot, one line says why, and everything goes through the plugin, which is slower and leaves protected properties out.
 
-`shaderCache`, `rbx pf`, recordings with sound and `RENIUM_INPUT_OS` are for Windows itself.
+`shaderCache`, `rbx pf` and `RENIUM_INPUT_OS` are for Windows itself.
 
 ## What a Mac does not have
 
-`--saves copy`, `rbx fps`, the gamepad, package actions, protected functions (`rbx access call`) and `layoutSaving`. In a Studio before 0.745 protected properties go through the plugin.
+`--saves copy`, `rbx fps`, the gamepad (a Studio without a window has it), package actions, protected functions (`rbx access call`) and `layoutSaving`. In a Studio before 0.745 protected properties go through the plugin.
 
 ## For maintainers of Renium
 

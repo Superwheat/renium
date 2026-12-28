@@ -1,8 +1,9 @@
-use super::probes::{NativeOperation, Unjudged};
-use super::types::{
-    CAPTURE_ROW_SIZE, GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport,
-    NativeCapture, NativeInput, NativeReadReceipt, VIRTUAL_DEVICE_ID,
+use super::gamepad::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, HeldControls,
+    NativeInput, VIRTUAL_DEVICE_ID,
 };
+use super::probes::{NativeOperation, Unjudged};
+use super::types::{CAPTURE_ROW_SIZE, NativeCapture, NativeReadReceipt};
 use super::x64;
 use super::x64::engine::{self, ContinuationAbi, SerializerTrace, TASK_MANAGER, TaskQueue};
 use super::x64::image::{PeImage, PeSection, read_i32, read_u32, read_u64, slice};

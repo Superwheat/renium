@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::app::output::{ReportedFailure, print_json_output};
 use crate::automation::luau_names::{Globals, globals};
-use crate::automation::luau_types::Analysis;
+use crate::automation::luau_types::{Analysis, LastCommit};
 use crate::automation::requires::{astray_sources, note_astray};
 use crate::project::config;
 use crate::studio::automation::validate_luau_syntax;
@@ -29,6 +29,9 @@ pub(crate) struct CheckArgs {
     /// Find the type errors each script would have under --!strict
     #[arg(long)]
     strict: bool,
+    /// With --types or --strict: list every type error and warning, also those the last commit has too
+    #[arg(long)]
+    all: bool,
 }
 
 pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
@@ -92,6 +95,14 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         let loaded = config::load_project(project, folder)
             .context("--types and --strict check the scripts of a project")?;
         let analysis = Analysis::of(&loaded, &files, args.strict)?;
+        let is_changed = || match named.is_empty() {
+            true => whole_project.is_none(),
+            false => {
+                matches!(changed_luau_files(&loaded.root), Ok(Some(files)) if !files.is_empty())
+            }
+        };
+        let last = (!args.all && analysis.is_long() && is_changed())
+            .then(|| LastCommit::of(&loaded, args.strict));
         let asked = match named.is_empty() {
             true if whole_project.is_some() => Some(vec![loaded.project.source_root.clone()]),
             true => None,
@@ -99,7 +110,7 @@ pub(crate) fn run(args: CheckArgs, project: Option<&Path>) -> Result<()> {
         };
         let shown = |path: PathBuf| path.display().to_string();
         let asked = asked.map(|asked| asked.into_iter().map(shown).collect());
-        analysis.tell(&mut result, asked);
+        analysis.tell(&mut result, asked, last.flatten().as_ref());
     }
     let mut printed = result.clone();
     if crate::app::output::compact_text_output() {
@@ -241,7 +252,7 @@ fn changed_luau_files(scope: &Path) -> Result<Option<Vec<PathBuf>>> {
 /// Without git nothing says which files changed, so the whole project is
 /// checked: every Luau file under its source folder, the paths its tree
 /// names and its mounts.
-fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn project_luau_files(project: Option<&Path>, scope: &Path) -> Result<Vec<PathBuf>> {
     use crate::project::config;
     let Some(loaded) = config::try_load_project(project, None)? else {
         bail!(

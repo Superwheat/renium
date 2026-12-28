@@ -24,7 +24,7 @@ local POINTER_OBSERVE_SECONDS = 0.25
 local COVER_DEPTH_STUDS = 0.05
 local MOUSE_RAY_STUDS = 10000
 local MOUSE_HOLD_STEP = "ReniumMouseHold"
-local MENU_WAY = "`inp dismiss` closes it, on a Mac only Escape in Studio's window"
+local MENU_WAY = "`inp dismiss` closes it, in a Studio with a window on a Mac only Escape there"
 local AIM_GRID = 8
 local MOUSE_BUTTON_NAMES = { MouseButton1 = "left", MouseButton2 = "right", MouseButton3 = "middle" }
 -- The dismissing labels that acknowledge instead of declining.
@@ -3570,7 +3570,7 @@ updateMouse()
 		end
 		local quality = {}
 		pcall(function()
-			quality.studio = tostring(settings().Rendering.QualityLevel)
+			quality.studio = tostring(Enum.QualityLevel:FromValue(runtimeContext.renderQuality.handle({}).settings.play))
 		end)
 		pcall(function()
 			quality.game = tostring(UserSettings():GetService("UserGameSettings").SavedQualityLevel)
@@ -4752,7 +4752,7 @@ updateMouse()
 				sendKey(sent.down, Enum.KeyCode.Escape, sent)
 			end
 			if not sent or sent.down then
-				return { code = Enum.KeyCode.Escape.Value, down = not sent }
+				return { code = Enum.KeyCode.Escape.Value, name = "Escape", down = not sent }
 			end
 			if not observed(KEY_OBSERVE_SECONDS, function()
 				return not GuiService.MenuIsOpen
@@ -4926,7 +4926,7 @@ updateMouse()
 					elseif submittedBy == keyCode then
 						submittedBy = nil
 					elseif not sendKey(action.down == true, keyCode, action.sent) then
-						native = { code = keyCode.Value }
+						native = { code = keyCode.Value, name = keyCode.Name }
 					end
 				elseif actionType == "text" then
 					local text = tostring(action.text or "")
@@ -5126,7 +5126,7 @@ updateMouse()
 							sharedPointerPosition = position
 						elseif slot then
 							if not sendMouseButton(position, button, down, 0, slot) then
-								native = { code = button.Value, x = position.X, y = position.Y, slot = slot }
+								native = { code = button.Value, name = button.Name, x = position.X, y = position.Y, slot = slot }
 							end
 						elseif down then
 							position, refused = pressAt(action, position, target)

@@ -37,7 +37,7 @@ T is a GUI path, a `Workspace.` path or a point `X,Y`. C is a condition as in th
 | `click-if-visible PATH` | click it, or go on without it |
 | `dismiss`, `press LABEL` | Roblox's own prompts, see below |
 
-`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
+`key 1` takes the first hotbar tool, `key Tab`, `key Escape` and `key F9` act on Roblox's own UI; these do not work in a Studio with a window on a Mac. There `rbx lc 'hum(me):EquipTool(me.Backpack.Sword)'` takes the tool, and `down` and `up` on a point swing it. A failed action lets go of everything that is held.
 
 ## Paths and conditions
 
@@ -103,7 +103,7 @@ rbx inp -p 1 pinch 450,200 80 240 400
 
 ## Gamepad
 
-Not on a Mac.
+On a Mac only in a Studio without a window (`--headless`).
 
 ```powershell
 rbx inp -p 1 key DPadDown wait 200 key DPadDown   # changed: selected Shop.Sword -> Shop.Shield -> Shop.Close
@@ -114,7 +114,7 @@ Buttons are keys: `ButtonA`, `B`, `X`, `Y`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, 
 
 ## Roblox prompts, purchases and chat
 
-- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes too, except on a Mac: there press Escape in Studio's window, or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
+- An open Roblox prompt or menu takes the input. `rbx inp -p 1 dismiss` declines or closes it and never buys. Roblox's own menu it closes too, except in a Studio with a window on a Mac: there press Escape in that window, or start anew with `rbx play -r`. A prompt it can only hide stays unanswered, so the game gets no result.
 - `rbx inp -p 1 press Buy` buys only where the dialog says "This is a test purchase", which needs Studio in English. Close the sheet after it with `press OK`. `coreGui.buttonsNow` lists the buttons there are.
 - Chat: `rbx inp -p 1 key Slash text "hello" key Return`.
 - `throughSystemUi` in a reply means that Roblox's own UI covers that point, so a player could not have clicked there.

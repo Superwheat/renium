@@ -2365,7 +2365,14 @@ impl Stores<'_> {
                 "into": service,
                 "parent": parent,
             }));
-            self.went.push([from.clone(), [folder, &[now]].concat()]);
+            let to = [folder, &[now]].concat();
+            let held = folder
+                .get(from.len())
+                .filter(|_| stands_in(&folder.to_vec(), &from));
+            let held = held.map(|name| [&to[..], std::slice::from_ref(name)].concat());
+            let back = held.map(|held| [held, folder[..=from.len()].to_vec()]);
+            self.went.push([from, to]);
+            self.went.extend(back);
         }
         if ops.is_empty() {
             return Ok(false);
@@ -2377,7 +2384,8 @@ impl Stores<'_> {
 
     /// The folder at `place` as an op names it; `ops` gains the folders that
     /// are missing on the way to it, as is one where `moving` stands, an
-    /// instance by its service and id.
+    /// instance by its service and id. What that holds on the way goes into the
+    /// folder that takes its place.
     fn folder(
         &mut self,
         place: &[String],
@@ -2390,7 +2398,23 @@ impl Stores<'_> {
         }
         let store = self.store(&place[0])?;
         if let Some(row) = (store.at(place)).filter(|row| [&place[0], store.id(*row)] != moving) {
-            return Ok(store.id(row).to_string());
+            let id = store.id(row).to_string();
+            let mut above = std::iter::successors(store.above(row, 1), |row| store.above(*row, 1));
+            let levels = above.position(|row| [&place[0], store.id(row)] == moving);
+            if let Some(levels) = levels {
+                let parent = self.folder(&place[..place.len() - 1], moving, made, ops)?;
+                if levels == 0 {
+                    ops.push(json!({
+                        "op": "move",
+                        "service": place[0],
+                        "path": id,
+                        "into": place[0],
+                        "parent": parent,
+                    }));
+                }
+                made.insert(place_key(place), id.clone());
+            }
+            return Ok(id);
         }
         let [above @ .., name] = place else {
             bail!("A place names its service");
@@ -2914,6 +2938,49 @@ mod tests {
             ];
             stand.sort();
             assert_eq!(held, stand);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_moves_below_what_it_holds() -> Result<()> {
+        let rows = [
+            ("Box", "Folder", 0),
+            ("Tool", "ModuleScript", 1),
+            ("Kid", "Folder", 2),
+            ("Deep", "ModuleScript", 3),
+            ("Low", "ModuleScript", 4),
+            ("Value", "StringValue", 3),
+            ("Own", "StringValue", 2),
+            ("Beside", "ModuleScript", 2),
+        ];
+        for to in [
+            "Case/Tool/Kid/Main",
+            "Case/Tool/Kid/Tool",
+            "Case/Tool/Kid/Deep/Main",
+            "Case/Tool/Kid/New/Main",
+        ] {
+            let files = [
+                ["Box/Tool/init", to],
+                ["Box/Tool/Kid/Deep/init", "Case/Tool/Kid/Deep/init"],
+                ["Box/Tool/Kid/Deep/Low", "Case/Tool/Kid/Deep/Low"],
+                ["Box/Tool/Beside", "Case/Tool/Beside"],
+            ];
+            let held = after_moves(&rows, &files)?.into_iter();
+            let new = ["Case/Tool: ", "Case/Tool/Kid/New: "];
+            let held = held.filter(|row| !new.iter().any(|folder| row.starts_with(folder)));
+            let mut stand = vec![
+                "Case: Box".to_string(),
+                "Case/Tool/Beside: Beside".into(),
+                "Case/Tool/Kid: Kid".into(),
+                "Case/Tool/Kid/Deep: Deep".into(),
+                "Case/Tool/Kid/Deep/Low: Low".into(),
+                "Case/Tool/Kid/Value: Value".into(),
+                format!("{to}: Tool"),
+                format!("{to}/Own: Own"),
+            ];
+            stand.sort();
+            assert_eq!(held.collect::<Vec<_>>(), stand, "{to}");
         }
         Ok(())
     }

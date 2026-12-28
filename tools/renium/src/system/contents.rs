@@ -435,7 +435,6 @@ mod tests {
         drop((first, again));
         assert_eq!(*read(&path)?, *b"return 2");
         assert!(holds(&path, &"return 2".into())?);
-        fs::remove_dir_all(folder)?;
         Ok(())
     }
 
@@ -456,7 +455,6 @@ mod tests {
             assert_eq!(*read(&path)?, *text.as_bytes());
             assert_eq!(sha256(&path)?.0, sha256_hex(text.as_bytes()));
         }
-        fs::remove_dir_all(folder)?;
         Ok(())
     }
 

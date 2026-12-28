@@ -1927,14 +1927,15 @@ static Response PropertyTransport(
             return response;
         }
         const auto instance = reinterpret_cast<std::uintptr_t>(model) + layout.instanceOffset;
+        // The place found goes by its file, its window or its own name, which a
+        // save can change for a while. The answer needs where names are kept.
         std::string name;
-        const auto names = ExpectedDataModelNames(title);
+        ReadExpectedInstanceName(instance, ExpectedDataModelNames(title), name);
         std::uintptr_t owner = 0;
-        if (!ReadExpectedInstanceName(instance, names, name) ||
-            std::find(names.begin(), names.end(), name) == names.end() ||
+        if (!CachedInstanceNameOffset.load(std::memory_order_relaxed) ||
             !ReadValue(instance + 16, owner) || !LikelyPointer(owner))
         {
-            SetError(response, "Reflection target does not match the selected Studio place");
+            SetError(response, "The selected Studio place is being closed or opened");
             return response;
         }
         const std::uint64_t context[] = {

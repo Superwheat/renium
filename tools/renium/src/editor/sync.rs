@@ -573,7 +573,6 @@ pub(super) mod transaction_recovery_tests {
         let error = EditorTransaction::finish(Some(&mut tx), snapshot).unwrap_err();
         assert!(!tx.active, "{error:#}");
         peer.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn more_coins() -> EditorChangeSet {
@@ -1154,7 +1153,6 @@ pub(super) mod transaction_recovery_tests {
             }
             fs::remove_file(kit).unwrap();
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1192,7 +1190,6 @@ pub(super) mod transaction_recovery_tests {
             let (changes, _) = collect_project_editor_changes(&args).unwrap();
             assert_eq!(!changes.partly_sent.is_empty(), in_part, "{ids:?}");
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1411,7 +1408,6 @@ pub(super) mod transaction_recovery_tests {
                 assert_eq!(target["lookUp"].as_bool(), looks_up.then_some(true));
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// Each request takes a frame of Studio. A plugin that does not end a push
@@ -1489,7 +1485,6 @@ pub(super) mod transaction_recovery_tests {
             assert_eq!(summary["verifiedPushProof"], 7);
             assert_eq!(summary.contains_key("_inlineReleaseResult"), ends);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1548,7 +1543,6 @@ pub(super) mod transaction_recovery_tests {
             let expected = if has_model { vec![0, 2, 2] } else { vec![0, 0] };
             assert_eq!(bulbs.collect::<Vec<_>>(), expected);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -11256,7 +11250,6 @@ pub(crate) mod sync_tests {
             let kept = candidates()?.remove("ReplicatedStorage").unwrap();
             assert!(kept.materialize(&invalid).is_err());
         }
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -11738,7 +11731,6 @@ pub(crate) mod sync_tests {
                 .collect::<Vec<_>>(),
             ["ServerScriptService.Main"]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -11996,7 +11988,6 @@ pub(crate) mod sync_tests {
                 .collect::<Vec<_>>(),
             ["ReplicatedStorage.Shared2.Util"]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12094,7 +12085,6 @@ pub(crate) mod sync_tests {
                 .any(|instance| instance.name == "Finds"),
             "the folder a pull added to the store survives a push of one script"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12140,7 +12130,6 @@ pub(crate) mod sync_tests {
             let stores = (changes.settings_writes.iter()).map(|write| &write.path);
             assert_eq!(stores.collect::<Vec<_>>(), Vec::<&PathBuf>::new());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12199,7 +12188,6 @@ pub(crate) mod sync_tests {
             }),
             "a named folder leaves the rest of its service alone"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12299,7 +12287,6 @@ pub(crate) mod sync_tests {
             carried.instance_changes.is_empty() && carried.source_changes.is_empty(),
             "a file that makes no instance pushes nothing"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12404,7 +12391,6 @@ pub(crate) mod sync_tests {
                 "what Studio holds below Map beyond the file is looked up and removed"
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -12481,7 +12467,6 @@ pub(crate) mod sync_tests {
                 .iter()
                 .any(|v| v.name == "Temporary")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -23,11 +23,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::probes::NativeOperation;
-use super::types::{
-    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeCapture,
-    NativeInput, NativeReadReceipt,
+use super::gamepad::{
+    GamepadAction, GamepadInitialState, GamepadSessionReady, GamepadStateReport, NativeInput,
 };
+use super::probes::NativeOperation;
+use super::types::{NativeCapture, NativeReadReceipt};
 use super::wire::{self, GREETING, Parts, Problem};
 use super::{
     NativeCaptureRoot, NativeInstances, NativeOperationUnavailable, PackageAction,

@@ -398,59 +398,35 @@ fn each_renium_process(
     access: u32,
     mut visit: impl FnMut(u32, &str, windows_sys::Win32::Foundation::HANDLE),
 ) {
-    use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
 
-    // SAFETY: CreateToolhelp32Snapshot returns a handle that is checked below.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
-    // SAFETY: all-zero is a valid initial PROCESSENTRY32W before dwSize is set.
-    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-    // SAFETY: snapshot and entry are valid for process enumeration.
-    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     let current = std::process::id();
-    while has_entry {
-        let length = entry
-            .szExeFile
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_ascii_lowercase();
-        let pid = entry.th32ProcessID;
-        if pid != current && (name == "rbx.exe" || name == "renium.exe") {
-            // SAFETY: OpenProcess returns a new handle or null; it is closed below.
-            let handle = unsafe { OpenProcess(access, 0, pid) };
-            let mut image = String::new();
-            if !handle.is_null() {
-                let mut buffer = vec![0u16; 32768];
-                let mut size = buffer.len() as u32;
-                // SAFETY: the buffer and size describe a valid writable UTF-16 buffer.
-                let queried = unsafe {
-                    QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size)
-                };
-                if queried != 0 {
-                    image = String::from_utf16_lossy(&buffer[..size as usize]);
-                }
-            }
-            visit(pid, &image, handle);
-            if !handle.is_null() {
-                // SAFETY: the handle came from OpenProcess above.
-                unsafe { CloseHandle(handle) };
+    let is_renium = |name: &str| ["rbx.exe", "renium.exe"].contains(&&*name.to_ascii_lowercase());
+    for process in crate::system::processes::running().unwrap_or_default() {
+        let pid = process.pid;
+        if pid == current || !is_renium(&process.name) {
+            continue;
+        }
+        // SAFETY: OpenProcess returns a new handle or null; it is closed below.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        let mut image = String::new();
+        if !handle.is_null() {
+            let mut buffer = vec![0u16; 32768];
+            let mut size = buffer.len() as u32;
+            // SAFETY: the buffer and size describe a valid writable UTF-16 buffer.
+            let queried =
+                unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
+            if queried != 0 {
+                image = String::from_utf16_lossy(&buffer[..size as usize]);
             }
         }
-        // SAFETY: snapshot and entry stay valid for the whole enumeration.
-        has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        visit(pid, &image, handle);
+        if !handle.is_null() {
+            // SAFETY: the handle came from OpenProcess above.
+            unsafe { CloseHandle(handle) };
+        }
     }
-    // SAFETY: the snapshot handle came from CreateToolhelp32Snapshot above.
-    unsafe { CloseHandle(snapshot) };
 }
 
 /// Every running `rbx.exe` and `renium.exe` but this one, with its image path.

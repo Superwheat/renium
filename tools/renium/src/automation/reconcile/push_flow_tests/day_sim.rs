@@ -3313,6 +3313,43 @@ fn a_script_the_files_deleted_stays_away_when_the_place_studio_saved_it_in_opens
 }
 
 #[test]
+fn a_deleted_instance_stays_away_that_studio_got_while_its_store_was_gone() -> Result<()> {
+    for class in ["Folder", "ModuleScript"] {
+        let fixture = day_fixture()?;
+        let mut day = day_of(&fixture, &[("tool", "Tool", "ModuleScript", "root")])?;
+        let store = day.root.join(&day.scopes["ReplicatedStorage"][0]);
+        let had = fs::read(&store)?;
+        fs::remove_file(&store)?;
+        let source = Some("return 2\n".to_string());
+        let grip = Node {
+            name: "Grip".into(),
+            class: class.into(),
+            parent: Some("root".into()),
+            source: source.clone().filter(|_| class == "ModuleScript"),
+            value: None,
+            attributes: BTreeMap::new(),
+        };
+        {
+            let nodes = &mut day.studio.borrow_mut().nodes;
+            nodes.insert("grip".into(), grip);
+            nodes.get_mut("tool").unwrap().source = source;
+        }
+        day.save()?;
+        day.run("ps --replace-studio")?;
+        fs::write(&store, had)?;
+        day.run("lon")?;
+        day.studio.borrow_mut().nodes.remove("grip");
+        day.run("pl")?;
+        day.reopen()?;
+        day.run("lon")?;
+        let grip = |names: &Vec<String>| names.last().is_some_and(|name| name == "Grip");
+        assert!(!day.places()?.iter().any(grip), "{class}");
+        assert!(!day.studio.borrow().nodes.contains_key("grip"), "{class}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_contested_script_in_a_folder_from_another_service_stays_contested() -> Result<()> {
     for command in ["ps", "lon"] {
         let fixture = day_fixture()?;
@@ -3834,6 +3871,43 @@ fn what_a_pull_of_one_service_took_out_stays_when_its_place_opens_again() -> Res
     Ok(())
 }
 
+/// A pull of one service has no name for what the files moved to another, so it
+/// leaves the reference that Studio's new instance has to it empty.
+#[test]
+fn what_a_pull_took_with_an_empty_reference_stays_deleted() -> Result<()> {
+    for command in ["ps", "lon"] {
+        let fixture = day_fixture()?;
+        let below = [
+            ("tool", "Tool", "ModuleScript", "root"),
+            ("level", "Level", "Folder", "tool"),
+        ];
+        let mut day = day_of(&fixture, &below)?;
+        let source = day.root.join("src");
+        fs::create_dir_all(source.join("ServerStorage"))?;
+        fs::rename(
+            source.join("ReplicatedStorage/Tool"),
+            source.join("ServerStorage/Tool"),
+        )?;
+        let refers = Node {
+            name: "Refers".into(),
+            class: "ObjectValue".into(),
+            parent: Some("root".into()),
+            value: Some("level".into()),
+            attributes: BTreeMap::new(),
+            source: None,
+        };
+        (day.studio.borrow_mut().nodes).insert("refers".into(), refers);
+        day.run("pl ReplicatedStorage")?;
+        day.studio.borrow_mut().nodes.remove("refers");
+        day.run(command)?;
+        let [files, studio] = day.stand()?;
+        assert!(studio.contains("ServerStorage/Tool/Level"), "{command}");
+        assert!(!studio.contains("ReplicatedStorage/Refers"), "{command}");
+        assert!(command == "ps" || files == studio, "{files:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_script_left_below_one_that_moved_goes_with_what_was_above_them() -> Result<()> {
     for command in ["ps", "lon"] {
@@ -3937,12 +4011,12 @@ fn run_day(seed: u64, [ahead, older]: [bool; 2], log: &mut Vec<String>) -> Resul
 
 #[test]
 fn seeded_days_of_edits_and_commands_lose_nothing_without_a_word() {
-    const FAILED: [u64; 44] = [
+    const FAILED: [u64; 45] = [
         95, 154, 186, 247, 318, 524, 587, 894, 1136, 1429, 1983, 2068, 2841, 30249, 32023, 5000292,
         6000119, 6000228, 6000538, 6001484, 6001503, 996000210, 997100899, 1000000704, 1001000270,
         1001000539, 1002000305, 1002000701, 1003002896, 1006005260, 6000108, 6000324, 6000364,
         6000443, 6000589, 7200486, 7400162, 7400167, 7400332, 7800196, 7900406, 7900548, 8100485,
-        1006014513,
+        1006014513, 1203000072,
     ];
     run_seeds_and(60, &FAILED, |seed, log| {
         run_day(seed, [false; 2], log).map_err(|error| format!("{error:#}"))

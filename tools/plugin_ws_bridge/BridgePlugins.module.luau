@@ -72,7 +72,7 @@ local function lineOf(item): string
 	local object = item.object
 	local text = string.gsub(item.text, "%s*\n%s*", " / ")
 	if #text > TEXT_CHARS then
-		text = `{string.sub(text, 1, utf8.offset(text, -1, TEXT_CHARS) - 1)}...`
+		text = `{string.sub(text, 1, utf8.offset(text, 0, TEXT_CHARS) - 1)}...`
 	end
 	local kind = if object:IsA("TextBox") then " [box]" elseif takesInput(object) then " [button]" else ""
 	local said = if text ~= item.name and (text ~= "" or object:IsA("TextBox")) then ` "{text}"` else ""

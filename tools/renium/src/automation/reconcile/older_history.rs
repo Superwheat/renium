@@ -210,7 +210,6 @@ mod tests {
         assert!(refused.to_string().contains("changed outside rbx since"));
         let whole = sync_entry_file(&root, Path::new("src"), "3-c", Path::new("src/A.luau"))?;
         assert_eq!(whole.bytes, b"two");
-        fs::remove_dir_all(root)?;
         Ok(())
     }
 }
