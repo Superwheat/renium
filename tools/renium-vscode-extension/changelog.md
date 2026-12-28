@@ -58,6 +58,7 @@
 - **Reading the console and ending tests of big games.** In a game with 1,174 scripts and about 500 errors on Windows, `rbx con --all --limit 2000` takes about 1 s (was about 20 s), and `rbx play -x` 3 to 5 s (was 10 to 17 s).
 - **Less work in the background on Windows.** Finding the running Studios no longer looks at every thread of the computer. With 760 programs open it takes 0.1 ms instead of 15 ms, twice a second while the sound mode is on and some thirty times a second while a test starts. A Studio with `rbx fps unlock` no longer has a file rewritten five times a second.
 - **Errors of Roblox's own chat.** The one it writes at the start of some tests takes one line now and says that it is not the game's.
+- **Tests with separate saves on a Mac.** `--saves copy`, `--saves fresh`, `--seed`, and `--block-http` of `rbx play` and `rbx test` work on Macs with an Apple chip too: the game reads its real saves, and what it writes stays in a throwaway copy. Before, Renium refused them there.
 
 ### Bug fixes
 
