@@ -19,7 +19,7 @@ A page per kind of work: the calls that work best, the numbers agents get wrong,
 
 ## What to check, and when to stop
 
-Do what was asked and nothing more: no feature, text or scenery of your own. How an asked thing looks and answers belongs to it and has to be finished, not a first draft:
+Do what was asked and nothing more: no feature, text or scenery of your own. How an asked thing looks and answers belongs to it and has to be finished, not a first draft. That is a few more parts and lines in the first write, no script and no test round of its own:
 
 - Several shapes instead of one block, a rim or trim on what is large, two or three colors that go together and one accent, a material where a face is wide. Strong colors and Neon only on small things.
 - What a player does shows at once where it happens: the pad they reach lights up, the one they hit flinches, what they cannot buy is gray.

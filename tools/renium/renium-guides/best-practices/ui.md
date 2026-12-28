@@ -7,6 +7,7 @@ Good: it looks like the game's other screens and works on the smallest phone.
    - A design: `mip StarterGui -m design/Shop.html --push` builds the HTML page; its `notes` name what is left. Then connect the buttons.
 2. Build for the phone first: centered, `Size` `[1,-16,1,-16]` with a `UISizeConstraint` at the PC size, long content in a ScrollingFrame, `DisplayOrder` above the HUD.
    - What a finger taps is at least 44x44 px, `TextSize` at least 14.
+   - The smallest phone leaves a window 264 px of height: in a card the texts have their fixed lines and the picture gets what is left (`UIFlexItem`, or a size in scale), so nothing overlaps there.
    - A phone hides the scroll bar: let the edge of a list cut a row through its picture or button, so one sees that it goes on.
    - On the PC as large as the game's other windows, with the same margin on all four sides. Buttons and text fill the width of their card.
    - One action stands out, the others are quieter. Price, owned, equipped and cannot afford look different at a glance.
