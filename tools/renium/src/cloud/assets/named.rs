@@ -451,8 +451,10 @@ pub(crate) fn script_faults(texts: &[(&str, &str)]) -> Vec<String> {
 /// The type of the asset `id`, which an insert is to put into Studio, refused
 /// where it is not the type `wanted`.
 pub(crate) fn inserted_kind(id: u64, wanted: Option<&str>) -> Result<String> {
-    let asset =
-        Asset::of(id).with_context(|| format!("Could not ask Roblox what asset {id} is"))?;
+    // Without an answer nothing is inserted, so a slow one gets a second try.
+    let asset = Asset::of(id)
+        .or_else(|_| Asset::of(id))
+        .with_context(|| format!("Could not ask Roblox what asset {id} is"))?;
     let Some(asset) = asset else {
         bail!("Roblox has no asset {id}; `rbx as \"TEXT\"` finds ones to insert");
     };

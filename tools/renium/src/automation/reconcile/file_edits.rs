@@ -110,9 +110,12 @@ pub(super) fn held_at_last_sync(
             .hashes
             .get(path)
             .is_some_and(|digest| digest == "link"),
-        Some(SnapshotEntry::File(bytes)) => files
-            .digest(path)
-            .is_some_and(|digest| bytes.sha256() == digest || holds_digest(path, bytes, digest)),
+        Some(SnapshotEntry::File(bytes)) => {
+            files
+                .digest(path)
+                .is_some_and(|digest| bytes.sha256() == digest || holds_digest(path, bytes, digest))
+                || files.had_text(path, bytes)
+        }
     }
 }
 
@@ -200,7 +203,10 @@ pub(super) fn last_sync_of(
             named.map(SnapshotEntry::file).or_else(|| held.cloned())
         } else if held_at_last_sync(files, path, file) {
             continue;
-        } else if let Some(synced) = (!is_source_path(path)).then(|| files.kept(path)).flatten() {
+        } else if let Some(synced) = match is_source_path(path) {
+            true => files.kept_script(path),
+            false => files.kept(path),
+        } {
             Some(SnapshotEntry::file(synced))
         } else if !is_store_path(path) {
             lost.extend(files.hashes.contains_key(path).then(|| path.clone()));

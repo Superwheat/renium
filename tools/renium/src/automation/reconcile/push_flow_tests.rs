@@ -5250,6 +5250,12 @@ fn a_plain_push_sends_the_file_edits_and_leaves_studios_own_changes_alone() -> R
             Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
         ),
         of_script(["1\n2\n3\n", "one\n2\n3\n", "1\n2\nthree\n"], None),
+        // A program left the lines of the file with ends of both kinds.
+        of_script(["1\r\n2\n", "one\r\n2\n", "1\n2\n"], None),
+        of_script(
+            ["1\r\n2\n3\n", "one\r\n2\n3\n", "1\n2\nthree\n"],
+            Some("src/ReplicatedStorage/Shared.luau changed on both sides"),
+        ),
         of_script(["one\n", "one\n", ""], None),
         of_script(
             ["one\n", "files\n", ""],

@@ -650,18 +650,16 @@ fn settle_owners(
             continue;
         }
         let files = files_of(&owner.source);
-        // Its store holds the rest of what the files give there.
-        let store = service_settings_path(files);
-        let store = Some(store).filter(|store| store.is_file());
-        let mut lacks = |kind, note| {
-            let paths = std::iter::once(files.to_path_buf()).chain(store.clone());
-            plan.unheld
-                .extend(paths.zip([note, None]).map(|(path, note)| Unheld {
-                    service: service.to_string(),
-                    path,
-                    kind,
-                    note,
-                }));
+        // Its stores hold the rest of what the files give there.
+        let mut paths = crate::project::storage::stores_below(&loaded.root, &owner.target)?;
+        paths.insert(0, files.to_path_buf());
+        let mut lacks = |kind, mut note: Option<String>| {
+            plan.unheld.extend(paths.drain(..).map(|path| Unheld {
+                service: service.to_string(),
+                path,
+                kind,
+                note: note.take(),
+            }));
         };
         if last_sync.is_some_and(|last| !last.held_below(&loaded.root, files)) {
             lacks(UnheldKind::Unsent, None);

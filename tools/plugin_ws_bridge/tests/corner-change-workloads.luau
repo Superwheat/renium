@@ -2444,7 +2444,11 @@ do
 				"a retained proof keeps the native lease armed for the next push")
 			assert(localScript.AttributeChanged:Count() == 0, "cached equality retained per-instance listeners")
 			assert(observer.getState({ start = false, verifyPushProof = proof }).pushProofMatches)
-			if mode == "attribute" then relay.Changed:Fire(localScript)
+			if mode == "attribute" then
+				local before = observer.attributeGeneration("ReplicatedStorage")
+				relay.Changed:Fire(localScript)
+				assert(observer.attributeGeneration("ReplicatedStorage") > before,
+					"a copy of the service from before an attribute change passed for the newest")
 			elseif mode == "property" then contentGeneration += 1
 			elseif mode == "document" then documents[localScript] = "outside edit"
 			elseif mode == "close" then documents = {}

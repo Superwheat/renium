@@ -15,7 +15,7 @@ use crate::bytecode::acquire_settings_file_locks;
 use crate::rbx::model::is_service_class;
 use crate::system::files::{
     SERVICE_SETTINGS_FILE_NAME, absolutize_for_daemon, create_unique_directory,
-    exact_path_key as path_slash, path_key,
+    exact_path_key as path_slash, path_key, sanitize_name,
 };
 
 use super::config::LoadedProject;
@@ -28,11 +28,20 @@ struct StoreLayout {
     mapped: Vec<(PathBuf, PathBuf)>,
     /// The command that searched its folders for stores at their old places.
     searched: Option<u64>,
+    /// Whether it is only a part of the project that maps it.
+    nested: bool,
+}
+
+impl StoreLayout {
+    /// Whether the thread works for this project, where several hold a path.
+    fn is_selected(&self, project: Option<&PathBuf>) -> bool {
+        project == Some(&self.loaded.path)
+    }
 }
 
 static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new();
 
-pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
+pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     super::config::validate_relative_portable_path(&loaded.project.source_root, "sourceRoot")?;
     let mut layout = StoreLayout {
         loaded: Arc::new(loaded.clone()),
@@ -40,22 +49,15 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
         source: absolutize_for_daemon(&loaded.root.join(&loaded.project.source_root)),
         mapped: Vec::new(),
         searched: crate::app::context::command(),
+        nested,
     };
     let instances = layout.project.join("instances");
     if layout.source.starts_with(&instances) || instances.starts_with(&layout.source) {
         bail!("sourceRoot must be separate from the project's instances directory");
     }
-    let sources = super::config::project_tree_nodes(&loaded.project.tree)
-        .into_iter()
-        .filter_map(|(target, node)| node.path.map(|source| (target, source)))
-        .chain(
-            loaded
-                .project
-                .mounts
-                .iter()
-                .map(|mount| (mount.target.segments(), mount.source.clone())),
-        );
-    for (target, source) in sources {
+    let mut moves = Vec::new();
+    for mapped in super::config::mapped_parts(loaded)? {
+        let (target, source) = (mapped.target, mapped.source);
         if source.starts_with("..") {
             let (source, target) = (path_slash(&source), target.join("."));
             bail!(
@@ -65,7 +67,7 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
         }
         super::config::validate_relative_portable_path(&source, "tree source")?;
         let named = path_slash(&source);
-        let source = absolutize_for_daemon(&loaded.root.join(source));
+        let source = absolutize_for_daemon(&mapped.root.join(source));
         if source.is_file() || (!source.is_dir() && source.extension().is_some()) {
             continue;
         }
@@ -75,21 +77,14 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
                 target.join(".")
             );
         }
-        let mut store = instances.clone();
-        for segment in &target {
-            store.push(crate::system::files::sanitize_name(segment));
-        }
-        let mut name = store
-            .file_name()
-            .context("Mapped store has no name")?
-            .to_os_string();
-        name.push(".renium");
-        store.set_file_name(name);
+        let store = store_at(&instances, &target).context("Mapped store has no name")?;
         if target.len() > 1 || source != layout.source.join(store.file_stem().unwrap_or_default()) {
+            // A library once had the stores of what it maps.
+            let old = store_at(&mapped.root.join("instances"), &target[mapped.above..]);
+            moves.extend(old.map(|old| (old, store.clone())));
             layout.mapped.push((source, store));
         }
     }
-    keep_stores_of_outer(&mut layout);
     // A command loads its project a dozen times, and searches it once.
     let known = layout_for_source(&layout.source).filter(|known| {
         (&known.project, &known.mapped) == (&layout.project, &layout.mapped)
@@ -97,29 +92,35 @@ pub(crate) fn prepare(loaded: &LoadedProject) -> Result<()> {
             && known.searched == layout.searched
     });
     if known.is_none() {
-        migrate_legacy_stores(&layout)?;
+        migrate_legacy_stores(&layout, moves)?;
     }
     let mut layouts = LAYOUTS
         .get_or_init(Default::default)
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    layouts.retain(|_, previous| previous.project != layout.project);
+    layouts.retain(|_, previous| {
+        let same = previous.project == layout.project;
+        layout.nested &= !same || previous.nested;
+        !same
+    });
     layouts.insert(path_key(&layout.source), layout);
     Ok(())
 }
 
-/// A folder that a project around this one maps has its store in it, where
-/// that project keeps it, unless this project alone has one of it.
-fn keep_stores_of_outer(layout: &mut StoreLayout) {
-    if layout.mapped.is_empty() || !super::config::is_mapped_from_around(&layout.loaded) {
-        return;
-    }
-    for (source, store) in &mut layout.mapped {
-        let held = source.join(SERVICE_SETTINGS_FILE_NAME);
-        if held.is_file() || !store.is_file() {
-            *store = held;
-        }
-    }
+/// The store of the instance at `target` in a project's `instances` folder.
+fn store_at(instances: &Path, target: &[String]) -> Option<PathBuf> {
+    let (name, above) = target.split_last()?;
+    let mut folder = instances.to_path_buf();
+    folder.extend(above.iter().map(|name| sanitize_name(name)));
+    Some(store_file(&folder, sanitize_name(name).as_ref()))
+}
+
+/// The stores of what the project at `root` maps at `target` and in it.
+pub(crate) fn stores_below(root: &Path, target: &[String]) -> Result<Vec<PathBuf>> {
+    let own = store_at(&root.join("instances"), target).context("A store needs a target")?;
+    let mut stores = store_files(root)?;
+    stores.retain(|store| *store == own || store.starts_with(own.with_extension("")));
+    Ok(stores)
 }
 
 /// Whether a loaded project maps the folder of the project file at `path`.
@@ -158,6 +159,7 @@ pub(crate) fn project_roots() -> Vec<PathBuf> {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .filter(|layout| !layout.nested)
             .map(|layout| layout.project.clone())
             .collect()
     })
@@ -172,12 +174,14 @@ pub(crate) fn project_of(path: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     }
     let key = path_key(&path);
     let layouts = LAYOUTS.get()?.read().unwrap_or_else(|e| e.into_inner());
-    let depth = |layout: &&StoreLayout| layout.project.components().count();
+    let depth = |layout: &StoreLayout| layout.project.components().count();
+    let selected = crate::app::context::project_override();
     let layout = layouts
         .values()
+        .filter(|layout| !layout.nested)
         .filter(|layout| key.starts_with(&format!("{}/", path_key(&layout.project))))
-        .max_by_key(depth)?;
-    let inside = path.components().skip(depth(&layout)).collect();
+        .max_by_key(|layout| (layout.is_selected(selected.as_ref()), depth(layout)))?;
+    let inside = path.components().skip(depth(layout)).collect();
     Some((layout.project.clone(), layout.source.clone(), inside))
 }
 
@@ -390,10 +394,13 @@ pub(crate) fn settings_path(service_dir: &Path) -> Option<PathBuf> {
     let absolute = absolutize_for_daemon(service_dir);
     if let Some(layouts) = LAYOUTS.get() {
         let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, store)) = layouts
+        let selected = crate::app::context::project_override();
+        let key = path_key(&absolute);
+        if let Some((_, (_, store))) = layouts
             .values()
-            .flat_map(|layout| &layout.mapped)
-            .find(|(source, _)| path_key(source) == path_key(&absolute))
+            .flat_map(|layout| layout.mapped.iter().map(move |mapped| (layout, mapped)))
+            .filter(|(_, (source, _))| path_key(source) == key)
+            .max_by_key(|(layout, _)| (layout.is_selected(selected.as_ref()), !layout.nested))
         {
             return Some(store.clone());
         }
@@ -509,8 +516,8 @@ pub(crate) fn service_directories(source: &Path) -> Result<Vec<PathBuf>> {
     Ok(services.iter().map(|name| source.join(name)).collect())
 }
 
-fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
-    let mut moves = Vec::new();
+fn migrate_legacy_stores(layout: &StoreLayout, mut moves: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    moves.retain(|(old, new)| old != new && old.is_file());
     for entry in if layout.source.is_dir() {
         Some(fs::read_dir(&layout.source)?)
     } else {
@@ -549,13 +556,13 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
             olds.push(store_file(&layout.project.join("instances"), name));
         }
         for old in olds {
-            if old.is_file() && !moves.iter().any(|(path, _)| path == &old) {
+            if old.is_file() && old != *store && !moves.iter().any(|(path, _)| path == &old) {
                 moves.push((old, store.clone()));
             }
         }
     }
-    moves.retain(|(old, new)| old != new);
-    if moves.is_empty() {
+    // A library that a project around it maps leaves that one its stores.
+    if moves.is_empty() || !layout.nested && super::config::is_mapped_from_around(&layout.loaded) {
         return Ok(());
     }
     // Lock both layouts so two CLI/daemon loads can resume the same migration.
@@ -723,7 +730,7 @@ mod tests {
         assert_eq!(fs::read(&script)?, b"print('preserved')\n");
         // A process interrupted after publishing can leave an equal old copy.
         fs::write(&old, fs::read(&new)?)?;
-        prepare(&loaded)?;
+        prepare(&loaded, false)?;
         assert!(!old.exists());
         let other = root.join("places/other");
         fs::create_dir_all(&other)?;
@@ -782,61 +789,74 @@ mod tests {
         Ok(())
     }
 
-    /// A library with a project file of its own keeps its stores where the
-    /// project around it has them, whichever of the two is loaded first.
+    /// The project that maps a library has the store of it, whichever of the
+    /// two is loaded first.
     #[test]
-    fn a_library_loaded_alone_leaves_the_stores_of_the_project_around_it() -> Result<()> {
+    fn the_store_of_a_library_lies_with_the_project_that_maps_it() -> Result<()> {
         let root = fixture()?;
         let _cleanup = OnDrop::new(|| {
             forget(&root);
             let _ = fs::remove_dir_all(&root);
         });
         let library = root.join("src/lib");
+        let (files, below) = (library.join("src"), library.join("src/Sub"));
         let write = |file: &Path, text: Value| fs::write(file, text.to_string());
-        fs::create_dir_all(library.join("src/Sub"))?;
+        fs::create_dir_all(&below)?;
+        fs::create_dir_all(library.join("instances"))?;
         write(
             &library.join("default.project.json"),
             json!({"name": "Lib", "tree": {"$path": "src", "Below": {"$path": "src/Sub"}}}),
         )?;
         let project = root.join("renium.project.jsonc");
-        let maps = |lib: &str| json!({"schemaVersion": 1, "mounts": [{"source": lib, "target": "ReplicatedStorage.Lib"}]});
-        let stores = ["src", "src/Sub"].map(|folder| library.join(folder));
-        let stores = stores.map(|folder| (folder.join(SERVICE_SETTINGS_FILE_NAME), folder));
-        let alone = || config::load_project(None, Some(&stores[0].1));
+        let maps = |lib: &str| {
+            json!({
+                "schemaVersion": 1,
+                "mounts": [{"source": lib, "target": "ReplicatedStorage.Lib"}],
+                "syncRules": [{"pattern": "**/*.project.json", "use": "nested-project"}],
+            })
+        };
+        let olds = [
+            files.join(SERVICE_SETTINGS_FILE_NAME),
+            library.join("instances/Below.renium"),
+        ];
+        let stores = ["Lib", "Lib/Below"]
+            .map(|name| root.join(format!("instances/ReplicatedStorage/{name}.renium")));
+        let hold = || olds.iter().try_for_each(|old| fs::write(old, "held"));
         for lib in ["src/lib", "src/lib/default.project.json"] {
             write(&project, maps(lib))?;
-            for outer_first in [false, true] {
-                forget(&root);
-                for (store, _) in &stores {
-                    fs::write(store, "held")?;
+            forget(&root);
+            hold()?;
+            assert_eq!(config::load_project(None, Some(&files))?.root, library);
+            assert!(olds.iter().all(|old| old.is_file()), "{lib}");
+            forget(&root);
+            let loaded = config::load_project(Some(&project), None)?;
+            assert!(olds.iter().all(|old| !old.exists()), "{lib}");
+            if lib == "src/lib" {
+                for folder in [&library, &files] {
+                    let staged = config::project_source_to_staged_relatives(&loaded, folder)?;
+                    assert_eq!(staged, [Path::new("ReplicatedStorage/Lib")]);
                 }
-                // Its files belong to the project a command runs for.
-                if outer_first {
-                    config::load_project(Some(&project), None)?;
-                    assert_eq!(alone()?.root, root);
-                }
-                assert_eq!(config::load_project(None, Some(&library))?.root, library);
-                for (store, folder) in &stores {
-                    assert_eq!(fs::read(store)?, b"held", "{lib} {outer_first}");
-                    assert_eq!(settings_path(folder).as_ref(), Some(store));
-                }
-                assert!(!library.join("instances").exists());
+            }
+            config::load_nested_project(&library.join("default.project.json"))?;
+            // Its files belong to the project a command runs for.
+            assert_eq!(config::load_project(None, Some(&files))?.root, root);
+            let found = stores_below(&root, &["ReplicatedStorage", "Lib"].map(Into::into))?;
+            assert!(found.len() == 2 && stores.iter().all(|store| found.contains(store)));
+            for (store, folder) in stores.iter().zip([&files, &below]) {
+                assert_eq!(settings_path(folder).as_ref(), Some(store));
+                assert_eq!(source_directory(store), *folder);
+                let held = project_of(&folder.join("In.luau")).context("The project has it")?;
+                assert_eq!(held.0, loaded.root);
+                assert_eq!(fs::read(store)?, b"held", "{lib}");
+                fs::remove_file(store)?;
             }
         }
-        // One that no project maps keeps its stores itself.
+        // One that no project maps has its store itself.
         write(&project, maps("src/other"))?;
         forget(&root);
-        alone()?;
-        assert!(stores.iter().all(|(store, _)| !store.exists()));
-        let own = stores.map(|(_, folder)| settings_path(&folder));
-        write(&project, maps("src/lib"))?;
-        config::load_project(Some(&project), None)?;
-        config::load_project(None, Some(&library))?;
-        for (path, folder) in own.iter().zip(["src", "src/Sub"]) {
-            let path = path.as_ref().context("The library maps the folder")?;
-            assert!(path.starts_with(library.join("instances")) && path.is_file());
-            assert_eq!(settings_path(&library.join(folder)).as_ref(), Some(path));
-        }
+        hold()?;
+        config::load_project(None, Some(&files))?;
+        assert!(!olds[0].exists() && olds[1].exists());
         Ok(())
     }
 

@@ -103,6 +103,8 @@ struct Round {
     joined: bool,
     restarted: bool,
     failed: Option<usize>,
+    /// How many of its changes in Edit could not be undone.
+    stay: usize,
 }
 
 struct Settled {
@@ -127,6 +129,32 @@ fn builds(code: &str) -> bool {
         .unwrap()
     });
     BUILDS.is_match(code)
+}
+
+/// Whether a step changes the place in Edit, which a check undoes when it ends.
+fn changes_edit(line: &Line) -> bool {
+    let Ok(Commands::ExecuteLuau(luau)) = queue::read(&line.args) else {
+        return false;
+    };
+    let code = luau.inline_code.or(luau.code).filter(|code| code != "-");
+    let code = code.or_else(|| line.stdin.clone());
+    luau.edit && code.is_none_or(|code| builds(&code))
+}
+
+/// The last step that Studio can undo. Two in a row that chunks made differ.
+const LAST_CHANGE: &str =
+    "local _, name = game:GetService('ChangeHistoryService'):GetCanUndo() return `[{name}]`";
+
+/// Undoes so many steps as long as each is one that a chunk made, and gives how
+/// many it left.
+fn undo(steps: usize) -> String {
+    format!(
+        "local history, left = game:GetService('ChangeHistoryService'), {steps} while left > 0 do local _, name = history:GetCanUndo() if name ~= 'rbx l' and name ~= 'rbx l ' then break end history:Undo() left -= 1 end return left"
+    )
+}
+
+fn in_edit(code: &str, place: &str) -> Vec<String> {
+    with_step_place(&["l", "--edit", code].map(str::to_owned), Some(place))
 }
 
 fn without_push(args: &mut Vec<String>) {
@@ -209,8 +237,11 @@ fn repeatable(line: &Line, cwd: &Path, playing: bool) -> Option<Line> {
                     (_, Some(file)) => std::fs::read_to_string(cwd.join(file)).ok()?,
                     _ => line.stdin.clone()?,
                 };
-                if builds(&code) {
-                    return None;
+                if builds(&code)
+                    && !luau.edit
+                    && let Some((at, _)) = step_subcommand(&args)
+                {
+                    args.insert(at + 1, "--edit".into());
                 }
             }
         }
@@ -456,7 +487,9 @@ fn joinable(steps: &[Line], place: &str) -> bool {
         .iter()
         .filter(|line| is_play_start_step(&line.args) && place_of(&line.args) == place);
     let first = starts.next();
+    let before = |line: &&Line| !is_play_start_step(&line.args);
     starts.next().is_none()
+        && !steps.iter().take_while(before).any(changes_edit)
         && first.is_some_and(|line| option_value(&line.args, &OWN_SESSION).is_empty())
 }
 
@@ -488,6 +521,7 @@ fn play_round(
     let mut round = Round::default();
     let mut mine = OwnedSteps::default();
     let mut found: HashMap<String, Found> = HashMap::new();
+    let mut changed: HashMap<String, usize> = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         let mut args = step.args.clone();
         let place = place_of(&args);
@@ -544,7 +578,12 @@ fn play_round(
             });
             continue;
         }
+        let last_change = |exec: &mut Exec| exec(&in_edit(LAST_CHANGE, &place), None, false).text;
+        let before = changes_edit(step).then(|| last_change(exec));
         let answered = answer(exec, &mut mine, args, step.stdin.as_deref());
+        if before.is_some_and(|before| before != last_change(exec)) {
+            *changed.entry(place.clone()).or_default() += 1;
+        }
         let failed = answered.facts.is_none();
         let sees = matches!(
             step_kind(&answered.args),
@@ -580,6 +619,10 @@ fn play_round(
     for end in mine.endings() {
         exec(&end, None, true);
     }
+    for (place, steps) in changed {
+        let undone = exec(&in_edit(&undo(steps), &place), None, true);
+        round.stay += undone.text.trim().parse().unwrap_or(steps);
+    }
     Ok(round)
 }
 
@@ -587,6 +630,16 @@ impl Round {
     fn facts(&self, steps: usize) -> Vec<Option<String>> {
         let facts = self.answers.iter().take(steps);
         facts.map(|answer| answer.facts.clone()).collect()
+    }
+
+    fn stays(&self) -> String {
+        match self.stay {
+            0 => String::new(),
+            stay => format!(
+                "\nNot undone in Edit, since the place was changed otherwise meanwhile: {}",
+                counted(stay, "change")
+            ),
+        }
     }
 
     fn errors(&self) -> Vec<String> {
@@ -765,6 +818,9 @@ pub(super) fn keep(mut check: Check, mut ran: Vec<Ran>, open: &Open, cwd: &Path)
             counted(check.errors.len(), "error"),
             check.errors.join("; ")
         );
+    }
+    if check.steps.iter().any(changes_edit) {
+        text += "\nIt undoes its changes in Edit after each run; those of this call stay";
     }
     Ok(text + &left_out(&left))
 }
@@ -997,6 +1053,7 @@ impl Server {
                 ""
             }
         );
+        let unpushed = unpushed + &settled.round.stays();
         let answers = &settled.round.answers;
         let new = |error: &&String| {
             let key = checks::error_key(error);
@@ -1311,6 +1368,8 @@ mod tests {
         broken: bool,
         separate: bool,
         raises: bool,
+        /// How many changes in Edit Studio can undo.
+        changes: usize,
         log: Vec<String>,
     }
 
@@ -1350,6 +1409,15 @@ mod tests {
                     if self.raises { error } else { "{}" }.into()
                 }
                 "sc" => r#"{"path":"a.png"}"#.into(),
+                "l" if command.contains("SetAttribute") => {
+                    self.changes += 1;
+                    "ok".into()
+                }
+                "l" if command.contains("history:Undo()") => {
+                    self.changes = 0;
+                    "0".into()
+                }
+                "l" if command.contains("GetCanUndo") => format!("[{}]", self.changes),
                 "l" => format!(r#"{{"Coins":{},"at":{}}}"#, self.coins, self.clock),
                 _ => String::new(),
             };
@@ -1496,12 +1564,36 @@ mod tests {
     }
 
     #[test]
+    fn what_a_check_changes_in_edit_is_in_its_play_and_undone_after_it() {
+        let mut game = Game {
+            coins: 100,
+            running: true,
+            ..Game::default()
+        };
+        let steps = [
+            line("l --edit workspace:SetAttribute('Test',1)", Some("ok")),
+            line("play -s", Some("")),
+            line("l --server coins", Some(r#"{"Coins":100,"at":<varies>}"#)),
+            line("play -x", Some("")),
+        ];
+        let settled = game.settled(&steps, false).unwrap();
+        assert!(settled.differences.is_empty(), "{:?}", settled.differences);
+        assert_eq!((game.starts(), settled.round.stay), (1, 0));
+        assert_eq!(game.changes, 0);
+        assert!(game.log.last().unwrap().contains("history:Undo()"));
+        for code in [LAST_CHANGE, &undo(2)] {
+            crate::studio::automation::validate_luau_syntax(code).unwrap();
+        }
+    }
+
+    #[test]
     fn a_check_leaves_out_edits_pushes_and_the_names_of_captures() {
         let ran = [
             "se src/A.luau",
             "sr A",
             "l --edit Instance.new('Part',workspace)",
             "l --edit return(#workspace:GetChildren())",
+            "l workspace:SetAttribute('Test',1)",
             "sc --frames-ms 0 --run Instance.new('Part',workspace)",
             "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
             "test --push A.luau B.luau --until X --shot a.png -t 5",
@@ -1528,7 +1620,9 @@ mod tests {
         assert_eq!(
             kept.collect::<Vec<_>>(),
             [
+                "l --edit Instance.new('Part',workspace)",
                 "l --edit return(#workspace:GetChildren())",
+                "l --edit workspace:SetAttribute('Test',1)",
                 "sc --frames-ms 0,90 --run workspace.Fire:Emit(9)",
                 "test --until X -t 5 --shot",
                 "play -r --device iPad --saves copy",
@@ -1541,7 +1635,7 @@ mod tests {
                 "play -x",
             ]
         );
-        assert_eq!(left, [1, 2, 3, 5, 15]);
+        assert_eq!(left, [1, 2, 6, 16]);
 
         let root = crate::tests::support::temp_dir("typed-check");
         std::fs::write(root.join("renium.project.jsonc"), "{\"schemaVersion\": 1}").unwrap();

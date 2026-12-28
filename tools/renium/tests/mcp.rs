@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 const RENIUM: &str = env!("CARGO_BIN_EXE_renium");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A scratch folder that is also the home of every process started in it,
 /// so the agent configs of the real home are never touched, the user's
@@ -29,6 +31,8 @@ impl Scratch {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(RENIUM);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         command
             .args(args)
             .current_dir(&self.0)

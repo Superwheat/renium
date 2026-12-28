@@ -2043,6 +2043,11 @@ fn source_to_staged_into(
                 staged.extend(relative.components().take(depth - 1));
                 staged.push(nested_project_name(&nested));
             }
+            // The folder of a library stands for the instance that it makes.
+            if source == absolute_path(&nested.root) {
+                mapped.push(staged);
+                continue;
+            }
             source_to_staged_into(&nested, source, &staged, true, mapped)?;
         } else if relative.as_os_str().is_empty() {
             mapped.push(staged);
@@ -3202,8 +3207,65 @@ fn read_project(explicit: Option<&Path>, start: Option<&Path>) -> Result<Option<
         root,
         project,
     };
-    super::storage::prepare(&loaded)?;
+    super::storage::prepare(&loaded, false)?;
     Ok(Some(loaded))
+}
+
+/// A file or folder that a project maps, or a library in it does.
+#[derive(Clone)]
+pub(crate) struct MappedPart {
+    pub(crate) target: Vec<String>,
+    /// How many names of the target lead to the library.
+    pub(crate) above: usize,
+    /// The folder of the project file that names the source.
+    pub(crate) root: PathBuf,
+    pub(crate) source: PathBuf,
+}
+
+/// What a project maps. For a library, which has a project file of its own, it
+/// is what that one maps.
+pub(crate) fn mapped_parts(loaded: &LoadedProject) -> Result<Vec<MappedPart>> {
+    let own = |project: &ReniumProject, target: &[String], root: &Path| {
+        let nodes = project_tree_nodes(&project.tree).into_iter();
+        let nodes = nodes.filter_map(|(target, node)| Some((target, node.path?)));
+        let mounts = project.mounts.iter();
+        let mounts = mounts.map(|mount| (mount.target.segments(), mount.source.clone()));
+        let named = |(inside, source): (Vec<_>, _)| MappedPart {
+            target: [target, &inside].concat(),
+            above: target.len(),
+            root: root.to_path_buf(),
+            source,
+        };
+        nodes.chain(mounts).map(named).collect::<Vec<_>>()
+    };
+    let nests = maps_folder_projects(loaded)?;
+    let mut sources = own(&loaded.project, &[], &loaded.root);
+    let (mut next, mut read) = (0, HashSet::new());
+    while let Some(mapped) = sources.get(next).cloned() {
+        next += 1;
+        let source = mapped.root.join(&mapped.source);
+        let file = match default_project_in(&source) {
+            Some(file) if nests => file,
+            None if is_nested_project_path(&source) && source.is_file() => source,
+            _ => continue,
+        };
+        // What is wrong with it is told where the project is put together.
+        let library = load_project_schema(&file, convert_rojo_instance).ok();
+        let library = library.filter(|it| it.root.class_name.as_deref() != Some("DataModel"));
+        if let (Some(library), Some(root)) = (library, file.parent())
+            && read.insert(file.clone())
+        {
+            let mut inside = own(&library, &mapped.target, root);
+            inside.retain(|it| validate_relative_portable_path(&it.source, "").is_ok());
+            sources.append(&mut inside);
+            if root.join(&library.source_root).is_dir() {
+                next -= 1;
+                sources[next].root = root.to_path_buf();
+                sources[next].source = library.source_root;
+            }
+        }
+    }
+    Ok(sources)
 }
 
 /// Whether `outer` syncs the folder of the project file at `path`.
@@ -3246,7 +3308,7 @@ pub(crate) fn load_nested_project(path: &Path) -> Result<LoadedProject> {
         root,
         project,
     };
-    super::storage::prepare(&loaded)?;
+    super::storage::prepare(&loaded, true)?;
     Ok(loaded)
 }
 

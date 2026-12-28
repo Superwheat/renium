@@ -88,11 +88,14 @@ pub(crate) fn is_loopback_endpoint(address: &SocketAddr) -> bool {
     address.ip().is_loopback()
 }
 
+/// The connections of programs inside this computer: their own port, that of the
+/// other end, and the process. One that has ended stays listed for minutes, of
+/// process 0.
 #[cfg(windows)]
-fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
+fn windows_local_tcp_connections() -> Result<Vec<(u16, u16, u32)>> {
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID,
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
@@ -106,7 +109,7 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
                 &raw mut size,
                 0,
                 AF_INET as u32,
-                table_class,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
                 0,
             );
             match status {
@@ -119,12 +122,14 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
         // A program can use one port for a connection inside this computer and
         // for another to the internet, and only the first can be the bridge's.
+        let port = |number: u32| u16::from_be((number & 0xFFFF) as u16);
         Ok(rows
             .iter()
-            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127)
+            .filter(|row| row.dwLocalAddr.to_le_bytes()[0] == 127 && row.dwOwningPid != 0)
             .map(|row| {
                 (
-                    u16::from_be((row.dwLocalPort & 0xFFFF) as u16),
+                    port(row.dwLocalPort),
+                    port(row.dwRemotePort),
                     row.dwOwningPid,
                 )
             })
@@ -133,20 +138,11 @@ fn windows_local_tcp_connections(table_class: i32) -> Result<Vec<(u16, u32)>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn pid_for_tcp_connection(port: u16, _to: u16) -> Result<u32> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_ALL;
-
-    let mut pids = windows_local_tcp_connections(TCP_TABLE_OWNER_PID_ALL)?
-        .into_iter()
-        .filter_map(|(candidate, pid)| (candidate == port).then_some(pid))
-        .collect::<Vec<_>>();
-    pids.sort_unstable();
-    pids.dedup();
-    match pids.as_slice() {
-        [pid] => Ok(*pid),
-        [] => bail!("No TCP connection with local port {port} found"),
-        _ => bail!("Local TCP port {port} belongs to multiple processes"),
-    }
+pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
+    let mut connections = windows_local_tcp_connections()?.into_iter();
+    connections
+        .find_map(|(own, other, pid)| ((own, other) == (port, to)).then_some(pid))
+        .with_context(|| format!("No process owns the TCP connection on local port {port}"))
 }
 
 /// Whether a process of this user holds the connection from `port` to `to`:
@@ -353,14 +349,10 @@ pub(crate) fn pid_for_tcp_connection(port: u16, to: u16) -> Result<u32> {
 
 #[cfg(windows)]
 pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_OWNER_PID_CONNECTIONS;
-
-    let Ok(connections) = windows_local_tcp_connections(TCP_TABLE_OWNER_PID_CONNECTIONS) else {
-        return Vec::new();
-    };
+    let connections = windows_local_tcp_connections().unwrap_or_default();
     connections
         .into_iter()
-        .filter_map(|(port, owner)| (owner == pid).then_some(port))
+        .filter_map(|(port, _, owner)| (owner == pid).then_some(port))
         .collect()
 }
 
@@ -368,6 +360,29 @@ pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
 pub(crate) fn local_tcp_ports_owned_by_pid(pid: u32) -> Vec<u16> {
     let ports = sockets_of(pid).into_iter().map(|(own, ..)| own);
     ports.filter(|port| *port != 0).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{own_process_holds, pid_for_tcp_connection};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn a_connection_is_known_by_both_its_ends() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap().port();
+        let socket = TcpStream::connect(("127.0.0.1", to)).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let port = socket.local_addr().unwrap().port();
+        for (port, to) in [(port, to), (to, port)] {
+            assert_eq!(
+                pid_for_tcp_connection(port, to).unwrap(),
+                std::process::id()
+            );
+            assert!(own_process_holds(port, to));
+            assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -437,7 +452,7 @@ mod linux_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::{files_held_by, local_tcp_ports_owned_by_pid, pid_for_tcp_connection, sockets_of};
+    use super::{files_held_by, local_tcp_ports_owned_by_pid, sockets_of};
     use std::net::{TcpListener, TcpStream};
 
     #[test]
@@ -454,8 +469,6 @@ mod macos_tests {
             assert!(held.contains(&(to, 0, false)));
             let ports = local_tcp_ports_owned_by_pid(own);
             assert!(ports.contains(&port) && ports.contains(&to) && !ports.contains(&0));
-            assert_eq!(pid_for_tcp_connection(port, to).unwrap(), own);
-            assert!(pid_for_tcp_connection(port, to ^ 1).is_err());
             drop((socket, accepted));
         }
         assert!(sockets_of(u32::MAX).is_empty());

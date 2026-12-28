@@ -486,8 +486,14 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	-- what no service answers for (an instance entering a service from outside
 	-- every synced one, a tag created or retired). A proof copies the counts,
 	-- so a later one tells which services moved between the two.
-	-- `created` is the highest creation number a proof's probe took.
-	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1 }
+	-- `created` is the highest creation number a proof's probe took, and `events`
+	-- counts every attribute event of a service.
+	local proofLedger = { attributes = {}, tags = {}, unplaced = 0, created = -1, events = {} }
+	-- Own writes count too, and what comes while nothing is tracked: a copy of
+	-- the service taken before is out of date.
+	function api.attributeGeneration(serviceName: string): number
+		return proofLedger.events[serviceName] or 0
+	end
 	-- `pulled` is the proof of the last pull, which answers the next one through
 	-- the proofs of the pushes between them.
 	local proofNotes: { [string]: any } = { pulled = nil }
@@ -3960,6 +3966,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 
 	local function connectAttributeChanged(instance: Instance, serviceName: string): RBXScriptConnection
 		return instance.AttributeChanged:Connect(function(attributeName: string)
+			proofLedger.events[serviceName] = api.attributeGeneration(serviceName) + 1
 			if bulkExpectedProperties ~= nil then
 				if
 					activeBulkWrite ~= nil
@@ -4152,6 +4159,7 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 				proof.attributes.generation += 1
 			end
 			if proofService ~= nil then
+				proofLedger.events[proofService] = api.attributeGeneration(proofService) + 1
 				proofLedger.attributes[proofService] = (proofLedger.attributes[proofService] or 0) + 1
 				if held then
 					proof.attributeServices[proofService] = (proof.attributeServices[proofService] or 0) + 1

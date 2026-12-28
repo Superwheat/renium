@@ -418,6 +418,9 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
         .iter()
         .map(|group| {
             let mut line = console_line_start(group.entry);
+            if line.contains(CHAT_START) {
+                return format!("[error] {CHAT_START} (Roblox's own chat, not the game)");
+            }
             if group.same > 1 {
                 line.push_str(&format!(" (x{})", group.same));
             }
@@ -449,6 +452,8 @@ pub(super) fn play_console_lines(entries: &[Value], names: usize) -> ConsoleLine
 
 /// How Studio refuses DataStoreService in a place that was never published.
 const NO_STORES: &str = "You must publish this place to the web to access DataStore";
+/// What the chat that Roblox adds to a game says where its start came first.
+const CHAT_START: &str = "SetCore: CoreGuiChatConnections has not been registered";
 /// How the engine begins a message of a script of its own.
 const ROBLOX_SCRIPT: &str = "[Roblox][";
 
@@ -1024,6 +1029,13 @@ mod tests {
         let unpublished = [json!({ "type": "MessageError", "message": NO_STORES })];
         let line = play_console_lines(&unpublished, 3).text.concat();
         assert_eq!(line.contains("--saves copy"), super::super::SEPARATE_SAVES);
+        let chat = [json!({
+            "type": "MessageError",
+            "message": format!("Players.Player1.PlayerScripts.ChatScript:116: {CHAT_START}"),
+            "where": "Script 'Players.Player1.PlayerScripts.ChatScript', Line 104",
+        })];
+        let line = play_console_lines(&chat, 3).text.concat();
+        assert!(line.starts_with(&format!("[error] {CHAT_START}")) && !line.contains("Line"));
         let own = [("PlayerList", 5), ("TopBar", 48), ("TopBar", 48)].map(|(name, line)| {
             json!({
                 "type": "MessageError",
