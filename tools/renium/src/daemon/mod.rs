@@ -984,7 +984,18 @@ fn daemon_discovery_endpoint(value: &Value) -> Option<std::net::SocketAddr> {
 /// Whether `pid` is still the process that recorded `start_identity` for
 /// itself, not a later process the system gave the same number.
 pub(crate) fn is_recorded_process(pid: u32, start_identity: &str) -> bool {
-    is_process_alive(pid) && update::process_start_identity(pid).as_deref() == Some(start_identity)
+    holds_ports(pid) && update::process_start_identity(pid).as_deref() == Some(start_identity)
+}
+
+/// Whether the ports of the process `pid` can still be taken by it. On Linux
+/// a killed one runs nothing more once its first thread ended, and holds them
+/// until its last one did, which takes the time its memory does.
+fn holds_ports(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if linux_stat(pid).is_some_and(|stat| stat[17] != "1") {
+        return true;
+    }
+    is_process_alive(pid)
 }
 
 pub(crate) fn is_process_alive(pid: u32) -> bool {
@@ -1034,10 +1045,17 @@ fn unix_zombie(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn linux_state(pid: u32, wanted: char) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .is_some_and(|(_, state)| state.trim_start().starts_with(wanted))
-    })
+    linux_stat(pid).is_some_and(|stat| stat[0].starts_with(wanted))
+}
+
+/// What Linux tells of a process after its name: its state first, and the
+/// number of its threads at 17.
+#[cfg(target_os = "linux")]
+fn linux_stat(pid: u32) -> Option<Vec<String>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, told) = stat.rsplit_once(')')?;
+    let told = told.split_whitespace().map(str::to_string);
+    Some(told.collect()).filter(|told: &Vec<String>| told.len() > 17)
 }
 
 /// Whether a signal, such as that of Ctrl+Z, stopped a process until it is
@@ -2162,6 +2180,44 @@ mod named_daemon_port_tests {
         )
         .unwrap();
         assert_eq!(tried, [8840, 8790, 8800]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_process_is_recorded_until_its_last_thread_ended() {
+        extern "C" fn rest(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: waits for the signal that ends the process.
+            unsafe { libc::pause() };
+            std::ptr::null_mut()
+        }
+        // SAFETY: the child starts one thread, ends its first and is killed.
+        let child = unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                let mut thread = 0;
+                let none = std::ptr::null_mut();
+                libc::pthread_create(&raw mut thread, std::ptr::null(), rest, none);
+                libc::syscall(libc::SYS_exit, 0);
+            }
+            child
+        };
+        let pid = u32::try_from(child).unwrap();
+        let started = update::process_start_identity(pid).unwrap();
+        let becomes = |wanted: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !wanted() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            wanted()
+        };
+        let first_ended = becomes(&|| !is_process_alive(pid));
+        let held = is_recorded_process(pid, &started);
+        // SAFETY: the child is this test's own and is reaped below.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+        let ended = becomes(&|| !is_recorded_process(pid, &started));
+        // SAFETY: as above.
+        unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+        assert_eq!((first_ended, held, ended), (true, true, true));
     }
 
     #[test]

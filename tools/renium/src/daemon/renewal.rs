@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use super::{is_process_alive, memory, spawn_shared_daemon};
+use super::{holds_ports, memory, spawn_shared_daemon};
 use crate::app::output::log_global;
 use crate::app::update::{self, LifecycleLock};
 use crate::automation::State;
@@ -148,7 +148,7 @@ pub(super) fn take_over_from(before: u32) -> Result<LifecycleLock> {
     let started = Instant::now();
     loop {
         let late = started.elapsed() > TAKES_TO_END;
-        let gone = late || !is_process_alive(before);
+        let gone = late || !holds_ports(before);
         match gone.then(update::acquire_lifecycle_lock) {
             Some(lock) if late || lock.is_ok() => return lock,
             _ => std::thread::sleep(Duration::from_millis(5)),
