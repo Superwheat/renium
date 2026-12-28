@@ -37,11 +37,14 @@ impl Difference {
             .sum::<f64>()
             / (count - 1.0);
         let certain = certain[(turns.len().max(2) - 2).min(certain.len() - 1)];
+        let difference = b - a;
+        // One bad turn can hold all the slow frames of a variant.
+        let beyond = difference.abs() - typical * difference.signum();
         Self {
             a,
             b,
-            difference: b - a,
-            noise: certain * (spread / count).sqrt(),
+            difference,
+            noise: certain * (spread / count).sqrt() + beyond.max(0.0),
         }
     }
 
@@ -346,6 +349,15 @@ pub(super) fn add_memory(result: &mut Value, pairs: &[[Study; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_difference_that_only_one_turn_makes_is_noise() {
+        let turns = [(67.1, 71.7), (12.7, 11.1), (11.4, 8.8), (12.7, 9.8)];
+        let together = Difference::new((44.0, 22.0), &turns, &OF_MANY);
+        assert!(!together.sure(), "{}", together.beside(" ms"));
+        let turns = [(67.1, 46.0), (44.7, 22.1), (43.4, 21.8), (44.7, 22.8)];
+        assert!(Difference::new((45.0, 23.0), &turns, &OF_MANY).less());
+    }
 
     #[test]
     fn a_verdict_needs_slow_frames_that_differ_more_than_the_turns() {
