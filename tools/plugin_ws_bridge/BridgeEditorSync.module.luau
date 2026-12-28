@@ -5324,16 +5324,24 @@ function TransactionState.restoreMetadata(
 			end
 		end
 	end
-	local bulkProps = snapshot.bulkProperties
-	if type(bulkProps) == "table" and #bulkProps > 0 then
+	-- The bounds of a value come back before it, or it would not fit between them.
+	local held = snapshot.bulkProperties or {}
+	local bulkProps = {}
+	for _, leads in { true, false } do
+		for entryIndex = #held, 1, -1 do
+			if BridgeFollowers.leads(held[entryIndex].propertyName) == leads then
+				table.insert(bulkProps, held[entryIndex])
+			end
+		end
+	end
+	if #bulkProps > 0 then
 		local bulkExpected: { [string]: any } = {}
 		local activeBulkWrite: { any } = { nil, nil, nil, nil }
 		if ctx.setBulkExpectedProperties then
 			ctx.setBulkExpectedProperties(bulkExpected, activeBulkWrite)
 		end
 		local okBulkRestore, bulkRestoreErr = pcall(function()
-			for entryIndex = #bulkProps, 1, -1 do
-				local entry = bulkProps[entryIndex]
+			for _, entry in ipairs(bulkProps) do
 				local entryKind = entry.kind or "property"
 				local propName = entry.propertyName
 				local instances = entry.instances

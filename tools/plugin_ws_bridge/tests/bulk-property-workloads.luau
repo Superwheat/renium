@@ -1710,8 +1710,9 @@ for _, case in {
 	assert(mesh.MeshId == "" and mesh.MeshType == "Head", `the rollback leaves {mesh.MeshId} {mesh.MeshType}`)
 end
 
--- Studio takes a LineDirection only next to the RelativeTo of the world, and no
--- Health above the MaxHealth. A push and its rollback give both all the same.
+-- Studio takes a LineDirection only next to the RelativeTo of the world, no
+-- Health above the MaxHealth and no Value below the MinValue. A push and its
+-- rollback give all of them all the same.
 for _, route in { "rows", "columns" } do
 	local ws = root({})
 	ws.IsDescendantOf = always
@@ -1726,29 +1727,38 @@ for _, route in { "rows", "columns" } do
 			props[key] = if key == "Health" then math.min(value, props.MaxHealth) else value
 			props.Health = math.min(props.Health, props.MaxHealth)
 		end)
-	ws.children[1], ws.children[2] = line, humanoid
+	local bound = fake({ Name = "Bound", ClassName = "IntConstrainedValue", Parent = ws, MinValue = 0, Value = 0 }, methods,
+		function(props, key, value)
+			props[key] = if key == "Value" then math.max(value, props.MinValue) else value
+		end)
+	ws.children[1], ws.children[2], ws.children[3] = line, humanoid, bound
 	local api = sync({ workspace = ws }).api
 	for _, case in { { push = { Health = 500, MaxHealth = 500 }, ends = 500 }, { push = { MaxHealth = 50 }, ends = 50, beside = "Health" } } do
 		local where = `{route}, {case.ends}`
-		local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", case.push) }
+		local changes = { change("Line", "LinearVelocity", { LineDirection = "y" }), change("Humanoid", "Humanoid", case.push),
+			change("Bound", "IntConstrainedValue", { MinValue = 1, Value = 2 }) }
 		local byRows = route == "rows"
 		local call = transaction(api, `tx-bounds-{where}`, nil, byRows, if byRows then changes else nil)
-		local columns = { column("MaxHealth", "f32_const", { 2 }, case.push.MaxHealth), column("LineDirection", "indexed", { 1 }, "y") }
+		local columns = { column("MaxHealth", "f32_const", { 2 }, case.push.MaxHealth), column("LineDirection", "indexed", { 1 }, "y"),
+			column("MinValue", "f32_const", { 3 }, 1), column("Value", "f32_const", { 3 }, 2) }
 		if case.push.Health then
 			table.insert(columns, 2, column("Health", "f32_const", { 2 }, case.push.Health))
 		end
 		local result = if byRows
 			then call("applyChanges", { services = WS, propertyChanges = changes })
-			else bulk(call, tree({ "Line", "LinearVelocity", "Humanoid" }, { { 0, 1, 0, 1 }, { 0, 1, 2, 2 } }), columns)
+			else bulk(call, tree({ "Line", "LinearVelocity", "Humanoid", "Bound", "IntConstrainedValue" },
+				{ { 0, 1, 0, 1 }, { 0, 1, 2, 2 }, { 0, 1, 3, 4 } }), columns)
 		assert(result.ok, result.error)
 		assert(line.LineDirection == "y" and line.RelativeTo == relative.Attachment0, where)
 		assert(humanoid.Health == case.ends and humanoid.MaxHealth == case.ends, where)
+		assert(bound.MinValue == 1 and bound.Value == 2, where)
 		local row = call("getTransactionState", { followers = 1 }).followers[1]
 		assert((if row then table.concat(row.beside) else nil) == case.beside, where)
 		assert(row == nil or row.before.Health == 100 and row.after.Health == 50, where)
 		assert(call("rollbackTransaction").state == "rolledBack")
 		assert(line.LineDirection == "x" and line.RelativeTo == relative.Attachment0, where)
 		assert(humanoid.Health == 100 and humanoid.MaxHealth == 100, where)
+		assert(bound.MinValue == 0 and bound.Value == 0, `{where}: the rollback leaves {bound.MinValue} {bound.Value}`)
 	end
 end
 
