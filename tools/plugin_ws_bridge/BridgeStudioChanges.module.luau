@@ -3753,6 +3753,10 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 	end
 
 	primeExpectedProperty = function(instance: Instance, propertyName: string)
+		-- What is held while nothing is tracked is out of date once something is.
+		if not state.started then
+			return
+		end
 		if string.lower(propertyName) == "parent" then
 			if state.parentBaselineByInstance[instance] == nil then
 				state.parentBaselineByInstance[instance] = instance.Parent or NIL_PROPERTY_BASELINE
@@ -5302,7 +5306,6 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 					end
 				end
 				if trackedService ~= nil then
-					observePropertyChange(instance, trackedService, tostring(propertyName))
 					if property == "fluidfidelity" then
 						-- ItemChanged comes before the engine takes this value, and
 						-- once it has, only Changed says so.
@@ -5311,9 +5314,11 @@ function BridgeStudioChanges.create(config: { [string]: any }, allowedServices: 
 							if name ~= "FluidFidelity" then return end
 							taken:Disconnect()
 							if trackedOrLazyService(instance) == trackedService then
-								recordInstancePropertyChange(instance, trackedService, name)
+								observePropertyChange(instance, trackedService, name)
 							end
 						end)
+					else
+						observePropertyChange(instance, trackedService, tostring(propertyName))
 					end
 				elseif property == "parent" or property == "name" then
 					local above = instance.Parent

@@ -775,8 +775,11 @@ tracker.getState({})
 assert(testGame.ItemChanged:Count() == 1)
 do
 	-- Studio tells of a FluidFidelity through ItemChanged before it takes it.
-	local function take(value)
+	local function take(value, token)
 		testGame.ItemChanged:Fire(mesh, "FluidFidelity")
+		if token then
+			token.writing = nil -- the setter ends here
+		end
 		assert(mesh.Changed:Count() == 1)
 		mesh.FluidFidelity = value
 		mesh.Changed:Fire("FluidFidelity")
@@ -789,11 +792,26 @@ do
 	local own = tracker.getState({})
 	assert(own.changeCount == 1, "Studio's own change is seen")
 	tracker.beginSuppress()
-	tracker.expectPropertyEvent(mesh, "FluidFidelity", "UseCollisionGeometry")
-	take("UseCollisionGeometry")
+	local token = tracker.expectPropertyEvent(mesh, "FluidFidelity", "UseCollisionGeometry")
+	token.writing = true
+	take("UseCollisionGeometry", token)
 	assert(tracker.serviceGeneration("ReplicatedStorage") == own.seq, "a push that takes it back is no change of Studio's")
 	tracker.endSuppress(0)
 	resetPending()
+	-- A push writes while nothing is tracked, and what the value was before it
+	-- tells nothing of a later signal.
+	tracker.stop()
+	sibling.Transparency = 0.5
+	tracker.expectPropertyEvent(sibling, "Transparency", 0)
+	sibling.Transparency = 0
+	tracker.getState({})
+	local before = tracker.serviceGeneration("ReplicatedStorage")
+	deferred = {}
+	tracker.noteWriting(sibling)
+	testGame.ItemChanged:Fire(sibling, "Transparency")
+	assert(tracker.serviceGeneration("ReplicatedStorage") == before, "a signal beside a write is no change where none is known")
+	flushDeferred()
+	deferred = nil
 end
 assert(moving.Changed:Count() == 0 and moving.AttributeChanged:Count() == 1)
 assert(value:GetPropertyChangedSignal("Parent"):Count() == 0)
