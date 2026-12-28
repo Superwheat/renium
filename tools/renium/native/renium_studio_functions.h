@@ -576,7 +576,6 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
     if (size < sizeof(input)) throw std::runtime_error("Truncated function request");
     std::memcpy(&input, bytes, sizeof(input));
     PostPlan postPlan{};
-    const bool yields = Yields(input.mode);
     const bool uncompressedPost = input.mode == 10;
     const bool plays = (input.mode >= 6 && input.mode <= 9) || input.mode == 12 || input.mode == 13;
     if (input.mode < 1 || input.mode > 13 || (input.reserved && (input.mode == 3 || plays || input.mode == 11)) || input.field < 8 || input.field > 65520
@@ -633,7 +632,7 @@ std::shared_ptr<Completion> Begin(void* target, std::shared_ptr<void> hold,
         result->Finish(value ? "true" : "false", true);
     }
 #ifdef _WIN32
-    else if (yields) {
+    else if (Yields(input.mode)) {
         if (input.mode == 5 || input.mode == 10) {
             // The receiver is the selected DataModel, live as the task starts.
             const auto instance = reinterpret_cast<std::uintptr_t>(target);
