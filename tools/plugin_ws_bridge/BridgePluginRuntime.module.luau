@@ -886,6 +886,25 @@ function BridgePluginRuntime.start(context)
 		editorActionCounter += 1
 		action.id = tostring(editorActionCounter)
 		editorActions[#editorActions + 1] = action
+		Config.studioChanges.signalChange()
+	end
+
+	-- Whether the script stands where files hold it.
+	local function revealScript(revealed: Instance): boolean
+		local pathSegments, pathOrdinals = IdentityModule.getRefPathParts(revealed)
+		local serviceName = if pathSegments then tostring(pathSegments[1] or "") else ""
+		if pathSegments == nil or pathOrdinals == nil or not ALLOWED_SERVICES[serviceName] then
+			return false
+		end
+		local state = stateByService[serviceName]
+		queueEditorAction({
+			type = "revealScript",
+			service = serviceName,
+			settingsId = if state ~= nil then IdentityModule.getCachedInstanceId(state, revealed) else nil,
+			pathSegments = pathSegments,
+			pathOrdinals = pathOrdinals,
+		})
+		return true
 	end
 
 	local function selectedScriptAction()
@@ -910,9 +929,7 @@ function BridgePluginRuntime.start(context)
 			ui.showWidget()
 			return
 		end
-		local pathSegments, pathOrdinals = IdentityModule.getRefPathParts(selectedScript)
-		local serviceName = if pathSegments then tostring(pathSegments[1] or "") else ""
-		if pathSegments == nil or pathOrdinals == nil or not ALLOWED_SERVICES[serviceName] then
+		if not revealScript(selectedScript) then
 			if not ui.showWidget then return end
 			ui.notify(
 				"reveal-script",
@@ -923,20 +940,7 @@ function BridgePluginRuntime.start(context)
 				false
 			)
 			ui.showWidget()
-			return
 		end
-		local settingsId = nil
-		local state = stateByService[serviceName]
-		if state ~= nil then
-			settingsId = IdentityModule.getCachedInstanceId(state, selectedScript)
-		end
-		queueEditorAction({
-			type = "revealScript",
-			service = serviceName,
-			settingsId = settingsId,
-			pathSegments = pathSegments,
-			pathOrdinals = pathOrdinals,
-		})
 	end
 
 	local function pendingEditorActions(acknowledged: any, runtimeId: any)
@@ -1054,6 +1058,26 @@ function BridgePluginRuntime.start(context)
 		lastAtUnix = 0,
 		lastOk = true,
 	}
+	if not Config.startedInPlayMode then
+		local StudioService = game:GetService("StudioService")
+		lifetimeConnections[#lifetimeConnections + 1] = StudioService:GetPropertyChangedSignal("ActiveScript"):Connect(function()
+			local opened = StudioService.ActiveScript
+			local liveSync = editorSyncStats.liveSync
+			-- Renium opens the scripts again that a sync of its own replaced.
+			if
+				opened == nil
+				or not Config.getBridgeSettings().openScriptsExternally
+				or type(liveSync) ~= "table"
+				or liveSync.running ~= true
+				or editorSync.operationState() ~= nil
+			then
+				return
+			end
+			if revealScript(opened) then
+				requireChildModule("BridgeScriptDocuments").close(opened)
+			end
+		end)
+	end
 	local getClassPropertySchema
 	local encodeSchemaComparableValue
 	local propertyKey

@@ -25,6 +25,13 @@ local function closeScriptDocument(document: any): (boolean, any)
 	return true, nil
 end
 
+function BridgeScriptDocuments.close(instance: Instance)
+	local document = findScriptDocument(instance)
+	if document then
+		closeScriptDocument(document)
+	end
+end
+
 function BridgeScriptDocuments.readSource(instance: Instance): (boolean, any)
 	local okEditor, editorSource = pcall((ScriptEditorService :: any).GetEditorSource, ScriptEditorService, instance)
 	if okEditor then

@@ -4563,6 +4563,7 @@ fn automation_live_operation_result(
     }
 
     if options.manage_files && options.files_only && operation == op::LIVE_STATUS {
+        state.live_sync().note_editor(context.id);
         return Ok(merge_live_status(
             state.live_sync().plugin_status(context.id),
             state.live_sync().status(context.id),

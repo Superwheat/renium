@@ -57,6 +57,8 @@ const GIT_WORK_NAMED: Duration = Duration::from_secs(5);
 const SHARED_LINK_SETTLE: Duration = Duration::from_millis(500);
 const ENABLED_FILE: &str = "live-watch-state.enabled";
 
+#[path = "live_scripts.rs"]
+mod scripts;
 #[path = "live_terrain.rs"]
 mod terrain;
 const ENABLED_MARKER_VERSION: u8 = 1;
@@ -433,6 +435,8 @@ struct Control {
     plugin_state: Mutex<Value>,
     studio_wait_error: Mutex<Option<String>>,
     terrain_observer: Mutex<terrain::Observer>,
+    /// When the extension of an editor last asked how the session stands.
+    editor_looked: Mutex<Option<Instant>>,
     finished: Mutex<bool>,
     finished_event: Condvar,
 }
@@ -529,6 +533,7 @@ impl Control {
             plugin_state: Mutex::new(json!({})),
             studio_wait_error: Mutex::new(None),
             terrain_observer: Mutex::new(terrain::Observer::default()),
+            editor_looked: Mutex::new(None),
             finished: Mutex::new(false),
             finished_event: Condvar::new(),
         }
@@ -1290,6 +1295,12 @@ impl Manager {
         self.sessions.lock_recover().insert(key.clone(), session);
         let alias = SessionAlias { key, session_id };
         self.aliases.lock_recover().insert(context_id, alias);
+    }
+
+    pub(crate) fn note_editor(&self, context_id: u64) {
+        if let Some(control) = self.control(context_id) {
+            control.note_editor();
+        }
     }
 
     fn control(&self, context_id: u64) -> Option<Arc<Control>> {
@@ -2800,7 +2811,14 @@ fn start_studio_event_waiter(
             let _selection = bound_context::select_for_thread(&context);
             while !control.stop.load(Ordering::Acquire) && bridge.alive.load(Ordering::Acquire) {
                 let event = match wait_for_studio_event(&context, &bridge, &control) {
-                    Ok(state) => StudioEvent::State(state),
+                    Ok(state) => {
+                        if let Err(error) =
+                            scripts::open_wanted(&context, &bridge, &control, &state)
+                        {
+                            log_global(2, format_args!("[renium] script not opened: {error:#}"));
+                        }
+                        StudioEvent::State(state)
+                    }
                     Err(error) => StudioEvent::Error(error),
                 };
                 if event_sender.send(event).is_err() {

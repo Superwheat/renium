@@ -888,6 +888,13 @@ local function buildSettingsWidget(plugin)
 		8,
 		"overridePackages"
 	)
+	addToggleRow(
+		sync,
+		"Open scripts externally",
+		"Open a script in your own editor when you open it in Studio while live sync is active.",
+		9,
+		"openScriptsExternally"
+	)
 
 	local conflicts = makeSection(scroll, "Conflicts", 3, refs, dropdownCtx.closeAll)
 	local conflictHost = makeRow(
