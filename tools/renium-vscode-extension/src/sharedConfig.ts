@@ -41,6 +41,7 @@ const ENUM_CONFIG_KEYS = new Map<string, readonly string[]>([
   ["studioFpsMode", ["default", "unlock"]],
   ["logLevel", ["off", "error", "warn", "info", "debug", "trace"]],
   ["color", ["auto", "always", "never"]],
+  ["agentGuides", ["auto", "always", "never"]],
   ["outputMode", ["text", "json", "pretty"]],
   ["liveSync.initialSyncPriority", ["reconcile", "verify", "studio", "editor", "none"]],
   ["liveSync.initialConflictPreference", ["none", "studio", "editor"]],
@@ -248,14 +249,36 @@ function isPortableRelativePath(value: string): boolean {
     );
 }
 
+/** The path of a Rojo node, which can be marked as one that may be missing. */
+function nodePath(node: unknown): unknown {
+  const value = node && typeof node === "object" ? (node as SharedConfig).$path : undefined;
+  return value && typeof value === "object" ? (value as SharedConfig).optional : value;
+}
+
+/** A project file, over the Rojo project it goes by, and the files both are in. */
+function readProject(filePath: string): { project: SharedConfig; files: string[] } {
+  const project = readObject(filePath);
+  if (typeof project.rojoProject !== "string" || !isPortableRelativePath(project.rojoProject)) {
+    return { project, files: [filePath] };
+  }
+  const rojo = path.join(path.dirname(filePath), project.rojoProject);
+  const shared = readObject(rojo);
+  const sourceRoot = nodePath(shared.tree);
+  return {
+    project: { ...(sourceRoot === undefined ? {} : { sourceRoot }), ...shared, ...project },
+    files: [filePath, rojo],
+  };
+}
+
 export function loadProjectSourceRoot(projectRoot: string): string {
   const filePath = projectFilePath(projectRoot);
-  const fingerprint = fileContentFingerprint(filePath);
+  const { project, files } = readProject(filePath);
+  const fingerprint = files.map(fileContentFingerprint).join("\0");
   const cached = sourceRootCache.get(filePath);
   if (cached?.fingerprint === fingerprint) {
     return cached.value;
   }
-  const value = readObject(filePath).sourceRoot;
+  const value = project.sourceRoot;
   if (value === undefined) {
     sourceRootCache.set(filePath, { fingerprint, value: "src" });
     return "src";
@@ -335,8 +358,8 @@ export function loadProjectSourceGraph(projectRoot: string): ProjectSourceGraph 
       throw new Error(`Nested project cycle includes ${key}`);
     }
     visiting.add(key);
-    manifests.add(key);
-    const project = readObject(key);
+    const { project, files: projectFiles } = readProject(key);
+    projectFiles.forEach((file) => manifests.add(file));
     const add = (
       value: unknown,
       target: string[],
@@ -382,7 +405,7 @@ export function loadProjectSourceGraph(projectRoot: string): ProjectSourceGraph 
       }
     };
     add(
-      typeof project.sourceRoot === "string" ? project.sourceRoot : "src",
+      project.sourceRoot ?? nodePath(project.tree) ?? "src",
       targetPrefix,
       false,
     );
@@ -392,7 +415,7 @@ export function loadProjectSourceGraph(projectRoot: string): ProjectSourceGraph 
         return;
       }
       const node = value as SharedConfig;
-      add(node.$path, target, true);
+      add(nodePath(node), target, true);
       for (const [name, child] of Object.entries(node)) {
         if (!name.startsWith("$")) {
           visitNode(child, [...target, name]);
@@ -401,7 +424,9 @@ export function loadProjectSourceGraph(projectRoot: string): ProjectSourceGraph 
     };
     if (project.tree && typeof project.tree === "object" && !Array.isArray(project.tree)) {
       for (const [name, node] of Object.entries(project.tree as SharedConfig)) {
-        visitNode(node, [...targetPrefix, name]);
+        if (!name.startsWith("$")) {
+          visitNode(node, [...targetPrefix, name]);
+        }
       }
     }
     if (Array.isArray(project.mounts)) {

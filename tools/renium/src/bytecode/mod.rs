@@ -2703,6 +2703,19 @@ fn property_not_found_message(
     message
 }
 
+/// Whether `class` is `ancestor` or inherits from it.
+pub(crate) fn inherits(class: &str, ancestor: &str) -> bool {
+    class == ancestor
+        || rbx_reflection_database::get().is_ok_and(|database| {
+            let class = database.classes.get(class);
+            let classes = class.map(|class| database.superclasses_iter(class));
+            classes
+                .into_iter()
+                .flatten()
+                .any(|above| above.name == ancestor)
+        })
+}
+
 pub(crate) fn reflected_property_names(class_name: &str) -> Vec<&'static str> {
     let Ok(database) = rbx_reflection_database::get() else {
         return Vec::new();

@@ -781,7 +781,8 @@ fn outdated_part(
     let part = match release(plugin).cmp(&release(running)) {
         Ordering::Greater => {
             return Some(format!(
-                "This Studio runs the plugin of Renium {plugin} and this is Renium {running}: run `rbx upd apply`"
+                "This Studio runs the plugin of Renium {plugin} and this is Renium {running}: {}",
+                crate::app::update::how_to_update()
             ));
         }
         Ordering::Less => format!("the plugin of Renium {plugin}"),

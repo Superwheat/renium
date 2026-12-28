@@ -71,6 +71,7 @@ pub(crate) fn parse<T: DerefMut<Target = Command>>(
     commands_for: impl Fn(&[OsString]) -> T,
     arguments: Vec<OsString>,
 ) -> Result<(ArgMatches, Vec<OsString>)> {
+    let arguments = own_sourcemap(&commands_for, arguments);
     let root = commands_for(&arguments);
     let mut arguments = Line::new(&root, arguments).with_long_options(&root);
     drop(root);
@@ -94,6 +95,25 @@ pub(crate) fn parse<T: DerefMut<Target = Command>>(
             Some(again) => arguments = again,
             None => anyhow::bail!(line.refusal(&error)),
         }
+    }
+}
+
+/// `sourcemap` is Rojo's word, and `sm` where a line of it says nothing that
+/// only Rojo's takes.
+fn own_sourcemap<T: DerefMut<Target = Command>>(
+    commands_for: impl Fn(&[OsString]) -> T,
+    arguments: Vec<OsString>,
+) -> Vec<OsString> {
+    let Some(at) = arguments.iter().position(|word| word == "sourcemap") else {
+        return arguments;
+    };
+    let mut own = arguments.clone();
+    own[at] = "sm".into();
+    let matches = commands_for(&own).try_get_matches_from_mut(&own);
+    let is_own = matches.is_ok_and(|matches| matches.subcommand_name() == Some("sm"));
+    match is_own && !super::rojo::called_as_rojo() {
+        true => own,
+        false => arguments,
     }
 }
 
@@ -879,7 +899,6 @@ mod tests {
                 &["bs", "Lighting", "Brightness=3"],
                 &["bs", "Lighting", "--property", "Brightness=3"],
             ),
-            (&["build", "Game.rbxl"], &["build", "--output", "Game.rbxl"]),
             (
                 &[
                     "ba",

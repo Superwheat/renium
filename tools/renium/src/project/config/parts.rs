@@ -10,12 +10,14 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use super::projection::{
-    is_metadata_sidecar, makes_an_instance, matching_sync_rule, project_tree_requires_stage,
+    is_metadata_sidecar, makes_an_instance, matching_sync_rule, normalize_property_map,
+    project_tree_requires_stage,
 };
 use super::syncback::is_nested_project_path;
+use super::write_back::spelled;
 use super::{
-    LoadedProject, ProjectNode, absolute_path, convert_rojo_game, jsonc_holding,
-    load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
+    LoadedProject, ProjectNode, absolute_path, convert_rojo_game, engine_container_class,
+    jsonc_holding, load_project_schema, mapped_sources, parse_jsonc_value, try_load_project,
 };
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
 
@@ -157,6 +159,78 @@ fn node_giving(node: Option<&Value>, part: Option<&Value>) -> Option<Value> {
     (!held.is_empty() || !gave).then_some(Value::Object(held))
 }
 
+/// Gives the values of `part`, which are in the form of the stores, as the
+/// Rojo project has them that `raw` is from: those it says already stay as
+/// they are written, and the others take a form that Rojo reads.
+fn written_for_rojo(raw: Option<&Value>, part: &mut Value, target: &str) -> Result<()> {
+    let nothing = Map::new();
+    let raw = raw.and_then(Value::as_object).unwrap_or(&nothing);
+    let Some(part) = part.as_object_mut() else {
+        return Ok(());
+    };
+    let implied = engine_container_class(target).or((!target.contains('.')).then_some(target));
+    let named = |node: &Map<String, Value>| {
+        let class = node.get("$className").and_then(Value::as_str);
+        class.map(str::to_string)
+    };
+    let class = named(part).or(named(raw)).or(implied.map(str::to_string));
+    if !raw.contains_key("$className") && named(part).as_deref() == implied {
+        part.remove("$className");
+    }
+    let class = class.as_deref().unwrap_or("Instance");
+    let values = |node: &Map<String, Value>, key: &str| -> Map<String, Value> {
+        let values = node.get(key).and_then(Value::as_object);
+        values.cloned().unwrap_or_default()
+    };
+    let said = values(raw, "$properties");
+    let among_properties = said.get("Attributes").and_then(Value::as_object);
+    let mut own_attributes = values(raw, "$attributes");
+    own_attributes.extend(among_properties.cloned().unwrap_or_default());
+    for (key, class, said) in [
+        ("$properties", Some(class), &said),
+        ("$attributes", None, &own_attributes),
+    ] {
+        let Some(given) = part.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (name, value) in given.iter_mut() {
+            let now =
+                normalize_property_map(class, &Map::from_iter([(name.clone(), value.clone())]))?;
+            let was = said.get(name);
+            let stays = was.filter(|was| {
+                let was = Map::from_iter([(name.clone(), (*was).clone())]);
+                normalize_property_map(class, &was).is_ok_and(|was| was == now)
+            });
+            if let Some(written) = stays.cloned().or_else(|| spelled(class, name, was, &now)) {
+                *value = written;
+            }
+        }
+    }
+    if let Some(among) = among_properties {
+        let mut attributes = values(part, "$attributes");
+        let mut back = Map::new();
+        for name in among.keys() {
+            back.extend(attributes.remove(name).map(|value| (name.clone(), value)));
+        }
+        let mut properties = values(part, "$properties");
+        for (values, key, below) in [
+            (back, "Attributes", true),
+            (attributes, "$attributes", false),
+        ] {
+            let node = if below { &mut properties } else { &mut *part };
+            node.remove(key);
+            if !values.is_empty() {
+                node.insert(key.to_string(), Value::Object(values));
+            }
+        }
+        part.insert("$properties".to_string(), Value::Object(properties));
+    }
+    for (name, node) in part.iter_mut().filter(|(name, _)| !name.starts_with('$')) {
+        written_for_rojo(raw.get(name), node, &format!("{target}.{name}"))?;
+    }
+    Ok(())
+}
+
 /// `tree` with the node of `service` giving what `part` does.
 pub(super) fn tree_with_part(
     tree: &mut BTreeMap<String, ProjectNode>,
@@ -189,6 +263,7 @@ pub(crate) fn write_project_parts<'a>(
         let text = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
         let mut project = parse_jsonc_value(&text)?;
+        let of_rojo = project.get("schemaVersion").is_none();
         let tree = (project.as_object_mut())
             .with_context(|| format!("{} is no JSON object", path.display()))?
             .entry("tree")
@@ -196,6 +271,10 @@ pub(crate) fn write_project_parts<'a>(
             .as_object_mut()
             .with_context(|| format!("The tree of {} is no JSON object", path.display()))?;
         for (service, part) in parts {
+            let mut part = part.clone();
+            if let Some(part) = part.as_mut().filter(|_| of_rojo) {
+                written_for_rojo(tree.get(*service), part, service)?;
+            }
             match node_giving(tree.get(*service), part.as_ref()) {
                 Some(node) if tree.contains_key(*service) || node != empty() => {
                     tree.insert((*service).to_string(), node);
@@ -299,7 +378,7 @@ impl DescribedFiles {
             .find_map(|source| path.strip_prefix(source).ok());
         below
             .filter(|below| !below.as_os_str().is_empty())
-            .and_then(|below| matching_sync_rule(loaded, below).ok()?)
+            .and_then(|below| matching_sync_rule(loaded, below, &path).ok()?)
             .is_some_and(makes_an_instance)
     }
 }

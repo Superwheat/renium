@@ -486,10 +486,20 @@ impl RbxPlaceFormat {
         elide_defaults: bool,
         bare_below: Option<&HashSet<String>>,
     ) -> Result<RbxWeakDom> {
-        use crate::rbx::encode::{BASE_GEOMETRY_PROPERTIES, RETAINED_DEFAULT_PROPERTIES};
         let (format, reader) = self.open(path)?;
+        (format.decode(reader, elide_defaults, bare_below))
+            .with_context(|| format!("Failed to read {}", path.display()))
+    }
+
+    fn decode(
+        self,
+        reader: impl std::io::Read,
+        elide_defaults: bool,
+        bare_below: Option<&HashSet<String>>,
+    ) -> Result<RbxWeakDom> {
+        use crate::rbx::encode::{BASE_GEOMETRY_PROPERTIES, RETAINED_DEFAULT_PROPERTIES};
         let named = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-        match format {
+        match self {
             Self::Binary => {
                 let mut binary = rbx_binary::Deserializer::new()
                     .elide_defaults(elide_defaults)
@@ -497,15 +507,13 @@ impl RbxPlaceFormat {
                 if let Some(services) = bare_below {
                     binary = binary.keep_below(services.clone(), named(&BASE_GEOMETRY_PROPERTIES));
                 }
-                (binary.deserialize(reader))
-                    .with_context(|| format!("Failed to read {}", path.display()))
+                Ok(binary.deserialize(reader)?)
             }
-            Self::Xml => rbx_xml::from_reader(
+            Self::Xml => Ok(rbx_xml::from_reader(
                 reader,
                 rbx_xml::DecodeOptions::new()
                     .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
-            )
-            .with_context(|| format!("Failed to read {}", path.display())),
+            )?),
         }
     }
 
@@ -3794,20 +3802,8 @@ pub(crate) fn bytecode_import_model(mut args: BytecodeImportModelArgs) -> Result
     print_json_output(&result, args.pretty)
 }
 
-pub(crate) fn import_rbx_model_into_document(
-    document: &mut SettingsBytecode,
-    settings_file: Option<&Path>,
-    service: &str,
-    model: &Path,
-    target_parent_index: Option<usize>,
-) -> Result<BytecodeModelImportOutcome> {
-    let dom = read_model_to_import(model)?;
-    let place = (settings_file, service);
-    import_rbx_dom_into_document(document, place, &dom, target_parent_index, AHashSet::new())
-}
-
 /// A model file without the values an import leaves out as defaults.
-fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
+pub(crate) fn read_model_to_import(model: &Path) -> Result<RbxWeakDom> {
     RbxPlaceFormat::of_model_file(model)?.read_with_defaults(model, true, None)
 }
 
@@ -4035,12 +4031,26 @@ impl<'m> ModelRows<'m> {
 }
 
 pub(crate) fn read_settings_model_document(path: &Path) -> Result<SettingsBytecode> {
+    settings_model_document(&read_model_to_import(path)?)
+}
+
+/// What `encode_settings_model` made, as it is read from a file.
+pub(crate) fn decode_settings_model(bytes: &[u8], binary: bool) -> Result<SettingsBytecode> {
+    let format = match binary {
+        true => RbxPlaceFormat::Binary,
+        false => RbxPlaceFormat::Xml,
+    };
+    settings_model_document(&format.decode(bytes, true, None)?)
+}
+
+fn settings_model_document(dom: &RbxWeakDom) -> Result<SettingsBytecode> {
     let mut document = SettingsBytecode {
         version: SETTINGS_BINARY_VERSION,
         instances: Vec::new(),
     };
-    let mut sources =
-        import_rbx_model_into_document(&mut document, None, "", path, None)?.source_by_settings_id;
+    let outcome =
+        import_rbx_dom_into_document(&mut document, (None, ""), dom, None, AHashSet::new())?;
+    let mut sources = outcome.source_by_settings_id;
     for instance in &mut document.instances {
         let Some(source) = sources.remove(&instance.settings_id) else {
             continue;

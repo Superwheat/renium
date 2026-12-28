@@ -12,7 +12,8 @@ rbx cmp HEAD Workspace.Map.Door --log               # who changed it; then git r
 rbx vcm --staged instances/Lighting.renium --prefer theirs
 ```
 
-- After `rbx vci`, `git add -A` takes what belongs into Git: `src`, `instances`, `renium.project.jsonc`, the guides, kept checks and `renium-link.json` with `.renium/link.lock.json`. Ignored are the local state in `.renium`, place files in the project root, `sourcemap.json` and `RENIUM/map.md`. If a repository already tracks the map, run `git rm --cached RENIUM/map.md` once.
+- GitHub's own pages show a store only as a binary file. `rbx vci --github` writes a workflow (`.github/workflows/renium-game-changes.yml`) that tells on each pull request what it changes in the game, as `rbx cmp main...feature` does, in one comment that follows the branch. For a pull request from a fork it stands in the summary of the run. Commit the file. Run the command again after an update of Renium.
+- After `rbx vci`, `git add -A` takes what belongs into Git: `src`, `instances`, the project files, the guides, kept checks and `renium-link.json` with `.renium/link.lock.json`. Ignored are the local state in `.renium`, place files in the project root, `sourcemap.json` and `RENIUM/map.md`. If a repository already tracks the map, run `git rm --cached RENIUM/map.md` once.
 - Work done in Studio is in Git only once it is in the files: `rbx lst --wait` with Live Sync, else `rbx pl` first.
 - A checkout, merge, rebase or stash changes files only. Live Sync sends the changes by itself; without it run `rbx ps`. Nothing of this publishes the place.
 - Stores merge per instance and per property, so two branches that add instances or change different properties do not conflict.

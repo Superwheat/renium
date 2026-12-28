@@ -17,6 +17,7 @@ pub(crate) mod jobs;
 pub(crate) mod performance;
 pub(crate) mod queue;
 pub(crate) mod respell;
+pub(crate) mod rojo;
 pub(crate) mod syntax;
 
 use crate::app::update;
@@ -772,6 +773,7 @@ pub(super) enum Commands {
     #[command(
         name = "docs",
         alias = "open-docs",
+        alias = "doc",
         about = "Print a Renium guide or Roblox's current documentation of an API or topic"
     )]
     Docs(workflows::DocsArgs),
@@ -1327,10 +1329,29 @@ pub(super) enum Commands {
     #[command(
         name = "sm",
         alias = "generate-sourcemap",
-        alias = "sourcemap",
         about = "Generate or query the sourcemap"
     )]
     GenerateSourcemap(GenerateSourcemapArgs),
+    #[command(
+        name = "serve",
+        about = "Keep the project and Studio in sync while this runs, as `rojo serve` does"
+    )]
+    RojoServe(rojo::RojoServeArgs),
+    #[command(
+        name = "sourcemap",
+        about = "Write the sourcemap as `rojo sourcemap` does"
+    )]
+    RojoSourcemap(rojo::RojoSourcemapArgs),
+    #[command(
+        name = "syncback",
+        about = "Take a place file into the project, as `rojo syncback` does"
+    )]
+    RojoSyncback(rojo::RojoSyncbackArgs),
+    #[command(
+        name = "upload",
+        about = "Build the project and replace a place or model on Roblox with it, as `rojo upload` does"
+    )]
+    RojoUpload(rojo::RojoUploadArgs),
     #[command(
         name = "vci",
         alias = "vc-init",
@@ -3476,6 +3497,8 @@ pub(super) struct SetupArgs {
     pub(super) repair: bool,
     #[arg(help = "Remove the installation", long)]
     pub(super) uninstall: bool,
+    #[arg(long, hide = true)]
+    pub(super) plugin_only: bool,
 }
 
 #[derive(Parser)]

@@ -226,6 +226,7 @@ fn run_bridge_daemon(args: BridgeDaemonArgs) -> Result<()> {
             }
             update_install = Instant::now();
         }
+        automation::runtime::stop_unserved(&automation_state, &bridge);
         memory::release_when_idle();
         if renewal.done(&bridge, &automation_state, &record) {
             renewal::end();

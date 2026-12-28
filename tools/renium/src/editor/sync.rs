@@ -3759,13 +3759,14 @@ fn add_service_store_paths(args: &mut PushEditorChangesArgs) -> Result<()> {
     let loaded = config::try_load_project(None, Some(&args.project.project_root))?;
     if let Some(loaded) = &loaded {
         let services = &mut args.services;
+        let own = loaded.own_files();
         args.changed_paths
             .retain(|path| match config::project_part(path) {
-                Some((file, service)) if file == loaded.path => {
+                Some((file, service)) if own.contains(file) => {
                     services.push(service.to_string());
                     false
                 }
-                _ if *path == loaded.path => {
+                _ if own.contains(path) => {
                     services.extend(config::services_given_values(loaded));
                     false
                 }
@@ -4681,7 +4682,7 @@ fn collect_project_editor_changes_with_documents(
         .map(|path| absolutize_under(&loaded.root, path))
         .collect::<Vec<_>>();
     if full_selection {
-        changed_sources.push(loaded.path.clone());
+        changed_sources.extend(loaded.own_files());
     }
     changed_sources.sort();
     changed_sources.dedup();

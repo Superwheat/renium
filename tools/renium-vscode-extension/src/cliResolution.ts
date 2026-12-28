@@ -13,7 +13,7 @@ export function bundledReniumCliPath(
   return path.join(extensionRoot, "bin", `${platform}-${arch}`, reniumBinaryName(platform));
 }
 
-function findExecutableOnPath(
+export function findExecutableOnPath(
   binaryName: string,
   pathValue: string | undefined = process.env.PATH,
   platform: NodeJS.Platform = process.platform,

@@ -54,6 +54,20 @@ impl StoreLayout {
 
 static LAYOUTS: OnceLock<RwLock<HashMap<String, StoreLayout>>> = OnceLock::new();
 
+impl StoreLayout {
+    /// Whether the folder has the layout of a project that goes by another file.
+    fn is_beside_its_project(&self) -> bool {
+        LAYOUTS.get().is_some_and(|layouts| {
+            let layouts = layouts.read().unwrap_or_else(|e| e.into_inner());
+            layouts.values().any(|other| {
+                !other.nested
+                    && other.project == self.project
+                    && other.loaded.path.file_name() != self.loaded.path.file_name()
+            })
+        })
+    }
+}
+
 pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     super::config::validate_relative_portable_path(&loaded.project.source_root, "sourceRoot")?;
     let mut layout = StoreLayout {
@@ -67,6 +81,10 @@ pub(crate) fn prepare(loaded: &LoadedProject, nested: bool) -> Result<()> {
     let instances = layout.project.join("instances");
     if layout.source.starts_with(&instances) || instances.starts_with(&layout.source) {
         bail!("sourceRoot must be separate from the project's instances directory");
+    }
+    // The stores of a library beside the file of its project are that one's.
+    if nested && layout.is_beside_its_project() {
+        return Ok(());
     }
     let own = super::config::own_parts(loaded)?;
     let known = layout_for_source(&layout.source).filter(|known| known.project == layout.project);
@@ -121,7 +139,7 @@ impl Mapped {
             let (source, target) = (path_slash(&source), target.join("."));
             bail!(
                 "{target} is mapped to {source}, which is outside the project. Take it out of {}, then `rbx lka --source {source} --path {target}` and `rbx lk` keep a copy of it in the project",
-                layout.loaded.path.display()
+                layout.loaded.tree_file().display()
             );
         }
         super::config::validate_relative_portable_path(&source, "tree source")?;
@@ -526,11 +544,17 @@ pub(crate) fn service_store(folder: &Path) -> PathBuf {
     }
 }
 
+/// Whether a folder by its name alone stands for a service. `Packages` is one
+/// too, but a folder of that name holds what a package manager installs.
+pub(crate) fn names_a_service(folder: &str) -> bool {
+    folder != "Packages" && is_service_class(folder)
+}
+
 /// Whether a folder of the source root stands for a service.
 pub(crate) fn holds_service(folder: &Path) -> bool {
     let name = folder.file_name();
     service_store(folder).is_file()
-        || (name.and_then(|name| name.to_str())).is_some_and(is_service_class)
+        || (name.and_then(|name| name.to_str())).is_some_and(names_a_service)
 }
 
 /// Include services with instance data but no script directory (also after clone).
@@ -551,7 +575,7 @@ pub(crate) fn service_directories(source: &Path) -> Result<Vec<PathBuf>> {
             let entry = entry?;
             let name = entry.file_name();
             let holds_service = || match instances {
-                Some(_) => name.to_str().is_some_and(is_service_class),
+                Some(_) => name.to_str().is_some_and(names_a_service),
                 None => holds_service(&entry.path()),
             };
             if !services.contains(&name) && entry.file_type()?.is_dir() && holds_service() {
@@ -613,7 +637,9 @@ fn migrate_legacy_stores(layout: &StoreLayout) -> Result<()> {
         }
     }
     // A library that a project around it maps leaves that one its stores.
-    if moves.is_empty() || !layout.nested && super::config::is_mapped_from_around(&layout.loaded) {
+    if moves.is_empty()
+        || !layout.nested && super::config::is_mapped_from_around(&layout.loaded.path)
+    {
         return Ok(());
     }
     // Lock both layouts so two CLI/daemon loads can resume the same migration.
