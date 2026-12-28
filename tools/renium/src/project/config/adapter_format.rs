@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_yaml::Value as Data;
 
+use crate::automation::luau_words::is_name;
 use crate::system::files::{atomic_write_file, ends_with_ignore_ascii_case};
 
 use super::projection::target_segments;
@@ -88,7 +90,7 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
     let source_text = |bytes| {
         String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", source.display()))
     };
-    let value = match format {
+    let value: Data = match format {
         AdapterFormat::Text => {
             let text = source_text(source_bytes)?;
             let mut rendered = String::from("return ");
@@ -106,20 +108,25 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
         }
         AdapterFormat::Csv => {
             let text = source_text(source_bytes)?;
-            csv_to_value(&text).with_context(|| format!("Invalid CSV in {}", source.display()))?
+            let rows = csv_to_value(&text)
+                .with_context(|| format!("Invalid CSV in {}", source.display()))?;
+            serde_yaml::to_value(rows)?
         }
-        AdapterFormat::Json => serde_json::from_slice(&source_bytes)
-            .with_context(|| format!("Invalid JSON in {}", source.display()))?,
-        AdapterFormat::Jsonc | AdapterFormat::ModelJson => {
+        AdapterFormat::Json | AdapterFormat::Jsonc | AdapterFormat::ModelJson => {
             let text = source_text(source_bytes)?;
-            parse_jsonc_value(&text)
-                .with_context(|| format!("Invalid JSONC in {}", source.display()))?
+            let value = parse_jsonc_value(&text)
+                .with_context(|| format!("Invalid JSON in {}", source.display()))?;
+            if format == AdapterFormat::ModelJson {
+                return Ok((serde_json::to_string_pretty(&value)? + "\n").into_bytes());
+            }
+            serde_yaml::to_value(value)?
         }
         AdapterFormat::Toml => {
             let text = source_text(source_bytes)?;
-            let parsed: toml::Value = toml::from_str(&text)
+            let mut parsed: toml::Value = toml::from_str(&text)
                 .with_context(|| format!("Invalid TOML in {}", source.display()))?;
-            serde_json::to_value(parsed)?
+            write_dates_as_text(&mut parsed);
+            serde_yaml::to_value(parsed)?
         }
         AdapterFormat::Yaml => serde_yaml::from_slice(&source_bytes)
             .with_context(|| format!("Invalid YAML in {}", source.display()))?,
@@ -127,13 +134,22 @@ pub(super) fn render_adapter(source: &Path, format: AdapterFormat) -> Result<Vec
             .with_context(|| format!("Invalid MessagePack in {}", source.display()))?,
         other => bail!("Unsupported adapter format '{}'", other.as_str()),
     };
-    if format == AdapterFormat::ModelJson {
-        return Ok((serde_json::to_string_pretty(&value)? + "\n").into_bytes());
-    }
     let mut rendered = String::from("return ");
-    write_value_to_luau(&mut rendered, &value, 0)?;
-    rendered.push('\n');
+    write_value_to_luau(&mut rendered, &value, 0, 0)?;
     Ok(rendered.into_bytes())
+}
+
+fn write_dates_as_text(value: &mut toml::Value) {
+    match value {
+        toml::Value::Datetime(date) => *value = toml::Value::String(date.to_string()),
+        toml::Value::Array(values) => values.iter_mut().for_each(write_dates_as_text),
+        toml::Value::Table(values) => {
+            values
+                .iter_mut()
+                .for_each(|(_, value)| write_dates_as_text(value));
+        }
+        _ => {}
+    }
 }
 
 fn markdown_to_roblox_rich_text(markdown: &str) -> String {
@@ -376,50 +392,65 @@ pub(super) fn compare_or_write(
     Ok(())
 }
 
-fn write_value_to_luau(output: &mut String, value: &Value, depth: usize) -> Result<()> {
+/// Writes a value the way Rojo does, so that a module made from a data file is
+/// the same text for everybody who works on the place.
+fn write_value_to_luau(
+    output: &mut String,
+    value: &Data,
+    depth: usize,
+    tables: usize,
+) -> Result<()> {
     if depth > 128 {
         bail!("Adapter data is nested too deeply");
     }
     match value {
-        Value::Null => output.push_str("nil"),
-        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        Value::Number(value) => {
+        Data::Null => output.push_str("nil"),
+        Data::Bool(value) => write!(output, "{value}")?,
+        Data::Number(value) => {
             const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_992;
-            if value
-                .as_u64()
-                .is_some_and(|integer| integer > MAX_EXACT_INTEGER)
-                || value
-                    .as_i64()
-                    .is_some_and(|integer| integer.unsigned_abs() > MAX_EXACT_INTEGER)
-            {
+            let integer = (value.as_u64()).or(value.as_i64().map(i64::unsigned_abs));
+            if integer.is_some_and(|integer| integer > MAX_EXACT_INTEGER) {
                 bail!("Adapter integer {value} cannot be represented exactly by Luau");
             }
-            write!(output, "{value}")?;
+            match value.as_f64().context("Adapter number has no value")? {
+                number if number.is_nan() => output.push_str("0/0"),
+                f64::INFINITY => output.push_str("math.huge"),
+                f64::NEG_INFINITY => output.push_str("-math.huge"),
+                number => write!(output, "{number}")?,
+            }
         }
-        Value::String(value) => write_luau_string(output, value),
-        Value::Array(values) => {
+        Data::String(value) => write_luau_string(output, value),
+        Data::Sequence(values) => {
             output.push('{');
             for (index, value) in values.iter().enumerate() {
                 if index > 0 {
                     output.push_str(", ");
                 }
-                write_value_to_luau(output, value, depth + 1)?;
+                write_value_to_luau(output, value, depth + 1, tables)?;
             }
             output.push('}');
         }
-        Value::Object(values) => {
-            output.push('{');
-            for (index, (key, value)) in values.iter().enumerate() {
-                if index > 0 {
-                    output.push_str(", ");
+        Data::Mapping(values) => {
+            output.push_str("{\n");
+            for (key, value) in values {
+                output.push_str(&"\t".repeat(tables + 1));
+                match key {
+                    Data::String(name) if is_name(name) => output.push_str(name),
+                    Data::Null => bail!("Adapter data has a key without a value"),
+                    key => {
+                        output.push('[');
+                        write_value_to_luau(output, key, depth + 1, tables + 1)?;
+                        output.push(']');
+                    }
                 }
-                output.push('[');
-                write_luau_string(output, key);
-                output.push_str("] = ");
-                write_value_to_luau(output, value, depth + 1)?;
+                output.push_str(" = ");
+                write_value_to_luau(output, value, depth + 1, tables + 1)?;
+                output.push_str(",\n");
             }
+            output.push_str(&"\t".repeat(tables));
             output.push('}');
         }
+        Data::Tagged(tagged) => write_value_to_luau(output, &tagged.value, depth, tables)?,
     }
     Ok(())
 }
@@ -433,9 +464,6 @@ fn write_luau_string(output: &mut String, value: &str) {
             '\n' => output.push_str("\\n"),
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
-            control if control.is_control() => {
-                output.push_str(&format!("\\u{{{:x}}}", u32::from(control)));
-            }
             other => output.push(other),
         }
     }
@@ -656,26 +684,40 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
 
 #[cfg(test)]
 mod luau_writer_tests {
-    use serde_json::json;
-
     use super::*;
 
-    fn rendered(value: Value) -> String {
-        let mut output = String::new();
-        write_value_to_luau(&mut output, &value, 0).unwrap();
-        output
+    fn rendered(name: &str, text: &str) -> String {
+        let file = crate::tests::support::temp_dir("data-text").join(name);
+        fs::write(&file, text).unwrap();
+        let bytes = render_adapter(&file, format_of_file(&file).unwrap()).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
+    // The expected texts are what Rojo 7.6.1 builds from the same files.
     #[test]
-    fn keys_and_texts_are_quoted_as_no_text_fits_every_long_string() {
-        assert_eq!(rendered(json!({ "k": 1 })), r#"{["k"] = 1}"#);
+    fn a_data_file_becomes_the_text_rojo_makes_of_it() {
+        let json = r#"{
+            // a comment
+            "zeta": 1.0, "alpha": [1, {"b": 2, "a": {}}, []], "a b": null, "big": 1e21,
+            "small": 1e-7, "u": "h\u00e9\u0001/\"", "end": {"x": true}, "continue": 1,
+        }"#;
         assert_eq!(
-            rendered(json!({ "a b": [1, "[x]"], "n": { "q": null } })),
-            r#"{["a b"] = {1, "[x]"}, ["n"] = {["q"] = nil}}"#
+            rendered("j.json", json),
+            "return {\n\t[\"a b\"] = nil,\n\talpha = {1, {\n\t\ta = {\n\t\t},\n\t\tb = 2,\n\t}, {}},\n\
+             \tbig = 1000000000000000000000,\n\tcontinue = 1,\n\t[\"end\"] = {\n\t\tx = true,\n\t},\n\
+             \tsmall = 0.0000001,\n\tu = \"h\u{e9}\u{1}/\\\"\",\n\tzeta = 1,\n}"
         );
         assert_eq!(
-            rendered(json!({ "he\"l\\lo\n": 2 })),
-            r#"{["he\"l\\lo\n"] = 2}"#
+            rendered("t.toml", "zeta = 1.0\nwhen = 2020-01-01\n[t]\nb=1\na=2\n"),
+            "return {\n\tt = {\n\t\ta = 2,\n\t\tb = 1,\n\t},\n\twhen = \"2020-01-01\",\n\tzeta = 1,\n}"
+        );
+        assert_eq!(
+            rendered(
+                "y.yaml",
+                "zeta: 1.0\nalpha: [1, 2]\nt:\n  b: yes\n  a: ~\n2: two\ntrue: x\n"
+            ),
+            "return {\n\tzeta = 1,\n\talpha = {1, 2},\n\tt = {\n\t\tb = \"yes\",\n\t\ta = nil,\n\t},\n\
+             \t[2] = \"two\",\n\t[true] = \"x\",\n}"
         );
     }
 }

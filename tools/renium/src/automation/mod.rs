@@ -24,7 +24,7 @@ pub(crate) mod luau_names;
 pub(crate) mod luau_outline;
 mod luau_statements;
 pub(crate) mod luau_types;
-mod luau_words;
+pub(crate) mod luau_words;
 pub(crate) mod places;
 pub(crate) mod presence;
 pub(crate) mod property_access;
