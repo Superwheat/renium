@@ -833,7 +833,8 @@ fn build_project_sourcemap_from_source(
     if let Some((loaded, projection)) = projected {
         inject_projected_transform_sourcemap_nodes(&mut root, loaded, projection);
         let sources = &mut config::StagedSources::of(loaded)?;
-        rewrite_projected_sourcemap_paths(&mut root, (loaded, projection), sources, &mut vec![])?;
+        let from = (loaded, projection, false);
+        rewrite_projected_sourcemap_paths(&mut root, from, sources, &mut vec![])?;
     }
 
     Ok(root)
@@ -887,23 +888,30 @@ fn inject_projected_transform_sourcemap_nodes(
 
 fn rewrite_projected_sourcemap_paths(
     node: &mut SourcemapNode,
-    (loaded, projection): (&config::LoadedProject, &config::ProjectionStage),
+    (loaded, projection, in_a_file): (&config::LoadedProject, &config::ProjectionStage, bool),
     sources: &mut config::StagedSources<'_>,
     target: &mut Vec<String>,
 ) -> Result<()> {
-    if let Some(source) = projection.transformed_source_for_target(target) {
+    let transformed = projection.transformed_source_for_target(target);
+    let in_a_file = in_a_file || transformed.is_some();
+    if let Some(source) = transformed {
         if !node.file_paths.is_empty() {
             node.file_paths = vec![path_to_sourcemap_relative(&loaded.root, source)];
         }
     } else {
-        for file_path in &mut node.file_paths {
+        let mut files = Vec::with_capacity(node.file_paths.len());
+        for file_path in &node.file_paths {
             let source = sources.source_of(Path::new(file_path))?;
-            *file_path = path_to_sourcemap_relative(&loaded.root, &source);
+            // A script inside a model file has no file of its own.
+            if !in_a_file || source.is_file() {
+                files.push(path_to_sourcemap_relative(&loaded.root, &source));
+            }
         }
+        node.file_paths = files;
     }
     for child in &mut node.children {
         target.push(child.name.clone());
-        rewrite_projected_sourcemap_paths(child, (loaded, projection), sources, target)?;
+        rewrite_projected_sourcemap_paths(child, (loaded, projection, in_a_file), sources, target)?;
         target.pop();
     }
     Ok(())

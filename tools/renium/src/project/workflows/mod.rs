@@ -503,7 +503,7 @@ pub fn run_init(mut args: InitArgs) -> Result<()> {
     if holds_places {
         files.retain(|(path, _)| !path.ends_with(PROJECT_FILE_NAME));
     }
-    let creates_source = !holds_places && !source_directory.exists();
+    let creates_source = rojo_project.is_none() && !holds_places && !source_directory.exists();
     let mut create = Vec::new();
     let mut update = Vec::new();
     let mut update_paths = Vec::new();
