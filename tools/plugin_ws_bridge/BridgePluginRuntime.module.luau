@@ -4889,8 +4889,11 @@ function BridgePluginRuntime.start(context)
 		-- The answer says how the claim stands once the wait is over, so a
 		-- claim that moves during the wait is in the answer it ends.
 		if p.liveSyncLock == "acquire" or p.liveSyncLock == "takeOver" then
-			sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
+			local lock = sessionLock.holdLiveSync(p.liveSyncLock == "takeOver")
 			ui.dismissNotification("live-sync-moved")
+			if lock.teamCreate and not lock.held then
+				return { ok = true, liveSyncLock = lock }
+			end
 		elseif p.liveSyncLock == "keep" then
 			sessionLock.keepLiveSync()
 		elseif p.liveSyncLock == "release" or type(p.liveSyncStatus) == "table" and p.liveSyncStatus.running ~= true then

@@ -17,6 +17,25 @@ pub(crate) mod watch;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// Has this thread give way to all others, for work that no command waits for.
+pub(crate) fn give_way() {
+    // SAFETY: each call concerns the calling thread alone.
+    unsafe {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading as threads;
+            threads::SetThreadPriority(
+                threads::GetCurrentThread(),
+                threads::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+        #[cfg(target_os = "macos")]
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
 /// The memory programs can still take without the computer swapping, in bytes.
 #[cfg(target_os = "linux")]
 pub(crate) fn free_memory() -> usize {

@@ -779,6 +779,44 @@ fn studio_since(
     .map(|(studio, ..)| Some(studio))
 }
 
+/// What Studio has of `services` right after a push that left the files as
+/// `pushed`: read where the push or Studio changed something since the last
+/// pull, and as the files elsewhere. `None` where only whole services tell.
+pub(super) fn read_back_changed(
+    context: &BoundContext,
+    bridge: &BridgeServer,
+    services: &[String],
+    pushed: &VerifiedFullPush,
+) -> Result<Option<ProjectSnapshot>> {
+    let Some(runtime) = context.runtime_id.as_deref() else {
+        return Ok(None);
+    };
+    let moved = moved_since_pull(context, (bridge, runtime), pushed)?;
+    let Some(Ok(mut moved)) = moved else {
+        return Ok(None);
+    };
+    let (studio, sent) = pushed.as_pulled(context, bridge, &mut moved)?;
+    for of in [&mut moved.services, &mut moved.referring] {
+        of.retain(|service| services.contains(service));
+    }
+    let moved = moved.mapped_whole(Path::new(&context.root))?;
+    let mut studio = studio.unwrap_or_else(|| pushed.project.clone());
+    let taken = super::instance_pull::touched_stores(
+        (bridge, runtime),
+        (&studio, &sent),
+        (None, true),
+        (&moved, false),
+    )?;
+    if taken.whole.iter().any(|service| services.contains(service)) {
+        return Ok(None);
+    }
+    let mut stores = (taken.stores.into_iter())
+        .map(|store| (store.path, Some(SnapshotEntry::file(store.now))))
+        .collect::<HeldEntries>();
+    studio.exchange(&mut stores);
+    Ok(Some(studio))
+}
+
 /// Whether Studio still holds `proof`, and where it moved since.
 fn moved_since(bridge: &BridgeServer, runtime: &str, proof: &Value) -> Result<Value> {
     studio_change_state(
@@ -1089,6 +1127,7 @@ fn capture_moved_services_of(
     };
     let (editor, read) = known_editor;
     let (studio, sent) = held.as_pulled(context, bridge, &mut moved)?;
+    let moved = moved.mapped_whole(Path::new(&context.root))?;
     let mut studio = studio.unwrap_or_else(|| held.project.clone());
     let TouchedStores { stores, whole, .. } = super::instance_pull::touched_stores(
         (bridge, runtime),
@@ -1099,8 +1138,8 @@ fn capture_moved_services_of(
     let mut restructured = Vec::new();
     let mut now = HeldEntries::new();
     for store in stores {
+        restructured.extend((store.restructured).map(|document| (store.path.clone(), document)));
         now.insert(store.path, Some(SnapshotEntry::File(store.now)));
-        restructured.extend((store.restructured).map(|document| (store.service, document)));
     }
     studio.exchange(&mut now);
     let captured = if whole.is_empty() {
@@ -1134,17 +1173,11 @@ fn capture_moved_services_of(
     };
     if !restructured.is_empty() {
         stage.wait_for_copy()?;
-        let services = (restructured.iter())
-            .map(|(service, document)| (service.as_str(), document))
+        let stores = (restructured.iter())
+            .map(|(store, document)| (store.as_path(), document))
             .collect::<Vec<_>>();
-        crate::project::sourcemap::stage_restructured_services(
-            &services,
-            (
-                Path::new(&context.root),
-                &bound_context::source_dir(context)?,
-            ),
-            &stage.project_root,
-        )?;
+        let root = Path::new(&context.root);
+        crate::project::sourcemap::stage_restructured_stores(&stores, root, &stage.project_root)?;
     }
     log_reconcile_timing("capture of what Studio moved", phase);
     Ok(Some(ReconcileCapture::of((stage, studio, editor))))
@@ -1177,8 +1210,9 @@ fn finish_same_reconcile(
     }
     continue_clean_verify(setup, record);
     record.note_setup(setup);
-    record.studio_checkpoint =
-        reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard);
+    // What Studio changes after the comparison's lease is tracked as such.
+    record.studio_checkpoint = StudioCheckpoint::from_state(context, studio_state)
+        .or_else(|| reconciled_studio_checkpoint(context, bridge, studio_state, studio_guard));
     write_full_record(context, &setup.key, record, publish_paths)?;
     setup.resolution_required = false;
     Ok(())
@@ -1660,14 +1694,14 @@ impl Coordinator {
                 let previous = baseline.load(Path::new(&context.root), &setup.key)?;
                 super::replacement::snapshot_differences_prepared(&previous, editor, None, true)?
             };
-            let confirmed = read_studio_change_state(context, bridge)?;
-            if checkpoint.matches_state(context, &confirmed) && differences.is_empty() {
+            if differences.is_empty() {
                 continue_clean_verify(setup, record);
                 record.note_setup(setup);
                 write_record(context, &setup.key, record)?;
                 setup.resolution_required = false;
                 return Ok(Some(false));
             }
+            let confirmed = read_studio_change_state(context, bridge)?;
             if checkpoint.matches_state(context, &confirmed) && setup.mode.writes() {
                 let mut paths = differences.into_iter().collect::<Vec<_>>();
                 paths.sort();

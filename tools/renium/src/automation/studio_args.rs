@@ -122,6 +122,17 @@ pub(super) fn live(operation: u16, parameters: &Value) -> Result<StudioChangeSta
         suppress_seconds: optional_number(object, "suppressSeconds")?,
         event_wait_seconds: optional_number(object, "eventWaitSeconds")?,
         context_bound: boolean(object, "contextBound")?,
+        live_sync_lock: match operation {
+            op::LIVE_STATUS => Some("inspect"),
+            op::LIVE_START if object.get("manageFiles") != Some(&Value::Bool(false)) => {
+                Some(if boolean(object, "takeOver")? {
+                    "takeOver"
+                } else {
+                    "acquire"
+                })
+            }
+            _ => None,
+        },
     })
 }
 
